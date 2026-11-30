@@ -66,13 +66,13 @@ fn push_yarn(attrs: &mut Vec<BoundAttr>, yarn: Option<Yarn>) {
     }
 }
 
-fn find_rmsnorm(nodes: &[Node], values: &[poem_ir::ValueDecl]) -> poem_ir::RmsnormMatch {
+fn find_rmsnorm(nodes: &[Node], values: &[poem_ir::ValueDecl]) -> Option<poem_ir::RmsnormMatch> {
     for i in 0..nodes.len() {
         if let Some((_, rm)) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[i..]) {
-            return rm;
+            return Some(rm);
         }
     }
-    poem_ir::decode_rmsnorm(nodes, values).expect("rmsnorm nodes in matched span")
+    poem_ir::decode_rmsnorm(nodes, values)
 }
 
 fn all_rmsnorms(nodes: &[Node]) -> Vec<poem_ir::RmsnormMatch> {
@@ -89,20 +89,13 @@ fn all_rmsnorms(nodes: &[Node]) -> Vec<poem_ir::RmsnormMatch> {
     out
 }
 
-fn find_glu(sym: &str, nodes: &[Node], values: &[poem_ir::ValueDecl]) -> poem_ir::GluMatch {
+fn find_glu(nodes: &[Node], values: &[poem_ir::ValueDecl]) -> Option<poem_ir::GluMatch> {
     for i in 0..nodes.len() {
         if let Some((_, gm)) = poem_ir::decode_glu_prefix(&nodes[i..], values) {
-            return gm;
+            return Some(gm);
         }
     }
-    poem_ir::decode_glu(nodes, values).unwrap_or_else(|| {
-        let ops: Vec<String> = nodes.iter().map(|n| format!("{:?}", n.op)).collect();
-        panic!(
-            "find_glu failed for `{sym}` ({} nodes):\n{}",
-            nodes.len(),
-            ops.join("\n")
-        )
-    })
+    poem_ir::decode_glu(nodes, values)
 }
 
 fn find_hc_rmsnorm_eps(nodes: &[Node]) -> f32 {
@@ -287,7 +280,7 @@ fn select_info(op: &Operation) -> (Option<ValueId>, Option<ValueId>, bool, Optio
     }
 }
 
-fn rope_last_attrs(op: &Operation) -> (u32, u32, f32, bool, bool, Option<Yarn>) {
+fn rope_last_attrs(op: &Operation) -> Option<(u32, u32, f32, bool, bool, Option<Yarn>)> {
     match op {
         Operation::Elemwise(Elemwise::Rope {
             head_dim,
@@ -300,15 +293,15 @@ fn rope_last_attrs(op: &Operation) -> (u32, u32, f32, bool, bool, Option<Yarn>) 
                     yarn,
                 },
             ..
-        }) => (
+        }) => Some((
             *head_dim,
             *rotary_dim,
             *theta,
             *interleaved,
             *inverse,
             *yarn,
-        ),
-        other => panic!("expected Turn::Last Rope, got {other:?}"),
+        )),
+        _ => None,
     }
 }
 
@@ -328,10 +321,37 @@ fn build(
     }
 }
 
+/// Outcome of attempting to build a canonical [`BoundCall`] for a matched cover.
+pub(super) enum BindOutcome {
+    /// Successfully constructed the canonical [`BoundCall`].
+    Bound(BoundCall),
+    /// Known built-in symbol whose matched subgraph could not be bound cleanly;
+    /// callers must decline the cover rather than panicking.
+    Declined,
+    /// Not a built-in symbol; callers fall back to declarative `PatternSpec` binding.
+    Unknown,
+}
+
 /// Builds the canonical [`BoundCall`] for any of the 61 built-in fusion
-/// symbols, returning `None` for external / drop-in `.star` symbols (which
-/// build their [`BoundCall`] purely declaratively from `PatternSpec`).
-pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) -> Option<BoundCall> {
+/// symbols, returning [`BindOutcome::Unknown`] for external / drop-in `.star`
+/// symbols and [`BindOutcome::Declined`] if a built-in pattern match fails to
+/// decode cleanly.
+pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) -> BindOutcome {
+    let mut unknown = false;
+    match try_bind_builtin(sym, form, alt, m, &mut unknown) {
+        Some(call) => BindOutcome::Bound(call),
+        None if unknown => BindOutcome::Unknown,
+        None => BindOutcome::Declined,
+    }
+}
+
+fn try_bind_builtin(
+    sym: &str,
+    form: &str,
+    alt: usize,
+    m: &Match,
+    unknown: &mut bool,
+) -> Option<BoundCall> {
     let nodes = m.span_nodes();
     let values = &m.trace.values;
 
@@ -340,7 +360,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
         // 1. Norms & Residuals
         // -----------------------------------------------------------------
         "fused.rmsnorm" => {
-            let rm = find_rmsnorm(&nodes, values);
+            let rm = find_rmsnorm(&nodes, values)?;
             let (weight, plus_one) = match rm.weight {
                 NormWeight::None => (None, false),
                 NormWeight::Scale(w) => (Some(w), false),
@@ -365,7 +385,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.rmsnorm_gated" => {
-            let rm = poem_ir::decode_rmsnorm_gated(&nodes).expect("rmsnorm_gated");
+            let rm = poem_ir::decode_rmsnorm_gated(&nodes)?;
             let act = match rm.act {
                 poem_ir::GateActivation::Silu => "silu",
                 poem_ir::GateActivation::Sigmoid => "sigmoid",
@@ -383,7 +403,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.layernorm" => {
-            let lm = poem_ir::decode_layernorm(&nodes).expect("layernorm");
+            let lm = poem_ir::decode_layernorm(&nodes)?;
             build(
                 sym,
                 alt,
@@ -393,7 +413,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.norm_gate" => {
-            let ng = poem_ir::decode_norm_gate(&nodes).expect("norm_gate");
+            let ng = poem_ir::decode_norm_gate(&nodes)?;
             let (next_w, next_eps, next_plus_one, z) = match ng.next {
                 Some(n) => (Some(n.weight), Some(n.eps), n.plus_one, Some(n.y)),
                 None => (None, None, false, None),
@@ -428,7 +448,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.residual_add_rmsnorm" => {
-            let rm = find_rmsnorm(&nodes[4..], values);
+            let rm = find_rmsnorm(nodes.get(4..)?, values)?;
             let plus_one = matches!(rm.weight, NormWeight::PlusOne(_));
             build(
                 sym,
@@ -444,7 +464,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
         }
         "fused.rmsnorm_residual_add" => {
             let rms = all_rmsnorms(&nodes);
-            let first_eps = rms[0].eps;
+            let first_eps = rms.first()?.eps;
             let (post_eps, post_plus_one) = if let Some(post) = rms.get(1) {
                 (
                     Some(post.eps),
@@ -477,7 +497,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.res_blend" => {
-            let rb = poem_ir::decode_res_blend(&nodes).expect("res_blend");
+            let rb = poem_ir::decode_res_blend(&nodes)?;
             let mut ins = vec![Some(rb.prefix), Some(rb.weight), Some(rb.proj)];
             let block_count = rb.blocks.len() as u32;
             ins.extend(rb.blocks.into_iter().map(Some));
@@ -490,8 +510,8 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.res_blend_rmsnorm" => {
-            let (blen, rb) = poem_ir::decode_res_blend_prefix(&nodes).expect("res_blend prefix");
-            let rm = find_rmsnorm(&nodes[blen..], values);
+            let (blen, rb) = poem_ir::decode_res_blend_prefix(&nodes)?;
+            let rm = find_rmsnorm(nodes.get(blen..)?, values)?;
             let mut ins = vec![
                 Some(rb.prefix),
                 Some(rb.weight),
@@ -517,7 +537,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
         // 2. Elementwise / Activations / Modulate / Hadamard / MoE Bias
         // -----------------------------------------------------------------
         "fused.glu" => {
-            let gm = find_glu(sym, &nodes, values);
+            let gm = find_glu(&nodes, values)?;
             build(
                 sym,
                 alt,
@@ -815,7 +835,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
         }
         "fused.hc_gates_norm" => {
             let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes);
-            let rm = all_rmsnorms(&nodes).pop().expect("hc_gates_norm rmsnorm");
+            let rm = all_rmsnorms(&nodes).pop()?;
             build(
                 sym,
                 alt,
@@ -861,7 +881,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
         }
         "fused.hc_pre" => {
             let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes);
-            let rm = all_rmsnorms(&nodes).pop().expect("hc_pre rmsnorm");
+            let rm = all_rmsnorms(&nodes).pop()?;
             build(
                 sym,
                 alt,
@@ -892,7 +912,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
         }
         "fused.hc_fold_pre" => {
             let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes);
-            let rm = all_rmsnorms(&nodes).pop().expect("hc_fold_pre rmsnorm");
+            let rm = all_rmsnorms(&nodes).pop()?;
             build(
                 sym,
                 alt,
@@ -947,7 +967,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
         }
         "fused.matmul_glu" => {
             let (in_s, sc, quant) = matmul_opt_scales(m.op("packed"));
-            let gm = find_glu(sym, &nodes[1..], values);
+            let gm = find_glu(nodes.get(1..)?, values)?;
             let mut attrs: Vec<BoundAttr> = glu_attrs(gm.act, gm.limit, gm.intermediate).into();
             attrs.push(quant_str(quant));
             build(
@@ -972,7 +992,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             let (in_s, sc, quant) = matmul_opt_scales(m.op("y"));
             let width = match m.op("left") {
                 Operation::Gather(Gather::SplitRows { width, .. }) => *width,
-                other => panic!("expected SplitRows, got {other:?}"),
+                _ => return None,
             };
             build(
                 sym,
@@ -993,7 +1013,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
                 ..
             }) = m.op("routes")
             else {
-                panic!("expected MoeRoute");
+                return None;
             };
             let (score_kind, renormalize, scaling) = match *score {
                 RouteScore::Softmax => ("softmax", false, 1.0),
@@ -1005,7 +1025,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
                     renormalize,
                     scaling,
                 } => ("sqrt_softplus", renormalize, scaling),
-                other => panic!("unexpected RouteScore in matmul_moe_route: {other:?}"),
+                _ => return None,
             };
             build(
                 sym,
@@ -1030,7 +1050,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
         "fused.matmul_swiglu_matmul" => {
             let (gu_in_s, gu_sc, gu_q) = matmul_opt_scales(m.op("packed"));
             let (dn_in_s, dn_sc, dn_q) = matmul_opt_scales(m.op("y"));
-            let gm = find_glu(sym, &nodes[1..], values);
+            let gm = find_glu(nodes.get(1..)?, values)?;
             build(
                 sym,
                 alt,
@@ -1052,7 +1072,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.residual_add_rmsnorm_matmul" => {
-            let rm = find_rmsnorm(&nodes[4..], values);
+            let rm = find_rmsnorm(nodes.get(4..)?, values)?;
             let plus_one = matches!(rm.weight, NormWeight::PlusOne(_));
             let (in_s, sc, quant) = matmul_opt_scales(m.op("z"));
             build(
@@ -1079,9 +1099,9 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.residual_add_rmsnorm_matmul_swiglu_matmul" => {
-            let rm = find_rmsnorm(&nodes[4..], values);
+            let rm = find_rmsnorm(nodes.get(4..)?, values)?;
             let plus_one = matches!(rm.weight, NormWeight::PlusOne(_));
-            let gm = find_glu(sym, &nodes, values);
+            let gm = find_glu(&nodes, values)?;
             let (gu_in_s, gu_sc, gu_q) = matmul_opt_scales(m.op("packed"));
             let (dn_in_s, dn_sc, dn_q) = matmul_opt_scales(m.op("z"));
             build(
@@ -1131,7 +1151,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
                     BoundAttr::None,
                 ]);
             } else {
-                let gm = find_glu(sym, &nodes[1..], values);
+                let gm = find_glu(nodes.get(1..)?, values)?;
                 attrs.extend(glu_attrs(gm.act, gm.limit, gm.intermediate));
             }
             build(
@@ -1166,7 +1186,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
                     false,
                 )
             } else {
-                let gm = find_glu(sym, &nodes[1..], values);
+                let gm = find_glu(nodes.get(1..)?, values)?;
                 (
                     glu_attrs(gm.act, gm.limit, gm.intermediate),
                     gm.weights.is_some(),
@@ -1222,7 +1242,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
         "fused.moe_mega" => {
             let (_, bank_in_s, bank_q, bank_qt) = select_info(m.op("packed"));
             let (_, down_in_s, _, _) = select_info(m.op("routed"));
-            let gm = find_glu(sym, &nodes[1..], values);
+            let gm = find_glu(nodes.get(1..)?, values)?;
             let weights_first = gm.weights.is_some();
             let gated_shared = m.get("gate").is_some();
             build(
@@ -1290,8 +1310,8 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.index_layernorm_rope" => {
-            let (l_len, lm) = poem_ir::decode_layernorm_prefix(&nodes).expect("index_layernorm");
-            let (_head_dim, rope_dim, theta) = find_index_rope_attrs(&nodes[l_len..]);
+            let (l_len, lm) = poem_ir::decode_layernorm_prefix(&nodes)?;
+            let (_head_dim, rope_dim, theta) = find_index_rope_attrs(nodes.get(l_len..)?);
             build(
                 sym,
                 alt,
@@ -1310,11 +1330,11 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.mla_latents" => {
-            let kv_lora_rank = match &nodes[0].op {
+            let kv_lora_rank = match &nodes.first()?.op {
                 Operation::Gather(Gather::SplitRows { width, .. }) => *width,
-                other => panic!("expected SplitRows, got {other:?}"),
+                _ => return None,
             };
-            let rm = find_rmsnorm(&nodes[1..], values);
+            let rm = find_rmsnorm(nodes.get(1..)?, values)?;
             build(
                 sym,
                 alt,
@@ -1324,11 +1344,11 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.mla_latents_rope" => {
-            let kv_lora_rank = match &nodes[0].op {
+            let kv_lora_rank = match &nodes.first()?.op {
                 Operation::Gather(Gather::SplitRows { width, .. }) => *width,
-                other => panic!("expected SplitRows, got {other:?}"),
+                _ => return None,
             };
-            let rm = find_rmsnorm(&nodes[1..], values);
+            let rm = find_rmsnorm(nodes.get(1..)?, values)?;
             let span = match m.op("k_pe") {
                 Operation::Elemwise(Elemwise::Rope {
                     turn: Turn::Partial { span, .. },
@@ -1513,7 +1533,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.norm_rope" => {
-            let rm = find_rmsnorm(&nodes, values);
+            let rm = find_rmsnorm(&nodes, values)?;
             let rotated = if form == "first" { "first" } else { "last" };
             let mut attrs = if form == "first" {
                 vec![
@@ -1527,7 +1547,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
                     BoundAttr::Bool(false),
                 ]
             } else {
-                let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("q_out"));
+                let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("q_out"))?;
                 let mut v = vec![
                     BoundAttr::Str(rotated.into()),
                     BoundAttr::U32(hd),
@@ -1568,7 +1588,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             let rms = all_rmsnorms(&nodes);
             let q_eps = rms.first().map_or(1e-6, |r| r.eps);
             let kv_eps = rms.get(1).map_or(q_eps, |r| r.eps);
-            let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("q_out"));
+            let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("q_out"))?;
             let mut attrs = vec![
                 BoundAttr::U32(hd),
                 BoundAttr::U32(rot),
@@ -1596,8 +1616,8 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.norm_rope_last_append" => {
-            let rm = find_rmsnorm(&nodes, values);
-            let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("y"));
+            let rm = find_rmsnorm(&nodes, values)?;
+            let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("y"))?;
             let mut attrs = vec![
                 BoundAttr::U32(hd),
                 BoundAttr::U32(rot),
@@ -1623,7 +1643,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.index_topk_rope" => {
-            let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("q_rot"));
+            let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("q_rot"))?;
             let score_kind = match m.op("selection") {
                 Operation::Attn(Attn::IndexTopk { score, .. }) => match score {
                     IndexScore::Pooled => "pooled",
@@ -1658,8 +1678,8 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
         "fused.pool_compress" => {
-            let rm = find_rmsnorm(&nodes, values);
-            let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("rotated"));
+            let rm = find_rmsnorm(&nodes, values)?;
+            let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("rotated"))?;
             let mut attrs = vec![
                 BoundAttr::U32(hd),
                 BoundAttr::U32(m.u32("ratio")),
@@ -1700,7 +1720,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             let rotated = m.get("o_rot").is_some();
             let out = m.get("o_rot").unwrap_or_else(|| m.value("o_out"));
             let (rotary, theta, interleaved, inverse, yarn) = if rotated {
-                let (_, r, th, il, inv, y) = rope_last_attrs(m.op("o_rot"));
+                let (_, r, th, il, inv, y) = rope_last_attrs(m.op("o_rot"))?;
                 (Some(r), Some(th), il, inv, y)
             } else {
                 (None, None, false, false, None)
@@ -1745,7 +1765,7 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
         "fused.gdn_step" => {
             let qkv_width = match m.op("qkv") {
                 Operation::Gather(Gather::SplitRows { width, .. }) => *width,
-                other => panic!("expected SplitRows in gdn_step, got {other:?}"),
+                _ => return None,
             };
             let (conv_width, dilation) = match m.op("conv") {
                 Operation::Ssm(Ssm::CausalConv1d {
@@ -1780,6 +1800,9 @@ pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) ->
             )
         }
 
-        _ => return None,
+        _ => {
+            *unknown = true;
+            return None;
+        }
     })
 }

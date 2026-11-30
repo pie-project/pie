@@ -324,7 +324,24 @@ impl Windows {
         let mut axes: Vec<poem_ir::RowAxis> = Vec::with_capacity(compiled.template().len());
         let mut eager_only: Vec<bool> = Vec::with_capacity(compiled.template().len());
         let mut step_regime: Vec<Option<bool>> = Vec::with_capacity(compiled.template().len());
-        let has_single_token = trace.facts.holds(u64::MAX, poem_ir::Builtin::SingleToken);
+        let scalar_one_bit = trace
+            .facts
+            .scalar_axes
+            .iter()
+            .find(|a| {
+                a.field == poem_ir::ScalarField::LaneTokens
+                    && a.cutpoints.first().copied() == Some(1)
+            })
+            .and_then(|_| {
+                trace.facts.table.iter().position(|f| {
+                    *f == poem_ir::Fact::ScalarInterval {
+                        field: poem_ir::ScalarField::LaneTokens,
+                        index: 0,
+                    }
+                })
+            });
+        let has_single_token =
+            trace.facts.holds(u64::MAX, poem_ir::Builtin::SingleToken) || scalar_one_bit.is_some();
         let mut spans: Vec<MaskSpan> = Vec::new();
         let segment_cap = fallback::max_runs(compiled);
 
@@ -337,7 +354,9 @@ impl Windows {
                 let mut any_multi = false;
                 for class in region.mask.iter() {
                     if let Some(c) = compiled.classes.classes.get(class) {
-                        if trace.facts.holds(c.word(), poem_ir::Builtin::SingleToken) {
+                        let is_step = trace.facts.holds(c.word(), poem_ir::Builtin::SingleToken)
+                            || scalar_one_bit.is_some_and(|bit| c.word() & (1u64 << bit) != 0);
+                        if is_step {
                             any_step = true;
                         } else {
                             any_multi = true;

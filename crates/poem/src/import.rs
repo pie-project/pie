@@ -302,6 +302,28 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Returns `true` when `src` holds a pre-plane-rename counterpart for `missing`
+/// (e.g. `layers.0.attn_norm` instead of `layers.0.attn_norm.w`), indicating
+/// an artifact imported with an older package layout.
+#[must_use]
+pub fn is_older_layout_plane(src: &ztensor::Source, missing: &str) -> bool {
+    if let Some((stem, leaf)) = missing.rsplit_once('.')
+        && matches!(leaf, "w" | "b")
+        && src.get(stem).is_some()
+    {
+        return true;
+    }
+    const OLD_PLANES: &[&str] = &[
+        "layers.0.attn_norm",
+        "layers.0.mixer_norm",
+        "layers.0.ffn_norm",
+        "layers.0.mlp_norm",
+        "final_norm",
+        "norm",
+    ];
+    OLD_PLANES.iter().any(|old| src.get(old).is_some())
+}
+
 pub fn own_contract(
     src: &ztensor::Source,
     params: &[crate::Param],

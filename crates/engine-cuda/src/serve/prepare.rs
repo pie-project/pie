@@ -716,24 +716,71 @@ impl Shell {
         }
 
         super::btrace::mark("ports");
+        let stamp_word = |mut word: u64, rows: u32| -> u64 {
+            if arming {
+                return word;
+            }
+            if let Some(bit) = self.desugared_single_token
+                && rows == 1
+            {
+                word |= 1u64 << bit;
+            }
+            if self.desugared_lane_tokens
+                && let Some(axis) = self
+                    .trace
+                    .facts
+                    .scalar_axes
+                    .iter()
+                    .find(|a| a.field == poem_ir::ScalarField::LaneTokens)
+            {
+                let mut mask = 0u64;
+                for (bit, fact) in self.trace.facts.table.iter().enumerate() {
+                    if matches!(
+                        fact,
+                        poem_ir::Fact::ScalarInterval {
+                            field: poem_ir::ScalarField::LaneTokens,
+                            ..
+                        }
+                    ) {
+                        mask |= 1u64 << bit;
+                    }
+                }
+                if mask != 0 && (word & mask) == 0 {
+                    let want = axis.interval_of(rows);
+                    if let Some(bit) = self.trace.facts.table.iter().position(|fact| {
+                        *fact
+                            == poem_ir::Fact::ScalarInterval {
+                                field: poem_ir::ScalarField::LaneTokens,
+                                index: want,
+                            }
+                    }) {
+                        word |= 1u64 << bit;
+                    }
+                }
+            }
+            word
+        };
         let submitted: Vec<FireLane> = lanes
             .iter()
             .zip(&lane_rows)
             .enumerate()
-            .map(|(at, (seated, &rows))| match (media_of[at], clips_of[at]) {
-                (None, None) => FireLane::new(seated.lane.word, rows),
-                (Some(shot), _) => FireLane::with_images(
-                    seated.lane.word,
-                    rows,
-                    shot.rows.len() as u32,
-                    shot.rows.iter().sum(),
-                ),
-                (None, Some(clips)) => FireLane::with_clips(
-                    seated.lane.word,
-                    rows,
-                    clips.clips.len() as u32,
-                    u32::try_from(clips.voxels()).unwrap_or(u32::MAX),
-                ),
+            .map(|(at, (seated, &rows))| {
+                let word = stamp_word(seated.lane.word, rows);
+                match (media_of[at], clips_of[at]) {
+                    (None, None) => FireLane::new(word, rows),
+                    (Some(shot), _) => FireLane::with_images(
+                        word,
+                        rows,
+                        shot.rows.len() as u32,
+                        shot.rows.iter().sum(),
+                    ),
+                    (None, Some(clips)) => FireLane::with_clips(
+                        word,
+                        rows,
+                        clips.clips.len() as u32,
+                        u32::try_from(clips.voxels()).unwrap_or(u32::MAX),
+                    ),
+                }
             })
             .collect();
         // A buffering step with a prompt's rows composes at its stated rung,
@@ -1330,7 +1377,7 @@ impl Shell {
             if masking.is_some() && !runs_masked_arm && !reads_group_mask {
                 return Err(Fault::MaskUnread {
                     lane: row.source,
-                    word: lane.word,
+                    word: row.word,
                 });
             }
             // Whether the lane tells its rows apart by a mask of its own,
@@ -1537,11 +1584,11 @@ impl Shell {
                 && !self
                     .compiled
                     .classes
-                    .correction_reaches(&self.corrected, lane.word);
+                    .correction_reaches(&self.corrected, row.word);
             if seated.adapter.is_some() != runs_correction && !unreachable {
                 return Err(Fault::AdapterWord {
                     lane: row.source,
-                    word: lane.word,
+                    word: row.word,
                     runs_correction,
                 });
             }

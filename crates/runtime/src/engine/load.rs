@@ -322,8 +322,29 @@ pub fn verify_artifact(artifact: &Path, platform: Platform) -> Result<String> {
     let (name, tp, trace) = packaged(artifact, &Overrides::default(), platform)?;
     let source = open_source(artifact)?;
     let metadata = checkpoint_metadata(artifact)?;
-    let contract = poem::import::own_contract(&source, &trace.params, tp, platform)
-        .map_err(|why| anyhow!("{artifact:?} does not hold every plane of `{name}`: {why}"))?;
+    let contract =
+        poem::import::own_contract(&source, &trace.params, tp, platform).map_err(|why| {
+            if let poem::import::Error::Missing(ref missing) = why {
+                let stale_digest = checkpoint::file::serve::stamp_of(artifact)
+                    .ok()
+                    .flatten()
+                    .and_then(|stamp| {
+                        let pkg = catalog().package(&stamp.package)?;
+                        Some(
+                            !stamp.package_digest.is_empty()
+                                && stamp.package_digest != pkg.digest(),
+                        )
+                    })
+                    .unwrap_or(false);
+                if stale_digest || poem::import::is_older_layout_plane(&source, missing) {
+                    return anyhow!(
+                        "this package was imported with an older layout; re-import with \
+                         `pie model import --force {name}` ({artifact:?} misses `{missing}`)"
+                    );
+                }
+            }
+            anyhow!("{artifact:?} does not hold every plane of `{name}`: {why}")
+        })?;
     let target = checkpoint::plan::StorageTarget::for_backend(backend_of(platform), 0, 1);
     checkpoint::plan::compile(&metadata, &contract, target)
         .map_err(|why| anyhow!("{artifact:?} does not land as `{name}`: {why}"))?;

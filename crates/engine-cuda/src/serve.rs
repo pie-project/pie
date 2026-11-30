@@ -153,6 +153,15 @@ pub struct Shell {
     feeds: crate::exports::Feeds,
     corrected: poem_ir::ClassSet,
     decoding: poem_ir::ClassSet,
+    /// Bit of `Builtin::SingleToken` added during `Shell::load` by
+    /// `desugar_with_defaults` (absent from the caller's pre-desugared
+    /// `trace.facts`), so direct callers passing words built before `load`
+    /// still classify 1-token lanes as decode.
+    desugared_single_token: Option<u8>,
+    /// Whether `desugar_with_defaults` registered a `ScalarField::LaneTokens`
+    /// axis during `Shell::load` (absent from the caller's pre-desugared
+    /// `trace.facts`).
+    desugared_lane_tokens: bool,
     tiers: record::Tiers,
     landing: Vec<Vec<poem_ir::Request>>,
     armed: Option<Armed>,

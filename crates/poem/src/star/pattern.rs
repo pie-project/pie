@@ -446,7 +446,11 @@ fn call_info_methods(builder: &mut MethodsBuilder) {
     fn has(this: &CallInfoValue, #[starlark(require = pos)] slot: &str) -> anyhow::Result<bool> {
         Ok(this.0.cols.contains_key(slot)
             || this.0.dtypes.contains_key(slot)
-            || this.0.attrs.contains_key(slot))
+            || this
+                .0
+                .attrs
+                .get(slot)
+                .is_some_and(|a| !matches!(a, BoundAttr::None)))
     }
     fn attr<'v>(
         this: &CallInfoValue,
@@ -461,7 +465,10 @@ fn call_info_methods(builder: &mut MethodsBuilder) {
                 BoundAttr::I32(i) => heap.alloc(*i),
                 BoundAttr::F32(f) => heap.alloc(f64::from(*f)),
                 BoundAttr::Str(s) => heap.alloc(s.as_str()),
-                BoundAttr::None => Star::new_none(),
+                BoundAttr::None => match default {
+                    NoneOr::Other(v) => v,
+                    NoneOr::None => Star::new_none(),
+                },
             });
         }
         match default {
@@ -2272,5 +2279,55 @@ kernel(
                 (2, ConstantValue::Bool(true)),
             ]
         );
+    }
+
+    #[test]
+    fn call_attr_bound_none_falls_back_to_default() {
+        let manifest = r#"
+def _cfg(call, dev):
+    hd = call.attr("head_dim", 128)
+    qk = call.attr("qk", hd)
+    kv_heads = call.attr("kv_heads", 0)
+    absent = call.attr("qk")
+    if qk <= 0 or kv_heads < 0 or absent != None or call.has("qk"):
+        return None
+    return launch(
+        source = "test.hip",
+        entry = "test_entry",
+        grid = [call.bucket_rows, qk, 1],
+        block = [64, 1, 1],
+        args = [OUT("y")],
+    )
+
+kernel(
+    "fused.test_attr_default",
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _cfg)],
+)
+"#;
+        let specs = eval_optim_source("rocm/test.poem", manifest).expect("eval");
+        let KernelImpl::PoemConfigure(cfg) = &specs[0].impl_ else {
+            panic!("expected PoemConfigure");
+        };
+        let mut call = CallSnapshot {
+            symbol: "fused.test_attr_default".into(),
+            bucket_rows: 1,
+            ..Default::default()
+        };
+        call.dtypes.insert("x".into(), Dtype::Bf16);
+        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        // Explicitly present with BoundAttr::None — must return caller default, not NoneType.
+        call.attrs.insert("qk".into(), BoundAttr::None);
+        call.attrs.insert("kv_heads".into(), BoundAttr::None);
+        let dev = DevSnapshot {
+            target: "rocm".into(),
+            ..Default::default()
+        };
+        let plan = eval_configure_variants(cfg, &call, &dev)
+            .expect("BoundAttr::None must not error when compared against int")
+            .expect("variant must match with default");
+        let PassOp::Launch(pass) = &plan.passes[0] else {
+            panic!("expected launch pass");
+        };
+        assert_eq!(pass.grid, [1, 128, 1]);
     }
 }

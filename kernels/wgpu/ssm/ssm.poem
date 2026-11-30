@@ -1,17 +1,19 @@
 # WebGPU WGSL SSM Kernel Manifest (`kernels/wgpu/ssm/ssm.poem`).
+# Enforces <= 8 storage buffers and <= 16 KB workgroup shared memory.
 
 def _wgpu_gdn_gates(call, dev):
-    if dev.max_storage_buffers < 5:
+    if dev.max_storage_buffers < 4:
         return None
-    v_heads = call.cols("ba") // 2
-    if v_heads <= 0:
+    total = call.cols("ba")
+    if total <= 0 or total % 2 != 0:
         return None
+    v_heads = total // 2
     return launch(
         source = "../../include/slang_common/ssm/gdn_prep.slang",
         entry = "ssm_gdn_prep_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [64 if v_heads <= 64 else 128, 1, 1],
-        args = [IN("ba"), IN("dt_bias", offset = False), IN("a_log", offset = False), OUT("gates"), WINDOW, v_heads],
+        grid = [(v_heads + 255) // 256, call.bucket_rows, 1],
+        block = [256, 1, 1],
+        args = [IN("ba"), IN("a_log", offset = False), IN("dt_bias", offset = False), OUT("gates"), v_heads, WINDOW],
     )
 
 kernel(
@@ -21,6 +23,5 @@ kernel(
     unconditional = True,
     variants = [
         variant(when = {"ba.dtype": dtype.bf16}, configure = _wgpu_gdn_gates),
-        variant(when = {"ba.dtype": dtype.f32}, configure = _wgpu_gdn_gates),
     ],
 )

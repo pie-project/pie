@@ -526,37 +526,48 @@ mod tests {
         let dev = metal_dev_snapshot();
 
         let mut call = CallSnapshot {
-            symbol: "attn.paged".into(),
+            symbol: "fused.rmsnorm".into(),
             bucket_rows: 16,
             ..Default::default()
         };
-        call.dtypes.insert("q".into(), Dtype::Bf16);
-        call.cols.insert("q".into(), 128);
-        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
-        call.attrs.insert("q_heads".into(), BoundAttr::U32(8));
-        call.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
+        call.dtypes.insert("x".into(), Dtype::Bf16);
+        call.dtypes.insert("weight".into(), Dtype::Bf16);
+        call.cols.insert("x".into(), 128);
+        call.cols.insert("weight".into(), 128);
+        call.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
 
-        let attn_spec = packs
+        let rms_spec = packs
             .specs
             .iter()
-            .find(|s| s.symbol == "attn.paged")
-            .expect("metal attn.paged spec");
-        let KernelImpl::PoemConfigure(cfg) = &attn_spec.impl_ else {
-            panic!("metal attn.paged must be PoemConfigure");
+            .find(|s| s.symbol == "fused.rmsnorm")
+            .expect("metal fused.rmsnorm spec");
+        let KernelImpl::PoemConfigure(cfg) = &rms_spec.impl_ else {
+            panic!("metal fused.rmsnorm must be PoemConfigure");
         };
         let plan = eval_configure_variants(cfg, &call, &dev)
-            .expect("eval metal attn.paged")
-            .expect("metal attn.paged must match");
+            .expect("eval metal fused.rmsnorm")
+            .expect("metal fused.rmsnorm must match");
         assert!(!plan.passes.is_empty());
         let PassOp::Launch(first) = &plan.passes[0] else {
             panic!("expected launch pass");
         };
+        assert_eq!(first.args.len(), 8);
         let fire = launch_pass_to_metal_fire(first);
         assert!(!fire.file.is_empty() && !fire.entrypoint.is_empty());
         assert!(fire.lanes[0] > 0 && fire.group[0] > 0);
-        assert!(fire.threadgroup_bytes > 0);
+
+        // Also verify `launch_pass_to_metal_fire` preserves `threadgroup_mem` and `constants`.
+        let mut custom = first.clone();
+        custom.threadgroup_mem = vec![16384, 512];
+        custom.constants = vec![
+            (0, poem_ir::ConstantValue::U32(128)),
+            (1, poem_ir::ConstantValue::U32(4)),
+            (2, poem_ir::ConstantValue::Bool(true)),
+        ];
+        let custom_fire = launch_pass_to_metal_fire(&custom);
+        assert_eq!(custom_fire.threadgroup_bytes, 16384 + 512);
         assert_eq!(
-            fire.function_constants,
+            custom_fire.function_constants,
             &[
                 (0, crate::kernels_metal::encode::FunctionConst::U32(128)),
                 (1, crate::kernels_metal::encode::FunctionConst::U32(4)),

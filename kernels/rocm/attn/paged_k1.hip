@@ -5,6 +5,7 @@
 
 #include "include/pie_layout.h"
 #include "prim/device.hip"
+#include "attn/paged.hip"
 
 namespace pie::attn {
 
@@ -358,4 +359,411 @@ extern "C" __global__ void pie_paged_merge_bf16(
         }
         orow[d] = pie::from_f32<pie::bf16>(acc);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tier-1 MFMA Decode (`paged_decode_mfma_body` + `merge_partials_body`) and
+// MFMA Prefill (`paged_prefill_body` / `paged_prefill_wide_body`) entries
+// backed by `kernels/rocm/attn/paged.hip` for `kernels/rocm/attn/attn.poem`.
+// ---------------------------------------------------------------------------
+
+namespace pie::attn {
+
+struct MfmaDecodeHeader {
+    i32 kv_chunk_size;
+    i32 partition;
+    u32 live_rows;
+    u32 row_offset;
+};
+
+struct MfmaPrefillHeader {
+    i32 kv_chunk_size;
+    i32 partition;
+    i32 block_live;
+    u32 _pad;
+};
+
+static_assert(sizeof(MfmaDecodeHeader) == 16u, "MfmaDecodeHeader size");
+static_assert(sizeof(MfmaPrefillHeader) == 16u, "MfmaPrefillHeader size");
+
+template <int D, int G, bool HND, int WAVES, bool PVM, bool MASK>
+__global__ __launch_bounds__(64 * WAVES) void pie_paged_decode_mfma(
+    const bf16* __restrict__ q,
+    const bf16* __restrict__ k_pages,
+    const bf16* __restrict__ v_pages,
+    const pie::PieSeqKvMeta* __restrict__ meta,
+    const void* __restrict__ step_plan_slab,
+    float* __restrict__ scratch,
+    bf16* __restrict__ out,
+    u32 padded_batch,
+    u32 max_lanes,
+    u32 qh,
+    u32 kvh,
+    u32 window_len,
+    u64 k_stride,
+    float sm_scale
+) {
+    const auto* hdr = reinterpret_cast<const MfmaDecodeHeader*>(step_plan_slab);
+    const i32* req_idx = reinterpret_cast<const i32*>(hdr + 1);
+    const i32* kv_tile = req_idx + padded_batch;
+    const i32* o_indptr = kv_tile + padded_batch;
+    const u8* valid = reinterpret_cast<const u8*>(o_indptr + (max_lanes + 1u));
+
+    Paged p{};
+    p.q = q;
+    p.k = k_pages;
+    p.v = v_pages;
+    p.page_indices = reinterpret_cast<const i32*>(meta->kv_page_indices);
+    p.page_indptr = reinterpret_cast<const i32*>(meta->kv_page_indptr);
+    p.last_page_len = reinterpret_cast<const i32*>(meta->kv_last_page_lens);
+    p.q_indptr = reinterpret_cast<const i32*>(meta->qo_indptr);
+    p.o_indptr = o_indptr;
+    p.request_indices = req_idx;
+    p.kv_tile_indices = kv_tile;
+    p.kv_chunk_size = &hdr->kv_chunk_size;
+    p.block_valid = valid;
+    p.block_live = nullptr;
+    const i32 partition = hdr->partition;
+    const long long parts_elems = static_cast<long long>(padded_batch) * static_cast<long long>(qh) * D;
+    p.o = partition ? static_cast<void*>(scratch) : static_cast<void*>(out);
+    p.lse = partition ? (scratch + parts_elems) : nullptr;
+    p.num_qo_heads = static_cast<i32>(qh);
+    p.num_kv_heads = static_cast<i32>(kvh);
+    p.page_size = static_cast<i32>(meta->page_size > 0u ? meta->page_size : 1u);
+    p.q_stride_n = static_cast<i32>(qh * static_cast<u32>(D));
+    p.q_stride_h = D;
+    p.window_left = window_len > 0u ? static_cast<i32>(window_len) - 1 : -1;
+    const float eff_scale = sm_scale > 0.f ? sm_scale : rsqrtf(static_cast<float>(D));
+    p.scale_log2 = eff_scale * 1.4426950408889634f;
+    p.partition = partition;
+    p.stride_page = k_stride > 0u
+        ? static_cast<i64>(k_stride)
+        : static_cast<i64>(p.page_size) * static_cast<i64>(kvh) * D;
+
+    DecodeMask dm{};
+    if constexpr (MASK) {
+        dm.bits = reinterpret_cast<const u8*>(meta->mask_bits);
+        dm.indptr = reinterpret_cast<const i64*>(meta->mask_indptr);
+        dm.origin = reinterpret_cast<const u32*>(meta->mask_origin);
+    }
+    paged_decode_mfma_body<D, G, HND, WAVES, true, PVM, false, MASK>(p, dm);
+}
+
+template <int D>
+__global__ __launch_bounds__(256) void pie_paged_merge_partials(
+    const void* __restrict__ step_plan_slab,
+    const float* __restrict__ scratch,
+    bf16* __restrict__ out,
+    const pie::PieWindow* __restrict__ win,
+    u32 padded_batch,
+    u32 max_lanes,
+    u32 max_rows,
+    u32 qh
+) {
+    (void)max_lanes;
+    const auto* hdr = reinterpret_cast<const MfmaDecodeHeader*>(step_plan_slab);
+    if (hdr->partition == 0) return;
+    const i32* o_indptr = reinterpret_cast<const i32*>(hdr + 1) + 2u * padded_batch;
+    const float* parts = scratch;
+    const float* part_lse = scratch + static_cast<long long>(padded_batch) * static_cast<long long>(qh) * D;
+    const u32* win_u32 = (win != nullptr)
+        ? reinterpret_cast<const u32*>(win)
+        : &hdr->live_rows;
+    merge_partials_body<D>(
+        parts,
+        part_lse,
+        o_indptr,
+        out,
+        nullptr,
+        static_cast<int>(max_rows),
+        &hdr->live_rows,
+        static_cast<int>(qh),
+        win_u32
+    );
+}
+
+template <int D, bool HND, bool CAUSAL, bool MASK>
+__global__ __launch_bounds__(512) void pie_paged_prefill_mfma(
+    const bf16* __restrict__ q,
+    const bf16* __restrict__ k_pages,
+    const bf16* __restrict__ v_pages,
+    const pie::PieSeqKvMeta* __restrict__ meta,
+    const void* __restrict__ step_plan_slab,
+    bf16* __restrict__ out,
+    u32 max_work_items,
+    u32 qh,
+    u32 kvh,
+    u32 window_len,
+    u64 k_stride,
+    float sm_scale
+) {
+    const auto* hdr = reinterpret_cast<const MfmaPrefillHeader*>(step_plan_slab);
+    const i32* req_idx = reinterpret_cast<const i32*>(hdr + 1);
+    const i32* qo_tile = req_idx + max_work_items;
+    const i32* kv_tile = qo_tile + max_work_items;
+    const u8* valid = reinterpret_cast<const u8*>(kv_tile + max_work_items);
+
+    Paged p{};
+    p.q = q;
+    p.k = k_pages;
+    p.v = v_pages;
+    p.page_indices = reinterpret_cast<const i32*>(meta->kv_page_indices);
+    p.page_indptr = reinterpret_cast<const i32*>(meta->kv_page_indptr);
+    p.last_page_len = reinterpret_cast<const i32*>(meta->kv_last_page_lens);
+    p.q_indptr = reinterpret_cast<const i32*>(meta->qo_indptr);
+    p.o_indptr = p.q_indptr;
+    p.request_indices = req_idx;
+    p.qo_tile_indices = qo_tile;
+    p.kv_tile_indices = kv_tile;
+    p.kv_chunk_size = &hdr->kv_chunk_size;
+    p.block_valid = valid;
+    p.block_live = &hdr->block_live;
+    p.o = static_cast<void*>(out);
+    p.lse = nullptr;
+    p.num_qo_heads = static_cast<i32>(qh);
+    p.num_kv_heads = static_cast<i32>(kvh);
+    p.page_size = static_cast<i32>(meta->page_size > 0u ? meta->page_size : 1u);
+    p.q_stride_n = static_cast<i32>(qh * static_cast<u32>(D));
+    p.q_stride_h = D;
+    p.window_left = window_len > 0u ? static_cast<i32>(window_len) - 1 : -1;
+    const float eff_scale = sm_scale > 0.f ? sm_scale : rsqrtf(static_cast<float>(D));
+    p.scale_log2 = eff_scale * 1.4426950408889634f;
+    p.partition = 0;
+    p.stride_page = k_stride > 0u
+        ? static_cast<i64>(k_stride)
+        : static_cast<i64>(p.page_size) * static_cast<i64>(kvh) * D;
+
+    PrefillMask pm{};
+    if constexpr (MASK) {
+        pm.bits = reinterpret_cast<const u8*>(meta->mask_bits);
+        pm.indptr = reinterpret_cast<const i64*>(meta->mask_indptr);
+        pm.origin = reinterpret_cast<const u32*>(meta->mask_origin);
+    }
+    paged_prefill_body<D, HND, CAUSAL, false, MASK, false>(p, PrefillSel{}, pm);
+}
+
+template <int D, bool HND, bool CAUSAL, bool MASK>
+__global__ __launch_bounds__(512) void pie_paged_prefill_wide_mfma(
+    const bf16* __restrict__ q,
+    const bf16* __restrict__ k_pages,
+    const bf16* __restrict__ v_pages,
+    const pie::PieSeqKvMeta* __restrict__ meta,
+    const void* __restrict__ step_plan_slab,
+    bf16* __restrict__ out,
+    u32 max_work_items,
+    u32 qh,
+    u32 kvh,
+    u32 window_len,
+    u64 k_stride,
+    float sm_scale
+) {
+    const auto* hdr = reinterpret_cast<const MfmaPrefillHeader*>(step_plan_slab);
+    const i32* req_idx = reinterpret_cast<const i32*>(hdr + 1);
+    const i32* qo_tile = req_idx + max_work_items;
+    const i32* kv_tile = qo_tile + max_work_items;
+    const u8* valid = reinterpret_cast<const u8*>(kv_tile + max_work_items);
+
+    Paged p{};
+    p.q = q;
+    p.k = k_pages;
+    p.v = v_pages;
+    p.page_indices = reinterpret_cast<const i32*>(meta->kv_page_indices);
+    p.page_indptr = reinterpret_cast<const i32*>(meta->kv_page_indptr);
+    p.last_page_len = reinterpret_cast<const i32*>(meta->kv_last_page_lens);
+    p.q_indptr = reinterpret_cast<const i32*>(meta->qo_indptr);
+    p.o_indptr = p.q_indptr;
+    p.request_indices = req_idx;
+    p.qo_tile_indices = qo_tile;
+    p.kv_tile_indices = kv_tile;
+    p.kv_chunk_size = &hdr->kv_chunk_size;
+    p.block_valid = valid;
+    p.block_live = &hdr->block_live;
+    p.o = static_cast<void*>(out);
+    p.lse = nullptr;
+    p.num_qo_heads = static_cast<i32>(qh);
+    p.num_kv_heads = static_cast<i32>(kvh);
+    p.page_size = static_cast<i32>(meta->page_size > 0u ? meta->page_size : 1u);
+    p.q_stride_n = static_cast<i32>(qh * static_cast<u32>(D));
+    p.q_stride_h = D;
+    p.window_left = window_len > 0u ? static_cast<i32>(window_len) - 1 : -1;
+    const float eff_scale = sm_scale > 0.f ? sm_scale : rsqrtf(static_cast<float>(D));
+    p.scale_log2 = eff_scale * 1.4426950408889634f;
+    p.partition = 0;
+    p.stride_page = k_stride > 0u
+        ? static_cast<i64>(k_stride)
+        : static_cast<i64>(p.page_size) * static_cast<i64>(kvh) * D;
+
+    PrefillMask pm{};
+    if constexpr (MASK) {
+        pm.bits = reinterpret_cast<const u8*>(meta->mask_bits);
+        pm.indptr = reinterpret_cast<const i64*>(meta->mask_indptr);
+        pm.origin = reinterpret_cast<const u32*>(meta->mask_origin);
+    }
+    paged_prefill_wide_body<D, HND, CAUSAL, MASK, false>(p, pm);
+}
+
+}  // namespace pie::attn
+
+extern "C" __global__ void pie_paged_mfma_decode_prepare(
+    const pie::PieSeqKvMeta* __restrict__ meta,
+    void* __restrict__ step_plan_slab,
+    const pie::PieWindow* __restrict__ win,
+    uint32_t padded_batch,
+    uint32_t max_lanes,
+    uint32_t window_len,
+    uint32_t max_splits_cap
+) {
+    (void)window_len;
+    __shared__ uint32_t s_max_pages;
+    __shared__ uint32_t s_reduce[256];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane_off = (win != nullptr) ? win->lane_offset : 0u;
+    uint32_t num_seqs = (win != nullptr) ? win->lanes : meta->num_seqs;
+    if (num_seqs > max_lanes) num_seqs = max_lanes;
+    const uint32_t* qo_indptr = reinterpret_cast<const uint32_t*>(meta->qo_indptr);
+    const uint32_t* kv_page_indptr = reinterpret_cast<const uint32_t*>(meta->kv_page_indptr);
+    const uint32_t row_off = (win != nullptr)
+        ? win->row_offset
+        : ((num_seqs > 0u) ? qo_indptr[lane_off] : 0u);
+    const uint32_t page_size = (meta->page_size > 0u) ? meta->page_size : 1u;
+
+    auto* hdr = reinterpret_cast<pie::attn::MfmaDecodeHeader*>(step_plan_slab);
+    int32_t* req_idx = reinterpret_cast<int32_t*>(hdr + 1);
+    int32_t* kv_tile = req_idx + padded_batch;
+    int32_t* o_indptr = kv_tile + padded_batch;
+    uint8_t* valid = reinterpret_cast<uint8_t*>(o_indptr + (max_lanes + 1u));
+
+    if (num_seqs == 0u) {
+        for (uint32_t bx = tid; bx < padded_batch; bx += blockDim.x) {
+            req_idx[bx] = static_cast<int32_t>(lane_off);
+            kv_tile[bx] = 0;
+            valid[bx] = 0u;
+        }
+        if (tid == 0u) {
+            hdr->kv_chunk_size = static_cast<int32_t>(page_size);
+            hdr->partition = 0;
+            hdr->live_rows = 0u;
+            hdr->row_offset = row_off;
+            o_indptr[0] = 0;
+        }
+        return;
+    }
+
+    uint32_t local_max_p = 1u;
+    for (uint32_t s = tid; s < num_seqs; s += blockDim.x) {
+        const uint32_t lane = lane_off + s;
+        const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
+        const uint32_t eff = (p_cnt > 0u) ? p_cnt : 1u;
+        if (eff > local_max_p) local_max_p = eff;
+    }
+    s_reduce[tid] = local_max_p;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
+        if (tid < stride && s_reduce[tid + stride] > s_reduce[tid]) {
+            s_reduce[tid] = s_reduce[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) s_max_pages = s_reduce[0];
+    __syncthreads();
+
+    const uint32_t cap = (max_splits_cap == 0u) ? 1u : max_splits_cap;
+    const uint32_t floor_pages = (256u >= page_size) ? (256u / page_size) : 1u;
+    const uint32_t min_for_splits = (s_max_pages + cap - 1u) / cap;
+    uint32_t lo = (floor_pages > min_for_splits) ? floor_pages : min_for_splits;
+    if (num_seqs >= padded_batch) lo = s_max_pages;
+    uint32_t hi = (s_max_pages > lo) ? s_max_pages : lo;
+    for (int iter = 0; iter < 24 && lo < hi; ++iter) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        uint32_t local_sum = 0u;
+        for (uint32_t s = tid; s < num_seqs; s += blockDim.x) {
+            const uint32_t lane = lane_off + s;
+            const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
+            const uint32_t eff = (p_cnt > 0u) ? p_cnt : 1u;
+            local_sum += (eff + mid - 1u) / mid;
+        }
+        s_reduce[tid] = local_sum;
+        __syncthreads();
+        for (uint32_t stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
+            if (tid < stride) s_reduce[tid] += s_reduce[tid + stride];
+            __syncthreads();
+        }
+        if (s_reduce[0] <= padded_batch) hi = mid;
+        else lo = mid + 1u;
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        uint32_t cursor = 0u;
+        o_indptr[0] = 0;
+        for (uint32_t s = 0u; s < num_seqs; ++s) {
+            const uint32_t lane = lane_off + s;
+            const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
+            const uint32_t eff = (p_cnt > 0u) ? p_cnt : 1u;
+            uint32_t chunks = (eff + lo - 1u) / lo;
+            if (chunks == 0u) chunks = 1u;
+            for (uint32_t c = 0u; c < chunks && cursor < padded_batch; ++c) {
+                req_idx[cursor] = static_cast<int32_t>(lane);
+                kv_tile[cursor] = static_cast<int32_t>(c);
+                valid[cursor] = 1u;
+                ++cursor;
+            }
+            o_indptr[s + 1u] = static_cast<int32_t>(cursor);
+        }
+        for (uint32_t bx = cursor; bx < padded_batch; ++bx) {
+            req_idx[bx] = static_cast<int32_t>(lane_off);
+            kv_tile[bx] = 0;
+            valid[bx] = 0u;
+        }
+        hdr->kv_chunk_size = static_cast<int32_t>(lo * page_size);
+        hdr->partition = (cursor > num_seqs) ? 1 : 0;
+        hdr->live_rows = num_seqs;
+        hdr->row_offset = row_off;
+    }
+}
+
+extern "C" __global__ void pie_paged_mfma_prefill_prepare(
+    const pie::PieSeqKvMeta* __restrict__ meta,
+    void* __restrict__ step_plan_slab,
+    const pie::PieWindow* __restrict__ win,
+    uint32_t max_work_items,
+    uint32_t group_size,
+    uint32_t window_len
+) {
+    (void)window_len;
+    if (threadIdx.x != 0u) return;
+    const uint32_t lane_off = (win != nullptr) ? win->lane_offset : 0u;
+    const uint32_t num_seqs = (win != nullptr) ? win->lanes : meta->num_seqs;
+    const uint32_t* qo_indptr = reinterpret_cast<const uint32_t*>(meta->qo_indptr);
+
+    auto* hdr = reinterpret_cast<pie::attn::MfmaPrefillHeader*>(step_plan_slab);
+    int32_t* req_idx = reinterpret_cast<int32_t*>(hdr + 1);
+    int32_t* qo_tile = req_idx + max_work_items;
+    int32_t* kv_tile = qo_tile + max_work_items;
+    uint8_t* valid = reinterpret_cast<uint8_t*>(kv_tile + max_work_items);
+
+    uint32_t cursor = 0u;
+    for (uint32_t s = 0u; s < num_seqs; ++s) {
+        const uint32_t lane = lane_off + s;
+        const uint32_t q_len = qo_indptr[lane + 1u] - qo_indptr[lane];
+        const uint32_t tiles = (q_len * group_size + 127u) / 128u;
+        for (uint32_t qt = 0u; qt < tiles && cursor < max_work_items; ++qt) {
+            req_idx[cursor] = static_cast<int32_t>(lane);
+            qo_tile[cursor] = static_cast<int32_t>(qt);
+            kv_tile[cursor] = 0;
+            valid[cursor] = 1u;
+            ++cursor;
+        }
+    }
+    for (uint32_t bx = cursor; bx < max_work_items; ++bx) {
+        req_idx[bx] = static_cast<int32_t>(lane_off);
+        qo_tile[bx] = 0;
+        kv_tile[bx] = 0;
+        valid[bx] = 0u;
+    }
+    hdr->kv_chunk_size = 1;
+    hdr->partition = 0;
+    hdr->block_live = static_cast<int32_t>(cursor);
+    hdr->_pad = 0u;
 }

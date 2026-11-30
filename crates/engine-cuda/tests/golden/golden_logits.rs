@@ -339,6 +339,51 @@ pub(super) struct Fixture {
     trace: Trace,
     contract: ModelContract,
     container: PathBuf,
+    /// True when the fixture exceeded `PIE_GOLDEN_MAX_GB` and was written to a
+    /// temporary uncached file that must be removed on `Drop`.
+    uncached: bool,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if self.uncached {
+            let _ = std::fs::remove_file(&self.container);
+        }
+    }
+}
+
+/// Conservative upper-bound estimate of the bytes written for a fixture so
+/// `prune_fixtures_dir` can evict LRU entries *before* writing and prevent
+/// disk usage from peaking above `PIE_GOLDEN_MAX_GB`.
+fn estimate_fixture_bytes(trace: &Trace, encoded: bool) -> u64 {
+    let mut plane_bytes: u64 = 0;
+    for param in trace
+        .params
+        .iter()
+        .filter(|p| p.source == ParamSource::Checkpoint)
+    {
+        let elems: u64 = param
+            .shape
+            .iter()
+            .fold(1u64, |acc, &d| acc.saturating_mul(d));
+        let bpe: u64 = match param.dtype {
+            Dtype::F32 | Dtype::I32 | Dtype::U32 => 4,
+            Dtype::I64 => 8,
+            // Encoded fixtures first seed a bf16 `.floats.zt` (2 B/elem) and
+            // then import into `.serving.zt` (at most ~2 B/elem).
+            _ => 2,
+        };
+        plane_bytes = plane_bytes.saturating_add(elems.saturating_mul(bpe));
+    }
+    if encoded {
+        // Reserve room for both the temporary `.floats.zt` and `.serving.zt`
+        // coexisting during `checkpoint::testkit::artifact::import`.
+        plane_bytes
+            .saturating_mul(2)
+            .saturating_add(64 * 1024 * 1024)
+    } else {
+        plane_bytes.saturating_add(16 * 1024 * 1024)
+    }
 }
 
 /// `model`'s trace and its seeded checkpoint, written once into `cache`'s
@@ -368,8 +413,15 @@ fn fixtures_max_bytes() -> u64 {
 }
 
 /// Prunes superseded `{model}-*.{zt,serving.zt}` fixtures for `model` and
-/// evicts oldest `.zt` fixtures in `dir` when total size exceeds `max_bytes`.
-fn prune_fixtures_dir(dir: &Path, model: &str, keep_name: &str, max_bytes: u64) {
+/// evicts oldest (LRU by mtime) `.zt` fixtures in `dir` so that
+/// `existing + reserve_bytes <= max_bytes` *before* writing a new fixture.
+fn prune_fixtures_dir(
+    dir: &Path,
+    model: &str,
+    keep_name: &str,
+    reserve_bytes: u64,
+    max_bytes: u64,
+) {
     let prefix = format!("{model}-");
     let keep_serving = keep_name.ends_with(".serving.zt");
     let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
@@ -385,8 +437,13 @@ fn prune_fixtures_dir(dir: &Path, model: &str, keep_name: &str, max_bytes: u64) 
             continue;
         }
         // Any older hash key for this same model & artifact kind (`.zt` vs
-        // `.serving.zt`) is superseded immediately; preserve the sibling kind
-        // since `golden_experts` opens both `.zt` and `.serving.zt` together.
+        // `.serving.zt`) is superseded immediately; stale `.floats.zt` scratch
+        // files from interrupted imports are also removed; preserve the sibling
+        // kind since `golden_experts` opens both `.zt` and `.serving.zt` together.
+        if name.ends_with(".floats.zt") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
         let same_kind = name.ends_with(".serving.zt") == keep_serving;
         if name.starts_with(&prefix) && same_kind {
             let _ = std::fs::remove_file(&path);
@@ -403,7 +460,9 @@ fn prune_fixtures_dir(dir: &Path, model: &str, keep_name: &str, max_bytes: u64) 
         return;
     }
     let keep_bytes = std::fs::metadata(dir.join(keep_name)).map_or(0, |m| m.len());
-    let mut total: u64 = keep_bytes + entries.iter().map(|(_, len, _)| *len).sum::<u64>();
+    let mut total: u64 = keep_bytes
+        .saturating_add(reserve_bytes)
+        .saturating_add(entries.iter().map(|(_, len, _)| *len).sum::<u64>());
     if total <= max_bytes {
         return;
     }
@@ -441,9 +500,23 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
     // seeding changed) is another file, never served for this one.
     let key = fixture_key(&trace, serving);
     let file_name = format!("{model}-{key:016x}.{suffix}");
-    let container = dir.join(&file_name);
-    if !container.exists() {
-        prune_fixtures_dir(&dir, model, &file_name, fixtures_max_bytes());
+    let max_bytes = fixtures_max_bytes();
+    let cached_path = dir.join(&file_name);
+    let (container, uncached) = if cached_path.exists() {
+        // Touch mtime on cache hit so LRU eviction preserves hot fixtures.
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&cached_path) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        prune_fixtures_dir(&dir, model, &file_name, 0, max_bytes);
+        (cached_path, false)
+    } else {
+        let reserve_bytes = estimate_fixture_bytes(&trace, encoded);
+        let skip_cache = max_bytes > 0 && reserve_bytes > max_bytes;
+        // Evict LRU fixtures *before* writing so peak disk usage stays within
+        // `PIE_GOLDEN_MAX_GB`; if this single fixture exceeds the entire cap,
+        // evict the cache to make room and write it uncached (deleted on Drop).
+        let pre_reserve = if skip_cache { max_bytes } else { reserve_bytes };
+        prune_fixtures_dir(&dir, model, &file_name, pre_reserve, max_bytes);
         let partial = dir.join(format!("{model}.{suffix}.{}", std::process::id()));
         if encoded {
             let floats = dir.join(format!("{model}-{key:016x}.floats.zt"));
@@ -471,19 +544,22 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
                 &partial,
             )
             .unwrap_or_else(|why| panic!("{model} imports: {why}"));
+            // Remove the temporary `.floats.zt` immediately after import.
+            let _ = std::fs::remove_file(&floats);
         } else if serving {
             write_serving(&partial, &trace, model);
         } else {
             write_checkpoint(&partial, &trace);
         }
-        std::fs::rename(&partial, &container)
-            .unwrap_or_else(|why| panic!("{}: {why}", container.display()));
-        if encoded {
-            // The seeded floats are the import's input alone: the artifact
-            // is what every later run reads.
-            let _ = std::fs::remove_file(dir.join(format!("{model}-{key:016x}.floats.zt")));
+        if skip_cache {
+            (partial, true)
+        } else {
+            std::fs::rename(&partial, &cached_path)
+                .unwrap_or_else(|why| panic!("{}: {why}", cached_path.display()));
+            prune_fixtures_dir(&dir, model, &file_name, 0, max_bytes);
+            (cached_path, false)
         }
-    }
+    };
     let source = ztensor::Source::open(&container).expect("the fixture opens");
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
         .expect("a container of the plan's own planes is read by the plan's own names");
@@ -493,7 +569,49 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
         trace,
         contract,
         container,
+        uncached,
     }
+}
+
+#[test]
+fn golden_cache_cap_evicts_before_write_and_respects_budget() {
+    let dir = std::env::temp_dir().join(format!("pie-golden-cap-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Seed three cached fixtures (4 KiB each = 12 KiB total) with distinct mtimes.
+    let now = std::time::SystemTime::now();
+    for (idx, name) in ["old-0000.zt", "mid-0000.zt", "hot-0000.zt"]
+        .iter()
+        .enumerate()
+    {
+        let p = dir.join(name);
+        std::fs::write(&p, vec![0u8; 4096]).unwrap();
+        let ts = now - std::time::Duration::from_secs(300 - (idx as u64) * 100);
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        let _ = f.set_modified(ts);
+    }
+
+    // Budget = 10 KiB; before writing a new 5 KiB fixture, LRU eviction must
+    // drop `old-0000.zt` and `mid-0000.zt` so existing (4 KiB) + reserve (5 KiB)
+    // = 9 KiB <= 10 KiB while keeping `hot-0000.zt`.
+    prune_fixtures_dir(&dir, "newmodel", "newmodel-1111.zt", 5120, 10240);
+    assert!(!dir.join("old-0000.zt").exists(), "oldest fixture evicted");
+    assert!(
+        !dir.join("mid-0000.zt").exists(),
+        "second-oldest fixture evicted"
+    );
+    assert!(
+        dir.join("hot-0000.zt").exists(),
+        "most-recent fixture retained"
+    );
+
+    // Verify stale `.floats.zt` is also cleaned before write.
+    std::fs::write(dir.join("stale-0000.floats.zt"), vec![0u8; 2048]).unwrap();
+    prune_fixtures_dir(&dir, "newmodel", "newmodel-1111.zt", 4096, 10240);
+    assert!(!dir.join("stale-0000.floats.zt").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The version of the bytes a fixture is seeded with: bumped whenever
@@ -4236,6 +4354,7 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
         &dir,
         "qwen3-micro-text",
         "qwen3-micro-text-00000000000000bb.zt",
+        0,
         8192,
     );
     assert!(
@@ -4256,6 +4375,7 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
         &dir,
         "qwen3-micro-text",
         "qwen3-micro-text-00000000000000cc.serving.zt",
+        0,
         16384,
     );
     assert!(
@@ -4263,5 +4383,29 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
         "creating `.serving.zt` must not prune sibling `.zt` for the same model"
     );
     assert!(serving_qwen.exists(), "active `.serving.zt` must remain");
+
+    // Enforcing the cap AFTER writing a new larger fixture must evict oldest
+    // entries so total size (including the newly written file) stays <= cap,
+    // and must remove any leftover `.floats.zt` scratch files.
+    let stale_floats = dir.join("dsv4-00000000000000dd.floats.zt");
+    std::fs::write(&stale_floats, vec![6u8; 4096]).unwrap();
+    let big_new = dir.join("nemotron-00000000000000ee.zt");
+    std::fs::write(&big_new, vec![7u8; 6144]).unwrap();
+    prune_fixtures_dir(&dir, "nemotron", "nemotron-00000000000000ee.zt", 0, 8192);
+    assert!(
+        !stale_floats.exists(),
+        "leftover `.floats.zt` must be pruned"
+    );
+    assert!(big_new.exists(), "active fixture must never be evicted");
+    let remaining_bytes: u64 = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum();
+    assert!(
+        remaining_bytes <= 8192,
+        "post-write cap must keep total <= 8192 bytes (got {remaining_bytes})"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

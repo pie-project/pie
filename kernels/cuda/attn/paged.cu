@@ -21,6 +21,26 @@
 
 namespace pie::attn {
 
+__device__ __forceinline__ float pie_exp2_fast(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ float pie_log2_fast(float x) {
+    float r;
+    asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ float4 pie_ldcg_f4(const float* p) {
+    float4 v;
+    asm("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+        : "l"(p));
+    return v;
+}
+
 struct PagedWorkItem {
     uint32_t seq_idx;
     uint32_t q_row;
@@ -83,6 +103,72 @@ extern "C" __global__ void pie_paged_step_prepare(
     }
 
     const uint32_t total_q = qo_indptr[lane_off + num_seqs] - qo_indptr[lane_off];
+    const uint32_t cap = (max_splits_cap == 0u) ? 1u : max_splits_cap;
+    const uint32_t* mask_origin_arr = reinterpret_cast<const uint32_t*>(meta->mask_origin);
+    const int64_t* mask_indptr_arr = reinterpret_cast<const int64_t*>(meta->mask_indptr);
+
+    // Fast path 1: single-sequence 1-token decode (zero binary search, zero barriers).
+    if (num_seqs == 1u && total_q == 1u) {
+        if (tid == 0u) {
+            auto* hdr = reinterpret_cast<pie::attn::PagedStepPlanHeader*>(step_plan_slab);
+            auto* items = reinterpret_cast<pie::attn::PagedWorkItem*>(hdr + 1);
+            const uint32_t lane = lane_off;
+            const uint32_t q_row = qo_indptr[lane];
+            const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
+            const uint32_t kv_len = (p_cnt == 0u) ? 0u : ((p_cnt - 1u) * page_size + kv_last_page_lens[lane]);
+            const uint32_t k_hi_all = kv_len;
+            const uint32_t k_lo_all =
+                (window_len > 0u && kv_len > window_len) ? (kv_len - window_len) : 0u;
+            const uint32_t span = (k_hi_all > k_lo_all) ? (k_hi_all - k_lo_all) : 0u;
+            // Fan out 1 page (16 tokens) per CTA for single-sequence decode so
+            // all SMs execute in parallel with 1 page per CTA and merge in-kernel.
+            const uint32_t max_sp_cap = (cap < max_work_items) ? cap : max_work_items;
+            const uint32_t min_for_cap = (span + max_sp_cap - 1u) / (max_sp_cap > 0u ? max_sp_cap : 1u);
+            const uint32_t floor_chunk = (page_size >= 16u) ? page_size : 16u;
+            uint32_t chunk = (floor_chunk > min_for_cap) ? floor_chunk : min_for_cap;
+            if (chunk == 0u) chunk = 1u;
+            const uint32_t splits = (span == 0u) ? 1u : ((span + chunk - 1u) / chunk);
+            for (uint32_t sp = 0u; sp < splits && sp < max_work_items; ++sp) {
+                const uint32_t klo = k_lo_all + sp * chunk;
+                const uint32_t khi = (klo + chunk < k_hi_all) ? (klo + chunk) : k_hi_all;
+                items[sp] = pie::attn::PagedWorkItem{lane, q_row, klo, khi, sp, splits, row_off, 0u};
+            }
+            hdr->num_work_items = (splits < max_work_items) ? splits : max_work_items;
+            hdr->kv_chunk = chunk;
+            hdr->max_splits = splits;
+            if (prepare_counter != nullptr) {
+                hdr->prepare_seq_counter = atomicAdd(prepare_counter, 1u) + 1u;
+            }
+        }
+        return;
+    }
+
+    // Fast path 2: medium/large batch decode (`total_q > 16`, 1 token/seq):
+    // SMs are already saturated across sequences so `splits = 1` always;
+    // populate all work items in parallel across all 256 threads (zero serial loop).
+    if (total_q == num_seqs && total_q > 16u) {
+        auto* hdr = reinterpret_cast<pie::attn::PagedStepPlanHeader*>(step_plan_slab);
+        auto* items = reinterpret_cast<pie::attn::PagedWorkItem*>(hdr + 1);
+        const uint32_t count = (num_seqs < max_work_items) ? num_seqs : max_work_items;
+        for (uint32_t s = tid; s < count; s += blockDim.x) {
+            const uint32_t lane = lane_off + s;
+            const uint32_t q_row = qo_indptr[lane];
+            const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
+            const uint32_t kv_len = (p_cnt == 0u) ? 0u : ((p_cnt - 1u) * page_size + kv_last_page_lens[lane]);
+            const uint32_t k_lo_all =
+                (window_len > 0u && kv_len > window_len) ? (kv_len - window_len) : 0u;
+            items[s] = pie::attn::PagedWorkItem{lane, q_row, k_lo_all, kv_len, 0u, 1u, row_off, 0u};
+        }
+        if (tid == 0u) {
+            hdr->num_work_items = count;
+            hdr->kv_chunk = 1u;
+            hdr->max_splits = 1u;
+            if (prepare_counter != nullptr) {
+                hdr->prepare_seq_counter = atomicAdd(prepare_counter, 1u) + 1u;
+            }
+        }
+        return;
+    }
 
     // 1. Find maximum effective KV length across all active sequences.
     uint32_t local_max_kv = 1u;
@@ -107,12 +193,8 @@ extern "C" __global__ void pie_paged_step_prepare(
     // 2. Monotonic binary search over chunk size C in [lo, s_max_kv] for minimum
     //    C such that sum_i q_i * ceil(eff_kv_i / C) <= max_work_items and
     //    ceil(s_max_kv / C) <= max_splits_cap.
-    //    For small-batch decode (`total_q <= 4`), split across 2-page (32-token)
-    //    chunks so the 16-subwarp kernel fans out across idle SMs and merges
-    //    in-kernel via atomic reduction (0 extra merge launches). For medium
-    //    batches (`<= 16`), split above 128 tokens; for larger batches / prefill,
-    //    keep `splits = 1` (SMs are already saturated by query rows).
-    const uint32_t cap = (max_splits_cap == 0u) ? 1u : max_splits_cap;
+    //    Keep `splits = 1` up to 256 tokens for small batches (`<= 16`), and
+    //    always `splits = 1` for larger batches / prefill (`> 16`).
     const uint32_t min_for_splits = (s_max_kv + cap - 1u) / cap;
     uint32_t lo = (total_q <= 4u) ? 32u : ((total_q <= 16u) ? 128u : s_max_kv);
     if (min_for_splits > lo) lo = min_for_splits;
@@ -149,8 +231,6 @@ extern "C" __global__ void pie_paged_step_prepare(
         s_chosen_chunk = lo;
         auto* hdr = reinterpret_cast<pie::attn::PagedStepPlanHeader*>(step_plan_slab);
         auto* items = reinterpret_cast<pie::attn::PagedWorkItem*>(hdr + 1);
-        const uint32_t* mask_origin_arr = reinterpret_cast<const uint32_t*>(meta->mask_origin);
-        const int64_t* mask_indptr_arr = reinterpret_cast<const int64_t*>(meta->mask_indptr);
         uint32_t cursor = 0u;
         uint32_t max_sp = 1u;
         for (uint32_t s = 0u; s < num_seqs; ++s) {
@@ -551,6 +631,12 @@ extern "C" __global__ void pie_paged_attn_bf16_warp(
 
 namespace pie::attn {
 
+// Fixed zero-initialized counter prefix at offset 0 of `partial_buf` for the
+// in-kernel atomic split-KV merge (`use_gqa`). Keeping counters at a fixed
+// bucket-independent prefix ensures a larger bucket's `partial_o` never
+// overlaps a smaller bucket's `split_counters`.
+constexpr size_t kSplitCounterFloats = 65536u;
+
 // Compile-time specialized 4-warp (128-thread) KV-parallel + GQA-shared paged
 // attention body. Template-parameterizing `GROUP` and `ELEMS` guarantees every
 // `q_reg`, `acc_reg`, `m_max`, and `l_sum` stays 100% in GPU registers with
@@ -607,6 +693,9 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
 
     float q_reg[GROUP][ELEMS];
     float acc_reg[GROUP][ELEMS];
+    const bool has_softcap = softcap > 0.0f;
+    const float q_pre_scale = has_softcap ? 1.0f : sm_scale_log2;
+
     float m_max[GROUP];
     float l_sum[GROUP];
 #pragma unroll
@@ -617,14 +706,14 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
             const pie::bf16* qp = reinterpret_cast<const pie::bf16*>(&qv);
 #pragma unroll
             for (uint32_t e = 0u; e < 4u; ++e) {
-                q_reg[g][e] = pie::bf16_to_f32(qp[e]);
+                q_reg[g][e] = pie::bf16_to_f32(qp[e]) * q_pre_scale;
                 acc_reg[g][e] = 0.0f;
             }
         } else {
             const uint32_t qv = reinterpret_cast<const uint32_t*>(qr)[lane];
             const pie::bf16* qp = reinterpret_cast<const pie::bf16*>(&qv);
-            q_reg[g][0] = pie::bf16_to_f32(qp[0]);
-            q_reg[g][1] = pie::bf16_to_f32(qp[1]);
+            q_reg[g][0] = pie::bf16_to_f32(qp[0]) * q_pre_scale;
+            q_reg[g][1] = pie::bf16_to_f32(qp[1]) * q_pre_scale;
             acc_reg[g][0] = 0.0f;
             acc_reg[g][1] = 0.0f;
         }
@@ -722,12 +811,12 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
                     for (int s = 16; s > 0; s >>= 1) {
                         dot += __shfl_xor_sync(0xffffffffu, dot, s);
                     }
-                    const float sc = (softcap > 0.0f)
+                    const float sc = has_softcap
                         ? (softcap * tanhf(dot * sm_scale * inv_softcap) * kLog2E)
-                        : (dot * sm_scale_log2);
+                        : dot;
                     const float new_max = fmaxf(m_max[g], sc);
-                    const float alpha = exp2f(m_max[g] - new_max);
-                    const float p = exp2f(sc - new_max);
+                    const float alpha = pie_exp2_fast(m_max[g] - new_max);
+                    const float p = pie_exp2_fast(sc - new_max);
                     l_sum[g] = l_sum[g] * alpha + p;
                     m_max[g] = new_max;
                     acc_reg[g][0] = fmaf(p, vf[0], acc_reg[g][0] * alpha);
@@ -810,8 +899,8 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
                     reinterpret_cast<uint32_t*>(orow)[lane] = *reinterpret_cast<const uint32_t*>(out2);
                 }
             } else if (item.split_idx < max_splits_cap) {
-                float* partial_o = partial_buf;
-                float* partial_lse = partial_buf
+                float* partial_o = partial_buf + kSplitCounterFloats;
+                float* partial_lse = partial_o
                     + static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap * head_dim;
                 const uint32_t scratch_row = item.q_row - item._pad0;
                 const size_t slot =
@@ -832,9 +921,9 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
     if (item.num_splits > 1u && item.split_idx < max_splits_cap) {
         const uint32_t scratch_row = item.q_row - item._pad0;
         const size_t total_slots = static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap;
-        float* partial_o = partial_buf;
-        float* partial_lse = partial_buf + total_slots * head_dim;
-        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_lse + total_slots);
+        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_buf);
+        float* partial_o = partial_buf + kSplitCounterFloats;
+        float* partial_lse = partial_o + total_slots * head_dim;
         __threadfence();
         __shared__ uint32_t s_is_last;
         if (threadIdx.x == 0u) {
@@ -948,6 +1037,9 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
     const float sm_scale_log2 = sm_scale * kLog2E;
     const float inv_softcap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
 
+    const bool has_softcap = softcap > 0.0f;
+    const float q_pre_scale = has_softcap ? 1.0f : sm_scale_log2;
+
     float q_reg[GROUP][8];
     float acc_reg[GROUP][8];
     float m_max[GROUP];
@@ -959,7 +1051,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
         const pie::bf16* qp = reinterpret_cast<const pie::bf16*>(&qv);
 #pragma unroll
         for (uint32_t e = 0u; e < 8u; ++e) {
-            q_reg[g][e] = pie::bf16_to_f32(qp[e]);
+            q_reg[g][e] = pie::bf16_to_f32(qp[e]) * q_pre_scale;
             acc_reg[g][e] = 0.0f;
         }
         if (sinks != nullptr && item.split_idx == 0u && sw == 0u) {
@@ -1045,12 +1137,12 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
                     for (int s = 8; s > 0; s >>= 1) {
                         dot += __shfl_xor_sync(half_mask, dot, s);
                     }
-                    const float sc = (softcap > 0.0f)
+                    const float sc = has_softcap
                         ? (softcap * tanhf(dot * sm_scale * inv_softcap) * kLog2E)
-                        : (dot * sm_scale_log2);
+                        : dot;
                     const float new_max = fmaxf(m_max[g], sc);
-                    const float alpha = exp2f(m_max[g] - new_max);
-                    const float p = exp2f(sc - new_max);
+                    const float alpha = pie_exp2_fast(m_max[g] - new_max);
+                    const float p = pie_exp2_fast(sc - new_max);
                     l_sum[g] = l_sum[g] * alpha + p;
                     m_max[g] = new_max;
 #pragma unroll
@@ -1095,7 +1187,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
 #pragma unroll
             for (uint32_t w = 0u; w < 16u; ++w) {
                 if (s_l[w][g] > 0.0f) {
-                    const float sc = exp2f(s_m[w][g] - mg);
+                    const float sc = pie_exp2_fast(s_m[w][g] - mg);
                     l_tot += s_l[w][g] * sc;
 #pragma unroll
                     for (uint32_t e = 0u; e < 8u; ++e) {
@@ -1112,19 +1204,19 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
                 for (uint32_t e = 0u; e < 8u; ++e) out8[e] = pie::f32_to_bf16(out_f[e] * inv_l);
                 reinterpret_cast<uint4*>(orow)[slane] = *reinterpret_cast<const uint4*>(out8);
             } else if (item.split_idx < max_splits_cap) {
-                float* partial_o = partial_buf;
-                float* partial_lse = partial_buf
+                float* partial_o = partial_buf + kSplitCounterFloats;
+                float* partial_lse = partial_o
                     + static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap * 128u;
                 const uint32_t scratch_row = item.q_row - item._pad0;
                 const size_t slot =
                     (static_cast<size_t>(scratch_row) * q_heads + qh) * max_splits_cap + item.split_idx;
-                float* po = partial_o + slot * 128u;
-#pragma unroll
-                for (uint32_t e = 0u; e < 8u; ++e) {
-                    po[d0 + e] = out_f[e] * inv_l;
-                }
+                float* po = partial_o + slot * 128u + d0;
+                reinterpret_cast<float4*>(po)[0] = make_float4(
+                    out_f[0] * inv_l, out_f[1] * inv_l, out_f[2] * inv_l, out_f[3] * inv_l);
+                reinterpret_cast<float4*>(po)[1] = make_float4(
+                    out_f[4] * inv_l, out_f[5] * inv_l, out_f[6] * inv_l, out_f[7] * inv_l);
                 if (slane == 0u) {
-                    partial_lse[slot] = (l_tot > 0.0f) ? (mg * kLn2 + logf(l_tot)) : -1.0e38f;
+                    partial_lse[slot] = (l_tot > 0.0f) ? (mg + pie_log2_fast(l_tot)) : -1.0e38f;
                 }
             }
         }
@@ -1158,7 +1250,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
 #pragma unroll
                 for (uint32_t w = 0u; w < 16u; ++w) {
                     if (s_l[w][g] > 0.0f) {
-                        const float sc = exp2f(s_m[w][g] - mg);
+                        const float sc = pie_exp2_fast(s_m[w][g] - mg);
                         l_tot += s_l[w][g] * sc;
 #pragma unroll
                         for (uint32_t e = 0u; e < 8u; ++e) {
@@ -1175,19 +1267,21 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
                     for (uint32_t e = 0u; e < 8u; ++e) out8[e] = pie::f32_to_bf16(out_f[e] * inv_l);
                     reinterpret_cast<uint4*>(orow)[slane] = *reinterpret_cast<const uint4*>(out8);
                 } else if (item.split_idx < max_splits_cap) {
-                    float* partial_o = partial_buf;
-                    float* partial_lse = partial_buf
+                    float* partial_o = partial_buf + kSplitCounterFloats;
+                    float* partial_lse = partial_o
                         + static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap * 128u;
                     const uint32_t scratch_row = item.q_row - item._pad0;
                     const size_t slot =
                         (static_cast<size_t>(scratch_row) * q_heads + qh) * max_splits_cap + item.split_idx;
-                    float* po = partial_o + slot * 128u;
-#pragma unroll
-                    for (uint32_t e = 0u; e < 8u; ++e) {
-                        po[d0 + e] = out_f[e] * inv_l;
-                    }
+                    const float* po = partial_o + slot * 128u;
+                    (void)po;
+                    float* po_w = partial_o + slot * 128u + d0;
+                    reinterpret_cast<float4*>(po_w)[0] = make_float4(
+                        out_f[0] * inv_l, out_f[1] * inv_l, out_f[2] * inv_l, out_f[3] * inv_l);
+                    reinterpret_cast<float4*>(po_w)[1] = make_float4(
+                        out_f[4] * inv_l, out_f[5] * inv_l, out_f[6] * inv_l, out_f[7] * inv_l);
                     if (slane == 0u) {
-                        partial_lse[slot] = (l_tot > 0.0f) ? (mg * kLn2 + logf(l_tot)) : -1.0e38f;
+                        partial_lse[slot] = (l_tot > 0.0f) ? (mg + pie_log2_fast(l_tot)) : -1.0e38f;
                     }
                 }
             }
@@ -1199,9 +1293,9 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
         __syncthreads();
         const uint32_t scratch_row = item.q_row - item._pad0;
         const size_t total_slots = static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap;
-        float* partial_o = partial_buf;
-        float* partial_lse = partial_buf + total_slots * 128u;
-        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_lse + total_slots);
+        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_buf);
+        float* partial_o = partial_buf + kSplitCounterFloats;
+        float* partial_lse = partial_o + total_slots * 128u;
         __threadfence();
         __shared__ uint32_t s_is_last;
         if (threadIdx.x == 0u) {
@@ -1230,13 +1324,19 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
             for (uint32_t sp = 0u; sp < nsp; ++sp) {
                 const float lse = __ldcg(&partial_lse[base_slot + sp]);
                 if (lse > -1.0e37f) {
-                    const float w = expf(lse - m);
+                    const float w = pie_exp2_fast(lse - m);
                     denom += w;
-                    const float* po = partial_o + (base_slot + sp) * 128u;
-#pragma unroll
-                    for (uint32_t e = 0u; e < 8u; ++e) {
-                        acc[e] = fmaf(w, __ldcg(&po[d0 + e]), acc[e]);
-                    }
+                    const float* po = partial_o + (base_slot + sp) * 128u + d0;
+                    const float4 v0 = pie_ldcg_f4(po);
+                    const float4 v1 = pie_ldcg_f4(po + 4);
+                    acc[0] = fmaf(w, v0.x, acc[0]);
+                    acc[1] = fmaf(w, v0.y, acc[1]);
+                    acc[2] = fmaf(w, v0.z, acc[2]);
+                    acc[3] = fmaf(w, v0.w, acc[3]);
+                    acc[4] = fmaf(w, v1.x, acc[4]);
+                    acc[5] = fmaf(w, v1.y, acc[5]);
+                    acc[6] = fmaf(w, v1.z, acc[6]);
+                    acc[7] = fmaf(w, v1.w, acc[7]);
                 }
             }
             const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;

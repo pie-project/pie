@@ -248,7 +248,35 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     {
         boot.trace = crate::split_arm::split_into_arms(boot.trace.clone());
     }
+    let had_single_token = boot
+        .trace
+        .facts
+        .table
+        .contains(&poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken));
+    let had_lane_tokens_axis = boot
+        .trace
+        .facts
+        .scalar_axes
+        .iter()
+        .any(|a| a.field == poem_ir::ScalarField::LaneTokens);
     let rep = poem_compiler::regime::desugar_with_defaults(&mut boot.trace, &[])?;
+    let desugared_single_token = (!had_single_token)
+        .then(|| {
+            boot.trace
+                .facts
+                .table
+                .iter()
+                .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken))
+                .map(|bit| bit as u8)
+        })
+        .flatten();
+    let desugared_lane_tokens = !had_lane_tokens_axis
+        && boot
+            .trace
+            .facts
+            .scalar_axes
+            .iter()
+            .any(|a| a.field == poem_ir::ScalarField::LaneTokens);
     if rep.expanded_nodes > 0 {
         tracing::info!(
             expanded_nodes = rep.expanded_nodes,
@@ -841,6 +869,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         ceiling,
         weighed,
         timed_at_open,
+        desugared_single_token,
+        desugared_lane_tokens,
     })
 }
 
@@ -875,6 +905,8 @@ impl Shell {
             ceiling,
             weighed,
             timed_at_open,
+            desugared_single_token,
+            desugared_lane_tokens,
         } = bake(&mut boot)?;
         // What shapes this deployment's bodies, beside the engine build
         // the record's key carries ([`super::measured`]).
@@ -1641,6 +1673,8 @@ impl Shell {
             eager_classes,
             corrected,
             decoding,
+            desugared_single_token,
+            desugared_lane_tokens,
             tiers,
             landing,
             armed: None,
@@ -2152,6 +2186,8 @@ pub(super) struct Baked {
     pub(super) weighed: Option<crate::top::Weighed>,
     /// What the rates step timed at open (none where every rate was stated).
     pub(super) timed_at_open: Vec<String>,
+    pub(super) desugared_single_token: Option<u8>,
+    pub(super) desugared_lane_tokens: bool,
 }
 
 /// The widest fire whose lanes of `rows` prompt rows put no more (lane,
