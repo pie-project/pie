@@ -18,6 +18,10 @@ spirv = []
 wgsl = []
 probe = ["dep:ash"]
 
+[[example]]
+name = "dump_wgsl"
+required-features = ["wgsl"]
+
 [dependencies]
 dtype = { package = "pie-dtype", path = "../dtype" }
 poem-loop = { path = "../poem-loop" }

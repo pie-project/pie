@@ -43,8 +43,8 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --no-deps --all-targets $(bash scripts/ci/members.sh pie-server-node pie-server-py) -- -D warnings
-      - name: cargo clippy (CUDA crates, cuda feature)
-        run: cargo clippy --no-deps --all-targets -p engine-cuda -p kernels-cuda --features engine-cuda/cuda,kernels-cuda/cuda -- -D warnings
+      - name: cargo clippy (CUDA crate, cuda feature)
+        run: cargo clippy --no-deps --all-targets -p engine-cuda --features cuda -- -D warnings
       - name: cargo clippy (servers, no engine)
         run: cargo clippy --no-deps --all-targets -p pie-server-node -p pie-server-py --no-default-features -- -D warnings
       # The worker an app embeds: no gateway or controller links.
@@ -316,8 +316,8 @@ jobs:
         run: ./scripts/browser-check.sh
       - name: kernels through Tint
         run: |
-          cargo run -q -p kernels-slang --features wgsl --example dump_wgsl -- crates/kernels-slang/tools/wgsl
-          node tests/browser/tools/headless.mjs . crates/kernels-slang/tools/wgsl-check.html --timeout 900000
+          cargo run -q -p engine-gpu --features wgsl --example dump_wgsl -- crates/engine-gpu/tools/wgsl
+          node tests/browser/tools/headless.mjs . crates/engine-gpu/tools/wgsl-check.html --timeout 900000
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
       # The tab boots a random-weight miniature on SwiftShader; the artifact
@@ -434,12 +434,12 @@ jobs:
       - uses: actions/checkout@v7
       - run: nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv && df -h /workspace
       - run: cargo test -p engine-cuda --features cuda --no-run --all-targets
-      # The device tests: kernels-cuda's compile only under its cuda feature,
-      # and engine-cuda's skip on a machine without a card. The ignored ones
-      # need imported artifacts and golden dumps this pod does not hold.
+      # The device tests: engine-cuda's compile under its cuda feature and skip
+      # on a machine without a card. The ignored ones need imported artifacts
+      # and golden dumps this pod does not hold.
       # One test at a time, as when each was its own binary: a few toggle an
       # engine knob through the environment, and they share one card.
-      - run: cargo test --no-fail-fast -p engine-cuda -p kernels-cuda --features engine-cuda/cuda,kernels-cuda/cuda -- --test-threads=1
+      - run: cargo test --no-fail-fast -p engine-cuda --features cuda -- --test-threads=1
       - run: bash scripts/ci/cuda-e2e.sh
       - name: no CUDA shared library is linked
         run: |
