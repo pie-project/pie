@@ -1,0 +1,21 @@
+# Cerebras CSL Spatial Linear Kernel Manifest (`kernels/cerebras/linear/linear.poem`).
+
+def _csl_moe_combine(call, dev):
+    w = call.cols("routed")
+    top_k = call.attr("top_k", 2)
+    if w <= 0 or top_k <= 0:
+        return None
+    return launch(
+        source = "moe.csl",
+        entry = "csl_moe_combine_pe",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("routed"), IN("weights"), OUT("out"), w, top_k],
+    )
+
+kernel(
+    "linear.moe_mega",
+    target = "cerebras",
+    stage = "pre",
+    variants = [variant(when = {"routed.dtype": dtype.bf16}, configure = _csl_moe_combine)],
+)

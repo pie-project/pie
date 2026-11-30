@@ -49,8 +49,15 @@ impl DispatchFused for Run<'_> {
         &mut self,
         trace: &poem_ir::Trace,
         cover: &poem_ir::Cover,
-        _rows: u32,
+        rows: u32,
     ) -> Result<bool, KernelError> {
+        static PACKS: std::sync::LazyLock<crate::plugins::LoadedMetalPacks> =
+            std::sync::LazyLock::new(crate::plugins::LoadedMetalPacks::builtin);
+        for cand in &cover.candidates {
+            if PACKS.try_dispatch(self, cand, rows)? {
+                return Ok(true);
+            }
+        }
         use poem_ir::{
             GateActivation, GluAct, GluMatch, LayernormMatch, Linear, Node, NormAxis,
             NormGateMatch, NormGateNext, NormWeight, Operation, ResBlendMatch, RmsnormGatedMatch,

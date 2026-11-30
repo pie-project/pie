@@ -32,7 +32,7 @@ use poem_ir::{
     Binding, BoundAttr, BoundCall, ConcreteLaunchPlan, CoverId, Dtype, ExecCapability,
     GenericLaunchSpec, KernelImpl, KernelSpec, PatternSpec, PoemConfigureSpec, Realization, Trace,
 };
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 use poem_ir::{LaunchArg, LaunchPass, PassOp, ValueId};
 
 /// Borrow the backend BLAS handle (`cublasHandle_t` on CUDA, `hipblasHandle_t` on ROCm).
@@ -68,7 +68,7 @@ pub struct DeviceMeta {
 /// Slot name tables for one symbol pattern so Layer-1 `LaunchArg`s resolve by
 /// name into positional `BoundCall` indices.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(not(all(feature = "cuda", not(feature = "rocm"))), allow(dead_code))]
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
 struct SlotNames {
     ins: Vec<String>,
     outs: Vec<String>,
@@ -76,13 +76,13 @@ struct SlotNames {
 }
 
 /// Loaded CUDA driver module + resolved `CUfunction` handles for one Layer-1 binary.
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 struct LoadedModule {
     module: crate::device::dr::CUmodule,
     funcs: HashMap<String, crate::device::dr::CUfunction>,
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 impl Drop for LoadedModule {
     fn drop(&mut self) {
         if !self.module.is_null() {
@@ -126,13 +126,13 @@ pub struct LoadedPacks {
     specs: Vec<KernelSpec>,
     slots: HashMap<String, SlotNames>,
     registry: PluginRegistry,
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[cfg(feature = "device")]
     modules: HashMap<String, LoadedModule>,
     /// Materialized `configure(call, dev)` plans cached by `(cover_id, bucket_rows)`.
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[cfg(feature = "device")]
     configured_plans: std::sync::Mutex<HashMap<(u32, u32), Option<ConcreteLaunchPlan>>>,
     /// Step-prepare keys already launched during the current step (cleared at `prepare_step`).
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[cfg(feature = "device")]
     prepared_step_keys: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Persistent zeroed device slabs keyed by `spec_idx`.
     zeroed_slabs: HashMap<usize, Buffer>,
@@ -156,11 +156,11 @@ impl Default for LoadedPacks {
             specs: Vec::new(),
             slots: HashMap::new(),
             registry: PluginRegistry::new(),
-            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            #[cfg(feature = "device")]
             modules: HashMap::new(),
-            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            #[cfg(feature = "device")]
             prepared_step_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
@@ -199,11 +199,11 @@ impl LoadedPacks {
             specs: specs.to_vec(),
             slots: HashMap::new(),
             registry: PluginRegistry::new(),
-            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            #[cfg(feature = "device")]
             modules: HashMap::new(),
-            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            #[cfg(feature = "device")]
             prepared_step_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
@@ -252,7 +252,7 @@ impl LoadedPacks {
                     continue;
                 };
                 packs.plan_cover_so_plugins(device, ci as u32, cand, spec, call, &spec.impl_)?;
-                #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+                #[cfg(feature = "device")]
                 if let KernelImpl::PoemConfigure(cfg) = &spec.impl_ {
                     packs.preload_poem_configure_cover(trace, bid.0 as usize, call, cfg)?;
                 }
@@ -617,7 +617,7 @@ impl LoadedPacks {
         lanes: u32,
         stream: *mut c_void,
     ) -> Result<()> {
-        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        #[cfg(feature = "device")]
         if let Ok(mut keys) = self.prepared_step_keys.lock() {
             keys.clear();
         }
@@ -791,7 +791,7 @@ impl LoadedPacks {
         }
     }
 
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[cfg(feature = "device")]
     fn preload_poem_configure_cover(
         &mut self,
         trace: &Trace,
@@ -852,7 +852,7 @@ impl LoadedPacks {
         Ok(())
     }
 
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[cfg(feature = "device")]
     fn load_poem_cuda_source(
         &mut self,
         rel_path: &str,
@@ -879,24 +879,52 @@ impl LoadedPacks {
         }
         let mut entry_names: Vec<String> = merged.keys().cloned().collect();
         entry_names.sort();
-        let wanted_refs: Vec<&str> = entry_names.iter().map(String::as_str).collect();
-
         let source_text = resolve_cuda_source_text(rel_path)?;
-        let target_arch =
-            crate::jit::gpu_arch_flag(self.device.sm_major, self.device.sm_minor, arch_accelerated);
-        let unit = crate::jit::compile_nvrtc(
-            rel_path,
-            &source_text,
-            &target_arch,
-            &[],
-            &[],
-            &wanted_refs,
-        )
-        .map_err(|e| Fault::Unsupported(format!("NVRTC compile error for `{rel_path}`: {e}")))?;
+        #[cfg(not(feature = "rocm"))]
+        let (code_bytes, lowered_names): (Vec<u8>, HashMap<String, String>) = {
+            let wanted_refs: Vec<&str> = entry_names.iter().map(String::as_str).collect();
+            let target_arch = crate::jit::gpu_arch_flag(
+                self.device.sm_major,
+                self.device.sm_minor,
+                arch_accelerated,
+            );
+            let unit = crate::jit::compile_nvrtc(
+                rel_path,
+                &source_text,
+                &target_arch,
+                &[],
+                &[],
+                &wanted_refs,
+            )
+            .map_err(|e| Fault::Unsupported(format!("NVRTC compile error for `{rel_path}`: {e}")))?;
+            (unit.cubin, unit.lowered_names)
+        };
+        #[cfg(feature = "rocm")]
+        let (code_bytes, lowered_names): (Vec<u8>, HashMap<String, String>) = {
+            let _ = arch_accelerated;
+            let arch = crate::kernels_cuda::jit::cache::arch(self.device.ordinal)
+                .unwrap_or("gfx942");
+            let built = crate::kernels_cuda::jit::hiprtc::compile_text(
+                &crate::kernels_cuda::jit::hiprtc::Job {
+                    name: "poem_hip",
+                    source: source_text,
+                    arch,
+                    headers: crate::kernels_cuda::source::LIBRARY,
+                    wanted: &entry_names,
+                },
+            )
+            .map_err(|e| Fault::Unsupported(format!("hiprtc compile error for `{rel_path}`: {e}")))?;
+            let map = entry_names
+                .iter()
+                .cloned()
+                .zip(built.lowered)
+                .collect();
+            (built.code, map)
+        };
 
         let mut module: dr::CUmodule = core::ptr::null_mut();
-        // SAFETY: `unit.cubin` is a valid CUBIN ELF compiled by NVRTC and this thread holds the CUDA context.
-        let code = unsafe { dr::cuModuleLoadData(&raw mut module, unit.cubin.as_ptr().cast()) };
+        // SAFETY: `code_bytes` is a valid CUBIN/HSACO compiled by NVRTC/hiprtc and this thread holds the device context.
+        let code = unsafe { dr::cuModuleLoadData(&raw mut module, code_bytes.as_ptr().cast()) };
         if code != dr::CUresult::CUDA_SUCCESS {
             return Err(Fault::Device {
                 call: "cuModuleLoadData(poem)",
@@ -906,8 +934,7 @@ impl LoadedPacks {
 
         let mut funcs = HashMap::with_capacity(entry_names.len());
         for entry in &entry_names {
-            let mangled = unit
-                .lowered_names
+            let mangled = lowered_names
                 .get(entry)
                 .map_or(entry.as_str(), String::as_str);
             let c_entry = CString::new(mangled).map_err(|_| {
@@ -927,25 +954,28 @@ impl LoadedPacks {
                     code: fcode as i32,
                 });
             }
-            let smem = merged.get(entry).copied().unwrap_or(0);
-            if smem > 48 * 1024 {
-                // SAFETY: `func` is a live CUfunction handle.
-                let acode = unsafe {
-                    dr::cuFuncSetAttribute(
-                        func,
-                        dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                        smem as i32,
-                    )
-                };
-                if acode != dr::CUresult::CUDA_SUCCESS {
-                    // SAFETY: unloading newly loaded module on error.
-                    unsafe {
-                        let _ = dr::cuModuleUnload(module);
+            #[cfg(not(feature = "rocm"))]
+            {
+                let smem = merged.get(entry).copied().unwrap_or(0);
+                if smem > 48 * 1024 {
+                    // SAFETY: `func` is a live CUfunction handle.
+                    let acode = unsafe {
+                        dr::cuFuncSetAttribute(
+                            func,
+                            dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            smem as i32,
+                        )
+                    };
+                    if acode != dr::CUresult::CUDA_SUCCESS {
+                        // SAFETY: unloading newly loaded module on error.
+                        unsafe {
+                            let _ = dr::cuModuleUnload(module);
+                        }
+                        return Err(Fault::Device {
+                            call: "cuFuncSetAttribute(poem)",
+                            code: acode as i32,
+                        });
                     }
-                    return Err(Fault::Device {
-                        call: "cuFuncSetAttribute(poem)",
-                        code: acode as i32,
-                    });
                 }
             }
             funcs.insert(entry.clone(), func);
@@ -966,7 +996,7 @@ impl LoadedPacks {
         cfg: &PoemConfigureSpec,
         rows: u32,
     ) -> std::result::Result<bool, KernelError> {
-        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        #[cfg(feature = "device")]
         {
             let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
             let first_out_id = call.outs.iter().flatten().next().copied();
@@ -1039,7 +1069,7 @@ impl LoadedPacks {
                 bucket_rows,
             )
         }
-        #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+        #[cfg(not(feature = "device"))]
         {
             let _ = (run, cover_id, spec_idx, spec, call, cfg, rows);
             Ok(false)
@@ -1061,7 +1091,7 @@ impl LoadedPacks {
         live_rows: u32,
         bucket_rows: u32,
     ) -> std::result::Result<bool, KernelError> {
-        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        #[cfg(feature = "device")]
         {
             let step_plan_ptr = if let Some(prep) = &plan.step_prepare {
                 let ptr = self
@@ -1150,7 +1180,7 @@ impl LoadedPacks {
             }
             Ok(true)
         }
-        #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+        #[cfg(not(feature = "device"))]
         {
             let _ = (
                 run,
@@ -1169,7 +1199,7 @@ impl LoadedPacks {
         }
     }
 
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    #[cfg(feature = "device")]
     #[allow(clippy::too_many_arguments)]
     fn launch_one_pass(
         &self,
@@ -1187,7 +1217,9 @@ impl LoadedPacks {
         step_plan_ptr: u64,
     ) -> std::result::Result<(), KernelError> {
         use crate::device::dr;
-        use crate::device::graph::{PatchParam, PatchableKernelNode};
+        use crate::device::graph::PatchParam;
+        #[cfg(not(feature = "rocm"))]
+        use crate::device::graph::PatchableKernelNode;
 
         let rel_path = join_kernel_source(base_dir, &pass.source);
         let mod_key = poem_module_key(&rel_path, pass.arch_accelerated);
@@ -1260,46 +1292,73 @@ impl LoadedPacks {
             .map(|w| (w as *mut u64).cast::<c_void>())
             .collect();
 
+        #[cfg(not(feature = "rocm"))]
         let before_nodes = if needs_patch {
             crate::device::graph::capture_graph_nodes(stream).map(|(_, n)| n)
         } else {
             None
         };
+        #[cfg(feature = "rocm")]
+        let before_nodes: Option<Vec<*mut c_void>> = None;
 
         let grid = pass.grid;
         let block = pass.block;
-        let config = dr::CUlaunchConfig {
-            gridDimX: grid[0].max(1),
-            gridDimY: grid[1].max(1),
-            gridDimZ: grid[2].max(1),
-            blockDimX: block[0].max(1),
-            blockDimY: block[1].max(1),
-            blockDimZ: block[2].max(1),
-            sharedMemBytes: pass.shared_mem_bytes,
-            hStream: stream.cast(),
-            attrs: core::ptr::null_mut(),
-            numAttrs: 0,
+        #[cfg(not(feature = "rocm"))]
+        let code = {
+            let config = dr::CUlaunchConfig {
+                gridDimX: grid[0].max(1),
+                gridDimY: grid[1].max(1),
+                gridDimZ: grid[2].max(1),
+                blockDimX: block[0].max(1),
+                blockDimY: block[1].max(1),
+                blockDimZ: block[2].max(1),
+                sharedMemBytes: pass.shared_mem_bytes,
+                hStream: stream.cast(),
+                attrs: core::ptr::null_mut(),
+                numAttrs: 0,
+            };
+            // SAFETY: `func` is owned by `self.modules` for the Shell lifetime;
+            // `arg_words` and `ptrs` outlive `cuLaunchKernelEx`.
+            unsafe {
+                dr::cuLaunchKernelEx(
+                    &raw const config,
+                    func,
+                    ptrs.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                )
+            }
         };
-        // SAFETY: `func` is owned by `self.modules` for the Shell lifetime;
-        // `arg_words` and `ptrs` outlive `cuLaunchKernelEx`.
-        let code = unsafe {
-            dr::cuLaunchKernelEx(
-                &raw const config,
-                func,
-                ptrs.as_mut_ptr(),
-                core::ptr::null_mut(),
-            )
+        #[cfg(feature = "rocm")]
+        let code = {
+            // SAFETY: `func` is owned by `self.modules` for the Shell lifetime;
+            // `arg_words` and `ptrs` outlive `cuLaunchKernel` (`hipModuleLaunchKernel`).
+            unsafe {
+                dr::cuLaunchKernel(
+                    func,
+                    grid[0].max(1),
+                    grid[1].max(1),
+                    grid[2].max(1),
+                    block[0].max(1),
+                    block[1].max(1),
+                    block[2].max(1),
+                    pass.shared_mem_bytes,
+                    stream.cast(),
+                    ptrs.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                )
+            }
         };
         if code != dr::CUresult::CUDA_SUCCESS {
             return Err(KernelError::Backend {
                 op: "poem_launch",
                 detail: format!(
-                    "cuLaunchKernelEx(`{}` for `{}`) failed with CUresult {:?}",
+                    "launch(`{}` for `{}`) failed with status {:?}",
                     pass.entry, spec.symbol, code
                 ),
             });
         }
 
+        #[cfg(not(feature = "rocm"))]
         if let Some(prev) = before_nodes
             && let Some((_, after)) = crate::device::graph::capture_graph_nodes(stream)
         {
@@ -1326,6 +1385,8 @@ impl LoadedPacks {
                 }
             }
         }
+        #[cfg(feature = "rocm")]
+        let _ = (before_nodes, patch_params);
         Ok(())
     }
 
@@ -1790,10 +1851,10 @@ fn encode_attrs(attrs: &[BoundAttr]) -> Vec<PieAttr> {
         .collect()
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn dev_snapshot(meta: &DeviceMeta) -> poem::star::pattern::DevSnapshot {
     poem::star::pattern::DevSnapshot {
-        target: "cuda".to_owned(),
+        target: crate::KERNEL_TARGET.to_owned(),
         sm_major: meta.sm_major,
         sm_minor: meta.sm_minor,
         sm_count: meta.sm_count,
@@ -1804,7 +1865,7 @@ fn dev_snapshot(meta: &DeviceMeta) -> poem::star::pattern::DevSnapshot {
     }
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn shape_cols(shape: &[poem_ir::Dim]) -> u32 {
     if shape.is_empty() {
         return 0;
@@ -1826,7 +1887,7 @@ fn shape_cols(shape: &[poem_ir::Dim]) -> u32 {
     }
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn build_call_snapshot_from_trace(
     trace: &Trace,
     call: &BoundCall,
@@ -1901,7 +1962,7 @@ fn build_call_snapshot_from_trace(
     snap
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn build_call_snapshot_from_run(
     run: &Run<'_>,
     call: &BoundCall,
@@ -1967,7 +2028,7 @@ fn build_call_snapshot_from_run(
     snap
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn join_kernel_source(base_dir: &str, source: &str) -> String {
     if base_dir.is_empty() || source.starts_with('/') || source.contains('/') {
         source.to_owned()
@@ -1976,12 +2037,12 @@ fn join_kernel_source(base_dir: &str, source: &str) -> String {
     }
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn poem_module_key(rel_path: &str, arch_accelerated: bool) -> String {
     format!("poem:{rel_path}:accel={arch_accelerated}")
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn resolve_cuda_source_text(rel_path: &str) -> Result<String> {
     if let Some(overlay_src) = poem_compiler::kernels::read_user_kernel_source(rel_path) {
         return Ok(overlay_src);
@@ -2000,7 +2061,7 @@ fn resolve_cuda_source_text(rel_path: &str) -> Result<String> {
     )))
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn find_in_slot(call: &BoundCall, slots: Option<&SlotNames>, name: &str) -> Option<ValueId> {
     if let Ok(idx) = name.parse::<usize>() {
         return call.opt_in(idx);
@@ -2009,7 +2070,7 @@ fn find_in_slot(call: &BoundCall, slots: Option<&SlotNames>, name: &str) -> Opti
     call.opt_in(idx)
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn find_out_slot(call: &BoundCall, slots: Option<&SlotNames>, name: &str) -> Option<ValueId> {
     if let Ok(idx) = name.parse::<usize>() {
         return call.opt_out(idx);
@@ -2018,12 +2079,12 @@ fn find_out_slot(call: &BoundCall, slots: Option<&SlotNames>, name: &str) -> Opt
     call.opt_out(idx)
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn find_any_slot(call: &BoundCall, slots: Option<&SlotNames>, name: &str) -> Option<ValueId> {
     find_in_slot(call, slots, name).or_else(|| find_out_slot(call, slots, name))
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 fn find_attr<'a>(
     call: &'a BoundCall,
     slots: Option<&SlotNames>,
@@ -2036,7 +2097,7 @@ fn find_attr<'a>(
     call.attrs.get(idx)
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[cfg(feature = "device")]
 #[allow(clippy::too_many_arguments)]
 fn eval_launch_arg(
     arg: &LaunchArg,

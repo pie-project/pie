@@ -1,0 +1,24 @@
+# Vulkan SPIR-V SSM Kernel Manifest (`kernels/vulkan/ssm/ssm.poem`).
+
+def _vk_gdn_gates(call, dev):
+    v_heads = call.cols("ba") // 2
+    if v_heads <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/ssm/gdn_prep.slang",
+        entry = "ssm_gdn_gates",
+        grid = [call.bucket_rows, 1, 1],
+        block = [64 if v_heads <= 64 else 128, 1, 1],
+        args = [IN("ba"), IN("dt_bias", offset = False), IN("a_log", offset = False), OUT("gates"), WINDOW, v_heads],
+    )
+
+kernel(
+    "fused.gdn_gates",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"ba.dtype": dtype.bf16}, configure = _vk_gdn_gates),
+        variant(when = {"ba.dtype": dtype.f32}, configure = _vk_gdn_gates),
+    ],
+)

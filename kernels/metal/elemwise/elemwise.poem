@@ -1,7 +1,11 @@
 # Metal Elementwise Kernel Manifest (`kernels/metal/elemwise/elemwise.poem`).
-# Phase K2: Tier-1 `configure(call, dev)` using Metal `[[function_constant(n)]]`
+# Full Tier-1 `configure(call, dev)` using Metal `[[function_constant(n)]]`
 # and multi-slot `[[threadgroup(i)]]` memory declarations.
 
+def _tg(width):
+    return 128 if width <= 512 else 256
+
+# 1. fused.rmsnorm
 def _metal_rmsnorm_bf16(call, dev):
     w = call.cols("x")
     hd = call.attr("head_dim")
@@ -11,7 +15,7 @@ def _metal_rmsnorm_bf16(call, dev):
     heads = w // head_dim
     plus_one = call.attr("plus_one", False)
     eps = call.attr("eps", 1e-5)
-    tg = 128 if head_dim <= 512 else 256
+    tg = _tg(head_dim)
     return launch(
         source = "norm.metal",
         entry = "pie_rmsnorm_bf16",
@@ -30,14 +34,27 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_rmsnorm_bf16)],
 )
 
+# 2. fused.residual_add
 def _metal_residual_add_bf16(call, dev):
     w = call.cols("x")
+    if w <= 0:
+        return None
+    if call.attr("gated", False):
+        has_lanes = call.has("lane_of_row")
+        return launch(
+            source = "pointwise.metal",
+            entry = "pie_gated_residual_add_bf16",
+            constants = {0: w, 1: has_lanes},
+            grid = [call.bucket_rows, 1, 1],
+            block = [_tg(w), 1, 1],
+            args = [IN("x"), IN("y"), IN("g", offset = not has_lanes), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y_out"), WINDOW],
+        )
     return launch(
         source = "pointwise.metal",
         entry = "pie_residual_add_bf16",
         constants = {0: w},
         grid = [call.bucket_rows, 1, 1],
-        block = [256, 1, 1],
+        block = [_tg(w), 1, 1],
         args = [IN("x"), IN("y"), OUT("y_out"), WINDOW],
     )
 
@@ -50,17 +67,19 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_residual_add_bf16)],
 )
 
+# 3. fused.residual_add_rmsnorm
 def _metal_residual_add_rmsnorm_bf16(call, dev):
     w = call.cols("x")
     plus_one = call.attr("plus_one", False)
     eps = call.attr("eps", 1e-5)
+    tg = _tg(w)
     return launch(
         source = "norm.metal",
         entry = "pie_residual_add_rmsnorm_bf16",
         constants = {0: w, 1: plus_one},
-        threadgroup_mem = [32 * 4],
+        threadgroup_mem = [(tg // 32) * 4],
         grid = [call.bucket_rows, 1, 1],
-        block = [256, 1, 1],
+        block = [tg, 1, 1],
         args = [IN("x"), IN("y"), IN("weight", offset = False), OUT("y_out"), OUT("out"), WINDOW, eps],
     )
 
@@ -73,17 +92,270 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_residual_add_rmsnorm_bf16)],
 )
 
+# 4. fused.softcap
+def _metal_softcap_bf16(call, dev):
+    w = call.cols("x")
+    cap = call.attr("cap", 30.0)
+    return launch(
+        source = "../attn/logit_softcap.metal",
+        entry = "pie_softcap_bf16",
+        constants = {0: w},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(w), 1, 1],
+        args = [IN("x"), OUT("y_out"), WINDOW, cap],
+    )
+
+kernel(
+    "fused.softcap",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_softcap_bf16)],
+)
+
+# 5. fused.relu2
+def _metal_relu2_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "pointwise.metal",
+        entry = "pie_relu2_bf16",
+        constants = {0: w},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(w), 1, 1],
+        args = [IN("x"), OUT("y"), WINDOW],
+    )
+
+kernel(
+    "fused.relu2",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_relu2_bf16)],
+)
+
+# 6. fused.clamp
+def _metal_clamp_bf16(call, dev):
+    w = call.cols("x")
+    lo_attr = call.attr("lo")
+    hi_attr = call.attr("hi")
+    if lo_attr != None and hi_attr != None:
+        return launch(
+            source = "pointwise.metal",
+            entry = "pie_clamp_fixed_bf16",
+            constants = {0: w},
+            grid = [call.bucket_rows, 1, 1],
+            block = [_tg(w), 1, 1],
+            args = [IN("x"), OUT("y"), WINDOW, lo_attr, hi_attr],
+        )
+    if call.has("lo") and call.has("hi"):
+        return launch(
+            source = "pointwise.metal",
+            entry = "pie_clamp_learned_bf16",
+            constants = {0: w},
+            grid = [call.bucket_rows, 1, 1],
+            block = [_tg(w), 1, 1],
+            args = [IN("x"), IN("lo", offset = False), IN("hi", offset = False), OUT("y"), WINDOW],
+        )
+    return None
+
+kernel(
+    "fused.clamp",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_clamp_bf16)],
+)
+
+# 7. fused.add_bias
+def _metal_add_bias_bf16(call, dev):
+    w = call.cols("out")
+    bias_f32 = call.has("bias") and call.dtype("bias") == dtype.f32
+    return launch(
+        source = "pointwise.metal",
+        entry = "pie_add_bias_bf16",
+        constants = {0: w, 1: bias_f32},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(w), 1, 1],
+        args = [IN("out"), IN("bias", offset = False), OUT("y_out"), WINDOW],
+    )
+
+kernel(
+    "fused.add_bias",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"out.dtype": dtype.bf16}, configure = _metal_add_bias_bf16)],
+)
+
+# 8. fused.layernorm
+def _metal_layernorm_bf16(call, dev):
+    w = call.cols("x")
+    has_w = call.has("weight")
+    has_b = call.has("bias")
+    tg = _tg(w)
+    return launch(
+        source = "norm.metal",
+        entry = "pie_layernorm_bf16",
+        constants = {0: w, 1: has_w, 2: has_b},
+        threadgroup_mem = [(tg // 32) * 4, (tg // 32) * 4],
+        grid = [call.bucket_rows, 1, 1],
+        block = [tg, 1, 1],
+        args = [IN("x"), IN("weight", offset = False) if has_w else NULL_PTR, IN("bias", offset = False) if has_b else NULL_PTR, OUT("y"), WINDOW, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.layernorm",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_layernorm_bf16)],
+)
+
+# 9. fused.rmsnorm_gated
+def _metal_rmsnorm_gated_bf16(call, dev):
+    w = call.cols("x")
+    hd = call.attr("head_dim", w)
+    if hd <= 0 or w % hd != 0:
+        return None
+    heads = w // hd
+    tg = _tg(hd)
+    sigmoid_gate = call.attr("act", "silu") == "sigmoid"
+    return launch(
+        source = "norm.metal",
+        entry = "pie_rmsnorm_gated_bf16",
+        constants = {0: hd, 1: sigmoid_gate, 2: call.has("weight")},
+        threadgroup_mem = [(tg // 32) * 4],
+        grid = [call.bucket_rows, heads, 1],
+        block = [tg, 1, 1],
+        args = [IN("x"), IN("gate"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), WINDOW, w, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.rmsnorm_gated",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"gate.dtype": dtype.bf16}, configure = _metal_rmsnorm_gated_bf16)],
+)
+
+# 10. fused.gate_sigmoid_mul
+def _metal_gate_sigmoid_mul_bf16(call, dev):
+    w = call.cols("x")
+    gw = call.cols("gate")
+    per_head = call.attr("per_head", False)
+    return launch(
+        source = "gate.metal",
+        entry = "pie_gate_sigmoid_mul_bf16",
+        constants = {0: w, 1: gw, 2: per_head},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(w), 1, 1],
+        args = [IN("x"), IN("gate"), OUT("y"), WINDOW, call.attr("scale", 1.0)],
+    )
+
+kernel(
+    "fused.gate_sigmoid_mul",
+    target = "metal",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_gate_sigmoid_mul_bf16)],
+)
+
+# 11. fused.standardize
+def _metal_standardize_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "pointwise.metal",
+        entry = "pie_standardize_bf16",
+        constants = {0: w},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(w), 1, 1],
+        args = [IN("x"), IN("bias", offset = False), IN("scale", offset = False), OUT("y"), WINDOW],
+    )
+
+kernel(
+    "fused.standardize",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_standardize_bf16)],
+)
+
+# 12. fused.snake
+def _metal_snake_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "pointwise.metal",
+        entry = "pie_snake_bf16",
+        constants = {0: w},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(w), 1, 1],
+        args = [IN("x"), IN("alpha", offset = False), IN("beta", offset = False), OUT("y"), WINDOW],
+    )
+
+kernel(
+    "fused.snake",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_snake_bf16)],
+)
+
+# 13. fused.moe_sigmoid_gate_add
+def _metal_moe_sigmoid_gate_add_bf16(call, dev):
+    w = call.cols("routed")
+    gw = call.cols("gate")
+    return launch(
+        source = "gate.metal",
+        entry = "pie_moe_sigmoid_gate_add_bf16",
+        constants = {0: w, 1: gw},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(w), 1, 1],
+        args = [IN("routed"), IN("shared"), IN("gate"), OUT("y"), WINDOW],
+    )
+
+kernel(
+    "fused.moe_sigmoid_gate_add",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"routed.dtype": dtype.bf16}, configure = _metal_moe_sigmoid_gate_add_bf16)],
+)
+
+# 14. fused.merge_lse
+def _metal_merge_lse_bf16(call, dev):
+    heads = call.attr("heads", 1)
+    hd = call.attr("head_dim", 64)
+    if heads <= 0 or hd <= 0:
+        return None
+    return launch(
+        source = "../attn/merge.metal",
+        entry = "pie_merge_lse_bf16",
+        constants = {0: heads, 1: hd},
+        grid = [call.bucket_rows, heads, 1],
+        block = [_tg(hd), 1, 1],
+        args = [IN("o1"), IN("lse1"), IN("o2"), IN("lse2"), OUT("o"), OUT("lse") if call.has("lse") else NULL_PTR, WINDOW],
+    )
+
+kernel(
+    "fused.merge_lse",
+    target = "metal",
+    stage = "pre",
+    unconditional = False,
+    variants = [variant(when = {"o1.dtype": dtype.bf16}, configure = _metal_merge_lse_bf16)],
+)
+
+# 15. fused.glu
 def _metal_glu_bf16(call, dev):
     inter = call.attr("inter", call.cols("y"))
     if inter <= 0:
         return None
     is_packed = call.has("packed")
     return launch(
-        source = "glu_packed.metal" if is_packed else "glu_split.metal",
+        source = "../linear/glu_packed.metal" if is_packed else "../linear/glu_split.metal",
         entry = "pie_glu_bf16",
         constants = {0: inter, 1: is_packed},
-        grid = [call.bucket_rows, 1, 1],
-        block = [256, 1, 1],
+        grid = [call.bucket_rows * call.fan, 1, 1],
+        block = [_tg(inter), 1, 1],
         args = [IN("packed") if is_packed else IN("gate"), OUT("y"), WINDOW],
     )
 
@@ -95,22 +367,117 @@ kernel(
     variants = [variant(when = {"y.dtype": dtype.bf16}, configure = _metal_glu_bf16)],
 )
 
-def _metal_softcap_bf16(call, dev):
-    w = call.cols("x")
-    cap = call.attr("cap", 30.0)
+# 16-20. Hyper-Connection, PLE Gate & Modulate
+def _metal_hc_rmsnorm_f32(call, dev):
+    w = call.cols("streams")
+    if w <= 0:
+        return None
+    tg = _tg(w)
     return launch(
-        source = "logit_softcap.metal",
-        entry = "pie_softcap_bf16",
+        source = "hc.metal",
+        entry = "pie_hc_rmsnorm_f32",
         constants = {0: w},
+        threadgroup_mem = [(tg // 32) * 4],
         grid = [call.bucket_rows, 1, 1],
-        block = [256, 1, 1],
-        args = [IN("x"), OUT("y_out"), WINDOW, cap],
+        block = [tg, 1, 1],
+        args = [IN("streams"), OUT("y"), WINDOW, call.attr("eps", 1e-6)],
     )
 
 kernel(
-    "fused.softcap",
+    "fused.hc_rmsnorm_f32",
+    target = "metal",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _metal_hc_rmsnorm_f32)],
+)
+
+def _metal_hc_mix_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    total = call.cols("normed")
+    if streams <= 0 or total % streams != 0:
+        return None
+    hidden = total // streams
+    return launch(
+        source = "hc.metal",
+        entry = "pie_hc_mix_bf16",
+        constants = {0: hidden, 1: streams},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(hidden), 1, 1],
+        args = [IN("gates"), IN("normed"), OUT("y"), WINDOW],
+    )
+
+kernel(
+    "fused.hc_mix",
+    target = "metal",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"normed.dtype": dtype.bf16}, configure = _metal_hc_mix_bf16)],
+)
+
+def _metal_hc_inject_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    hidden = call.cols("o")
+    if streams <= 0 or hidden <= 0:
+        return None
+    return launch(
+        source = "hc.metal",
+        entry = "pie_hc_inject_bf16",
+        constants = {0: hidden, 1: streams},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(hidden * streams), 1, 1],
+        args = [IN("o"), IN("gates"), IN("hyper"), OUT("y"), WINDOW],
+    )
+
+kernel(
+    "fused.hc_inject",
+    target = "metal",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"o.dtype": dtype.bf16}, configure = _metal_hc_inject_bf16)],
+)
+
+def _metal_ple_gate_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    hidden = call.attr("hidden", call.cols("value"))
+    if streams <= 0 or hidden <= 0:
+        return None
+    return launch(
+        source = "hc.metal",
+        entry = "pie_ple_gate_bf16",
+        constants = {0: hidden, 1: streams},
+        grid = [call.bucket_rows, streams, 1],
+        block = [_tg(hidden), 1, 1],
+        args = [IN("key"), IN("query"), IN("value"), OUT("y"), WINDOW],
+    )
+
+kernel(
+    "fused.ple_gate",
     target = "metal",
     stage = "post_chain",
     unconditional = True,
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_softcap_bf16)],
+    variants = [variant(when = {"value.dtype": dtype.bf16}, configure = _metal_ple_gate_bf16)],
+)
+
+def _metal_modulate_bf16(call, dev):
+    w = call.cols("x")
+    if w <= 0:
+        return None
+    form_str = call.attr("form", "scale_shift")
+    form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
+    has_lanes = call.has("lane_of_row")
+    return launch(
+        source = "modulate.metal",
+        entry = "pie_modulate_bf16",
+        constants = {0: w, 1: form, 2: has_lanes},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(w), 1, 1],
+        args = [IN("x"), IN("m", offset = not has_lanes), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y"), WINDOW],
+    )
+
+kernel(
+    "fused.modulate",
+    target = "metal",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_modulate_bf16)],
 )

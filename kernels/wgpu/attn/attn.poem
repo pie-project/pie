@@ -1,0 +1,51 @@
+# WebGPU WGSL Attention Kernel Manifest (`kernels/wgpu/attn/attn.poem`).
+# Enforces <= 8 storage buffers and <= 16 KB workgroup shared memory.
+
+WGPU_MAX_WORKGROUP_MEM = 16384
+
+def _wgpu_paged_sdpa(call, dev):
+    if dev.max_storage_buffers < 5 or dev.max_smem < 8192 or 8192 > WGPU_MAX_WORKGROUP_MEM:
+        return None
+    hd = call.attr("head_dim", 128)
+    qh = call.attr("q_heads", 32)
+    kvh = call.attr("kv_heads", 8)
+    if hd <= 0 or qh % kvh != 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/attn/sdpa.slang",
+        entry = "attn_sdpa_paged",
+        grid = [call.bucket_rows, qh, 1],
+        block = [128, 1, 1],
+        smem = 8192,
+        args = [IN("q"), KV_PAGES("kv"), SEQ_KV_META, OUT("out"), WINDOW, qh, kvh, hd, call.attr("sm_scale", 0.08838835)],
+    )
+
+kernel(
+    "attn.paged",
+    target = "wgpu",
+    stage = "pre",
+    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _wgpu_paged_sdpa)],
+)
+
+def _wgpu_mla_latents(call, dev):
+    if dev.max_storage_buffers < 5 or dev.max_smem < 1024:
+        return None
+    total = call.cols("kv_a")
+    rank = call.attr("kv_lora_rank", 512)
+    if rank <= 0 or rank >= total:
+        return None
+    return launch(
+        source = "../../include/slang_common/attn/mla.slang",
+        entry = "attn_mla_latents",
+        grid = [call.bucket_rows, 1, 1],
+        block = [128, 1, 1],
+        smem = 1024,
+        args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), WINDOW, total, rank, call.attr("eps", 1e-6)],
+    )
+
+kernel(
+    "fused.mla_latents",
+    target = "wgpu",
+    stage = "pre",
+    variants = [variant(when = {"kv_a.dtype": dtype.bf16}, configure = _wgpu_mla_latents)],
+)

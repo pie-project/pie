@@ -1,0 +1,26 @@
+# Metal SSM / Gated DeltaNet Manifest (`kernels/metal/ssm/ssm.poem`).
+
+def _metal_gdn_gates(call, dev):
+    v_heads = call.cols("ba") // 2
+    if v_heads <= 0:
+        return None
+    ba_f32 = call.dtype("ba") == dtype.f32
+    return launch(
+        source = "gdn_prep.metal",
+        entry = "pie_gdn_gates",
+        constants = {0: v_heads, 1: ba_f32},
+        grid = [call.bucket_rows, 1, 1],
+        block = [64 if v_heads <= 64 else 128, 1, 1],
+        args = [IN("ba"), IN("dt_bias", offset = False), IN("a_log", offset = False), OUT("gates"), WINDOW],
+    )
+
+kernel(
+    "fused.gdn_gates",
+    target = "metal",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"ba.dtype": dtype.bf16}, configure = _metal_gdn_gates),
+        variant(when = {"ba.dtype": dtype.f32}, configure = _metal_gdn_gates),
+    ],
+)

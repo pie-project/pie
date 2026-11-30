@@ -1,0 +1,98 @@
+# Metal Linear Kernel Manifest (`kernels/metal/linear/linear.poem`).
+# Composes Metal GEMM (`blas_gemm`) + MSL epilogues and macro LoRA / MoE kernels.
+
+def _tg(width):
+    return 128 if width <= 512 else 256
+
+def _metal_matmul_bias_bf16(call, dev):
+    if call.attr("quant") != None or call.dtype("w") != dtype.bf16:
+        return None
+    m = call.bucket_rows
+    k = call.cols("act")
+    n = call.cols("y_out")
+    bias_f32 = call.has("bias") and call.dtype("bias") == dtype.f32
+    return plan(passes = [
+        blas_gemm("act", "w", "y_out", m, n, k),
+        launch(
+            source = "../elemwise/pointwise.metal",
+            entry = "pie_add_bias_bf16",
+            constants = {0: n, 1: bias_f32},
+            grid = [m, 1, 1],
+            block = [_tg(n), 1, 1],
+            args = [OUT("y_out"), IN("bias", offset = False), OUT("y_out"), WINDOW],
+        ),
+    ])
+
+kernel(
+    "fused.matmul_bias",
+    target = "metal",
+    stage = "post_chain",
+    variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _metal_matmul_bias_bf16)],
+)
+
+def _metal_matmul_softcap_bf16(call, dev):
+    if call.attr("quant") != None or call.dtype("w") != dtype.bf16:
+        return None
+    m = call.bucket_rows
+    k = call.cols("act")
+    n = call.cols("y_out")
+    cap = call.attr("cap", 30.0)
+    return plan(passes = [
+        blas_gemm("act", "w", "y_out", m, n, k),
+        launch(
+            source = "../attn/logit_softcap.metal",
+            entry = "pie_softcap_bf16",
+            constants = {0: n},
+            grid = [m, 1, 1],
+            block = [_tg(n), 1, 1],
+            args = [OUT("y_out"), OUT("y_out"), WINDOW, cap],
+        ),
+    ])
+
+kernel(
+    "fused.matmul_softcap",
+    target = "metal",
+    stage = "post_chain",
+    variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _metal_matmul_softcap_bf16)],
+)
+
+def _metal_lora_add_bf16(call, dev):
+    w = call.cols("base_y")
+    if w <= 0:
+        return None
+    return launch(
+        source = "lora.metal",
+        entry = "pie_lora_add_bf16",
+        constants = {0: w},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(w), 1, 1],
+        args = [IN("base_y"), IN("lora_y"), OUT("out"), WINDOW, call.attr("scale", 1.0)],
+    )
+
+kernel(
+    "linear.lora",
+    target = "metal",
+    stage = "pre",
+    variants = [variant(when = {"base_y.dtype": dtype.bf16}, configure = _metal_lora_add_bf16)],
+)
+
+def _metal_moe_combine_bf16(call, dev):
+    w = call.cols("routed")
+    top_k = call.attr("top_k", 2)
+    if w <= 0 or top_k <= 0:
+        return None
+    return launch(
+        source = "moe/select.metal",
+        entry = "pie_moe_combine_bf16",
+        constants = {0: w, 1: top_k},
+        grid = [call.bucket_rows, 1, 1],
+        block = [_tg(w), 1, 1],
+        args = [IN("routed"), IN("weights"), OUT("out"), WINDOW],
+    )
+
+kernel(
+    "linear.moe_mega",
+    target = "metal",
+    stage = "pre",
+    variants = [variant(when = {"routed.dtype": dtype.bf16}, configure = _metal_moe_combine_bf16)],
+)

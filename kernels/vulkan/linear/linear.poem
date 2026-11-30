@@ -1,0 +1,40 @@
+# Vulkan SPIR-V Linear Kernel Manifest (`kernels/vulkan/linear/linear.poem`).
+
+def _vk_lora_add(call, dev):
+    w = call.cols("base_y")
+    if w <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/linear/lora.slang",
+        entry = "linear_lora_add",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("base_y"), IN("lora_y"), OUT("out"), WINDOW, w, call.attr("scale", 1.0)],
+    )
+
+kernel(
+    "linear.lora",
+    target = "vulkan",
+    stage = "pre",
+    variants = [variant(when = {"base_y.dtype": dtype.bf16}, configure = _vk_lora_add)],
+)
+
+def _vk_moe_combine(call, dev):
+    w = call.cols("routed")
+    top_k = call.attr("top_k", 2)
+    if w <= 0 or top_k <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/linear/moe/combine.slang",
+        entry = "linear_moe_combine",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("routed"), IN("weights"), OUT("out"), WINDOW, w, top_k],
+    )
+
+kernel(
+    "linear.moe_mega",
+    target = "vulkan",
+    stage = "pre",
+    variants = [variant(when = {"routed.dtype": dtype.bf16}, configure = _vk_moe_combine)],
+)

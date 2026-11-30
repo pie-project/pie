@@ -1,5 +1,5 @@
 # Vulkan SPIR-V Elementwise Kernel Manifest (`kernels/vulkan/elemwise/elemwise.poem`).
-# Phase K2: Separate Vulkan manifest allowing BDA / subgroup ops and larger shared memory
+# Separate Vulkan manifest allowing BDA / subgroup ops and larger shared memory
 # (distinct from WebGPU's 8-storage-buffer / 16KB workgroup limit in `kernels/wgpu/`).
 
 def _vk_rmsnorm_bf16(call, dev):
@@ -28,6 +28,15 @@ kernel(
 
 def _vk_residual_add_bf16(call, dev):
     w = call.cols("x")
+    if call.attr("gated", False):
+        has_lanes = call.has("lane_of_row")
+        return launch(
+            source = "../../include/slang_common/elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_gated_residual_add",
+            grid = [call.bucket_rows, 1, 1],
+            block = [256, 1, 1],
+            args = [IN("x"), IN("y"), IN("g", offset = not has_lanes), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y_out"), WINDOW, w],
+        )
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
         entry = "elemwise_pointwise_residual_add",
@@ -65,6 +74,227 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_residual_add_rmsnorm_bf16)],
 )
 
+def _vk_softcap_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_softcap",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y_out"), WINDOW, w, call.attr("cap", 30.0)],
+    )
+
+kernel(
+    "fused.softcap",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_softcap_bf16)],
+)
+
+def _vk_relu2_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_relu2",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y"), WINDOW, w],
+    )
+
+kernel(
+    "fused.relu2",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_relu2_bf16)],
+)
+
+def _vk_clamp_bf16(call, dev):
+    w = call.cols("x")
+    lo_attr = call.attr("lo")
+    hi_attr = call.attr("hi")
+    if lo_attr != None and hi_attr != None:
+        return launch(
+            source = "../../include/slang_common/elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_clamp_fixed",
+            grid = [call.bucket_rows, 1, 1],
+            block = [256, 1, 1],
+            args = [IN("x"), OUT("y"), WINDOW, w, lo_attr, hi_attr],
+        )
+    if call.has("lo") and call.has("hi"):
+        return launch(
+            source = "../../include/slang_common/elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_clamp_learned",
+            grid = [call.bucket_rows, 1, 1],
+            block = [256, 1, 1],
+            args = [IN("x"), IN("lo", offset = False), IN("hi", offset = False), OUT("y"), WINDOW, w],
+        )
+    return None
+
+kernel(
+    "fused.clamp",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_clamp_bf16)],
+)
+
+def _vk_add_bias_bf16(call, dev):
+    w = call.cols("out")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_add_bias",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("out"), IN("bias", offset = False), OUT("y_out"), WINDOW, w],
+    )
+
+kernel(
+    "fused.add_bias",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"out.dtype": dtype.bf16}, configure = _vk_add_bias_bf16)],
+)
+
+def _vk_layernorm_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "../../include/slang_common/elemwise/norm.slang",
+        entry = "elemwise_norm_layernorm",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, IN("bias", offset = False) if call.has("bias") else NULL_PTR, OUT("y"), WINDOW, w, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.layernorm",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_layernorm_bf16)],
+)
+
+def _vk_rmsnorm_gated_bf16(call, dev):
+    w = call.cols("x")
+    hd = call.attr("head_dim", w)
+    if hd <= 0 or w % hd != 0:
+        return None
+    heads = w // hd
+    return launch(
+        source = "../../include/slang_common/elemwise/norm.slang",
+        entry = "elemwise_norm_rmsnorm_gated",
+        grid = [call.bucket_rows, heads, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [IN("x"), IN("gate"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), WINDOW, w, hd, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.rmsnorm_gated",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"gate.dtype": dtype.bf16}, configure = _vk_rmsnorm_gated_bf16)],
+)
+
+def _vk_gate_sigmoid_mul_bf16(call, dev):
+    w = call.cols("x")
+    gw = call.cols("gate")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_gate_sigmoid_mul",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), IN("gate"), OUT("y"), WINDOW, w, gw, call.attr("scale", 1.0)],
+    )
+
+kernel(
+    "fused.gate_sigmoid_mul",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_gate_sigmoid_mul_bf16)],
+)
+
+def _vk_standardize_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_standardize",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), IN("bias", offset = False), IN("scale", offset = False), OUT("y"), WINDOW, w],
+    )
+
+kernel(
+    "fused.standardize",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_standardize_bf16)],
+)
+
+def _vk_snake_bf16(call, dev):
+    w = call.cols("x")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_snake",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), IN("alpha", offset = False), IN("beta", offset = False), OUT("y"), WINDOW, w],
+    )
+
+kernel(
+    "fused.snake",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_snake_bf16)],
+)
+
+def _vk_moe_sigmoid_gate_add_bf16(call, dev):
+    w = call.cols("routed")
+    gw = call.cols("gate")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_moe_sigmoid_gate_add",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("routed"), IN("shared"), IN("gate"), OUT("y"), WINDOW, w, gw],
+    )
+
+kernel(
+    "fused.moe_sigmoid_gate_add",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"routed.dtype": dtype.bf16}, configure = _vk_moe_sigmoid_gate_add_bf16)],
+)
+
+def _vk_merge_lse_bf16(call, dev):
+    heads = call.attr("heads", 1)
+    hd = call.attr("head_dim", 64)
+    if heads <= 0 or hd <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/attn/merge.slang",
+        entry = "attn_merge_lse",
+        grid = [call.bucket_rows, heads, 1],
+        block = [256, 1, 1],
+        args = [IN("o1"), IN("lse1"), IN("o2"), IN("lse2"), OUT("o"), OUT("lse") if call.has("lse") else NULL_PTR, WINDOW, heads, hd],
+    )
+
+kernel(
+    "fused.merge_lse",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = False,
+    variants = [variant(when = {"o1.dtype": dtype.bf16}, configure = _vk_merge_lse_bf16)],
+)
+
 def _vk_glu_bf16(call, dev):
     inter = call.attr("inter", call.cols("y"))
     if inter <= 0:
@@ -72,7 +302,7 @@ def _vk_glu_bf16(call, dev):
     return launch(
         source = "../../include/slang_common/linear/glu.slang",
         entry = "linear_glu_swiglu",
-        grid = [call.bucket_rows, 1, 1],
+        grid = [call.bucket_rows * call.fan, 1, 1],
         block = [256, 1, 1],
         args = [IN("packed") if call.has("packed") else IN("gate"), OUT("y"), WINDOW, inter],
     )
@@ -83,4 +313,111 @@ kernel(
     stage = "post_anchor",
     unconditional = True,
     variants = [variant(when = {"y.dtype": dtype.bf16}, configure = _vk_glu_bf16)],
+)
+
+def _vk_hc_rmsnorm_f32(call, dev):
+    w = call.cols("streams")
+    if w <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_rmsnorm_f32",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 4096,
+        args = [IN("streams"), OUT("y"), WINDOW, w, call.attr("eps", 1e-6)],
+    )
+
+kernel(
+    "fused.hc_rmsnorm_f32",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _vk_hc_rmsnorm_f32)],
+)
+
+def _vk_hc_mix_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    total = call.cols("normed")
+    if streams <= 0 or total % streams != 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_mix",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("gates"), IN("normed"), OUT("y"), WINDOW, total // streams, streams],
+    )
+
+kernel(
+    "fused.hc_mix",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"normed.dtype": dtype.bf16}, configure = _vk_hc_mix_bf16)],
+)
+
+def _vk_hc_inject_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    hidden = call.cols("o")
+    if streams <= 0 or hidden <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_inject",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("o"), IN("gates"), IN("hyper"), OUT("y"), WINDOW, hidden, streams],
+    )
+
+kernel(
+    "fused.hc_inject",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"o.dtype": dtype.bf16}, configure = _vk_hc_inject_bf16)],
+)
+
+def _vk_ple_gate_bf16(call, dev):
+    streams = call.attr("streams", 4)
+    hidden = call.attr("hidden", call.cols("value"))
+    if streams <= 0 or hidden <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_ple_gate",
+        grid = [call.bucket_rows, streams, 1],
+        block = [256, 1, 1],
+        args = [IN("key"), IN("query"), IN("value"), OUT("y"), WINDOW, hidden, streams],
+    )
+
+kernel(
+    "fused.ple_gate",
+    target = "vulkan",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"value.dtype": dtype.bf16}, configure = _vk_ple_gate_bf16)],
+)
+
+def _vk_modulate_bf16(call, dev):
+    w = call.cols("x")
+    if w <= 0:
+        return None
+    has_lanes = call.has("lane_of_row")
+    form_str = call.attr("form", "scale_shift")
+    form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
+    return launch(
+        source = "../../include/slang_common/elemwise/modulate.slang",
+        entry = "elemwise_modulate_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), IN("m", offset = not has_lanes), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y"), WINDOW, w, form],
+    )
+
+kernel(
+    "fused.modulate",
+    target = "vulkan",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_modulate_bf16)],
 )

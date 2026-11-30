@@ -35,6 +35,7 @@ pub mod layout_abi;
 mod legs;
 pub mod mapping;
 pub mod mask;
+pub mod plugins;
 pub mod program;
 pub mod rates;
 pub mod rs;

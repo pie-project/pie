@@ -132,6 +132,285 @@ pub fn filter_specs_for_gpu_limits(
         .collect()
 }
 
+/// Interned `'static str` pool for `.poem` Slang/SPIR-V/WGSL file & entry names.
+fn intern_static(s: &str) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    static POOL: LazyLock<Mutex<HashMap<String, &'static str>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut guard = POOL.lock().expect("gpu string intern lock");
+    if let Some(&existing) = guard.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    guard.insert(s.to_owned(), leaked);
+    leaked
+}
+
+/// Converts a materialized [`LaunchPass`] into a portable GPU [`crate::kernels_slang::encode::Fire`].
+#[must_use]
+pub fn launch_pass_to_gpu_fire(pass: &LaunchPass) -> crate::kernels_slang::encode::Fire {
+    crate::kernels_slang::encode::Fire {
+        file: intern_static(&pass.source),
+        entrypoint: intern_static(&pass.entry),
+        tier: crate::kernels_slang::encode::Tier::Baseline,
+        groups: [pass.grid[0].max(1), pass.grid[1].max(1), pass.grid[2].max(1)],
+        group: [pass.block[0].max(1), pass.block[1].max(1), pass.block[2].max(1)],
+    }
+}
+
+/// Runtime Tier-1 `.poem` `configure(call, dev)` launcher for `engine-vulkan`
+/// and `engine-wgpu` (zero Starlark runtime on `wasm32`).
+pub struct LoadedGpuPacks {
+    target: &'static str,
+    specs: Vec<KernelSpec>,
+    #[cfg(not(target_arch = "wasm32"))]
+    slots: std::collections::HashMap<String, (Vec<String>, Vec<String>, Vec<String>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    plans: std::sync::Mutex<
+        std::collections::HashMap<(usize, u32), Option<poem_ir::ConcreteLaunchPlan>>,
+    >,
+    #[allow(dead_code)]
+    max_storage_buffers: u32,
+    #[allow(dead_code)]
+    max_workgroup_mem: u32,
+}
+
+impl LoadedGpuPacks {
+    /// Builds a [`LoadedGpuPacks`] for `target` (`"vulkan"` or `"wgpu"`).
+    #[must_use]
+    pub fn builtin(target: &'static str, max_storage_buffers: u32, max_workgroup_mem: u32) -> Self {
+        let specs = poem_compiler::kernels::builtin_specs(target).to_vec();
+        #[cfg(not(target_arch = "wasm32"))]
+        let slots = {
+            let mut m = std::collections::HashMap::new();
+            for p in poem_compiler::kernels::builtin_patterns() {
+                m.entry(p.symbol.clone()).or_insert_with(|| {
+                    (p.ins.clone(), p.outs.clone(), p.attrs.clone())
+                });
+            }
+            m
+        };
+        Self {
+            target,
+            specs,
+            #[cfg(not(target_arch = "wasm32"))]
+            slots,
+            #[cfg(not(target_arch = "wasm32"))]
+            plans: std::sync::Mutex::new(std::collections::HashMap::new()),
+            max_storage_buffers,
+            max_workgroup_mem,
+        }
+    }
+
+    /// Deterministic 32-byte BLAKE3 consensus digest of this GPU kernel catalog.
+    #[must_use]
+    pub fn catalog_digest(&self) -> [u8; 32] {
+        poem_compiler::kernels::catalog_consensus_digest(self.target, &self.specs)
+    }
+
+    /// Attempts to dispatch a `Binding::Pack` realization through Tier-1 `.poem`
+    /// `configure(call, dev)` (enforcing WebGPU storage-buffer & workgroup-memory
+    /// caps before dispatch). Returns `Ok(false)` on `wasm32` or when declined.
+    pub fn try_dispatch<B: crate::backend::Backend>(
+        &self,
+        run: &mut crate::run::Run<'_, B>,
+        cand: &poem_ir::Realization,
+        rows: u32,
+    ) -> Result<bool, poem_exec::KernelError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (run, cand, rows);
+            Ok(false)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let poem_ir::Binding::Pack(bid) = cand.binding else {
+                return Ok(false);
+            };
+            let Some(call) = cand.call.as_ref() else {
+                return Ok(false);
+            };
+            let spec_idx = bid.0 as usize;
+            let Some(spec) = self.specs.get(spec_idx) else {
+                return Ok(false);
+            };
+            let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+                return Ok(false);
+            };
+
+            let bucket_rows = rows.max(1);
+            let cache_key = (spec_idx, bucket_rows);
+            let cached = self
+                .plans
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&cache_key).cloned());
+            let plan_opt = match cached {
+                Some(existing) => existing,
+                None => {
+                    let slots = self.slots.get(&call.symbol);
+                    let call_snap = build_gpu_call_snapshot(run, call, slots, bucket_rows);
+                    let dev_snap = poem::star::pattern::DevSnapshot {
+                        target: self.target.to_owned(),
+                        max_smem: self.max_workgroup_mem,
+                        max_smem_optin: self.max_workgroup_mem,
+                        max_storage_buffers: self.max_storage_buffers,
+                        ..Default::default()
+                    };
+                    let computed =
+                        poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
+                            .map_err(|e| poem_exec::KernelError::Backend {
+                                op: "gpu_poem_configure",
+                                detail: format!("configure() failed for `{}`: {e}", call.symbol),
+                            })?;
+                    if let Ok(mut g) = self.plans.lock() {
+                        g.insert(cache_key, computed.clone());
+                    }
+                    computed
+                }
+            };
+            let Some(plan) = plan_opt else {
+                return Ok(false);
+            };
+
+            // Enforce storage buffer and workgroup memory caps on every pass before firing.
+            for op in &plan.passes {
+                if let poem_ir::PassOp::Launch(pass) = op
+                    && (count_storage_buffers(pass) > self.max_storage_buffers
+                        || pass.shared_mem_bytes > self.max_workgroup_mem)
+                {
+                    return Ok(false);
+                }
+            }
+
+            let slots = self.slots.get(&call.symbol);
+            for op in &plan.passes {
+                match op {
+                    poem_ir::PassOp::Launch(pass) => {
+                        let fire = launch_pass_to_gpu_fire(pass);
+                        let mut args = Vec::with_capacity(pass.args.len());
+                        for arg in &pass.args {
+                            args.push(eval_gpu_arg(arg, run, call, slots, bucket_rows)?);
+                        }
+                        run.ctx.fire(fire, &args).map_err(crate::error::kernel)?;
+                    }
+                    poem_ir::PassOp::BlasGemm(_) => return Ok(false),
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_gpu_call_snapshot<B: crate::backend::Backend>(
+    run: &crate::run::Run<'_, B>,
+    call: &poem_ir::BoundCall,
+    slots: Option<&(Vec<String>, Vec<String>, Vec<String>)>,
+    bucket_rows: u32,
+) -> poem::star::pattern::CallSnapshot {
+    let mut snap = poem::star::pattern::CallSnapshot {
+        symbol: call.symbol.clone(),
+        bucket_rows: bucket_rows.max(1),
+        fan: 1,
+        ..Default::default()
+    };
+    for (idx, opt_vid) in call.ins.iter().enumerate() {
+        let Some(vid) = opt_vid else { continue };
+        let name = slots
+            .and_then(|s| s.0.get(idx))
+            .cloned()
+            .unwrap_or_else(|| idx.to_string());
+        let t = run.tensor(*vid);
+        let cols = if t.width == 1 && t.rows > 1 {
+            t.rows
+        } else {
+            t.width
+        };
+        snap.dtypes.insert(name.clone(), t.dtype);
+        snap.cols.insert(name.clone(), cols);
+        snap.strides.insert(name, cols);
+    }
+    for (idx, opt_vid) in call.outs.iter().enumerate() {
+        let Some(vid) = opt_vid else { continue };
+        let name = slots
+            .and_then(|s| s.1.get(idx))
+            .cloned()
+            .unwrap_or_else(|| format!("out{idx}"));
+        let t = run.tensor(*vid);
+        snap.dtypes.entry(name.clone()).or_insert(t.dtype);
+        snap.cols.entry(name.clone()).or_insert(t.width);
+        snap.strides.entry(name).or_insert(t.width);
+    }
+    for (idx, val) in call.attrs.iter().enumerate() {
+        let name = slots
+            .and_then(|s| s.2.get(idx))
+            .cloned()
+            .unwrap_or_else(|| format!("attr{idx}"));
+        snap.attrs.insert(name, val.clone());
+    }
+    snap
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn eval_gpu_arg<B: crate::backend::Backend>(
+    arg: &LaunchArg,
+    run: &crate::run::Run<'_, B>,
+    call: &poem_ir::BoundCall,
+    slots: Option<&(Vec<String>, Vec<String>, Vec<String>)>,
+    live_rows: u32,
+) -> Result<crate::kernels_slang::encode::ArgValue, poem_exec::KernelError> {
+    use crate::kernels_slang::encode::ArgValue;
+    let find_in = |name: &str| {
+        let idx = slots
+            .and_then(|s| s.0.iter().position(|n| n == name))
+            .or_else(|| name.parse::<usize>().ok())?;
+        call.ins.get(idx).copied().flatten()
+    };
+    let find_out = |name: &str| {
+        let idx = slots
+            .and_then(|s| s.1.iter().position(|n| n == name))
+            .or_else(|| name.parse::<usize>().ok())?;
+        call.outs.get(idx).copied().flatten()
+    };
+    let find_attr = |name: &str| {
+        let idx = slots
+            .and_then(|s| s.2.iter().position(|n| n == name))
+            .or_else(|| name.parse::<usize>().ok())?;
+        call.attrs.get(idx)
+    };
+    match arg {
+        LaunchArg::InPtr { slot, .. } => match find_in(slot) {
+            Some(vid) => Ok(run.tensor(vid).arg()),
+            None => run.ctx.absent().map_err(crate::error::kernel),
+        },
+        LaunchArg::OutPtr { slot, .. } => match find_out(slot) {
+            Some(vid) => Ok(run.tensor(vid).arg_mut()),
+            None => run.ctx.absent().map_err(crate::error::kernel),
+        },
+        LaunchArg::LiveRows | LaunchArg::BucketRows => Ok(ArgValue::U32(live_rows)),
+        LaunchArg::Cols { slot } | LaunchArg::Stride { slot } => {
+            let w = find_in(slot)
+                .or_else(|| find_out(slot))
+                .map_or(0, |vid| run.tensor(vid).width);
+            Ok(ArgValue::U32(w))
+        }
+        LaunchArg::ConstU32(v) => Ok(ArgValue::U32(*v)),
+        LaunchArg::ConstI32(v) => Ok(ArgValue::I32(*v)),
+        LaunchArg::ConstF32(v) => Ok(ArgValue::F32(*v)),
+        LaunchArg::ConstU64(v) => Ok(ArgValue::U32(*v as u32)),
+        LaunchArg::Attr { name } => match find_attr(name) {
+            Some(poem_ir::BoundAttr::U32(v)) => Ok(ArgValue::U32(*v)),
+            Some(poem_ir::BoundAttr::I32(v)) => Ok(ArgValue::I32(*v)),
+            Some(poem_ir::BoundAttr::F32(v)) => Ok(ArgValue::F32(*v)),
+            Some(poem_ir::BoundAttr::Bool(b)) => Ok(ArgValue::U32(u32::from(*b))),
+            _ => Ok(ArgValue::U32(0)),
+        },
+        _ => run.ctx.absent().map_err(crate::error::kernel),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +478,45 @@ mod tests {
             scratch: ScratchSpec::default(),
         };
         assert!(detect_shader_format(&bad).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_poem_configure_lowers_for_vulkan_and_enforces_wgpu_storage_buffer_cap() {
+        let vk = LoadedGpuPacks::builtin("vulkan", 16, 49152);
+        let wg = LoadedGpuPacks::builtin("wgpu", WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS, 16384);
+        assert_ne!(vk.catalog_digest(), [0u8; 32]);
+        assert_ne!(wg.catalog_digest(), [0u8; 32]);
+
+        let spec = wg
+            .specs
+            .iter()
+            .find(|s| s.symbol == "fused.rmsnorm")
+            .expect("wgpu fused.rmsnorm");
+        let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+            panic!("wgpu fused.rmsnorm must be PoemConfigure");
+        };
+        let mut call = poem::star::pattern::CallSnapshot {
+            symbol: "fused.rmsnorm".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        call.dtypes.insert("x".into(), poem_ir::Dtype::Bf16);
+        call.cols.insert("x".into(), 128);
+        let dev = poem::star::pattern::DevSnapshot {
+            target: "wgpu".into(),
+            max_smem: 16384,
+            max_storage_buffers: 8,
+            ..Default::default()
+        };
+        let plan = poem::star::pattern::eval_configure_variants(cfg, &call, &dev)
+            .expect("eval wgpu rmsnorm")
+            .expect("wgpu rmsnorm matches");
+        let poem_ir::PassOp::Launch(pass) = &plan.passes[0] else {
+            panic!("expected launch pass");
+        };
+        assert!(count_storage_buffers(pass) <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS);
+        let fire = launch_pass_to_gpu_fire(pass);
+        assert!(!fire.file.is_empty() && !fire.entrypoint.is_empty());
     }
 }

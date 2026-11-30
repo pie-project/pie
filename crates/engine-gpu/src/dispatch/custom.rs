@@ -9,8 +9,32 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
         &mut self,
         _trace: &poem_ir::Trace,
         cover: &poem_ir::Cover,
-        _rows: u32,
+        rows: u32,
     ) -> Result<bool, KernelError> {
+        let target = match self.ctx.target() {
+            crate::kernels_slang::encode::Target::Spirv => "vulkan",
+            crate::kernels_slang::encode::Target::Wgsl => "wgpu",
+        };
+        static VK_PACKS: std::sync::LazyLock<crate::plugins::LoadedGpuPacks> =
+            std::sync::LazyLock::new(|| crate::plugins::LoadedGpuPacks::builtin("vulkan", 16, 49152));
+        static WG_PACKS: std::sync::LazyLock<crate::plugins::LoadedGpuPacks> =
+            std::sync::LazyLock::new(|| {
+                crate::plugins::LoadedGpuPacks::builtin(
+                    "wgpu",
+                    crate::plugins::WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS,
+                    16384,
+                )
+            });
+        let packs = if target == "vulkan" {
+            &*VK_PACKS
+        } else {
+            &*WG_PACKS
+        };
+        for cand in &cover.candidates {
+            if packs.try_dispatch(self, cand, rows)? {
+                return Ok(true);
+            }
+        }
         for cand in &cover.candidates {
             let Some(call) = cand.call.as_ref() else {
                 continue;

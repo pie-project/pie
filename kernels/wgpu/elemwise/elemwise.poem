@@ -1,12 +1,14 @@
 # WebGPU WGSL Elementwise Kernel Manifest (`kernels/wgpu/elemwise/elemwise.poem`).
-# Phase K2: Separate WebGPU manifest strictly enforcing WebGPU's 8-storage-buffer
-# binding budget (`dev.max_storage_buffers`) and <= 16 KB workgroup shared memory cap!
+# Strictly enforces WebGPU's 8-storage-buffer binding budget (`dev.max_storage_buffers`)
+# and <= 16 KB workgroup shared memory cap on EVERY variant!
 
 WGPU_MAX_WORKGROUP_MEM = 16384
 
+def _wgpu_ok(dev, bufs, smem):
+    return dev.max_storage_buffers >= bufs and dev.max_smem >= smem and smem <= WGPU_MAX_WORKGROUP_MEM
+
 def _wgpu_rmsnorm_bf16(call, dev):
-    # Needs 4 storage buffers (x, weight, y, window) and <= 16 KB workgroup memory.
-    if dev.max_storage_buffers < 4 or dev.max_smem < 1024:
+    if not _wgpu_ok(dev, 4, 1024):
         return None
     w = call.cols("x")
     hd = call.attr("head_dim")
@@ -14,15 +16,12 @@ def _wgpu_rmsnorm_bf16(call, dev):
     if head_dim <= 0 or w % head_dim != 0:
         return None
     heads = w // head_dim
-    smem = 1024
-    if smem > WGPU_MAX_WORKGROUP_MEM:
-        return None
     return launch(
         source = "../../include/slang_common/elemwise/norm.slang",
         entry = "elemwise_norm_rmsnorm",
         grid = [call.bucket_rows, heads, 1],
         block = [128, 1, 1],
-        smem = smem,
+        smem = 1024,
         args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), WINDOW, w, head_dim, call.attr("eps", 1e-5)],
     )
 
@@ -35,7 +34,7 @@ kernel(
 )
 
 def _wgpu_residual_add_bf16(call, dev):
-    if dev.max_storage_buffers < 4:
+    if not _wgpu_ok(dev, 4, 0):
         return None
     w = call.cols("x")
     return launch(
@@ -56,8 +55,7 @@ kernel(
 )
 
 def _wgpu_residual_add_rmsnorm_bf16(call, dev):
-    # Needs 6 storage buffers (x, y, weight, y_out, out, window) <= 8 WebGPU cap.
-    if dev.max_storage_buffers < 6:
+    if not _wgpu_ok(dev, 6, 1024):
         return None
     w = call.cols("x")
     return launch(
@@ -78,8 +76,169 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_residual_add_rmsnorm_bf16)],
 )
 
+def _wgpu_softcap_bf16(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    w = call.cols("x")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_softcap",
+        grid = [call.bucket_rows, 1, 1],
+        block = [128, 1, 1],
+        args = [IN("x"), OUT("y_out"), WINDOW, w, call.attr("cap", 30.0)],
+    )
+
+kernel(
+    "fused.softcap",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_softcap_bf16)],
+)
+
+def _wgpu_relu2_bf16(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    w = call.cols("x")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_relu2",
+        grid = [call.bucket_rows, 1, 1],
+        block = [128, 1, 1],
+        args = [IN("x"), OUT("y"), WINDOW, w],
+    )
+
+kernel(
+    "fused.relu2",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_relu2_bf16)],
+)
+
+def _wgpu_clamp_bf16(call, dev):
+    w = call.cols("x")
+    lo_attr = call.attr("lo")
+    hi_attr = call.attr("hi")
+    if lo_attr != None and hi_attr != None:
+        if not _wgpu_ok(dev, 3, 0):
+            return None
+        return launch(
+            source = "../../include/slang_common/elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_clamp_fixed",
+            grid = [call.bucket_rows, 1, 1],
+            block = [128, 1, 1],
+            args = [IN("x"), OUT("y"), WINDOW, w, lo_attr, hi_attr],
+        )
+    if call.has("lo") and call.has("hi"):
+        if not _wgpu_ok(dev, 5, 0):
+            return None
+        return launch(
+            source = "../../include/slang_common/elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_clamp_learned",
+            grid = [call.bucket_rows, 1, 1],
+            block = [128, 1, 1],
+            args = [IN("x"), IN("lo", offset = False), IN("hi", offset = False), OUT("y"), WINDOW, w],
+        )
+    return None
+
+kernel(
+    "fused.clamp",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_clamp_bf16)],
+)
+
+def _wgpu_add_bias_bf16(call, dev):
+    if not _wgpu_ok(dev, 4, 0):
+        return None
+    w = call.cols("out")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_add_bias",
+        grid = [call.bucket_rows, 1, 1],
+        block = [128, 1, 1],
+        args = [IN("out"), IN("bias", offset = False), OUT("y_out"), WINDOW, w],
+    )
+
+kernel(
+    "fused.add_bias",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"out.dtype": dtype.bf16}, configure = _wgpu_add_bias_bf16)],
+)
+
+def _wgpu_layernorm_bf16(call, dev):
+    if not _wgpu_ok(dev, 5, 1024):
+        return None
+    w = call.cols("x")
+    return launch(
+        source = "../../include/slang_common/elemwise/norm.slang",
+        entry = "elemwise_norm_layernorm",
+        grid = [call.bucket_rows, 1, 1],
+        block = [128, 1, 1],
+        smem = 1024,
+        args = [IN("x"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, IN("bias", offset = False) if call.has("bias") else NULL_PTR, OUT("y"), WINDOW, w, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.layernorm",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_layernorm_bf16)],
+)
+
+def _wgpu_rmsnorm_gated_bf16(call, dev):
+    if not _wgpu_ok(dev, 5, 1024):
+        return None
+    w = call.cols("x")
+    hd = call.attr("head_dim", w)
+    if hd <= 0 or w % hd != 0:
+        return None
+    heads = w // hd
+    return launch(
+        source = "../../include/slang_common/elemwise/norm.slang",
+        entry = "elemwise_norm_rmsnorm_gated",
+        grid = [call.bucket_rows, heads, 1],
+        block = [128, 1, 1],
+        smem = 1024,
+        args = [IN("x"), IN("gate"), IN("weight", offset = False) if call.has("weight") else NULL_PTR, OUT("y"), WINDOW, w, hd, call.attr("eps", 1e-5)],
+    )
+
+kernel(
+    "fused.rmsnorm_gated",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"gate.dtype": dtype.bf16}, configure = _wgpu_rmsnorm_gated_bf16)],
+)
+
+def _wgpu_gate_sigmoid_mul_bf16(call, dev):
+    if not _wgpu_ok(dev, 4, 0):
+        return None
+    w = call.cols("x")
+    gw = call.cols("gate")
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_gate_sigmoid_mul",
+        grid = [call.bucket_rows, 1, 1],
+        block = [128, 1, 1],
+        args = [IN("x"), IN("gate"), OUT("y"), WINDOW, w, gw, call.attr("scale", 1.0)],
+    )
+
+kernel(
+    "fused.gate_sigmoid_mul",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_gate_sigmoid_mul_bf16)],
+)
+
 def _wgpu_glu_bf16(call, dev):
-    if dev.max_storage_buffers < 4:
+    if not _wgpu_ok(dev, 4, 0):
         return None
     inter = call.attr("inter", call.cols("y"))
     if inter <= 0:
@@ -87,7 +246,7 @@ def _wgpu_glu_bf16(call, dev):
     return launch(
         source = "../../include/slang_common/linear/glu.slang",
         entry = "linear_glu_swiglu",
-        grid = [call.bucket_rows, 1, 1],
+        grid = [call.bucket_rows * call.fan, 1, 1],
         block = [128, 1, 1],
         args = [IN("packed") if call.has("packed") else IN("gate"), OUT("y"), WINDOW, inter],
     )

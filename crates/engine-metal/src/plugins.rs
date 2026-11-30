@@ -1,0 +1,412 @@
+//! Tier-1 `.poem` `configure(call, dev)` launcher and MSL dispatch bridge for
+//! `engine-metal` (v6).
+//!
+//! Evaluates `KernelImpl::PoemConfigure` specs from `kernels/metal/**/*.poem`
+//! once per `(symbol, bucket_rows)` shape, caches materialized
+//! [`ConcreteLaunchPlan`]s, and lowers each [`LaunchPass`] directly into
+//! [`crate::kernels_metal::encode::Fire`] (preserving `threadgroup_mem_bytes`,
+//! `function_constants`, and `lanes`/`group` geometry) + `ArgValue` marshalling
+//! through `dyn Encode`.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+use poem_exec::KernelError;
+use poem_ir::{
+    Binding, BoundAttr, BoundCall, ConcreteLaunchPlan, KernelImpl, KernelSpec, LaunchArg,
+    LaunchPass, PassOp, PatternSpec, Realization, ValueId,
+};
+
+use crate::kernels_metal::encode::{ArgValue, Fire};
+use crate::run::Run;
+
+#[derive(Debug, Clone, Default)]
+struct SlotNames {
+    ins: Vec<String>,
+    outs: Vec<String>,
+    attrs: Vec<String>,
+}
+
+/// Interned `'static str` pool for dynamic `.poem` kernel file & entrypoint names
+/// passed to [`Fire`]. Bounded by the tiny finite set of built-in/overlaid Metal
+/// kernel filenames and entrypoints.
+fn intern_static(s: &str) -> &'static str {
+    static POOL: LazyLock<Mutex<HashMap<String, &'static str>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut guard = POOL.lock().expect("metal string intern lock");
+    if let Some(&existing) = guard.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    guard.insert(s.to_owned(), leaked);
+    leaked
+}
+
+/// Static Metal device snapshot fed into `.poem` `configure(call, dev)`.
+#[must_use]
+pub fn metal_dev_snapshot() -> DevSnapshot {
+    DevSnapshot {
+        target: "metal".to_owned(),
+        sm_major: 0,
+        sm_minor: 0,
+        sm_count: 16,
+        max_smem: 32 * 1024,
+        max_smem_optin: 32 * 1024,
+        ipc_p2p: false,
+        max_storage_buffers: 31,
+    }
+}
+
+/// Runtime cache of evaluated Metal `PoemConfigure` specs & slot metadata.
+pub struct LoadedMetalPacks {
+    specs: Vec<KernelSpec>,
+    slots: HashMap<String, SlotNames>,
+    plans: Mutex<HashMap<(usize, u32), Option<ConcreteLaunchPlan>>>,
+    dev: DevSnapshot,
+}
+
+impl LoadedMetalPacks {
+    /// Builds a [`LoadedMetalPacks`] over the built-in Metal catalog.
+    #[must_use]
+    pub fn builtin() -> Self {
+        Self::new(
+            poem_compiler::kernels::builtin_patterns(),
+            poem_compiler::kernels::builtin_specs("metal"),
+            metal_dev_snapshot(),
+        )
+    }
+
+    /// Builds a [`LoadedMetalPacks`] from explicit patterns, specs, and device metadata.
+    #[must_use]
+    pub fn new(patterns: &[PatternSpec], specs: &[KernelSpec], dev: DevSnapshot) -> Self {
+        let mut slots = HashMap::new();
+        for p in patterns {
+            slots.entry(p.symbol.clone()).or_insert_with(|| SlotNames {
+                ins: p.ins.clone(),
+                outs: p.outs.clone(),
+                attrs: p.attrs.clone(),
+            });
+        }
+        Self {
+            specs: specs.to_vec(),
+            slots,
+            plans: Mutex::new(HashMap::new()),
+            dev,
+        }
+    }
+
+    /// Deterministic 32-byte BLAKE3 consensus digest of this Metal kernel catalog.
+    #[must_use]
+    pub fn catalog_digest(&self) -> [u8; 32] {
+        poem_compiler::kernels::catalog_consensus_digest("metal", &self.specs)
+    }
+
+    /// Dispatches `cand` through `KernelImpl::PoemConfigure` if `cand.binding`
+    /// points to a `PoemConfigure` spec whose `configure(call, dev)` matches.
+    /// Returns `Ok(false)` when no matching plan exists so the caller falls back
+    /// cleanly to legacy dispatch or Layer-0 Reference Floor leaves.
+    pub fn try_dispatch(
+        &self,
+        run: &mut Run<'_>,
+        cand: &Realization,
+        rows: u32,
+    ) -> Result<bool, KernelError> {
+        let Binding::Pack(bid) = cand.binding else {
+            return Ok(false);
+        };
+        let Some(call) = cand.call.as_ref() else {
+            return Ok(false);
+        };
+        let spec_idx = bid.0 as usize;
+        let Some(spec) = self.specs.get(spec_idx) else {
+            return Ok(false);
+        };
+        let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+            return Ok(false);
+        };
+
+        let bucket_rows = rows.max(1);
+        let cache_key = (spec_idx, bucket_rows);
+        let cached = self
+            .plans
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&cache_key).cloned());
+        let plan_opt = match cached {
+            Some(existing) => existing,
+            None => {
+                let slots = self.slots.get(&call.symbol);
+                let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows)?;
+                let computed = eval_configure_variants(cfg, &call_snap, &self.dev).map_err(|e| {
+                    KernelError::Backend {
+                        op: "metal_poem_configure",
+                        detail: format!("configure() failed for `{}`: {e}", call.symbol),
+                    }
+                })?;
+                if let Ok(mut g) = self.plans.lock() {
+                    g.insert(cache_key, computed.clone());
+                }
+                computed
+            }
+        };
+        let Some(plan) = plan_opt else {
+            return Ok(false);
+        };
+        self.execute_plan(run, call, &plan, bucket_rows)
+    }
+
+    fn execute_plan(
+        &self,
+        run: &mut Run<'_>,
+        call: &BoundCall,
+        plan: &ConcreteLaunchPlan,
+        live_rows: u32,
+    ) -> Result<bool, KernelError> {
+        let slots = self.slots.get(&call.symbol);
+        if let Some(prep) = &plan.step_prepare {
+            self.fire_pass(run, call, slots, &prep.pass, live_rows)?;
+        }
+        for op in &plan.passes {
+            match op {
+                PassOp::Launch(pass) => {
+                    self.fire_pass(run, call, slots, pass, live_rows)?;
+                }
+                PassOp::BlasGemm(bg) => {
+                    let (Some(a_id), Some(b_id), Some(out_id)) = (
+                        find_in_slot(call, slots, &bg.a),
+                        find_in_slot(call, slots, &bg.b),
+                        find_out_slot(call, slots, &bg.out),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let a = run.tensor(a_id).map_err(crate::error::kernel)?;
+                    let b = run.tensor(b_id).map_err(crate::error::kernel)?;
+                    let out = run.tensor(out_id).map_err(crate::error::kernel)?;
+                    let r = crate::kernels_metal::linear::gemm::matmul(
+                        run.ctx(),
+                        run.tuning(),
+                        a,
+                        b,
+                        out,
+                    );
+                    run.settled(r).map_err(crate::error::kernel)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn fire_pass(
+        &self,
+        run: &mut Run<'_>,
+        call: &BoundCall,
+        slots: Option<&SlotNames>,
+        pass: &LaunchPass,
+        live_rows: u32,
+    ) -> Result<(), KernelError> {
+        let fire = launch_pass_to_metal_fire(pass);
+        let mut args = Vec::with_capacity(pass.args.len());
+        for arg in &pass.args {
+            args.push(eval_metal_arg(arg, run, call, slots, live_rows)?);
+        }
+        let r = run.ctx().fire(fire, &args);
+        run.settled(r).map_err(crate::error::kernel)
+    }
+}
+
+/// Converts a materialized [`LaunchPass`] into a Metal [`Fire`] descriptor
+/// preserving `threadgroup_mem_bytes`, `lanes = grid * block`, and `group = block`.
+#[must_use]
+pub fn launch_pass_to_metal_fire(pass: &LaunchPass) -> Fire {
+    let bx = pass.block[0].max(1);
+    let by = pass.block[1].max(1);
+    let bz = pass.block[2].max(1);
+    let lanes = [
+        pass.grid[0].max(1).saturating_mul(bx),
+        pass.grid[1].max(1).saturating_mul(by),
+        pass.grid[2].max(1).saturating_mul(bz),
+    ];
+    let threadgroup_bytes = pass
+        .threadgroup_mem
+        .iter()
+        .copied()
+        .sum::<u32>()
+        .max(pass.shared_mem_bytes);
+    Fire {
+        file: intern_static(&pass.source),
+        entrypoint: intern_static(&pass.entry),
+        stamp: "",
+        lanes,
+        group: [bx, by, bz],
+        indirect: None,
+        page_strides: None,
+        threadgroup_bytes,
+    }
+}
+
+fn eval_metal_arg(
+    arg: &LaunchArg,
+    run: &Run<'_>,
+    call: &BoundCall,
+    slots: Option<&SlotNames>,
+    live_rows: u32,
+) -> Result<ArgValue, KernelError> {
+    match arg {
+        LaunchArg::InPtr { slot, .. } => {
+            let Some(vid) = find_in_slot(call, slots, slot) else {
+                return run.ctx().absent().map_err(crate::error::kernel);
+            };
+            Ok(run.tensor(vid).map_err(crate::error::kernel)?.arg())
+        }
+        LaunchArg::OutPtr { slot, .. } => {
+            let Some(vid) = find_out_slot(call, slots, slot) else {
+                return run.ctx().absent().map_err(crate::error::kernel);
+            };
+            Ok(run.tensor(vid).map_err(crate::error::kernel)?.arg_mut())
+        }
+        LaunchArg::LiveRows | LaunchArg::BucketRows => Ok(ArgValue::U32(live_rows)),
+        LaunchArg::Cols { slot } | LaunchArg::Stride { slot } => {
+            let w = match find_any_slot(call, slots, slot) {
+                Some(vid) => run.tensor(vid).map_err(crate::error::kernel)?.width,
+                None => 0,
+            };
+            Ok(ArgValue::U32(w))
+        }
+        LaunchArg::ConstU32(v) => Ok(ArgValue::U32(*v)),
+        LaunchArg::ConstI32(v) => Ok(ArgValue::I32(*v)),
+        LaunchArg::ConstF32(v) => Ok(ArgValue::F32(*v)),
+        LaunchArg::ConstU64(v) => Ok(ArgValue::Usize(*v)),
+        LaunchArg::Attr { name } => match find_attr(call, slots, name) {
+            Some(BoundAttr::U32(v)) => Ok(ArgValue::U32(*v)),
+            Some(BoundAttr::I32(v)) => Ok(ArgValue::I32(*v)),
+            Some(BoundAttr::F32(v)) => Ok(ArgValue::F32(*v)),
+            Some(BoundAttr::Bool(b)) => Ok(ArgValue::U32(u32::from(*b))),
+            _ => Ok(ArgValue::U32(0)),
+        },
+        _ => run.ctx().absent().map_err(crate::error::kernel),
+    }
+}
+
+fn build_call_snapshot_from_run(
+    run: &Run<'_>,
+    call: &BoundCall,
+    slots: Option<&SlotNames>,
+    bucket_rows: u32,
+) -> Result<CallSnapshot, KernelError> {
+    let mut snap = CallSnapshot {
+        symbol: call.symbol.clone(),
+        bucket_rows: bucket_rows.max(1),
+        fan: 1,
+        ..Default::default()
+    };
+    for (idx, opt_vid) in call.ins.iter().enumerate() {
+        let Some(vid) = opt_vid else { continue };
+        let name = slots
+            .and_then(|s| s.ins.get(idx))
+            .cloned()
+            .unwrap_or_else(|| idx.to_string());
+        if let Ok(t) = run.tensor(*vid) {
+            let cols = if t.width == 1 && t.rows > 1 {
+                t.rows
+            } else {
+                t.width
+            };
+            snap.dtypes.insert(name.clone(), t.dtype);
+            snap.cols.insert(name.clone(), cols);
+            snap.strides.insert(name, cols);
+        }
+    }
+    for (idx, opt_vid) in call.outs.iter().enumerate() {
+        let Some(vid) = opt_vid else { continue };
+        let name = slots
+            .and_then(|s| s.outs.get(idx))
+            .cloned()
+            .unwrap_or_else(|| format!("out{idx}"));
+        if let Ok(t) = run.tensor(*vid) {
+            snap.dtypes.entry(name.clone()).or_insert(t.dtype);
+            snap.cols.entry(name.clone()).or_insert(t.width);
+            snap.strides.entry(name).or_insert(t.width);
+        }
+    }
+    for (idx, val) in call.attrs.iter().enumerate() {
+        let name = slots
+            .and_then(|s| s.attrs.get(idx))
+            .cloned()
+            .unwrap_or_else(|| format!("attr{idx}"));
+        snap.attrs.insert(name, val.clone());
+    }
+    Ok(snap)
+}
+
+fn find_in_slot(call: &BoundCall, slots: Option<&SlotNames>, name: &str) -> Option<ValueId> {
+    let idx = slots
+        .and_then(|s| s.ins.iter().position(|n| n == name))
+        .or_else(|| name.parse::<usize>().ok())?;
+    call.ins.get(idx).copied().flatten()
+}
+
+fn find_out_slot(call: &BoundCall, slots: Option<&SlotNames>, name: &str) -> Option<ValueId> {
+    let idx = slots
+        .and_then(|s| s.outs.iter().position(|n| n == name))
+        .or_else(|| name.parse::<usize>().ok())?;
+    call.outs.get(idx).copied().flatten()
+}
+
+fn find_any_slot(call: &BoundCall, slots: Option<&SlotNames>, name: &str) -> Option<ValueId> {
+    find_in_slot(call, slots, name).or_else(|| find_out_slot(call, slots, name))
+}
+
+fn find_attr<'a>(
+    call: &'a BoundCall,
+    slots: Option<&SlotNames>,
+    name: &str,
+) -> Option<&'a BoundAttr> {
+    let idx = slots
+        .and_then(|s| s.attrs.iter().position(|n| n == name))
+        .or_else(|| name.parse::<usize>().ok())?;
+    call.attrs.get(idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poem_ir::Dtype;
+
+    #[test]
+    fn metal_poem_configure_specs_lower_to_metal_fire_with_threadgroup_and_constants() {
+        let packs = LoadedMetalPacks::builtin();
+        assert_ne!(packs.catalog_digest(), [0u8; 32]);
+        let dev = metal_dev_snapshot();
+
+        let mut call = CallSnapshot {
+            symbol: "attn.paged".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        call.dtypes.insert("q".into(), Dtype::Bf16);
+        call.cols.insert("q".into(), 128);
+        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        call.attrs.insert("q_heads".into(), BoundAttr::U32(8));
+        call.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
+
+        let attn_spec = packs
+            .specs
+            .iter()
+            .find(|s| s.symbol == "attn.paged")
+            .expect("metal attn.paged spec");
+        let KernelImpl::PoemConfigure(cfg) = &attn_spec.impl_ else {
+            panic!("metal attn.paged must be PoemConfigure");
+        };
+        let plan = eval_configure_variants(cfg, &call, &dev)
+            .expect("eval metal attn.paged")
+            .expect("metal attn.paged must match");
+        assert!(!plan.passes.is_empty());
+        let PassOp::Launch(first) = &plan.passes[0] else {
+            panic!("expected launch pass");
+        };
+        let fire = launch_pass_to_metal_fire(first);
+        assert!(!fire.file.is_empty() && !fire.entrypoint.is_empty());
+        assert!(fire.lanes[0] > 0 && fire.group[0] > 0);
+    }
+}

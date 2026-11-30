@@ -1,0 +1,93 @@
+# ROCm Attention Kernel Manifest (`kernels/rocm/attn/attn.poem`).
+# Paged SDPA with step_prepare + MLA Latents + MLA Decode.
+
+def _rocm_paged_attn(call, dev):
+    hd = call.attr("head_dim", 128)
+    qh = call.attr("q_heads", 32)
+    kvh = call.attr("kv_heads", 8)
+    if hd <= 0 or hd > 512 or qh % kvh != 0:
+        return None
+    window_len = call.attr("window", 0)
+    causal = 1 if call.attr("causal", True) else 0
+    sm_scale = call.attr("sm_scale", 0.08838835)
+    softcap = call.attr("softcap", 0.0)
+    max_lanes = call.attr("max_lanes", 256)
+    max_work_items = max(call.bucket_rows + max_lanes, call.bucket_rows * 4)
+    max_splits = 16
+    plan_bytes = 16 + max_work_items * 32
+    scratch_bytes = (call.bucket_rows * qh * max_splits * (hd + 1)) * 4
+    prep = launch(
+        key = "rocm_paged_attn_plan_w{}_c{}".format(window_len, causal),
+        source = "paged.hip",
+        entry = "pie_paged_step_prepare",
+        grid = [1, 1, 1],
+        block = [256, 1, 1],
+        plan_bytes = plan_bytes,
+        args = [SEQ_KV_META, STEP_PLAN, max_work_items, window_len, causal, max_splits, NULL_PTR],
+    )
+    work = launch(
+        source = "paged.hip",
+        entry = "pie_paged_attn_bf16",
+        grid = [max_work_items, qh, 1],
+        block = [64 if hd <= 64 else 128, 1, 1],
+        args = [IN("q"), KV_K("kv"), KV_V("kv"), SEQ_KV_META, STEP_PLAN, IN("sinks", offset = False) if call.has("sinks") else NULL_PTR, SCRATCH, OUT("out"), call.bucket_rows, qh, kvh, hd, u64_val(0), u64_val(0), sm_scale, softcap, max_splits],
+    )
+    merge = launch(
+        source = "paged.hip",
+        entry = "pie_paged_merge_bf16",
+        grid = [call.bucket_rows, qh, 1],
+        block = [64 if hd <= 64 else 128, 1, 1],
+        args = [STEP_PLAN, SCRATCH, OUT("out"), call.bucket_rows, qh, hd, max_splits],
+    )
+    return plan(step_prepare = prep, passes = [work, merge], scratch_bytes = scratch_bytes)
+
+kernel(
+    "attn.paged",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_paged_attn)],
+)
+
+def _rocm_mla_latents_bf16(call, dev):
+    total = call.cols("kv_a")
+    rank = call.attr("kv_lora_rank", 512)
+    if rank <= 0 or rank >= total:
+        return None
+    eps = call.attr("eps", 1e-6)
+    w_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
+    return launch(
+        source = "mla.hip",
+        entry = "pie_mla_latents_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [128 if rank <= 256 else 256, 1, 1],
+        args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), WINDOW, LIVE_ROWS, total, rank, eps, w_f32],
+    )
+
+kernel(
+    "fused.mla_latents",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"kv_a.dtype": dtype.bf16}, configure = _rocm_mla_latents_bf16)],
+)
+
+def _rocm_mla_decode_bf16(call, dev):
+    qh = call.attr("q_heads", 16)
+    rank = call.attr("kv_lora_rank", 512)
+    pe_dim = call.attr("pe_dim", 64)
+    sm_scale = call.attr("sm_scale", 0.125)
+    if rank <= 0 or rank > 1024:
+        return None
+    return launch(
+        source = "mla.hip",
+        entry = "pie_mla_decode_bf16",
+        grid = [call.bucket_rows, qh, 1],
+        block = [128, 1, 1],
+        args = [IN("q_nope"), IN("q_pe"), KV_K("kv"), SEQ_KV_META, OUT("out"), qh, rank, pe_dim, sm_scale],
+    )
+
+kernel(
+    "attn.mla",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"q_nope.dtype": dtype.bf16}, configure = _rocm_mla_decode_bf16)],
+)

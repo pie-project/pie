@@ -34,6 +34,7 @@ checkpoint = { path = "../checkpoint" }
 tracing = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+poem = { package = "pie-poem", path = "../poem", features = ["star"] }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["star"] }
 memmap2 = "0.9"
 libc = "0.2"

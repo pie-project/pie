@@ -1,0 +1,25 @@
+# ROCm Collective Kernel Manifest (`kernels/rocm/collective/collective.poem`).
+# Direct XGMI/IPC P2P all-reduce strictly guarded by `when = {"ipc_p2p": True}`.
+
+def _rocm_p2p_all_reduce_bf16(call, dev):
+    if not dev.ipc_p2p:
+        return None
+    w = call.cols("x")
+    world_size = call.attr("world_size", 2)
+    if w <= 0 or world_size < 2 or world_size > 4:
+        return None
+    block_x = 64 if w <= 64 else (128 if w <= 128 else 256)
+    return launch(
+        source = "../runtime/channel.hip",
+        entry = "pie_p2p_all_reduce_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [block_x, 1, 1],
+        args = [IN("x"), IN("peer0") if call.has("peer0") else NULL_PTR, IN("peer1") if call.has("peer1") else NULL_PTR, IN("peer2") if call.has("peer2") else NULL_PTR, OUT("y"), WINDOW, LIVE_ROWS, w, world_size],
+    )
+
+kernel(
+    "collective.all_reduce",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"x.dtype": dtype.bf16, "ipc_p2p": True}, configure = _rocm_p2p_all_reduce_bf16)],
+)

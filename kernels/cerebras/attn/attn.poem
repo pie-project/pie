@@ -1,0 +1,22 @@
+# Cerebras CSL Spatial Attention Kernel Manifest (`kernels/cerebras/attn/attn.poem`).
+
+def _csl_paged_attn(call, dev):
+    hd = call.attr("head_dim", 128)
+    qh = call.attr("q_heads", 32)
+    kvh = call.attr("kv_heads", 8)
+    if hd <= 0 or qh % kvh != 0:
+        return None
+    return launch(
+        source = "att.csl",
+        entry = "csl_paged_attn_pe",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [IN("q"), KV_PAGES("kv"), OUT("out"), qh, kvh, hd, call.attr("sm_scale", 0.08838835)],
+    )
+
+kernel(
+    "attn.paged",
+    target = "cerebras",
+    stage = "pre",
+    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _csl_paged_attn)],
+)

@@ -1,0 +1,27 @@
+# ROCm SSM / Gated DeltaNet Manifest (`kernels/rocm/ssm/ssm.poem`).
+
+def _rocm_gdn_gates(call, dev):
+    v_heads = call.cols("ba") // 2
+    if v_heads <= 0:
+        return None
+    ba_f32 = 1 if call.dtype("ba") == dtype.f32 else 0
+    dt_f32 = 1 if (call.has("dt_bias") and call.dtype("dt_bias") == dtype.f32) else 0
+    alog_f32 = 1 if (call.has("a_log") and call.dtype("a_log") == dtype.f32) else 0
+    return launch(
+        source = "gdn.hip",
+        entry = "pie_gdn_gates",
+        grid = [call.bucket_rows, 1, 1],
+        block = [64 if v_heads <= 64 else 128, 1, 1],
+        args = [IN("ba"), IN("dt_bias", offset = False), IN("a_log", offset = False), OUT("gates"), WINDOW, LIVE_ROWS, v_heads, ba_f32, dt_f32, alog_f32],
+    )
+
+kernel(
+    "fused.gdn_gates",
+    target = "rocm",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"ba.dtype": dtype.bf16}, configure = _rocm_gdn_gates),
+        variant(when = {"ba.dtype": dtype.f32}, configure = _rocm_gdn_gates),
+    ],
+)
