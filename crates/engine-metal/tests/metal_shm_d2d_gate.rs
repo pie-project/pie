@@ -29,9 +29,9 @@ fn run_worker(rank: u32, shm_name: &str) {
     if rank == 0 {
         let raw: Vec<u8> = expected_p2p.iter().flat_map(|v| v.to_le_bytes()).collect();
         buf.write(0, &raw).expect("upload rank 0 p2p payload");
-        group.send_d2d(1, &buf, 0, nbytes).expect("send_d2d");
+        group.send_d2d(&ctx, 1, &buf, 0, nbytes).expect("send_d2d");
     } else {
-        group.recv_d2d(0, &buf, 0, nbytes).expect("recv_d2d");
+        group.recv_d2d(&ctx, 0, &buf, 0, nbytes).expect("recv_d2d");
         let got: Vec<u32> = buf
             .as_slice(0, nbytes as usize)
             .expect("zero-copy slice")
@@ -55,7 +55,7 @@ fn run_worker(rank: u32, shm_name: &str) {
         tok_buf.write(0, &raw).expect("upload overlay root tokens");
     }
     group
-        .broadcast_overlay_d2d(1, &tok_buf, 0, ov_bytes)
+        .broadcast_overlay_d2d(&ctx, 1, &tok_buf, 0, ov_bytes)
         .expect("broadcast_overlay_d2d");
     if rank == 0 {
         let got: Vec<u32> = tok_buf
@@ -82,7 +82,7 @@ fn run_worker(rank: u32, shm_name: &str) {
     let raw: Vec<u8> = local.iter().flat_map(|v| v.to_le_bytes()).collect();
     ar_buf.write(0, &raw).expect("upload local allreduce floats");
     group
-        .all_reduce_f32_d2d(&mut ar_buf, 0, ar_count)
+        .all_reduce_f32_d2d(&ctx, &mut ar_buf, 0, ar_count)
         .expect("all_reduce_f32_d2d");
     let got_ar: Vec<f32> = ar_buf
         .as_slice(0, ar_bytes as usize)

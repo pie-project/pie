@@ -8,7 +8,9 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(not(target_vendor = "apple"))]
 use crate::device::{Buffer, Context};
+#[cfg(not(target_vendor = "apple"))]
 use crate::error::{Fault, Result};
 
 /// Maximum number of ranks supported by a single same-node `MetalShmGroup`.
@@ -50,7 +52,6 @@ mod imp {
     /// Cross-process zero-copy Metal D2D group backed by POSIX shared memory
     /// wrapped via `MTLDevice::newBufferWithBytesNoCopy:`.
     pub struct MetalShmGroup {
-        ctx: Context,
         rank: u32,
         world: u32,
         slot_stride: u64,
@@ -246,7 +247,6 @@ mod imp {
             let shm_buf = unsafe { Buffer::foreign(ctx, data_ptr, data_bytes) }?;
 
             Ok(Self {
-                ctx: ctx.clone(),
                 rank,
                 world,
                 slot_stride,
@@ -292,6 +292,7 @@ mod imp {
         /// rank's shared `newBufferWithBytesNoCopy:` slot and signals `peer`.
         pub fn send_d2d(
             &mut self,
+            ctx: &Context,
             peer: u32,
             buf: &Buffer,
             off: u64,
@@ -315,7 +316,7 @@ mod imp {
 
             let dst_off = self.slot_offset(self.rank);
             if bytes > 0 {
-                let mut frame = self.ctx.frame()?;
+                let mut frame = ctx.frame()?;
                 frame.copy(buf.slab(), off, self.shm_buf().slab(), dst_off, bytes)?;
                 frame.commit()?;
             }
@@ -341,6 +342,7 @@ mod imp {
         /// shared `newBufferWithBytesNoCopy:` slot, then GPU-blits into `buf`.
         pub fn recv_d2d(
             &mut self,
+            ctx: &Context,
             peer: u32,
             buf: &Buffer,
             off: u64,
@@ -376,7 +378,7 @@ mod imp {
             }
             let src_off = self.slot_offset(peer);
             if bytes > 0 {
-                let mut frame = self.ctx.frame()?;
+                let mut frame = ctx.frame()?;
                 frame.copy(self.shm_buf().slab(), src_off, buf.slab(), off, bytes)?;
                 frame.commit()?;
             }
@@ -388,6 +390,7 @@ mod imp {
         /// ranks via the shared `newBufferWithBytesNoCopy:` overlay slot.
         pub fn broadcast_overlay_d2d(
             &mut self,
+            ctx: &Context,
             root: u32,
             tok_buf: &Buffer,
             off: u64,
@@ -411,7 +414,7 @@ mod imp {
             let hdr = self.hdr();
             if self.rank == root {
                 if bytes > 0 {
-                    let mut frame = self.ctx.frame()?;
+                    let mut frame = ctx.frame()?;
                     frame.copy(tok_buf.slab(), off, self.shm_buf().slab(), ov_off, bytes)?;
                     frame.commit()?;
                 }
@@ -448,7 +451,7 @@ mod imp {
                     });
                 }
                 if bytes > 0 {
-                    let mut frame = self.ctx.frame()?;
+                    let mut frame = ctx.frame()?;
                     frame.copy(self.shm_buf().slab(), ov_off, tok_buf.slab(), off, bytes)?;
                     frame.commit()?;
                 }
@@ -462,6 +465,7 @@ mod imp {
         /// sums all ranks directly in place in unified memory, and syncs.
         pub fn all_reduce_f32_d2d(
             &mut self,
+            ctx: &Context,
             buf: &mut Buffer,
             off: u64,
             count: usize,
@@ -477,7 +481,7 @@ mod imp {
             let epoch = self.ar_epoch;
             let my_off = self.slot_offset(self.rank);
             if bytes > 0 {
-                let mut frame = self.ctx.frame()?;
+                let mut frame = ctx.frame()?;
                 frame.copy(buf.slab(), off, self.shm_buf().slab(), my_off, bytes)?;
                 frame.commit()?;
             }
@@ -563,16 +567,31 @@ impl MetalShmGroup {
         Err(Fault::Deviceless)
     }
 
-    pub fn send_d2d(&mut self, _peer: u32, _buf: &Buffer, _off: u64, _bytes: u64) -> Result<()> {
+    pub fn send_d2d(
+        &mut self,
+        _ctx: &Context,
+        _peer: u32,
+        _buf: &Buffer,
+        _off: u64,
+        _bytes: u64,
+    ) -> Result<()> {
         Err(Fault::Deviceless)
     }
 
-    pub fn recv_d2d(&mut self, _peer: u32, _buf: &Buffer, _off: u64, _bytes: u64) -> Result<()> {
+    pub fn recv_d2d(
+        &mut self,
+        _ctx: &Context,
+        _peer: u32,
+        _buf: &Buffer,
+        _off: u64,
+        _bytes: u64,
+    ) -> Result<()> {
         Err(Fault::Deviceless)
     }
 
     pub fn broadcast_overlay_d2d(
         &mut self,
+        _ctx: &Context,
         _root: u32,
         _tok_buf: &Buffer,
         _off: u64,
@@ -581,7 +600,13 @@ impl MetalShmGroup {
         Err(Fault::Deviceless)
     }
 
-    pub fn all_reduce_f32_d2d(&mut self, _buf: &mut Buffer, _off: u64, _count: usize) -> Result<()> {
+    pub fn all_reduce_f32_d2d(
+        &mut self,
+        _ctx: &Context,
+        _buf: &mut Buffer,
+        _off: u64,
+        _count: usize,
+    ) -> Result<()> {
         Err(Fault::Deviceless)
     }
 }
