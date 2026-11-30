@@ -5,7 +5,7 @@ def _hip_block(width):
     return 64 if width <= 64 else (128 if width <= 128 else 256)
 
 def _rocm_matmul_bias_bf16(call, dev):
-    if call.attr("quant") != None or call.dtype("w") != dtype.bf16:
+    if call.attr("quant") != None or not call.has("w") or call.dtype("w") != dtype.bf16:
         return None
     m = call.bucket_rows
     k = call.cols("act")
@@ -30,7 +30,7 @@ kernel(
 )
 
 def _rocm_matmul_softcap_bf16(call, dev):
-    if call.attr("quant") != None or call.dtype("w") != dtype.bf16:
+    if call.attr("quant") != None or not call.has("w") or call.dtype("w") != dtype.bf16:
         return None
     m = call.bucket_rows
     k = call.cols("act")
@@ -91,4 +91,276 @@ kernel(
     target = "rocm",
     stage = "pre",
     variants = [variant(when = {"routed.dtype": dtype.bf16}, configure = _rocm_moe_combine_bf16)],
+)
+
+# ---------------------------------------------------------------------------
+# ROCm Decode Skinny GEMV Fusion (`gemv.hip`: `pie_skinny_norm_bf16` /
+# `pie_skinny_bf16`). Mirrors `kernels_rocm/linear/gemv.rs` `skinny_plan` so
+# decode folds residual_add + rmsnorm into the GEMV prologue and SwiGLU into
+# the gate_up epilogue, declining cleanly at prefill (`m > 4` / `m > 8`) or
+# quantized weights so the laminar cover tree descends to hipBLASLt.
+# ---------------------------------------------------------------------------
+
+def _rocm_skinny_plan(m, rows, k, swiglu, cus):
+    n = rows // 2 if swiglu else rows
+    act_global = (m * k * 2) > 65536
+    k_rounds = max(1, (k // 8 + 63) // 64)
+    if m <= 2 and (not swiglu) and (not act_global) and rows < 65536:
+        return (1, min(4, k_rounds), 12, 12, cus, False)
+    per_round = cus * 4
+    yt_want = (n + per_round - 1) // per_round
+    if yt_want <= 1:
+        yt, unrl = 1, 4
+    elif yt_want <= 8:
+        yt, unrl = 2, 2
+    else:
+        yt, unrl = 4, 1
+    unrl = min(unrl, k_rounds)
+    if m > 4:
+        yt = min(yt, 2)
+        unrl = 1
+    if swiglu:
+        yt = min(yt, 2)
+        unrl = min(unrl, 2)
+        if m > 4:
+            yt, unrl = 1, 1
+    wr = 2 * yt if swiglu else yt
+    for _ in range(8):
+        if 4 * (m * wr + (wr + m) * unrl) <= 112:
+            break
+        if unrl > 1:
+            unrl = unrl - 1
+        elif yt > 1:
+            yt = yt // 2
+            wr = 2 * yt if swiglu else yt
+        else:
+            break
+    target = (n + cus * 16 * yt - 1) // (cus * 16 * yt)
+    waves = 16
+    for w in range(1, 17):
+        if (n + cus * w * yt - 1) // (cus * w * yt) == target:
+            waves = w
+            break
+    return (yt, unrl, waves, 16, cus, act_global)
+
+def _rocm_residual_add_rmsnorm_matmul_bf16(call, dev):
+    if call.attr("quant") != None:
+        return None
+    if (
+        not call.has("y")
+        or not call.has("weight")
+        or not call.has("w")
+        or call.dtype("y") != dtype.bf16
+        or call.dtype("weight") != dtype.bf16
+        or call.dtype("w") != dtype.bf16
+    ):
+        return None
+    m = call.bucket_rows
+    k = call.cols("x")
+    n = call.cols("z")
+    if m <= 0 or m > 4 or k <= 0 or n <= 0 or k % 8 != 0 or k > 8192:
+        return None
+    # Staged rows + per-row partial sums (`4 * 4 = 16 B/row`) must fit in 64 KiB LDS.
+    if m * k * 2 + m * 16 > 65536:
+        return None
+    cus = max(dev.sm_count, 1)
+    yt, unrl, waves, block_waves, grid, act_global = _rocm_skinny_plan(m, n, k, False, cus)
+    if act_global:
+        return None
+    eps = call.attr("eps", 1e-5)
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    return launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_norm_bf16<{}, {}, {}, 0>".format(m, yt, unrl),
+        grid = [grid, 1, 1],
+        block = [64, block_waves, 1],
+        shared_mem_bytes = m * k * 2,
+        args = [
+            IN("w", offset = False),
+            IN("x"),
+            IN("y"),
+            IN("weight", offset = False),
+            OUT("y_out"),
+            OUT("out"),
+            OUT("z"),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            k,
+            min(waves, block_waves),
+            eps,
+            plus_one,
+            1,
+        ],
+    )
+
+kernel(
+    "fused.residual_add_rmsnorm_matmul",
+    target = "rocm",
+    stage = "pre",
+    forbids_aliasing = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_rmsnorm_matmul_bf16)],
+)
+
+def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
+    if call.attr("gu_quant") != None or call.attr("dn_quant") != None:
+        return None
+    if (
+        not call.has("y")
+        or not call.has("weight")
+        or not call.has("gate_up")
+        or not call.has("down")
+        or call.dtype("y") != dtype.bf16
+        or call.dtype("weight") != dtype.bf16
+        or call.dtype("gate_up") != dtype.bf16
+        or call.dtype("down") != dtype.bf16
+    ):
+        return None
+    m = call.bucket_rows
+    k = call.cols("x")
+    inter = call.attr("intermediate", 0)
+    n = call.cols("z")
+    if m <= 0 or m > 4 or k <= 0 or inter <= 0 or n <= 0 or k % 8 != 0 or inter % 8 != 0 or k > 8192:
+        return None
+    if m * k * 2 + m * 16 > 65536:
+        return None
+    if m > 2 and m * inter * 2 > 65536 and n < 8192:
+        return None
+    cus = max(dev.sm_count, 1)
+    yt1, unrl1, waves1, bw1, grid1, act_g1 = _rocm_skinny_plan(m, 2 * inter, k, True, cus)
+    if act_g1:
+        return None
+    yt2, unrl2, waves2, bw2, grid2, act_g2 = _rocm_skinny_plan(m, n, inter, False, cus)
+    act_g2_str = "true" if act_g2 else "false"
+    smem2 = 0 if act_g2 else (m * inter * 2)
+    eps = call.attr("eps", 1e-5)
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    pass1 = launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_norm_bf16<{}, {}, {}, 1>".format(m, yt1, unrl1),
+        grid = [grid1, 1, 1],
+        block = [64, bw1, 1],
+        shared_mem_bytes = m * k * 2,
+        args = [
+            IN("gate_up", offset = False),
+            IN("x"),
+            IN("y"),
+            IN("weight", offset = False),
+            OUT("y_out"),
+            OUT("out"),
+            SCRATCH,
+            WINDOW,
+            LIVE_ROWS,
+            inter,
+            k,
+            min(waves1, bw1),
+            eps,
+            plus_one,
+            0,
+        ],
+    )
+    pass2 = launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, 0, {}>".format(m, yt2, unrl2, act_g2_str),
+        grid = [grid2, 1, 1],
+        block = [64, bw2, 1],
+        shared_mem_bytes = smem2,
+        args = [
+            IN("down", offset = False),
+            SCRATCH,
+            OUT("z"),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            inter,
+            min(waves2, bw2),
+            0.0,
+            0,
+            1,
+        ],
+    )
+    return plan(passes = [pass1, pass2], scratch_bytes = m * inter * 2)
+
+kernel(
+    "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
+    target = "rocm",
+    stage = "pre",
+    forbids_aliasing = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_rmsnorm_mlp_bf16)],
+)
+
+def _rocm_matmul_swiglu_matmul_bf16(call, dev):
+    if call.attr("gu_quant") != None or call.attr("dn_quant") != None:
+        return None
+    if (
+        not call.has("gate_up")
+        or not call.has("down")
+        or call.dtype("gate_up") != dtype.bf16
+        or call.dtype("down") != dtype.bf16
+    ):
+        return None
+    m = call.bucket_rows
+    k = call.cols("act")
+    inter = call.attr("intermediate", 0)
+    n = call.cols("y")
+    if m <= 0 or m > 8 or k <= 0 or inter <= 0 or n <= 0 or k % 8 != 0 or inter % 8 != 0:
+        return None
+    if m > 2 and m * k * 2 > 65536 and 2 * inter < 8192:
+        return None
+    if m > 2 and m * inter * 2 > 65536 and n < 8192:
+        return None
+    cus = max(dev.sm_count, 1)
+    yt1, unrl1, waves1, bw1, grid1, act_g1 = _rocm_skinny_plan(m, 2 * inter, k, True, cus)
+    yt2, unrl2, waves2, bw2, grid2, act_g2 = _rocm_skinny_plan(m, n, inter, False, cus)
+    act_g1_str = "true" if act_g1 else "false"
+    act_g2_str = "true" if act_g2 else "false"
+    smem1 = 0 if act_g1 else (m * k * 2)
+    smem2 = 0 if act_g2 else (m * inter * 2)
+    pass1 = launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, 1, {}>".format(m, yt1, unrl1, act_g1_str),
+        grid = [grid1, 1, 1],
+        block = [64, bw1, 1],
+        shared_mem_bytes = smem1,
+        args = [
+            IN("gate_up", offset = False),
+            IN("act"),
+            SCRATCH,
+            WINDOW,
+            LIVE_ROWS,
+            inter,
+            k,
+            min(waves1, bw1),
+            0.0,
+            1,
+            0,
+        ],
+    )
+    pass2 = launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, 0, {}>".format(m, yt2, unrl2, act_g2_str),
+        grid = [grid2, 1, 1],
+        block = [64, bw2, 1],
+        shared_mem_bytes = smem2,
+        args = [
+            IN("down", offset = False),
+            SCRATCH,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            inter,
+            min(waves2, bw2),
+            0.0,
+            0,
+            1,
+        ],
+    )
+    return plan(passes = [pass1, pass2], scratch_bytes = m * inter * 2)
+
+kernel(
+    "fused.matmul_swiglu_matmul",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_matmul_swiglu_matmul_bf16)],
 )

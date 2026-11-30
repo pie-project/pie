@@ -6,7 +6,7 @@ def _cuda_paged_attn(call, dev):
     hd = call.attr("head_dim", 128)
     qh = call.attr("q_heads", 32)
     kvh = call.attr("kv_heads", 8)
-    if hd <= 0 or hd > 512 or qh % kvh != 0:
+    if hd <= 0 or hd > 128 or qh % kvh != 0:
         return None
     window_len = call.attr("window", 0)
     causal = 1 if call.attr("causal", True) else 0

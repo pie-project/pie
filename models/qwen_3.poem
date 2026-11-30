@@ -229,7 +229,7 @@ SPECS = [
         routed = False,
         inter = 3584,
         vision = struct(depth = 12, hidden = 768, heads = 12, inter = 3072),
-        vision_with_mtp = False,
+        vision_with_mtp = True,
         dflash = {},
         schema = [
             schema(weights = dtype.u4g64, kv = dtype.bf16),
@@ -325,7 +325,7 @@ SPECS = [
         routed = False,
         inter = 9216,
         vision = struct(depth = 24, hidden = 1024, heads = 16, inter = 4096),
-        vision_with_mtp = False,
+        vision_with_mtp = True,
         dflash = {},
         schema = [
             schema(weights = dtype.u4g64, kv = dtype.bf16),
@@ -391,7 +391,7 @@ SPECS = [
         routed = False,
         inter = 12288,
         vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
-        vision_with_mtp = False,
+        vision_with_mtp = True,
         dflash = {
             "dflash": struct(
                 taps = [1, 5, 9, 13, 17, 21, 25, 29],

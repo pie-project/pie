@@ -1764,6 +1764,16 @@ impl<'c> Run<'c> {
         {
             return 1;
         }
+        if self.expert.get(plane.0 as usize).copied().unwrap_or(false)
+            && let Some(Ty::Tensor { shape, .. }) =
+                self.values.get(plane.0 as usize).map(|decl| &decl.ty)
+        {
+            return match shape.first() {
+                Some(Dim::TokensTimes(k)) => (*k).max(1),
+                Some(Dim::Tokens) => 1,
+                _ => 1,
+            };
+        }
         let plane_rows = self.tensor(plane).rows;
         let tokens = if self.expert.get(plane.0 as usize).copied().unwrap_or(false) {
             self.bucket() * self.ep_rank().map_or(1, |ep| ep.wires.len() as u32)
@@ -1978,12 +1988,21 @@ impl<'c> Run<'c> {
             Dim::Tokens => row(1),
             Dim::TokensTimes(k) => row(k),
             Dim::Patches => row(1),
-            Dim::Readouts => readout_span(
-                &self.fire.readout_indptr,
-                span.lane_offset,
-                span.lanes,
-                handle.rows,
-            ),
+            Dim::Readouts => {
+                // During whole-fire / armed-body walks (where the synthetic
+                // arming fire carries fewer live readouts than the carved
+                // readout ceiling), keep the full carved ceiling so captured
+                // readout/MTP kernels cover every live readout row at replay.
+                if self.absolute_base() || ceiling.is_some() {
+                    return handle;
+                }
+                readout_span(
+                    &self.fire.readout_indptr,
+                    span.lane_offset,
+                    span.lanes,
+                    handle.rows,
+                )
+            }
             Dim::Lanes => return handle,
             // A capturing lane's rows are its reader's, never a carve's.
             Dim::Capturing | Dim::ContextTimes(_) | Dim::ContextPages => return handle,
@@ -2141,6 +2160,29 @@ impl<'c> Run<'c> {
             &self.values[id.0 as usize].ty,
             Ty::Tensor { shape, .. } if matches!(shape.first(), Some(Dim::Lanes))
         )
+    }
+
+    /// Whether `id` lives inside an EP expert region whose rows span every
+    /// rank's received tokens (`world * bucket`) rather than this rank's
+    /// local token window (`win->live_rows`).
+    pub(crate) fn expert_shaped(&self, id: ValueId) -> bool {
+        self.expert.get(id.0 as usize).copied().unwrap_or(false)
+    }
+
+    /// Declared IR `(dtype, last_const_dim)` for values without a single flat
+    /// device `Tensor` (e.g. quantized multi-plane weights or KV pools).
+    pub(crate) fn value_dtype_and_cols(&self, id: ValueId) -> Option<(poem_ir::Dtype, u32)> {
+        let Ty::Tensor { dtype, shape } = &self.values.get(id.0 as usize)?.ty else {
+            return None;
+        };
+        let cols = shape
+            .last()
+            .and_then(|d| match d {
+                Dim::Const(c) => u32::try_from(*c).ok(),
+                _ => None,
+            })
+            .unwrap_or(0);
+        Some((*dtype, cols))
     }
 
     pub(crate) fn unseated<T>(&self, launch: impl FnOnce() -> T) -> T {
@@ -2757,7 +2799,7 @@ impl<'c> Run<'c> {
         };
         match self.caches.0.get(c as usize)? {
             CachePool::Kv { table, .. } => {
-                let pool = if self.plane_base() {
+                let pool = if self.absolute_base() {
                     self.pool_absolute(id)
                 } else {
                     self.pool(id)
@@ -2804,8 +2846,25 @@ impl<'c> Run<'c> {
     }
 
     #[cfg(feature = "device")]
-    pub(crate) fn is_plane_base(&self) -> bool {
-        self.plane_base()
+    pub(crate) fn is_absolute_base(&self) -> bool {
+        self.absolute_base()
+    }
+
+    #[cfg(feature = "device")]
+    pub(crate) fn is_whole_fire(&self) -> bool {
+        self.standing().whole
+    }
+
+    /// Maximum rows this window can hold across replays of its captured body
+    /// (or `live_rows` in eager execution). Moving-window bodies (`plane == true`,
+    /// `whole == false`) carry `ctx.pad().bucket == 0`, so their true row ceiling
+    /// comes from `Standing::rows(span)` / `standing.pad.bucket`.
+    #[cfg(feature = "device")]
+    pub(crate) fn window_bucket_rows(&self, live_rows: u32) -> u32 {
+        let standing = self.standing();
+        let span = self.window().span();
+        let ceiling = standing.rows(span).unwrap_or(standing.pad.bucket);
+        ceiling.max(self.ctx().pad().bucket).max(live_rows).max(1)
     }
 
     /// A fire-wide plane's rows cut to this window's, where planes are laid
@@ -3257,9 +3316,23 @@ impl<'c> Run<'c> {
         if !(self.is_step_window() || (any_reader && all_readout_rows)) {
             return false;
         }
-        #[cfg(feature = "rocm")]
-        let _ = (shape, window, has_lse, plain_for_grouped);
         // Wide-GQA grouped prefill gate (replaces retired `grouped_decode.rs`).
+        // On ROCm, `paged_decode_mfma` supports `group <= 16`; wider groups
+        // (e.g. DeepSeek V4 `hd=512, group=64`) exceed the 64 KiB LDS limit of
+        // the vector `paged_decode` fallback and must route through MFMA
+        // `paged_prefill` / `paged_prefill_wide` just like `main`.
+        #[cfg(feature = "rocm")]
+        {
+            let _ = window;
+            if plain_for_grouped && shape.num_kv_heads > 0 {
+                let group = shape.num_q_heads / shape.num_kv_heads;
+                let vector_lds_bytes =
+                    (u64::from(group) * u64::from(shape.head_dim) * 2 + u64::from(group) * 2) * 4;
+                if group > 16 && (!has_lse || vector_lds_bytes > 65_536) {
+                    return false;
+                }
+            }
+        }
         #[cfg(not(feature = "rocm"))]
         if plain_for_grouped && shape.num_kv_heads > 0 {
             let group = shape.num_q_heads / shape.num_kv_heads;

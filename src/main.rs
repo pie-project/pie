@@ -92,6 +92,12 @@ enum Command {
     /// Measure this machine's device and write its profile.
     Tune(ops::tune::TuneArgs),
 
+    /// Low-level diagnostics (teacher-forced logit dumps).
+    Debug {
+        #[command(subcommand)]
+        cmd: ops::debug::DebugCmd,
+    },
+
     Doctor,
 }
 
@@ -328,6 +334,9 @@ async fn run() -> anyhow::Result<ExitCode> {
             tokio::task::spawn_blocking(move || ops::kernel::run(cmd)).await??
         }
         Command::Tune(args) => tokio::task::spawn_blocking(move || ops::tune::run(args)).await??,
+        Command::Debug { cmd } => {
+            tokio::task::spawn_blocking(move || ops::debug::run(cmd)).await??
+        }
     };
 
     let code = answer.code();

@@ -6841,6 +6841,7 @@ dependencies = [
  "pie-poem-ir",
  "pie-profile",
  "runtime",
+ "serde",
  "serde_json",
  "tracing",
 ]

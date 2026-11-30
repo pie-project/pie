@@ -331,7 +331,8 @@ __global__ void embed_weighted(
     int hidden,
     int vocab,
     int taps,
-    const u32* __restrict__ win)
+    const u32* __restrict__ win,
+    const u64* __restrict__ expert_table)
 {
     const int n = blockIdx.x;
 
@@ -348,8 +349,10 @@ __global__ void embed_weighted(
         for (int t = 0; t < taps; ++t) {
             const i32 raw = row_ids[t];
             const int at = (raw >= 0 && raw < vocab) ? raw : 0;
-            acc += row_w[t] *
-                   Elem<T>::to_f32(table[static_cast<long long>(at) * hidden + i]);
+            const T* row_tbl = expert_table != nullptr
+                ? reinterpret_cast<const T*>(expert_table[at])
+                : (table + static_cast<long long>(at) * hidden);
+            acc += row_w[t] * Elem<T>::to_f32(row_tbl[i]);
         }
         out[i] = Elem<T>::from_f32(acc);
     }

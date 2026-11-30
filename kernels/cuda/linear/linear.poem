@@ -11,7 +11,7 @@ def _block_for(width):
 def _matmul_bias_bf16(call, dev):
     if call.attr("quant") != None:
         return None
-    if call.dtype("w") != dtype.bf16:
+    if not call.has("w") or call.dtype("w") != dtype.bf16:
         return None
     m = call.bucket_rows
     k = call.cols("act")
@@ -40,7 +40,7 @@ kernel(
 def _matmul_softcap_bf16(call, dev):
     if call.attr("quant") != None:
         return None
-    if call.dtype("w") != dtype.bf16:
+    if not call.has("w") or call.dtype("w") != dtype.bf16:
         return None
     m = call.bucket_rows
     k = call.cols("act")

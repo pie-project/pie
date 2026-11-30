@@ -818,6 +818,102 @@ pub fn backends() -> Vec<Backend> {
     out
 }
 
+/// Per-position summary emitted by [`teacher_forced_logits`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TeacherForcedStep {
+    pub pos: usize,
+    pub input_token: u32,
+    pub phase: &'static str,
+    pub vocab_size: usize,
+    pub top1_id: u32,
+    pub top1_logit: f32,
+    pub top1_logprob: f32,
+    pub next_token_id: Option<u32>,
+    pub next_logit: Option<f32>,
+    pub next_logprob: Option<f32>,
+    pub logits_hash: String,
+    pub top_k: Vec<TeacherForcedCandidate>,
+}
+
+/// One top-k vocabulary candidate entry for [`TeacherForcedStep`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TeacherForcedCandidate {
+    pub token_id: u32,
+    pub logit: f32,
+    pub logprob: f32,
+}
+
+/// Runs teacher-forced prefill + single-token decode on an imported `.zt`
+/// package using `engine-cuda` (CUDA or ROCm) and returns per-position
+/// logits/logprobs summaries.
+#[allow(clippy::too_many_arguments)]
+pub fn teacher_forced_logits(
+    artifact: &Path,
+    deployment: &str,
+    tokens: &[u32],
+    prefill: usize,
+    top_k: usize,
+    ordinal: i32,
+    profiles: Option<&Path>,
+    measure: bool,
+    dump_logits: Option<&Path>,
+) -> Result<Vec<TeacherForcedStep>, String> {
+    #[cfg(feature = "engine-cuda")]
+    {
+        let steps = engine_cuda::check::teacher_forced_logits(
+            artifact,
+            deployment,
+            tokens,
+            prefill,
+            top_k,
+            ordinal,
+            profiles,
+            measure,
+            dump_logits,
+        )?;
+        Ok(steps
+            .into_iter()
+            .map(|s| TeacherForcedStep {
+                pos: s.pos,
+                input_token: s.input_token,
+                phase: s.phase,
+                vocab_size: s.vocab_size,
+                top1_id: s.top1_id,
+                top1_logit: s.top1_logit,
+                top1_logprob: s.top1_logprob,
+                next_token_id: s.next_token_id,
+                next_logit: s.next_logit,
+                next_logprob: s.next_logprob,
+                logits_hash: format!("{:016x}", s.logits_hash),
+                top_k: s
+                    .top_k
+                    .into_iter()
+                    .map(|(token_id, logit, logprob)| TeacherForcedCandidate {
+                        token_id,
+                        logit,
+                        logprob,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+    #[cfg(not(feature = "engine-cuda"))]
+    {
+        let _ = (
+            artifact,
+            deployment,
+            tokens,
+            prefill,
+            top_k,
+            ordinal,
+            profiles,
+            measure,
+            dump_logits,
+        );
+        Err("`pie debug logits` requires building `pie` with `--features cuda` or `--features rocm`".into())
+    }
+}
+
 #[cfg(test)]
 mod cover_tests {}
 

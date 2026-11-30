@@ -294,6 +294,22 @@ pub fn decode(
         )
     } else {
         let waves = decode_waves(group, shape.head_dim);
+        // `paged_decode` declares `__shared__ float qs[G][D]`, `part_m/part_l[WAVES][G]`,
+        // and `part_o[WAVES][G][D]`; refuse before HIPRTC if LDS exceeds the 64 KiB cap
+        // (e.g. `hd=512, group=64` wants 262,656 B and must route through prefill).
+        let lds_bytes = (u64::from(group) * u64::from(shape.head_dim) * (1 + u64::from(waves))
+            + 2 * u64::from(waves) * u64::from(group))
+            * 4;
+        if lds_bytes > 65_536 {
+            return Err(refuse(
+                op,
+                format!(
+                    "paged_decode<{}, {group}, {waves}> requires {lds_bytes} B LDS (> 65536 B); \
+                     route wide-GQA decode through paged_prefill_wide",
+                    shape.head_dim
+                ),
+            ));
+        }
         (
             format!(
                 "::pie::attn::paged_decode<{}, {group}, {waves}, {hnd}, {fp8}, {}>",

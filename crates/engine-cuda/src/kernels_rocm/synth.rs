@@ -295,6 +295,9 @@ fn heads(region: &Region) -> Result<(), Refusal> {
 pub struct Synthesized {
     kernel: &'static Kernel,
     spread: Option<&'static Kernel>,
+    /// Set during `load()` if the packed tile spilled to HIP private scratch
+    /// while the narrower `spread` tile (`per == 1`) compiled spill-free.
+    force_spread: bool,
     ins: usize,
     outs: usize,
     width: u32,
@@ -426,6 +429,7 @@ pub fn synth_body_typed(
                 return Ok(Synthesized {
                     kernel,
                     spread: None,
+                    force_spread: false,
                     ins: ins.len(),
                     outs: outs.len(),
                     width,
@@ -502,6 +506,7 @@ pub fn synth_body_typed(
     Ok(Synthesized {
         kernel: laid(Schedule::Packed),
         spread,
+        force_spread: false,
         ins: ins.len(),
         outs: outs.len(),
         width,
@@ -580,12 +585,21 @@ impl Synthesized {
     }
 
     /// Compiles the kernel (or reads it from the disk cache) and loads it on
-    /// the current device: what a fire of it needs done first.
-    pub fn load(self) -> Result<(), Error> {
+    /// the current device: what a fire of it needs done first. If the packed
+    /// tile spills to HIP scratch while a narrower `spread` tile loads
+    /// spill-free, switches all launches to `spread`.
+    pub fn load(&mut self) -> Result<(), Error> {
         if let Some(spread) = self.spread {
             spread.load()?;
         }
-        self.kernel.load()
+        if let Err(err) = self.kernel.load() {
+            if self.spread.is_some() && err.to_string().contains("scratch") {
+                self.force_spread = true;
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Fires the kernel over `rows` rows, the stage window's live ones
@@ -629,8 +643,10 @@ impl Synthesized {
         (rows, parts): (u32, u32),
         schedule: Schedule,
     ) -> Result<(), Error> {
-        let (kernel, schedule) = match (schedule, self.spread) {
-            (Schedule::Spread, Some(spread)) => (spread, Schedule::Spread),
+        let (kernel, schedule) = match (schedule, self.spread, self.force_spread) {
+            (_, Some(spread), true) | (Schedule::Spread, Some(spread), false) => {
+                (spread, Schedule::Spread)
+            }
             _ => (self.kernel, Schedule::Packed),
         };
         if ins.len() != self.ins || outs.len() != self.outs {

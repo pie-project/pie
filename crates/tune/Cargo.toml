@@ -21,6 +21,7 @@ poem = { package = "pie-poem", path = "../poem", optional = true }
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 profile = { package = "pie-profile", path = "../profile" }
 runtime = { path = "../runtime", optional = true }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"
 

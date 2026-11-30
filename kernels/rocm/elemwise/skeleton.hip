@@ -133,17 +133,31 @@ struct RowSkeleton {
     const uint4* src[IN];
     // The vectors each parameter repeats every (a head's weight); else 0.
     int period[IN];
+    __host__ __device__ static constexpr int dtype(int k) { return static_cast<int>((DT >> (2 * k)) & 3ull); }
+    __host__ __device__ static constexpr int out_dtype(int k) { return static_cast<int>((OUT_DT >> (2 * k)) & 3ull); }
+    __host__ __device__ static constexpr bool any_in_f32() {
+        for (int k = 0; k < IN; ++k) {
+            if (dtype(k) == kF32) return true;
+        }
+        return false;
+    }
+    __host__ __device__ static constexpr bool any_out_f32() {
+        for (int k = 0; k < OUT; ++k) {
+            if (out_dtype(k) == kF32) return true;
+        }
+        return false;
+    }
+    static constexpr bool kAnyInF32 = any_in_f32();
+    static constexpr bool kAnyOutF32 = any_out_f32();
+
     // The vector of 8 each of this thread's slots holds (`ORDER`).
     unsigned at[VECS];
     uint4 in[IN][VECS];
     // An f32 plane's vector of 8 is two words; its last four elements here.
-    uint4 hi[IN][VECS];
+    uint4 hi[kAnyInF32 ? IN : 1][kAnyInF32 ? VECS : 1];
     uint4 out[OUT][VECS];
-    uint4 out_hi[OUT][VECS];
+    uint4 out_hi[kAnyOutF32 ? OUT : 1][kAnyOutF32 ? VECS : 1];
     float ones[IN];
-
-    __host__ __device__ static constexpr int dtype(int k) { return static_cast<int>((DT >> (2 * k)) & 3ull); }
-    __host__ __device__ static constexpr int out_dtype(int k) { return static_cast<int>((OUT_DT >> (2 * k)) & 3ull); }
 
     // Where the skeleton's row, part `part` of the planes' row `of`, starts in
     // `plane`: a row its own (`whole`), or one element.
@@ -216,12 +230,14 @@ struct RowSkeleton {
         if (slot >= vectors) return;
         const int i = static_cast<int>(at[p]);
         const int v = period[k] > 0 ? i % period[k] : i;
-        if (dtype(k) == kF32) {
-            in[k][p] = src[k][2 * v];
-            hi[k][p] = src[k][2 * v + 1];
-        } else {
-            in[k][p] = src[k][v];
+        if constexpr (kAnyInF32) {
+            if (dtype(k) == kF32) {
+                in[k][p] = src[k][2 * v];
+                hi[k][p] = src[k][2 * v + 1];
+                return;
+            }
         }
+        in[k][p] = src[k][v];
     }
 
     // Parameter `k`'s vectors from `src[k]`.
@@ -268,9 +284,11 @@ struct RowSkeleton {
     }
 
     __device__ __forceinline__ float ld(int k, int e) const {
-        if (dtype(k) == kF32) {
-            const uint4& word = e % 8 < 4 ? in[k][e / 8] : hi[k][e / 8];
-            return reinterpret_cast<const float*>(&word)[e % 4];
+        if constexpr (kAnyInF32) {
+            if (dtype(k) == kF32) {
+                const uint4& word = e % 8 < 4 ? in[k][e / 8] : hi[k][e / 8];
+                return reinterpret_cast<const float*>(&word)[e % 4];
+            }
         }
         return to_f32(reinterpret_cast<const bf16*>(&in[k][e / 8])[e % 8]);
     }
@@ -278,10 +296,12 @@ struct RowSkeleton {
     // `v` as result `k` holds it: rounded to the plane's bf16, which is
     // what a later read of the result sees, read back from the stored bits.
     __device__ __forceinline__ float st(int k, int e, float v) {
-        if (out_dtype(k) == kF32) {
-            uint4& word = e % 8 < 4 ? out[k][e / 8] : out_hi[k][e / 8];
-            reinterpret_cast<float*>(&word)[e % 4] = v;
-            return v;
+        if constexpr (kAnyOutF32) {
+            if (out_dtype(k) == kF32) {
+                uint4& word = e % 8 < 4 ? out[k][e / 8] : out_hi[k][e / 8];
+                reinterpret_cast<float*>(&word)[e % 4] = v;
+                return v;
+            }
         }
         const bf16 stored = from_f32<bf16>(v);
         reinterpret_cast<bf16*>(&out[k][e / 8])[e % 8] = stored;

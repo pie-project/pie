@@ -270,6 +270,7 @@ impl Run<'_> {
                 self.tensor(*ids),
                 self.tensor(*weights),
                 self.tensor(*table),
+                self.bank_table(*table),
                 *vocab,
                 &mut self.tensor(*y),
             ),

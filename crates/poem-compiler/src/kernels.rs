@@ -707,7 +707,7 @@ mod tests {
                     "lse", "streams", "normed", "gates", "hyper", "key", "query", "value", "m",
                     "ba", "dt_bias", "a_log", "kv_a", "kv_c", "k_pe", "q_nope", "q_pe", "base_y",
                     "lora_y", "weights", "peer0", "peer1", "peer2", "qg", "k", "v", "q_norm",
-                    "k_norm", "q_out",
+                    "k_norm", "q_out", "z", "gate_up", "down",
                 ] {
                     call.dtypes.insert(slot.into(), Dtype::Bf16);
                     call.cols.insert(slot.into(), 128);
@@ -768,6 +768,8 @@ mod tests {
                 call.attrs.insert("hi".into(), BoundAttr::F32(5.0));
                 call.attrs.insert("inter".into(), BoundAttr::U32(128));
                 call.attrs
+                    .insert("intermediate".into(), BoundAttr::U32(128));
+                call.attrs
                     .insert("act".into(), BoundAttr::Str("swiglu".into()));
                 call.attrs
                     .insert("form".into(), BoundAttr::Str("scale_shift".into()));
@@ -782,9 +784,16 @@ mod tests {
                     sm_minor: 0,
                     ..dev.clone()
                 };
+                let mut call_b1 = call.clone();
+                call_b1.bucket_rows = 1;
                 let plan = eval_configure_variants(cfg, &call, &dev)
                     .unwrap_or_else(|e| {
                         panic!("[{target}] `{}` configure() errored: {e}", spec.symbol)
+                    })
+                    .or_else(|| {
+                        eval_configure_variants(cfg, &call_b1, &dev).unwrap_or_else(|e| {
+                            panic!("[{target}] `{}` configure(b=1) errored: {e}", spec.symbol)
+                        })
                     })
                     .or_else(|| {
                         eval_configure_variants(cfg, &call, &dev_sm100).unwrap_or_else(|e| {
@@ -1207,10 +1216,10 @@ mod tests {
         }
 
         #[derive(Debug, PartialEq, Eq)]
-        struct SlangLayout {
-            storage_bindings: usize,
-            params_bytes: usize,
-            threads: [u32; 3],
+        pub struct SlangLayout {
+            pub storage_bindings: usize,
+            pub params_bytes: usize,
+            pub threads: [u32; 3],
         }
 
         fn slang_defines_for_entry(slang_src: &str, entry: &str) -> Option<Vec<(String, String)>> {
@@ -1286,26 +1295,111 @@ mod tests {
             let text = std::fs::read_to_string(&refl_json).ok()?;
             let _ = std::fs::remove_file(&refl_json);
             let _ = std::fs::remove_file(&out_bin);
-            // Zero-dependency parse of slangc's reflection JSON:
-            // - `"kind": "resource"` counts storage buffer bindings.
-            // - `"kind": "constantBuffer"` / `"parameterBlock"` carries `"size": <N>`
-            //   for the `Params` uniform / push-constant block.
-            // - `"threadGroupSize": [X, Y, Z]` gives `[numthreads]`.
-            let storage_bindings = text.matches("\"kind\": \"resource\"").count();
+            Some(parse_slangc_reflection_json(&text))
+        }
+
+        /// Parses `slangc -reflection-json` without external JSON crates:
+        /// - Walks top-level objects in `"parameters": [ ... ]` and counts each
+        ///   parameter whose object declares `"kind": "resource"` at most once
+        ///   (slangc 2026.17 repeats `"kind": "resource"` inside both `"type"`
+        ///   and nested layout/entry-point fields, which naive substring
+        ///   counting double-counts).
+        /// - Extracts `"size": <N>` from the `Params` `constantBuffer` /
+        ///   `parameterBlock` entry.
+        /// - Extracts `"threadGroupSize": [X, Y, Z]`.
+        pub fn parse_slangc_reflection_json(text: &str) -> SlangLayout {
+            fn skip_json_string(bytes: &[u8], mut i: usize) -> usize {
+                // `bytes[i]` is opening `"`
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => return i + 1,
+                        _ => i += 1,
+                    }
+                }
+                bytes.len()
+            }
+
+            fn extract_top_level_param_objects(text: &str) -> Vec<&str> {
+                let Some(ppos) = text.find("\"parameters\"") else {
+                    return Vec::new();
+                };
+                let after = &text[ppos + "\"parameters\"".len()..];
+                let Some(arr_off) = after.find('[') else {
+                    return Vec::new();
+                };
+                let slice = &after[arr_off + 1..];
+                let bytes = slice.as_bytes();
+                let mut out = Vec::new();
+                let mut i = 0usize;
+                let mut depth = 0i32;
+                let mut obj_start: Option<usize> = None;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'"' => {
+                            i = skip_json_string(bytes, i);
+                            continue;
+                        }
+                        b'{' => {
+                            if depth == 0 {
+                                obj_start = Some(i);
+                            }
+                            depth += 1;
+                        }
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0
+                                && let Some(start) = obj_start.take()
+                            {
+                                out.push(&slice[start..=i]);
+                            }
+                        }
+                        b']' if depth == 0 => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                out
+            }
+
+            let params = extract_top_level_param_objects(text);
+            let mut storage_bindings = 0usize;
             let mut params_bytes = 0usize;
-            for cb_marker in [
-                "\"kind\": \"constantBuffer\"",
-                "\"kind\": \"parameterBlock\"",
-            ] {
-                if let Some(pos) = text.find(cb_marker) {
-                    let tail = &text[pos..];
-                    if let Some(spos) = tail.find("\"size\":") {
-                        let after = tail[spos + "\"size\":".len()..].trim_start();
+            for obj in &params {
+                let is_cb = obj.contains("\"kind\": \"constantBuffer\"")
+                    || obj.contains("\"kind\": \"parameterBlock\"");
+                if is_cb {
+                    if params_bytes == 0
+                        && let Some(spos) = obj.find("\"size\":")
+                    {
+                        let after = obj[spos + "\"size\":".len()..].trim_start();
                         let digits: String =
                             after.chars().take_while(|c| c.is_ascii_digit()).collect();
                         if let Ok(sz) = digits.parse::<usize>() {
                             params_bytes = sz;
-                            break;
+                        }
+                    }
+                } else if obj.contains("\"kind\": \"resource\"") {
+                    storage_bindings += 1;
+                }
+            }
+            if params.is_empty() {
+                storage_bindings = text.matches("\"kind\": \"resource\"").count();
+                for cb_marker in [
+                    "\"kind\": \"constantBuffer\"",
+                    "\"kind\": \"parameterBlock\"",
+                ] {
+                    if let Some(pos) = text.find(cb_marker) {
+                        let tail = &text[pos..];
+                        if let Some(spos) = tail.find("\"size\":") {
+                            let after = tail[spos + "\"size\":".len()..].trim_start();
+                            let digits: String =
+                                after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                            if let Ok(sz) = digits.parse::<usize>() {
+                                params_bytes = sz;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1325,11 +1419,11 @@ mod tests {
                     }
                 }
             }
-            Some(SlangLayout {
+            SlangLayout {
                 storage_bindings,
                 params_bytes,
                 threads,
-            })
+            }
         }
 
         fn try_cpp_slang_layout(
@@ -1662,5 +1756,305 @@ kernel(
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    #[test]
+    fn parse_slangc_reflection_json_handles_duplicate_resource_kinds() {
+        // Slang 2026.17 emits `"kind": "resource"` twice per StructuredBuffer
+        // (e.g. once in parameter `"type"` and once in nested `"typeLayout"` or
+        // `"entryPoints"`). Verify `mla.slang` (`PIE_LATENTS=1`) reports 4
+        // storage bindings, 16-byte Params, and [256, 1, 1] threads.
+        let slang_2026_json = r#"{
+  "parameters": [
+    {
+      "name": "kv_a",
+      "binding": {"kind": "descriptorTableSlot", "index": 0},
+      "type": {"kind": "resource", "baseShape": "structuredBuffer"},
+      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
+    },
+    {
+      "name": "norm_weight",
+      "binding": {"kind": "descriptorTableSlot", "index": 1},
+      "type": {"kind": "resource", "baseShape": "structuredBuffer"},
+      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
+    },
+    {
+      "name": "kv_c",
+      "binding": {"kind": "descriptorTableSlot", "index": 2},
+      "type": {"kind": "resource", "baseShape": "structuredBuffer"},
+      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
+    },
+    {
+      "name": "k_pe",
+      "binding": {"kind": "descriptorTableSlot", "index": 3},
+      "type": {"kind": "resource", "baseShape": "structuredBuffer"},
+      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
+    },
+    {
+      "name": "params",
+      "binding": {"kind": "pushConstantBuffer", "index": 0},
+      "type": {
+        "kind": "constantBuffer",
+        "elementVarLayout": {
+          "type": {
+            "kind": "struct",
+            "binding": {"kind": "uniform", "size": 16}
+          }
+        }
+      }
+    }
+  ],
+  "entryPoints": [
+    {
+      "name": "main",
+      "stage": "compute",
+      "threadGroupSize": [256, 1, 1],
+      "bindings": [
+        {"type": {"kind": "resource"}},
+        {"type": {"kind": "resource"}},
+        {"type": {"kind": "resource"}},
+        {"type": {"kind": "resource"}}
+      ]
+    }
+  ]
+}"#;
+        let layout = abi_check::parse_slangc_reflection_json(slang_2026_json);
+        assert_eq!(layout.storage_bindings, 4);
+        assert_eq!(layout.params_bytes, 16);
+        assert_eq!(layout.threads, [256, 1, 1]);
+    }
+
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    #[test]
+    fn every_manifest_configure_succeeds_on_catalog_bound_calls() {
+        use poem_ir::{Dim, KernelImpl, Platform, Ty};
+        use std::collections::HashMap;
+
+        let deployments = [
+            "qwen3-0.6b-bf16-kv-bf16",
+            "qwen35-d0.8b-vision-mtp-bf16-kv-bf16",
+            "gemma4-e2b-bf16-kv-bf16",
+            "gptoss-20b-u4g64-mxfp4-kv-bf16",
+            "gptoss-20b-bf16-kv-bf16",
+            "dots3-note-mini-bf16-kv-bf16",
+        ];
+        let targets = [
+            (
+                "cuda",
+                Platform::Cuda,
+                poem::star::pattern::DevSnapshot {
+                    target: "cuda".into(),
+                    sm_major: 12,
+                    sm_minor: 0,
+                    sm_count: 142,
+                    max_smem: 49152,
+                    max_smem_optin: 101376,
+                    ipc_p2p: false,
+                    max_storage_buffers: 16,
+                },
+            ),
+            (
+                "rocm",
+                Platform::Cuda,
+                poem::star::pattern::DevSnapshot {
+                    target: "rocm".into(),
+                    sm_major: 9,
+                    sm_minor: 4,
+                    sm_count: 304,
+                    max_smem: 65536,
+                    max_smem_optin: 65536,
+                    ipc_p2p: false,
+                    max_storage_buffers: 16,
+                },
+            ),
+            (
+                "metal",
+                Platform::Metal,
+                poem::star::pattern::DevSnapshot {
+                    target: "metal".into(),
+                    sm_major: 3,
+                    sm_minor: 0,
+                    sm_count: 40,
+                    max_smem: 32768,
+                    max_smem_optin: 32768,
+                    ipc_p2p: false,
+                    max_storage_buffers: 31,
+                },
+            ),
+            (
+                "vulkan",
+                Platform::Vulkan,
+                poem::star::pattern::DevSnapshot {
+                    target: "vulkan".into(),
+                    sm_major: 1,
+                    sm_minor: 3,
+                    sm_count: 64,
+                    max_smem: 32768,
+                    max_smem_optin: 32768,
+                    ipc_p2p: false,
+                    max_storage_buffers: 16,
+                },
+            ),
+            (
+                "wgpu",
+                Platform::Wgpu,
+                poem::star::pattern::DevSnapshot {
+                    target: "wgpu".into(),
+                    sm_major: 1,
+                    sm_minor: 0,
+                    sm_count: 32,
+                    max_smem: 16384,
+                    max_smem_optin: 16384,
+                    ipc_p2p: false,
+                    max_storage_buffers: 8,
+                },
+            ),
+            (
+                "cerebras",
+                Platform::Cuda,
+                poem::star::pattern::DevSnapshot {
+                    target: "cerebras".into(),
+                    sm_major: 3,
+                    sm_minor: 0,
+                    sm_count: 900_000,
+                    max_smem: 49152,
+                    max_smem_optin: 49152,
+                    ipc_p2p: false,
+                    max_storage_buffers: 16,
+                },
+            ),
+        ];
+
+        type SlotSlices<'a> = (&'a [String], &'a [String], &'a [String]);
+        let mut total_checked = 0usize;
+        for (target, platform, dev) in &targets {
+            let catalog = builtin_catalog(target);
+            let slots_by_sym: HashMap<&str, SlotSlices<'_>> = catalog
+                .patterns
+                .iter()
+                .map(|p| {
+                    (
+                        p.symbol.as_str(),
+                        (p.ins.as_slice(), p.outs.as_slice(), p.attrs.as_slice()),
+                    )
+                })
+                .collect();
+            for dep in &deployments {
+                let Some(d) = crate::catalog::deployment(dep) else {
+                    continue;
+                };
+                let Ok(traced) = d.try_trace(*platform) else {
+                    continue;
+                };
+                let annotated = crate::fuse::select::annotate_specs(
+                    traced,
+                    &catalog,
+                    &std::collections::BTreeMap::new(),
+                );
+                for cover in &annotated.covers {
+                    for cand in &cover.candidates {
+                        let Some(call) = &cand.call else { continue };
+                        let Some(&(in_names, out_names, attr_names)) =
+                            slots_by_sym.get(call.symbol.as_str())
+                        else {
+                            continue;
+                        };
+                        let matching_specs: Vec<_> = catalog
+                            .specs
+                            .iter()
+                            .filter(|s| s.symbol == call.symbol)
+                            .collect();
+                        for spec in matching_specs {
+                            let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+                                continue;
+                            };
+                            for bucket_rows in [1u32, 32] {
+                                let mut snap = poem::star::pattern::CallSnapshot {
+                                    symbol: call.symbol.clone(),
+                                    alt: u32::from(call.alt),
+                                    bucket_rows,
+                                    fan: 1,
+                                    ..Default::default()
+                                };
+                                for (i, opt_vid) in call.ins.iter().enumerate() {
+                                    let Some(vid) = opt_vid else { continue };
+                                    let name =
+                                        in_names.get(i).cloned().unwrap_or_else(|| i.to_string());
+                                    if let Some(Ty::Tensor { dtype, shape }) =
+                                        annotated.values.get(vid.0 as usize).map(|v| &v.ty)
+                                    {
+                                        let cols = shape
+                                            .last()
+                                            .and_then(|d| match d {
+                                                Dim::Const(c) => u32::try_from(*c).ok(),
+                                                _ => None,
+                                            })
+                                            .unwrap_or(0);
+                                        snap.dtypes.insert(name.clone(), *dtype);
+                                        snap.cols.insert(name.clone(), cols);
+                                        snap.strides.insert(name, cols);
+                                    }
+                                }
+                                for (i, opt_vid) in call.outs.iter().enumerate() {
+                                    let Some(vid) = opt_vid else { continue };
+                                    let name = out_names
+                                        .get(i)
+                                        .cloned()
+                                        .unwrap_or_else(|| format!("out{i}"));
+                                    if let Some(Ty::Tensor { dtype, shape }) =
+                                        annotated.values.get(vid.0 as usize).map(|v| &v.ty)
+                                    {
+                                        let cols = shape
+                                            .last()
+                                            .and_then(|d| match d {
+                                                Dim::Const(c) => u32::try_from(*c).ok(),
+                                                _ => None,
+                                            })
+                                            .unwrap_or(0);
+                                        snap.dtypes.entry(name.clone()).or_insert(*dtype);
+                                        snap.cols.entry(name.clone()).or_insert(cols);
+                                        snap.strides.entry(name).or_insert(cols);
+                                    }
+                                }
+                                for (i, val) in call.attrs.iter().enumerate() {
+                                    let name = attr_names
+                                        .get(i)
+                                        .cloned()
+                                        .unwrap_or_else(|| format!("attr{i}"));
+                                    snap.attrs.insert(name, val.clone());
+                                }
+                                if let Err(e) =
+                                    poem::star::pattern::eval_configure_variants(cfg, &snap, dev)
+                                {
+                                    panic!(
+                                        "[{target}] `{dep}` `{}` (bucket={bucket_rows}) configure() errored: {e}",
+                                        call.symbol
+                                    );
+                                }
+                                // Also verify quantized/unresolvable weight slot (`w` removed) declines cleanly!
+                                if snap.dtypes.contains_key("w") {
+                                    let mut missing_w = snap.clone();
+                                    missing_w.dtypes.remove("w");
+                                    if let Err(e) = poem::star::pattern::eval_configure_variants(
+                                        cfg, &missing_w, dev,
+                                    ) {
+                                        panic!(
+                                            "[{target}] `{dep}` `{}` with quantized/unresolvable `w` errored: {e}",
+                                            call.symbol
+                                        );
+                                    }
+                                }
+                                total_checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            total_checked > 50,
+            "expected >50 catalog bound calls checked, got {total_checked}"
+        );
     }
 }

@@ -401,7 +401,7 @@ __global__ __launch_bounds__(64 * WAVES) void pie_paged_decode_mfma(
     u32 kvh,
     u32 window_len,
     u64 k_stride,
-    float sm_scale
+    float scale_log2
 ) {
     const auto* hdr = reinterpret_cast<const MfmaDecodeHeader*>(step_plan_slab);
     const i32* req_idx = reinterpret_cast<const i32*>(hdr + 1);
@@ -433,8 +433,7 @@ __global__ __launch_bounds__(64 * WAVES) void pie_paged_decode_mfma(
     p.q_stride_n = static_cast<i32>(qh * static_cast<u32>(D));
     p.q_stride_h = D;
     p.window_left = window_len > 0u ? static_cast<i32>(window_len) - 1 : -1;
-    const float eff_scale = sm_scale > 0.f ? sm_scale : rsqrtf(static_cast<float>(D));
-    p.scale_log2 = eff_scale * 1.4426950408889634f;
+    p.scale_log2 = scale_log2;
     p.partition = partition;
     p.stride_page = k_stride > 0u
         ? static_cast<i64>(k_stride)
@@ -611,7 +610,8 @@ extern "C" __global__ void pie_paged_mfma_decode_prepare(
     uint32_t padded_batch,
     uint32_t max_lanes,
     uint32_t window_len,
-    uint32_t max_splits_cap
+    uint32_t max_splits_cap,
+    uint32_t chunk_floor_tokens
 ) {
     (void)window_len;
     __shared__ uint32_t s_max_pages;
@@ -669,7 +669,8 @@ extern "C" __global__ void pie_paged_mfma_decode_prepare(
     __syncthreads();
 
     const uint32_t cap = (max_splits_cap == 0u) ? 1u : max_splits_cap;
-    const uint32_t floor_pages = (256u >= page_size) ? (256u / page_size) : 1u;
+    const uint32_t eff_floor_toks = (chunk_floor_tokens > 0u) ? chunk_floor_tokens : 64u;
+    const uint32_t floor_pages = (eff_floor_toks >= page_size) ? (eff_floor_toks / page_size) : 1u;
     const uint32_t min_for_splits = (s_max_pages + cap - 1u) / cap;
     uint32_t lo = (floor_pages > min_for_splits) ? floor_pages : min_for_splits;
     if (num_seqs >= padded_batch) lo = s_max_pages;

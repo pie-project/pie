@@ -300,8 +300,9 @@ def _pat_residual_add_rmsnorm_matmul(plus_one):
 pattern_def(
     symbol = "fused.residual_add_rmsnorm_matmul",
     patterns = [_pat_residual_add_rmsnorm_matmul(False), _pat_residual_add_rmsnorm_matmul(True)],
-    ins = ["x", "y", "weight", "w"],
+    ins = ["x", "y", "weight", "w", "in_s", "sc"],
     outs = ["y_out", "out", "z"],
+    attrs = ["plus_one", "eps", "quant"],
     priority = 390,
 )
 
@@ -327,7 +328,8 @@ def _pat_residual_add_rmsnorm_mlp(plus_one):
 pattern_def(
     symbol = "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
     patterns = [_pat_residual_add_rmsnorm_mlp(False), _pat_residual_add_rmsnorm_mlp(True)],
-    ins = ["x", "y", "weight", "gate_up", "down"],
+    ins = ["x", "y", "weight", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
     outs = ["y_out", "out", "z"],
+    attrs = ["plus_one", "eps", "intermediate", "gu_quant", "dn_quant"],
     priority = 610,
 )

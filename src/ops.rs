@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod debug;
 pub mod doctor;
 pub mod inferlet;
 pub mod kernel;
