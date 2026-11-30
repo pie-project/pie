@@ -5,12 +5,14 @@
 
 def _metal_embed_vocab_shard_bf16(call, dev):
     w = max(call.cols("x"), 1)
+    local = call.attr("local", 0)
+    offset = call.attr("offset", 0)
     return launch(
         source = "embed.metal",
         entry = "embed_vocab_shard_bfloat16",
         grid = [w, max(call.bucket_rows, 1), 1],
         block = [256, 1, 1],
-        args = [IN("ids"), IN("x", offset = False), OUT("y"), w],
+        args = [IN("ids"), IN("x", offset = False), OUT("y"), w, local, offset],
     )
 
 kernel(

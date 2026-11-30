@@ -64,6 +64,39 @@ pub(super) fn unfireable_line(
     )
 }
 
+/// Whether every `Attn::ScoreCapture` node in `trace` reads a native `Bf16`
+/// KV pool with a supported head dimension (`<= 512`). Pools stored as `E4m3`
+/// or quantized formats cannot run `attn.score_capture`, so scored classes
+/// must not be armed on them.
+pub(crate) fn trace_supports_score_capture(trace: &poem_ir::Trace) -> bool {
+    let mut saw_capture = false;
+    for node in &trace.nodes {
+        let poem_ir::Operation::Attn(poem_ir::Attn::ScoreCapture {
+            cache, head_dim, ..
+        }) = &node.op
+        else {
+            continue;
+        };
+        saw_capture = true;
+        if *head_dim > 512 {
+            return false;
+        }
+        let Some(poem_ir::Def::Cache(row)) = trace.values.get(cache.0 as usize).map(|v| &v.def)
+        else {
+            return false;
+        };
+        let Some(poem_ir::CacheRow::Kv {
+            dtype: poem_ir::Dtype::Bf16,
+            rows: None,
+            ..
+        }) = trace.caches.get(*row as usize)
+        else {
+            return false;
+        };
+    }
+    saw_capture
+}
+
 /// Sparse decode rungs armed for scored classes (`Builtin::Scores`): single-lane
 /// decode (`buckets[0]`, typically 1) plus `decode_top`. Single-lane eviction
 /// decodes pay zero padding, while multi-lane scored decodes pad to `decode_top`
@@ -427,9 +460,20 @@ impl Shell {
             _ => Vec::new(),
         };
         let decode_top = self.bucket_for(ceiling).unwrap_or(ceiling);
-        let scored_decode_buckets = scored_decode_buckets(&self.budget.buckets, decode_top);
-        let scored_prefill_buckets = scored_prefill_buckets(&self.budget.buckets);
+        let scored = engine::load::armed::scored_classes(&self.landing);
+        let can_score = trace_supports_score_capture(&self.trace);
+        let scored_decode_buckets = if can_score {
+            scored_decode_buckets(&self.budget.buckets, decode_top)
+        } else {
+            Vec::new()
+        };
+        let scored_prefill_buckets = if can_score {
+            scored_prefill_buckets(&self.budget.buckets)
+        } else {
+            Vec::new()
+        };
         let decode_top_scored = scored_decode_buckets.last().copied().unwrap_or(decode_top);
+        let skip_unarmable_scored = |class: usize| !can_score && scored.contains(class);
         let deployment = Deployment {
             ceiling,
             decode_top,
@@ -439,13 +483,16 @@ impl Shell {
                 .decoding
                 .iter()
                 .filter(|class| {
-                    textual(*class) && (self.tiers.plain.contains(*class) || switched(*class))
+                    textual(*class)
+                        && !skip_unarmable_scored(*class)
+                        && (self.tiers.plain.contains(*class) || switched(*class))
                 })
                 .collect(),
             prefilling: (0..classes)
                 .filter(|class| {
                     !self.decoding.contains(*class)
                         && textual(*class)
+                        && !skip_unarmable_scored(*class)
                         && (self.tiers.plain.contains(*class) || switched(*class))
                 })
                 .collect(),
@@ -460,6 +507,7 @@ impl Shell {
                 .chain((0..classes).filter(|class| !self.decoding.contains(*class)))
                 .filter(|class| {
                     textual(*class)
+                        && !skip_unarmable_scored(*class)
                         && !self.landing[*class].is_empty()
                         && self.tiers.plain.contains(*class)
                 })
@@ -470,7 +518,7 @@ impl Shell {
             drafting: (0..classes)
                 .filter(|class| !self.landing[*class].iter().any(poem_ir::Request::plain))
                 .collect(),
-            scored: engine::load::armed::scored_classes(&self.landing),
+            scored,
             scored_decode_buckets,
             scored_prefill_buckets,
             decoding: self.decoding.clone(),
@@ -775,5 +823,75 @@ mod tests {
         // at sparse power-of-four rungs from 64 + top.
         assert_eq!(buckets_of_class(2), vec![1, 48]);
         assert_eq!(buckets_of_class(3), vec![64, 128]);
+    }
+
+    #[test]
+    fn trace_supports_score_capture_checks_native_bf16_kv() {
+        let mk = |dtype: poem_ir::Dtype| -> poem_ir::Trace {
+            poem_ir::Trace {
+                name: "score-kv-check".into(),
+                platform: poem_ir::Platform::Cuda,
+                params: Vec::new(),
+                caches: vec![poem_ir::CacheRow::Kv {
+                    name: "kv0".into(),
+                    planes: vec![128, 128],
+                    dtype,
+                    window: None,
+                    head_dim: 64,
+                    live: None,
+                    shard: poem_ir::Split::Replicated,
+                    rows: None,
+                }],
+                values: vec![
+                    poem_ir::ValueDecl {
+                        ty: poem_ir::Ty::Tensor {
+                            shape: Vec::new(),
+                            dtype,
+                        },
+                        def: poem_ir::Def::Cache(0),
+                    },
+                    poem_ir::ValueDecl {
+                        ty: poem_ir::Ty::Tensor {
+                            shape: vec![poem_ir::Dim::Tokens, poem_ir::Dim::Const(128)],
+                            dtype: poem_ir::Dtype::Bf16,
+                        },
+                        def: poem_ir::Def::Input(poem_ir::RuntimeInput::Tokens),
+                    },
+                    poem_ir::ValueDecl {
+                        ty: poem_ir::Ty::Tensor {
+                            shape: vec![poem_ir::Dim::Capturing, poem_ir::Dim::Const(64)],
+                            dtype: poem_ir::Dtype::F32,
+                        },
+                        def: poem_ir::Def::Op(0),
+                    },
+                ],
+                nodes: vec![poem_ir::Node {
+                    op: poem_ir::Operation::Attn(poem_ir::Attn::ScoreCapture {
+                        q: poem_ir::ValueId(1),
+                        plan: poem_ir::ValueId(1),
+                        cache: poem_ir::ValueId(0),
+                        head_dim: 64,
+                        kv_heads: 2,
+                        q_heads: 2,
+                        sm_scale: 0.125,
+                        observe: 1,
+                        into: None,
+                        scores: poem_ir::ValueId(2),
+                    }),
+                    guard: poem_ir::Guard::Always,
+                    layer: Some(0),
+                }],
+                outputs: Vec::new(),
+                drafter: None,
+                facts: poem_ir::Facts::default(),
+                inputs: Vec::new(),
+                covers: Vec::new(),
+                cover_hints: Vec::new(),
+                banks: Vec::new(),
+                ragged_axes: Vec::new(),
+            }
+        };
+        assert!(trace_supports_score_capture(&mk(poem_ir::Dtype::Bf16)));
+        assert!(!trace_supports_score_capture(&mk(poem_ir::Dtype::E4m3)));
     }
 }

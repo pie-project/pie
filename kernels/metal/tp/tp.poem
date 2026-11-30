@@ -44,12 +44,15 @@ def _metal_tp_sum(call, dev):
     if suf == None or suf == "uint32":
         return None
     n = call.bucket_rows * max(call.cols("x"), 1)
+    world = call.attr("world", 1)
+    stride = call.attr("stride", n)
+    offset = call.attr("offset", 0)
     return launch(
         source = "exchange.metal",
         entry = "tp_sum_{}".format(suf),
         grid = [max(n, 1), 1, 1],
         block = [min(256, max(n, 1)), 1, 1],
-        args = [IN("x"), OUT("y"), n],
+        args = [IN("x"), OUT("y"), n, world, stride, offset],
     )
 
 kernel(
@@ -68,12 +71,16 @@ def _metal_tp_gather(call, dev):
     if suf == None:
         return None
     n = call.bucket_rows * max(call.cols("x"), 1)
+    world = call.attr("world", 1)
+    stride = call.attr("stride", n)
+    total = call.attr("total", n)
+    offset = call.attr("offset", 0)
     return launch(
         source = "exchange.metal",
         entry = "tp_gather_{}".format(suf),
         grid = [max(n, 1), 1, 1],
         block = [min(256, max(n, 1)), 1, 1],
-        args = [IN("x"), OUT("y"), n],
+        args = [IN("x"), OUT("y"), n, world, stride, total, offset],
     )
 
 kernel(
@@ -93,12 +100,15 @@ def _metal_tp_gather_rows(call, dev):
     if suf == None or suf == "uint32":
         return None
     w = max(call.cols("x"), 1)
+    world = call.attr("world", 1)
+    stride = call.attr("stride", call.bucket_rows * w)
+    row0 = call.attr("row0", 0)
     return launch(
         source = "exchange.metal",
         entry = "tp_gather_rows_{}".format(suf),
         grid = [w, max(call.bucket_rows, 1), 1],
         block = [min(256, w), 1, 1],
-        args = [IN("x"), OUT("y"), w],
+        args = [IN("x"), OUT("y"), w, world, stride, row0],
     )
 
 kernel(

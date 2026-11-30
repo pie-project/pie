@@ -894,9 +894,9 @@ mod tests {
                     "--nocapture",
                     "--test-threads=1",
                 ])
-                .env("PIE_TP_TEST_RANK", rank.to_string())
-                .env("PIE_TP_TEST_SHM", &shm)
-                .env("PIE_TP_TEST_MODE", mode)
+                .env("PIE_TEST_TP_RANK", rank.to_string())
+                .env("PIE_TEST_TP_SHM", &shm)
+                .env("PIE_TEST_TP_MODE", mode)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -916,9 +916,9 @@ mod tests {
     #[test]
     fn tp_pair_worker() {
         if let (Ok(rank), Ok(shm), Ok(mode)) = (
-            std::env::var("PIE_TP_TEST_RANK"),
-            std::env::var("PIE_TP_TEST_SHM"),
-            std::env::var("PIE_TP_TEST_MODE"),
+            std::env::var("PIE_TEST_TP_RANK"),
+            std::env::var("PIE_TEST_TP_SHM"),
+            std::env::var("PIE_TEST_TP_MODE"),
         ) {
             worker(rank.parse().unwrap(), &shm, &mode);
         }

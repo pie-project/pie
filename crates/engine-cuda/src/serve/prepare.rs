@@ -800,22 +800,24 @@ impl Shell {
             }
         });
         // Scored classes arm at sparse decode (`[1, decode_top]`) and prefill
-        // (`64, 256, 1024, ... + top`) rungs; a live scored fire pads up to
-        // the next armed rung of its kind and replays its recorded body there.
+        // (`64, 256, 1024, ... + top`) rungs; a live pure-scored fire pads up
+        // to the next armed rung of its kind and replays its recorded body
+        // there. Mixed fires (plain lanes beside a capturing lane) keep their
+        // natural bucket so plain lanes stay on their normal GEMM rung.
         if forced.is_none()
             && !self.budget.buckets.is_empty()
-            && lanes.iter().any(|seated| {
-                self.trace
-                    .facts
-                    .holds(seated.lane.word, poem_ir::Builtin::Scores)
-            })
+            && !submitted.is_empty()
+            && super::arming::targets::trace_supports_score_capture(&self.trace)
+            && submitted
+                .iter()
+                .all(|lane| self.trace.facts.holds(lane.word, poem_ir::Builtin::Scores))
         {
             let rows = at.unwrap_or_else(|| lane_rows.iter().sum());
             let all_decode = lane_rows.iter().all(|&r| r == 1)
-                && lanes.iter().all(|seated| {
+                && submitted.iter().all(|lane| {
                     self.compiled
                         .classes
-                        .class_of(seated.lane.word)
+                        .class_of(lane.word)
                         .is_some_and(|class| self.decoding.contains(class))
                 });
             let rung = if all_decode {
