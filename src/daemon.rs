@@ -137,23 +137,48 @@ impl Ctx {
             }
             res = &mut fault_rx => {
                 let reason = res.unwrap_or_else(|_| "fatal shard fault".into());
-                tracing::error!(
-                    reason = %reason,
-                    grace_secs = server::DRAIN_GRACE.as_secs(),
-                    "{}: fatal shard fault; flushing client error frames and exiting non-zero for supervisor warm restart",
-                    self.name
-                );
-                if tokio::time::timeout(server::DRAIN_GRACE, on_fault).await.is_err() {
-                    tracing::error!(
-                        "{}: fatal-fault teardown exceeded DRAIN_GRACE; forcing non-zero exit",
-                        self.name
-                    );
-                    std::process::exit(2);
-                }
-                ExitCode::FAILURE
+                exit_after_fatal_fault(self.name, &reason, server::DRAIN_GRACE, on_fault).await
             }
         }
     }
+}
+
+/// After a fatal shard fault: runs `flush` (drain the client error frames,
+/// shut down) for at most `grace`, then ends the process non-zero at once:
+/// 1 when the flush finished, 2 when the grace ran out. It never returns,
+/// because what would run after it cannot be trusted to finish: a lane wedged
+/// in a driver call (a CUDA graph launch parked on a dead peer's flag) makes
+/// the scheduler's drop join that lane forever, so neither the destructors
+/// nor the runtime's shutdown may stand between the fault and the exit. The
+/// grace is kept by an OS thread, not an async timer: the teardown can block
+/// its thread inside a poll (that same drop), and no timer fires past that.
+pub async fn exit_after_fatal_fault(
+    name: &str,
+    reason: &str,
+    grace: std::time::Duration,
+    flush: impl Future<Output = ()>,
+) -> ! {
+    tracing::error!(
+        reason = %reason,
+        grace_ms = grace.as_millis() as u64,
+        "{name}: fatal shard fault; flushing client error frames and exiting non-zero for supervisor warm restart"
+    );
+    let owner = name.to_string();
+    let watchdog = std::thread::Builder::new()
+        .name("pie-fault-exit".to_string())
+        .spawn(move || {
+            std::thread::sleep(grace);
+            tracing::error!("{owner}: fatal-fault teardown exceeded its grace; exiting 2");
+            node::stop::exit_now(2)
+        });
+    if watchdog.is_err() {
+        // No thread to keep the grace: do not risk a teardown that may wedge.
+        tracing::error!("{name}: no grace watchdog; exiting 2 without a flush");
+        node::stop::exit_now(2);
+    }
+    flush.await;
+    tracing::error!("{name}: fatal shard fault: error frames flushed; exiting 1");
+    node::stop::exit_now(1)
 }
 
 fn init_observability(log_level: &str) {
