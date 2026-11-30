@@ -454,6 +454,7 @@ impl MeshComm {
         auth_token: Option<&str>,
     ) -> Result<Self, String> {
         use std::net::SocketAddr;
+        #[cfg(unix)]
         use std::path::PathBuf;
 
         let mut endpoints = BTreeMap::new();

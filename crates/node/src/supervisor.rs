@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -496,6 +498,7 @@ async fn terminate_child_group(child: &mut Child, pid: u32, grace: Duration) {
     }
     #[cfg(not(unix))]
     {
+        let _ = pid;
         let _ = child.start_kill();
     }
 
@@ -669,6 +672,29 @@ impl NodeLink {
 mod tests {
     use super::*;
 
+    /// The `Node` RPC over TCP: the transport `pie node` serves on every
+    /// platform without Unix sockets (Windows).
+    #[tokio::test]
+    async fn supervisor_ps_and_tcp_rpc_roundtrip() {
+        let sup = NodeSupervisor::new(SupervisorConfig::default_local());
+        let cancel = CancellationToken::new();
+        let (bound, task) = serve_tcp("127.0.0.1:0", sup.clone(), cancel.clone())
+            .await
+            .expect("serve tcp");
+
+        let link = NodeLink::dial(&bound.to_string()).await.expect("dial tcp");
+        let status = link.ps().await.expect("ps");
+        assert!(status.models.is_empty());
+        assert!(status.memory.total_bytes > 0);
+
+        let err = link.down("nonexistent").await.unwrap_err();
+        assert!(err.to_string().contains("no managed model"));
+
+        cancel.cancel();
+        let _ = task.await;
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn supervisor_ps_and_unix_rpc_roundtrip() {
         let dir = tempfile::tempdir().unwrap();

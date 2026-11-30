@@ -6,6 +6,8 @@
 //!   `proc_listallpids` + `proc_pidinfo(PROC_PIDTBSDINFO)` +
 //!   `proc_pid_rusage(RUSAGE_INFO_V2)` summing `ri_phys_footprint` (CPU + GPU
 //!   unified memory) across tracked PIDs and all their descendants.
+//! - Windows: `GlobalMemoryStatusEx`, a Toolhelp32 process snapshot for the
+//!   parent/child graph, and `K32GetProcessMemoryInfo` working sets.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -49,10 +51,24 @@ pub struct CgroupMemoryStats {
     pub psi_full_avg10: f32,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn read_meminfo() -> Option<(u64, u64)> {
     let content = std::fs::read_to_string("/proc/meminfo").ok()?;
     parse_meminfo(&content)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn read_meminfo() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: `MEMORYSTATUSEX` is a plain C struct; all-zero is a valid value.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is writable and its `dwLength` is set, as the call requires.
+    if unsafe { GlobalMemoryStatusEx(&raw mut status) } == 0 || status.ullTotalPhys == 0 {
+        return None;
+    }
+    Some((status.ullTotalPhys, status.ullAvailPhys))
 }
 
 #[cfg(target_os = "macos")]
@@ -202,7 +218,8 @@ pub fn parse_psi_pressure(content: &str) -> (f32, f32) {
 /// Reads physical memory footprint in bytes for a single PID:
 /// - macOS: `proc_pid_rusage(RUSAGE_INFO_V2)` `ri_phys_footprint` (unified CPU+GPU).
 /// - Linux: `/proc/<pid>/status` `VmRSS`.
-#[cfg(not(target_os = "macos"))]
+/// - Windows: the working set (`K32GetProcessMemoryInfo`).
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn read_pid_rss_bytes(pid: u32) -> u64 {
     let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
         return 0;
@@ -230,6 +247,34 @@ pub fn read_pid_rss_bytes(pid: u32) -> u64 {
     }
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn read_pid_rss_bytes(pid: u32) -> u64 {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: opening by PID has no preconditions; a null handle is a refusal.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return 0;
+    }
+    // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain C struct; all-zero is valid.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: `process` is a live handle with query rights and `counters` is
+    // writable for `size` bytes.
+    let ok = unsafe { K32GetProcessMemoryInfo(process, &raw mut counters, size) };
+    // SAFETY: `process` was opened above and is closed once.
+    unsafe { CloseHandle(process) };
+    if ok == 0 {
+        0
+    } else {
+        counters.WorkingSetSize as u64
+    }
+}
+
 /// Parses `VmRSS:` in bytes from `/proc/<pid>/status`.
 pub fn parse_status_vm_rss(status: &str) -> Option<u64> {
     for line in status.lines() {
@@ -252,7 +297,48 @@ pub struct ProcessTreeSnapshot {
 
 impl ProcessTreeSnapshot {
     /// Captures the current host process tree once.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    pub fn capture() -> Self {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut rss_of: HashMap<u32, u64> = HashMap::new();
+        // SAFETY: a process snapshot has no preconditions; failure is
+        // `INVALID_HANDLE_VALUE`.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot != INVALID_HANDLE_VALUE {
+            // SAFETY: `PROCESSENTRY32W` is a plain C struct; all-zero is valid.
+            let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            // SAFETY: `snapshot` is live and `entry` is writable with `dwSize` set.
+            let mut more = unsafe { Process32FirstW(snapshot, &raw mut entry) } != 0;
+            while more {
+                let pid = entry.th32ProcessID;
+                if pid != 0 {
+                    children_of
+                        .entry(entry.th32ParentProcessID)
+                        .or_default()
+                        .push(pid);
+                    rss_of.insert(pid, read_pid_rss_bytes(pid));
+                }
+                // SAFETY: as for `Process32FirstW`.
+                more = unsafe { Process32NextW(snapshot, &raw mut entry) } != 0;
+            }
+            // SAFETY: `snapshot` was opened above and is closed once.
+            unsafe { CloseHandle(snapshot) };
+        }
+        Self {
+            children_of,
+            rss_of,
+        }
+    }
+
+    /// Captures the current host process tree once.
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub fn capture() -> Self {
         let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut rss_of: HashMap<u32, u64> = HashMap::new();
