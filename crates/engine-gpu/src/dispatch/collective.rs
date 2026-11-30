@@ -92,20 +92,18 @@ impl<B: GpuApi> Run<'_, B> {
     fn collective(&mut self, op: &Collective) -> Result<(), kernels_slang::Error> {
         let t = |id| self.tensor(id);
         match op {
-            Collective::AllReduce { buf, .. } if capture_row(self.values(), *buf) => {
-                Err(kernels_slang::Error::Backend {
-                    op: "collective.all_reduce",
-                    detail: "the ranks' score rows lie in each capturing lane's score room, \
-                             not in the arena, and this backend has no sum through it yet"
-                        .to_string(),
-                })
-            }
             Collective::AllReduce { buf, comm, .. } => {
+                if capture_row(self.values(), *buf) && self.scored().rows() == 0 {
+                    return Ok(());
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 match self.host_comm() {
                     HostCommMode::DryNoOp => return Ok(()),
                     HostCommMode::Live(hc) if hc.has_channel(*comm) => {
-                        let tensor = t(*buf);
+                        let mut tensor = t(*buf);
+                        if capture_row(self.values(), *buf) {
+                            tensor.rows = self.scored().rows();
+                        }
                         let mut raw = self.read_tensor_bytes("collective.all_reduce", tensor)?;
                         let mut vals = comm::decode_bytes_to_f32(tensor.dtype, &raw)
                             .map_err(|e| backend_err("collective.all_reduce", e))?;
@@ -118,7 +116,11 @@ impl<B: GpuApi> Run<'_, B> {
                     _ => {}
                 }
                 let _ = comm;
-                band::all_reduce(self.ctx, t(*buf))
+                let mut tensor = t(*buf);
+                if capture_row(self.values(), *buf) {
+                    tensor.rows = self.scored().rows();
+                }
+                band::all_reduce(self.ctx, tensor)
             }
             Collective::AllGather { x, y, comm } => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -185,34 +187,54 @@ impl<B: GpuApi> Run<'_, B> {
                 let _ = comm;
                 band::reduce_scatter(self.ctx, t(*x), t(*y))
             }
-            Collective::Send { x, .. } if capture_row(self.values(), *x) => Ok(()),
             Collective::Send { x, comm, tag, .. } => {
+                let is_cap = capture_row(self.values(), *x);
+                if is_cap && self.scored().rows() == 0 {
+                    return Ok(());
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 match self.host_comm() {
                     HostCommMode::DryNoOp => return Ok(()),
                     HostCommMode::Live(hc) => {
-                        let raw = self.read_tensor_bytes("collective.send", t(*x))?;
+                        let mut tensor = t(*x);
+                        if is_cap {
+                            tensor.rows = self.scored().rows();
+                        }
+                        let raw = self.read_tensor_bytes("collective.send", tensor)?;
                         return hc
                             .send_bytes(*comm, *tag, &raw)
                             .map_err(|e| backend_err("collective.send", e));
                     }
                     HostCommMode::Disabled => {}
                 }
+                if is_cap {
+                    return Ok(());
+                }
                 let _ = (x, comm, tag);
                 Err(kernels_slang::Error::Unsupported { op: "send" })
             }
-            Collective::Recv { y, .. } if capture_row(self.values(), *y) => Ok(()),
             Collective::Recv { y, comm, tag, .. } => {
+                let is_cap = capture_row(self.values(), *y);
+                if is_cap && self.scored().rows() == 0 {
+                    return Ok(());
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 match self.host_comm() {
                     HostCommMode::DryNoOp => return Ok(()),
                     HostCommMode::Live(hc) => {
+                        let mut tensor = t(*y);
+                        if is_cap {
+                            tensor.rows = self.scored().rows();
+                        }
                         let raw = hc
                             .recv_bytes(*comm, *tag)
                             .map_err(|e| backend_err("collective.recv", e))?;
-                        return self.write_tensor_bytes("collective.recv", t(*y), &raw);
+                        return self.write_tensor_bytes("collective.recv", tensor, &raw);
                     }
                     HostCommMode::Disabled => {}
+                }
+                if is_cap {
+                    return Ok(());
                 }
                 let _ = (y, comm, tag);
                 Err(kernels_slang::Error::Unsupported { op: "recv" })

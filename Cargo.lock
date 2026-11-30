@@ -1924,6 +1924,7 @@ version = "0.6.0"
 dependencies = [
  "ash",
  "checkpoint",
+ "comm",
  "engine",
  "engine-cpu",
  "engine-gpu",

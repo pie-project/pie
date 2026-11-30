@@ -80,6 +80,27 @@ impl HostBridge {
     #[must_use]
     pub fn channel(&self, comm: CommId) -> Option<&CommChannelConfig> { self.channels.get(&comm) }
 
+    #[must_use]
+    pub fn channel_of_kind(&self, kind: crate::CommGroupKind) -> Option<&CommChannelConfig> {
+        self.channels.values().find(|c| c.kind == kind)
+    }
+
+    pub fn broadcast_bytes(&self, comm: CommId, root: u32, buf: &mut [u8]) -> CommResult<()> {
+        let cfg = self.channels.get(&comm).ok_or(CommError::UnknownChannel(comm))?;
+        let world = cfg.world_size as usize;
+        if world <= 1 || buf.is_empty() {
+            return Ok(());
+        }
+        if root as usize >= world {
+            return Err(CommError::RankOutOfRange { rank: root, world: cfg.world_size });
+        }
+        let mut gathered = vec![0u8; buf.len() * world];
+        self.all_gather_bytes(comm, buf, &mut gathered)?;
+        let start = (root as usize) * buf.len();
+        buf.copy_from_slice(&gathered[start..start + buf.len()]);
+        Ok(())
+    }
+
     fn connect_or_get(&self, comm: CommId) -> CommResult<(&CommChannelConfig, Arc<HostClient>)> {
         let ch = self.channels.get(&comm).ok_or(CommError::UnknownChannel(comm))?;
         let mut guard = self.clients.lock().unwrap();

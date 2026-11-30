@@ -278,6 +278,8 @@ pub struct Gpu<B: Host> {
     /// Optional host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
     #[cfg(not(target_arch = "wasm32"))]
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// Global rank of the Eta-owning overlay root (`(pp_size - 1) * tp_size`).
+    overlay_root: u32,
     /// Set by `resolve_step_control` when prologues for the upcoming step were
     /// already executed ahead of `fire_step`.
     pre_resolved_prologues: bool,
@@ -446,6 +448,7 @@ impl<B: Host> Gpu<B> {
             said_behind: None,
             #[cfg(not(target_arch = "wasm32"))]
             host_comm: None,
+            overlay_root: 0,
             pre_resolved_prologues: false,
         }
     }
@@ -1015,7 +1018,7 @@ where
         comm_cfg: &comm::CommConfig,
         auth_token: Option<&str>,
     ) -> EngineResult<()> {
-        let _ = coord;
+        self.overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
@@ -1151,6 +1154,7 @@ where
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(hc) = &self.host_comm {
             shell.set_host_comm(Some(std::sync::Arc::clone(hc)));
+            shell.set_overlay_root(self.overlay_root);
         }
         tracing::info!(engine = B::KIND, "after load phases: the bind walk begins");
         let started = crate::Instant::now();

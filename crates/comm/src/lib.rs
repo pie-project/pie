@@ -6,6 +6,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub mod fd_ipc;
 pub mod gpu;
 pub mod handshake;
 #[cfg(not(target_arch = "wasm32"))]

@@ -1413,6 +1413,8 @@ pub struct Shell<B: Serve> {
     /// Optional host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
     #[cfg(not(target_arch = "wasm32"))]
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    overlay_root: u32,
     /// The rows the host has had read back for it, and the bytes copied
     /// into readout seats, by every fire so far ([`Shell::readout_tally`]).
     readout_tally: (u64, u64),
@@ -3322,6 +3324,8 @@ impl<B: Serve> Shell<B> {
             walk_only: false,
             #[cfg(not(target_arch = "wasm32"))]
             host_comm: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            overlay_root: 0,
             unplaced,
             readout_tally: (0, 0),
             weighed,
@@ -5606,6 +5610,11 @@ impl<B: Serve> Shell<B> {
         self.host_comm = host_comm;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_overlay_root(&mut self, root: u32) {
+        self.overlay_root = root;
+    }
+
     /// True if this shell has a host-bridged `comm` table and the trace emits
     /// any outgoing `Collective::Send` that must run after a replayed frame lands.
     #[cfg(not(target_arch = "wasm32"))]
@@ -5649,11 +5658,12 @@ impl<B: Serve> Shell<B> {
                 }) if !want_recv => (*x, *comm, *tag),
                 _ => continue,
             };
-            if matches!(
+            let is_capturing = matches!(
                 self.trace.values.get(val_id.0 as usize).map(|d| &d.ty),
                 Some(poem_ir::Ty::Tensor { shape, .. })
                     if shape.first() == Some(&poem_ir::Dim::Capturing)
-            ) {
+            );
+            if is_capturing && p.slots.1.rows() == 0 {
                 continue;
             }
             let active = self
@@ -5680,7 +5690,8 @@ impl<B: Serve> Shell<B> {
                     what: format!("unsupported dtype {:?} for {op_name}", slot.dtype),
                 }
             })? as usize;
-            let nbytes = (live_rows as usize)
+            let transfer_rows = if is_capturing { p.slots.1.rows() } else { live_rows };
+            let nbytes = (transfer_rows as usize)
                 .saturating_mul(slot.width as usize)
                 .saturating_mul(elem_bytes);
             out.push(HostP2pSlot {
@@ -5704,6 +5715,32 @@ impl<B: Serve> Shell<B> {
         };
         if self.arming {
             return Ok(());
+        }
+        // If an OverlayFeedback channel is configured, synchronize the step's
+        // token seat from the Eta-owning overlay root before the body executes.
+        if let Some(ov) = hc.channel_of_kind(comm::CommGroupKind::OverlayFeedback) {
+            let (store, tokens_off) = self.inputs[p.arm].token_seat();
+            let live_rows: usize = p
+                .lanes
+                .iter()
+                .filter(|seated| !seated.pad)
+                .map(|seated| seated.lane.tokens.len())
+                .sum();
+            let nbytes = live_rows.saturating_mul(4);
+            if nbytes > 0 {
+                let mut raw = vec![0u8; nbytes];
+                if ov.local_rank == self.overlay_root {
+                    store.read(tokens_off, &mut raw)?;
+                }
+                hc.broadcast_bytes(ov.id, self.overlay_root, &mut raw)
+                    .map_err(|e| Fault::Device {
+                        call: "overlay.broadcast",
+                        why: e.to_string(),
+                    })?;
+                if ov.local_rank != self.overlay_root {
+                    store.write_shared(tokens_off, &raw)?;
+                }
+            }
         }
         for s in self.collect_host_p2p(p, true)? {
             let raw = hc
