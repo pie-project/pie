@@ -627,10 +627,13 @@ async fn serve_multi_process(
                     node::watchdog::WATCH_PARENT_PID_ENV,
                     std::process::id().to_string(),
                 );
-            children.push(
-                cmd.spawn()
-                    .with_context(|| format!("spawn dp={dp_idx} ep_rank={ep_rank}"))?,
-            );
+            let child = cmd
+                .spawn()
+                .with_context(|| format!("spawn dp={dp_idx} ep_rank={ep_rank}"))?;
+            if let Some(pid) = child.id() {
+                node::watchdog::adopt_child(pid);
+            }
+            children.push(child);
         }
     }
 

@@ -228,6 +228,7 @@ impl NodeSupervisor {
             .spawn()
             .map_err(|e| format!("spawn `{}` for `{name}`: {e}", pie_bin.display()))?;
         let pid = child.id().unwrap_or(0);
+        crate::watchdog::adopt_child(pid);
 
         if let Err(err) = wait_for_ready(&mut child, &listen_addr, startup_timeout).await {
             terminate_child_group(&mut child, pid, Duration::from_secs(2)).await;

@@ -41,10 +41,162 @@ pub fn install_parent_death_watchdog(parent_pid: u32) {
     #[cfg(target_os = "linux")]
     install_linux_pidfd_watchdog(parent_pid);
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    install_windows_wait_watchdog(parent_pid);
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = parent_pid;
     }
+}
+
+/// Puts a spawned child (and every process it spawns after) in this
+/// process's kill-on-close job, so the child tree dies with this process
+/// however it ends, including a hard kill no watchdog of its own observes:
+/// the Windows stand-in for a Unix process group signalled on teardown.
+/// A no-op elsewhere and when the job cannot be made or joined.
+pub fn adopt_child(pid: u32) {
+    #[cfg(windows)]
+    windows_job::adopt(pid);
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_job {
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    /// The job's handle, held (never closed) for the process's life: the
+    /// kernel closes it as the process ends, which kills the job.
+    struct Job(HANDLE);
+    // SAFETY: a job handle is a kernel object reference usable from any thread.
+    unsafe impl Send for Job {}
+    // SAFETY: as above; the handle is only read after creation.
+    unsafe impl Sync for Job {}
+
+    fn job() -> Option<&'static Job> {
+        static JOB: OnceLock<Option<Job>> = OnceLock::new();
+        JOB.get_or_init(|| {
+            // SAFETY: an anonymous job with default security has no preconditions.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            // SAFETY: a plain C struct; all-zero is valid.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `job` is live and `info` is the class's struct, sized as passed.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: created above, closed once.
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            Some(Job(job))
+        })
+        .as_ref()
+    }
+
+    pub(super) fn adopt(pid: u32) {
+        let Some(job) = job() else {
+            return;
+        };
+        // SAFETY: opening by PID has no preconditions; null is a refusal.
+        let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+        if process.is_null() {
+            return;
+        }
+        // SAFETY: both handles are live; nested jobs are allowed (Windows 8+).
+        unsafe { AssignProcessToJobObject(job.0, process) };
+        // SAFETY: opened above, closed once.
+        unsafe { CloseHandle(process) };
+    }
+}
+
+/// Waits on the parent's process handle (zero CPU) and ends this process
+/// when it signals. A parent that already exited, or whose PID now names a
+/// process younger than this one (reused), ends it at once.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn install_windows_wait_watchdog(parent_pid: u32) {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessTimes, INFINITE, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, TerminateProcess,
+        WaitForSingleObject,
+    };
+
+    fn created(process: HANDLE) -> Option<u64> {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
+        // SAFETY: `process` is live with query rights; all four are writable.
+        let ok = unsafe { GetProcessTimes(process, &mut c, &mut e, &mut k, &mut u) };
+        (ok != 0).then(|| (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+    }
+
+    fn end_self() -> ! {
+        // SAFETY: ends this process at once, as `_exit` does on Unix; the
+        // job this process leads (if any) takes its children with it.
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+        std::process::exit(1);
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("pie-pdeath-wait".to_string())
+        .spawn(move || {
+            // SAFETY: opening by PID has no preconditions; null is a refusal.
+            let parent = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    parent_pid,
+                )
+            };
+            if parent.is_null() {
+                // SAFETY: reads this thread's last error, set by `OpenProcess`.
+                if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+                    end_self(); // no such process: the parent is gone
+                }
+                return; // not ours to watch (access refused)
+            }
+            // SAFETY: the pseudo-handle for this process needs no closing.
+            let own = created(unsafe { GetCurrentProcess() });
+            if let (Some(own), Some(theirs)) = (own, created(parent))
+                && theirs > own
+            {
+                // SAFETY: opened above, closed once.
+                unsafe { CloseHandle(parent) };
+                end_self(); // the PID was reused: the real parent is gone
+            }
+            // SAFETY: `parent` is live with SYNCHRONIZE rights.
+            unsafe { WaitForSingleObject(parent, INFINITE) };
+            // SAFETY: opened above, closed once.
+            unsafe { CloseHandle(parent) };
+            end_self();
+        });
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
