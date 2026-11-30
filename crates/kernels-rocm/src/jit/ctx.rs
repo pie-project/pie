@@ -372,6 +372,10 @@ impl Ctx {
         self
     }
 
+    pub const fn set_rank(&mut self, rank: Option<u32>) {
+        self.rank = rank;
+    }
+
     #[must_use]
     pub const fn rank(&self) -> Option<u32> {
         self.rank

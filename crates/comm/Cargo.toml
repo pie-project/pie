@@ -20,6 +20,7 @@ thiserror = "2.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rmp-serde = "1.3"
+libloading = { version = "0.9", optional = true }
 cudarc = { version = "0.19.8", optional = true, default-features = false, features = [
     "std",
     "driver",
@@ -31,6 +32,7 @@ cudarc = { version = "0.19.8", optional = true, default-features = false, featur
 [features]
 default = []
 cuda = ["dep:cudarc", "cudarc/cuda-13000"]
+rocm = ["dep:libloading"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

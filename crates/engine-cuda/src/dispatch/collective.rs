@@ -73,7 +73,6 @@ impl Run<'_> {
                     .saturating_mul(size_of::<f32>() as u64);
                 let stage_ptr = staged + byte_off;
                 if !intermediate {
-                    #[cfg(not(feature = "rocm"))]
                     kernels_cuda::attn::score::gather(
                         self.ctx(),
                         rows,
@@ -81,11 +80,6 @@ impl Run<'_> {
                         span.lane_offset,
                         span.lanes,
                     )?;
-                    #[cfg(feature = "rocm")]
-                    return Err(backend(
-                        "collective.all_reduce",
-                        "TP score capture gather is not implemented on ROCm",
-                    ));
                 }
                 if let Ok(maybe_gc) = self.gpu_comm_for(*comm) {
                     if let Some(gc) = maybe_gc {
@@ -100,7 +94,6 @@ impl Run<'_> {
                         .map_err(|e| backend("collective.all_reduce", e))?;
                     }
                     if !intermediate {
-                        #[cfg(not(feature = "rocm"))]
                         kernels_cuda::attn::score::scatter(
                             self.ctx(),
                             rows,
@@ -108,11 +101,6 @@ impl Run<'_> {
                             span.lane_offset,
                             span.lanes,
                         )?;
-                        #[cfg(feature = "rocm")]
-                        return Err(backend(
-                            "collective.all_reduce",
-                            "TP score capture scatter is not implemented on ROCm",
-                        ));
                     }
                     return Ok(());
                 }
@@ -140,7 +128,6 @@ impl Run<'_> {
                         )
                         .map_err(|e| backend("collective.all_reduce", e))?;
                         if !intermediate {
-                            #[cfg(not(feature = "rocm"))]
                             kernels_cuda::attn::score::scatter(
                                 self.ctx(),
                                 rows,
@@ -148,11 +135,6 @@ impl Run<'_> {
                                 span.lane_offset,
                                 span.lanes,
                             )?;
-                            #[cfg(feature = "rocm")]
-                            return Err(backend(
-                                "collective.all_reduce",
-                                "TP score capture scatter is not implemented on ROCm",
-                            ));
                         }
                         Ok(())
                     }
@@ -165,7 +147,6 @@ impl Run<'_> {
                         };
                         collective::all_reduce(self.ctx(), &mut staged_tensor)?;
                         if !intermediate {
-                            #[cfg(not(feature = "rocm"))]
                             kernels_cuda::attn::score::scatter(
                                 self.ctx(),
                                 rows,
@@ -173,11 +154,6 @@ impl Run<'_> {
                                 span.lane_offset,
                                 span.lanes,
                             )?;
-                            #[cfg(feature = "rocm")]
-                            return Err(backend(
-                                "collective.all_reduce",
-                                "TP score capture scatter is not implemented on ROCm",
-                            ));
                         }
                         Ok(())
                     }
@@ -364,7 +340,6 @@ impl Run<'_> {
                 let nbytes = (span.lanes as usize).saturating_mul(row_bytes);
                 let stage_ptr = staged + byte_off;
                 if !intermediate {
-                    #[cfg(not(feature = "rocm"))]
                     kernels_cuda::attn::score::gather(
                         self.ctx(),
                         rows,
@@ -372,11 +347,6 @@ impl Run<'_> {
                         span.lane_offset,
                         span.lanes,
                     )?;
-                    #[cfg(feature = "rocm")]
-                    return Err(backend(
-                        "collective.send",
-                        "cross-PP score gather is not implemented on ROCm",
-                    ));
                 }
                 if let Ok(maybe_gc) = self.gpu_comm_for(*comm) {
                     let Some(gc) = maybe_gc else {
@@ -475,7 +445,6 @@ impl Run<'_> {
                     // Run scatter even on CaptureOnly warmup (keys_at is 0 -> no-op) so
                     // the CUfunction is pre-loaded before CUDA Graph capture begins.
                     if !intermediate {
-                        #[cfg(not(feature = "rocm"))]
                         kernels_cuda::attn::score::scatter(
                             self.ctx(),
                             rows,
@@ -483,11 +452,6 @@ impl Run<'_> {
                             span.lane_offset,
                             span.lanes,
                         )?;
-                        #[cfg(feature = "rocm")]
-                        return Err(backend(
-                            "collective.recv",
-                            "cross-PP score scatter is not implemented on ROCm",
-                        ));
                     }
                     return Ok(());
                 }
@@ -513,7 +477,6 @@ impl Run<'_> {
                         crate::device::alloc::copy_h2d_on(self.ctx().stream(), stage_ptr, &raw)
                             .map_err(|e| backend("collective.recv", e))?;
                         if !intermediate {
-                            #[cfg(not(feature = "rocm"))]
                             kernels_cuda::attn::score::scatter(
                                 self.ctx(),
                                 rows,
@@ -521,11 +484,6 @@ impl Run<'_> {
                                 span.lane_offset,
                                 span.lanes,
                             )?;
-                            #[cfg(feature = "rocm")]
-                            return Err(backend(
-                                "collective.recv",
-                                "cross-PP score scatter is not implemented on ROCm",
-                            ));
                         }
                         Ok(())
                     }

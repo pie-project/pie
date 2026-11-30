@@ -1,10 +1,12 @@
 //! GPU-to-GPU collective and P2P transport layer ([`GpuComm`]):
-//! - `CudaIpc`: same-node cross-process D2D via `cudaIpcGetMemHandle`/`OpenMemHandle`,
-//!   hardware stream memops (`cuStreamWriteValue32_v2`/`cuStreamWaitValue32_v2`), and
-//!   looped PTX reduction kernels (`f32`, `bf16` with NaN preservation, `f16`).
-//! - `Nccl`: multi-GPU NCCL collectives and P2P behind the same [`GpuComm`] API.
+//! - `CudaIpc` / `Nccl`: NVIDIA same-node IPC & NCCL collectives/P2P (`feature = "cuda"`).
+//! - `HipIpc` / `Rccl`: AMD ROCm same-node HIP IPC & RCCL collectives/P2P (`feature = "rocm"`).
 
 #![allow(unsafe_code)]
+
+#[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
+#[path = "gpu_rocm.rs"]
+mod rocm_impl;
 
 use std::collections::BTreeMap;
 
@@ -15,29 +17,37 @@ use crate::{CommChannelConfig, CommConfig, CommError, CommResult, CommTransportK
 /// Device pointer represented as a `Send + Sync`-safe `u64` address.
 pub type DevicePtr = u64;
 
-/// Opaque CUDA/GPU stream handle represented as a `Send + Sync`-safe `u64`.
+/// Opaque CUDA/HIP/GPU stream handle represented as a `Send + Sync`-safe `u64`.
 pub type StreamHandle = u64;
 
-#[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
 enum GpuChannel {
+    #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
     CudaIpc(cuda_impl::CudaIpcTransport),
+    #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
     Nccl(cuda_impl::NcclTransport),
+    #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
+    HipIpc(rocm_impl::HipIpcTransport),
+    #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
+    Rccl(rocm_impl::RcclTransport),
 }
 
-#[cfg(not(all(feature = "cuda", not(target_arch = "wasm32"))))]
-enum GpuChannel {}
-
-#[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+#[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
 macro_rules! dispatch_channel {
     ($ch:expr, $t:ident => $body:expr) => {
         match $ch {
+            #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
             GpuChannel::CudaIpc($t) => $body,
+            #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
             GpuChannel::Nccl($t) => $body,
+            #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
+            GpuChannel::HipIpc($t) => $body,
+            #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
+            GpuChannel::Rccl($t) => $body,
         }
     };
 }
 
-/// Per-`CommId` GPU transport router owning closed `CudaIpc` / `Nccl` channels.
+/// Per-`CommId` GPU transport router owning closed `CudaIpc` / `Nccl` / `HipIpc` / `Rccl` channels.
 pub struct GpuComm {
     channels: BTreeMap<CommId, (CommChannelConfig, GpuChannel)>,
 }
@@ -55,38 +65,68 @@ impl GpuComm {
         Self { channels: BTreeMap::new() }
     }
 
-    /// Opens all `CudaIpc` and `Nccl` channels declared in `config` on `device_ordinal`.
+    /// Opens all `CudaIpc`, `Nccl`, `HipIpc`, and `Rccl` channels declared in `config` on `device_ordinal`.
     pub fn open(config: &CommConfig, auth_token: Option<String>, device_ordinal: i32) -> CommResult<Self> {
         let gpu_channels: Vec<_> = config
             .channels
             .iter()
-            .filter(|ch| matches!(ch.transport, CommTransportKind::CudaIpc | CommTransportKind::Nccl))
+            .filter(|ch| {
+                matches!(
+                    ch.transport,
+                    CommTransportKind::CudaIpc
+                        | CommTransportKind::Nccl
+                        | CommTransportKind::HipIpc
+                        | CommTransportKind::Rccl
+                )
+            })
             .collect();
         if gpu_channels.is_empty() {
             return Ok(Self::empty());
         }
-        #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+        #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
         {
             let mut channels = BTreeMap::new();
             for ch in gpu_channels {
                 let chan = match ch.transport {
+                    #[cfg(feature = "cuda")]
                     CommTransportKind::CudaIpc => GpuChannel::CudaIpc(
                         cuda_impl::CudaIpcTransport::open(ch, auth_token.as_deref(), device_ordinal)?,
                     ),
+                    #[cfg(feature = "cuda")]
                     CommTransportKind::Nccl => GpuChannel::Nccl(
                         cuda_impl::NcclTransport::open(ch, auth_token.as_deref(), device_ordinal)?,
                     ),
+                    #[cfg(not(feature = "cuda"))]
+                    CommTransportKind::CudaIpc | CommTransportKind::Nccl => {
+                        return Err(CommError::Unsupported(
+                            "CudaIpc/Nccl GPU transport requires building `comm` with feature `cuda`".into(),
+                        ));
+                    }
+                    #[cfg(feature = "rocm")]
+                    CommTransportKind::HipIpc => GpuChannel::HipIpc(
+                        rocm_impl::HipIpcTransport::open(ch, auth_token.as_deref(), device_ordinal)?,
+                    ),
+                    #[cfg(feature = "rocm")]
+                    CommTransportKind::Rccl => GpuChannel::Rccl(
+                        rocm_impl::RcclTransport::open(ch, auth_token.as_deref(), device_ordinal)?,
+                    ),
+                    #[cfg(not(feature = "rocm"))]
+                    CommTransportKind::HipIpc | CommTransportKind::Rccl => {
+                        return Err(CommError::Unsupported(
+                            "HipIpc/Rccl GPU transport requires building `comm` with feature `rocm`".into(),
+                        ));
+                    }
                     _ => unreachable!(),
                 };
                 channels.insert(ch.id, (ch.clone(), chan));
             }
             Ok(Self { channels })
         }
-        #[cfg(not(all(feature = "cuda", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
         {
             let _ = (auth_token, device_ordinal);
             Err(CommError::Unsupported(
-                "CudaIpc/Nccl GPU transport requires building `comm` with feature `cuda` on native targets".into(),
+                "GPU transport requires building `comm` with feature `cuda` or `rocm` on native targets".into(),
             ))
         }
     }
@@ -152,9 +192,9 @@ impl GpuComm {
         stream: StreamHandle,
     ) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
-        #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+        #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
         { dispatch_channel!(ch, t => t.all_reduce(op, dtype, ptr, elements, stream)) }
-        #[cfg(not(all(feature = "cuda", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
         { let _ = (op, dtype, ptr, elements, stream); match *ch {} }
     }
 
@@ -171,9 +211,9 @@ impl GpuComm {
         stream: StreamHandle,
     ) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
-        #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+        #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
         { dispatch_channel!(ch, t => t.all_gather(dtype, send_ptr, recv_ptr, send_elements, rows, width, stream)) }
-        #[cfg(not(all(feature = "cuda", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
         { let _ = (dtype, send_ptr, recv_ptr, send_elements, rows, width, stream); match *ch {} }
     }
 
@@ -189,33 +229,33 @@ impl GpuComm {
         stream: StreamHandle,
     ) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
-        #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+        #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
         { dispatch_channel!(ch, t => t.reduce_scatter(op, dtype, send_ptr, recv_ptr, recv_elements, stream)) }
-        #[cfg(not(all(feature = "cuda", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
         { let _ = (op, dtype, send_ptr, recv_ptr, recv_elements, stream); match *ch {} }
     }
 
     pub fn broadcast(&self, comm: CommId, root: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
-        #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+        #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
         { dispatch_channel!(ch, t => t.broadcast(root, ptr, bytes, stream)) }
-        #[cfg(not(all(feature = "cuda", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
         { let _ = (root, ptr, bytes, stream); match *ch {} }
     }
 
     pub fn send(&self, comm: CommId, dst_rank: u32, tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
-        #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+        #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
         { dispatch_channel!(ch, t => t.send(dst_rank, tag, ptr, bytes, stream)) }
-        #[cfg(not(all(feature = "cuda", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
         { let _ = (dst_rank, tag, ptr, bytes, stream); match *ch {} }
     }
 
     pub fn recv(&self, comm: CommId, src_rank: u32, tag: u32, ptr: DevicePtr, bytes: usize, stream: StreamHandle) -> CommResult<()> {
         let (_, ch) = self.get(comm)?;
-        #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+        #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
         { dispatch_channel!(ch, t => t.recv(src_rank, tag, ptr, bytes, stream)) }
-        #[cfg(not(all(feature = "cuda", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
         { let _ = (src_rank, tag, ptr, bytes, stream); match *ch {} }
     }
 
@@ -237,29 +277,41 @@ impl GpuComm {
         self.broadcast(comm_id, root, ptr, bytes, stream)
     }
 
-    /// Runs local D2D copies directly on `stream` outside any NCCL group.
+    /// Runs local D2D copies directly on `stream` outside any NCCL/RCCL group.
     pub fn copy_d2d_batch(&self, copies: &[(DevicePtr, DevicePtr, usize)], stream: StreamHandle) -> CommResult<()> {
+        let is_rocm = matches!(
+            self.transport_kind(),
+            CommTransportKind::HipIpc | CommTransportKind::Rccl
+        );
+        #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
+        if is_rocm {
+            for &(src_ptr, dst_ptr, bytes) in copies {
+                if bytes > 0 && src_ptr != dst_ptr {
+                    rocm_impl::memcpy_d2d_async(dst_ptr, src_ptr, bytes, stream)?;
+                }
+            }
+            return Ok(());
+        }
         #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
-        {
+        if !is_rocm {
             for &(src_ptr, dst_ptr, bytes) in copies {
                 if bytes > 0 && src_ptr != dst_ptr {
                     cuda_impl::memcpy_d2d_async(dst_ptr, src_ptr, bytes, stream)?;
                 }
             }
-            Ok(())
+            return Ok(());
         }
-        #[cfg(not(all(feature = "cuda", not(target_arch = "wasm32"))))]
-        {
-            let _ = stream;
-            if copies.iter().any(|&(s, d, b)| b > 0 && s != d) {
-                return Err(CommError::Unsupported("local GPU D2D copy requires feature `cuda`".into()));
-            }
-            Ok(())
+        let _ = (stream, is_rocm);
+        if copies.iter().any(|&(s, d, b)| b > 0 && s != d) {
+            return Err(CommError::Unsupported(
+                "local GPU D2D copy requires feature `cuda` or `rocm`".into(),
+            ));
         }
+        Ok(())
     }
 
     /// Executes GPU expert slot moves on `comm` and `stream`.
-    /// `batched == true`: conflict-free simultaneous P2P (local copies outside NCCL group,
+    /// `batched == true`: conflict-free simultaneous P2P (local copies outside NCCL/RCCL group,
     /// cross-rank moves batched in one `ncclGroupStart`/`End`).
     /// `batched == false`: sequential `SPARE_SLOT`-ordered moves (each move strictly ordered).
     pub fn exchange_expert_slots(
@@ -271,21 +323,26 @@ impl GpuComm {
     ) -> CommResult<()> {
         let (ch, _) = self.get(comm)?;
         let my_rank = ch.local_rank;
-        #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
-        let is_nccl = ch.transport == CommTransportKind::Nccl;
-        #[cfg(not(all(feature = "cuda", not(target_arch = "wasm32"))))]
-        let is_nccl = false;
+        let transport = ch.transport;
 
-        let with_nccl_group = |wrap: bool, f: &mut dyn FnMut() -> CommResult<()>| -> CommResult<()> {
+        let with_comm_group = |f: &mut dyn FnMut() -> CommResult<()>| -> CommResult<()> {
             #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
-            if wrap {
+            if transport == CommTransportKind::Nccl {
                 cuda_impl::nccl_group_start()?;
                 let r = f();
                 let end = cuda_impl::nccl_group_end();
                 r?;
                 return end;
             }
-            let _ = wrap;
+            #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
+            if transport == CommTransportKind::Rccl {
+                rocm_impl::rccl_group_start()?;
+                let r = f();
+                let end = rocm_impl::rccl_group_end();
+                r?;
+                return end;
+            }
+            let _ = transport;
             f()
         };
 
@@ -308,7 +365,7 @@ impl GpuComm {
                 if src == my_rank && dst == my_rank {
                     self.copy_d2d_batch(&[(sptr, dptr, bytes)], stream)?;
                 } else if src == my_rank || dst == my_rank {
-                    with_nccl_group(is_nccl, &mut || issue_p2p(idx, src, dst, sptr, dptr, bytes))?;
+                    with_comm_group(&mut || issue_p2p(idx, src, dst, sptr, dptr, bytes))?;
                 }
             }
             return Ok(());
@@ -319,7 +376,7 @@ impl GpuComm {
                 self.copy_d2d_batch(&[(sptr, dptr, bytes)], stream)?;
             }
         }
-        with_nccl_group(is_nccl, &mut || {
+        with_comm_group(&mut || {
             for (idx, &(src, dst, sptr, dptr, bytes)) in moves.iter().enumerate() {
                 if bytes > 0 && !(src == my_rank && dst == my_rank) {
                     issue_p2p(idx, src, dst, sptr, dptr, bytes)?;

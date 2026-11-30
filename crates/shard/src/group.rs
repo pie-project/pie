@@ -231,7 +231,14 @@ impl ShardGroup {
         let has_gpu_overlay = shards.len() > 1 && shard_plans.values().all(|p| {
             p.comm.channels.iter().any(|ch| {
                 ch.kind == comm::CommGroupKind::OverlayFeedback
-                    && matches!(ch.transport, comm::CommTransportKind::CudaIpc | comm::CommTransportKind::Nccl)
+                    && matches!(
+                        ch.transport,
+                        comm::CommTransportKind::CudaIpc
+                            | comm::CommTransportKind::Nccl
+                            | comm::CommTransportKind::HipIpc
+                            | comm::CommTransportKind::Rccl
+                            | comm::CommTransportKind::VkIpc
+                    )
             })
         });
         let events = GroupEvents::new(spec.clone());

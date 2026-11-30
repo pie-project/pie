@@ -91,6 +91,12 @@ pub enum CommTransportKind {
     CudaIpc,
     /// AMD RCCL.
     Rccl,
+    /// Same-node AMD HIP IPC (`hipIpcGetMemHandle`/`OpenMemHandle` + hardware stream memops)
+    /// for zero-host-sync GPU-to-GPU collectives/P2P across OS processes.
+    HipIpc,
+    /// Same-node Vulkan external-memory/semaphore FD IPC (`VK_KHR_external_memory_fd` +
+    /// `VK_KHR_external_semaphore_fd` over UDS `SCM_RIGHTS`) for D2D collectives/P2P.
+    VkIpc,
     /// NIXL RDMA / GPUDirect P2P transfer.
     Nixl,
     /// TCP / QUIC socket fallback for cross-node or heterogeneous PP edges.

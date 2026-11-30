@@ -58,7 +58,7 @@ cuda = ["device", "dep:cudarc", "dep:kernels-cuda", "kernels-cuda/cuda", "comm/c
 
 # The same engine on AMD GPUs over HIP: kernels-rocm's kernels, hiprtc and
 # the HIP runtime in place of kernels-cuda, NVRTC and the CUDA runtime.
-rocm = ["device", "dep:kernels-rocm", "kernels-rocm/rocm"]
+rocm = ["device", "dep:kernels-rocm", "kernels-rocm/rocm", "comm/rocm"]
 
 # A device runtime, either one; enable `cuda` or `rocm`.
 device = []

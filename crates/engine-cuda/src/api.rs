@@ -595,7 +595,10 @@ impl Engine for Cuda {
         let has_gpu = comm_cfg.channels.iter().any(|c| {
             matches!(
                 c.transport,
-                comm::CommTransportKind::CudaIpc | comm::CommTransportKind::Nccl
+                comm::CommTransportKind::CudaIpc
+                    | comm::CommTransportKind::Nccl
+                    | comm::CommTransportKind::HipIpc
+                    | comm::CommTransportKind::Rccl
             )
         });
         if has_gpu {
