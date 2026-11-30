@@ -160,6 +160,7 @@ mod imp {
                     let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDWR, 0) };
                     if fd >= 0 {
                         // Wait until ftruncate has grown the segment to `total_len`.
+                        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
                         let mut st: libc::stat = unsafe { std::mem::zeroed() };
                         // SAFETY: fstat on valid open fd.
                         if unsafe { libc::fstat(fd, &mut st) } == 0
@@ -240,10 +241,13 @@ mod imp {
             }
 
             // Wrap the page-aligned data region in a zero-copy Metal `Buffer`.
-            // SAFETY: `mmap_ptr + header_bytes` is page-aligned, `data_bytes` is
-            // page-rounded, and `Drop` drops `shm_buf` before `munmap`.
-            let data_ptr = NonNull::new(unsafe { mmap_ptr.as_ptr().add(header_bytes) })
-                .expect("non-null offset");
+            let data_ptr = NonNull::new(
+                // SAFETY: `header_bytes` lies within `[0, total_len)` of `mmap_ptr`.
+                unsafe { mmap_ptr.as_ptr().add(header_bytes) },
+            )
+            .expect("non-null offset");
+            // SAFETY: `data_ptr` is page-aligned, `data_bytes` is page-rounded,
+            // and `Drop` drops `shm_buf` before calling `munmap`.
             let shm_buf = unsafe { Buffer::foreign(ctx, data_ptr, data_bytes) }?;
 
             Ok(Self {
@@ -488,8 +492,8 @@ mod imp {
             let hdr = self.hdr();
             hdr.ar_seq[self.rank as usize].store(epoch, Ordering::Release);
             let deadline = Instant::now() + WAIT_TIMEOUT;
-            for r in 0..self.world as usize {
-                while hdr.ar_seq[r].load(Ordering::Acquire) < epoch {
+            for (r, seq) in hdr.ar_seq.iter().enumerate().take(self.world as usize) {
+                while seq.load(Ordering::Acquire) < epoch {
                     if Instant::now() >= deadline {
                         return Err(Fault::Device {
                             call: "MetalShm::all_reduce_f32_d2d",
@@ -514,8 +518,8 @@ mod imp {
                 }
             }
             hdr.ar_done[self.rank as usize].store(epoch, Ordering::Release);
-            for r in 0..self.world as usize {
-                while hdr.ar_done[r].load(Ordering::Acquire) < epoch {
+            for (r, done) in hdr.ar_done.iter().enumerate().take(self.world as usize) {
+                while done.load(Ordering::Acquire) < epoch {
                     if Instant::now() >= deadline {
                         return Err(Fault::Device {
                             call: "MetalShm::all_reduce_f32_d2d",
