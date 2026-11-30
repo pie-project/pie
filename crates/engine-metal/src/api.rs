@@ -93,9 +93,21 @@ pub struct Metal {
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
     /// Global rank of the `ControlPlan::Overlay` root (last PP stage's tp_rank 0).
     overlay_root: u32,
-    /// This shard is the last pipeline stage (or the only one): the one that
-    /// reads rows out to the lanes' guests. A stage ahead of it hands its
-    /// hidden state on and reads nothing out.
+    /// The tensor-parallel group this rank opens once loaded (the bootstrap's).
+    #[cfg(target_vendor = "apple")]
+    tp_spec: Option<crate::tp::GroupSpec>,
+    /// The bootstrap's fault watcher: its fd is the group's death
+    /// descriptor, live as long as the engine; its closer closes it on a
+    /// clean teardown, so a clean exit poisons no peer.
+    #[cfg(target_vendor = "apple")]
+    tp_boot: Option<comm::metal_tp::MetalTpBootstrap>,
+    /// This rank of its tensor-parallel group and the group's ranks: the
+    /// share of each cut weight the load lands.
+    tp: (u32, u32),
+    /// This shard reads rows out to the lanes' guests: the last pipeline
+    /// stage's (or the only one's) first tensor-parallel rank. A stage ahead
+    /// hands its hidden state on, and the other ranks of a TP group compute
+    /// their share; neither reads out, and no guest attaches there.
     reads_out: bool,
 }
 
@@ -134,6 +146,11 @@ impl Metal {
             torn: false,
             host_comm: None,
             overlay_root: 0,
+            #[cfg(target_vendor = "apple")]
+            tp_spec: None,
+            #[cfg(target_vendor = "apple")]
+            tp_boot: None,
+            tp: (0, 1),
             reads_out: true,
         }
     }
@@ -644,6 +661,26 @@ impl Metal {
 
 engine::impl_device_driver_for_engine!([] Metal);
 
+impl Drop for Metal {
+    fn drop(&mut self) {
+        // A clean teardown closes the TP fault watcher itself, so the peers
+        // read a goodbye, not a death.
+        #[cfg(target_vendor = "apple")]
+        if let Some(closer) = self.tp_boot.as_ref().and_then(|boot| boot.closer.as_ref()) {
+            closer.close();
+        }
+    }
+}
+
+impl Metal {
+    /// Names the tensor-parallel group this rank opens once it loads (the
+    /// bootstrap's spec; its slots sized at load where left zero).
+    #[cfg(target_vendor = "apple")]
+    pub fn set_tp_group(&mut self, spec: crate::tp::GroupSpec) {
+        self.tp_spec = Some(spec);
+    }
+}
+
 impl Engine for Metal {
     /// The device shares the host's memory: the governor holds the pool
     /// within what the GPU can still be given (`Context::host_room`), read
@@ -706,7 +743,8 @@ impl Engine for Metal {
     ) -> EngineResult<()> {
         let overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
         self.overlay_root = overlay_root;
-        self.reads_out = coord.pp_stage + 1 >= coord.pp_size.max(1);
+        self.reads_out = coord.pp_stage + 1 >= coord.pp_size.max(1) && coord.tp_rank == 0;
+        self.tp = (coord.tp_rank, coord.tp_size.max(1));
         if let Some(shell) = self.shell.as_mut() {
             shell.set_overlay_root(overlay_root);
         }
@@ -717,6 +755,27 @@ impl Engine for Metal {
                 shell.set_host_comm(Some(std::sync::Arc::clone(&hc)));
             }
             self.host_comm = Some(hc);
+        }
+        // A same-node Metal TP group: agree its name and pids over the
+        // channel's coordinator now; the group opens once the load sizes it.
+        #[cfg(target_vendor = "apple")]
+        if coord.tp_size > 1
+            && let Some(ch) = comm_cfg.channels.iter().find(|ch| {
+                ch.kind == comm::CommGroupKind::Tp && ch.transport == comm::CommTransportKind::MetalShm
+            })
+        {
+            let boot = comm::metal_tp::bootstrap(ch, auth_token).map_err(|why| {
+                engine::Error::Device(format!("metal TP bootstrap on channel {:?}: {why}", ch.id))
+            })?;
+            self.tp_spec = Some(crate::tp::GroupSpec {
+                shm_name: boot.shm_name.clone(),
+                rank: boot.rank,
+                world: boot.world,
+                peer_pids: boot.peer_pids.clone(),
+                death_fds: boot.death_fds(),
+                slot_bytes: 0,
+            });
+            self.tp_boot = Some(boot);
         }
         Ok(())
     }
@@ -869,7 +928,7 @@ impl Engine for Metal {
                     kv_budget: residency.device_kv_budget,
                     allowance: residency.device,
                     runahead: engine::runahead::Runahead::of(frames_in_flight),
-                    residency: experts::Plan::default(),
+                    residency: experts::Plan::default().with_partition(self.tp.0, self.tp.1),
                     profiles: self.boot.profiles.clone(),
                     top: self.boot.top(),
                     measure: self.boot.measure,
@@ -896,7 +955,11 @@ impl Engine for Metal {
             accounting(weights, scratch).admit().map_err(fault)?;
 
             prepared
-                .set_residency(experts::Plan::default().with_weights_held(residency.weights_held));
+                .set_residency(
+                    experts::Plan::default()
+                        .with_weights_held(residency.weights_held)
+                        .with_partition(self.tp.0, self.tp.1),
+                );
             prepared.set_ane_cache(self.boot.cache.clone());
             match prepared.load_for_runtime() {
                 Ok(shell) => break shell,
@@ -924,6 +987,11 @@ impl Engine for Metal {
         shell.set_overlay_root(self.overlay_root);
         if let Some(hc) = self.host_comm.as_ref() {
             shell.set_host_comm(Some(std::sync::Arc::clone(hc)));
+        }
+        shell.set_tp_rank(self.tp.0);
+        #[cfg(target_vendor = "apple")]
+        if let Some(spec) = self.tp_spec.clone() {
+            shell.attach_tp(spec).map_err(fault)?;
         }
         shell
             .seat_disk_kv(
@@ -1701,7 +1769,7 @@ impl Metal {
                 let count = a.lanes.max(1) as usize; // an attachment covers at least its first lane
                 index >= first && index < first + count && !a.adapter_only
             });
-            // Guests attach on the last stage alone, the one that reads out.
+            // Guests attach on the shard that reads out alone.
             if listed && !served && self.reads_out {
                 return Err(Error::unsupported("metal", "row-selected readout"));
             }

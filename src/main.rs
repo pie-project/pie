@@ -143,15 +143,17 @@ struct ServeArgs {
     #[arg(long, value_name = "T")]
     tp: Option<u32>,
 
-    /// Static CLI floor device budget in bytes (fail-closed fallback for Tier-1 PLEX leases).
+    /// Device memory budget in bytes, overriding `[engine.memory] budget_device`
+    /// (CLI > config) and serving as the static floor when no Tier-1 PLEX lease is active.
     #[arg(long, value_name = "BYTES")]
     budget_device: Option<u64>,
 
-    /// Optional pinned host KV budget in bytes (`0` disables the host KV tier).
+    /// Pinned host KV budget in bytes, overriding `[engine.memory] budget_host` (CLI > config).
     #[arg(long, value_name = "BYTES")]
     budget_host: Option<u64>,
 
-    /// Static CLI yield ratio floor (`0.0..=1.0`, default `0.5`).
+    /// Yield ratio (`0.0..=1.0`), overriding `[engine.memory] yield` (CLI > config)
+    /// and setting the static floor ratio when no Tier-1 PLEX lease is active.
     #[arg(long = "yield", value_name = "RATIO")]
     yield_ratio: Option<f32>,
 
@@ -452,8 +454,8 @@ async fn serve(
                     }
                 },
                 async move {
-                    if let Some(h) = h_flt.lock().await.take() {
-                        h.drain(std::time::Duration::from_secs(2)).await;
+                    if let Some(mut h) = h_flt.lock().await.take() {
+                        h.disconnect_control_plane().await;
                         h.shutdown().await;
                     }
                 },
@@ -522,8 +524,7 @@ async fn serve(
             },
             async move {
                 if let Some(h) = h_flt.lock().await.take() {
-                    h.drain(std::time::Duration::from_secs(2)).await;
-                    h.shutdown().await;
+                    h.shutdown_on_fault(std::time::Duration::from_secs(2)).await;
                 }
             },
         )
@@ -568,6 +569,15 @@ fn apply_serve_overrides(
     }
     if let Some(max_ctx) = args.max_context {
         worker.engine.max_context = Some(max_ctx);
+    }
+    if let Some(bytes) = args.budget_device {
+        worker.engine.memory.set_budget_device_bytes(bytes);
+    }
+    if let Some(bytes) = args.budget_host {
+        worker.engine.memory.set_budget_host_bytes(bytes);
+    }
+    if let Some(y) = args.yield_ratio {
+        worker.engine.memory.yield_share = Some(f64::from(y));
     }
     if let Some(listen) = &args.offload_listen {
         worker.offload.listen = Some(listen.clone());
@@ -646,6 +656,9 @@ async fn serve_multi_process(
             }
             if let Some(bytes) = args.budget_device {
                 cmd.arg("--budget-device").arg(bytes.to_string());
+            }
+            if let Some(bytes) = args.budget_host {
+                cmd.arg("--budget-host").arg(bytes.to_string());
             }
             if let Some(y) = args.yield_ratio {
                 cmd.arg("--yield").arg(format!("{y:.4}"));
@@ -787,5 +800,43 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("mutually exclusive"), "{err}");
+    }
+
+    #[test]
+    fn apply_serve_overrides_applies_memory_budget_cli_over_config() {
+        let toml_with_cfg_budget = r#"
+[server]
+listen = "127.0.0.1:8080"
+[model]
+name = "default"
+source = "Qwen/Qwen3-0.6B"
+[engine]
+type = "cpu"
+device = ["cpu:0"]
+[engine.memory]
+budget_device = "8GiB"
+budget_host = "4GiB"
+yield = 0.25
+"#;
+        // 1. CLI flags unset -> config values stand.
+        let mut cfg = server::Config::parse_file(toml_with_cfg_budget, None).unwrap();
+        let mut no_cli = empty_serve_args();
+        no_cli.budget_device = None;
+        no_cli.budget_host = None;
+        no_cli.yield_ratio = None;
+        apply_serve_overrides(&mut cfg, None, &no_cli).unwrap();
+        assert_eq!(cfg.engine.memory.residency().device.budget, Some(8u64 << 30));
+        assert_eq!(cfg.engine.memory.residency().host_kv_budget, Some(4u64 << 30));
+        assert_eq!(cfg.engine.memory.yield_share, Some(0.25));
+
+        // 2. CLI flags set -> CLI overrides config (`CLI > config`).
+        let mut with_cli = empty_serve_args();
+        with_cli.budget_device = Some(2_300_000_000);
+        with_cli.budget_host = Some(1_500_000_000);
+        with_cli.yield_ratio = Some(0.75);
+        apply_serve_overrides(&mut cfg, None, &with_cli).unwrap();
+        assert_eq!(cfg.engine.memory.residency().device.budget, Some(2_300_000_000));
+        assert_eq!(cfg.engine.memory.residency().host_kv_budget, Some(1_500_000_000));
+        assert_eq!(cfg.engine.memory.yield_share, Some(0.75));
     }
 }

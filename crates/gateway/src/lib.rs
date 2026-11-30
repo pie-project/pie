@@ -324,9 +324,15 @@ pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3
 impl GatewayHandle {
     /// Stops taking connections and lets open streams finish, for up to
     /// [`SHUTDOWN_GRACE`]: a stream that does not end in that time is cut.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(self) {
+        self.shutdown_within(SHUTDOWN_GRACE).await;
+    }
+
+    /// Stops taking connections and lets open streams flush and close for up
+    /// to `grace` before aborting remaining tasks.
+    pub async fn shutdown_within(mut self, grace: std::time::Duration) {
         self.shutdown.notify_one();
-        if tokio::time::timeout(SHUTDOWN_GRACE, &mut self.serve_task)
+        if tokio::time::timeout(grace, &mut self.serve_task)
             .await
             .is_err()
         {

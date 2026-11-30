@@ -23,7 +23,177 @@ fn tensor_bytes(t: kernels_metal::Tensor) -> Result<usize, kernels_metal::Error>
 }
 
 impl Run<'_> {
+    /// The slots of the group's next exchange, as `dtype`: every rank's, and
+    /// this rank's own.
+    #[cfg(target_vendor = "apple")]
+    fn tp_slots(
+        &self,
+        group: &crate::tp::TpGroup,
+        parity: u64,
+        dtype: poem_ir::Dtype,
+    ) -> Result<collective::TpSlots, kernels_metal::Error> {
+        let backend = |e: crate::error::Fault| kernels_metal::Error::Backend {
+            op: "collective.tp_slots",
+            detail: e.to_string(),
+        };
+        let elem = poem_compiler::arena::elem_bytes(dtype).ok_or_else(|| kernels_metal::Error::Backend {
+            op: "collective.tp_slots",
+            detail: format!("dtype {dtype:?}"),
+        })?;
+        let stride = u32::try_from(group.slot_bytes() / elem).unwrap_or(u32::MAX);
+        let base = group.parity_offset(parity);
+        let all = self
+            .handles()
+            .bind(group.data(), base, u64::from(group.world()) * group.slot_bytes())
+            .map_err(backend)?;
+        let own = self
+            .handles()
+            .bind(group.data(), base + u64::from(group.rank()) * group.slot_bytes(), group.slot_bytes())
+            .map_err(backend)?;
+        Ok(collective::TpSlots {
+            slots: kernels_metal::Tensor::new(all, group.world(), stride, dtype),
+            own: kernels_metal::Tensor::new(own, 1, stride, dtype),
+            world: group.world(),
+            stride,
+        })
+    }
+
+    /// A tensor-parallel collective as GPU-ordered exchanges through the
+    /// group (see `crate::tp`): this rank's operand into its slot, the split,
+    /// then every rank's slots reduced or gathered, in rank order; no host
+    /// step between. An operand wider than a slot goes in row chunks, one
+    /// exchange each: every rank holds the same shapes, so every rank runs
+    /// the same exchanges.
+    #[cfg(target_vendor = "apple")]
+    fn tp_collective(&self, group: &crate::tp::TpGroup, op: &Collective) -> Result<(), kernels_metal::Error> {
+        let refuse = |detail: String| kernels_metal::Error::Backend { op: "collective.tp", detail };
+        let exchange = |x: kernels_metal::Tensor| -> Result<collective::TpSlots, kernels_metal::Error> {
+            let (seq, parity) = group.begin().map_err(|e| kernels_metal::Error::Backend {
+                op: "collective.exchange",
+                detail: e.to_string(),
+            })?;
+            let slots = self.tp_slots(group, parity, x.dtype)?;
+            collective::tp_publish(self.ctx(), x, slots)?;
+            self.ctx().exchange(seq)?;
+            Ok(slots)
+        };
+        // The rows of `t` one slot holds.
+        let rows_per = |t: kernels_metal::Tensor| -> Result<u32, kernels_metal::Error> {
+            let elem = poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(4);
+            let per = group.slot_bytes() / (u64::from(t.width.max(1)) * elem);
+            if per == 0 {
+                return Err(refuse(format!(
+                    "a {}-wide {:?} row is past a {}-byte slot",
+                    t.width,
+                    t.dtype,
+                    group.slot_bytes()
+                )));
+            }
+            Ok(u32::try_from(per).unwrap_or(u32::MAX))
+        };
+        match op {
+            Collective::AllReduce { buf, .. } => {
+                let t = self.tensor(*buf)?;
+                let per = rows_per(t)?;
+                let mut at = 0;
+                while at < t.rows.max(1) {
+                    let part = self.slice(t, at, per)?;
+                    let slots = exchange(part)?;
+                    collective::tp_sum(self.ctx(), slots, 0, part)?;
+                    at += per;
+                }
+                Ok(())
+            }
+            Collective::AllGather { x, y, .. } => {
+                let (tx, ty) = (self.tensor(*x)?, self.tensor(*y)?);
+                let total = tx.rows.saturating_mul(tx.width);
+                // A column-split value (as many rows, `world` times as wide)
+                // gathers row by row; anything else, rank after rank.
+                let by_rows = ty.rows == tx.rows && ty.width == tx.width.saturating_mul(group.world());
+                let per = rows_per(tx)?;
+                let mut at = 0;
+                while at < tx.rows.max(1) {
+                    let part = self.slice(tx, at, per)?;
+                    let slots = exchange(part)?;
+                    if by_rows {
+                        collective::tp_gather_rows(self.ctx(), slots, part.rows, tx.width, at, ty)?;
+                    } else {
+                        let n = part.rows.saturating_mul(part.width);
+                        collective::tp_gather(self.ctx(), slots, n, total, at.saturating_mul(tx.width), ty)?;
+                    }
+                    at += per;
+                }
+                Ok(())
+            }
+            Collective::ReduceScatter { x, y, .. } => {
+                let (tx, ty) = (self.tensor(*x)?, self.tensor(*y)?);
+                // Each rank's share comes off every rank's whole operand: one
+                // exchange holds it, or it is refused by name.
+                if rows_per(tx)? < tx.rows {
+                    return Err(refuse(format!(
+                        "a reduce-scatter of {} x {} {:?} is past one {}-byte slot",
+                        tx.rows,
+                        tx.width,
+                        tx.dtype,
+                        group.slot_bytes()
+                    )));
+                }
+                let slots = exchange(tx)?;
+                let share = ty.rows.saturating_mul(ty.width);
+                collective::tp_sum(self.ctx(), slots, group.rank().saturating_mul(share), ty)
+            }
+            _ => Err(kernels_metal::Error::Unsupported { op: "collective.tp" }),
+        }
+    }
+
+    /// A dry walk's collective: the exchange kernels fired over the operand
+    /// itself as a one-rank group, so their pipelines are built before ready
+    /// (the frame is dropped; nothing runs). An operand a walked shape lays
+    /// no slot for builds nothing there; another shape's builds them.
+    #[cfg(target_vendor = "apple")]
+    fn tp_collective_dry(&self, op: &Collective) -> Result<(), kernels_metal::Error> {
+        let one = |t: kernels_metal::Tensor| collective::TpSlots {
+            slots: t,
+            own: t,
+            world: 1,
+            stride: t.rows.saturating_mul(t.width),
+        };
+        let (x, y) = match op {
+            Collective::AllReduce { buf, .. } => (*buf, *buf),
+            Collective::AllGather { x, y, .. } | Collective::ReduceScatter { x, y, .. } => (*x, *y),
+            _ => return Ok(()),
+        };
+        let (Ok(tx), Ok(ty)) = (self.tensor(x), self.tensor(y)) else {
+            return Ok(());
+        };
+        collective::tp_publish(self.ctx(), tx, one(tx))?;
+        match op {
+            Collective::AllGather { .. } => {
+                let n = tx.rows.saturating_mul(tx.width);
+                collective::tp_gather(self.ctx(), one(tx), n, n, 0, ty)?;
+                collective::tp_gather_rows(self.ctx(), one(tx), tx.rows, tx.width, 0, ty)?;
+            }
+            _ => collective::tp_sum(self.ctx(), one(tx), 0, ty)?,
+        }
+        // The overlay's token broadcast moves u32 rows (the engine's
+        // `tp_overlay`): built here too, over a one-element view.
+        let ids = kernels_metal::Tensor::new(tx.buf, 1, 1, poem_ir::Dtype::U32);
+        collective::tp_take(self.ctx(), ids, 1, ids)
+    }
+
     fn collective(&mut self, op: &Collective) -> Result<(), kernels_metal::Error> {
+        #[cfg(target_vendor = "apple")]
+        if matches!(
+            op,
+            Collective::AllReduce { .. } | Collective::AllGather { .. } | Collective::ReduceScatter { .. }
+        ) {
+            if let Some(group) = self.tp() {
+                return self.tp_collective(group, op);
+            }
+            if self.is_dry() {
+                return self.tp_collective_dry(op);
+            }
+        }
         match op {
             Collective::AllReduce { buf, comm, .. } => {
                 if self.is_dry() {

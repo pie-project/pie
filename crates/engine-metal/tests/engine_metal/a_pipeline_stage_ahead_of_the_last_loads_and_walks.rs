@@ -50,6 +50,27 @@ fn a_pipeline_stage_ahead_of_the_last_loads_and_walks() {
 /// every request through `--pp-shards` with a Mac stage 0 failed.
 #[test]
 fn a_stage_ahead_of_the_last_takes_a_row_selected_readout_unattached() {
+    takes_a_row_selected_readout_unattached(engine::wire::ShardCoord {
+        pp_stage: 0,
+        pp_size: 2,
+        ..engine::wire::ShardCoord::default()
+    });
+}
+
+/// The same of a tensor-parallel rank past the first: it computes its share
+/// of the last stage, and the guests attach on rank 0, which reads out. It
+/// was refused the same way, so every request to a Metal TP=2 group failed
+/// (and the refusal aborted the group).
+#[test]
+fn a_tensor_parallel_rank_past_the_first_takes_a_row_selected_readout_unattached() {
+    takes_a_row_selected_readout_unattached(engine::wire::ShardCoord {
+        tp_rank: 1,
+        tp_size: 2,
+        ..engine::wire::ShardCoord::default()
+    });
+}
+
+fn takes_a_row_selected_readout_unattached(coord: engine::wire::ShardCoord) {
     use super::a_refused_lane_is_refused_alone::{NAME, Rows, contract_for, table, write};
     use engine::Engine;
     use engine::fire::{FrameSubmission, Lane, Readout, Step};
@@ -74,12 +95,8 @@ fn a_stage_ahead_of_the_last_takes_a_row_selected_readout_unattached() {
     };
     let mut engine = engine_metal::Metal::new(boot, contract_for);
     engine
-        .configure_shard(
-            engine::wire::ShardCoord { pp_stage: 0, pp_size: 2, ..engine::wire::ShardCoord::default() },
-            &comm::CommConfig::default(),
-            None,
-        )
-        .expect("stage 0 of 2 configures");
+        .configure_shard(coord, &comm::CommConfig::default(), None)
+        .expect("the shard configures");
     engine
         .load(LoadRequest {
             trace: trace.clone(),
@@ -121,6 +138,6 @@ fn a_stage_ahead_of_the_last_takes_a_row_selected_readout_unattached() {
     };
     engine
         .submit(&FrameSubmission::of(step))
-        .unwrap_or_else(|why| panic!("stage 0 takes a lane listing its readout rows: {why}"));
+        .unwrap_or_else(|why| panic!("{coord:?} takes a lane listing its readout rows: {why}"));
     let _ = std::fs::remove_dir_all(&dir);
 }

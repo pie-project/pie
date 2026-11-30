@@ -83,6 +83,17 @@ pub trait Encode {
         })
     }
 
+    /// Splits the frame at the tensor-parallel exchange `seq` of the group the
+    /// engine attached: the GPU signals once everything fired so far ran, and
+    /// what is fired after runs once every peer's slot of the exchange is
+    /// written. Only a live engine encode with a group can.
+    fn exchange(&self, seq: u64) -> Result<(), Error> {
+        let _ = seq;
+        Err(Error::Unsupported {
+            op: "collective.exchange",
+        })
+    }
+
     /// Commits work encoded so far and waits for GPU completion so unified-memory
     /// host/SHM collectives see coherent bytes before continuing in a fresh command
     /// buffer.

@@ -945,6 +945,16 @@ pub struct MemoryConfig {
 }
 
 impl MemoryConfig {
+    /// Overrides `budget_device` with an exact byte count (e.g. from `--budget-device`).
+    pub fn set_budget_device_bytes(&mut self, bytes: u64) {
+        self.budget_device = Some(ByteSize::from_bytes(bytes));
+    }
+
+    /// Overrides `budget_host` with an exact byte count (e.g. from `--budget-host`).
+    pub fn set_budget_host_bytes(&mut self, bytes: u64) {
+        self.budget_host = Some(ByteSize::from_bytes(bytes));
+    }
+
     /// What a load may take of the machine, in the form the engine's load
     /// contract states it. The weights start held (every streamable atom
     /// resident where the pool seats them all); live demand may take them

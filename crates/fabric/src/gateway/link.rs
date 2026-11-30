@@ -1,7 +1,7 @@
 use std::io;
 
 use futures::{
-    Sink, SinkExt, Stream, StreamExt, TryStreamExt,
+    Sink, SinkExt, Stream, StreamExt,
     stream::{AbortHandle, Abortable},
 };
 use serde::{Deserialize, Serialize};
@@ -61,12 +61,14 @@ where
 {
     let (server, server_ret) = tarpc::transport::channel::unbounded();
     let (client, client_ret) = tarpc::transport::channel::unbounded();
-    let (mut server_sink, server_stream) = server.split();
-    let (mut client_sink, client_stream) = client.split();
-    let (transport_sink, mut transport_stream) = transport.split();
-    let (abort_handle, abort_registration) = AbortHandle::new_pair();
+    let (mut server_sink, mut server_stream) = server.split();
+    let (mut client_sink, mut client_stream) = client.split();
+    let (mut transport_sink, transport_stream) = transport.split();
+    let (outbound_abort, outbound_reg) = AbortHandle::new_pair();
+    let (inbound_abort, inbound_reg) = AbortHandle::new_pair();
 
     tokio::spawn(async move {
+        let mut transport_stream = Abortable::new(transport_stream, inbound_reg);
         let res: Result<(), ChannelOrIoError> = async {
             while let Some(msg) = transport_stream.next().await {
                 match msg? {
@@ -86,21 +88,35 @@ where
             }
             Err(ChannelOrIoError::Io(e)) => tracing::warn!("inbound mux error: {e}"),
         }
-        abort_handle.abort();
+        outbound_abort.abort();
     });
 
-    let outbound = Abortable::new(
-        futures::stream::select(
-            server_stream.map_ok(TwoWayMessage::Response),
-            client_stream.map_ok(TwoWayMessage::Request),
-        )
-        .map_err(ChannelOrIoError::Channel),
-        abort_registration,
-    );
     tokio::spawn(async move {
-        let _ = outbound
-            .forward(transport_sink.sink_map_err(ChannelOrIoError::Io))
-            .await;
+        let _ = futures::future::Abortable::new(
+            async move {
+                loop {
+                    let msg = tokio::select! {
+                        item = server_stream.next() => match item {
+                            Some(Ok(rsp)) => TwoWayMessage::Response(rsp),
+                            _ => break,
+                        },
+                        item = client_stream.next() => match item {
+                            Some(Ok(req)) => TwoWayMessage::Request(req),
+                            _ => break,
+                        },
+                    };
+                    if transport_sink.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = transport_sink.close().await;
+            },
+            outbound_reg,
+        )
+        .await;
+        // Drop the peer read half too so closing either local end tears down
+        // the underlying socket even if another task still holds a client clone.
+        inbound_abort.abort();
     });
 
     (server_ret, client_ret)

@@ -76,17 +76,31 @@ impl ClusterControl {
 }
 
 impl RuntimeHandle {
-    pub async fn shutdown(mut self) {
+    /// Disconnects the worker from its control plane and gateway links
+    /// immediately without joining the runtime's scheduler lanes.
+    ///
+    /// Used on fatal shard faults so the gateway learns of worker loss at once
+    /// and flushes structured client error frames even if a lane thread is
+    /// wedged inside a GPU driver call.
+    pub async fn disconnect_control_plane(&mut self) {
+        crate::link::control::set_draining();
         self.edge_server.abort();
-        for task in &self.control_tasks {
+        let tasks = std::mem::take(&mut self.control_tasks);
+        for task in &tasks {
             task.abort();
         }
-        for task in self.control_tasks {
+        for task in tasks {
             let _ = task.await;
         }
-        tracing::info!(worker = ?self.control_plane.worker_id(), "leaving control plane");
-        drop(self.control_plane);
+        if let Some(worker_id) = self.control_plane.worker_id() {
+            tracing::info!(worker = ?worker_id, "leaving control plane");
+        }
+        self.control_plane = ClusterControl::None;
         drop(self.kv_agent.take());
+    }
+
+    pub async fn shutdown(mut self) {
+        self.disconnect_control_plane().await;
         if let Some(runtime) = self.runtime.take()
             && let Err(err) = runtime.shutdown().await
         {
@@ -126,6 +140,12 @@ impl WorkerHandle {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         tracing::info!("drained");
+    }
+
+    /// Immediately drops gateway/control-plane links without joining runtime
+    /// lanes so gateways can push structured errors to clients past a wedged lane.
+    pub async fn disconnect_control_plane(&mut self) {
+        self.inner.disconnect_control_plane().await;
     }
 
     pub async fn shutdown(self) {

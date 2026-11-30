@@ -407,9 +407,8 @@ impl GpuComm {
 mod cuda_impl {
     use core::ffi::{c_char, c_int, c_uint, c_void};
     use std::ffi::CString;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use cudarc::driver::sys as dr;
     use cudarc::nccl::sys as nccl;
@@ -497,7 +496,35 @@ DONE:
             "ld.global.b16 %h1, [%rd5]; cvt.f32.f16 %f1, %h1;",
             "cvt.rn.f16.f32 %h2, %f0; ld.param.u64 %rd5, [p_dst]; add.u64 %rd5, %rd5, %rd2; st.global.b16 [%rd5], %h2;",
         );
-        format!(".version 7.0\n.target sm_70\n.address_size 64\n{f32_k}{bf16_k}{f16_k}")
+        // Single-thread wait-and-clear kernel polling the local IPC peer flag
+        // (`p_flag`) AND a host-mapped pinned abort word (`p_abort`).
+        // Fast path: when `p_flag != 0` already, performs zero PCIe reads.
+        // Fault path: `pie-ipc-watch` performs a single CPU atomic store to
+        // `p_abort` with zero CUDA driver calls, avoiding WDDM/driver context-lock
+        // deadlocks when the fire thread is blocked inside `cuGraphLaunch`.
+        let wait_k = r#".visible .entry pie_ipc_wait_flag(
+    .param .u64 p_flag, .param .u64 p_abort
+) {
+    .reg .pred %p<2>; .reg .u32 %r<3>; .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [p_flag];
+    ld.param.u64 %rd1, [p_abort];
+WAIT_LOOP:
+    ld.acquire.sys.global.u32 %r0, [%rd0];
+    setp.ne.u32 %p0, %r0, 0;
+    @%p0 bra CLEAR;
+    ld.acquire.sys.global.u32 %r1, [%rd1];
+    setp.ne.u32 %p1, %r1, 0;
+    @%p1 bra DONE;
+    nanosleep.u32 128;
+    bra WAIT_LOOP;
+CLEAR:
+    mov.u32 %r2, 0;
+    st.release.sys.global.u32 [%rd0], %r2;
+DONE:
+    ret;
+}
+"#;
+        format!(".version 7.0\n.target sm_70\n.address_size 64\n{f32_k}{bf16_k}{f16_k}{wait_k}")
     }
 
     fn rt_ok(call: &'static str, code: rt::cudaError_t) -> CommResult<()> {
@@ -599,16 +626,6 @@ DONE:
         })
     }
 
-    fn stream_wait_u32_eq(stream: StreamHandle, addr: u64, val: u32) -> CommResult<()> {
-        // SAFETY: `addr` points to a 4-byte aligned flag word in a live IPC slab.
-        dr_ok("cuStreamWaitValue32_v2", unsafe {
-            dr::cuStreamWaitValue32_v2(
-                stream as usize as dr::CUstream, addr, val,
-                dr::CUstreamWaitValue_flags_enum::CU_STREAM_WAIT_VALUE_EQ as c_uint,
-            )
-        })
-    }
-
     fn connect_bootstrap(ch: &CommChannelConfig, auth_token: Option<&str>) -> CommResult<HostClient> {
         let peer = ch.peers.first().ok_or_else(|| {
             CommError::InvalidConfig(format!("GPU channel {:?} has no bootstrap coordinator endpoint", ch.id))
@@ -667,11 +684,14 @@ DONE:
         world: u32,
         device_ordinal: i32,
         local_ptr: *mut c_void,
+        abort_host_ptr: *mut c_void,
+        abort_dev_ptr: u64,
         peer_ptrs: [u64; MAX_IPC_RANKS],
         module: dr::CUmodule,
         fn_reduce_f32: dr::CUfunction,
         fn_reduce_bf16: dr::CUfunction,
         fn_reduce_f16: dr::CUfunction,
+        fn_wait_flag: dr::CUfunction,
         abort_state: Arc<IpcAbortState>,
         watch_closer: Option<FaultWatcherCloser>,
         watch_thread: Option<std::thread::JoinHandle<()>>,
@@ -687,6 +707,14 @@ DONE:
     impl Drop for CudaIpcTransport {
         fn drop(&mut self) {
             self.abort_state.stopped.store(true, Ordering::Release);
+            if !self.abort_host_ptr.is_null() {
+                // SAFETY: `abort_host_ptr` is a 64-byte host-mapped pinned allocation;
+                // release any GPU waiter before teardown without calling CUDA driver APIs.
+                unsafe {
+                    let word = &*(self.abort_host_ptr.cast::<AtomicU32>());
+                    word.store(1, Ordering::Release);
+                }
+            }
             if let Some(closer) = self.watch_closer.take() {
                 closer.close();
             }
@@ -695,7 +723,7 @@ DONE:
             }
             let _dev = DeviceGuard::push_best_effort(self.device_ordinal);
             // SAFETY: best-effort cleanup of resources owned by this transport;
-            // the watcher/abort-pump thread has already exited above.
+            // the watcher thread has already exited above before `cudaFreeHost`.
             unsafe {
                 for (r, &ptr) in self.peer_ptrs.iter().take(self.world as usize).enumerate() {
                     if r as u32 != self.rank && ptr != 0 {
@@ -703,6 +731,7 @@ DONE:
                     }
                 }
                 if !self.local_ptr.is_null() { let _ = rt::cudaFree(self.local_ptr); }
+                if !self.abort_host_ptr.is_null() { let _ = rt::cudaFreeHost(self.abort_host_ptr); }
                 if !self.module.is_null() { let _ = dr::cuModuleUnload(self.module); }
             }
         }
@@ -735,21 +764,30 @@ DONE:
             let mut this = Self {
                 rank, world, device_ordinal,
                 local_ptr: core::ptr::null_mut(),
+                abort_host_ptr: core::ptr::null_mut(),
+                abort_dev_ptr: 0,
                 peer_ptrs: [0u64; MAX_IPC_RANKS],
                 module: core::ptr::null_mut(),
                 fn_reduce_f32: core::ptr::null_mut(),
                 fn_reduce_bf16: core::ptr::null_mut(),
                 fn_reduce_f16: core::ptr::null_mut(),
+                fn_wait_flag: core::ptr::null_mut(),
                 abort_state: Arc::new(IpcAbortState::new()),
                 watch_closer: None,
                 watch_thread: None,
                 fault_after_ready,
             };
 
-            // SAFETY: allocating zeroed IPC device slab, exporting handle, and loading PTX module.
+            // SAFETY: allocating zeroed IPC device slab, host-mapped pinned abort word,
+            // exporting IPC handle, and loading PTX module.
             let mem_handle = unsafe {
                 rt_ok("cudaMalloc(ipc_slab)", rt::cudaMalloc(&raw mut this.local_ptr, TOTAL_SLAB_BYTES))?;
                 rt_ok("cudaMemset(ipc_slab)", rt::cudaMemset(this.local_ptr, 0, TOTAL_SLAB_BYTES))?;
+                rt_ok("cudaHostAlloc(ipc_abort)", rt::cudaHostAlloc(&raw mut this.abort_host_ptr, 64, rt::cudaHostAllocMapped))?;
+                core::ptr::write_bytes(this.abort_host_ptr, 0, 64);
+                let mut abort_dev_raw: *mut c_void = core::ptr::null_mut();
+                rt_ok("cudaHostGetDevicePointer(ipc_abort)", rt::cudaHostGetDevicePointer(&raw mut abort_dev_raw, this.abort_host_ptr, 0))?;
+                this.abort_dev_ptr = abort_dev_raw as usize as u64;
                 rt_ok("cudaDeviceSynchronize(ipc_init)", rt::cudaDeviceSynchronize())?;
                 let mut mem_handle = rt::cudaIpcMemHandle_t { reserved: [0; 64] };
                 rt_ok("cudaIpcGetMemHandle", rt::cudaIpcGetMemHandle(&raw mut mem_handle, this.local_ptr))?;
@@ -760,6 +798,7 @@ DONE:
                     ("pie_ipc_reduce_f32", &raw mut this.fn_reduce_f32),
                     ("pie_ipc_reduce_bf16", &raw mut this.fn_reduce_bf16),
                     ("pie_ipc_reduce_f16", &raw mut this.fn_reduce_f16),
+                    ("pie_ipc_wait_flag", &raw mut this.fn_wait_flag),
                 ] {
                     let cname = CString::new(name).unwrap();
                     dr_ok("cuModuleGetFunction", dr::cuModuleGetFunction(dst, this.module, cname.as_ptr()))?;
@@ -789,11 +828,12 @@ DONE:
                 client.barrier(ch.id)?;
                 // Keep the coordinator connection open as a persistent peer-fault watcher
                 // (works identically over TCP and UDS). On sibling EOF or coordinator abort,
-                // unblock any in-flight `cuStreamWaitValue32_v2` in `local_ptr` so the
-                // shard settles and surfaces a structured `Disconnected` error instead of hanging.
+                // flip the host-mapped pinned abort word with a single CPU atomic store —
+                // ZERO CUDA driver calls — so waiting `pie_ipc_wait_flag` kernels exit even
+                // if the fire thread holds the WDDM/driver context lock inside `cuGraphLaunch`.
                 let (reader, closer) = client.into_fault_watcher()?;
                 let abort_state = Arc::clone(&this.abort_state);
-                let local_base = this.local_ptr as usize as u64;
+                let abort_host_addr = this.abort_host_ptr as usize;
                 let handle = std::thread::Builder::new()
                     .name(format!("pie-ipc-watch-r{rank}"))
                     .spawn(move || {
@@ -805,33 +845,12 @@ DONE:
                             *g = Some(reason);
                         }
                         abort_state.aborted.store(true, Ordering::Release);
-                        let _dev = DeviceGuard::push_best_effort(device_ordinal);
-                        let mut abort_stream: rt::cudaStream_t = core::ptr::null_mut();
-                        // SAFETY: dedicated non-blocking stream used strictly to release stuck
-                        // `cuStreamWaitValue32_v2` waiters on `local_base` until transport Drop.
-                        let created = unsafe {
-                            rt::cudaStreamCreateWithFlags(
-                                &raw mut abort_stream,
-                                rt::cudaStreamNonBlocking,
-                            ) == rt::cudaError::cudaSuccess
-                        };
-                        if !created || abort_stream.is_null() {
-                            return;
+                        // SAFETY: `abort_host_addr` is a 4-byte aligned host-mapped pinned word
+                        // kept alive until `watch_thread.join()` completes in `Drop`.
+                        unsafe {
+                            let word = &*(abort_host_addr as *const AtomicU32);
+                            word.store(1, Ordering::Release);
                         }
-                        let stream_h = abort_stream as usize as StreamHandle;
-                        while !abort_state.stopped.load(Ordering::Acquire) {
-                            for base_off in [OFF_READY, OFF_DONE, OFF_OV_READY, OFF_OV_DONE] {
-                                for slot in 0..world {
-                                    let addr = local_base + base_off + u64::from(slot) * (FLAG_STRIDE as u64);
-                                    let _ = stream_write_u32(stream_h, addr, 1);
-                                }
-                            }
-                            // SAFETY: `abort_stream` is valid and owned by this watcher thread.
-                            unsafe { let _ = rt::cudaStreamSynchronize(abort_stream); }
-                            std::thread::sleep(Duration::from_micros(200));
-                        }
-                        // SAFETY: all writes drained above before destroying `abort_stream`.
-                        unsafe { let _ = rt::cudaStreamDestroy(abort_stream); }
                     })
                     .map_err(|e| CommError::Transport(format!("spawn pie-ipc-watch: {e}")))?;
                 this.watch_closer = Some(closer);
@@ -854,6 +873,19 @@ DONE:
             self.peer_ptrs[owner as usize] + base_off + u64::from(slot) * (FLAG_STRIDE as u64)
         }
 
+        fn launch_wait_and_clear(&self, flag_addr: u64, stream: StreamHandle) -> CommResult<()> {
+            let mut flag_a = flag_addr;
+            let mut abort_a = self.abort_dev_ptr;
+            let mut params: [*mut c_void; 2] = [(&raw mut flag_a).cast(), (&raw mut abort_a).cast()];
+            // SAFETY: both kernel parameters match `pie_ipc_wait_flag(u64, u64)` and live through launch.
+            dr_ok("cuLaunchKernel(pie_ipc_wait_flag)", unsafe {
+                dr::cuLaunchKernel(
+                    self.fn_wait_flag, 1, 1, 1, 1, 1, 1, 0,
+                    stream as usize as dr::CUstream, params.as_mut_ptr(), core::ptr::null_mut(),
+                )
+            })
+        }
+
         fn barrier_phase(&self, off: u64, stream: StreamHandle) -> CommResult<()> {
             self.check_aborted()?;
             for p in 0..self.world {
@@ -869,8 +901,7 @@ DONE:
             for p in 0..self.world {
                 if p != self.rank {
                     let my_flag = self.flag_addr(self.rank, off, p);
-                    stream_wait_u32_eq(stream, my_flag, 1)?;
-                    stream_write_u32(stream, my_flag, 0)?;
+                    self.launch_wait_and_clear(my_flag, stream)?;
                 }
             }
             Ok(())
@@ -1016,14 +1047,12 @@ DONE:
                     for p in 0..self.world {
                         if p != root {
                             let done = self.flag_addr(root, OFF_OV_DONE, p);
-                            stream_wait_u32_eq(stream, done, 1)?;
-                            stream_write_u32(stream, done, 0)?;
+                            self.launch_wait_and_clear(done, stream)?;
                         }
                     }
                 } else {
                     let ready = self.flag_addr(self.rank, OFF_OV_READY, root);
-                    stream_wait_u32_eq(stream, ready, 1)?;
-                    stream_write_u32(stream, ready, 0)?;
+                    self.launch_wait_and_clear(ready, stream)?;
                     memcpy_d2d_async(ptr + off as u64, self.peer_ptrs[root as usize] + OFF_OVERLAY, chunk, stream)?;
                     stream_write_u32(stream, self.flag_addr(root, OFF_OV_DONE, self.rank), 1)?;
                 }
@@ -1042,8 +1071,7 @@ DONE:
                 memcpy_d2d_async(self.peer_ptrs[self.rank as usize], ptr + off as u64, chunk, stream)?;
                 stream_write_u32(stream, self.flag_addr(dst_rank, OFF_READY, self.rank), 1)?;
                 let done = self.flag_addr(self.rank, OFF_DONE, dst_rank);
-                stream_wait_u32_eq(stream, done, 1)?;
-                stream_write_u32(stream, done, 0)?;
+                self.launch_wait_and_clear(done, stream)?;
                 off += chunk;
             }
             Ok(())
@@ -1057,8 +1085,7 @@ DONE:
             while off < bytes {
                 let chunk = (bytes - off).min(STAGE_BYTES);
                 let ready = self.flag_addr(self.rank, OFF_READY, src_rank);
-                stream_wait_u32_eq(stream, ready, 1)?;
-                stream_write_u32(stream, ready, 0)?;
+                self.launch_wait_and_clear(ready, stream)?;
                 memcpy_d2d_async(ptr + off as u64, self.peer_ptrs[src_rank as usize], chunk, stream)?;
                 stream_write_u32(stream, self.flag_addr(src_rank, OFF_DONE, self.rank), 1)?;
                 off += chunk;

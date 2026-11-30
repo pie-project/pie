@@ -2401,10 +2401,57 @@ impl Shell {
     /// Executes incoming host-bridged `Collective::Recv` and `ControlPlan::Overlay`
     /// transfers and blits them into the fire's activation/token buffers at the
     /// start of `frame`.
+    /// `ControlPlan::Overlay` feedback in a tensor-parallel group: the root
+    /// rank's token seat to every rank, through one GPU-ordered exchange (the
+    /// root publishes it, every rank splits, the others take the root's slot
+    /// into their own seat). No host read: the seat may be a placement
+    /// buffer with no host contents, and the root's tokens may be its GPU's.
+    #[cfg(target_vendor = "apple")]
+    fn tp_overlay(&self, group: &crate::tp::TpGroup, frame: &mut Frame, p: &Prepared<'_>) -> Result<()> {
+        let rows: u32 = p.lanes.iter().map(|seated| seated.lane.tokens.len() as u32).sum();
+        if rows == 0 {
+            return Ok(());
+        }
+        let (tok_buf, tok_off) = self.inputs[self.arena.current()][p.arm].tokens_seat();
+        let bytes = u64::from(rows) * 4;
+        frame.next_pass()?;
+        let sink = Sink::new(&self.device, frame, &self.pipelines, &self.handles).with_tp(Some(group));
+        let seat = kernels_metal::Tensor::new(self.handles.bind(tok_buf, tok_off, bytes)?, 1, rows, Dtype::U32);
+        let (seq, parity) = group.begin()?;
+        let base = group.parity_offset(parity);
+        let stride = u32::try_from(group.slot_bytes() / 4).unwrap_or(u32::MAX);
+        let root = self.overlay_root % group.world();
+        let slot_of = |rank: u32| -> Result<kernels_metal::Tensor> {
+            Ok(kernels_metal::Tensor::new(
+                self.handles.bind(group.data(), base + u64::from(rank) * group.slot_bytes(), group.slot_bytes())?,
+                1,
+                stride,
+                Dtype::U32,
+            ))
+        };
+        let run = |r: std::result::Result<(), kernels_metal::Error>| r.map_err(crate::error::kernel);
+        if group.rank() == root {
+            let own = slot_of(root)?;
+            run(kernels_metal::collective::tp_take(&sink, seat, rows, own))?;
+        }
+        run(kernels_metal::encode::Encode::exchange(&sink, seq))?;
+        if group.rank() != root {
+            let from = slot_of(root)?;
+            run(kernels_metal::collective::tp_take(&sink, from, rows, seat))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn encode_host_comm_pre(&self, frame: &mut Frame, p: &Prepared<'_>) -> Result<()> {
         let Some(hc) = self.host_comm.as_deref() else {
             return Ok(());
         };
+        #[cfg(target_vendor = "apple")]
+        if let Some(group) = self.tp.as_ref()
+            && hc.channel_of_kind(comm::CommGroupKind::OverlayFeedback).is_some()
+        {
+            return self.tp_overlay(group, frame, p);
+        }
         // ControlPlan::Overlay feedback: broadcast token_seat from overlay_root
         // over unified memory when an OverlayFeedback channel is configured.
         if let Some(ov_ch) = hc.channel_of_kind(comm::CommGroupKind::OverlayFeedback) {
@@ -2675,8 +2722,9 @@ impl Shell {
                         .map(crate::ane::Ane::handoff),
                 )
                 .dry(dry)
+                .with_tp(self.tp.as_ref().filter(|_| !dry))
                 .flushing_after(if dry { 0 } else { HEAD_LAUNCHES });
-            let mut run = Run::new(
+            let run = Run::new(
                 &sink,
                 &self.handles,
                 &self.trace.values,
@@ -2691,8 +2739,11 @@ impl Shell {
                 &self.tuning,
             )
             .with_ane(self.ane.as_ref().filter(|_| form != Form::DryAlone), dry)
-            .with_host_comm(self.host_comm.clone())
-            .with_regions(self.compiled.template());
+            .with_host_comm(self.host_comm.clone());
+            #[cfg(target_vendor = "apple")]
+            let run = run.with_tp(self.tp.as_ref().filter(|_| !dry));
+            let run = run.with_tp_rank(self.tp_rank);
+            let mut run = run.with_regions(self.compiled.template());
             walk(
                 &self.trace,
                 &self.compiled,
