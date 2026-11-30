@@ -96,6 +96,11 @@ pub struct Metal {
     /// The tensor-parallel group this rank opens once loaded (the bootstrap's).
     #[cfg(target_vendor = "apple")]
     tp_spec: Option<crate::tp::GroupSpec>,
+    /// The bootstrap's fault watcher: its fd is the group's death
+    /// descriptor, live as long as the engine; its closer closes it on a
+    /// clean teardown, so a clean exit poisons no peer.
+    #[cfg(target_vendor = "apple")]
+    tp_boot: Option<comm::metal_tp::MetalTpBootstrap>,
     /// This shard is the last pipeline stage (or the only one): the one that
     /// reads rows out to the lanes' guests. A stage ahead of it hands its
     /// hidden state on and reads nothing out.
@@ -139,6 +144,8 @@ impl Metal {
             overlay_root: 0,
             #[cfg(target_vendor = "apple")]
             tp_spec: None,
+            #[cfg(target_vendor = "apple")]
+            tp_boot: None,
             reads_out: true,
         }
     }
@@ -649,6 +656,17 @@ impl Metal {
 
 engine::impl_device_driver_for_engine!([] Metal);
 
+impl Drop for Metal {
+    fn drop(&mut self) {
+        // A clean teardown closes the TP fault watcher itself, so the peers
+        // read a goodbye, not a death.
+        #[cfg(target_vendor = "apple")]
+        if let Some(closer) = self.tp_boot.as_ref().and_then(|boot| boot.closer.as_ref()) {
+            closer.close();
+        }
+    }
+}
+
 impl Metal {
     /// Names the tensor-parallel group this rank opens once it loads (the
     /// bootstrap's spec; its slots sized at load where left zero).
@@ -731,6 +749,27 @@ impl Engine for Metal {
                 shell.set_host_comm(Some(std::sync::Arc::clone(&hc)));
             }
             self.host_comm = Some(hc);
+        }
+        // A same-node Metal TP group: agree its name and pids over the
+        // channel's coordinator now; the group opens once the load sizes it.
+        #[cfg(target_vendor = "apple")]
+        if coord.tp_size > 1
+            && let Some(ch) = comm_cfg.channels.iter().find(|ch| {
+                ch.kind == comm::CommGroupKind::Tp && ch.transport == comm::CommTransportKind::MetalShm
+            })
+        {
+            let boot = comm::metal_tp::bootstrap(ch, auth_token).map_err(|why| {
+                engine::Error::Device(format!("metal TP bootstrap on channel {:?}: {why}", ch.id))
+            })?;
+            self.tp_spec = Some(crate::tp::GroupSpec {
+                shm_name: boot.shm_name.clone(),
+                rank: boot.rank,
+                world: boot.world,
+                peer_pids: boot.peer_pids.clone(),
+                death_fds: boot.death_fds(),
+                slot_bytes: 0,
+            });
+            self.tp_boot = Some(boot);
         }
         Ok(())
     }
