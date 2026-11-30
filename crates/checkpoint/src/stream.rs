@@ -235,7 +235,13 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
     manifest_hasher.update(&req.tp_rank.to_le_bytes());
     manifest_hasher.update(&req.tp_world.to_le_bytes());
 
-    for param in &req.params {
+    // The receiver writes the tensors into a `.zt` as they arrive, which takes
+    // names in sorted order only: stream them so, whatever order the request
+    // lists them in (a trace's order: `layers.0.qkv` before `layers.0.q_norm`).
+    let mut params: Vec<&ParamSliceRequest> = req.params.iter().collect();
+    params.sort_by(|a, b| a.name.cmp(&b.name));
+    params.dedup_by(|a, b| a.name == b.name);
+    for param in params {
         let tensor = match src.tensor(&param.name) {
             Ok(t) => t,
             Err(e) => {
@@ -678,5 +684,37 @@ mod tests {
             .map(|e| e.unwrap().metadata().unwrap().len())
             .sum();
         assert_eq!(head_bytes_after - head_bytes_before, 0);
+    }
+
+    /// A request lists its tensors in a trace's order (`layers.0.qkv` before
+    /// `layers.0.q_norm`), and the rank's `.zt` takes names sorted: the
+    /// stream sends them sorted, so a cross-host PP stage without the weights
+    /// materializes them. It failed "canonical form requires sorted insertion".
+    #[test]
+    fn a_request_out_of_name_order_materializes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zt_path = tmp.path().join("canonical.zt");
+        let bytes = |n: usize, at: f32| -> Vec<u8> {
+            (0..n).flat_map(|i| (at + i as f32).to_le_bytes()).collect()
+        };
+        let mut writer = ztensor::Writer::create(&zt_path).unwrap();
+        writer.add("layers.0.q_norm", vec![4], ztensor::Leaf::F32, &bytes(4, 0.0)).unwrap();
+        writer.add("layers.0.qkv", vec![2, 4], ztensor::Leaf::F32, &bytes(8, 10.0)).unwrap();
+        writer.finish().unwrap();
+        let srv = SliceStreamServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), zt_path, None).unwrap();
+        let whole = |name: &str| ParamSliceRequest { name: name.into(), block_group: 1, cut: None };
+        let req = RankSliceRequest {
+            model_tag: "order".into(),
+            tp_rank: 0,
+            tp_world: 1,
+            params: vec![whole("layers.0.qkv"), whole("layers.0.q_norm"), whole("layers.0.qkv")],
+            have_key: None,
+            auth_token: None,
+        };
+        let mat = fetch_rank_slices_to_cache(&srv.addr().to_string(), &req, &tmp.path().join("blobs"), 1 << 20)
+            .unwrap_or_else(|why| panic!("an out-of-order request materializes: {why}"));
+        let src = ztensor::Source::open(&mat.path).unwrap();
+        assert_eq!(src.tensor("layers.0.q_norm").unwrap().bytes().unwrap().as_ref(), &bytes(4, 0.0));
+        assert_eq!(src.tensor("layers.0.qkv").unwrap().bytes().unwrap().as_ref(), &bytes(8, 10.0));
     }
 }
