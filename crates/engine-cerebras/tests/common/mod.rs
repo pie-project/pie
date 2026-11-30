@@ -65,8 +65,9 @@ pub fn trace() -> Trace {
 /// The param `name`'s values (`count` of them): a norm's gain near one, else uniform with the
 /// variance of 1 / fan-in.
 pub fn plane(trace: &Trace, name: &str, count: usize) -> Vec<f32> {
-    let u = units(name, count);
-    if name.ends_with("norm") {
+    let key = seed_name(name);
+    let u = units(&key, count);
+    if key.ends_with("norm") {
         return u.iter().map(|u| 1.0 + 0.5 * u).collect();
     }
     let fan_in = (trace.params.iter())
@@ -75,6 +76,15 @@ pub fn plane(trace: &Trace, name: &str, count: usize) -> Vec<f32> {
         .unwrap_or(1) as f32;
     let s = (12.0 / fan_in).sqrt();
     u.iter().map(|u| u * s).collect()
+}
+
+/// The name the goldens' generator drew `name`'s weights under (before poem params took their
+/// module paths: `q_norm.w` was `q_norm`, `mlp.gate_up` was `gate_up`).
+pub fn seed_name(name: &str) -> String {
+    name.strip_suffix(".w")
+        .unwrap_or(name)
+        .replace(".mlp.gate_up", ".gate_up")
+        .replace(".mlp.down", ".down")
 }
 
 /// A step's guest inputs by name, as the trace's input axes lay them (sigma 0.5, guidance 4).
@@ -302,11 +312,11 @@ pub fn checkpoint(trace: &Trace, dir: &Path) {
             }
             sd.push((
                 format!("{b}.attn.{}.weight", norms[0]),
-                p(&format!("{s}.attn.q_norm")),
+                p(&format!("{s}.attn.q_norm.w")),
             ));
             sd.push((
                 format!("{b}.attn.{}.weight", norms[1]),
-                p(&format!("{s}.attn.k_norm")),
+                p(&format!("{s}.attn.k_norm.w")),
             ));
             sd.push((
                 format!("{b}.attn.{out}.weight"),
@@ -331,8 +341,8 @@ pub fn checkpoint(trace: &Trace, dir: &Path) {
             format!("{b}.to_qkv_mlp_proj.weight"),
             p(&format!("{s}.in_proj")),
         ));
-        sd.push((format!("{b}.norm_q.weight"), p(&format!("{s}.q_norm"))));
-        sd.push((format!("{b}.norm_k.weight"), p(&format!("{s}.k_norm"))));
+        sd.push((format!("{b}.norm_q.weight"), p(&format!("{s}.q_norm.w"))));
+        sd.push((format!("{b}.norm_k.weight"), p(&format!("{s}.k_norm.w"))));
         // to_out = [out_attn | out_mlp] along the input axis
         let (a, m) = (p(&format!("{s}.out_attn")), p(&format!("{s}.out_mlp")));
         let (wa, wm) = (a.0[1], m.0[1]);
@@ -361,29 +371,32 @@ pub fn checkpoint(trace: &Trace, dir: &Path) {
         }
         te.push((
             format!("{d}.self_attn.q_norm.weight"),
-            p(&format!("{s}.q_norm")),
+            p(&format!("{s}.q_norm.w")),
         ));
         te.push((
             format!("{d}.self_attn.k_norm.weight"),
-            p(&format!("{s}.k_norm")),
+            p(&format!("{s}.k_norm.w")),
         ));
         te.push((format!("{d}.self_attn.o_proj.weight"), p(&format!("{s}.o"))));
         te.push((
             format!("{d}.input_layernorm.weight"),
-            p(&format!("{s}.attn_norm")),
+            p(&format!("{s}.attn_norm.w")),
         ));
         te.push((
             format!("{d}.post_attention_layernorm.weight"),
-            p(&format!("{s}.mlp_norm")),
+            p(&format!("{s}.mlp_norm.w")),
         ));
-        let gu = p(&format!("{s}.gate_up"));
+        let gu = p(&format!("{s}.mlp.gate_up"));
         let half = gu.0[0] / 2;
         te.push((format!("{d}.mlp.gate_proj.weight"), rows_of(&gu, 0, half)));
         te.push((
             format!("{d}.mlp.up_proj.weight"),
             rows_of(&gu, half, 2 * half),
         ));
-        te.push((format!("{d}.mlp.down_proj.weight"), p(&format!("{s}.down"))));
+        te.push((
+            format!("{d}.mlp.down_proj.weight"),
+            p(&format!("{s}.mlp.down")),
+        ));
     }
     all.extend(te.into_iter().map(|(n, p)| (n, p, false)));
     for (n, shape, f32) in vae_names() {

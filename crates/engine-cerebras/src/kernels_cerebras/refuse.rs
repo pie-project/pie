@@ -1,0 +1,70 @@
+//! What the wafer does not run, refused by name at load or submit: one table, so nothing it
+//! cannot serve is silently dropped.
+
+use poem_ir::{BankKind, Dtype, Trace};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A PEFT adapter: a bank, a registration or a lane naming one.
+    Adapters(String),
+    /// A bank streamed from DRAM: the wafer holds its weights stationary.
+    StreamedBank(String),
+    /// A row attending a set of positions other than its lane's causal history.
+    NonCausalMask {
+        lane: usize,
+        row: usize,
+        position: usize,
+    },
+    /// A weight encoding no tile unpacks.
+    Encoding { param: String, dtype: Dtype },
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::Adapters(what) => write!(f, "cerebras serves no adapter: {what}"),
+            Refusal::StreamedBank(name) => {
+                write!(f, "cerebras streams no bank from DRAM: bank {name}")
+            }
+            Refusal::NonCausalMask {
+                lane,
+                row,
+                position,
+            } => write!(
+                f,
+                "lane {lane} row {row} (position {position}) attends a non-causal set of \
+                 positions; cerebras runs causal attention over a lane's own history only"
+            ),
+            Refusal::Encoding { param, dtype } => {
+                write!(f, "cerebras unpacks no {dtype:?} weights: {param}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// Whether the tiles unpack weights of `dtype`.
+fn unpacks(dtype: Dtype) -> bool {
+    matches!(
+        dtype,
+        Dtype::F32 | Dtype::F16 | Dtype::Bf16 | Dtype::Mxfp4 | Dtype::E8m0
+    )
+}
+
+/// The first thing `trace` states that the wafer does not run, refused before anything compiles.
+pub fn admit(trace: &Trace) -> Result<(), Refusal> {
+    if let Some(bank) = trace.banks.first() {
+        return Err(match bank.kind {
+            BankKind::AdapterBundle => Refusal::Adapters(format!("bank {}", bank.name)),
+            BankKind::MoeExperts => Refusal::StreamedBank(bank.name.clone()),
+        });
+    }
+    match trace.params.iter().find(|p| !unpacks(p.dtype)) {
+        Some(p) => Err(Refusal::Encoding {
+            param: p.name.clone(),
+            dtype: p.dtype,
+        }),
+        None => Ok(()),
+    }
+}

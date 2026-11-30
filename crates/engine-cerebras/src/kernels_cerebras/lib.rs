@@ -10,6 +10,7 @@ pub mod compile;
 pub mod conv;
 pub mod kernel;
 pub mod linear;
+pub mod refuse;
 pub mod sources;
 pub mod ssm;
 pub mod tuning;

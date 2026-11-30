@@ -389,12 +389,14 @@ impl CerebrasEngine {
         dense: Option<&(Vec<bool>, usize)>,
     ) -> EngineResult<()> {
         let refuse = |row: usize| {
-            Err(Error::Invalid(format!(
-                "lane {at} row {row} (position {}) attends a non-causal set of positions; the \
-                 cerebras engine runs causal attention over a lane's own history only (no \
-                 sinks, windows or custom masks)",
-                start as usize + row
-            )))
+            Err(Error::Invalid(
+                crate::kernels_cerebras::refuse::Refusal::NonCausalMask {
+                    lane: at,
+                    row,
+                    position: start as usize + row,
+                }
+                .to_string(),
+            ))
         };
         match first_non_causal(
             lane.mask.as_ref(),
