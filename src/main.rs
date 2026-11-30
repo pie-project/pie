@@ -685,10 +685,13 @@ async fn serve_multi_process(
                     node::watchdog::WATCH_PARENT_PID_ENV,
                     std::process::id().to_string(),
                 );
-            children.push(
-                cmd.spawn()
-                    .with_context(|| format!("spawn dp={dp_idx} ep_rank={ep_rank}"))?,
-            );
+            let child = cmd
+                .spawn()
+                .with_context(|| format!("spawn dp={dp_idx} ep_rank={ep_rank}"))?;
+            if let Some(pid) = child.id() {
+                node::watchdog::adopt_child(pid);
+            }
+            children.push(child);
         }
     }
 
@@ -717,14 +720,9 @@ async fn graceful_stop_children(
     children: &mut [tokio::process::Child],
     grace: std::time::Duration,
 ) {
-    #[cfg(unix)]
-    #[allow(unsafe_code)]
     for child in children.iter() {
         if let Some(pid) = child.id() {
-            // SAFETY: `pid` is a live child process spawned by this orchestrator.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
+            node::stop::request_stop(pid);
         }
     }
     let deadline = tokio::time::Instant::now() + grace;

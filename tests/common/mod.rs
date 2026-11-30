@@ -212,6 +212,8 @@ impl ProcessGuard {
                 .args(["-TERM", &self.child.id().to_string()])
                 .status();
         }
+        #[cfg(windows)]
+        node::stop::request_stop(self.child.id());
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {

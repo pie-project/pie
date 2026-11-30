@@ -355,8 +355,24 @@ async fn wait_for_signal() {
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("received Ctrl-C");
+        // Another pie process asks for a drain through the stop event (the
+        // stand-in for SIGTERM); a console sends Ctrl-C or Ctrl-Break.
+        #[cfg(windows)]
+        let ctrl_break = async {
+            match tokio::signal::windows::ctrl_break() {
+                Ok(mut s) => {
+                    s.recv().await;
+                }
+                Err(_) => std::future::pending().await,
+            }
+        };
+        #[cfg(not(windows))]
+        let ctrl_break = std::future::pending::<()>();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => tracing::info!("received Ctrl-C"),
+            () = ctrl_break => tracing::info!("received Ctrl-Break"),
+            () = node::stop::stop_requested() => tracing::info!("received a stop request"),
+        }
     }
 }
 

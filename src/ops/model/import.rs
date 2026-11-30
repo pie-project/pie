@@ -2365,6 +2365,7 @@ mod tests {
         a_banks_planes_publish_in_schedule_order_not_declaration_order();
         the_dry_run_states_one_checkpoint_of_peak_when_the_decode_releases();
         a_store_archive_takes_its_name_from_its_directory();
+        #[cfg(unix)]
         a_destination_that_is_the_source_is_recognized_through_a_symlink();
         the_row_override_parses_as_a_name_and_is_absent_by_default();
         an_unknown_deployment_name_is_refused_with_the_catalog();

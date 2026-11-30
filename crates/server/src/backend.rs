@@ -987,6 +987,8 @@ fn bind_tcp_coord(
     };
     let coord = comm::HostCoordinator::bind_tcp(bind_addr, policy, None)
         .map_err(|e| anyhow!("bind {label} comm coordinator on {bind_addr}: {e}"))?;
+    // `TransportAddr` is TCP-only without Unix sockets (Windows).
+    #[cfg_attr(not(unix), allow(irrefutable_let_patterns))]
     let comm::TransportAddr::Tcp(bound) = coord.addr() else {
         unreachable!("bind_tcp always returns TransportAddr::Tcp");
     };
@@ -1728,10 +1730,9 @@ pub(crate) fn create_gpu_tp_shard_group(
 ) -> Result<GroupEngine> {
     use std::collections::BTreeMap;
 
-    use comm::{
-        CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, HandshakePolicy,
-        HostCoordinator,
-    };
+    use comm::{CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind};
+    #[cfg(unix)]
+    use comm::{HandshakePolicy, HostCoordinator};
     use engine::wire::{
         CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment,
     };

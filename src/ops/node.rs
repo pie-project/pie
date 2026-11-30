@@ -8,13 +8,17 @@ use anyhow::{Context, Result};
 use clap::Args;
 use fabric::control::BudgetScope;
 use fabric::supervisor::{LaunchModelRequest, MemoryOverride};
-use node::{NodeLink, NodeSupervisor, SupervisorConfig, serve_tcp, serve_unix};
+use node::{NodeLink, NodeSupervisor, SupervisorConfig, serve_tcp};
+#[cfg(unix)]
+use node::serve_unix;
 use tokio_util::sync::CancellationToken;
 
 use crate::args::GlobalArgs;
+#[cfg(unix)]
 use crate::paths;
 use crate::ui::Answer;
 
+#[cfg(unix)]
 fn default_node_socket() -> PathBuf {
     paths::pie_home_file("node.sock")
 }

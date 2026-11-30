@@ -10,11 +10,14 @@
 //!   [`fabric::supervisor::Node`] over Unix domain sockets and TCP.
 
 pub mod pressure;
+pub mod stop;
 pub mod supervisor;
 pub mod watchdog;
 
 pub use pressure::{ProcessTreeSnapshot, read_host_memory, read_process_tree_rss_bytes};
-pub use supervisor::{NodeLink, NodeSupervisor, SupervisorConfig, serve_tcp, serve_unix};
+pub use supervisor::{NodeLink, NodeSupervisor, SupervisorConfig, serve_tcp};
+#[cfg(unix)]
+pub use supervisor::serve_unix;
 pub use watchdog::{
     WATCH_PARENT_PID_ENV, install_parent_death_watchdog, install_parent_death_watchdog_from_env,
 };

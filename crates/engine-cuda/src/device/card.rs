@@ -234,8 +234,12 @@ mod nvml {
                     let init: Init = core::mem::transmute(init);
                     (init() == 0).then(|| {
                         (
-                            core::mem::transmute::<_, ByBus>(by_bus),
-                            core::mem::transmute::<_, Info>(info),
+                            core::mem::transmute::<unsafe extern "system" fn() -> isize, ByBus>(
+                                by_bus,
+                            ),
+                            core::mem::transmute::<unsafe extern "system" fn() -> isize, Info>(
+                                info,
+                            ),
                         )
                     })
                 }

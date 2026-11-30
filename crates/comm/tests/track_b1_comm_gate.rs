@@ -15,21 +15,27 @@
 //!    `CommError::Disconnected`; plus child-process `AbortWatchdog` forcing `_exit(99)` within
 //!    `ABORT_GRACE` on hung teardown).
 
+#[cfg(unix)]
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use comm::{AbortWatchdog, EpRendezvousClient, EpRendezvousConfig, hard_exit};
 use comm::{
-    AbortWatchdog, CollectiveBackend, CommError, CommHandshake, EpRendezvousClient,
-    EpRendezvousConfig, HandshakePolicy, HostClient, HostCollective, HostCoordinator, ReduceOp,
-    TransportAddr, hard_exit,
+    CollectiveBackend, CommError, CommHandshake, HandshakePolicy, HostClient, HostCollective,
+    HostCoordinator, ReduceOp, TransportAddr,
 };
 use poem_ir::CommId;
 
+#[cfg(unix)]
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pie_b1_{label}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -298,6 +304,7 @@ fn track_b1_ep_rendezvous_straggler_demotion_zero_step_splitting() {
 }
 
 /// Real OS child-process helper invoked by `track_b1_killed_peer_and_abort_watchdog_recovery`.
+#[cfg(unix)]
 #[test]
 fn track_b1_child_helper_entry() {
     if let Ok(sock) = std::env::var("PIE_B1_KILL_PEER_SOCK") {
