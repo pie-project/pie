@@ -15,15 +15,18 @@ use comm::{
     HostCoordinator, PeerEndpoint,
 };
 use common::{
-    CUDA_ZT, DECODE_STEPS, argmax, assert_recorded_tallies, gpu_load_req, open_cuda, rel_rmse,
-    run_teacher_forced,
+    CUDA_ZT, DECODE_STEPS, assert_recorded_tallies, gpu_load_req, open_cuda, run_teacher_forced,
 };
 use engine::wire::{
     CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
 };
 use poem_ir::Platform;
+use server::tp_gate::{assert_tp_logits_within_bounds, rel_rmse_stats};
 use shard::group::ShardGroup;
 use shard::{Shard, ShardCore};
+
+const ROWS_VEC_TRUE: &str = "[kernel]\nelemwise.rows_vec = true\n";
+const ROWS_VEC_FALSE: &str = "[kernel]\nelemwise.rows_vec = false\n";
 
 fn open_cuda_profile(
     cache_dir: &Path,
@@ -62,15 +65,34 @@ fn run_tp2_logits_gate(label: &str, toml_override: Option<&str>) {
     std::fs::create_dir_all(&shared_cache).unwrap();
 
     // 1. 1-rank CUDA oracle on `cuda:0`.
-    let (ref_tokens, ref_logits) = {
+    let run_one_rank = |override_toml: Option<&str>, teacher: Option<&[u32]>| {
         let mut shard = Shard::local(Box::new(ShardCore::new(open_cuda_profile(
             &shared_cache,
-            toml_override,
+            override_toml,
         ))));
         let loaded = shard
             .load(gpu_load_req("qwen3-0.6b-bf16-kv-bf16", Platform::Cuda, &cuda_zt, 1))
             .expect("load 1-rank cuda");
-        run_teacher_forced(&mut shard, &loaded, None)
+        run_teacher_forced(&mut shard, &loaded, teacher)
+    };
+    let (ref_tokens, ref_logits) = run_one_rank(toml_override, None);
+
+    // 1b. Benign same-device `T=1` baseline (flipping `kernel.elemwise.rows_vec`).
+    let baseline = {
+        let primary_alt = if toml_override == Some(ROWS_VEC_FALSE) {
+            ROWS_VEC_TRUE
+        } else {
+            ROWS_VEC_FALSE
+        };
+        let (_, alt_logits) = run_one_rank(Some(primary_alt), Some(&ref_tokens));
+        let stats = rel_rmse_stats(&ref_logits, &alt_logits);
+        if stats.max == 0.0 && toml_override.is_none() {
+            // Default profile already ran with `rows_vec = false`; compare against `true`.
+            let (_, alt_true) = run_one_rank(Some(ROWS_VEC_TRUE), Some(&ref_tokens));
+            rel_rmse_stats(&ref_logits, &alt_true)
+        } else {
+            stats
+        }
     };
 
     // 2. 2-rank CUDA `TP=2` sharing `cuda:0` via UDS+SHM `HostCoordinator`.
@@ -156,25 +178,7 @@ fn run_tp2_logits_gate(label: &str, toml_override: Option<&str>) {
     let loaded = group.loaded().expect("TP=2 loaded");
     let (_, tp_logits) = run_teacher_forced(&mut group, &loaded, Some(&ref_tokens));
     assert_recorded_tallies(&group, label, (DECODE_STEPS + 1) as u64);
-
-    let rmses: Vec<f64> = (0..=DECODE_STEPS)
-        .map(|s| rel_rmse(&ref_logits[s], &tp_logits[s]))
-        .collect();
-    let max_rmse = rmses.iter().copied().fold(0.0f64, f64::max);
-    let mean_rmse = rmses.iter().sum::<f64>() / rmses.len() as f64;
-    let matches = (0..=DECODE_STEPS)
-        .filter(|&s| argmax(&ref_logits[s]) == argmax(&tp_logits[s]))
-        .count();
-    eprintln!(
-        "{label} vs T=1 ({} steps): mean={mean_rmse:.6}, max={max_rmse:.6}, argmax={matches}/{}",
-        DECODE_STEPS + 1,
-        DECODE_STEPS + 1
-    );
-    assert!(
-        max_rmse < 3.5e-2 && mean_rmse < 2.0e-2 && matches >= 30,
-        "{label} logits exceeded tolerance: mean={mean_rmse:.6}, max={max_rmse:.6}, argmax={matches}/{}",
-        DECODE_STEPS + 1
-    );
+    assert_tp_logits_within_bounds(label, &ref_logits, &tp_logits, 30, Some(baseline));
 }
 
 #[test]
@@ -184,8 +188,5 @@ fn single_gpu_cuda_tp2_uds_shm_teacher_forced_logits_gate() {
 
 #[test]
 fn single_gpu_cuda_tp2_uds_shm_rows_vec_false_teacher_forced_logits_gate() {
-    run_tp2_logits_gate(
-        "single_gpu_tp2_logits_rows_vec_false",
-        Some("[kernel]\nelemwise.rows_vec = false\n"),
-    );
+    run_tp2_logits_gate("single_gpu_tp2_logits_rows_vec_false", Some(ROWS_VEC_FALSE));
 }

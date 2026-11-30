@@ -1358,6 +1358,7 @@ impl CpuBackend {
             }
 
             self.wave_controls.insert(packet.wave_slot.0, ctrl);
+            self.guest.live().fired(step_pkt.step.shape);
             let fire_id = FireId(self.next_fire_id);
             self.next_fire_id = self.next_fire_id.wrapping_add(1).max(1);
             tickets.push(FireTicket {

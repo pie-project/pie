@@ -96,6 +96,7 @@ pub struct Shard {
     fire_facts: Mutex<HashMap<ProgramId, FireFacts>>,
     latest_live_tallies: Mutex<Vec<(String, u64)>>,
     is_local: bool,
+    is_remote: bool,
     piggyback_channels: bool,
     pending_inbound: Mutex<Vec<(InstanceId, u32, Vec<u8>)>>,
 }
@@ -114,6 +115,10 @@ impl Shard {
         piggyback_channels: bool,
     ) -> Self {
         let is_local = matches!(transport, Transport::Local(_));
+        #[cfg(not(target_arch = "wasm32"))]
+        let is_remote = matches!(transport, Transport::Remote(_));
+        #[cfg(target_arch = "wasm32")]
+        let is_remote = false;
         Self {
             transport: Mutex::new(transport),
             kind_static,
@@ -124,6 +129,7 @@ impl Shard {
             fire_facts: Mutex::new(HashMap::new()),
             latest_live_tallies: Mutex::new(Vec::new()),
             is_local,
+            is_remote,
             piggyback_channels,
             pending_inbound: Mutex::new(Vec::new()),
         }
@@ -211,14 +217,30 @@ impl Shard {
     }
 
     pub fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        let shapes: Vec<_> = if self.is_remote {
+            packet.steps.iter().map(|s| s.step.shape).collect()
+        } else {
+            Vec::new()
+        };
         let ack = dispatch_transport!(&mut *self.transport.lock().unwrap(), t => t.fire(packet))?;
-        if !self.is_local && !ack.live_tallies.is_empty() {
-            *self.latest_live_tallies.lock().unwrap() = ack.live_tallies.clone();
+        if self.is_remote {
+            let live = self.live();
+            for shape in shapes.into_iter().take(ack.steps.len()) {
+                live.fired(shape);
+            }
+            if !ack.live_tallies.is_empty() {
+                *self.latest_live_tallies.lock().unwrap() = ack.live_tallies.clone();
+            }
         }
         Ok(ack)
     }
 
     pub fn fire_pipelined(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        let shapes: Vec<_> = if self.is_remote {
+            packet.steps.iter().map(|s| s.step.shape).collect()
+        } else {
+            Vec::new()
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let is_async = !packet.barrier && self.facts.as_ref().is_some_and(|f| f.asynchronous);
         let ack = match &mut *self.transport.lock().unwrap() {
@@ -232,18 +254,24 @@ impl Shard {
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Remote(c) => c.fire(packet),
         }?;
-        if !self.is_local && !ack.live_tallies.is_empty() {
-            *self.latest_live_tallies.lock().unwrap() = ack.live_tallies.clone();
+        if self.is_remote {
+            let live = self.live();
+            for shape in shapes.into_iter().take(ack.steps.len()) {
+                live.fired(shape);
+            }
+            if !ack.live_tallies.is_empty() {
+                *self.latest_live_tallies.lock().unwrap() = ack.live_tallies.clone();
+            }
         }
         Ok(ack)
     }
 
     #[must_use]
     pub fn live_tallies_snapshot(&self) -> Vec<(String, u64)> {
-        // Local shards hold the engine's live atomic counters directly; read them
-        // fresh instead of returning a cached FireAck snapshot that can lag behind
-        // asynchronous step completions or solo submit() calls.
-        if self.is_local {
+        // Local and loopback shards share the backend's live atomic counters
+        // directly; read them fresh instead of returning a cached FireAck
+        // snapshot. Only remote shards rely on the latest FireAck snapshot.
+        if !self.is_remote {
             return self.live().snapshot();
         }
         let cached = self.latest_live_tallies.lock().unwrap();

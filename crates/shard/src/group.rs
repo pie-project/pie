@@ -653,7 +653,9 @@ impl ShardGroup {
                     if let (Some(ff), Some(tf)) = (eta_facts_table, to_facts) && ff.table != tf.table {
                         for lane in &mut sp.step.lanes { lane.word = remap_fact_word(lane.word, &ff.table, &tf.table); }
                     }
-                    sp.step.shape = resolve_shard_shape(shard_id, stated, &sp.step.lanes)?;
+                    if let Some(shape) = resolve_shard_shape(shard_id, stated, &sp.step.lanes)? {
+                        sp.step.shape = Some(shape);
+                    }
                 }
             }
             per_shard_packets.push((shard_id, pkt));
@@ -1064,8 +1066,16 @@ mod tests {
         caps.steps.agrees(&engine::StepRules::runtime(), &clamped).expect("clamped steps agree");
     }
 
+    fn tally_trace_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .expect("tally trace lock poisoned")
+    }
+
     #[test]
     fn fault_on_eta_shard_settles_inflight_steps_as_lost() {
+        let _trace_guard = tally_trace_test_lock();
         struct AsyncSilentBackend {
             sink: Option<engine::wire::EventSink>,
         }
@@ -1245,6 +1255,7 @@ mod tests {
             fn exit(&self, _: &tracing::span::Id) {}
         }
 
+        let _trace_guard = tally_trace_test_lock();
         let live = Live::armed();
         live.tally(Tally::FiresFolds, 7);
         live.tally(Tally::Eager, 2);
@@ -1253,6 +1264,7 @@ mod tests {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let sub = CaptureSubscriber(Arc::clone(&captured));
         tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
             let group = ShardGroup::solo(Shard::local(Box::new(LiveBackend(live.clone()))));
             let snap = group.log_live_tallies().unwrap();
             assert_eq!(snap.len(), 1);
@@ -1271,5 +1283,284 @@ mod tests {
         assert_eq!(events[1].get("fires_folds").map(String::as_str), Some("12"));
         assert_eq!(events[1].get("eager").map(String::as_str), Some("2"));
         assert_eq!(events[1].get("unrecorded").map(String::as_str), Some("1"));
+    }
+
+    /// Regression test: `fires_folds` must be counted exactly once per executed
+    /// step across every shard (`1:1`), whether the Eta-owner shard is local or
+    /// remote/loopback, in solo, PP=2, and TP=2 topologies.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fires_folds_tallies_are_1_to_1_for_local_and_remote_eta_owners() {
+        let _trace_guard = tally_trace_test_lock();
+        use comm::CommConfig;
+        use engine::driver::{DeviceDriver, DriverLoaded};
+        use engine::fire::{FireTicket, FrameId, FrameSubmission, FrameTicket, Step};
+        use engine::live::{Live, Tally};
+        use engine::load::{LoadFacts, Loaded};
+        use engine::program::ReadoutFacts;
+        use engine::wire::{
+            ChannelHoldPolicy, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan,
+            StageAssignment,
+        };
+        use crate::ShardCore;
+
+        struct CountingDriver {
+            live: Live,
+        }
+        impl CountingDriver {
+            fn new() -> Self {
+                Self { live: Live::armed() }
+            }
+        }
+        impl DeviceDriver for CountingDriver {
+            fn kind(&self) -> &'static str { "cpu" }
+            fn live(&self) -> Live { self.live.clone() }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Ok(DriverLoaded {
+                    loaded: Loaded {
+                        facts: LoadFacts::default(),
+                        caps: crate::tests::test_caps(),
+                    },
+                    device_facts: None,
+                    readout_facts: ReadoutFacts::default(),
+                    fire_ceiling: None,
+                    tap_groups: None,
+                    cover_fingerprint: None,
+                    committed_covers: &[],
+                    skips_measuring: true,
+                    measured_at_load: Vec::new(),
+                    has_completion: false,
+                    asynchronous: false,
+                    disk_kv_tier: false,
+                    supports_pool: false,
+                    supports_tiers: false,
+                    supports_programs: false,
+                    supports_channels: false,
+                    channel_hold_policy: ChannelHoldPolicy::None,
+                    supports_peers: false,
+                    supports_taps: false,
+                    initial_chunk_table: None,
+                })
+            }
+            fn submit(&mut self, frame_id: FrameId, frame: &FrameSubmission) -> Result<FrameTicket> {
+                Ok(FrameTicket {
+                    id: frame_id,
+                    steps: vec![FireTicket::default(); frame.steps.len()],
+                    refused: Vec::new(),
+                })
+            }
+        }
+
+        let dummy_req = || engine::load::LoadRequest {
+            trace: poem_ir::Trace {
+                name: "tiny".to_string(),
+                platform: poem_ir::Platform::Cuda,
+                params: Vec::new(),
+                caches: Vec::new(),
+                values: Vec::new(),
+                nodes: Vec::new(),
+                outputs: Vec::new(),
+                drafter: None,
+                facts: poem_ir::Facts::default(),
+                inputs: Vec::new(),
+            },
+            checkpoint: engine::load::Checkpoint::Path(std::path::PathBuf::from("/dev/null")),
+            budgets: engine::load::Budgets::default(),
+            residency: engine::load::Residency::default(),
+            ordinal: 0,
+            frames_in_flight: 1,
+            steps: engine::StepRules::default(),
+        };
+        let get_folds = |snap: &BTreeMap<u32, ShardLiveSnapshot>, sid: u32| -> u64 {
+            snap[&sid]
+                .1
+                .iter()
+                .find(|(k, _)| k == "fires_folds")
+                .map_or(0, |(_, v)| *v)
+        };
+        const FIRES: u64 = 5;
+        let fold_step = || Step {
+            shape: Some(engine::FireShape {
+                id: 0,
+                treatment: engine::Treatment::Folds,
+            }),
+            ..Step::default()
+        };
+
+        // 1. Solo local (`fire_local` path).
+        {
+            let mut shard = Shard::local(Box::new(ShardCore::new(Box::new(CountingDriver::new()))));
+            let _ = shard.load(dummy_req()).expect("load solo");
+            let mut group = ShardGroup::solo(shard);
+            for _ in 0..FIRES {
+                let mut t = group
+                    .submit(&FrameSubmission { steps: vec![fold_step()] })
+                    .expect("solo submit");
+                group.settle_frame(&mut t).expect("solo settle");
+            }
+            let snap = group.per_shard_live().expect("solo tallies");
+            assert_eq!(get_folds(&snap, 0), FIRES, "solo local fires_folds");
+            assert_eq!(group.live().tallied(Tally::FiresFolds), FIRES, "solo live()");
+        }
+
+        // 2. PP=2 across Local, Loopback, and real TLS Remote transports
+        // (both local Eta-owner and remote Eta-owner).
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Local,
+            Loopback,
+            Remote,
+        }
+        let token = "fires-folds-1to1-test-token".to_string();
+        for (label, s0_kind, s1_kind) in [
+            ("pp2_loopback_stage0_local_eta", Kind::Loopback, Kind::Local),
+            ("pp2_local_stage0_loopback_eta", Kind::Local, Kind::Loopback),
+            ("pp2_remote_stage0_local_eta", Kind::Remote, Kind::Local),
+            ("pp2_local_stage0_remote_eta", Kind::Local, Kind::Remote),
+        ] {
+            let mut servers = Vec::new();
+            let mut plans = BTreeMap::new();
+            let mut shards = BTreeMap::new();
+            for (stage, kind) in [(0u32, s0_kind), (1u32, s1_kind)] {
+                plans.insert(
+                    stage,
+                    ShardLoadPlan {
+                        handshake: ShardHandshake::default(),
+                        coord: ShardCoord {
+                            dp_rank: 0,
+                            ep_rank: 0,
+                            ep_size: 1,
+                            pp_stage: stage,
+                            pp_size: 2,
+                            tp_rank: 0,
+                            tp_size: 1,
+                        },
+                        request: dummy_req(),
+                        comm: CommConfig::default(),
+                        global_analysis: None,
+                    },
+                );
+                let shard = match kind {
+                    Kind::Local => Shard::local(Box::new(ShardCore::new(Box::new(
+                        CountingDriver::new(),
+                    )))),
+                    Kind::Loopback => Shard::loopback(Box::new(ShardCore::new(Box::new(
+                        CountingDriver::new(),
+                    )))),
+                    Kind::Remote => {
+                        let tok = token.clone();
+                        let srv = crate::remote::ShardServer::bind(
+                            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+                            Arc::new(move || {
+                                Ok(Box::new(
+                                    ShardCore::new(Box::new(CountingDriver::new()))
+                                        .with_auth_token(tok.clone()),
+                                ))
+                            }),
+                            crate::remote::RemoteServerConfig::new(token.clone()),
+                        )
+                        .expect("bind remote shard server");
+                        let addr = srv.bound_addr().to_string();
+                        servers.push(srv);
+                        Shard::connect(&addr, crate::remote::RemoteConnectConfig::new(token.clone()))
+                            .expect("connect remote shard")
+                    }
+                };
+                shards.insert(stage, shard);
+            }
+            let plan = ShardGroupPlan {
+                replica_id: 0,
+                mesh: MeshDims { dp: 1, ep: 1, pp: 2, tp: 1 },
+                stages: vec![
+                    StageAssignment {
+                        pp_stage: 0,
+                        tp_size: 1,
+                        layer_start: 0,
+                        layer_end: 1,
+                        shard_ids: vec![0],
+                        backend_kind: "cpu".into(),
+                    },
+                    StageAssignment {
+                        pp_stage: 1,
+                        tp_size: 1,
+                        layer_start: 1,
+                        layer_end: 2,
+                        shard_ids: vec![1],
+                        backend_kind: "cpu".into(),
+                    },
+                ],
+                wave_depth: 2,
+                comm: CommConfig::default(),
+            };
+            let mut group = ShardGroup::open(&plan, plans, shards).expect("open PP=2");
+            for _ in 0..FIRES {
+                let mut t = group
+                    .submit(&FrameSubmission { steps: vec![fold_step()] })
+                    .expect("pp submit");
+                group.settle_frame(&mut t).expect("pp settle");
+            }
+            let snap = group.per_shard_live().expect("pp tallies");
+            assert_eq!(get_folds(&snap, 0), FIRES, "{label} stage 0 fires_folds");
+            assert_eq!(get_folds(&snap, 1), FIRES, "{label} stage 1 fires_folds");
+            assert_eq!(group.live().tallied(Tally::FiresFolds), FIRES, "{label} group.live()");
+            drop(group);
+            for srv in servers {
+                srv.shutdown();
+            }
+        }
+
+        // 3. TP=2 with local Eta-owner (rank 0 local, rank 1 loopback).
+        {
+            let mut plans = BTreeMap::new();
+            let mut shards = BTreeMap::new();
+            for rank in 0u32..2 {
+                plans.insert(
+                    rank,
+                    ShardLoadPlan {
+                        handshake: ShardHandshake::default(),
+                        coord: ShardCoord {
+                            dp_rank: 0,
+                            ep_rank: 0,
+                            ep_size: 1,
+                            pp_stage: 0,
+                            pp_size: 1,
+                            tp_rank: rank,
+                            tp_size: 2,
+                        },
+                        request: dummy_req(),
+                        comm: CommConfig::default(),
+                        global_analysis: None,
+                    },
+                );
+                let core = Box::new(ShardCore::new(Box::new(CountingDriver::new())));
+                let shard = if rank == 0 { Shard::local(core) } else { Shard::loopback(core) };
+                shards.insert(rank, shard);
+            }
+            let plan = ShardGroupPlan {
+                replica_id: 0,
+                mesh: MeshDims { dp: 1, ep: 1, pp: 1, tp: 2 },
+                stages: vec![StageAssignment {
+                    pp_stage: 0,
+                    tp_size: 2,
+                    layer_start: 0,
+                    layer_end: 2,
+                    shard_ids: vec![0, 1],
+                    backend_kind: "cpu".into(),
+                }],
+                wave_depth: 1,
+                comm: CommConfig::default(),
+            };
+            let mut group = ShardGroup::open(&plan, plans, shards).expect("open TP=2");
+            for _ in 0..FIRES {
+                let mut t = group
+                    .submit(&FrameSubmission { steps: vec![fold_step()] })
+                    .expect("tp submit");
+                group.settle_frame(&mut t).expect("tp settle");
+            }
+            let snap = group.per_shard_live().expect("tp tallies");
+            assert_eq!(get_folds(&snap, 0), FIRES, "tp2 rank 0 fires_folds");
+            assert_eq!(get_folds(&snap, 1), FIRES, "tp2 rank 1 fires_folds");
+            assert_eq!(group.live().tallied(Tally::FiresFolds), FIRES, "tp2 group.live()");
+        }
     }
 }

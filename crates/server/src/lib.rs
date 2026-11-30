@@ -31,6 +31,7 @@ pub mod shard_host;
 #[cfg(feature = "standalone")]
 pub mod standalone;
 pub mod translate;
+pub mod tp_gate;
 pub mod weights;
 
 #[cfg(not(target_arch = "wasm32"))]

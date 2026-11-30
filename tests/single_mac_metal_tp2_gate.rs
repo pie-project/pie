@@ -32,8 +32,9 @@ use std::time::{Duration, Instant};
 
 use common::{
     ProcessGuard, assert_live_tallies, free_loopback_addr, pie_bin, post_chat_completion,
-    post_chat_raw, spawn_shard,
+    post_chat_raw, probe_profile_dump, spawn_shard, write_user_profile_override,
 };
+use server::tp_gate::{RelRmseStats, assert_tp_metrics_within_bounds};
 
 /// Short prompts whose positions together give the 33 teacher-forced ones: a
 /// metal prompt scoring's guest scratch is one contiguous run, which a long
@@ -44,10 +45,9 @@ const PROMPTS: [&str; 3] = [
     "Pipeline stages hand activations forward while the coordinator schedules the next batch",
 ];
 const POSITIONS: usize = 33;
-const MAX_REL_RMSE: f64 = 3.5e-2;
-const MEAN_REL_RMSE: f64 = 2e-2;
 const MIN_ARGMAX_AGREE: usize = 30;
 const DECODE_TOKENS: u32 = 128;
+const METAL_BENIGN_NUDGE: &str = "[kernel]\ndense = [{ use = \"tile\" }]\nsdpa.split_bf16 = false\n";
 
 fn resolve_metal_zt(env: &str, repo_dir: &str) -> Option<PathBuf> {
     if let Ok(p) = std::env::var(env) {
@@ -197,46 +197,20 @@ fn spawn_tp2(zt: &Path, tmp: &Path) -> (ProcessGuard, ProcessGuard, SocketAddr) 
     (serve, shard, addr)
 }
 
-fn gate_model(label: &str, zt: &Path) {
-    let tmp = tempfile::tempdir().expect("tempdir");
-
-    // 1-rank reference.
-    let one_addr = free_loopback_addr();
-    let mut one = ProcessGuard::spawn_and_wait(
-        &mut serve_cmd(zt, &tmp.path().join("one-home"), one_addr),
-        "Server ready",
-        format!("{label} 1-rank pie serve"),
-        Duration::from_secs(600),
-    );
-    let reference = prompt_logprobs(one_addr);
-    let one_tok_s = decode_tok_s(one_addr);
-    one.stop_graceful(Duration::from_secs(10));
-
-    // TP=2.
-    let (mut serve, mut shard, addr) = spawn_tp2(zt, tmp.path());
-    let tp = prompt_logprobs(addr);
-    let (toks, text) =
-        post_chat_completion(addr, "Explain tensor parallelism in two sentences.", 64)
-            .unwrap_or_else(|e| panic!("{label} TP=2 chat e2e: {e}\n{}", serve.logs_raw()));
-    let tp_tok_s = decode_tok_s(addr);
-    serve.stop_graceful(Duration::from_secs(15));
-    shard.stop_graceful(Duration::from_secs(5));
-
+fn compare_prompt_logprobs(
+    label: &str,
+    reference: &[Position],
+    candidate: &[Position],
+) -> (RelRmseStats, usize, f64, f64, usize) {
     assert!(
-        toks >= 8 && !text.trim().is_empty(),
-        "{label} TP=2 chat produced empty output"
-    );
-    assert!(
-        reference.len() >= POSITIONS && tp.len() >= POSITIONS,
+        reference.len() >= POSITIONS && candidate.len() >= POSITIONS,
         "{label}: {} / {} positions",
         reference.len(),
-        tp.len()
+        candidate.len()
     );
-    // Per position, every token both runs list (the prompt token and the
-    // shared top-20): relative RMS error gated, |dlogprob| reported.
     let (mut max_rel, mut sum_rel, mut max_d, mut sum_d, mut compared, mut agree) =
         (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize, 0usize);
-    for (r, t) in reference.iter().zip(&tp).take(POSITIONS) {
+    for (r, t) in reference.iter().zip(candidate).take(POSITIONS) {
         let (mut se, mut sq, mut n) = (0.0f64, 0.0f64, 0usize);
         for (id, lr) in &r.logprobs {
             if let Some(lt) = t.logprobs.get(id) {
@@ -255,11 +229,66 @@ fn gate_model(label: &str, zt: &Path) {
         compared += n;
         agree += usize::from(r.top1 == t.top1);
     }
-    let mean_rel = sum_rel / POSITIONS as f64;
-    let mean_d = sum_d / compared as f64;
+    let stats = RelRmseStats {
+        mean: sum_rel / POSITIONS as f64,
+        max: max_rel,
+    };
+    (stats, agree, max_d, sum_d / compared as f64, compared)
+}
+
+fn gate_model(label: &str, zt: &Path) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1-rank reference.
+    let one_addr = free_loopback_addr();
+    let mut one = ProcessGuard::spawn_and_wait(
+        &mut serve_cmd(zt, &tmp.path().join("one-home"), one_addr),
+        "Server ready",
+        format!("{label} 1-rank pie serve"),
+        Duration::from_secs(600),
+    );
+    let reference = prompt_logprobs(one_addr);
+    let one_tok_s = decode_tok_s(one_addr);
+    one.stop_graceful(Duration::from_secs(10));
+
+    // 1-rank benign perturbation baseline on the same Apple GPU.
+    let baseline = probe_profile_dump(&tmp.path().join("probe-home"), "metal").map(|(device, _)| {
+        let nudged_home = tmp.path().join("one-nudged-home");
+        write_user_profile_override(&nudged_home, "metal", &device, METAL_BENIGN_NUDGE);
+        let nudged_addr = free_loopback_addr();
+        let mut nudged = ProcessGuard::spawn_and_wait(
+            &mut serve_cmd(zt, &nudged_home, nudged_addr),
+            "Server ready",
+            format!("{label} 1-rank nudged pie serve"),
+            Duration::from_secs(600),
+        );
+        let nudged_lp = prompt_logprobs(nudged_addr);
+        nudged.stop_graceful(Duration::from_secs(10));
+        let (stats, _, _, _, _) = compare_prompt_logprobs(label, &reference, &nudged_lp);
+        stats
+    });
+
+    // TP=2.
+    let (mut serve, mut shard, addr) = spawn_tp2(zt, tmp.path());
+    let tp = prompt_logprobs(addr);
+    let (toks, text) =
+        post_chat_completion(addr, "Explain tensor parallelism in two sentences.", 64)
+            .unwrap_or_else(|e| panic!("{label} TP=2 chat e2e: {e}\n{}", serve.logs_raw()));
+    let tp_tok_s = decode_tok_s(addr);
+    serve.stop_graceful(Duration::from_secs(15));
+    shard.stop_graceful(Duration::from_secs(5));
+
+    assert!(
+        toks >= 8 && !text.trim().is_empty(),
+        "{label} TP=2 chat produced empty output"
+    );
+    // Per position, every token both runs list (the prompt token and the
+    // shared top-20): relative RMS error gated via shared calibrated TP bounds,
+    // |dlogprob| reported.
+    let (tp_stats, agree, max_d, mean_d, compared) =
+        compare_prompt_logprobs(label, &reference, &tp);
     eprintln!(
-        "{label} metal TP=2 vs 1 rank: rel_rmse max={max_rel:.4e} mean={mean_rel:.4e} argmax {agree}/{POSITIONS} \
-         (|dlogprob| max={max_d:.4e} mean={mean_d:.4e}, {compared} shared); \
+        "{label} metal TP=2 vs 1 rank: |dlogprob| max={max_d:.4e} mean={mean_d:.4e} ({compared} shared); \
          decode {tp_tok_s:.1} tok/s vs {one_tok_s:.1} tok/s ({:.2}x)",
         tp_tok_s / one_tok_s
     );
@@ -269,11 +298,13 @@ fn gate_model(label: &str, zt: &Path) {
         true,
     );
     eprintln!("{label} per-rank live tallies:\n{}", lines.join("\n"));
-    assert!(max_rel < MAX_REL_RMSE, "{label}: max rel_rmse {max_rel:.4e} >= {MAX_REL_RMSE:e}");
-    assert!(mean_rel < MEAN_REL_RMSE, "{label}: mean rel_rmse {mean_rel:.4e} >= {MEAN_REL_RMSE:e}");
-    assert!(
-        agree >= MIN_ARGMAX_AGREE,
-        "{label}: argmax {agree}/{POSITIONS} < {MIN_ARGMAX_AGREE}"
+    assert_tp_metrics_within_bounds(
+        &format!("{label} metal TP=2"),
+        tp_stats,
+        agree,
+        POSITIONS,
+        MIN_ARGMAX_AGREE,
+        baseline,
     );
 }
 

@@ -665,18 +665,12 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             self.sync_emitted.store(0, Ordering::Release);
             self.sync_frame.store(client_frame_id.0, Ordering::Release);
         }
-        let step_shapes: Vec<_> = if self.multi_shard {
-            steps.iter().map(|s| s.shape).collect()
-        } else {
-            Vec::new()
-        };
+        let step_shapes: Vec<_> = steps.iter().map(|s| s.shape).collect();
         let mut ticket = match self.driver.submit(client_frame_id, &FrameSubmission { steps }) {
             Ok(t) => {
-                if self.multi_shard {
-                    let live = self.driver.live();
-                    for shape in step_shapes {
-                        live.fired(shape);
-                    }
+                let live = self.driver.live();
+                for shape in step_shapes.into_iter().take(t.steps.len()) {
+                    live.fired(shape);
                 }
                 t
             }
@@ -774,7 +768,13 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             self.sync_frame.store(client_frame_id.0, Ordering::Release);
         }
         let mut ticket = match self.driver.submit(client_frame_id, submission) {
-            Ok(t) => t,
+            Ok(t) => {
+                let live = self.driver.live();
+                for step in submission.steps.iter().take(t.steps.len()) {
+                    live.fired(step.shape);
+                }
+                t
+            }
             Err(err) => {
                 if sync_settle {
                     self.sync_frame.store(u64::MAX, Ordering::Release);
@@ -1087,7 +1087,6 @@ mod tests {
             }
             fn submit(&mut self, frame_id: FrameId, frame: &FrameSubmission) -> Result<FrameTicket> {
                 self.submitted.lock().unwrap().push((frame_id, frame.steps.len()));
-                self.live.tally(engine::live::Tally::FiresFolds, frame.steps.len() as u64);
                 Ok(FrameTicket {
                     id: frame_id,
                     steps: vec![engine::fire::FireTicket::default(); frame.steps.len()],
@@ -1109,7 +1108,13 @@ mod tests {
             }
         }));
         let frame = FrameSubmission {
-            steps: vec![engine::fire::Step::default()],
+            steps: vec![engine::fire::Step {
+                shape: Some(engine::FireShape {
+                    id: 0,
+                    treatment: engine::Treatment::Folds,
+                }),
+                ..engine::fire::Step::default()
+            }],
         };
         let ticket = core.fire_local(FrameId(42), &frame, 16, true).unwrap();
         assert_eq!(ticket.id, FrameId(42));

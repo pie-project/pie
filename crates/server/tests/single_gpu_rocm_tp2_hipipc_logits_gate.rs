@@ -23,19 +23,47 @@ use comm::{
     HostCoordinator, PeerEndpoint,
 };
 use common::{
-    CUDA_ZT, DECODE_STEPS, argmax, assert_recorded_tallies, gpu_load_req, open_cuda, rel_rmse,
-    run_teacher_forced,
+    CUDA_ZT, DECODE_STEPS, assert_recorded_tallies, gpu_load_req, open_cuda, run_teacher_forced,
 };
 use engine::wire::{
     CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
 };
 use poem_ir::Platform;
+use server::tp_gate::{assert_tp_logits_within_bounds, rel_rmse_stats};
 use shard::group::ShardGroup;
 use shard::remote::RemoteConnectConfig;
 use shard::{Shard, ShardCore};
 
 const TOKEN: &str = "single-gpu-rocm-tp2-hipipc-logits-secret";
 const CHILD_ENV: &str = "PIE_ROCM_TP2_CHILD";
+const ROCM_BENIGN_NUDGE: &str =
+    "[kernel]\ndense.batch_until = 64\ndense.batch_weight_mi = 0\ndense.batch_weight_max_mi = 65536\n";
+
+fn open_cuda_profile(
+    cache_dir: &Path,
+    toml_override: Option<&str>,
+) -> Box<dyn engine::driver::DeviceDriver> {
+    match toml_override {
+        None => open_cuda(cache_dir),
+        Some(overrides) => {
+            let boot = engine_cuda::DeviceBoot {
+                ordinal: 0,
+                world: engine_cuda::World::default(),
+                comm: None,
+                knobs: engine_cuda::Knobs {
+                    measuring: engine::rates::Measuring::Skip,
+                    chip: Some(engine_cuda::chip::profile(overrides)),
+                    ..Default::default()
+                },
+                cache_dir: Some(cache_dir.to_path_buf()),
+            };
+            Box::new(
+                engine_cuda::open(boot, runtime::engine::load::contract_for)
+                    .expect("open engine_cuda with profile override"),
+            )
+        }
+    }
+}
 
 /// Kills the shard-host child on every exit path, panics included.
 struct ChildGuard(Child);
@@ -210,8 +238,11 @@ fn single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate() {
     std::fs::write(tmp.path().join("token"), TOKEN).unwrap();
 
     // 1. 1-rank oracle on `hip:0`, in this process.
-    let (ref_tokens, ref_logits) = {
-        let mut shard = Shard::local(Box::new(ShardCore::new(open_cuda(&shared_cache))));
+    let run_one_rank = |override_toml: Option<&str>, teacher: Option<&[u32]>| {
+        let mut shard = Shard::local(Box::new(ShardCore::new(open_cuda_profile(
+            &shared_cache,
+            override_toml,
+        ))));
         let loaded = shard
             .load(gpu_load_req(
                 "qwen3-0.6b-bf16-kv-bf16",
@@ -220,8 +251,13 @@ fn single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate() {
                 1,
             ))
             .expect("load 1-rank");
-        run_teacher_forced(&mut shard, &loaded, None)
+        run_teacher_forced(&mut shard, &loaded, teacher)
     };
+    let (ref_tokens, ref_logits) = run_one_rank(None, None);
+
+    // 1b. Benign same-device `T=1` baseline (batch-engine vs hipBLASLt contraction order).
+    let (_, nudged_logits) = run_one_rank(Some(ROCM_BENIGN_NUDGE), Some(&ref_tokens));
+    let baseline = rel_rmse_stats(&ref_logits, &nudged_logits);
 
     // 2. Rank 1 in a child process; rank 0 here.
     let (_child, mut group) = open_tp2_group(tmp.path(), &ckpt, &shared_cache);
@@ -243,23 +279,12 @@ fn single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate() {
         assert_eq!(host_syncs, 0, "shard {sid} host syncs");
     }
 
-    let rmses: Vec<f64> = (0..=DECODE_STEPS)
-        .map(|s| rel_rmse(&ref_logits[s], &tp_logits[s]))
-        .collect();
-    let max_rmse = rmses.iter().copied().fold(0.0f64, f64::max);
-    let mean_rmse = rmses.iter().sum::<f64>() / rmses.len() as f64;
-    let matches = (0..=DECODE_STEPS)
-        .filter(|&s| argmax(&ref_logits[s]) == argmax(&tp_logits[s]))
-        .count();
-    eprintln!(
-        "1-GPU ROCm TP=2 (HipIpc, 2 processes) vs T=1 ({} steps): mean={mean_rmse:.6}, max={max_rmse:.6}, argmax={matches}/{}",
-        DECODE_STEPS + 1,
-        DECODE_STEPS + 1
-    );
-    assert!(
-        max_rmse < 3.5e-2 && mean_rmse < 2.0e-2 && matches >= 30,
-        "1-GPU ROCm TP=2 logits exceeded tolerance: mean={mean_rmse:.6}, max={max_rmse:.6}, argmax={matches}/{}",
-        DECODE_STEPS + 1
+    assert_tp_logits_within_bounds(
+        "1-GPU ROCm TP=2 (HipIpc, 2 processes)",
+        &ref_logits,
+        &tp_logits,
+        30,
+        Some(baseline),
     );
 }
 

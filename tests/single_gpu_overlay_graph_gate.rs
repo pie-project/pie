@@ -13,13 +13,15 @@ use std::time::Duration;
 use comm::{CommConfig, CommGroupKind, CommTransportKind};
 use common::{
     ProcessGuard, argmax, assert_live_tallies, assert_per_shard_live, bind_tcp_coord,
-    build_load_req, comm_channel, free_loopback_addr, query_chat_concurrent, rel_rmse,
-    resolve_cuda_zt, run_teacher_forced, spawn_serve, spawn_shard, test_budgets, test_residency,
+    build_load_req, comm_channel, free_loopback_addr, probe_profile_dump, query_chat_concurrent,
+    rel_rmse, resolve_cuda_zt, run_teacher_forced, spawn_serve, spawn_shard, test_budgets,
+    test_residency, write_user_profile_override,
 };
 use engine::wire::{
     CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
 };
 use poem_compiler::project::{MeshPlan, project_all_stages};
+use server::tp_gate::{assert_tp_logits_within_bounds, rel_rmse_stats};
 use shard::Shard;
 use shard::group::ShardGroup;
 use shard::remote::RemoteConnectConfig;
@@ -118,6 +120,23 @@ fn single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate() {
         run_teacher_forced(&mut shard, &loaded, &PROMPT_TOKENS, DECODE_STEPS, PAGE_SIZE, None)
     };
 
+    // 1b. Benign same-device `T=1` baseline (flipping `kernel.elemwise.rows_vec`).
+    let tp_baseline = probe_profile_dump(&tmp.path().join("probe-home"), "cuda").map(|(device, dumped)| {
+        let flipped = if dumped.contains("rows_vec = false") { "true" } else { "false" };
+        let nudged_home = tmp.path().join("oracle-nudged-home");
+        write_user_profile_override(
+            &nudged_home,
+            "cuda",
+            &device,
+            &format!("[kernel]\nelemwise.rows_vec = {flipped}\n"),
+        );
+        let (_p0, addr) = spawn_cuda_shard(&nudged_home, &token_file, &cuda_zt, "oracle nudged CUDA shard");
+        let mut shard = Shard::connect(&addr.to_string(), RemoteConnectConfig::new(token.clone())).expect("connect nudged oracle");
+        let loaded = shard.load(load_req(&cuda_zt, None)).expect("load nudged oracle");
+        let (_, nudged_logits) = run_teacher_forced(&mut shard, &loaded, &PROMPT_TOKENS, DECODE_STEPS, PAGE_SIZE, Some(&ref_tokens));
+        rel_rmse_stats(&ref_logits, &nudged_logits)
+    });
+
     // 2. 2-process CUDA `TP=2` over `CudaIpc` + `OverlayFeedback` (`CommId(200)`).
     {
         let (_p0, a0) = spawn_cuda_shard(&tmp.path().join("tp0"), &token_file, &cuda_zt, "TP2 rank0");
@@ -161,7 +180,13 @@ fn single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate() {
         let loaded = group.loaded().expect("TP2 loaded");
         let (_, tp_logits) = run_teacher_forced(&mut group, &loaded, &PROMPT_TOKENS, DECODE_STEPS, PAGE_SIZE, Some(&ref_tokens));
         assert_per_shard_live(&group.per_shard_live().expect("per_shard_live"), "tp2_cuda_ipc_overlay", (DECODE_STEPS + 1) as u64, true);
-        check_logits("2-proc 1-GPU CUDA TP=2 (CudaIpc+Overlay)", &ref_logits, &tp_logits, 3.5e-2, 2.0e-2, 15);
+        assert_tp_logits_within_bounds(
+            "2-proc 1-GPU CUDA TP=2 (CudaIpc+Overlay)",
+            &ref_logits,
+            &tp_logits,
+            15,
+            tp_baseline,
+        );
     }
 
     // 3. 2-process CUDA `PP=2` over `CudaIpc` + `OverlayFeedback` (`CommId(200)`).

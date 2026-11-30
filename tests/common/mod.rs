@@ -787,3 +787,38 @@ pub fn start_tcp_pool(cap_bytes: usize) -> (SocketAddr, mpsc::Sender<()>) {
     let pool_addr = ready_rx.recv_timeout(Duration::from_secs(10)).expect("pool ready");
     (pool_addr, stop_tx)
 }
+
+/// Queries `pie profile dump <engine>` with an isolated `PIE_HOME`,
+/// returning `(device_name, dumped_toml)` when a device answers.
+pub fn probe_profile_dump(home: &Path, engine: &str) -> Option<(String, String)> {
+    std::fs::create_dir_all(home).ok()?;
+    let out = Command::new(pie_bin())
+        .args(["profile", "dump", engine])
+        .env("PIE_HOME", home)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let device = text.lines().next()?.strip_prefix("# ")?.trim().to_string();
+    if device.is_empty() {
+        return None;
+    }
+    Some((device, text))
+}
+
+/// Writes a minimal `api = 1` user profile override under
+/// `<home>/profiles/<engine>/user/<device_id>.toml` for subprocess baseline runs.
+pub fn write_user_profile_override(
+    home: &Path,
+    engine: &str,
+    device: &str,
+    body: &str,
+) -> PathBuf {
+    let dir = home.join("profiles").join(engine).join("user");
+    std::fs::create_dir_all(&dir).expect("mkdir user profiles");
+    let path = dir.join(format!("{}.toml", profile::id_of(device)));
+    std::fs::write(&path, format!("api = 1\n{body}")).expect("write user profile override");
+    path
+}
