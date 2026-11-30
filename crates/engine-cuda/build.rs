@@ -255,6 +255,11 @@ fn emit_cuda_headers(manifest: &Path, out: &Path) {
         lib_rows.push_str(&format!(
             "    Header {{ name: {name:?}, text: include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../kernels/{backend_dir}/{name}\")) }},\n"
         ));
+        if let Some(short) = name.strip_prefix("include/") {
+            lib_rows.push_str(&format!(
+                "    Header {{ name: {short:?}, text: include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../kernels/{backend_dir}/{name}\")) }},\n"
+            ));
+        }
     }
     let headers_rs = if is_rocm {
         format!(

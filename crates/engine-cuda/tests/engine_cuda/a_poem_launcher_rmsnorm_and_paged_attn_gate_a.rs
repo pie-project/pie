@@ -486,6 +486,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         &[
             "pie_paged_step_prepare",
             "pie_paged_attn_bf16",
+            "pie_paged_attn_bf16_warp",
             "pie_paged_merge_bf16",
         ],
     )
@@ -493,7 +494,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
 
     let mut module: dr::CUmodule = core::ptr::null_mut();
     #[allow(unsafe_code)]
-    let (fn_prep, fn_work, fn_merge) = unsafe {
+    let (fn_prep, fn_work_scalar, fn_work_warp, fn_merge) = unsafe {
         assert_eq!(
             dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
             dr::CUresult::CUDA_SUCCESS
@@ -511,15 +512,14 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         (
             get_fn("pie_paged_step_prepare"),
             get_fn("pie_paged_attn_bf16"),
+            get_fn("pie_paged_attn_bf16_warp"),
             get_fn("pie_paged_merge_bf16"),
         )
     };
 
     let q_heads = 8u32;
     let kv_heads = 2u32;
-    let head_dim = 64u32;
     let page_size = 16u32;
-    let sm_scale = 1.0f32 / (head_dim as f32).sqrt();
 
     let dev_snap = poem::star::pattern::DevSnapshot {
         target: "cuda".into(),
@@ -534,6 +534,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
 
     struct Case<'a> {
         name: &'a str,
+        head_dim: u32,
         q_lens: &'a [u32],
         kv_lens: &'a [u32],
         window_len: u32,
@@ -542,7 +543,8 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
     }
     let cases = [
         Case {
-            name: "decode_split_kv",
+            name: "decode_split_kv_hd64_warp",
+            head_dim: 64,
             q_lens: &[1, 1, 1, 1],
             kv_lens: &[35, 190, 80, 260],
             window_len: 0,
@@ -550,7 +552,17 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             test_graph_replay: true,
         },
         Case {
-            name: "ragged_prefill_causal",
+            name: "decode_split_kv_hd128_warp",
+            head_dim: 128,
+            q_lens: &[1, 1, 1, 1],
+            kv_lens: &[64, 256, 128, 320],
+            window_len: 0,
+            causal: true,
+            test_graph_replay: true,
+        },
+        Case {
+            name: "ragged_prefill_causal_hd64_warp",
+            head_dim: 64,
             q_lens: &[5, 12, 7],
             kv_lens: &[5, 28, 7],
             window_len: 0,
@@ -558,7 +570,8 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             test_graph_replay: false,
         },
         Case {
-            name: "sliding_window_32",
+            name: "sliding_window_32_hd96_scalar",
+            head_dim: 96,
             q_lens: &[1, 4],
             kv_lens: &[80, 120],
             window_len: 32,
@@ -568,6 +581,8 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
     ];
 
     for case in &cases {
+        let head_dim = case.head_dim;
+        let sm_scale = 1.0f32 / (head_dim as f32).sqrt();
         let total_q: u32 = case.q_lens.iter().sum();
         let mut call_snap = poem::star::pattern::CallSnapshot {
             symbol: "attn.paged".into(),
@@ -695,8 +710,13 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let d_out = Buffer::zeroed(q_h.len() * 2).expect("d_out");
         let d_counter = Buffer::zeroed(4).expect("d_counter");
 
+        let fn_work = if work_pass.entry == "pie_paged_attn_bf16_warp" {
+            fn_work_warp
+        } else {
+            fn_work_scalar
+        };
         let max_work_items = work_pass.grid[0];
-        let max_splits = 16u32;
+        let max_splits = if props.num_sm >= 100 { 32u32 } else { 16u32 };
 
         let launch_step_4_layers = || {
             let mut p_meta = d_meta.ptr();
@@ -922,6 +942,406 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
                 let _ = rt::cudaGraphExecDestroy(exec);
                 let _ = rt::cudaGraphDestroy(graph);
             }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = dr::cuModuleUnload(module);
+    }
+}
+
+#[test]
+fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
+    if !engine_cuda::device::present() {
+        eprintln!("skipping L40S P2 test: no CUDA device");
+        return;
+    }
+    let device = Context::bind(0, None).expect("bind GPU 0");
+    let (cc_major, cc_minor) = device.capability();
+    let target_arch = engine_cuda::jit::gpu_arch_flag(cc_major as u32, cc_minor as u32, false);
+
+    let src = poem_compiler::kernels::builtin_kernel_source("cuda/elemwise/elemwise_k2.cu")
+        .expect("embedded cuda/elemwise/elemwise_k2.cu");
+    let compiled = engine_cuda::jit::compile_nvrtc(
+        "cuda/elemwise/elemwise_k2.cu",
+        src,
+        &target_arch,
+        &[],
+        &[],
+        &[
+            "pie_residual_add_rmsnorm_bf16",
+            "pie_glu_bf16",
+            "pie_layernorm_bf16",
+            "pie_add_bias_bf16",
+            "pie_softcap_bf16",
+        ],
+    )
+    .expect("NVRTC compile elemwise_k2.cu");
+
+    let mut module: dr::CUmodule = core::ptr::null_mut();
+    #[allow(unsafe_code)]
+    let (fn_res_rms, fn_glu, fn_ln, fn_bias, fn_softcap) = unsafe {
+        assert_eq!(
+            dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
+            dr::CUresult::CUDA_SUCCESS
+        );
+        let get_fn = |name: &str| -> dr::CUfunction {
+            let lowered = compiled.lowered_names.get(name).map_or(name, String::as_str);
+            let cname = CString::new(lowered).unwrap();
+            let mut f: dr::CUfunction = core::ptr::null_mut();
+            assert_eq!(
+                dr::cuModuleGetFunction(&raw mut f, module, cname.as_ptr()),
+                dr::CUresult::CUDA_SUCCESS
+            );
+            f
+        };
+        (
+            get_fn("pie_residual_add_rmsnorm_bf16"),
+            get_fn("pie_glu_bf16"),
+            get_fn("pie_layernorm_bf16"),
+            get_fn("pie_add_bias_bf16"),
+            get_fn("pie_softcap_bf16"),
+        )
+    };
+
+    let stream = device.stream();
+    let upload_bf16 = |vals: &[u16]| -> Buffer {
+        let mut b = Buffer::zeroed(vals.len() * 2).expect("alloc bf16");
+        #[allow(unsafe_code)]
+        let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast(), vals.len() * 2) };
+        b.write(0, bytes).expect("upload bf16");
+        b
+    };
+    let read_bf16_f32 = |buf: &Buffer, count: usize| -> Vec<f32> {
+        let mut bytes = vec![0u8; count * 2];
+        buf.read(0, &mut bytes).expect("read bf16");
+        bytes
+            .chunks_exact(2)
+            .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect()
+    };
+
+    // Test both aligned 4096 (`uint4` 128-bit path) and odd 133 (scalar fallback).
+    for &(rows, width) in &[(64u32, 4096u32), (17u32, 133u32)] {
+        let n = (rows * width) as usize;
+        let x_h: Vec<u16> = (0..n)
+            .map(|i| f32_to_bf16_bits(((i as f32 * 0.0137).sin()) * 1.5))
+            .collect();
+        let y_h: Vec<u16> = (0..n)
+            .map(|i| f32_to_bf16_bits(((i as f32 * 0.0191).cos()) * 1.2))
+            .collect();
+        let w_h: Vec<u16> = (0..width as usize)
+            .map(|i| f32_to_bf16_bits(0.8 + 0.3 * (i as f32 * 0.031).sin()))
+            .collect();
+        let b_h: Vec<u16> = (0..width as usize)
+            .map(|i| f32_to_bf16_bits(0.15 * (i as f32 * 0.023).cos()))
+            .collect();
+
+        let d_x = upload_bf16(&x_h);
+        let d_y = upload_bf16(&y_h);
+        let d_w = upload_bf16(&w_h);
+        let d_b = upload_bf16(&b_h);
+        let d_y_out = Buffer::zeroed(n * 2).unwrap();
+        let d_out = Buffer::zeroed(n * 2).unwrap();
+
+        let eps = 1e-5f32;
+        let zero_u32 = 0u32;
+        let one_u32 = 1u32;
+        let zero_u64 = 0u64;
+
+        // 1. residual_add_rmsnorm
+        {
+            let mut p_x = d_x.ptr();
+            let mut p_y = d_y.ptr();
+            let mut p_w = d_w.ptr();
+            let mut p_yo = d_y_out.ptr();
+            let mut p_o = d_out.ptr();
+            let mut p_win = zero_u64;
+            let mut p_rows = rows;
+            let mut p_width = width;
+            let mut p_eps = eps;
+            let mut p_po = zero_u32;
+            let mut p_wf32 = zero_u32;
+            let mut args: [*mut c_void; 11] = [
+                (&raw mut p_x).cast(),
+                (&raw mut p_y).cast(),
+                (&raw mut p_w).cast(),
+                (&raw mut p_yo).cast(),
+                (&raw mut p_o).cast(),
+                (&raw mut p_win).cast(),
+                (&raw mut p_rows).cast(),
+                (&raw mut p_width).cast(),
+                (&raw mut p_eps).cast(),
+                (&raw mut p_po).cast(),
+                (&raw mut p_wf32).cast(),
+            ];
+            let cfg = dr::CUlaunchConfig {
+                gridDimX: rows,
+                gridDimY: 1,
+                gridDimZ: 1,
+                blockDimX: 256,
+                blockDimY: 1,
+                blockDimZ: 1,
+                sharedMemBytes: 0,
+                hStream: stream.cast(),
+                attrs: core::ptr::null_mut(),
+                numAttrs: 0,
+            };
+            #[allow(unsafe_code)]
+            unsafe {
+                assert_eq!(
+                    dr::cuLaunchKernelEx(&raw const cfg, fn_res_rms, args.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::CUresult::CUDA_SUCCESS
+                );
+            }
+            device.synchronize().unwrap();
+            let gpu = read_bf16_f32(&d_out, n);
+            let mut cpu = vec![0.0f32; n];
+            for r in 0..rows as usize {
+                let mut ss = 0.0f32;
+                let mut s_row = vec![0.0f32; width as usize];
+                for c in 0..width as usize {
+                    let s = bf16_bits_to_f32(f32_to_bf16_bits(
+                        bf16_bits_to_f32(x_h[r * width as usize + c])
+                            + bf16_bits_to_f32(y_h[r * width as usize + c]),
+                    ));
+                    s_row[c] = s;
+                    ss += s * s;
+                }
+                let inv = 1.0f32 / (ss / width as f32 + eps).sqrt();
+                for c in 0..width as usize {
+                    cpu[r * width as usize + c] = s_row[c] * inv * bf16_bits_to_f32(w_h[c]);
+                }
+            }
+            let cos = cosine(&cpu, &gpu);
+            assert!(cos >= 0.99999, "residual_add_rmsnorm ({rows}x{width}) cos={cos}");
+
+            // Quick L40S throughput measurement on 64x4096.
+            if width == 4096 {
+                let iters = 200u32;
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = dr::cuLaunchKernelEx(&raw const cfg, fn_res_rms, args.as_mut_ptr(), core::ptr::null_mut());
+                    }
+                }
+                device.synchronize().unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+                // 4 full bf16 tensors touched (read x, read y, write y_out, write out) + weight
+                let bytes = (4 * n + width as usize) * 2;
+                let gbs = (bytes as f64 / (us * 1e-6)) / 1e9;
+                eprintln!(
+                    "P2 L40S uint4 residual_add_rmsnorm (64x4096): cos={cos:.6}, {us:.2} us/iter ({gbs:.1} GB/s)"
+                );
+            }
+        }
+
+        // 2. layernorm
+        {
+            let mut p_x = d_x.ptr();
+            let mut p_w = d_w.ptr();
+            let mut p_b = d_b.ptr();
+            let mut p_o = d_out.ptr();
+            let mut p_win = zero_u64;
+            let mut p_rows = rows;
+            let mut p_width = width;
+            let mut p_eps = eps;
+            let mut p_hw = one_u32;
+            let mut p_hb = one_u32;
+            let mut p_wf32 = zero_u32;
+            let mut p_bf32 = zero_u32;
+            let mut args: [*mut c_void; 12] = [
+                (&raw mut p_x).cast(),
+                (&raw mut p_w).cast(),
+                (&raw mut p_b).cast(),
+                (&raw mut p_o).cast(),
+                (&raw mut p_win).cast(),
+                (&raw mut p_rows).cast(),
+                (&raw mut p_width).cast(),
+                (&raw mut p_eps).cast(),
+                (&raw mut p_hw).cast(),
+                (&raw mut p_hb).cast(),
+                (&raw mut p_wf32).cast(),
+                (&raw mut p_bf32).cast(),
+            ];
+            let cfg = dr::CUlaunchConfig {
+                gridDimX: rows,
+                gridDimY: 1,
+                gridDimZ: 1,
+                blockDimX: 256,
+                blockDimY: 1,
+                blockDimZ: 1,
+                sharedMemBytes: 0,
+                hStream: stream.cast(),
+                attrs: core::ptr::null_mut(),
+                numAttrs: 0,
+            };
+            #[allow(unsafe_code)]
+            unsafe {
+                assert_eq!(
+                    dr::cuLaunchKernelEx(&raw const cfg, fn_ln, args.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::CUresult::CUDA_SUCCESS
+                );
+            }
+            device.synchronize().unwrap();
+            let gpu = read_bf16_f32(&d_out, n);
+            let mut cpu = vec![0.0f32; n];
+            for r in 0..rows as usize {
+                let mut sum = 0.0f32;
+                for c in 0..width as usize {
+                    sum += bf16_bits_to_f32(x_h[r * width as usize + c]);
+                }
+                let mean = sum / width as f32;
+                let mut var = 0.0f32;
+                for c in 0..width as usize {
+                    let d = bf16_bits_to_f32(x_h[r * width as usize + c]) - mean;
+                    var += d * d;
+                }
+                let inv = 1.0f32 / (var / width as f32 + eps).sqrt();
+                for c in 0..width as usize {
+                    cpu[r * width as usize + c] =
+                        (bf16_bits_to_f32(x_h[r * width as usize + c]) - mean) * inv * bf16_bits_to_f32(w_h[c])
+                            + bf16_bits_to_f32(b_h[c]);
+                }
+            }
+            let cos = cosine(&cpu, &gpu);
+            assert!(cos >= 0.99999, "layernorm ({rows}x{width}) cos={cos}");
+        }
+
+        // 3. SwiGLU (split gate/up)
+        {
+            let mut p_packed = zero_u64;
+            let mut p_g = d_x.ptr();
+            let mut p_u = d_y.ptr();
+            let mut p_wts = zero_u64;
+            let mut p_o = d_out.ptr();
+            let mut p_win = zero_u64;
+            let mut p_rows = rows;
+            let mut p_fan = one_u32;
+            let mut p_inter = width;
+            let mut p_kind = zero_u32;
+            let mut p_is_packed = zero_u32;
+            let mut p_has_lim = zero_u32;
+            let mut p_param = 1.0f32;
+            let mut p_up_cap = 0.0f32;
+            let mut p_lim = 0.0f32;
+            let mut args: [*mut c_void; 15] = [
+                (&raw mut p_packed).cast(),
+                (&raw mut p_g).cast(),
+                (&raw mut p_u).cast(),
+                (&raw mut p_wts).cast(),
+                (&raw mut p_o).cast(),
+                (&raw mut p_win).cast(),
+                (&raw mut p_rows).cast(),
+                (&raw mut p_fan).cast(),
+                (&raw mut p_inter).cast(),
+                (&raw mut p_kind).cast(),
+                (&raw mut p_is_packed).cast(),
+                (&raw mut p_has_lim).cast(),
+                (&raw mut p_param).cast(),
+                (&raw mut p_up_cap).cast(),
+                (&raw mut p_lim).cast(),
+            ];
+            let cfg = dr::CUlaunchConfig {
+                gridDimX: rows,
+                gridDimY: 1,
+                gridDimZ: 1,
+                blockDimX: 256,
+                blockDimY: 1,
+                blockDimZ: 1,
+                sharedMemBytes: 0,
+                hStream: stream.cast(),
+                attrs: core::ptr::null_mut(),
+                numAttrs: 0,
+            };
+            #[allow(unsafe_code)]
+            unsafe {
+                assert_eq!(
+                    dr::cuLaunchKernelEx(&raw const cfg, fn_glu, args.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::CUresult::CUDA_SUCCESS
+                );
+            }
+            device.synchronize().unwrap();
+            let gpu = read_bf16_f32(&d_out, n);
+            let cpu: Vec<f32> = (0..n)
+                .map(|i| {
+                    let g = bf16_bits_to_f32(x_h[i]);
+                    let u = bf16_bits_to_f32(y_h[i]);
+                    (g / (1.0 + (-g).exp())) * u
+                })
+                .collect();
+            let cos = cosine(&cpu, &gpu);
+            assert!(cos >= 0.99999, "glu ({rows}x{width}) cos={cos}");
+        }
+
+        // 4. add_bias & softcap
+        {
+            let mut p_x = d_x.ptr();
+            let mut p_b = d_b.ptr();
+            let mut p_o = d_out.ptr();
+            let mut p_win = zero_u64;
+            let mut p_rows = rows;
+            let mut p_width = width;
+            let mut p_bf32 = zero_u32;
+            let mut args_b: [*mut c_void; 7] = [
+                (&raw mut p_x).cast(),
+                (&raw mut p_b).cast(),
+                (&raw mut p_o).cast(),
+                (&raw mut p_win).cast(),
+                (&raw mut p_rows).cast(),
+                (&raw mut p_width).cast(),
+                (&raw mut p_bf32).cast(),
+            ];
+            let cfg = dr::CUlaunchConfig {
+                gridDimX: rows,
+                gridDimY: 1,
+                gridDimZ: 1,
+                blockDimX: 256,
+                blockDimY: 1,
+                blockDimZ: 1,
+                sharedMemBytes: 0,
+                hStream: stream.cast(),
+                attrs: core::ptr::null_mut(),
+                numAttrs: 0,
+            };
+            #[allow(unsafe_code)]
+            unsafe {
+                assert_eq!(
+                    dr::cuLaunchKernelEx(&raw const cfg, fn_bias, args_b.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::CUresult::CUDA_SUCCESS
+                );
+            }
+            device.synchronize().unwrap();
+            let gpu_b = read_bf16_f32(&d_out, n);
+            let cpu_b: Vec<f32> = (0..n)
+                .map(|i| bf16_bits_to_f32(x_h[i]) + bf16_bits_to_f32(b_h[i % width as usize]))
+                .collect();
+            assert!(cosine(&cpu_b, &gpu_b) >= 0.99999, "add_bias ({rows}x{width})");
+
+            let mut cap = 30.0f32;
+            let mut args_s: [*mut c_void; 6] = [
+                (&raw mut p_x).cast(),
+                (&raw mut p_o).cast(),
+                (&raw mut p_win).cast(),
+                (&raw mut p_rows).cast(),
+                (&raw mut p_width).cast(),
+                (&raw mut cap).cast(),
+            ];
+            #[allow(unsafe_code)]
+            unsafe {
+                assert_eq!(
+                    dr::cuLaunchKernelEx(&raw const cfg, fn_softcap, args_s.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::CUresult::CUDA_SUCCESS
+                );
+            }
+            device.synchronize().unwrap();
+            let gpu_s = read_bf16_f32(&d_out, n);
+            let cpu_s: Vec<f32> = (0..n)
+                .map(|i| cap * (bf16_bits_to_f32(x_h[i]) / cap).tanh())
+                .collect();
+            assert!(cosine(&cpu_s, &gpu_s) >= 0.99999, "softcap ({rows}x{width})");
         }
     }
 

@@ -1145,23 +1145,52 @@ impl LoadedPacks {
                     }
                     PassOp::BlasGemm(bg) => {
                         let slots = self.slots.get(&call.symbol);
-                        let (Some(a_id), Some(b_id), Some(out_id)) = (
-                            find_in_slot(call, slots, &bg.a),
-                            find_in_slot(call, slots, &bg.b),
-                            find_out_slot(call, slots, &bg.out),
-                        ) else {
+                        let (scratch_ptr, scratch_bytes) = run.cover_scratch(cover_id);
+                        let resolve_tensor = |name: &str,
+                                              is_out: bool,
+                                              rows: u32,
+                                              cols: u32,
+                                              fallback_dt: dtype::Dtype|
+                         -> Option<crate::kernels_cuda::Tensor> {
+                            if name == "SCRATCH" {
+                                let row_b = fallback_dt
+                                    .row_bytes(cols)
+                                    .unwrap_or(cols as u64 * 2);
+                                let need = rows as u64 * row_b;
+                                if scratch_ptr == 0 || scratch_bytes < need {
+                                    return None;
+                                }
+                                return Some(crate::kernels_cuda::Tensor::new(
+                                    scratch_ptr,
+                                    rows,
+                                    cols,
+                                    fallback_dt,
+                                ));
+                            }
+                            let vid = if is_out {
+                                find_out_slot(call, slots, name)
+                            } else {
+                                find_in_slot(call, slots, name)
+                            }?;
+                            if !run.resolvable(vid) {
+                                return None;
+                            }
+                            Some(run.tensor(vid))
+                        };
+                        let Some(b_t) = resolve_tensor(&bg.b, false, bg.n, bg.k, dtype::Dtype::Bf16)
+                        else {
                             return Ok(false);
                         };
-                        if !run.resolvable(a_id) || !run.resolvable(b_id) || !run.resolvable(out_id)
-                        {
+                        let Some(a_t) = resolve_tensor(&bg.a, false, bg.m, bg.k, b_t.dtype) else {
                             return Ok(false);
-                        }
+                        };
+                        let Some(mut out_t) = resolve_tensor(&bg.out, true, bg.m, bg.n, a_t.dtype)
+                        else {
+                            return Ok(false);
+                        };
                         if crate::sizing::active() {
                             continue;
                         }
-                        let a_t = run.tensor(a_id);
-                        let b_t = run.tensor(b_id);
-                        let mut out_t = run.tensor(out_id);
                         let res = if lane_shaped {
                             run.unseated(|| {
                                 crate::kernels_cuda::linear::gemm::matmul(run.ctx(), a_t, b_t, &mut out_t)

@@ -14,9 +14,13 @@ def _cuda_paged_attn(call, dev):
     softcap = call.attr("softcap", 0.0)
     max_lanes = call.attr("max_lanes", 256)
     max_work_items = max(call.bucket_rows + max_lanes, call.bucket_rows * 4)
-    max_splits = 16
+    max_splits = 32 if dev.sm_count >= 100 else 16
     plan_bytes = 16 + max_work_items * 32
     scratch_bytes = (call.bucket_rows * qh * max_splits * (hd + 1)) * 4
+
+    use_warp = (hd == 64 or hd == 128)
+    work_entry = "pie_paged_attn_bf16_warp" if use_warp else "pie_paged_attn_bf16"
+    work_block = 32 if use_warp else (64 if hd <= 64 else 128)
 
     prep = launch(
         key = "paged_attn_plan_w{}_c{}".format(window_len, causal),
@@ -29,9 +33,9 @@ def _cuda_paged_attn(call, dev):
     )
     work = launch(
         source = "paged.cu",
-        entry = "pie_paged_attn_bf16",
+        entry = work_entry,
         grid = [max_work_items, qh, 1],
-        block = [64 if hd <= 64 else 128, 1, 1],
+        block = [work_block, 1, 1],
         args = [
             IN("q"),
             KV_K("kv"),

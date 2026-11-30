@@ -48,14 +48,40 @@ extern "C" __global__ void pie_hc_rmsnorm_f32(
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
     const size_t base = static_cast<size_t>(row + row_offset) * width;
+    const pie::bf16* sr = streams + base;
+    float* yr = y + base;
     float ss = 0.0f;
-    for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
-        const float v = pie::bf16_to_f32(streams[base + c]);
-        ss = fmaf(v, v, ss);
-    }
-    const float inv_rms = rsqrtf(hc_block_sum(ss) / static_cast<float>(width) + eps);
-    for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
-        y[base + c] = pie::bf16_to_f32(streams[base + c]) * inv_rms;
+    if ((width & 7u) == 0u && ((reinterpret_cast<uintptr_t>(sr) & 15u) == 0u)) {
+        const uint32_t vecs = width >> 3;
+        const uint4* sv = reinterpret_cast<const uint4*>(sr);
+        for (uint32_t i = threadIdx.x; i < vecs; i += blockDim.x) {
+            const uint4 v = sv[i];
+            const pie::bf16* p = reinterpret_cast<const pie::bf16*>(&v);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float f = pie::bf16_to_f32(p[e]);
+                ss = fmaf(f, f, ss);
+            }
+        }
+        const float inv_rms = rsqrtf(hc_block_sum(ss) / static_cast<float>(width) + eps);
+        for (uint32_t i = threadIdx.x; i < vecs; i += blockDim.x) {
+            const uint4 v = sv[i];
+            const pie::bf16* p = reinterpret_cast<const pie::bf16*>(&v);
+            const uint32_t c0 = i << 3;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                yr[c0 + e] = pie::bf16_to_f32(p[e]) * inv_rms;
+            }
+        }
+    } else {
+        for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
+            const float v = pie::bf16_to_f32(sr[c]);
+            ss = fmaf(v, v, ss);
+        }
+        const float inv_rms = rsqrtf(hc_block_sum(ss) / static_cast<float>(width) + eps);
+        for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
+            yr[c] = pie::bf16_to_f32(sr[c]) * inv_rms;
+        }
     }
 }
 
