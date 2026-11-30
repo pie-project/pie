@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 const PARALLEL_FILES: usize = 8;
 
 const ATTEMPTS: u32 = 4;
+const REQUEST_BYTES: u64 = 256 << 20;
 
 pub trait Progress: Send + Sync {
     /// `bytes` are still to fetch, in `files` files; `held` of the wanted
@@ -54,10 +55,12 @@ fn token() -> Option<String> {
     (!raw.is_empty()).then_some(raw)
 }
 
-fn client() -> Result<reqwest::Client> {
+fn build_client(max_idle: usize) -> Result<reqwest::Client> {
     worker::http::builder()?
         .user_agent(concat!("pie/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .pool_max_idle_per_host(max_idle)
         .build()
         .context("building HTTP client")
 }
@@ -230,7 +233,7 @@ pub async fn snapshot_download(
     allow_patterns: &[String],
     progress: Arc<dyn Progress>,
 ) -> Result<PathBuf> {
-    let client = client()?;
+    let client = build_client(usize::MAX)?;
     let token = token();
     let sha = revision_sha(
         &client,
@@ -290,6 +293,7 @@ pub async fn snapshot_download(
         let partial = std::fs::metadata(incomplete_path(&blobs_dir, &entry.etag))
             .map(|m| m.len())
             .unwrap_or(0);
+        let partial = if partial == entry.size { 0 } else { partial };
         held += partial.min(entry.size);
         pending_bytes += entry.size.saturating_sub(partial);
         pending.push(entry);
@@ -297,9 +301,13 @@ pub async fn snapshot_download(
     progress.start(pending.len() as u64, pending_bytes, held);
 
     if !pending.is_empty() {
+        // Each range of a large file opens a new connection, so a slow one is not reused.
+        let unpooled = build_client(0)?;
         let permits = Arc::new(tokio::sync::Semaphore::new(PARALLEL_FILES));
         let mut tasks = tokio::task::JoinSet::new();
         for entry in pending {
+            let large_file = entry.size > REQUEST_BYTES;
+            let client = if large_file { &unpooled } else { &client };
             let (client, token) = (client.clone(), token.clone());
             let (repo_id, sha) = (repo_id.to_string(), sha.clone());
             let (snapshot_dir, blobs_dir) = (snapshot_dir.clone(), blobs_dir.clone());
@@ -389,7 +397,7 @@ impl std::error::Error for Gated {}
 /// and each top-level `model*.safetensors` as a sparse file of its listed
 /// size that holds only its header, read through two range requests.
 pub async fn stated_download(repo_id: &str, revision: Option<&str>, dir: &Path) -> Result<Stated> {
-    let client = client()?;
+    let client = build_client(usize::MAX)?;
     let token = token();
     let sha = revision_sha(
         &client,
@@ -669,16 +677,36 @@ async fn download_blob(
     let url = format!("{}/{repo_id}/resolve/{sha}/{}", endpoint(), entry.path);
     let temp = incomplete_path(blobs_dir, &entry.etag);
     let mut last_error = None;
+    let (mut attempt, mut furthest_range) = (0, 0);
+    let partial_size = || std::fs::metadata(&temp).ok().map(|m| m.len());
 
-    for attempt in 0..ATTEMPTS {
-        if attempt > 0 {
+    let written = loop {
+        if (1..ATTEMPTS).contains(&attempt) && partial_size() != Some(entry.size) {
             tokio::time::sleep(std::time::Duration::from_secs(attempt as u64)).await;
         }
+        let staged = partial_size();
+        if staged == Some(entry.size) {
+            let mut hash = Hash::of(entry);
+            hash.read(&temp).await?;
+            let checked = hash.check(entry, &temp);
+            // Retry a bad partial left by an earlier run or an interrupted body.
+            if checked.is_ok() || attempt == ATTEMPTS || (attempt > 0 && last_error.is_none()) {
+                checked?;
+                progress.advance(if attempt == 0 { entry.size } else { 0 });
+                return std::fs::rename(&temp, blob)
+                    .with_context(|| format!("moving {} into place", temp.display()));
+            }
+        }
+        if attempt == ATTEMPTS {
+            break staged.unwrap_or(0);
+        }
+        attempt += 1;
 
-        let have = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
+        let have = staged.filter(|&n| n < entry.size).unwrap_or(0);
+        let end = have + (REQUEST_BYTES - have % REQUEST_BYTES).min(entry.size - have);
         let mut request = authorized(client.get(&url), token);
-        if have > 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
+        if entry.size > REQUEST_BYTES || have > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={have}-{}", end - 1));
         }
 
         let response = match request.send().await {
@@ -700,44 +728,45 @@ async fn download_blob(
             last_error = Some(anyhow!("hub returned {status}"));
             continue;
         }
-        let resuming = have > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
-        let mut hash = Hash::of(entry);
-        if resuming {
-            progress.advance(0);
-            hash.read(&temp).await?;
+        let ranged = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        let mut allowed = 0..entry.size;
+        if ranged {
+            let header = response.headers().get(reqwest::header::CONTENT_RANGE);
+            let prefix = format!("bytes {have}-");
+            let last = header.and_then(|header| {
+                let range = header.to_str().ok()?.strip_prefix(&prefix)?;
+                range.split_once('/')?.0.parse::<u64>().ok()
+            });
+            let Some(last) = last.filter(|last| (have..end).contains(last)) else {
+                last_error = Some(anyhow!("unexpected Content-Range at byte {have}"));
+                continue;
+            };
+            allowed = have..last + 1;
         }
 
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
-            .append(resuming)
-            .truncate(!resuming)
+            .append(allowed.start > 0)
+            .truncate(allowed.start == 0)
             .open(&temp)
             .await
             .with_context(|| format!("opening {}", temp.display()))?;
 
-        match stream_to_file(response, &mut file, progress, &mut hash).await {
-            Ok(()) => {
-                file.flush().await.ok();
-                drop(file);
-                let written = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
-                if written != entry.size {
-                    last_error = Some(anyhow!("short read: got {written} of {} bytes", entry.size));
-                    continue;
-                }
-                hash.check(entry, &temp)?;
-                std::fs::rename(&temp, blob)
-                    .with_context(|| format!("moving {} into place", temp.display()))?;
-                return Ok(());
-            }
-            Err(error) => {
-                last_error = Some(error);
+        let result = stream_to_file(response, &mut file, progress, allowed);
+        last_error = result.await.err();
+        file.flush().await.context("flushing partial download")?;
+        if ranged && end < entry.size && last_error.is_none() && partial_size() == Some(end) {
+            // A finished range doesn't spend a retry.
+            attempt -= 1;
+            if end > furthest_range {
+                (furthest_range, attempt) = (end, 0);
             }
         }
-    }
+    };
 
     Err(last_error
-        .unwrap_or_else(|| anyhow!("gave up"))
+        .unwrap_or_else(|| anyhow!("short read: got {written} of {} bytes", entry.size))
         .context(format!("after {ATTEMPTS} attempts")))
 }
 
@@ -745,13 +774,17 @@ async fn stream_to_file(
     mut response: reqwest::Response,
     file: &mut tokio::fs::File,
     progress: &dyn Progress,
-    hash: &mut Hash,
+    allowed: std::ops::Range<u64>,
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
 
+    let mut position = allowed.start;
     while let Some(chunk) = response.chunk().await.context("reading response body")? {
+        if chunk.len() as u64 > allowed.end - position {
+            bail!("hub sent more bytes than requested");
+        }
         file.write_all(&chunk).await.context("writing to cache")?;
-        hash.update(&chunk);
+        position += chunk.len() as u64;
         progress.advance(chunk.len() as u64);
     }
     Ok(())
