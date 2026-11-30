@@ -101,6 +101,9 @@ pub struct Metal {
     /// clean teardown, so a clean exit poisons no peer.
     #[cfg(target_vendor = "apple")]
     tp_boot: Option<comm::metal_tp::MetalTpBootstrap>,
+    /// This rank of its tensor-parallel group and the group's ranks: the
+    /// share of each cut weight the load lands.
+    tp: (u32, u32),
     /// This shard is the last pipeline stage (or the only one): the one that
     /// reads rows out to the lanes' guests. A stage ahead of it hands its
     /// hidden state on and reads nothing out.
@@ -146,6 +149,7 @@ impl Metal {
             tp_spec: None,
             #[cfg(target_vendor = "apple")]
             tp_boot: None,
+            tp: (0, 1),
             reads_out: true,
         }
     }
@@ -739,6 +743,7 @@ impl Engine for Metal {
         let overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
         self.overlay_root = overlay_root;
         self.reads_out = coord.pp_stage + 1 >= coord.pp_size.max(1);
+        self.tp = (coord.tp_rank, coord.tp_size.max(1));
         if let Some(shell) = self.shell.as_mut() {
             shell.set_overlay_root(overlay_root);
         }
@@ -922,7 +927,7 @@ impl Engine for Metal {
                     kv_budget: residency.device_kv_budget,
                     allowance: residency.device,
                     runahead: engine::runahead::Runahead::of(frames_in_flight),
-                    residency: experts::Plan::default(),
+                    residency: experts::Plan::default().with_partition(self.tp.0, self.tp.1),
                     profiles: self.boot.profiles.clone(),
                     top: self.boot.top(),
                     measure: self.boot.measure,
@@ -949,7 +954,11 @@ impl Engine for Metal {
             accounting(weights, scratch).admit().map_err(fault)?;
 
             prepared
-                .set_residency(experts::Plan::default().with_weights_held(residency.weights_held));
+                .set_residency(
+                    experts::Plan::default()
+                        .with_weights_held(residency.weights_held)
+                        .with_partition(self.tp.0, self.tp.1),
+                );
             prepared.set_ane_cache(self.boot.cache.clone());
             match prepared.load_for_runtime() {
                 Ok(shell) => break shell,

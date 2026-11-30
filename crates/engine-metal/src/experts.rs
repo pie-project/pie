@@ -18,9 +18,25 @@ pub struct Plan {
     /// (`engine::load::Residency::weights_held`): the load seats them in
     /// pool slots itself and states where (`WeightShape::seated`).
     weights_held: bool,
+    /// This rank of the load's tensor-parallel group, and the group's
+    /// ranks: the share of each cut weight it lands. `(0, 1)`: whole.
+    partition: Option<(u32, u32)>,
 }
 
 impl Plan {
+    /// This plan landing rank `rank` of `world`'s share of each cut weight.
+    #[must_use]
+    pub fn with_partition(mut self, rank: u32, world: u32) -> Plan {
+        self.partition = (world > 1).then_some((rank, world));
+        self
+    }
+
+    /// The tensor-parallel share this plan lands: `(rank, world)`.
+    #[must_use]
+    pub fn partition(&self) -> (u32, u32) {
+        self.partition.unwrap_or((0, 1))
+    }
+
     /// This plan stating no weight shape to the runtime (see
     /// `whole_weights`).
     #[must_use]
