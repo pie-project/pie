@@ -133,6 +133,9 @@ pub enum Input {
     Head(u32),
     /// One value a row `m` (a row's scale).
     Row,
+    /// One value a row `m` at column `axis` of a `stride`-wide row
+    /// (`base[m * stride + axis]`, e.g. an M-RoPE `(t, h, w)` position axis).
+    RowAxis { stride: u32, axis: u32 },
     /// One value for the whole tile (a layer's scale).
     One,
 }
@@ -144,7 +147,7 @@ impl Input {
     pub const fn shape(self) -> Shape {
         match self {
             Input::Tile | Input::Column | Input::Head(_) => Shape::Row,
-            Input::Row | Input::One => Shape::Scalar,
+            Input::Row | Input::RowAxis { .. } | Input::One => Shape::Scalar,
         }
     }
 }
@@ -889,6 +892,11 @@ fn row_args(
                 Arg::Row((0..inner).map(|c| v[c % v.len()]).collect())
             }
             (Input::Row, Given::Row(v)) if v.len() == rows => Arg::Scalar(v[row]),
+            (Input::RowAxis { stride, axis }, Given::Row(v))
+                if v.len() == rows * (*stride as usize) && *axis < *stride =>
+            {
+                Arg::Scalar(v[row * (*stride as usize) + (*axis as usize)])
+            }
             (Input::One, Given::One(x)) => Arg::Scalar(*x),
             _ => return Err(wrong),
         });
@@ -1796,5 +1804,109 @@ mod tests {
         };
         assert_eq!(a.key(), a.clone().key());
         assert_ne!(a.key(), Anchored::plain(c).key());
+    }
+
+    /// Interleaved M-RoPE matches `rope_mrope_interleaved` (`rope.cu`) across
+    /// distinct `(t, h, w)` axes, partial `rotary_dim < head_dim`, and
+    /// `Input::RowAxis { stride: 3, axis }` indexing over multiple rows.
+    #[test]
+    fn a_mrope_interleaved_turn_matches_reference() {
+        use crate::build::{Ops, Pairs, Turn};
+        let hd = 128u32;
+        let rotary = 64u32;
+        let half = (rotary / 2) as usize;
+        let sections = [11u32, 11, 10];
+        let theta = 10_000_000.0f32;
+        let mut b = Ops::new(4);
+        let turn = Turn {
+            head_dim: hd,
+            pairs: Pairs::Halves {
+                rotary,
+                span: rotary / 2,
+            },
+            theta,
+            inverse: false,
+            ramp: None,
+            mscale: None,
+        };
+        let out = b.rotate_mrope_interleaved(0, [1, 2, 3], sections, &turn, None);
+        let anchored = Anchored {
+            contraction: Contraction {
+                n: hd,
+                k: hd,
+                layout: Layout::Dense,
+                quant: Quant::Plain(Dtype::F32),
+                acc: None,
+            },
+            prologue: None,
+            epilogue: Some(Pointwise {
+                region: Region {
+                    width: hd,
+                    params: vec![Shape::Row, Shape::Scalar, Shape::Scalar, Shape::Scalar],
+                    ops: b.ops,
+                    results: vec![out],
+                    rounds: vec![],
+                },
+                inputs: vec![
+                    Input::RowAxis { stride: 3, axis: 0 },
+                    Input::RowAxis { stride: 3, axis: 1 },
+                    Input::RowAxis { stride: 3, axis: 2 },
+                ],
+            }),
+            paged: vec![],
+            windows: vec![],
+        };
+        let rows = 3usize;
+        let mut w = vec![0.0f32; (hd * hd) as usize];
+        for i in 0..hd as usize {
+            w[i * hd as usize + i] = 1.0;
+        }
+        let a: Vec<f32> = (0..rows * hd as usize)
+            .map(|idx| ((idx % 29) as f32 - 14.0) * 0.125)
+            .collect();
+        let pos_thw: Vec<f32> = vec![10.0, 3.0, 7.0, 10.0, 4.0, 2.0, 25.0, 25.0, 25.0];
+        let given = vec![
+            Given::Row(pos_thw.clone()),
+            Given::Row(pos_thw.clone()),
+            Given::Row(pos_thw.clone()),
+        ];
+        let got = eval(&anchored, rows, &a, &w, &[], &given).expect("eval mrope");
+        for r in 0..rows {
+            let (pt, ph, pw) = (pos_thw[3 * r], pos_thw[3 * r + 1], pos_thw[3 * r + 2]);
+            let xr = &a[r * hd as usize..(r + 1) * hd as usize];
+            let yr = &got[0][r * hd as usize..(r + 1) * hd as usize];
+            for d in 0..half {
+                let axis_pos = if d % 3 == 1 && d < 3 * sections[1] as usize {
+                    ph
+                } else if d % 3 == 2 && d < 3 * sections[2] as usize {
+                    pw
+                } else {
+                    pt
+                };
+                let freq = theta.powf(-2.0 * d as f32 / rotary as f32);
+                let (s, c) = (axis_pos * freq).sin_cos();
+                let want0 = xr[d] * c - xr[d + half] * s;
+                let want1 = xr[d + half] * c + xr[d] * s;
+                assert!(
+                    (yr[d] - want0).abs() < 1e-5,
+                    "row {r} col {d}: got {}, want {want0}",
+                    yr[d]
+                );
+                assert!(
+                    (yr[d + half] - want1).abs() < 1e-5,
+                    "row {r} col {}: got {}, want {want1}",
+                    d + half,
+                    yr[d + half]
+                );
+            }
+            for c in rotary as usize..hd as usize {
+                assert!(
+                    (yr[c] - xr[c]).abs() < 1e-6,
+                    "row {r} unrotated col {c}: got {}, want {}",
+                    yr[c],
+                    xr[c]
+                );
+            }
+        }
     }
 }

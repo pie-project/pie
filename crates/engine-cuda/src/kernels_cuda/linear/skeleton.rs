@@ -129,6 +129,13 @@ impl In {
         In::of(base, 1, 0)
     }
 
+    /// One element a row at column `axis` of a `stride`-wide row
+    /// (`base[row * stride + axis]`, e.g. an M-RoPE position axis).
+    #[must_use]
+    pub const fn row_axis(base: u64, stride: u32, axis: u32, elem_bytes: u64) -> In {
+        In::of(base + axis as u64 * elem_bytes, stride as i64, 0)
+    }
+
     /// One value for the whole tile (a layer's scale).
     #[must_use]
     pub const fn one(base: u64) -> In {
@@ -177,6 +184,24 @@ impl In {
             (0, _) => Input::Column,
             (_, 0) => Input::Row,
             _ => Input::Tile,
+        }
+    }
+
+    /// Whether this plane matches `expected` (`RowAxis` checks `row_stride`).
+    const fn matches_kind(self, expected: Input) -> bool {
+        match expected {
+            Input::RowAxis { stride, .. } => {
+                self.col_stride == 0 && self.row_stride == stride as i64
+            }
+            other => {
+                matches!(
+                    (self.kind(), other),
+                    (Input::One, Input::One)
+                        | (Input::Column, Input::Column)
+                        | (Input::Row, Input::Row)
+                        | (Input::Tile, Input::Tile)
+                ) || matches!((self.kind(), other), (Input::Head(a), Input::Head(b)) if a == b)
+            }
         }
     }
 }
@@ -381,7 +406,7 @@ impl Epilogue {
         for (input, dtype) in inputs.iter().zip(stored) {
             let held = match dtype {
                 Dtype::Bf16 => true,
-                Dtype::I32 => matches!(input, Input::Row | Input::One),
+                Dtype::I32 => matches!(input, Input::Row | Input::RowAxis { .. } | Input::One),
                 _ => false,
             };
             if !held {
@@ -642,7 +667,7 @@ impl Epilogue {
         for (k, ((input, kind), dtype)) in
             ins.iter().zip(&self.inputs).zip(&self.stored).enumerate()
         {
-            if input.base == 0 || input.kind() != *kind || input.dtype() != *dtype {
+            if input.base == 0 || !input.matches_kind(*kind) || input.dtype() != *dtype {
                 return Err(refuse(
                     OP,
                     format!("input {k} is not a {kind:?} plane stored {dtype:?}"),
@@ -763,7 +788,7 @@ impl Epilogue {
                     .map(|(input, &dtype)| match input {
                         Input::Tile => Form::Rows(bf16),
                         Input::Column | Input::Head(_) => Form::Shared(bf16),
-                        Input::Row => Form::Each(dtype),
+                        Input::Row | Input::RowAxis { .. } => Form::Each(dtype),
                         Input::One => Form::One(dtype),
                     }),
             )
@@ -1453,7 +1478,10 @@ impl RowLeg {
                     Input::Head(head) => {
                         Plane::shared(&Tensor::new(input.base, 1, head, Dtype::Bf16))
                     }
-                    Input::Row => Plane::each(&Tensor::new(input.base, m, 1, dtype)),
+                    Input::Row | Input::RowAxis { .. } => {
+                        let stride = u32::try_from(input.row_stride).unwrap_or(1).max(1);
+                        Plane::each(&Tensor::new(input.base, m, stride, dtype))
+                    }
                     Input::One => Plane::shared(&Tensor::new(input.base, 1, piece.width, dtype)),
                 });
             }

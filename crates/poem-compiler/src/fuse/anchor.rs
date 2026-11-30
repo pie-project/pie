@@ -541,9 +541,16 @@ fn over_pieces(
             let (Some(qw), Some(kw)) = (windows.get(&q), windows.get(&k)) else {
                 return false;
             };
+            let pos_ok = match turn {
+                poem_ir::Turn::Mrope {
+                    form: poem_ir::MropeForm::Interleaved,
+                    ..
+                } => chain::axes_of(trace, positions) == Some(3),
+                _ => matches!(chain::form(trace, positions), Some(chain::Form::Each)),
+            };
             whole(head_dim, qw)
                 && whole(head_dim, kw)
-                && matches!(chain::form(trace, positions), Some(chain::Form::Each))
+                && pos_ok
                 && chain::rotation(head_dim, head_dim, theta, &turn)
                     .is_some_and(|t| table_fits(&t, freqs.as_ref()))
         }
@@ -664,32 +671,50 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
         let pieced = read_ids.iter().any(|v| windows.contains_key(v));
         for read in chain::reads_of(op, width) {
             let v = read.value;
-            if computed.contains(&v) || ins.iter().any(|(held, _)| *held == v) {
+            if computed.contains(&v) {
                 continue;
             }
             // the cache a paged store lands in, no value the epilogue reads
             if append.is_some_and(|a| a.cache == v) {
                 continue;
             }
-            if read.by.is_some() || read.from > 0 || read.half || read.elem {
+            if read.by.is_some() || read.half {
                 return None;
             }
-            let input = match chain::form(trace, v)? {
-                Form::Shared { width: w }
-                    if heads.iter().any(|&size| u64::from(size) == w) && w < u64::from(width) =>
-                {
-                    Input::Head(u32::try_from(w).ok()?)
+            let input = if read.elem {
+                let stride = chain::axes_of(trace, v)?;
+                if read.from >= stride {
+                    return None;
                 }
-                Form::Rows { dim, width: w }
-                    if !pieced && dim == product.dim && w == u64::from(width) =>
-                {
-                    Input::Tile
+                Input::RowAxis {
+                    stride,
+                    axis: read.from,
                 }
-                Form::Shared { width: w } if !pieced && w == u64::from(width) => Input::Column,
-                Form::One => Input::One,
-                Form::Each => Input::Row,
-                _ => return None,
+            } else {
+                if read.from > 0 {
+                    return None;
+                }
+                match chain::form(trace, v)? {
+                    Form::Shared { width: w }
+                        if heads.iter().any(|&size| u64::from(size) == w)
+                            && w < u64::from(width) =>
+                    {
+                        Input::Head(u32::try_from(w).ok()?)
+                    }
+                    Form::Rows { dim, width: w }
+                        if !pieced && dim == product.dim && w == u64::from(width) =>
+                    {
+                        Input::Tile
+                    }
+                    Form::Shared { width: w } if !pieced && w == u64::from(width) => Input::Column,
+                    Form::One => Input::One,
+                    Form::Each => Input::Row,
+                    _ => return None,
+                }
             };
+            if ins.iter().any(|(held, kind)| *held == v && *kind == input) {
+                continue;
+            }
             ins.push((v, input));
         }
         ids.clear();
@@ -705,8 +730,12 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
             b.parts.insert((product.y, p * width), p);
         }
     }
-    for (k, (v, _)) in (parts..).zip(&ins) {
-        b.of.insert(*v, k);
+    for (k, (v, kind)) in (parts..).zip(&ins) {
+        if let Input::RowAxis { axis, .. } = *kind {
+            b.parts.insert((*v, axis), k);
+        } else {
+            b.of.insert(*v, k);
+        }
     }
     for &node in epilogue {
         let op = &trace.nodes[node as usize].op;
@@ -752,17 +781,17 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
                 q_out,
                 k_out: Some(k_out),
             }) => {
-                let mut turn = chain::rotation(width, head_dim, theta, turn)?;
+                let mut turn_loop = chain::rotation(width, head_dim, theta, turn)?;
                 // frequencies stated outright: each pair's, cos and sin
                 // carrying their scale
-                if !table_fits(&turn, freqs.as_ref()) {
+                if !table_fits(&turn_loop, freqs.as_ref()) {
                     return None;
                 }
                 let table = freqs.as_ref().map(|f| f.inv_freq.as_slice());
                 if let Some(f) = freqs
                     && f.mscale != 1.0
                 {
-                    turn.mscale = Some(turn.mscale.unwrap_or(1.0) * f.mscale);
+                    turn_loop.mscale = Some(turn_loop.mscale.unwrap_or(1.0) * f.mscale);
                 }
                 let (xq, xk) = (b.get(q)?, b.get(k)?);
                 let x = if xq == xk {
@@ -773,7 +802,24 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
                     let in_q = b.b.push(Op::Binary(Binary::Lt, col, edge));
                     b.b.push(Op::Select(in_q, xq, xk))
                 };
-                let turned = b.b.rotate_with(x, b.get(positions)?, &turn, table);
+                let turned = match *turn {
+                    poem_ir::Turn::Mrope {
+                        sections,
+                        form: poem_ir::MropeForm::Interleaved,
+                        ..
+                    } => b.b.rotate_mrope_interleaved(
+                        x,
+                        [
+                            b.part(positions, 0)?,
+                            b.part(positions, 1)?,
+                            b.part(positions, 2)?,
+                        ],
+                        sections,
+                        &turn_loop,
+                        table,
+                    ),
+                    _ => b.b.rotate_with(x, b.get(positions)?, &turn_loop, table),
+                };
                 b.of.insert(q_out, turned);
                 b.of.insert(k_out, turned);
             }

@@ -134,6 +134,9 @@ impl Run<'_> {
                     Input::Column => In::column(t.ptr),
                     Input::Head(size) => In::head(t.ptr, size),
                     Input::Row => In::row(t.ptr),
+                    Input::RowAxis { stride, axis } => {
+                        In::row_axis(t.ptr, stride, axis, t.dtype.bytes_ceil())
+                    }
                     Input::One => In::one(t.ptr),
                 };
                 // a row's position is stored i32

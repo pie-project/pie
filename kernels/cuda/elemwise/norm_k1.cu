@@ -23,6 +23,77 @@ __device__ __forceinline__ float load_weight_f32(
     return plus_one ? (w + 1.0f) : w;
 }
 
+// Fast specialized single-pass BF16 RMSNorm (aligned BF16 x + BF16 weight,
+// head_dim <= 2048, head_dim % 8 == 0): 1 uint4 per thread, single bf16->f32
+// conversion cached in float[8], 1 __syncthreads() across warps, zero fallback
+// branches.
+extern "C" __global__ void __launch_bounds__(256) pie_rmsnorm_fast_bf16(
+    const pie::bf16* __restrict__ x,
+    const pie::bf16* __restrict__ weight,
+    pie::bf16* __restrict__ y,
+    const pie::PieWindow* __restrict__ win,
+    uint32_t live_rows_fallback,
+    uint32_t width,
+    uint32_t head_dim,
+    uint32_t weight_width,
+    float eps,
+    float plus_one_f
+) {
+    const uint32_t live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
+    const uint32_t row_offset = (win != nullptr) ? win->row_offset : 0u;
+    const uint32_t row = blockIdx.x;
+    if (row >= live_rows) return;
+    const uint32_t head = blockIdx.y;
+
+    const size_t base = static_cast<size_t>(row + row_offset) * width + static_cast<size_t>(head) * head_dim;
+    const uint32_t vecs = head_dim >> 3;
+    float xv[8];
+    float sum_sq = 0.0f;
+    if (threadIdx.x < vecs) {
+        const uint4 vx = reinterpret_cast<const uint4*>(x + base)[threadIdx.x];
+        const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&vx);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float f = pie::bf16_to_f32(px[e]);
+            xv[e] = f;
+            sum_sq = fmaf(f, f, sum_sq);
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, offset);
+    }
+    float inv_rms;
+    if (blockDim.x <= 32u) {
+        inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
+    } else {
+        __shared__ float warp_sums[8];
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t warp = threadIdx.x >> 5;
+        if (lane == 0u) warp_sums[warp] = sum_sq;
+        __syncthreads();
+        const uint32_t num_warps = blockDim.x >> 5;
+        float total = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (w < num_warps) total += warp_sums[w];
+        }
+        inv_rms = rsqrtf(total / static_cast<float>(head_dim) + eps);
+    }
+    if (threadIdx.x < vecs) {
+        const size_t w_base = (weight_width == head_dim) ? 0u : (static_cast<size_t>(head) * head_dim);
+        const uint4 vw = reinterpret_cast<const uint4*>(weight + w_base)[threadIdx.x];
+        const pie::bf16* pw = reinterpret_cast<const pie::bf16*>(&vw);
+        pie::bf16 out_arr[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float w = pie::bf16_to_f32(pw[e]) + plus_one_f;
+            out_arr[e] = pie::f32_to_bf16(xv[e] * inv_rms * w);
+        }
+        reinterpret_cast<uint4*>(y + base)[threadIdx.x] = *reinterpret_cast<const uint4*>(out_arr);
+    }
+}
+
 extern "C" __global__ void pie_rmsnorm_bf16(
     const pie::bf16* __restrict__ x,
     const void* __restrict__ weight,
@@ -96,17 +167,16 @@ extern "C" __global__ void pie_rmsnorm_bf16(
         if (lane == 0u) warp_sums[warp] = sum_sq;
         __syncthreads();
 
-        __shared__ float inv_rms_shared;
-        if (threadIdx.x == 0u) {
-            const uint32_t num_warps = (blockDim.x + 31u) >> 5;
-            float total = 0.0f;
-            for (uint32_t w = 0u; w < num_warps; ++w) {
-                total += warp_sums[w];
-            }
-            inv_rms_shared = rsqrtf(total / static_cast<float>(head_dim) + eps);
+        const uint32_t num_warps = (blockDim.x + 31u) >> 5;
+        float total = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (w < num_warps) total += warp_sums[w];
         }
-        __syncthreads();
-        inv_rms = inv_rms_shared;
+        for (uint32_t w = 8u; w < num_warps; ++w) {
+            total += warp_sums[w];
+        }
+        inv_rms = rsqrtf(total / static_cast<float>(head_dim) + eps);
     }
 
     const bool tiled_weight = (weight_width == head_dim);

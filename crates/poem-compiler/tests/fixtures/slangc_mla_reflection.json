@@ -1,0 +1,95 @@
+{
+  "parameters": [
+    {
+      "name": "kv_in",
+      "binding": {"kind": "descriptorTableSlot", "index": 0},
+      "type": {
+        "kind": "resource",
+        "baseShape": "structuredBuffer",
+        "resultType": {"kind": "scalar", "scalarType": "uint32"}
+      },
+      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
+    },
+    {
+      "name": "norm_w",
+      "binding": {"kind": "descriptorTableSlot", "index": 1},
+      "type": {
+        "kind": "resource",
+        "baseShape": "structuredBuffer",
+        "resultType": {"kind": "scalar", "scalarType": "uint32"}
+      },
+      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
+    },
+    {
+      "name": "latent_out",
+      "binding": {"kind": "descriptorTableSlot", "index": 2},
+      "type": {
+        "kind": "resource",
+        "baseShape": "structuredBuffer",
+        "access": "readWrite",
+        "resultType": {"kind": "scalar", "scalarType": "uint32"}
+      },
+      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
+    },
+    {
+      "name": "kpe_out",
+      "binding": {"kind": "descriptorTableSlot", "index": 3},
+      "type": {
+        "kind": "resource",
+        "baseShape": "structuredBuffer",
+        "access": "readWrite",
+        "resultType": {"kind": "scalar", "scalarType": "uint32"}
+      },
+      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
+    },
+    {
+      "name": "params",
+      "binding": {"kind": "descriptorTableSlot", "index": 4},
+      "type": {
+        "kind": "constantBuffer",
+        "elementType": {
+          "kind": "struct",
+          "name": "Params",
+          "fields": [
+            {
+              "name": "rows",
+              "type": {"kind": "scalar", "scalarType": "uint32"},
+              "binding": {"kind": "uniform", "offset": 0, "size": 4}
+            },
+            {
+              "name": "kv_dim",
+              "type": {"kind": "scalar", "scalarType": "uint32"},
+              "binding": {"kind": "uniform", "offset": 4, "size": 4}
+            },
+            {
+              "name": "lora_rank",
+              "type": {"kind": "scalar", "scalarType": "uint32"},
+              "binding": {"kind": "uniform", "offset": 8, "size": 4}
+            },
+            {
+              "name": "eps_bits",
+              "type": {"kind": "scalar", "scalarType": "uint32"},
+              "binding": {"kind": "uniform", "offset": 12, "size": 4}
+            }
+          ]
+        },
+        "elementVarLayout": {
+          "binding": {"kind": "uniform", "offset": 0, "size": 16}
+        }
+      }
+    }
+  ],
+  "entryPoints": [
+    {
+      "name": "attn_mla_latents_bf16",
+      "stage": "compute",
+      "threadGroupSize": [256, 1, 1],
+      "parameters": [
+        {"name": "kv_in", "type": {"kind": "resource"}},
+        {"name": "norm_w", "type": {"kind": "resource"}},
+        {"name": "latent_out", "type": {"kind": "resource"}},
+        {"name": "kpe_out", "type": {"kind": "resource"}}
+      ]
+    }
+  ]
+}

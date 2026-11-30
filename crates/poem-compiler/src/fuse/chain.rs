@@ -484,6 +484,33 @@ pub(super) fn reads_of(op: &Operation, _width: u32) -> Vec<Read> {
             }
             reads
         }
+        // interleaved multimodal M-RoPE: three per-row `(t, h, w)` position axes
+        Operation::Elemwise(Elemwise::Rope {
+            q,
+            k,
+            positions,
+            turn:
+                Turn::Mrope {
+                    form: poem_ir::MropeForm::Interleaved,
+                    ..
+                },
+            ..
+        }) => {
+            let mut reads = vec![Read::plain(*q)];
+            if let Some(k) = k {
+                reads.push(Read::plain(*k));
+            }
+            for axis in 0..3u32 {
+                reads.push(Read {
+                    value: *positions,
+                    by: None,
+                    from: axis,
+                    half: false,
+                    elem: true,
+                });
+            }
+            reads
+        }
         Operation::Elemwise(Elemwise::Fill { .. } | Elemwise::Iota { .. }) => Vec::new(),
         _ => ins_of(op).into_iter().map(Read::plain).collect(),
     }
@@ -617,6 +644,21 @@ pub(super) enum Form {
     /// A weight's rows of `width`, each read where an id picks it (an
     /// embedding's table).
     Table { width: u64 },
+}
+
+pub(super) fn axes_of(trace: &Trace, v: ValueId) -> Option<u32> {
+    let decl = &trace.values[v.0 as usize];
+    let Ty::Tensor { shape, dtype } = &decl.ty else {
+        return None;
+    };
+    if matches!(decl.def, Def::Weight(_)) || !matches!(dtype, Dtype::I32 | Dtype::Bf16 | Dtype::F32)
+    {
+        return None;
+    }
+    match shape.as_slice() {
+        [dim, Dim::Const(n)] if !matches!(dim, Dim::Const(_)) && *n > 0 => u32::try_from(*n).ok(),
+        _ => None,
+    }
 }
 
 pub(super) fn form(trace: &Trace, v: ValueId) -> Option<Form> {
@@ -820,6 +862,18 @@ pub(super) fn rotation(width: u32, head_dim: u32, theta: f32, turn: &Turn) -> Op
                 ramp,
             )
         }
+        Turn::Mrope {
+            form: poem_ir::MropeForm::Interleaved,
+            rotary_dim,
+            ..
+        } if rotary_dim > 0 && rotary_dim.is_multiple_of(2) && rotary_dim <= head_dim => (
+            build::Pairs::Halves {
+                rotary: rotary_dim,
+                span: rotary_dim / 2,
+            },
+            false,
+            None,
+        ),
         _ => return None,
     };
     Some(build::Turn {

@@ -25,6 +25,25 @@ def _rmsnorm_bf16(call, dev):
 
     vecs = (head_dim + 7) // 8
     block_x = 32 if vecs <= 32 else (64 if vecs <= 64 else (128 if vecs <= 128 else 256))
+    if has_weight and not weight_is_f32 and (head_dim % 8 == 0) and head_dim <= 2048:
+        return launch(
+            source = "norm_k1.cu",
+            entry = "pie_rmsnorm_fast_bf16",
+            grid = [call.bucket_rows, heads, 1],
+            block = [block_x, 1, 1],
+            args = [
+                IN("x"),
+                IN("weight", offset = False),
+                OUT("y"),
+                WINDOW,
+                LIVE_ROWS,
+                width,
+                head_dim,
+                weight_width,
+                eps,
+                1.0 if plus_one else 0.0,
+            ],
+        )
     return launch(
         source = "norm_k1.cu",
         entry = "pie_rmsnorm_bf16",
@@ -341,7 +360,33 @@ def _rmsnorm_gated_bf16(call, dev):
     has_w = 1 if call.has("weight") else 0
     w_is_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
     w_width = call.cols("weight") if has_w else hd
-    block_x = 32 if (hd <= 256 and hd % 4 == 0) else _block_for(hd)
+    if hd <= 256 and hd % 4 == 0:
+        warps_per_cta = 8
+        total_heads = call.bucket_rows * heads
+        grid_x = (total_heads + warps_per_cta - 1) // warps_per_cta
+        return launch(
+            source = "elemwise_k2.cu",
+            entry = "pie_rmsnorm_gated_warp_bf16",
+            grid = [grid_x, 1, 1],
+            block = [warps_per_cta * 32, 1, 1],
+            args = [
+                IN("x"),
+                IN("gate"),
+                IN("weight", offset = False) if has_w else NULL_PTR,
+                OUT("y"),
+                WINDOW,
+                LIVE_ROWS,
+                w,
+                hd,
+                eps,
+                sigmoid_gate,
+                x_is_f32,
+                has_w,
+                w_is_f32,
+                w_width,
+            ],
+        )
+    block_x = _block_for(hd)
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_rmsnorm_gated_bf16",

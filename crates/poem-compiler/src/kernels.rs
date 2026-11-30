@@ -1298,127 +1298,178 @@ mod tests {
             Some(parse_slangc_reflection_json(&text))
         }
 
-        /// Parses `slangc -reflection-json` without external JSON crates:
-        /// - Walks top-level objects in `"parameters": [ ... ]` and counts each
-        ///   parameter whose object declares `"kind": "resource"` at most once
-        ///   (slangc 2026.17 repeats `"kind": "resource"` inside both `"type"`
-        ///   and nested layout/entry-point fields, which naive substring
-        ///   counting double-counts).
-        /// - Extracts `"size": <N>` from the `Params` `constantBuffer` /
-        ///   `parameterBlock` entry.
-        /// - Extracts `"threadGroupSize": [X, Y, Z]`.
+        /// Parses `slangc -reflection-json` using `serde_json`:
+        /// - Counts top-level entries in `"parameters"` whose `"type.kind"` is
+        ///   `"resource"` (ignoring repeated `"kind": "resource"` inside nested
+        ///   `"typeLayout"` or `"entryPoints"`).
+        /// - Extracts the `Params` struct byte size from the `constantBuffer` /
+        ///   `parameterBlock` entry's `elementVarLayout.binding.size` /
+        ///   `elementType.layout.size` / `elementType.size`, or by summing
+        ///   `max(field.binding.offset + field.binding.size)` over its struct
+        ///   fields — never matching an individual nested field's `"size": 4`.
+        /// - Extracts `"threadGroupSize": [X, Y, Z]` from `"entryPoints"`.
         pub fn parse_slangc_reflection_json(text: &str) -> SlangLayout {
-            fn skip_json_string(bytes: &[u8], mut i: usize) -> usize {
-                // `bytes[i]` is opening `"`
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' => i += 2,
-                        b'"' => return i + 1,
-                        _ => i += 1,
-                    }
-                }
-                bytes.len()
+            fn u64_size(v: Option<&serde_json::Value>) -> Option<usize> {
+                v.and_then(serde_json::Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
             }
 
-            fn extract_top_level_param_objects(text: &str) -> Vec<&str> {
-                let Some(ppos) = text.find("\"parameters\"") else {
-                    return Vec::new();
+            fn fields_span(fields: Option<&serde_json::Value>) -> usize {
+                let Some(arr) = fields.and_then(serde_json::Value::as_array) else {
+                    return 0;
                 };
-                let after = &text[ppos + "\"parameters\"".len()..];
-                let Some(arr_off) = after.find('[') else {
-                    return Vec::new();
-                };
-                let slice = &after[arr_off + 1..];
-                let bytes = slice.as_bytes();
-                let mut out = Vec::new();
-                let mut i = 0usize;
-                let mut depth = 0i32;
-                let mut obj_start: Option<usize> = None;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'"' => {
-                            i = skip_json_string(bytes, i);
-                            continue;
-                        }
-                        b'{' => {
-                            if depth == 0 {
-                                obj_start = Some(i);
-                            }
-                            depth += 1;
-                        }
-                        b'}' => {
-                            depth -= 1;
-                            if depth == 0
-                                && let Some(start) = obj_start.take()
+                let mut end = 0usize;
+                for f in arr {
+                    if let Some(b) = f.get("binding") {
+                        let off = b
+                            .get("offset")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let sz = b
+                            .get("size")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        end = end.max(off + sz);
+                    }
+                    if let Some(bs) = f.get("bindings").and_then(serde_json::Value::as_array) {
+                        for b in bs {
+                            if b.get("kind").and_then(serde_json::Value::as_str) == Some("uniform")
                             {
-                                out.push(&slice[start..=i]);
+                                let off =
+                                    b.get("offset")
+                                        .and_then(serde_json::Value::as_u64)
+                                        .unwrap_or(0) as usize;
+                                let sz = b
+                                    .get("size")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(0) as usize;
+                                end = end.max(off + sz);
                             }
                         }
-                        b']' if depth == 0 => break,
-                        _ => {}
                     }
-                    i += 1;
                 }
-                out
+                end
             }
 
-            let params = extract_top_level_param_objects(text);
+            fn cb_struct_size(param: &serde_json::Value) -> usize {
+                let ty = param.get("type");
+                let evl = ty.and_then(|t| t.get("elementVarLayout"));
+                let elem_ty = ty
+                    .and_then(|t| t.get("elementType"))
+                    .or_else(|| evl.and_then(|e| e.get("type")));
+
+                // 1. Direct outer elementVarLayout uniform binding size.
+                if let Some(sz) = u64_size(
+                    evl.and_then(|e| e.get("binding"))
+                        .and_then(|b| b.get("size")),
+                ) {
+                    return sz;
+                }
+                if let Some(bs) = evl
+                    .and_then(|e| e.get("bindings"))
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for b in bs {
+                        if b.get("kind").and_then(serde_json::Value::as_str) == Some("uniform")
+                            && let Some(sz) = u64_size(b.get("size"))
+                        {
+                            return sz;
+                        }
+                    }
+                }
+                // 2. Direct elementType / layout / type-level binding size
+                //    (never descending into `fields`).
+                if let Some(sz) = u64_size(
+                    elem_ty
+                        .and_then(|t| t.get("layout"))
+                        .and_then(|l| l.get("size")),
+                )
+                .or_else(|| {
+                    u64_size(
+                        elem_ty
+                            .and_then(|t| t.get("binding"))
+                            .and_then(|b| b.get("size")),
+                    )
+                })
+                .or_else(|| u64_size(elem_ty.and_then(|t| t.get("size"))))
+                .or_else(|| u64_size(evl.and_then(|e| e.get("size"))))
+                {
+                    return sz;
+                }
+                // 3. Struct fields extent: max(field.binding.offset + field.binding.size).
+                let span = fields_span(elem_ty.and_then(|t| t.get("fields"))).max(fields_span(
+                    evl.and_then(|e| e.get("type"))
+                        .and_then(|t| t.get("fields")),
+                ));
+                if span > 0 {
+                    return span;
+                }
+                // 4. Fallback: top-level uniform binding size on the parameter itself.
+                if param
+                    .get("binding")
+                    .and_then(|b| b.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("uniform")
+                    && let Some(sz) = u64_size(param.get("binding").and_then(|b| b.get("size")))
+                {
+                    return sz;
+                }
+                0
+            }
+
+            let root: serde_json::Value = match serde_json::from_str(text) {
+                Ok(v) => v,
+                Err(_) => {
+                    return SlangLayout {
+                        storage_bindings: 0,
+                        params_bytes: 0,
+                        threads: [256, 1, 1],
+                    };
+                }
+            };
+
             let mut storage_bindings = 0usize;
             let mut params_bytes = 0usize;
-            for obj in &params {
-                let is_cb = obj.contains("\"kind\": \"constantBuffer\"")
-                    || obj.contains("\"kind\": \"parameterBlock\"");
-                if is_cb {
-                    if params_bytes == 0
-                        && let Some(spos) = obj.find("\"size\":")
-                    {
-                        let after = obj[spos + "\"size\":".len()..].trim_start();
-                        let digits: String =
-                            after.chars().take_while(|c| c.is_ascii_digit()).collect();
-                        if let Ok(sz) = digits.parse::<usize>() {
-                            params_bytes = sz;
-                        }
-                    }
-                } else if obj.contains("\"kind\": \"resource\"") {
-                    storage_bindings += 1;
-                }
-            }
-            if params.is_empty() {
-                storage_bindings = text.matches("\"kind\": \"resource\"").count();
-                for cb_marker in [
-                    "\"kind\": \"constantBuffer\"",
-                    "\"kind\": \"parameterBlock\"",
-                ] {
-                    if let Some(pos) = text.find(cb_marker) {
-                        let tail = &text[pos..];
-                        if let Some(spos) = tail.find("\"size\":") {
-                            let after = tail[spos + "\"size\":".len()..].trim_start();
-                            let digits: String =
-                                after.chars().take_while(|c| c.is_ascii_digit()).collect();
-                            if let Ok(sz) = digits.parse::<usize>() {
-                                params_bytes = sz;
-                                break;
+            if let Some(params) = root.get("parameters").and_then(serde_json::Value::as_array) {
+                for param in params {
+                    let kind = param
+                        .get("type")
+                        .and_then(|t| t.get("kind"))
+                        .and_then(serde_json::Value::as_str);
+                    match kind {
+                        Some("constantBuffer" | "parameterBlock") => {
+                            if params_bytes == 0 {
+                                params_bytes = cb_struct_size(param);
                             }
                         }
+                        Some("resource") => {
+                            storage_bindings += 1;
+                        }
+                        _ => {}
                     }
                 }
             }
+
             let mut threads = [256u32, 1, 1];
-            if let Some(tpos) = text.find("\"threadGroupSize\"") {
-                let tail = &text[tpos..];
-                if let Some(lb) = tail.find('[')
-                    && let Some(rb) = tail[lb + 1..].find(']')
-                {
-                    let dims: Vec<u32> = tail[lb + 1..lb + 1 + rb]
-                        .split(',')
-                        .filter_map(|s| s.trim().parse::<u32>().ok())
-                        .collect();
-                    if dims.len() == 3 {
-                        threads = [dims[0], dims[1], dims[2]];
+            if let Some(eps) = root
+                .get("entryPoints")
+                .and_then(serde_json::Value::as_array)
+            {
+                for ep in eps {
+                    if let Some(arr) = ep
+                        .get("threadGroupSize")
+                        .and_then(serde_json::Value::as_array)
+                        && arr.len() == 3
+                        && let (Some(x), Some(y), Some(z)) =
+                            (arr[0].as_u64(), arr[1].as_u64(), arr[2].as_u64())
+                    {
+                        threads = [x as u32, y as u32, z as u32];
+                        break;
                     }
                 }
             }
+
             SlangLayout {
                 storage_bindings,
                 params_bytes,
@@ -1762,67 +1813,61 @@ kernel(
     #[test]
     fn parse_slangc_reflection_json_handles_duplicate_resource_kinds() {
         // Slang 2026.17 emits `"kind": "resource"` twice per StructuredBuffer
-        // (e.g. once in parameter `"type"` and once in nested `"typeLayout"` or
-        // `"entryPoints"`). Verify `mla.slang` (`PIE_LATENTS=1`) reports 4
-        // storage bindings, 16-byte Params, and [256, 1, 1] threads.
-        let slang_2026_json = r#"{
-  "parameters": [
-    {
-      "name": "kv_a",
-      "binding": {"kind": "descriptorTableSlot", "index": 0},
-      "type": {"kind": "resource", "baseShape": "structuredBuffer"},
-      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
-    },
-    {
-      "name": "norm_weight",
-      "binding": {"kind": "descriptorTableSlot", "index": 1},
-      "type": {"kind": "resource", "baseShape": "structuredBuffer"},
-      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
-    },
-    {
-      "name": "kv_c",
-      "binding": {"kind": "descriptorTableSlot", "index": 2},
-      "type": {"kind": "resource", "baseShape": "structuredBuffer"},
-      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
-    },
-    {
-      "name": "k_pe",
-      "binding": {"kind": "descriptorTableSlot", "index": 3},
-      "type": {"kind": "resource", "baseShape": "structuredBuffer"},
-      "typeLayout": {"kind": "resource", "baseShape": "structuredBuffer"}
-    },
-    {
-      "name": "params",
-      "binding": {"kind": "pushConstantBuffer", "index": 0},
-      "type": {
-        "kind": "constantBuffer",
-        "elementVarLayout": {
-          "type": {
-            "kind": "struct",
-            "binding": {"kind": "uniform", "size": 16}
-          }
-        }
-      }
-    }
-  ],
-  "entryPoints": [
-    {
-      "name": "main",
-      "stage": "compute",
-      "threadGroupSize": [256, 1, 1],
-      "bindings": [
-        {"type": {"kind": "resource"}},
-        {"type": {"kind": "resource"}},
-        {"type": {"kind": "resource"}},
-        {"type": {"kind": "resource"}}
-      ]
-    }
-  ]
-}"#;
-        let layout = abi_check::parse_slangc_reflection_json(slang_2026_json);
+        // (once in parameter `"type"` and again in `"typeLayout"`/`"entryPoints"`),
+        // and emits nested field `"binding": {"kind": "uniform", "offset": 0, "size": 4}`
+        // BEFORE the outer `elementVarLayout.binding.size: 16` inside `constantBuffer`.
+        // Verify our checked-in slangc JSON fixture reports 4 storage bindings,
+        // 16-byte Params (NOT the first nested field's 4), and [256, 1, 1] threads.
+        let slang_2026_fixture = include_str!("../tests/fixtures/slangc_mla_reflection.json");
+        let layout = abi_check::parse_slangc_reflection_json(slang_2026_fixture);
         assert_eq!(layout.storage_bindings, 4);
         assert_eq!(layout.params_bytes, 16);
         assert_eq!(layout.threads, [256, 1, 1]);
+
+        // Also verify fallback when `elementVarLayout` omits top-level `size`
+        // and only struct `fields` carry `offset` + `size`, AND when size sits
+        // on `elementVarLayout.type.binding.size`.
+        let fields_only_json = r#"{
+  "parameters": [
+    {"name": "buf0", "type": {"kind": "resource"}},
+    {"name": "params", "type": {
+      "kind": "constantBuffer",
+      "elementType": {
+        "kind": "struct",
+        "fields": [
+          {"name": "a", "binding": {"kind": "uniform", "offset": 0, "size": 4}},
+          {"name": "b", "binding": {"kind": "uniform", "offset": 4, "size": 4}},
+          {"name": "c", "binding": {"kind": "uniform", "offset": 8, "size": 4}},
+          {"name": "d", "binding": {"kind": "uniform", "offset": 12, "size": 4}}
+        ]
+      }
+    }}
+  ],
+  "entryPoints": [{"name": "ep", "threadGroupSize": [128, 1, 1]}]
+}"#;
+        let layout2 = abi_check::parse_slangc_reflection_json(fields_only_json);
+        assert_eq!(layout2.storage_bindings, 1);
+        assert_eq!(layout2.params_bytes, 16);
+        assert_eq!(layout2.threads, [128, 1, 1]);
+
+        let type_binding_json = r#"{
+  "parameters": [
+    {"name": "params", "binding": {"kind": "pushConstantBuffer", "index": 0}, "type": {
+      "kind": "constantBuffer",
+      "elementVarLayout": {
+        "type": {
+          "kind": "struct",
+          "binding": {"kind": "uniform", "size": 16}
+        }
+      }
+    }}
+  ],
+  "entryPoints": [{"name": "main", "threadGroupSize": [256, 1, 1]}]
+}"#;
+        let layout3 = abi_check::parse_slangc_reflection_json(type_binding_json);
+        assert_eq!(layout3.storage_bindings, 0);
+        assert_eq!(layout3.params_bytes, 16);
+        assert_eq!(layout3.threads, [256, 1, 1]);
     }
 
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]

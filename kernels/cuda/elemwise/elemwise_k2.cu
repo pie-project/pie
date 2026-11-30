@@ -557,6 +557,153 @@ extern "C" __global__ void pie_layernorm_bf16(
     }
 }
 
+// 8a. Multi-warp-per-block vectorized fast path for `fused.rmsnorm_gated`
+// (head_dim <= 256, head_dim % 4 == 0): 8 warps (256 threads) per CTA, 1 warp
+// per (row, head), float4/uint2 loads & stores, zero __syncthreads().
+extern "C" __global__ void pie_rmsnorm_gated_warp_bf16(
+    const void* __restrict__ x,
+    const pie::bf16* __restrict__ gate,
+    const void* __restrict__ weight,
+    pie::bf16* __restrict__ y,
+    const pie::PieWindow* __restrict__ win,
+    uint32_t live_rows_fallback,
+    uint32_t width,
+    uint32_t head_dim,
+    float eps,
+    uint32_t sigmoid_gate,
+    uint32_t x_is_f32,
+    uint32_t has_weight,
+    uint32_t weight_is_f32,
+    uint32_t weight_width
+) {
+    uint32_t live_rows, row_offset;
+    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+    const uint32_t heads = width / head_dim;
+    const uint32_t warp_in_cta = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warps_per_cta = blockDim.x >> 5;
+    const uint32_t global_warp = blockIdx.x * warps_per_cta + warp_in_cta;
+    const uint32_t total_heads = live_rows * heads;
+    if (global_warp >= total_heads) return;
+
+    const uint32_t row = global_warp / heads;
+    const uint32_t head = global_warp - row * heads;
+    const size_t base = static_cast<size_t>(row + row_offset) * width + static_cast<size_t>(head) * head_dim;
+    const size_t w_base = (weight_width == head_dim) ? 0u : (static_cast<size_t>(head) * head_dim);
+
+    const uint32_t vecs4 = head_dim >> 2;
+    const uint2* gv4 = reinterpret_cast<const uint2*>(gate + base);
+    uint2* yv4 = reinterpret_cast<uint2*>(y + base);
+    const bool w_aligned = has_weight && weight != nullptr
+        && (weight_is_f32
+            ? ((reinterpret_cast<uintptr_t>(static_cast<const float*>(weight) + w_base) & 15u) == 0u)
+            : ((reinterpret_cast<uintptr_t>(static_cast<const pie::bf16*>(weight) + w_base) & 7u) == 0u));
+
+    float sum_sq = 0.0f;
+    if (vecs4 <= 32u) {
+        float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (lane < vecs4) {
+            if (x_is_f32) {
+                const float4 xf = reinterpret_cast<const float4*>(static_cast<const float*>(x) + base)[lane];
+                xv[0] = xf.x; xv[1] = xf.y; xv[2] = xf.z; xv[3] = xf.w;
+            } else {
+                const uint2 xb = reinterpret_cast<const uint2*>(static_cast<const pie::bf16*>(x) + base)[lane];
+                const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&xb);
+#pragma unroll
+                for (int e = 0; e < 4; ++e) xv[e] = pie::bf16_to_f32(px[e]);
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) sum_sq = fmaf(xv[e], xv[e], sum_sq);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+        }
+        const float inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
+        if (lane < vecs4) {
+            const uint2 vg = gv4[lane];
+            const pie::bf16* pg = reinterpret_cast<const pie::bf16*>(&vg);
+            float wv[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            if (w_aligned) {
+                if (weight_is_f32) {
+                    const float4 wf = reinterpret_cast<const float4*>(static_cast<const float*>(weight) + w_base)[lane];
+                    wv[0] = wf.x; wv[1] = wf.y; wv[2] = wf.z; wv[3] = wf.w;
+                } else {
+                    const uint2 wb = reinterpret_cast<const uint2*>(static_cast<const pie::bf16*>(weight) + w_base)[lane];
+                    const pie::bf16* pw = reinterpret_cast<const pie::bf16*>(&wb);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) wv[e] = pie::bf16_to_f32(pw[e]);
+                }
+            } else if (has_weight && weight != nullptr) {
+                const uint32_t c0 = lane << 2;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) wv[e] = load_bf16_or_f32(weight, w_base + c0 + e, weight_is_f32);
+            }
+            pie::bf16 o4[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float gval = pie::bf16_to_f32(pg[e]);
+                const float sig = 1.0f / (1.0f + expf(-gval));
+                const float g_act = sigmoid_gate ? sig : (gval * sig);
+                o4[e] = pie::f32_to_bf16(xv[e] * inv_rms * wv[e] * g_act);
+            }
+            yv4[lane] = *reinterpret_cast<const uint2*>(o4);
+        }
+        return;
+    }
+
+    for (uint32_t i = lane; i < vecs4; i += 32u) {
+        if (x_is_f32) {
+            const float4 xf = reinterpret_cast<const float4*>(static_cast<const float*>(x) + base)[i];
+            sum_sq = fmaf(xf.x, xf.x, sum_sq);
+            sum_sq = fmaf(xf.y, xf.y, sum_sq);
+            sum_sq = fmaf(xf.z, xf.z, sum_sq);
+            sum_sq = fmaf(xf.w, xf.w, sum_sq);
+        } else {
+            const uint2 xb = reinterpret_cast<const uint2*>(static_cast<const pie::bf16*>(x) + base)[i];
+            const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&xb);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float f = pie::bf16_to_f32(px[e]);
+                sum_sq = fmaf(f, f, sum_sq);
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+    }
+    const float inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
+    for (uint32_t i = lane; i < vecs4; i += 32u) {
+        float xv[4];
+        if (x_is_f32) {
+            const float4 xf = reinterpret_cast<const float4*>(static_cast<const float*>(x) + base)[i];
+            xv[0] = xf.x; xv[1] = xf.y; xv[2] = xf.z; xv[3] = xf.w;
+        } else {
+            const uint2 xb = reinterpret_cast<const uint2*>(static_cast<const pie::bf16*>(x) + base)[i];
+            const pie::bf16* px = reinterpret_cast<const pie::bf16*>(&xb);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) xv[e] = pie::bf16_to_f32(px[e]);
+        }
+        const uint2 vg = gv4[i];
+        const pie::bf16* pg = reinterpret_cast<const pie::bf16*>(&vg);
+        const uint32_t c0 = i << 2;
+        pie::bf16 o4[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float gval = pie::bf16_to_f32(pg[e]);
+            const float sig = 1.0f / (1.0f + expf(-gval));
+            const float g_act = sigmoid_gate ? sig : (gval * sig);
+            float w = 1.0f;
+            if (has_weight && weight != nullptr) {
+                w = load_bf16_or_f32(weight, w_base + c0 + e, weight_is_f32);
+            }
+            o4[e] = pie::f32_to_bf16(xv[e] * inv_rms * w * g_act);
+        }
+        yv4[i] = *reinterpret_cast<const uint2*>(o4);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 8. fused.rmsnorm_gated (bf16/f32 x, bf16 gate, optional f32/bf16 weight)
 // ---------------------------------------------------------------------------

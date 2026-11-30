@@ -190,18 +190,49 @@ _case("hc_inject", "fused.hc_inject", lambda p: p.export("out", hc_inject(p.rows
 
 #[test]
 fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
+    use poem_compiler::fuse::{cover, select};
+    use poem_ir::{KernelStage, MropeForm, Turn};
+
     let catalog = kernels::builtin_catalog("cuda");
-    let targets: [(&str, usize); 4] = [
-        ("qwen3-0.6b-bf16-kv-bf16", 450),
-        ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", 750),
-        ("gemma4-e2b-bf16-kv-bf16", 1000),
-        ("gptoss-20b-u4g64-mxfp4-kv-bf16", 550),
+    let run_full_cuda_pipeline = |raw: Trace| -> Trace {
+        let locked = BTreeMap::new();
+        let t =
+            select::annotate_specs_where(raw, &catalog, |s| s.stage == KernelStage::Pre, &locked);
+        let (t, _) = cover::annotate_anchors(t, &|_, _, _| true);
+        let t = select::annotate_specs_where(
+            t,
+            &catalog,
+            |s| s.stage == KernelStage::PostAnchor && s.unconditional,
+            &locked,
+        );
+        let (t, _) = cover::annotate_chains(t, &|region, _, _| {
+            region.width > 0 && region.width <= 8192 && region.width.is_multiple_of(8)
+        });
+        select::annotate_specs_where(
+            t,
+            &catalog,
+            |s| s.stage == KernelStage::PostChain && s.unconditional,
+            &locked,
+        )
+    };
+
+    // Key catalog deployments: verify tight effective covered op count after
+    // the full CUDA cover pipeline (Pre -> SynthAnchored -> PostAnchor ->
+    // SynthRegion -> PostChain) matching `main`'s op census, plus zero
+    // uncovered composite reductions.
+    let targets: [(&str, usize); 6] = [
+        ("qwen3-0.6b-bf16-kv-bf16", 280),
+        ("qwen35-d0.8b-bf16-kv-bf16", 378),
+        ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", 550),
+        ("qwen35-d9b-bf16-kv-bf16", 400),
+        ("gemma4-e2b-bf16-kv-bf16", 500),
+        ("gptoss-20b-u4g64-mxfp4-kv-bf16", 450),
     ];
     for (dep_id, max_effective_ops) in targets {
         let dep = catalog::deployment(dep_id)
             .unwrap_or_else(|| panic!("deployment `{dep_id}` not found in catalog"));
         let raw = dep.trace(Platform::Cuda);
-        let covered = annotate_specs(raw, &catalog, &BTreeMap::new());
+        let covered = run_full_cuda_pipeline(raw);
         let owner = poem_ir::cover::cover_of_node(&covered.covers, covered.nodes.len());
 
         let mut uncovered_reduces = Vec::new();
@@ -235,5 +266,78 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
                 covered.nodes.len()
             );
         }
+
+        // Interleaved M-RoPE in Qwen3.5 decoder layers must anchor into
+        // `SynthAnchored` alongside QK-norm + KV-append (zero uncovered
+        // interleaved M-RoPE nodes left outside covers).
+        if dep_id == "qwen35-d0.8b-vision-mtp-bf16-kv-bf16" {
+            let uncovered_mrope: Vec<usize> = covered
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(idx, node)| {
+                    owner[*idx].is_none()
+                        && matches!(
+                            node.op,
+                            Operation::Elemwise(poem_ir::Elemwise::Rope {
+                                turn: Turn::Mrope {
+                                    form: MropeForm::Interleaved,
+                                    ..
+                                },
+                                ..
+                            })
+                        )
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            assert!(
+                uncovered_mrope.is_empty(),
+                "`{dep_id}` left {} interleaved M-RoPE nodes outside SynthAnchored covers: {uncovered_mrope:?}",
+                uncovered_mrope.len()
+            );
+        }
     }
+
+    // Additional diverse catalog architectures (dense, MoE, hybrid SSM, vision,
+    // audio, video, KDA) verified for zero uncovered Reduce ops after the full
+    // CUDA cover pipeline.
+    let extra_families = [
+        "dots3-note-mini-bf16-kv-bf16",
+        "qwen3-asr-0.6b-bf16-kv-bf16",
+        "qwen3-tts-0.6b-bf16-kv-bf16",
+        "wan22-mini-nano-bf16-kv-bf16",
+        "kimik3-tiny-bf16-mxfp4-kv-bf16",
+    ];
+    let mut catalog_failures = Vec::new();
+    for dep_id in extra_families {
+        let Some(dep) = catalog::deployment(dep_id) else {
+            continue;
+        };
+        let raw = dep.trace(Platform::Cuda);
+        let covered = run_full_cuda_pipeline(raw);
+        let owner = poem_ir::cover::cover_of_node(&covered.covers, covered.nodes.len());
+        let uncovered_reduces = covered
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(idx, node)| {
+                owner[*idx].is_none()
+                    && matches!(
+                        node.op,
+                        Operation::Elemwise(poem_ir::Elemwise::Reduce { .. })
+                    )
+            })
+            .count();
+        if uncovered_reduces > 0 {
+            catalog_failures.push(format!(
+                "`{}` ({}) has {} uncovered Reduce ops",
+                dep.name, dep.model.id, uncovered_reduces
+            ));
+        }
+    }
+    assert!(
+        catalog_failures.is_empty(),
+        "catalog models with uncovered Reduce ops:\n{}",
+        catalog_failures.join("\n")
+    );
 }
