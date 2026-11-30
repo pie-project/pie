@@ -417,7 +417,8 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         } else if let engine::load::Checkpoint::Remote { local_path, stream_addr, model_tag } =
             &plan.request.checkpoint
         {
-            if local_path.is_file() {
+            let force_stream = std::env::var_os("PIE_FORCE_WEIGHT_STREAM").is_some();
+            if !force_stream && local_path.is_file() {
                 plan.request.checkpoint = engine::load::Checkpoint::Path(local_path.clone());
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -454,6 +455,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                         params,
                         have_key: None,
                         auth_token: self.auth_token.clone(),
+                        target_backend: Some(self.driver.kind().to_string()),
                     };
                     let mat = checkpoint::stream::fetch_rank_slices_to_cache(
                         stream_addr,
