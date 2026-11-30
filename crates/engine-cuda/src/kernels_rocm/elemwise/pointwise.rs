@@ -194,6 +194,10 @@ pub fn sqrt(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
     fire_unary(ctx, "elemwise.act", "2", x, o)
 }
 
+pub fn gelu(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
+    fire_unary(ctx, "elemwise.act", "3", x, o)
+}
+
 fn fire_unary(
     ctx: &Ctx,
     op: &'static str,
@@ -363,6 +367,231 @@ pub fn clamp_learned(ctx: &Ctx, lo: Tensor, hi: Tensor, x: &mut Tensor) -> Resul
             hi.arg(),
             sweep.count(),
             stated(OP, x.width)?.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+fn floor_dtype_tag(dt: dtype::Dtype) -> Option<u32> {
+    match dt {
+        dtype::Dtype::F32 => Some(0),
+        dtype::Dtype::Bf16 => Some(1),
+        dtype::Dtype::F16 => Some(2),
+        dtype::Dtype::I32 => Some(3),
+        dtype::Dtype::U32 => Some(4),
+        dtype::Dtype::I64 => Some(5),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn floor_binary(
+    ctx: &Ctx,
+    x: Tensor,
+    x_is_weight: bool,
+    y: Tensor,
+    y_is_weight: bool,
+    z: &mut Tensor,
+    op_code: u32,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.binary";
+    let (Some(x_dt), Some(y_dt), Some(z_dt)) = (
+        floor_dtype_tag(x.dtype),
+        floor_dtype_tag(y.dtype),
+        floor_dtype_tag(z.dtype),
+    ) else {
+        return Err(Error::Unsupported { op: OP });
+    };
+    let n = u64::from(z.rows).saturating_mul(u64::from(z.width));
+    if n == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        OP,
+        Fire::at(kernel(ACTIVATION_UNIT, "::pie::elemwise::floor_binary_op")).apply(sweep(n, 1)),
+        &[
+            x.arg(),
+            y.arg(),
+            z.arg(),
+            x_dt.arg(),
+            y_dt.arg(),
+            z_dt.arg(),
+            x.rows.arg(),
+            x.width.arg(),
+            u32::from(x_is_weight).arg(),
+            y.rows.arg(),
+            y.width.arg(),
+            u32::from(y_is_weight).arg(),
+            z.rows.arg(),
+            z.width.arg(),
+            op_code.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+pub fn floor_cast(ctx: &Ctx, x: Tensor, y: &mut Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.cast";
+    let (Some(x_dt), Some(y_dt)) = (floor_dtype_tag(x.dtype), floor_dtype_tag(y.dtype)) else {
+        return Err(Error::Unsupported { op: OP });
+    };
+    let n = u64::from(y.rows).saturating_mul(u64::from(y.width));
+    if n == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        OP,
+        Fire::at(kernel(ACTIVATION_UNIT, "::pie::elemwise::floor_cast_op")).apply(sweep(n, 1)),
+        &[
+            x.arg(),
+            y.arg(),
+            x_dt.arg(),
+            y_dt.arg(),
+            y.rows.arg(),
+            y.width.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+pub fn floor_unary(ctx: &Ctx, x: Tensor, y: &mut Tensor, op_code: u32) -> Result<(), Error> {
+    const OP: &str = "elemwise.unary";
+    let (Some(x_dt), Some(y_dt)) = (floor_dtype_tag(x.dtype), floor_dtype_tag(y.dtype)) else {
+        return Err(Error::Unsupported { op: OP });
+    };
+    let n = u64::from(y.rows).saturating_mul(u64::from(y.width));
+    if n == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        OP,
+        Fire::at(kernel(ACTIVATION_UNIT, "::pie::elemwise::floor_unary_op")).apply(sweep(n, 1)),
+        &[
+            x.arg(),
+            y.arg(),
+            x_dt.arg(),
+            y_dt.arg(),
+            y.rows.arg(),
+            y.width.arg(),
+            op_code.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn floor_select(
+    ctx: &Ctx,
+    cond: Tensor,
+    c_is_weight: bool,
+    a: Tensor,
+    a_is_weight: bool,
+    b: Tensor,
+    b_is_weight: bool,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.select";
+    let (Some(c_dt), Some(a_dt), Some(b_dt), Some(y_dt)) = (
+        floor_dtype_tag(cond.dtype),
+        floor_dtype_tag(a.dtype),
+        floor_dtype_tag(b.dtype),
+        floor_dtype_tag(y.dtype),
+    ) else {
+        return Err(Error::Unsupported { op: OP });
+    };
+    let n = u64::from(y.rows).saturating_mul(u64::from(y.width));
+    if n == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        OP,
+        Fire::at(kernel(ACTIVATION_UNIT, "::pie::elemwise::floor_select_op")).apply(sweep(n, 1)),
+        &[
+            cond.arg(),
+            a.arg(),
+            b.arg(),
+            y.arg(),
+            c_dt.arg(),
+            a_dt.arg(),
+            b_dt.arg(),
+            y_dt.arg(),
+            cond.rows.arg(),
+            cond.width.arg(),
+            u32::from(c_is_weight).arg(),
+            a.rows.arg(),
+            a.width.arg(),
+            u32::from(a_is_weight).arg(),
+            b.rows.arg(),
+            b.width.arg(),
+            u32::from(b_is_weight).arg(),
+            y.rows.arg(),
+            y.width.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+pub fn floor_peer(ctx: &Ctx, x: Tensor, at: Tensor, y: &mut Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.peer";
+    let (Some(x_dt), Some(at_dt), Some(y_dt)) = (
+        floor_dtype_tag(x.dtype),
+        floor_dtype_tag(at.dtype),
+        floor_dtype_tag(y.dtype),
+    ) else {
+        return Err(Error::Unsupported { op: OP });
+    };
+    let n = u64::from(y.rows).saturating_mul(u64::from(y.width));
+    if n == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        OP,
+        Fire::at(kernel(ACTIVATION_UNIT, "::pie::elemwise::floor_peer_op")).apply(sweep(n, 1)),
+        &[
+            x.arg(),
+            at.arg(),
+            y.arg(),
+            x_dt.arg(),
+            at_dt.arg(),
+            y_dt.arg(),
+            y.rows.arg(),
+            x.width.arg(),
+            y.width.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+pub fn floor_reduce(
+    ctx: &Ctx,
+    x: Tensor,
+    y: &mut Tensor,
+    axis_kind: u32,
+    axis_param: u32,
+    op_code: u32,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.reduce";
+    let (Some(x_dt), Some(y_dt)) = (floor_dtype_tag(x.dtype), floor_dtype_tag(y.dtype)) else {
+        return Err(Error::Unsupported { op: OP });
+    };
+    let n = u64::from(y.rows).saturating_mul(u64::from(y.width));
+    if n == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        OP,
+        Fire::at(kernel(ACTIVATION_UNIT, "::pie::elemwise::floor_reduce_op")).apply(sweep(n, 1)),
+        &[
+            x.arg(),
+            y.arg(),
+            x_dt.arg(),
+            y_dt.arg(),
+            y.rows.arg(),
+            x.width.arg(),
+            y.width.arg(),
+            axis_kind.arg(),
+            axis_param.arg(),
+            op_code.arg(),
             ctx.stage(),
         ],
     )

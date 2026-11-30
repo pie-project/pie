@@ -483,7 +483,6 @@ impl Run<'_> {
                     &mut self.tensor(*x_out),
                 )
             }
-            #[cfg(not(feature = "rocm"))]
             Elemwise::Act {
                 x,
                 x_out,

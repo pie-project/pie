@@ -16,11 +16,11 @@ def _cuda_paged_attn(call, dev):
     max_splits = 16
     eff_lanes = min(max_lanes, call.bucket_rows)
     if call.bucket_rows == 1:
-        max_work_items = 8
-    elif call.bucket_rows <= 32:
-        max_work_items = min(call.bucket_rows * max_splits, max(call.bucket_rows * 4, 16))
+        max_work_items = 16
+    elif call.bucket_rows <= 16:
+        max_work_items = min(call.bucket_rows * max_splits, max(call.bucket_rows * 2, 16))
     else:
-        max_work_items = max(call.bucket_rows + eff_lanes, call.bucket_rows * 4)
+        max_work_items = call.bucket_rows
     plan_bytes = 16 + max_work_items * 32
     group = qh // kvh
     use_gqa = (hd == 64 or hd == 128) and (group == 1 or group == 2 or group == 4 or group == 8)

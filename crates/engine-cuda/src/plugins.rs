@@ -128,7 +128,7 @@ struct SeqKvMetaSlot {
 }
 
 #[cfg(feature = "device")]
-type AttnPagedPlanKey = (u32, u32, u32, u32, bool, u32, u32, u32, u32);
+type AttnPagedPlanKey = (u32, u32, u32, u32, bool, u32, u32, u32, u32, bool, bool, bool);
 
 /// Runtime container of all loaded Layer-1 binaries, v6 `.poem` `configure(call, dev)`
 /// plans/JIT modules, and Layer-2 `.so`/static plugins for one loaded [`crate::serve::Shell`].
@@ -138,6 +138,11 @@ pub struct LoadedPacks {
     registry: PluginRegistry,
     #[cfg(feature = "device")]
     modules: HashMap<String, LoadedModule>,
+    /// Template/variant NVRTC/HIPRTC modules compiled on demand during pre-serving
+    /// `sizing::active()` walks (never during graph capture or live serving),
+    /// keyed by `(mod_key, entry)`.
+    #[cfg(feature = "device")]
+    dynamic_modules: std::sync::Mutex<HashMap<(String, String), LoadedModule>>,
     /// Materialized `configure(call, dev)` plans cached by `(cover_id, bucket_rows)`.
     #[cfg(feature = "device")]
     configured_plans: std::sync::Mutex<HashMap<(u32, u32), Option<ConcreteLaunchPlan>>>,
@@ -193,6 +198,8 @@ impl Default for LoadedPacks {
             registry: PluginRegistry::new(),
             #[cfg(feature = "device")]
             modules: HashMap::new(),
+            #[cfg(feature = "device")]
+            dynamic_modules: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -252,6 +259,8 @@ impl LoadedPacks {
             #[cfg(feature = "device")]
             modules: HashMap::new(),
             #[cfg(feature = "device")]
+            dynamic_modules: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             prepared_step_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -303,6 +312,9 @@ impl LoadedPacks {
                     "max_lanes".into(),
                     "k_page_stride_elems".into(),
                     "v_page_stride_elems".into(),
+                    "is_decode".into(),
+                    "hnd_layout".into(),
+                    "has_mask".into(),
                 ],
             });
 
@@ -384,6 +396,8 @@ impl LoadedPacks {
                         ("pie_paged_step_prepare".into(), 0),
                         ("pie_paged_attn_bf16".into(), 0),
                         ("pie_paged_merge_bf16".into(), 0),
+                        ("pie_paged_mfma_decode_prepare".into(), 0),
+                        ("pie_paged_mfma_prefill_prepare".into(), 0),
                     ],
                 );
                 let rel_path = join_kernel_source(&cfg.base_dir, src);
@@ -967,6 +981,9 @@ impl LoadedPacks {
             let sm_scale = call.attrs.get(5).map_or(0.0f32, |a| a.as_f32());
             let k_stride = call.attrs.get(8).map_or(0, |a| a.as_u32());
             let v_stride = call.attrs.get(9).map_or(0, |a| a.as_u32());
+            let is_decode = call.attrs.get(10).is_some_and(|a| a.as_bool());
+            let hnd_layout = call.attrs.get(11).is_some_and(|a| a.as_bool());
+            let has_mask = call.attrs.get(12).is_some_and(|a| a.as_bool());
 
             let plan_key: AttnPagedPlanKey = (
                 bucket_rows,
@@ -978,6 +995,9 @@ impl LoadedPacks {
                 sm_scale.to_bits(),
                 k_stride,
                 v_stride,
+                is_decode,
+                hnd_layout,
+                has_mask,
             );
             let cached = self
                 .attn_paged_plans
@@ -1017,6 +1037,54 @@ impl LoadedPacks {
             let stream = run.ctx().stream();
             let capturing = crate::device::alloc::is_capturing(stream);
             let serving = crate::device::alloc::is_serving();
+
+            // Ensure every entry referenced by `plan` (including specialized C++
+            // template instantiations such as ROCm `pie_paged_decode_mfma<...>`)
+            // is compiled before serving/capture (during the load-time sizing walk).
+            let mut needed_passes: Vec<(&str, &str, bool, u32)> = Vec::new();
+            if let Some(prep) = &plan.step_prepare {
+                needed_passes.push((
+                    &prep.pass.source,
+                    &prep.pass.entry,
+                    prep.pass.arch_accelerated,
+                    prep.pass.shared_mem_bytes,
+                ));
+            }
+            for op in &plan.passes {
+                if let poem_ir::PassOp::Launch(pass) = op {
+                    needed_passes.push((
+                        &pass.source,
+                        &pass.entry,
+                        pass.arch_accelerated,
+                        pass.shared_mem_bytes,
+                    ));
+                }
+            }
+            for (src, entry, arch_acc, smem) in needed_passes {
+                let rel_path = join_kernel_source(&cfg.base_dir, src);
+                let mod_key = poem_module_key(&rel_path, arch_acc);
+                let already_static = self
+                    .modules
+                    .get(&mod_key)
+                    .is_some_and(|m| m.funcs.contains_key(entry));
+                if !already_static {
+                    let already_dyn = self
+                        .dynamic_modules
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.contains_key(&(mod_key.clone(), entry.to_owned())));
+                    if !already_dyn {
+                        if capturing || serving {
+                            return Ok(false);
+                        }
+                        self.compile_dynamic_entry(&rel_path, arch_acc, entry, smem)
+                            .map_err(|e| KernelError::Backend {
+                                op: "attn.paged",
+                                detail: format!("compile entry `{entry}` in `{rel_path}`: {e}"),
+                            })?;
+                    }
+                }
+            }
 
             // Ensure per-step plan slab and scratch slab exist (pre-allocated during
             // `sizing::active()` so graph capture and post-load serving perform zero
@@ -1496,6 +1564,123 @@ impl LoadedPacks {
         Ok(())
     }
 
+    /// Compiles a single entry (e.g. specialized C++ template instantiation)
+    /// into `self.dynamic_modules` during pre-serving `sizing::active()` walks.
+    #[cfg(feature = "device")]
+    fn compile_dynamic_entry(
+        &self,
+        rel_path: &str,
+        arch_accelerated: bool,
+        entry: &str,
+        smem: u32,
+    ) -> Result<()> {
+        use crate::device::dr;
+        let mod_key = poem_module_key(rel_path, arch_accelerated);
+        let source_text = resolve_cuda_source_text(rel_path)?;
+        let entry_names = [entry.to_owned()];
+        #[cfg(not(feature = "rocm"))]
+        let (code_bytes, lowered_names): (Vec<u8>, HashMap<String, String>) = {
+            let wanted_refs: Vec<&str> = entry_names.iter().map(String::as_str).collect();
+            let target_arch = crate::jit::gpu_arch_flag(
+                self.device.sm_major,
+                self.device.sm_minor,
+                arch_accelerated,
+            );
+            let unit = crate::jit::compile_nvrtc(
+                rel_path,
+                &source_text,
+                &target_arch,
+                &[],
+                &[],
+                &wanted_refs,
+            )
+            .map_err(|e| Fault::Unsupported(format!("NVRTC compile error for `{rel_path}`: {e}")))?;
+            (unit.cubin, unit.lowered_names)
+        };
+        #[cfg(feature = "rocm")]
+        let (code_bytes, lowered_names): (Vec<u8>, HashMap<String, String>) = {
+            let _ = (arch_accelerated, smem);
+            let arch = crate::kernels_cuda::jit::cache::arch(self.device.ordinal)
+                .unwrap_or("gfx942");
+            let built = crate::kernels_cuda::jit::hiprtc::compile_text(
+                &crate::kernels_cuda::jit::hiprtc::Job {
+                    name: "poem_hip",
+                    source: source_text,
+                    arch,
+                    headers: crate::kernels_cuda::source::LIBRARY,
+                    wanted: &entry_names,
+                },
+            )
+            .map_err(|e| Fault::Unsupported(format!("hiprtc compile error for `{rel_path}`: {e}")))?;
+            let map = entry_names
+                .iter()
+                .cloned()
+                .zip(built.lowered)
+                .collect();
+            (built.code, map)
+        };
+
+        let mut module: dr::CUmodule = core::ptr::null_mut();
+        // SAFETY: `code_bytes` is a valid CUBIN/HSACO compiled by NVRTC/hiprtc and this thread holds the device context.
+        let code = unsafe { dr::cuModuleLoadData(&raw mut module, code_bytes.as_ptr().cast()) };
+        if code != dr::CUresult::CUDA_SUCCESS {
+            return Err(Fault::Device {
+                call: "cuModuleLoadData(poem_dyn)",
+                code: code as i32,
+            });
+        }
+        let mangled = lowered_names
+            .get(entry)
+            .map_or(entry, String::as_str);
+        let c_entry = CString::new(mangled).map_err(|_| {
+            // SAFETY: unloading newly loaded module on error.
+            unsafe {
+                let _ = dr::cuModuleUnload(module);
+            }
+            Fault::Unsupported(format!("invalid lowered entry `{mangled}` for `{entry}`"))
+        })?;
+        let mut func: dr::CUfunction = core::ptr::null_mut();
+        // SAFETY: `module` is live and `c_entry` is NUL-terminated.
+        let fcode = unsafe { dr::cuModuleGetFunction(&raw mut func, module, c_entry.as_ptr()) };
+        if fcode != dr::CUresult::CUDA_SUCCESS {
+            // SAFETY: unloading newly loaded module on error.
+            unsafe {
+                let _ = dr::cuModuleUnload(module);
+            }
+            return Err(Fault::Device {
+                call: "cuModuleGetFunction(poem_dyn)",
+                code: fcode as i32,
+            });
+        }
+        #[cfg(not(feature = "rocm"))]
+        if smem > 48 * 1024 {
+            // SAFETY: `func` is a live CUfunction handle.
+            let acode = unsafe {
+                dr::cuFuncSetAttribute(
+                    func,
+                    dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    smem as i32,
+                )
+            };
+            if acode != dr::CUresult::CUDA_SUCCESS {
+                // SAFETY: unloading newly loaded module on error.
+                unsafe {
+                    let _ = dr::cuModuleUnload(module);
+                }
+                return Err(Fault::Device {
+                    call: "cuFuncSetAttribute(poem_dyn)",
+                    code: acode as i32,
+                });
+            }
+        }
+        let mut funcs = HashMap::with_capacity(1);
+        funcs.insert(entry.to_owned(), func);
+        if let Ok(mut guard) = self.dynamic_modules.lock() {
+            guard.insert((mod_key, entry.to_owned()), LoadedModule { module, funcs });
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_poem_configure(
         &self,
@@ -1827,18 +2012,27 @@ impl LoadedPacks {
 
         let rel_path = join_kernel_source(base_dir, &pass.source);
         let mod_key = poem_module_key(&rel_path, pass.arch_accelerated);
-        let Some(loaded) = self.modules.get(&mod_key) else {
+        let func = if let Some(loaded) = self.modules.get(&mod_key)
+            && let Some(&f) = loaded.funcs.get(&pass.entry)
+        {
+            f
+        } else if let Some(f) = self
+            .dynamic_modules
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(&(mod_key.clone(), pass.entry.clone()))
+                    .and_then(|loaded| loaded.funcs.get(&pass.entry).copied())
+            })
+        {
+            f
+        } else {
             return Err(KernelError::Backend {
                 op: "poem_launch",
                 detail: format!(
-                    "NVRTC module `{rel_path}` (key `{mod_key}`) was not preloaded at load()"
+                    "entry `{}` not found in preloaded module `{rel_path}` (key `{mod_key}`)",
+                    pass.entry
                 ),
-            });
-        };
-        let Some(&func) = loaded.funcs.get(&pass.entry) else {
-            return Err(KernelError::Backend {
-                op: "poem_launch",
-                detail: format!("entry `{}` not found in module `{rel_path}`", pass.entry),
             });
         };
         if crate::sizing::active() {
@@ -2933,5 +3127,100 @@ fn eval_launch_arg(
             Ok((u64::from(bits), PatchParam::Fixed4(bits.to_le_bytes())))
         }
         LaunchArg::ConstU64(v) => Ok((*v, PatchParam::Fixed8(v.to_le_bytes()))),
+    }
+}
+
+#[cfg(all(test, feature = "rocm"))]
+mod rocm_attn_manifest_tests {
+    use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+    use poem_ir::{BoundAttr, Dtype, KernelImpl};
+
+    #[test]
+    fn rocm_attn_paged_decode_selects_mfma_and_prefill_selects_mfma_with_k1_fallback() {
+        let specs = poem_compiler::kernels::builtin_specs("rocm");
+        let spec = specs
+            .iter()
+            .find(|s| s.symbol == "attn.paged")
+            .expect("rocm catalog exposes attn.paged");
+        let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+            panic!("attn.paged must be PoemConfigure");
+        };
+        let mi300x = DevSnapshot {
+            target: "rocm".to_owned(),
+            sm_major: 9,
+            sm_minor: 4,
+            sm_count: 304,
+            max_smem: 65536,
+            max_smem_optin: 65536,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+        };
+
+        // 1. Qwen3-0.6B decode (head_dim=128, q_heads=16, kv_heads=8, group=2):
+        //    must resolve to `paged_decode_mfma` + `merge_partials`, NEVER scalar `pie_paged_attn_bf16`.
+        let mut decode_call = CallSnapshot {
+            symbol: "attn.paged".to_owned(),
+            bucket_rows: 1,
+            ..Default::default()
+        };
+        decode_call.dtypes.insert("q".into(), Dtype::Bf16);
+        decode_call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        decode_call.attrs.insert("q_heads".into(), BoundAttr::U32(16));
+        decode_call.attrs.insert("kv_heads".into(), BoundAttr::U32(8));
+        decode_call.attrs.insert("causal".into(), BoundAttr::Bool(true));
+        decode_call.attrs.insert("is_decode".into(), BoundAttr::Bool(true));
+        decode_call.attrs.insert("hnd_layout".into(), BoundAttr::Bool(false));
+        decode_call.attrs.insert("has_mask".into(), BoundAttr::Bool(false));
+        let dec = eval_configure_variants(cfg, &decode_call, &mi300x)
+            .expect("decode configure succeeds")
+            .expect("decode variant matches");
+        assert_eq!(
+            dec.step_prepare.as_ref().map(|p| p.pass.entry.as_str()),
+            Some("pie_paged_mfma_decode_prepare"),
+            "decode must use MFMA step_prepare"
+        );
+        assert_eq!(dec.passes.len(), 2, "MFMA decode runs work + merge");
+        fn pass_entry(op: &poem_ir::PassOp) -> &str {
+            match op {
+                poem_ir::PassOp::Launch(p) => p.entry.as_str(),
+                other => panic!("expected Launch pass, got {other:?}"),
+            }
+        }
+        assert!(
+            pass_entry(&dec.passes[0])
+                .contains("pie_paged_decode_mfma<128, 2, false, 8, false, false>"),
+            "decode work pass must select MFMA kernel, got `{}`",
+            pass_entry(&dec.passes[0])
+        );
+        assert_eq!(
+            pass_entry(&dec.passes[1]),
+            "::pie::attn::pie_paged_merge_partials<128>"
+        );
+
+        // 2. Qwen3-0.6B short prefill (bucket_rows=16, is_decode=false):
+        //    must resolve to `pie_paged_prefill_mfma<128, false, true, false>`.
+        let mut prefill_call = decode_call.clone();
+        prefill_call.bucket_rows = 16;
+        prefill_call.attrs.insert("is_decode".into(), BoundAttr::Bool(false));
+        let pre = eval_configure_variants(cfg, &prefill_call, &mi300x)
+            .expect("prefill configure succeeds")
+            .expect("prefill variant matches");
+        assert_eq!(
+            pre.step_prepare.as_ref().map(|p| p.pass.entry.as_str()),
+            Some("pie_paged_mfma_prefill_prepare")
+        );
+        assert_eq!(pre.passes.len(), 1);
+        assert_eq!(
+            pass_entry(&pre.passes[0]),
+            "::pie::attn::pie_paged_prefill_mfma<128, false, true, false>"
+        );
+
+        // 3. Softcap fallback: must fall back cleanly to `pie_paged_attn_bf16`.
+        let mut softcap_call = decode_call.clone();
+        softcap_call.attrs.insert("softcap".into(), BoundAttr::F32(30.0));
+        let fb = eval_configure_variants(cfg, &softcap_call, &mi300x)
+            .expect("softcap configure succeeds")
+            .expect("softcap variant matches");
+        assert_eq!(pass_entry(&fb.passes[0]), "pie_paged_attn_bf16");
     }
 }

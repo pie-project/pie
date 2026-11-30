@@ -701,3 +701,97 @@ pub fn pack_rows(ctx: &Ctx, x: Tensor, perm: Tensor, o: &mut Tensor) -> Result<(
 pub fn unpack_rows(ctx: &Ctx, x: Tensor, perm: Tensor, o: &mut Tensor) -> Result<(), Error> {
     permute_rows(ctx, "gather.unpack_rows", "unpack_rows", x, perm, o)
 }
+
+/// Copies columns `offset..offset+width` of every row from `x` into `y`.
+pub fn slice(
+    ctx: &Ctx,
+    x: Tensor,
+    offset: u32,
+    width: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.slice";
+    let t = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => "::pie::bf16",
+        F16 => "::pie::f16",
+        F32 => "float",
+    });
+    nonzero(OP, "slice width", width)?;
+    if offset.checked_add(width).is_none_or(|end| end > x.width) {
+        return Err(refuse(
+            OP,
+            format!(
+                "slice {offset}..{} exceeds row width {}",
+                u64::from(offset) + u64::from(width),
+                x.width
+            ),
+        ));
+    }
+    ctx.fire(
+        OP,
+        Fire::at(kernel(FILE, &format!("::pie::layout::select<{t}>")))
+            .apply(route_rows(y.rows, width)),
+        &[
+            x.arg(),
+            y.arg(),
+            stated(OP, x.width)?.arg(),
+            stated(OP, offset)?.arg(),
+            stated(OP, width)?.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+/// Permutes up to 4 static trailing dimensions `dims` within each row by `perm`.
+pub fn transpose(
+    ctx: &Ctx,
+    x: Tensor,
+    dims: &[u32],
+    perm: &[u8],
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.transpose";
+    let t = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => "::pie::bf16",
+        F16 => "::pie::f16",
+        F32 => "float",
+    });
+    if dims.len() != perm.len() || dims.is_empty() || dims.len() > 4 {
+        return Err(refuse(
+            OP,
+            format!("unsupported transpose rank {} (expected 1..=4)", dims.len()),
+        ));
+    }
+    let rank = dims.len();
+    let mut in_strides = vec![1u32; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        in_strides[i] = in_strides[i + 1].saturating_mul(dims[i + 1]);
+    }
+    let mut out_dims = [1i32; 4];
+    let mut out_strides = [0i32; 4];
+    let pad = 4 - rank;
+    for (o, &p) in perm.iter().enumerate() {
+        let src_ax = usize::from(p);
+        out_dims[pad + o] = stated(OP, dims[src_ax])?;
+        out_strides[pad + o] = stated(OP, in_strides[src_ax])?;
+    }
+    ctx.fire(
+        OP,
+        Fire::at(kernel(FILE, &format!("::pie::layout::transpose_row<{t}>")))
+            .apply(route_rows(y.rows, y.width)),
+        &[
+            x.arg(),
+            y.arg(),
+            stated(OP, y.width)?.arg(),
+            out_dims[0].arg(),
+            out_dims[1].arg(),
+            out_dims[2].arg(),
+            out_dims[3].arg(),
+            out_strides[0].arg(),
+            out_strides[1].arg(),
+            out_strides[2].arg(),
+            out_strides[3].arg(),
+            ctx.stage(),
+        ],
+    )
+}

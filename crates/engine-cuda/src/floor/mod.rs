@@ -1024,7 +1024,37 @@ pub fn dispatch_binary(
         ];
         launch_1d(ctx, "floor_binary_op", u64::from(zr) * u64::from(zc), &mut params)
     }
-    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+    #[cfg(feature = "rocm")]
+    {
+        use poem_ir::BinaryOp as B;
+        let op_code: u32 = match op {
+            B::Add => 0,
+            B::Sub => 1,
+            B::Mul => 2,
+            B::Div => 3,
+            B::Mod => 4,
+            B::Max => 5,
+            B::Min => 6,
+            B::Pow => 7,
+            B::Gt => 8,
+            B::Ge => 9,
+            B::Eq => 10,
+            B::Ne => 11,
+            B::Lt => 12,
+            B::Le => 13,
+        };
+        let mut dst = z;
+        crate::kernels_cuda::elemwise::pointwise::floor_binary(
+            ctx,
+            x,
+            x_is_weight,
+            y,
+            y_is_weight,
+            &mut dst,
+            op_code,
+        )
+    }
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         let _ = (ctx, x, x_is_weight, y, y_is_weight, z, op);
         Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.binary" })
@@ -1057,7 +1087,7 @@ pub fn dispatch_cast(
     #[cfg(feature = "rocm")]
     {
         let mut dst = y;
-        crate::kernels_cuda::linear::cast::cast_any(ctx, x, &mut dst)
+        crate::kernels_cuda::elemwise::pointwise::floor_cast(ctx, x, &mut dst)
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
@@ -1111,7 +1141,32 @@ pub fn dispatch_unary(
         ];
         launch_1d(ctx, "floor_unary_op", u64::from(rows) * u64::from(cols), &mut params)
     }
-    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+    #[cfg(feature = "rocm")]
+    {
+        use poem_ir::UnaryOp as U;
+        let op_code: u32 = match op {
+            U::Exp => 0,
+            U::Log => 1,
+            U::Recip => 2,
+            U::Sin => 3,
+            U::Cos => 4,
+            U::Sqrt => 5,
+            U::Rsqrt => 6,
+            U::Tanh => 7,
+            U::Erf => 8,
+            U::Floor => 9,
+            U::Neg => 10,
+            U::Abs => 11,
+            U::Sign => 12,
+            U::Sigmoid => 13,
+            U::Silu => 14,
+            U::Gelu { tanh: false } => 15,
+            U::Gelu { tanh: true } => 16,
+        };
+        let mut dst = y;
+        crate::kernels_cuda::elemwise::pointwise::floor_unary(ctx, x, &mut dst, op_code)
+    }
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         let _ = (ctx, x, y, op);
         Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.unary" })
@@ -1168,7 +1223,21 @@ pub fn dispatch_select(
         ];
         launch_1d(ctx, "floor_select_op", u64::from(yr) * u64::from(yc), &mut params)
     }
-    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+    #[cfg(feature = "rocm")]
+    {
+        let mut dst = y;
+        crate::kernels_cuda::elemwise::pointwise::floor_select(
+            ctx,
+            cond,
+            c_is_weight,
+            a,
+            a_is_weight,
+            b,
+            b_is_weight,
+            &mut dst,
+        )
+    }
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         let _ = (ctx, cond, c_is_weight, a, a_is_weight, b, b_is_weight, y);
         Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.select" })
@@ -1271,7 +1340,12 @@ pub fn dispatch_peer(
         ];
         launch_1d(ctx, "floor_peer_op", u64::from(rows) * u64::from(yc), &mut params)
     }
-    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+    #[cfg(feature = "rocm")]
+    {
+        let mut dst = y;
+        crate::kernels_cuda::elemwise::pointwise::floor_peer(ctx, x, at, &mut dst)
+    }
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         let _ = (ctx, x, at, y);
         Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.peer" })
@@ -1317,7 +1391,29 @@ pub fn dispatch_reduce(
         ];
         launch_1d(ctx, "floor_reduce_op", u64::from(rows) * u64::from(yc), &mut params)
     }
-    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+    #[cfg(feature = "rocm")]
+    {
+        let (axis_kind, axis_param): (u32, u32) = match axis {
+            poem_ir::ReduceAxis::Row => (0, 0),
+            poem_ir::ReduceAxis::Head(d) => (1, d),
+            poem_ir::ReduceAxis::Stride(s) => (2, s),
+        };
+        let op_code: u32 = match op {
+            poem_ir::ReduceOp::Sum => 0,
+            poem_ir::ReduceOp::Max => 1,
+            poem_ir::ReduceOp::Min => 2,
+        };
+        let mut dst = y;
+        crate::kernels_cuda::elemwise::pointwise::floor_reduce(
+            ctx,
+            x,
+            &mut dst,
+            axis_kind,
+            axis_param,
+            op_code,
+        )
+    }
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         let _ = (ctx, x, y, op, axis);
         Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.reduce" })
@@ -1624,5 +1720,254 @@ mod tests {
         })();
         let _fp = crate::sizing::end();
         res.expect("ROCm floor fill/iota must dispatch through pointwise.hip");
+    }
+
+    /// Canonical list of Layer-0 elemwise/gather floor operations that BOTH CUDA
+    /// and ROCm must bind without returning `Error::Unsupported`.
+    const CANONICAL_FLOOR_OPS: &[&str] = &[
+        "elemwise.binary",
+        "elemwise.cast",
+        "elemwise.fill",
+        "elemwise.gelu",
+        "elemwise.iota",
+        "elemwise.peer",
+        "elemwise.reduce",
+        "elemwise.select",
+        "elemwise.unary",
+        "gather.slice",
+        "gather.transpose",
+    ];
+
+    /// Probe-level parity diff test (Addendum 3 items I & J): exercises EVERY
+    /// Layer-0 elemwise/gather floor op on the active backend (`cuda` or `rocm`)
+    /// under `sizing::begin()/end()`, collects the exact supported op set, and
+    /// asserts zero diff against `CANONICAL_FLOOR_OPS` (plus verifies all
+    /// referenced ROCm HIP kernel symbols exist in `pointwise.hip` / `rows.hip`).
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[test]
+    fn floor_op_set_matches_canonical_cuda_rocm_parity() {
+        #[cfg(feature = "rocm")]
+        {
+            let pw_src = include_str!("../../../../kernels/rocm/elemwise/pointwise.hip");
+            for sym in [
+                "void fill(",
+                "void iota(",
+                "void floor_binary_op(",
+                "void floor_cast_op(",
+                "void floor_unary_op(",
+                "void floor_select_op(",
+                "void floor_peer_op(",
+                "void floor_reduce_op(",
+                "kActGelu",
+            ] {
+                assert!(
+                    pw_src.contains(sym),
+                    "kernels/rocm/elemwise/pointwise.hip missing `{sym}`"
+                );
+            }
+            let rows_src = include_str!("../../../../kernels/rocm/gather/rows.hip");
+            for sym in ["void select(", "void transpose_row("] {
+                assert!(
+                    rows_src.contains(sym),
+                    "kernels/rocm/gather/rows.hip missing `{sym}`"
+                );
+            }
+        }
+
+        // On CUDA probe/device runs without an active GPU, skip device-side
+        // floor module launch; on ROCm probe or CUDA-with-GPU, exercise every
+        // dispatcher under `sizing::begin()/end()`.
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        if !crate::device::present() {
+            return;
+        }
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        let _dev = crate::device::Context::bind(0, None).expect("bind cuda device 0");
+
+        let dtypes = [
+            dtype::Dtype::F32,
+            dtype::Dtype::Bf16,
+            dtype::Dtype::F16,
+            dtype::Dtype::I32,
+            dtype::Dtype::U32,
+            dtype::Dtype::I64,
+        ];
+        let is_supported = |r: Result<(), crate::kernels_cuda::Error>| -> bool {
+            !matches!(r, Err(crate::kernels_cuda::Error::Unsupported { .. }))
+        };
+
+        let mut supported = std::collections::BTreeSet::<&'static str>::new();
+        crate::sizing::begin();
+        // SAFETY: sizing dry-walk (`sizing::active()`) only validates op/dtype
+        // dispatch and resolves kernel symbols without launching on a stream.
+        let ctx = unsafe { crate::kernels_cuda::jit::Ctx::on(core::ptr::null_mut()) };
+
+        let all_binary = [
+            poem_ir::BinaryOp::Add,
+            poem_ir::BinaryOp::Sub,
+            poem_ir::BinaryOp::Mul,
+            poem_ir::BinaryOp::Div,
+            poem_ir::BinaryOp::Mod,
+            poem_ir::BinaryOp::Max,
+            poem_ir::BinaryOp::Min,
+            poem_ir::BinaryOp::Pow,
+            poem_ir::BinaryOp::Gt,
+            poem_ir::BinaryOp::Ge,
+            poem_ir::BinaryOp::Eq,
+            poem_ir::BinaryOp::Ne,
+            poem_ir::BinaryOp::Lt,
+            poem_ir::BinaryOp::Le,
+        ];
+        if dtypes.iter().all(|&dt| {
+            let t = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+            all_binary
+                .iter()
+                .all(|&op| is_supported(dispatch_binary(&ctx, t, false, t, false, t, op)))
+        }) {
+            supported.insert("elemwise.binary");
+        }
+
+        if dtypes.iter().all(|&dt| {
+            let src = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+            let dst = crate::kernels_cuda::Tensor::new(0x2000, 4, 16, dtype::Dtype::F32);
+            is_supported(dispatch_cast(&ctx, src, dst))
+        }) {
+            supported.insert("elemwise.cast");
+        }
+
+        if dtypes.iter().all(|&dt| {
+            let t = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+            is_supported(dispatch_fill(&ctx, t, 1.0))
+        }) {
+            supported.insert("elemwise.fill");
+        }
+
+        if [dtype::Dtype::Bf16, dtype::Dtype::F16, dtype::Dtype::F32]
+            .iter()
+            .all(|&dt| {
+                let x = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+                let mut y = crate::kernels_cuda::Tensor::new(0x2000, 4, 16, dt);
+                is_supported(crate::kernels_cuda::elemwise::pointwise::gelu(&ctx, x, &mut y))
+            })
+        {
+            supported.insert("elemwise.gelu");
+        }
+
+        if dtypes.iter().all(|&dt| {
+            let t = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+            is_supported(dispatch_iota(&ctx, t))
+        }) {
+            supported.insert("elemwise.iota");
+        }
+
+        if dtypes.iter().all(|&dt| {
+            let x = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+            let at = crate::kernels_cuda::Tensor::new(0x2000, 4, 8, dtype::Dtype::I32);
+            let y = crate::kernels_cuda::Tensor::new(0x3000, 4, 8, dt);
+            is_supported(dispatch_peer(&ctx, x, at, y))
+        }) {
+            supported.insert("elemwise.peer");
+        }
+
+        let all_reduce_ops = [
+            poem_ir::ReduceOp::Sum,
+            poem_ir::ReduceOp::Max,
+            poem_ir::ReduceOp::Min,
+        ];
+        let all_reduce_axes = [
+            (poem_ir::ReduceAxis::Row, 1u32),
+            (poem_ir::ReduceAxis::Head(4), 4u32),
+            (poem_ir::ReduceAxis::Stride(4), 4u32),
+        ];
+        if dtypes.iter().all(|&dt| {
+            let x = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+            all_reduce_ops.iter().all(|&op| {
+                all_reduce_axes.iter().all(|&(axis, y_cols)| {
+                    let y = crate::kernels_cuda::Tensor::new(0x2000, 4, y_cols, dt);
+                    is_supported(dispatch_reduce(&ctx, x, y, op, axis))
+                })
+            })
+        }) {
+            supported.insert("elemwise.reduce");
+        }
+
+        if dtypes.iter().all(|&dt| {
+            let c = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dtype::Dtype::I32);
+            let a = crate::kernels_cuda::Tensor::new(0x2000, 4, 16, dt);
+            let b = crate::kernels_cuda::Tensor::new(0x3000, 4, 16, dt);
+            let y = crate::kernels_cuda::Tensor::new(0x4000, 4, 16, dt);
+            is_supported(dispatch_select(&ctx, c, false, a, false, b, false, y))
+        }) {
+            supported.insert("elemwise.select");
+        }
+
+        let all_unary = [
+            poem_ir::UnaryOp::Exp,
+            poem_ir::UnaryOp::Log,
+            poem_ir::UnaryOp::Recip,
+            poem_ir::UnaryOp::Sin,
+            poem_ir::UnaryOp::Cos,
+            poem_ir::UnaryOp::Sqrt,
+            poem_ir::UnaryOp::Rsqrt,
+            poem_ir::UnaryOp::Tanh,
+            poem_ir::UnaryOp::Erf,
+            poem_ir::UnaryOp::Floor,
+            poem_ir::UnaryOp::Neg,
+            poem_ir::UnaryOp::Abs,
+            poem_ir::UnaryOp::Sign,
+            poem_ir::UnaryOp::Sigmoid,
+            poem_ir::UnaryOp::Silu,
+            poem_ir::UnaryOp::Gelu { tanh: false },
+            poem_ir::UnaryOp::Gelu { tanh: true },
+        ];
+        if dtypes.iter().all(|&dt| {
+            let x = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+            let y = crate::kernels_cuda::Tensor::new(0x2000, 4, 16, dt);
+            all_unary
+                .iter()
+                .all(|&op| is_supported(dispatch_unary(&ctx, x, y, op)))
+        }) {
+            supported.insert("elemwise.unary");
+        }
+
+        if [dtype::Dtype::Bf16, dtype::Dtype::F16, dtype::Dtype::F32]
+            .iter()
+            .all(|&dt| {
+                let x = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+                let mut y = crate::kernels_cuda::Tensor::new(0x2000, 4, 8, dt);
+                is_supported(crate::kernels_cuda::gather::slice(&ctx, x, 4, 8, &mut y))
+            })
+        {
+            supported.insert("gather.slice");
+        }
+
+        if [dtype::Dtype::Bf16, dtype::Dtype::F16, dtype::Dtype::F32]
+            .iter()
+            .all(|&dt| {
+                let x = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
+                let mut y = crate::kernels_cuda::Tensor::new(0x2000, 4, 16, dt);
+                is_supported(crate::kernels_cuda::gather::transpose(
+                    &ctx,
+                    x,
+                    &[4, 4],
+                    &[1, 0],
+                    &mut y,
+                ))
+            })
+        {
+            supported.insert("gather.transpose");
+        }
+
+        let _fp = crate::sizing::end();
+
+        let expected: std::collections::BTreeSet<&'static str> =
+            CANONICAL_FLOOR_OPS.iter().copied().collect();
+        let missing: Vec<&str> = expected.difference(&supported).copied().collect();
+        let extra: Vec<&str> = supported.difference(&expected).copied().collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "Layer-0 floor op set drift on `{}`: missing={missing:?}, extra={extra:?}",
+            crate::KERNEL_TARGET
+        );
     }
 }

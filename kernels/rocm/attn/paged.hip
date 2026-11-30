@@ -284,7 +284,7 @@ __host__ __device__ constexpr int decode_fold_heads(int G, int D, int waves) {
 // D/16 MFMAs instead of G·D/8 FMAs a lane. The weights round to bf16 for the
 // product, as a prefill's do.
 template <int D, int G, bool HND, int WAVES, bool QL, bool PVM, bool FP8, bool MASK>
-__global__ __launch_bounds__(64 * WAVES) void paged_decode_mfma(const Paged p, const DecodeMask dm) {
+__device__ __forceinline__ void paged_decode_mfma_body(const Paged& p, const DecodeMask& dm) {
     using KV = Kv<FP8>;
     constexpr int SUB = 16, KT = SUB / 16, KP = D / 32;
     // Elements a value read takes: sixteen e4m3 codes (16 bytes) where the
@@ -581,6 +581,11 @@ __global__ __launch_bounds__(64 * WAVES) void paged_decode_mfma(const Paged p, c
             if (j == 0 && p.lse != nullptr) p.lse[row + kv_head * G + h] = sum > 0.f ? big + log2f(sum) : neg_inf();
         }
     }
+}
+
+template <int D, int G, bool HND, int WAVES, bool QL, bool PVM, bool FP8, bool MASK>
+__global__ __launch_bounds__(64 * WAVES) void paged_decode_mfma(const Paged p, const DecodeMask dm) {
+    paged_decode_mfma_body<D, G, HND, WAVES, QL, PVM, FP8, MASK>(p, dm);
 }
 
 // --------------------------------------------------------------- prefill --
@@ -1196,7 +1201,7 @@ __global__ __launch_bounds__(512) void paged_prefill_masked(const Paged p, const
 // lane owning D/64 columns, and fold through LDS. The window, when staged,
 // caps the rows and offsets them.
 template <int D>
-__global__ __launch_bounds__(256) void merge_partials(const float* __restrict__ parts, const float* __restrict__ part_lse,
+__device__ __forceinline__ void merge_partials_body(const float* __restrict__ parts, const float* __restrict__ part_lse,
                                const i32* __restrict__ indptr, bf16* __restrict__ o,
                                float* __restrict__ lse, int max_rows, const u32* __restrict__ rows_ptr,
                                int heads, const u32* __restrict__ win) {
@@ -1252,6 +1257,14 @@ __global__ __launch_bounds__(256) void merge_partials(const float* __restrict__ 
         o[(out_row * heads + head) * D + j] = from_f32<bf16>(sum > 0.f ? total / sum : 0.f);
     }
     if (threadIdx.x == 0 && lse != nullptr) lse[out_row * heads + head] = sum > 0.f ? big + log2f(sum) : neg_inf();
+}
+
+template <int D>
+__global__ __launch_bounds__(256) void merge_partials(const float* __restrict__ parts, const float* __restrict__ part_lse,
+                               const i32* __restrict__ indptr, bf16* __restrict__ o,
+                               float* __restrict__ lse, int max_rows, const u32* __restrict__ rows_ptr,
+                               int heads, const u32* __restrict__ win) {
+    merge_partials_body<D>(parts, part_lse, indptr, o, lse, max_rows, rows_ptr, heads, win);
 }
 
 }  // namespace pie::attn

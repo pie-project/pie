@@ -396,39 +396,50 @@ impl Run<'_> {
                             .applied_masks(*mask)
                             .or_else(|| (!*causal).then(|| self.maybe_mask_bits()).flatten())
                             .map_or(0, |t| t.ptr);
-                        let call = poem_ir::BoundCall {
-                            symbol: "attn.paged".to_owned(),
-                            alt: 0,
-                            ins: vec![Some(*q), Some(*cache), None].into(),
-                            outs: vec![Some(*o)].into(),
-                            attrs: vec![
-                                poem_ir::BoundAttr::U32(*head_dim),
-                                poem_ir::BoundAttr::U32(q_heads),
-                                poem_ir::BoundAttr::U32(*kv_heads),
-                                poem_ir::BoundAttr::U32(window.unwrap_or(0)),
-                                poem_ir::BoundAttr::Bool(*causal),
-                                poem_ir::BoundAttr::F32(*sm_scale),
-                                poem_ir::BoundAttr::F32(0.0),
-                                poem_ir::BoundAttr::U32(max_lanes),
-                                poem_ir::BoundAttr::U32(k_stride),
-                                poem_ir::BoundAttr::U32(v_stride),
-                            ]
-                            .into(),
-                        };
-                        match packs.try_dispatch_attn_paged(
-                            self,
-                            &call,
-                            *cache,
-                            live_rows,
-                            mask_bits_ptr,
-                        ) {
-                            Ok(true) => return Ok(()),
-                            Ok(false) => {}
-                            Err(e) => {
-                                return Err(crate::kernels_cuda::Error::Backend {
-                                    op: "attn.paged",
-                                    detail: format!("{e}"),
-                                });
+                        let is_decode = self.is_decode_plan(*plan);
+                        let hnd_layout = pool.layout != 0;
+                        let mask_ready = mask_bits_ptr == 0
+                            || (self.mask_indptr().is_some()
+                                && (!is_decode || self.mask_origin().is_some()));
+                        let has_mask = mask_bits_ptr != 0 && mask_ready;
+                        if mask_ready {
+                            let call = poem_ir::BoundCall {
+                                symbol: "attn.paged".to_owned(),
+                                alt: 0,
+                                ins: vec![Some(*q), Some(*cache), None].into(),
+                                outs: vec![Some(*o)].into(),
+                                attrs: vec![
+                                    poem_ir::BoundAttr::U32(*head_dim),
+                                    poem_ir::BoundAttr::U32(q_heads),
+                                    poem_ir::BoundAttr::U32(*kv_heads),
+                                    poem_ir::BoundAttr::U32(window.unwrap_or(0)),
+                                    poem_ir::BoundAttr::Bool(*causal),
+                                    poem_ir::BoundAttr::F32(*sm_scale),
+                                    poem_ir::BoundAttr::F32(0.0),
+                                    poem_ir::BoundAttr::U32(max_lanes),
+                                    poem_ir::BoundAttr::U32(k_stride),
+                                    poem_ir::BoundAttr::U32(v_stride),
+                                    poem_ir::BoundAttr::Bool(is_decode),
+                                    poem_ir::BoundAttr::Bool(hnd_layout),
+                                    poem_ir::BoundAttr::Bool(has_mask),
+                                ]
+                                .into(),
+                            };
+                            match packs.try_dispatch_attn_paged(
+                                self,
+                                &call,
+                                *cache,
+                                live_rows,
+                                mask_bits_ptr,
+                            ) {
+                                Ok(true) => return Ok(()),
+                                Ok(false) => {}
+                                Err(e) => {
+                                    return Err(crate::kernels_cuda::Error::Backend {
+                                        op: "attn.paged",
+                                        detail: format!("{e}"),
+                                    });
+                                }
                             }
                         }
                     }

@@ -811,14 +811,22 @@ mod tests {
                     });
                     match target {
                         "cuda" | "rocm" => {
+                            let base_entry = pass
+                                .entry
+                                .split('<')
+                                .next()
+                                .unwrap_or(&pass.entry)
+                                .rsplit("::")
+                                .next()
+                                .unwrap_or(&pass.entry);
                             assert!(
-                                src.contains(&pass.entry),
-                                "[{target}] `{}` entry `{}` missing from `{full}`",
+                                src.contains(&pass.entry) || src.contains(base_entry),
+                                "[{target}] `{}` entry `{}` (base `{base_entry}`) missing from `{full}`",
                                 spec.symbol,
                                 pass.entry
                             );
                             if let Some(param_cnt) =
-                                abi_check::cuda_or_hip_param_count(src, &pass.entry)
+                                abi_check::cuda_or_hip_param_count(src, base_entry)
                             {
                                 assert_eq!(
                                     pass.args.len(),
