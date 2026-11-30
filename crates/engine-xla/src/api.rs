@@ -141,6 +141,10 @@ pub struct Xla {
     /// Never Unrecorded: every serving fire runs a program, built if need
     /// be.
     live: engine::live::Live,
+    /// Shard coordinates and optional host-bridged `comm` configured via
+    /// `Engine::configure_shard`.
+    shard_coord: Option<engine::wire::ShardCoord>,
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
 }
 
 /// What a step's readouts are made from once it settles.
@@ -175,7 +179,14 @@ impl Xla {
             pending: None,
             latches: Vec::new(),
             live: engine::live::Live::armed(),
+            shard_coord: None,
+            host_comm: None,
         }
+    }
+
+    #[must_use]
+    pub fn shard_coord(&self) -> Option<engine::wire::ShardCoord> {
+        self.shard_coord
     }
 
     #[must_use]
@@ -534,6 +545,22 @@ impl Engine for Xla {
         !self.boot.measure
     }
 
+    fn configure_shard(
+        &mut self,
+        coord: engine::wire::ShardCoord,
+        comm_cfg: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> EngineResult<()> {
+        let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
+        let hc = (!bridge.is_empty()).then(|| std::sync::Arc::new(bridge));
+        self.shard_coord = Some(coord);
+        self.host_comm = hc.clone();
+        if let Some(shell) = self.shell.as_mut() {
+            shell.set_shard_config(coord.tp_rank, coord.tp_size.max(1), hc);
+        }
+        Ok(())
+    }
+
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {
         if self.shell.is_some() {
             return Err(Error::Load(
@@ -753,6 +780,9 @@ impl Engine for Xla {
         shell.device().report_to(self.live.clone());
         self.programs.report_to(self.live.clone());
         shell.state_limits(caps.limits);
+        if let Some(coord) = self.shard_coord {
+            shell.set_shard_config(coord.tp_rank, coord.tp_size.max(1), self.host_comm.clone());
+        }
         self.shell = Some(shell);
         self.caps = Some(caps.clone());
         Ok(Loaded {

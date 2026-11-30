@@ -426,6 +426,11 @@ pub struct Shell {
     /// program which of them its trailing outputs hold.
     probes: Vec<ValueId>,
     probed: std::collections::HashMap<[u8; 32], Vec<ValueId>>,
+    /// Shard rank & TP world size (`1` on single-device loads) and optional
+    /// host-bridged `comm::HostBridge` configured via `Engine::configure_shard`.
+    shard_rank: u32,
+    shard_world: u32,
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
     /// The width cached programs load behind serving at (`load_behind`).
     load_width: LoadWidth,
     /// The scope this load's traced fires' records lie in (`trace_scope`),
@@ -1344,6 +1349,9 @@ impl Shell {
             token_feeds: Vec::new(),
             probes: Vec::new(),
             probed: std::collections::HashMap::new(),
+            shard_rank: 0,
+            shard_world: 1,
+            host_comm: None,
             trace_scope: None,
             steps: None,
             load_width,
@@ -2423,6 +2431,19 @@ impl Shell {
     /// states laid.
     pub fn state_limits(&mut self, limits: engine::FireLimits) {
         self.stated_limits = Some(limits);
+    }
+
+    /// Configures shard rank, TP world size, and optional host-bridged `comm`
+    /// for StableHLO collective emission and cross-slice PP boundaries.
+    pub fn set_shard_config(
+        &mut self,
+        rank: u32,
+        world: u32,
+        host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    ) {
+        self.shard_rank = rank;
+        self.shard_world = world.max(1);
+        self.host_comm = host_comm;
     }
 
     /// The decode lanes beside `prompt_lanes` prompt lanes (their rung, the
@@ -4606,7 +4627,8 @@ impl Shell {
                 &place,
             )
             .with_readout_rowed(&self.readout_rowed)
-            .with_streamed(self.fire_streamed.clone());
+            .with_streamed(self.fire_streamed.clone())
+            .with_shard(self.shard_rank, self.shard_world, self.host_comm.is_some());
             for &node in &self.readout_slice.0 {
                 poem_exec::dispatch::Dispatch::exec(&mut run, &self.trace.nodes[node]).map_err(
                     |e| Fault::Program {
@@ -4873,7 +4895,8 @@ impl Shell {
             .with_readout_rowed(&self.readout_rowed)
             .with_probes(self.probes.clone())
             .with_head_norms(Self::head_norms(&self.trace))
-            .with_streamed(self.fire_streamed.clone());
+            .with_streamed(self.fire_streamed.clone())
+            .with_shard(self.shard_rank, self.shard_world, self.host_comm.is_some());
             walk(
                 &self.trace,
                 &self.compiled,

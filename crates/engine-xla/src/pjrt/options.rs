@@ -39,10 +39,15 @@ pub struct CompileOptionsProto {
 /// append and attention case, 250 us a prompt).
 pub const TPU_FLAGS: [(&str, bool); 1] = [("xla_tpu_prefer_conditional_same_overlay", true)];
 
-/// One replica, one partition, placed by the client: every executable this
-/// engine builds runs on a single device; on a TPU, under [`TPU_FLAGS`].
+/// Builds `CompileOptionsProto` bytes for `num_replicas` x `num_partitions`
+/// (enabling SPMD partitioning when requested or when `num_partitions > 1`).
 #[must_use]
-pub fn single_device(tpu: bool) -> Vec<u8> {
+pub fn multi_device(
+    tpu: bool,
+    num_replicas: i64,
+    num_partitions: i64,
+    use_spmd: bool,
+) -> Vec<u8> {
     let env_option_overrides = if tpu {
         TPU_FLAGS
             .iter()
@@ -51,14 +56,46 @@ pub fn single_device(tpu: bool) -> Vec<u8> {
     } else {
         std::collections::HashMap::new()
     };
+    let replicas = num_replicas.max(1);
+    let partitions = num_partitions.max(1);
     CompileOptionsProto {
         env_option_overrides,
         executable_build_options: Some(ExecutableBuildOptionsProto {
             device_ordinal: -1,
-            num_replicas: 1,
-            num_partitions: 1,
-            use_spmd_partitioning: false,
+            num_replicas: replicas,
+            num_partitions: partitions,
+            use_spmd_partitioning: use_spmd || partitions > 1,
         }),
     }
     .encode_to_vec()
+}
+
+/// One replica, one partition, placed by the client: every executable this
+/// engine builds runs on a single device; on a TPU, under [`TPU_FLAGS`].
+#[must_use]
+pub fn single_device(tpu: bool) -> Vec<u8> {
+    multi_device(tpu, 1, 1, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_device_compile_options_roundtrip_proto() {
+        let bytes = multi_device(true, 4, 2, true);
+        let decoded = CompileOptionsProto::decode(bytes.as_slice()).expect("decode proto");
+        let build = decoded.executable_build_options.expect("build options");
+        assert_eq!(build.device_ordinal, -1);
+        assert_eq!(build.num_replicas, 4);
+        assert_eq!(build.num_partitions, 2);
+        assert!(build.use_spmd_partitioning);
+        assert_eq!(
+            decoded
+                .env_option_overrides
+                .get("xla_tpu_prefer_conditional_same_overlay")
+                .map(|v| v.bool_field),
+            Some(true)
+        );
+    }
 }

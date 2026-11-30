@@ -1792,6 +1792,7 @@ version = "0.6.0"
 dependencies = [
  "blake3",
  "checkpoint",
+ "comm",
  "engine",
  "engine-cpu",
  "eta-compiler",
@@ -1984,6 +1985,7 @@ version = "0.6.0"
 dependencies = [
  "blake3",
  "checkpoint",
+ "comm",
  "engine",
  "eta-compiler",
  "eta-exec",

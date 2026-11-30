@@ -21,6 +21,7 @@ prost = { version = "0.14", default-features = false, features = ["derive", "std
 
 toml = "1.1"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+comm = { path = "../comm" }
 engine = { path = "../engine" }
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }

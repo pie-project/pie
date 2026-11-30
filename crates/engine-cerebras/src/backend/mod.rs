@@ -73,6 +73,10 @@ pub struct CerebrasEngine {
     ring: Option<ring::Ring>,
     /// Instances bound and not yet on the ring, as of their binding ([`fire::COMING`]).
     coming: std::collections::HashMap<InstanceId, std::time::Instant>,
+    /// Shard coordinates and optional host-bridged `comm` for heterogeneous PP
+    /// boundary streaming configured via `Engine::configure_shard`.
+    shard_coord: Option<engine::wire::ShardCoord>,
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
 }
 
 impl CerebrasEngine {
@@ -105,7 +109,14 @@ impl CerebrasEngine {
             stream: None,
             wafer_pages: None,
             ring: None,
+            shard_coord: None,
+            host_comm: None,
         }
+    }
+
+    #[must_use]
+    pub fn shard_coord(&self) -> Option<engine::wire::ShardCoord> {
+        self.shard_coord
     }
 
     /// The system the program runs on: the configured CS system, else the simulator.
@@ -205,6 +216,18 @@ impl Engine for CerebrasEngine {
 
     fn disk_kv_tier(&self) -> bool {
         false
+    }
+
+    fn configure_shard(
+        &mut self,
+        coord: engine::wire::ShardCoord,
+        comm_cfg: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> EngineResult<()> {
+        let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
+        self.shard_coord = Some(coord);
+        self.host_comm = (!bridge.is_empty()).then(|| std::sync::Arc::new(bridge));
+        Ok(())
     }
 
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {

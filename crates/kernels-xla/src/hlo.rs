@@ -2497,6 +2497,177 @@ impl Func {
         let s = self.broadcast(s, &dims, &keep)?;
         self.div(e, s)
     }
+
+    /// Formats a 2D StableHLO `dense<[[...]]>` `i64` matrix attribute for
+    /// `replica_groups` or `source_target_pairs`.
+    fn format_i64_matrix(rows: &[&[i64]]) -> String {
+        let nrows = rows.len();
+        let ncols = rows.first().map_or(0, |r| r.len());
+        let mut s = String::from("dense<[");
+        for (ri, row) in rows.iter().enumerate() {
+            if ri > 0 {
+                s.push_str(", ");
+            }
+            s.push('[');
+            for (ci, &v) in row.iter().enumerate() {
+                if ci > 0 {
+                    s.push_str(", ");
+                }
+                let _ = write!(s, "{v}");
+            }
+            s.push(']');
+        }
+        let _ = write!(s, "]> : tensor<{nrows}x{ncols}xi64>");
+        s
+    }
+
+    /// Emits `"stablehlo.all_reduce"` over `replica_groups` with reduction `fold`.
+    pub fn all_reduce(
+        &mut self,
+        x: Val,
+        replica_groups: &[&[i64]],
+        channel_id: Option<i64>,
+        fold: Fold,
+    ) -> Built<Val> {
+        let ty = self.ty(x).clone();
+        let s = Ty::scalar(ty.elem);
+        let groups = Self::format_i64_matrix(replica_groups);
+        let attrs = match channel_id {
+            Some(ch) => format!(
+                "channel_handle = #stablehlo.channel_handle<handle = {ch}, type = 1>, \
+                 replica_groups = {groups}, use_global_device_ids"
+            ),
+            None => format!("replica_groups = {groups}"),
+        };
+        let out = self.op_region(
+            "all_reduce",
+            &[x],
+            &[s.clone(), s],
+            |f, b| Ok(vec![f.fold_op(fold, b[0], b[1])?]),
+            &attrs,
+            vec![ty],
+        )?;
+        Ok(out[0])
+    }
+
+    /// Emits `"stablehlo.all_gather"` gathering along `all_gather_dim`.
+    pub fn all_gather(
+        &mut self,
+        x: Val,
+        all_gather_dim: i64,
+        replica_groups: &[&[i64]],
+        channel_id: Option<i64>,
+    ) -> Built<Val> {
+        let ty = self.ty(x).clone();
+        let Ok(dim_idx) = usize::try_from(all_gather_dim) else {
+            return malformed("all_gather", format!("negative all_gather_dim {all_gather_dim}"));
+        };
+        let group_width = replica_groups.first().map_or(1, |g| g.len()) as i64;
+        if dim_idx >= ty.dims.len() || group_width <= 0 {
+            return malformed(
+                "all_gather",
+                format!(
+                    "all_gather_dim {all_gather_dim} out of bounds for rank {}",
+                    ty.dims.len()
+                ),
+            );
+        }
+        let mut out_dims = ty.dims.clone();
+        out_dims[dim_idx] *= group_width;
+        let groups = Self::format_i64_matrix(replica_groups);
+        let attrs = match channel_id {
+            Some(ch) => format!(
+                "all_gather_dim = {all_gather_dim} : i64, \
+                 channel_handle = #stablehlo.channel_handle<handle = {ch}, type = 1>, \
+                 replica_groups = {groups}, use_global_device_ids"
+            ),
+            None => format!(
+                "all_gather_dim = {all_gather_dim} : i64, replica_groups = {groups}"
+            ),
+        };
+        Ok(self.op("all_gather", &[x], &attrs, Ty::new(ty.elem, &out_dims)))
+    }
+
+    /// Emits `"stablehlo.reduce_scatter"` reducing with `fold` and scattering
+    /// along `scatter_dimension`.
+    pub fn reduce_scatter(
+        &mut self,
+        x: Val,
+        scatter_dimension: i64,
+        replica_groups: &[&[i64]],
+        channel_id: Option<i64>,
+        fold: Fold,
+    ) -> Built<Val> {
+        let ty = self.ty(x).clone();
+        let Ok(dim_idx) = usize::try_from(scatter_dimension) else {
+            return malformed(
+                "reduce_scatter",
+                format!("negative scatter_dimension {scatter_dimension}"),
+            );
+        };
+        let group_width = replica_groups.first().map_or(1, |g| g.len()) as i64;
+        if dim_idx >= ty.dims.len()
+            || group_width <= 0
+            || ty.dims[dim_idx] % group_width != 0
+        {
+            return malformed(
+                "reduce_scatter",
+                format!(
+                    "reduce_scatter dim {scatter_dimension} (size {:?}) not divisible by group {group_width}",
+                    ty.dims.get(dim_idx)
+                ),
+            );
+        }
+        let mut out_dims = ty.dims.clone();
+        out_dims[dim_idx] /= group_width;
+        let s = Ty::scalar(ty.elem);
+        let groups = Self::format_i64_matrix(replica_groups);
+        let attrs = match channel_id {
+            Some(ch) => format!(
+                "channel_handle = #stablehlo.channel_handle<handle = {ch}, type = 1>, \
+                 replica_groups = {groups}, scatter_dimension = {scatter_dimension} : i64, \
+                 use_global_device_ids"
+            ),
+            None => format!(
+                "replica_groups = {groups}, scatter_dimension = {scatter_dimension} : i64"
+            ),
+        };
+        let out = self.op_region(
+            "reduce_scatter",
+            &[x],
+            &[s.clone(), s],
+            |f, b| Ok(vec![f.fold_op(fold, b[0], b[1])?]),
+            &attrs,
+            vec![Ty::new(ty.elem, &out_dims)],
+        )?;
+        Ok(out[0])
+    }
+
+    /// Emits `"stablehlo.collective_permute"` for SPMD ring/pipeline P2P transfers.
+    pub fn collective_permute(
+        &mut self,
+        x: Val,
+        source_target_pairs: &[(i64, i64)],
+        channel_id: Option<i64>,
+    ) -> Built<Val> {
+        let ty = self.ty(x).clone();
+        let pair_vecs: Vec<[i64; 2]> = source_target_pairs.iter().map(|&(s, t)| [s, t]).collect();
+        let pair_slices: Vec<&[i64]> = pair_vecs.iter().map(|p| p.as_slice()).collect();
+        let pairs = Self::format_i64_matrix(&pair_slices);
+        let attrs = match channel_id {
+            Some(ch) => format!(
+                "channel_handle = #stablehlo.channel_handle<handle = {ch}, type = 1>, \
+                 source_target_pairs = {pairs}"
+            ),
+            None => format!("source_target_pairs = {pairs}"),
+        };
+        Ok(self.op("collective_permute", &[x], &attrs, ty))
+    }
+
+    /// Emits `"stablehlo.replica_id"() : () -> tensor<ui32>`.
+    pub fn replica_id(&mut self) -> Val {
+        self.op("replica_id", &[], "", Ty::scalar(Elem::U32))
+    }
 }
 
 const fn int_min(elem: Elem) -> i64 {
