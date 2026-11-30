@@ -11,12 +11,18 @@ pub(super) struct Deployment {
     /// The widest bucket a step of decoding lanes alone composes at: its
     /// lanes' rows padded.
     pub(super) decode_top: u32,
+    /// The widest octave bucket a scored decode step pads up to.
+    pub(super) decode_top_scored: u32,
     pub(super) patch_points: Vec<u32>,
     pub(super) decoders: Vec<usize>,
     pub(super) prefilling: Vec<usize>,
     /// The classes keyed only for a speculative decoder's fires (plain but
     /// for reading the drafts): armed alone, never beside another class.
     pub(super) drafting: Vec<usize>,
+    /// The scored classes (plain but for capturing scores): armed only at
+    /// `scored_buckets` (the power-of-two octaves + top), matching Metal.
+    pub(super) scored: poem_ir::ClassSet,
+    pub(super) scored_buckets: Vec<u32>,
     /// The classes past the plain tiers a served program fires (a switch):
     /// keyed by the bucket alone, beside any class.
     pub(super) switched: Vec<usize>,
@@ -57,11 +63,21 @@ pub(super) fn unfireable_line(
 }
 
 pub(super) fn decode_keys(deployment: &Deployment, bucket: u32, into: &mut Targets) {
-    if bucket > deployment.decode_top {
+    if bucket > deployment.decode_top.max(deployment.decode_top_scored) {
         return;
     }
     let lanes = bucket.min(deployment.ceiling);
     for class in deployment.decoders.iter().copied() {
+        if deployment.scored.contains(class) {
+            if bucket > deployment.decode_top_scored
+                || (!deployment.scored_buckets.is_empty()
+                    && !deployment.scored_buckets.contains(&bucket))
+            {
+                continue;
+            }
+        } else if bucket > deployment.decode_top {
+            continue;
+        }
         into.targets
             .push((bucket, BodySynth::Decode { lanes, class }));
     }
@@ -69,6 +85,12 @@ pub(super) fn decode_keys(deployment: &Deployment, bucket: u32, into: &mut Targe
 
 pub(super) fn prefill_keys(deployment: &Deployment, point: u32, into: &mut Targets) {
     for class in deployment.prefilling.iter().copied() {
+        if deployment.scored.contains(class)
+            && !deployment.scored_buckets.is_empty()
+            && !deployment.scored_buckets.contains(&point)
+        {
+            continue;
+        }
         // A drafting class fires its rows on one lane (a block draft, a
         // verify): its body is recorded for that schedule.
         let spread = if deployment.drafting.contains(&class) {
@@ -351,9 +373,14 @@ impl Shell {
             (true, Some(ladder)) => ladder.buckets.clone(),
             _ => Vec::new(),
         };
+        let decode_top = self.bucket_for(ceiling).unwrap_or(ceiling);
+        let scored_buckets = engine::load::armed::scored_buckets(&self.budget.buckets);
+        let decode_top_scored = engine::load::armed::scored_bucket(&self.budget.buckets, decode_top)
+            .unwrap_or(decode_top);
         let deployment = Deployment {
             ceiling,
-            decode_top: self.bucket_for(ceiling).unwrap_or(ceiling),
+            decode_top,
+            decode_top_scored,
             patch_points,
             decoders: self
                 .decoding
@@ -390,6 +417,8 @@ impl Shell {
             drafting: (0..classes)
                 .filter(|class| !self.landing[*class].iter().any(poem_ir::Request::plain))
                 .collect(),
+            scored: engine::load::armed::scored_classes(&self.landing),
+            scored_buckets,
             decoding: self.decoding.clone(),
             seats,
             context,
@@ -620,4 +649,75 @@ pub(super) struct LatticeTargets {
     pub(super) targets: Vec<(u32, BodySynth, Treatment)>,
     pub(super) top: Option<u32>,
     pub(super) unfireable: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scored_classes_arm_only_at_scored_buckets() {
+        let buckets = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128];
+        let scored_buckets = engine::load::armed::scored_buckets(&buckets);
+        assert_eq!(scored_buckets, vec![1, 2, 4, 8, 16, 32, 64, 128]);
+
+        let decode_top = 48;
+        let decode_top_scored =
+            engine::load::armed::scored_bucket(&buckets, decode_top).unwrap_or(decode_top);
+        assert_eq!(decode_top_scored, 64);
+
+        let deployment = Deployment {
+            ceiling: 48,
+            decode_top,
+            decode_top_scored,
+            patch_points: Vec::new(),
+            decoders: vec![0, 2],
+            prefilling: vec![1, 3],
+            drafting: vec![2, 3],
+            scored: poem_ir::ClassSet::of([2usize, 3]),
+            scored_buckets: scored_buckets.clone(),
+            switched: Vec::new(),
+            media: Vec::new(),
+            wide: vec![0, 1, 2, 3],
+            decoding: poem_ir::ClassSet::of([0usize, 2]),
+            seats: 64,
+            context: 4096,
+            max_lanes: 64,
+            prefill_lanes: 0,
+            patch_fold: 1,
+            idle: false,
+        };
+
+        let mut found = Targets::default();
+        for &bucket in &buckets {
+            decode_keys(&deployment, bucket, &mut found);
+            prefill_keys(&deployment, bucket, &mut found);
+        }
+
+        let buckets_of_class = |want: usize| -> Vec<u32> {
+            found
+                .targets
+                .iter()
+                .filter_map(|(b, t)| match t {
+                    BodySynth::Decode { class, .. } | BodySynth::Prefill { class, .. }
+                        if *class == want =>
+                    {
+                        Some(*b)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Plain classes arm across every bucket up to their ceiling.
+        assert_eq!(
+            buckets_of_class(0),
+            vec![1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48]
+        );
+        assert_eq!(buckets_of_class(1), buckets.to_vec());
+
+        // Scored classes arm ONLY at the power-of-two octaves (including 64 for decode_top=48).
+        assert_eq!(buckets_of_class(2), vec![1, 2, 4, 8, 16, 32, 64]);
+        assert_eq!(buckets_of_class(3), scored_buckets);
+    }
 }
