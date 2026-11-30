@@ -150,6 +150,11 @@ pub struct LoadedPacks {
     /// Dynamically grown ephemeral scratch slab for direct `attn.paged` dispatch.
     #[cfg(feature = "device")]
     dynamic_scratch: std::sync::Mutex<Option<Buffer>>,
+    /// Replaced dynamic plan/scratch buffers retained until `LoadedPacks::drop`
+    /// so earlier captured CUDA/HIP Graphs that baked their device addresses
+    /// never suffer a use-after-free when a larger bucket grows the active slab.
+    #[cfg(feature = "device")]
+    retired_slabs: std::sync::Mutex<Vec<Buffer>>,
     /// Fire-wide stream-ordered `PieSeqKvMeta` buffers keyed by KV table index
     /// (constant device addresses safe for CUDA Graph capture & replay).
     #[cfg(feature = "device")]
@@ -196,6 +201,8 @@ impl Default for LoadedPacks {
             dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             dynamic_scratch: std::sync::Mutex::new(None),
+            #[cfg(feature = "device")]
+            retired_slabs: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
             seq_kv_meta_fire: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -252,6 +259,8 @@ impl LoadedPacks {
             dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             dynamic_scratch: std::sync::Mutex::new(None),
+            #[cfg(feature = "device")]
+            retired_slabs: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
             seq_kv_meta_fire: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -357,7 +366,14 @@ impl LoadedPacks {
                         ("pie_paged_step_prepare".into(), 0),
                         ("pie_paged_attn_bf16".into(), 0),
                         ("pie_paged_attn_bf16_warp".into(), 0),
-                        ("pie_paged_attn_bf16_gqa".into(), 0),
+                        ("pie_paged_attn_bf16_gqa_d128_g1".into(), 0),
+                        ("pie_paged_attn_bf16_gqa_d128_g2".into(), 0),
+                        ("pie_paged_attn_bf16_gqa_d128_g4".into(), 0),
+                        ("pie_paged_attn_bf16_gqa_d128_g8".into(), 0),
+                        ("pie_paged_attn_bf16_gqa_d64_g1".into(), 0),
+                        ("pie_paged_attn_bf16_gqa_d64_g2".into(), 0),
+                        ("pie_paged_attn_bf16_gqa_d64_g4".into(), 0),
+                        ("pie_paged_attn_bf16_gqa_d64_g8".into(), 0),
                         ("pie_paged_merge_bf16".into(), 0),
                     ],
                 );
@@ -975,12 +991,21 @@ impl LoadedPacks {
             // Ensure per-step plan slab and scratch slab exist (pre-allocated during
             // `sizing::active()` so graph capture performs zero `cuMemAlloc`).
             if let Some(prep) = &plan.step_prepare {
+                let gathered = run.window().gathered.is_some();
+                let slab_key = format!(
+                    "{}@lo{}_l{}_g{}_s{}",
+                    prep.key,
+                    span.lane_offset,
+                    span.lanes,
+                    u8::from(gathered),
+                    u8::from(stage_ptr != 0)
+                );
                 let need = prep.plan_bytes.max(64) as usize;
                 let mut map = self.dynamic_step_plans.lock().map_err(|_| KernelError::Backend {
                     op: "attn.paged",
                     detail: "dynamic_step_plans mutex poisoned".into(),
                 })?;
-                let needs_alloc = map.get(&prep.key).is_none_or(|b| b.bytes() < need);
+                let needs_alloc = map.get(&slab_key).is_none_or(|b| b.bytes() < need);
                 if needs_alloc {
                     if capturing {
                         return Ok(false);
@@ -989,7 +1014,11 @@ impl LoadedPacks {
                         op: "attn.paged",
                         detail: format!("alloc step_plan failed: {e}"),
                     })?;
-                    map.insert(prep.key.clone(), buf);
+                    if let Some(old) = map.insert(slab_key, buf)
+                        && let Ok(mut retired) = self.retired_slabs.lock()
+                    {
+                        retired.push(old);
+                    }
                 }
             }
             let scratch_override_ptr = if plan.scratch_bytes > 0 {
@@ -1003,10 +1032,15 @@ impl LoadedPacks {
                     if capturing {
                         return Ok(false);
                     }
-                    *guard = Some(Buffer::zeroed(need).map_err(|e| KernelError::Backend {
+                    let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
                         op: "attn.paged",
                         detail: format!("alloc attn scratch failed: {e}"),
-                    })?);
+                    })?;
+                    if let Some(old) = guard.replace(buf)
+                        && let Ok(mut retired) = self.retired_slabs.lock()
+                    {
+                        retired.push(old);
+                    }
                 }
                 guard.as_ref().map_or(0, Buffer::ptr)
             } else {
@@ -1580,19 +1614,7 @@ impl LoadedPacks {
             let span = run.window().span();
             let gathered = run.window().gathered.is_some();
             let step_plan_ptr = if let Some(prep) = &plan.step_prepare {
-                let ptr = self
-                    .step_plans
-                    .get(&prep.key)
-                    .and_then(|s| s.device.as_ref())
-                    .map(Buffer::ptr)
-                    .or_else(|| {
-                        self.dynamic_step_plans
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(&prep.key).map(Buffer::ptr))
-                    })
-                    .unwrap_or(0);
-                let dedup_key = format!(
+                let slab_key = format!(
                     "{}@lo{}_l{}_g{}_s{}",
                     prep.key,
                     span.lane_offset,
@@ -1600,6 +1622,24 @@ impl LoadedPacks {
                     u8::from(gathered),
                     u8::from(stage_ptr != 0)
                 );
+                let ptr = self
+                    .dynamic_step_plans
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&slab_key).map(Buffer::ptr))
+                    .or_else(|| {
+                        self.step_plans
+                            .get(&prep.key)
+                            .and_then(|s| s.device.as_ref())
+                            .map(Buffer::ptr)
+                    })
+                    .unwrap_or(0);
+                // Scope deduplication to the active `Graph::capture` epoch so a
+                // warmup pass (`epoch == 0`) followed by a capture pass
+                // (`epoch > 0`) in the same `enqueue()` never elides
+                // `step_prepare` from the recorded graph.
+                let capture_epoch = crate::device::graph::active_capture_epoch();
+                let dedup_key = format!("{slab_key}@c{capture_epoch}");
                 let should_run = self
                     .prepared_step_keys
                     .lock()
@@ -2455,6 +2495,7 @@ fn build_call_snapshot_from_trace(
         .unwrap_or(1);
     let mut snap = poem::star::pattern::CallSnapshot {
         symbol: call.symbol.clone(),
+        alt: u32::from(call.alt),
         bucket_rows: bucket_rows.max(1),
         fan,
         ..Default::default()
@@ -2475,6 +2516,26 @@ fn build_call_snapshot_from_trace(
             snap.cols.insert(name.clone(), w);
             snap.strides.insert(name, w);
         } else {
+            if let Some(decl) = trace.values.get(vid.0 as usize)
+                && let poem_ir::Def::Cache(c) = decl.def
+                && let Some(poem_ir::CacheRow::Kv { dtype, .. }) = trace.caches.get(c as usize)
+            {
+                snap.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+                snap.attrs
+                    .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                snap.attrs.insert(
+                    "kv_fp8".into(),
+                    BoundAttr::Bool(*dtype == dtype::Dtype::E4m3),
+                );
+                snap.attrs.insert(
+                    "kv_bf16".into(),
+                    BoundAttr::Bool(*dtype == dtype::Dtype::Bf16),
+                );
+                snap.attrs
+                    .insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
+                snap.attrs
+                    .insert("kv_page_stride_elems".into(), BoundAttr::U32(0));
+            }
             snap.cols.entry(name).or_insert(0);
         }
     }
@@ -2517,6 +2578,7 @@ fn build_call_snapshot_from_run(
 ) -> poem::star::pattern::CallSnapshot {
     let mut snap = poem::star::pattern::CallSnapshot {
         symbol: call.symbol.clone(),
+        alt: u32::from(call.alt),
         bucket_rows: bucket_rows.max(1),
         fan: fan.max(1),
         ..Default::default()
@@ -2543,6 +2605,33 @@ fn build_call_snapshot_from_run(
             snap.cols.insert(name.clone(), cols);
             snap.strides.insert(name, cols);
         } else {
+            if let Some((_, pool)) = run.kv_table_and_pool(*vid) {
+                #[allow(clippy::useless_conversion)]
+                let stride = crate::kernels_cuda::attn::kv::shared_page_elems("poem_kv", &pool)
+                    .ok()
+                    .and_then(|s| u32::try_from(s).ok())
+                    .unwrap_or(0);
+                snap.attrs.insert(
+                    "kv_page_size".into(),
+                    BoundAttr::U32(pool.page_size.max(1) as u32),
+                );
+                snap.attrs
+                    .insert("kv_layout_hnd".into(), BoundAttr::Bool(pool.layout != 0));
+                snap.attrs.insert(
+                    "kv_fp8".into(),
+                    BoundAttr::Bool(crate::kernels_cuda::attn::kv::native_e4m3(&pool)),
+                );
+                snap.attrs.insert(
+                    "kv_bf16".into(),
+                    BoundAttr::Bool(crate::kernels_cuda::attn::kv::native_bf16(&pool)),
+                );
+                snap.attrs.insert(
+                    "kv_has_envelopes".into(),
+                    BoundAttr::Bool(pool.has_envelopes),
+                );
+                snap.attrs
+                    .insert("kv_page_stride_elems".into(), BoundAttr::U32(stride));
+            }
             snap.cols.entry(name).or_insert(0);
         }
     }
@@ -2699,7 +2788,8 @@ fn eval_launch_arg(
             if *offset_by_window && !lane_shaped && stage_ptr == 0 {
                 let t = run.fire_wide(vid);
                 let bpe = poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(2);
-                let row_bytes = u64::from(t.width) * bpe;
+                let fan = u64::from(run.plane_fan(vid).max(1));
+                let row_bytes = u64::from(t.width) * bpe * fan;
                 let ptr = t.ptr.wrapping_add(u64::from(offset_rows) * row_bytes);
                 Ok((
                     ptr,
@@ -2724,6 +2814,7 @@ fn eval_launch_arg(
                         4 => pool.page_indices.ptr,
                         5 => pool.page_indptr.ptr,
                         6 => pool.last_page_lens.ptr,
+                        7 => pool.row_valid.ptr,
                         _ => 0,
                     }
                 } else {
@@ -2742,7 +2833,8 @@ fn eval_launch_arg(
             if *offset_by_window && !lane_shaped && stage_ptr == 0 {
                 let t = run.fire_wide(vid);
                 let bpe = poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(2);
-                let row_bytes = u64::from(t.width) * bpe;
+                let fan = u64::from(run.plane_fan(vid).max(1));
+                let row_bytes = u64::from(t.width) * bpe * fan;
                 let ptr = t.ptr.wrapping_add(u64::from(offset_rows) * row_bytes);
                 Ok((
                     ptr,

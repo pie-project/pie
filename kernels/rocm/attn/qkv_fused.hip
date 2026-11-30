@@ -58,7 +58,7 @@ __device__ __forceinline__ void rope_angle(int i, int head_dim, int rotary_dim, 
 // Any head width: one block of BLOCK threads per (row, head), heads ordered
 // q then kv.
 template <int BLOCK, bool USE_ROPE_TABLE>
-__global__ __launch_bounds__(BLOCK) void qkv_decode_qk_norm_rope_vnorm_write_kv(
+__device__ __forceinline__ void qkv_decode_qk_norm_rope_vnorm_write_kv_impl(
     const bf16* __restrict__ packed, bf16* __restrict__ q_out, bf16* __restrict__ k_pages,
     bf16* __restrict__ v_pages, const bf16* __restrict__ q_weight, const bf16* __restrict__ k_weight,
     const i32* __restrict__ positions, const float* __restrict__ rope_table,
@@ -66,11 +66,11 @@ __global__ __launch_bounds__(BLOCK) void qkv_decode_qk_norm_rope_vnorm_write_kv(
     const u32* __restrict__ last_page_lens, const u32* __restrict__ w_page,
     const u32* __restrict__ w_off, const u8* __restrict__ row_valid, const u32* __restrict__ win,
     int num_q_heads, int num_kv_heads, int head_dim, int page_size, bool hnd_layout, float theta,
-    float eps, bool v_norm, int rotary_dim, long long stride) {
+    float eps, bool v_norm, int rotary_dim, long long stride, u32 live_rows_fallback = 0x7fffffffu) {
     __shared__ float red[BLOCK / kWave];
     const Window window{win};
     const int r = static_cast<int>(blockIdx.x);
-    if (!window.live(r)) return;
+    if (!window.live(r) || (win == nullptr && static_cast<u32>(r) >= live_rows_fallback)) return;
     const long long row = window.plane(r);
     const int head = static_cast<int>(blockIdx.y);
     const bool is_q = head < num_q_heads;
@@ -125,6 +125,23 @@ __global__ __launch_bounds__(BLOCK) void qkv_decode_qk_norm_rope_vnorm_write_kv(
     }
 }
 
+template <int BLOCK, bool USE_ROPE_TABLE>
+__global__ __launch_bounds__(BLOCK) void qkv_decode_qk_norm_rope_vnorm_write_kv(
+    const bf16* __restrict__ packed, bf16* __restrict__ q_out, bf16* __restrict__ k_pages,
+    bf16* __restrict__ v_pages, const bf16* __restrict__ q_weight, const bf16* __restrict__ k_weight,
+    const i32* __restrict__ positions, const float* __restrict__ rope_table,
+    const u32* __restrict__ page_indices, const u32* __restrict__ page_indptr,
+    const u32* __restrict__ last_page_lens, const u32* __restrict__ w_page,
+    const u32* __restrict__ w_off, const u8* __restrict__ row_valid, const u32* __restrict__ win,
+    int num_q_heads, int num_kv_heads, int head_dim, int page_size, bool hnd_layout, float theta,
+    float eps, bool v_norm, int rotary_dim, long long stride) {
+    qkv_decode_qk_norm_rope_vnorm_write_kv_impl<BLOCK, USE_ROPE_TABLE>(
+        packed, q_out, k_pages, v_pages, q_weight, k_weight, positions, rope_table,
+        page_indices, page_indptr, last_page_lens, w_page, w_off, row_valid, win,
+        num_q_heads, num_kv_heads, head_dim, page_size, hnd_layout, theta, eps, v_norm,
+        rotary_dim, stride);
+}
+
 // A 64-, 128-, 256- or 512-wide head: HEAD_DIM / E lanes per head (a
 // wavefront at E = HEAD_DIM / 64, a 16-byte run a lane at E = 8), a block
 // over consecutive heads of one row (grid: rows × head groups), heads
@@ -154,7 +171,7 @@ __device__ __forceinline__ void put_e4m3(bf16* pages, long long at, const BfRun<
 }
 
 template <int HEAD_DIM, bool USE_ROPE_TABLE, int E, bool FP8>
-__global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
+__device__ __forceinline__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp_impl(
     const bf16* __restrict__ packed, bf16* __restrict__ q_out, bf16* __restrict__ k_pages,
     bf16* __restrict__ v_pages, const bf16* __restrict__ q_weight, const bf16* __restrict__ k_weight,
     const i32* __restrict__ positions, const float* __restrict__ rope_table,
@@ -163,7 +180,7 @@ __global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
     const u32* __restrict__ w_off, const u8* __restrict__ row_valid, const u32* __restrict__ win,
     int num_q_heads, int num_kv_heads, int page_size, bool hnd_layout, float theta, float eps,
     bool v_norm, int rotary_dim, int span, bool qk_norm, float v_scale, int qk_width, int v_width,
-    long long stride) {
+    long long stride, u32 live_rows_fallback = 0x7fffffffu) {
     constexpr int LPH = HEAD_DIM / E;
     static_assert(HEAD_DIM % E == 0 && LPH <= kWave && kWave % LPH == 0, "a head's lanes share a wavefront");
     constexpr int kPairs = HEAD_DIM / 2;
@@ -172,7 +189,7 @@ __global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
 
     const int r = static_cast<int>(blockIdx.x);
     const Window window{win};
-    if (!window.live(r)) return;
+    if (!window.live(r) || (win == nullptr && static_cast<u32>(r) >= live_rows_fallback)) return;
     const long long row = window.plane(r);
     const int ln = static_cast<int>(threadIdx.x) % LPH;
     const int heads = num_q_heads + num_kv_heads;
@@ -268,19 +285,38 @@ __global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
     reinterpret_cast<Run*>(dst)[ln] = out;
 }
 
+template <int HEAD_DIM, bool USE_ROPE_TABLE, int E, bool FP8>
+__global__ void qkv_decode_qk_norm_rope_vnorm_write_kv_warp(
+    const bf16* __restrict__ packed, bf16* __restrict__ q_out, bf16* __restrict__ k_pages,
+    bf16* __restrict__ v_pages, const bf16* __restrict__ q_weight, const bf16* __restrict__ k_weight,
+    const i32* __restrict__ positions, const float* __restrict__ rope_table,
+    const u32* __restrict__ page_indices, const u32* __restrict__ page_indptr,
+    const u32* __restrict__ last_page_lens, const u32* __restrict__ w_page,
+    const u32* __restrict__ w_off, const u8* __restrict__ row_valid, const u32* __restrict__ win,
+    int num_q_heads, int num_kv_heads, int page_size, bool hnd_layout, float theta, float eps,
+    bool v_norm, int rotary_dim, int span, bool qk_norm, float v_scale, int qk_width, int v_width,
+    long long stride) {
+    qkv_decode_qk_norm_rope_vnorm_write_kv_warp_impl<HEAD_DIM, USE_ROPE_TABLE, E, FP8>(
+        packed, q_out, k_pages, v_pages, q_weight, k_weight, positions, rope_table,
+        page_indices, page_indptr, last_page_lens, w_page, w_off, row_valid, win,
+        num_q_heads, num_kv_heads, page_size, hnd_layout, theta, eps, v_norm, rotary_dim,
+        span, qk_norm, v_scale, qk_width, v_width, stride);
+}
+
 // Qwen's gated attention prologue in one pass: the gates split from q, q
 // and k ← RMSNorm·(w + 1) per head then the partial NeoX rotation, k and v
 // to the row's kv slot unless dead. Each step rounds where `split_q_gate`,
 // `rmsnorm_per_head_plus_one`, `rope_partial` and `kv_append` store. A
 // wavefront a head, WAVES heads a block; grid (rows, ⌈heads / WAVES⌉).
-template <int HEAD_DIM, int WAVES, bool HND>
-__global__ __launch_bounds__(WAVES* kWave) void q_gate_k_norm_rope_append(
+template <int HEAD_DIM, int WAVES>
+__device__ __forceinline__ void q_gate_k_norm_rope_append_impl(
     const bf16* __restrict__ qg, const bf16* __restrict__ k, const bf16* __restrict__ v,
     const bf16* __restrict__ q_weight, const bf16* __restrict__ k_weight, const i32* __restrict__ positions,
     bf16* __restrict__ q_out, bf16* __restrict__ gate_out, bf16* __restrict__ q_split, bf16* __restrict__ k_pages,
     bf16* __restrict__ v_pages, const u32* __restrict__ w_page, const u32* __restrict__ w_off,
     const u8* __restrict__ row_valid, const u32* __restrict__ win, int num_q_heads, int num_kv_heads,
-    int page_size, float q_eps, float k_eps, int rotary_dim, int span, float theta, long long stride) {
+    int page_size, bool hnd_layout, float q_eps, float k_eps, int rotary_dim, int span, float theta,
+    long long stride, u32 live_rows_fallback = 0x7fffffffu) {
     static_assert(HEAD_DIM % 8 == 0 && HEAD_DIM / 8 <= kWave, "a lane holds one pack of a head");
     constexpr int PACKS = HEAD_DIM / 8;
     using P8 = Pack8<bf16>;
@@ -288,7 +324,7 @@ __global__ __launch_bounds__(WAVES* kWave) void q_gate_k_norm_rope_append(
     __shared__ float rot_c[HEAD_DIM / 2], rot_s[HEAD_DIM / 2];
     const Window window{win};
     const int r = static_cast<int>(blockIdx.x);
-    if (!window.live(r)) return;
+    if (!window.live(r) || (win == nullptr && static_cast<u32>(r) >= live_rows_fallback)) return;
     const long long row = window.plane(r);
     // The row's rotation, once a block rather than once a lane a head.
     const int pos = positions[row];
@@ -321,10 +357,14 @@ __global__ __launch_bounds__(WAVES* kWave) void q_gate_k_norm_rope_append(
     if (is_q && ln < PACKS) {
         const long long at = (row * num_q_heads + local) * HEAD_DIM;
         reinterpret_cast<P8*>(gate_out + at)[ln] = reinterpret_cast<const P8*>(src + HEAD_DIM)[ln];
-        reinterpret_cast<P8*>(q_split + at)[ln] = x;
+        if (q_split != nullptr) {
+            reinterpret_cast<P8*>(q_split + at)[ln] = x;
+        }
     }
     if (!is_q && lands && in_page && ln < PACKS) {
-        const long long dst = attn::kv_at<HND>(page, slot, local, 8 * ln, page_size, num_kv_heads, HEAD_DIM, stride);
+        const long long dst = hnd_layout
+            ? attn::kv_at<true>(page, slot, local, 8 * ln, page_size, num_kv_heads, HEAD_DIM, stride)
+            : attn::kv_at<false>(page, slot, local, 8 * ln, page_size, num_kv_heads, HEAD_DIM, stride);
         *reinterpret_cast<P8*>(v_pages + dst) = reinterpret_cast<const P8*>(v + (row * num_kv_heads + local) * HEAD_DIM)[ln];
     }
     float local_ss = 0.f;
@@ -365,9 +405,114 @@ __global__ __launch_bounds__(WAVES* kWave) void q_gate_k_norm_rope_append(
     if (is_q) {
         reinterpret_cast<P8*>(q_out + (row * num_q_heads + local) * HEAD_DIM)[ln] = o;
     } else if (lands && in_page) {
-        const long long dst = attn::kv_at<HND>(page, slot, local, 8 * ln, page_size, num_kv_heads, HEAD_DIM, stride);
+        const long long dst = hnd_layout
+            ? attn::kv_at<true>(page, slot, local, 8 * ln, page_size, num_kv_heads, HEAD_DIM, stride)
+            : attn::kv_at<false>(page, slot, local, 8 * ln, page_size, num_kv_heads, HEAD_DIM, stride);
         *reinterpret_cast<P8*>(k_pages + dst) = o;
     }
 }
 
+template <int HEAD_DIM, int WAVES, bool HND>
+__global__ __launch_bounds__(WAVES* kWave) void q_gate_k_norm_rope_append(
+    const bf16* __restrict__ qg, const bf16* __restrict__ k, const bf16* __restrict__ v,
+    const bf16* __restrict__ q_weight, const bf16* __restrict__ k_weight, const i32* __restrict__ positions,
+    bf16* __restrict__ q_out, bf16* __restrict__ gate_out, bf16* __restrict__ q_split, bf16* __restrict__ k_pages,
+    bf16* __restrict__ v_pages, const u32* __restrict__ w_page, const u32* __restrict__ w_off,
+    const u8* __restrict__ row_valid, const u32* __restrict__ win, int num_q_heads, int num_kv_heads,
+    int page_size, float q_eps, float k_eps, int rotary_dim, int span, float theta, long long stride) {
+    q_gate_k_norm_rope_append_impl<HEAD_DIM, WAVES>(
+        qg, k, v, q_weight, k_weight, positions, q_out, gate_out, q_split, k_pages, v_pages,
+        w_page, w_off, row_valid, win, num_q_heads, num_kv_heads, page_size, HND, q_eps, k_eps,
+        rotary_dim, span, theta, stride);
+}
+
 }  // namespace pie::custom
+
+// Tier-1 `.poem` manifest entry points (`kernels/rocm/attn/attn.poem`) using
+// fixed-width `u32`/`float`/`u64`/pointer ABI arguments.
+#define PIE_ROCM_QKV_WARP_ARGS                                                             \
+    const pie::bf16* __restrict__ packed, pie::bf16* __restrict__ q_out,                   \
+    pie::bf16* __restrict__ k_pages, pie::bf16* __restrict__ v_pages,                      \
+    const pie::bf16* __restrict__ q_weight, const pie::bf16* __restrict__ k_weight,        \
+    const pie::i32* __restrict__ positions, const pie::u32* __restrict__ page_indices,     \
+    const pie::u32* __restrict__ page_indptr, const pie::u32* __restrict__ last_page_lens, \
+    const pie::u32* __restrict__ w_page, const pie::u32* __restrict__ w_off,               \
+    const pie::u8* __restrict__ row_valid, const pie::u32* __restrict__ win,               \
+    pie::u32 live_rows_fallback, pie::u32 num_q_heads, pie::u32 num_kv_heads,              \
+    pie::u32 page_size, pie::u32 hnd_layout, float theta, float eps, pie::u32 v_norm,      \
+    pie::u32 rotary_dim, pie::u32 span, pie::u32 qk_norm, float v_scale,                   \
+    pie::u32 qk_width, pie::u32 v_width, pie::u64 stride
+
+#define PIE_ROCM_QKV_WARP_CALL(HD, E, FP8)                                                 \
+    pie::custom::qkv_decode_qk_norm_rope_vnorm_write_kv_warp_impl<HD, false, E, FP8>(      \
+        packed, q_out, k_pages, v_pages, q_weight, k_weight, positions, nullptr,           \
+        page_indices, page_indptr, last_page_lens, w_page, w_off, row_valid, win,          \
+        static_cast<int>(num_q_heads), static_cast<int>(num_kv_heads),                     \
+        static_cast<int>(page_size), hnd_layout != 0u, theta, eps, v_norm != 0u,           \
+        static_cast<int>(rotary_dim), static_cast<int>(span), qk_norm != 0u, v_scale,      \
+        static_cast<int>(qk_width), static_cast<int>(v_width),                             \
+        static_cast<long long>(stride), live_rows_fallback)
+
+extern "C" __global__ void pie_qkv_fused_d64_e8_bf16(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(64, 8, false); }
+extern "C" __global__ void pie_qkv_fused_d128_e8_bf16(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(128, 8, false); }
+extern "C" __global__ void pie_qkv_fused_d256_e8_bf16(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(256, 8, false); }
+extern "C" __global__ void pie_qkv_fused_d512_e8_bf16(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(512, 8, false); }
+extern "C" __global__ void pie_qkv_fused_d64_e8_fp8(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(64, 8, true); }
+extern "C" __global__ void pie_qkv_fused_d128_e8_fp8(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(128, 8, true); }
+extern "C" __global__ void pie_qkv_fused_d256_e8_fp8(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(256, 8, true); }
+extern "C" __global__ void pie_qkv_fused_d512_e8_fp8(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(512, 8, true); }
+extern "C" __global__ void pie_qkv_fused_d64_e1_bf16(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(64, 1, false); }
+extern "C" __global__ void pie_qkv_fused_d128_e2_bf16(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(128, 2, false); }
+extern "C" __global__ void pie_qkv_fused_d256_e4_bf16(PIE_ROCM_QKV_WARP_ARGS) { PIE_ROCM_QKV_WARP_CALL(256, 4, false); }
+
+extern "C" __global__ __launch_bounds__(128) void pie_qkv_fused_block_bf16(
+    const pie::bf16* __restrict__ packed, pie::bf16* __restrict__ q_out,
+    pie::bf16* __restrict__ k_pages, pie::bf16* __restrict__ v_pages,
+    const pie::bf16* __restrict__ q_weight, const pie::bf16* __restrict__ k_weight,
+    const pie::i32* __restrict__ positions, const pie::u32* __restrict__ page_indices,
+    const pie::u32* __restrict__ page_indptr, const pie::u32* __restrict__ last_page_lens,
+    const pie::u32* __restrict__ w_page, const pie::u32* __restrict__ w_off,
+    const pie::u8* __restrict__ row_valid, const pie::u32* __restrict__ win,
+    pie::u32 live_rows_fallback, pie::u32 num_q_heads, pie::u32 num_kv_heads,
+    pie::u32 head_dim, pie::u32 page_size, pie::u32 hnd_layout, float theta, float eps,
+    pie::u32 v_norm, pie::u32 rotary_dim, pie::u64 stride) {
+    pie::custom::qkv_decode_qk_norm_rope_vnorm_write_kv_impl<128, false>(
+        packed, q_out, k_pages, v_pages, q_weight, k_weight, positions, nullptr,
+        page_indices, page_indptr, last_page_lens, w_page, w_off, row_valid, win,
+        static_cast<int>(num_q_heads), static_cast<int>(num_kv_heads),
+        static_cast<int>(head_dim), static_cast<int>(page_size), hnd_layout != 0u,
+        theta, eps, v_norm != 0u, static_cast<int>(rotary_dim),
+        static_cast<long long>(stride), live_rows_fallback);
+}
+
+#define PIE_ROCM_QGATE_ARGS                                                                \
+    const pie::bf16* __restrict__ qg, const pie::bf16* __restrict__ k,                     \
+    const pie::bf16* __restrict__ v, const pie::bf16* __restrict__ q_weight,               \
+    const pie::bf16* __restrict__ k_weight, const pie::i32* __restrict__ positions,        \
+    pie::bf16* __restrict__ q_out, pie::bf16* __restrict__ gate_out,                       \
+    pie::bf16* __restrict__ q_split, pie::bf16* __restrict__ k_pages,                      \
+    pie::bf16* __restrict__ v_pages, const pie::u32* __restrict__ w_page,                  \
+    const pie::u32* __restrict__ w_off, const pie::u8* __restrict__ row_valid,             \
+    const pie::u32* __restrict__ win, pie::u32 live_rows_fallback,                         \
+    pie::u32 num_q_heads, pie::u32 num_kv_heads, pie::u32 page_size,                       \
+    pie::u32 hnd_layout, float q_eps, float k_eps, pie::u32 rotary_dim,                    \
+    pie::u32 span, float theta, pie::u64 stride
+
+#define PIE_ROCM_QGATE_CALL(HD)                                                            \
+    pie::custom::q_gate_k_norm_rope_append_impl<HD, 4>(                                    \
+        qg, k, v, q_weight, k_weight, positions, q_out, gate_out, q_split,                 \
+        k_pages, v_pages, w_page, w_off, row_valid, win,                                   \
+        static_cast<int>(num_q_heads), static_cast<int>(num_kv_heads),                     \
+        static_cast<int>(page_size), hnd_layout != 0u, q_eps, k_eps,                       \
+        static_cast<int>(rotary_dim), static_cast<int>(span), theta,                       \
+        static_cast<long long>(stride), live_rows_fallback)
+
+extern "C" __global__ __launch_bounds__(4 * pie::kWave) void pie_q_gate_norm_rope_append_d64(PIE_ROCM_QGATE_ARGS) { PIE_ROCM_QGATE_CALL(64); }
+extern "C" __global__ __launch_bounds__(4 * pie::kWave) void pie_q_gate_norm_rope_append_d128(PIE_ROCM_QGATE_ARGS) { PIE_ROCM_QGATE_CALL(128); }
+extern "C" __global__ __launch_bounds__(4 * pie::kWave) void pie_q_gate_norm_rope_append_d256(PIE_ROCM_QGATE_ARGS) { PIE_ROCM_QGATE_CALL(256); }
+extern "C" __global__ __launch_bounds__(4 * pie::kWave) void pie_q_gate_norm_rope_append_d512(PIE_ROCM_QGATE_ARGS) { PIE_ROCM_QGATE_CALL(512); }
+
+#undef PIE_ROCM_QKV_WARP_ARGS
+#undef PIE_ROCM_QKV_WARP_CALL
+#undef PIE_ROCM_QGATE_ARGS
+#undef PIE_ROCM_QGATE_CALL

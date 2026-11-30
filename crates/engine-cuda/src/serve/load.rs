@@ -298,7 +298,6 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         std::collections::BTreeMap::new()
     };
     profile.synth_anchors = false;
-    #[cfg(not(feature = "rocm"))]
     {
         let allow_optional_post_anchor = !profile.synth_regions;
         boot.trace = poem_compiler::fuse::select::annotate_specs_where(

@@ -371,6 +371,7 @@ fn fixtures_max_bytes() -> u64 {
 /// evicts oldest `.zt` fixtures in `dir` when total size exceeds `max_bytes`.
 fn prune_fixtures_dir(dir: &Path, model: &str, keep_name: &str, max_bytes: u64) {
     let prefix = format!("{model}-");
+    let keep_serving = keep_name.ends_with(".serving.zt");
     let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
     let Ok(read) = std::fs::read_dir(dir) else {
         return;
@@ -383,8 +384,11 @@ fn prune_fixtures_dir(dir: &Path, model: &str, keep_name: &str, max_bytes: u64) 
         if !name.ends_with(".zt") || name == keep_name {
             continue;
         }
-        // Any older hash key for this same model is superseded immediately.
-        if name.starts_with(&prefix) {
+        // Any older hash key for this same model & artifact kind (`.zt` vs
+        // `.serving.zt`) is superseded immediately; preserve the sibling kind
+        // since `golden_experts` opens both `.zt` and `.serving.zt` together.
+        let same_kind = name.ends_with(".serving.zt") == keep_serving;
+        if name.starts_with(&prefix) && same_kind {
             let _ = std::fs::remove_file(&path);
             continue;
         }
@@ -4233,5 +4237,20 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
     assert!(!old_other.exists(), "oldest fixture must be evicted to satisfy size cap");
     assert!(newer_other.exists(), "newer fixture within cap must remain");
     assert!(fresh_qwen.exists(), "active fixture must never be evicted");
+
+    // Writing a `.serving.zt` for the same model must preserve the sibling `.zt` checkpoint.
+    let serving_qwen = dir.join("qwen3-micro-text-00000000000000cc.serving.zt");
+    std::fs::write(&serving_qwen, vec![5u8; 4096]).unwrap();
+    prune_fixtures_dir(
+        &dir,
+        "qwen3-micro-text",
+        "qwen3-micro-text-00000000000000cc.serving.zt",
+        16384,
+    );
+    assert!(
+        fresh_qwen.exists(),
+        "creating `.serving.zt` must not prune sibling `.zt` for the same model"
+    );
+    assert!(serving_qwen.exists(), "active `.serving.zt` must remain");
     let _ = std::fs::remove_dir_all(&tmp);
 }

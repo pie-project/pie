@@ -696,7 +696,8 @@ mod tests {
                     "packed", "up", "routed", "shared", "act", "w", "q", "kv", "o1", "o2", "o",
                     "lse", "streams", "normed", "gates", "hyper", "key", "query", "value", "m",
                     "ba", "dt_bias", "a_log", "kv_a", "kv_c", "k_pe", "q_nope", "q_pe", "base_y",
-                    "lora_y", "weights", "peer0", "peer1", "peer2",
+                    "lora_y", "weights", "peer0", "peer1", "peer2", "qg", "k", "v", "q_norm",
+                    "k_norm", "q_out",
                 ] {
                     call.dtypes.insert(slot.into(), Dtype::Bf16);
                     call.cols.insert(slot.into(), 128);
@@ -705,12 +706,20 @@ mod tests {
                 call.dtypes.insert("lse2".into(), Dtype::F32);
                 call.cols.insert("lse1".into(), 4);
                 call.cols.insert("lse2".into(), 4);
-                call.cols.insert("packed".into(), 256);
+                call.cols.insert("packed".into(), 768);
+                call.cols.insert("qg".into(), 256);
                 call.cols.insert("kv_a".into(), 576);
                 call.cols.insert("normed".into(), 512);
                 call.attrs.insert("head_dim".into(), BoundAttr::U32(64));
                 call.attrs.insert("q_heads".into(), BoundAttr::U32(8));
                 call.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
+                call.attrs.insert("q_width".into(), BoundAttr::U32(512));
+                call.attrs.insert("kv_width".into(), BoundAttr::U32(128));
+                call.attrs.insert("rotary".into(), BoundAttr::U32(64));
+                call.attrs.insert("span".into(), BoundAttr::U32(32));
+                call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+                call.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
+                call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
                 call.attrs.insert("heads".into(), BoundAttr::U32(2));
                 call.attrs.insert("streams".into(), BoundAttr::U32(4));
                 call.attrs.insert("hidden".into(), BoundAttr::U32(128));

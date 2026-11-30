@@ -79,8 +79,24 @@ _QKV_ALTS = [
 pattern_def(
     symbol = "fused.qkv_fused_qknorm_rope_vnorm_write",
     patterns = _QKV_ALTS,
-    ins = ["packed", "positions", "q_norm", "k_norm", "cache", "write_page", "write_offset"],
+    ins = ["packed", "positions", "cache", "write_page", "write_offset", "q_norm", "k_norm"],
     outs = ["q"],
+    attrs = [
+        "form",
+        "head_dim",
+        "q_width",
+        "kv_width",
+        "q_heads",
+        "kv_heads",
+        "qk",
+        "vw",
+        "eps",
+        "v_scale",
+        "rope_kind",
+        "rotary",
+        "span",
+        "theta",
+    ],
     priority = 640,
 )
 
@@ -88,8 +104,24 @@ pattern_def(
     symbol = "fused.qkv_fused_qknorm_rope_vnorm_write",
     form = "padded",
     patterns = _QKV_ALTS[4:6],
-    ins = ["packed", "positions", "cache", "write_page", "write_offset"],
+    ins = ["packed", "positions", "cache", "write_page", "write_offset", "q_norm", "k_norm"],
     outs = ["q"],
+    attrs = [
+        "form",
+        "head_dim",
+        "q_width",
+        "kv_width",
+        "q_heads",
+        "kv_heads",
+        "qk",
+        "vw",
+        "eps",
+        "v_scale",
+        "rope_kind",
+        "rotary",
+        "span",
+        "theta",
+    ],
     priority = 630,
 )
 
@@ -134,6 +166,7 @@ pattern_def(
     patterns = [_pat_q_gate(True)],
     ins = ["qg", "k", "v", "q_norm", "k_norm", "positions", "cache", "write_page", "write_offset"],
     outs = ["q", "gate", "q_out"],
+    attrs = ["written", "head_dim", "q_eps", "k_eps", "rotary", "span", "theta"],
     priority = 330,
 )
 
@@ -142,7 +175,8 @@ pattern_def(
     form = "unwritten",
     patterns = [_pat_q_gate(False)],
     ins = ["qg", "k", "v", "q_norm", "k_norm", "positions", "cache", "write_page", "write_offset"],
-    outs = ["gate", "q_out"],
+    outs = ["q", "gate", "q_out"],
+    attrs = ["written", "head_dim", "q_eps", "k_eps", "rotary", "span", "theta"],
     priority = 260,
 )
 

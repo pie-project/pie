@@ -93,3 +93,283 @@ kernel(
     stage = "pre",
     variants = [variant(when = {"q_nope.dtype": dtype.bf16}, configure = _rocm_mla_decode_bf16)],
 )
+
+# ---------------------------------------------------------------------------
+# ROCm Fused QKV Decode Prologue (`fused.qkv_fused_qknorm_rope_vnorm_write`)
+# & Gated Attention Prologue (`fused.q_gate_norm_rope_append`) in `qkv_fused.hip`.
+# ---------------------------------------------------------------------------
+
+def _is_pow2(n):
+    return n in [1, 2, 4, 8, 16, 32, 64]
+
+def _rocm_qkv_fused(call, dev):
+    hd = call.attr("head_dim", 0)
+    if hd <= 0:
+        return None
+    kv_fp8 = call.attr("kv_fp8", False)
+    kv_bf16 = call.attr("kv_bf16", True)
+    if not kv_fp8 and not kv_bf16:
+        return None
+    form = call.attr("form", "weighted")
+    v_norm = 1 if form == "weighted_v" else 0
+    qk_norm = 0 if (form == "padded" or form == "scaled_v") else 1
+    qk_width = call.attr("qk", hd)
+    v_width = call.attr("vw", hd)
+    if qk_width <= 0:
+        qk_width = hd
+    if v_width <= 0:
+        v_width = hd
+    packed_cols = call.cols("packed")
+    if packed_cols <= 0:
+        return None
+    kv_heads = call.attr("kv_heads", 0)
+    if kv_heads <= 0:
+        kv_w = call.attr("kv_width", 0)
+        if kv_w <= 0 or kv_w % hd != 0:
+            return None
+        kv_heads = kv_w // hd
+    rem = packed_cols - kv_heads * (qk_width + v_width)
+    if rem <= 0 or rem % qk_width != 0:
+        return None
+    q_heads = rem // qk_width
+    heads = q_heads + kv_heads
+
+    rope_kind = call.attr("rope_kind", "full")
+    if rope_kind == "none":
+        rotary_dim = 0
+        span = hd // 2
+        theta = 10000.0
+    elif rope_kind == "full":
+        rotary_dim = hd
+        span = hd // 2
+        theta = call.attr("theta", 10000.0)
+    else:
+        rotary_dim = call.attr("rotary", hd)
+        span = call.attr("span", hd // 2)
+        theta = call.attr("theta", 10000.0)
+    if rotary_dim > hd or rotary_dim % 2 != 0:
+        return None
+    eps = call.attr("eps", 1e-6)
+    v_scale = call.attr("v_scale", 1.0)
+    page_size = call.attr("kv_page_size", 16)
+    hnd_layout = 1 if call.attr("kv_layout_hnd", False) else 0
+    stride = call.attr("kv_page_stride_elems", 0)
+    if stride <= 0:
+        stride = page_size * kv_heads * hd
+
+    lane_run = max(hd // 64, 1)
+    classic = (2 * span == hd) and (qk_norm == 1) and (v_scale == 1.0) and (qk_width == hd) and (v_width == hd)
+    warp_shaped = (
+        span > 0
+        and 2 * span <= hd
+        and span % lane_run == 0
+        and _is_pow2(span // lane_run)
+        and qk_width <= hd
+        and v_width <= hd
+        and qk_width % lane_run == 0
+        and v_width % lane_run == 0
+    )
+    if not classic and not warp_shaped:
+        return None
+
+    q_norm_arg = IN("q_norm", offset = False) if call.has("q_norm") else NULL_PTR
+    k_norm_arg = IN("k_norm", offset = False) if call.has("k_norm") else NULL_PTR
+    pos_arg = IN("positions") if call.has("positions") else NULL_PTR
+
+    if hd in [64, 128, 256, 512]:
+        use_e8 = (
+            span % 8 == 0
+            and _is_pow2(span // 8)
+            and qk_width % 8 == 0
+            and v_width % 8 == 0
+        )
+        run = 8 if use_e8 else lane_run
+        if kv_fp8 and not use_e8:
+            return None
+        if not use_e8 and hd == 512:
+            run = 8
+        suffix = "fp8" if kv_fp8 else "bf16"
+        entry = "pie_qkv_fused_d{}_e{}_{}".format(hd, run, suffix)
+        heads_a_wave = 64 // (hd // run)
+        warps = 4
+        if call.bucket_rows >= 1024:
+            for w in [12, 8, 6, 4, 3, 2, 1]:
+                if heads % (w * heads_a_wave) == 0:
+                    warps = w
+                    break
+        slots = warps * heads_a_wave
+        grid_y = (heads + slots - 1) // slots
+        return launch(
+            source = "qkv_fused.hip",
+            entry = entry,
+            grid = [call.bucket_rows, grid_y, 1],
+            block = [64 * warps, 1, 1],
+            args = [
+                IN("packed"),
+                OUT("q"),
+                KV_K("cache"),
+                KV_V("cache"),
+                q_norm_arg,
+                k_norm_arg,
+                pos_arg,
+                IN_AUX("cache", 4),
+                IN_AUX("cache", 5),
+                IN_AUX("cache", 6),
+                IN("write_page"),
+                IN("write_offset"),
+                IN_AUX("cache", 7),
+                WINDOW,
+                LIVE_ROWS,
+                q_heads,
+                kv_heads,
+                page_size,
+                hnd_layout,
+                theta,
+                eps,
+                v_norm,
+                rotary_dim,
+                span,
+                qk_norm,
+                v_scale,
+                qk_width,
+                v_width,
+                u64_val(stride),
+            ],
+        )
+
+    if kv_fp8 or not classic:
+        return None
+    return launch(
+        source = "qkv_fused.hip",
+        entry = "pie_qkv_fused_block_bf16",
+        grid = [call.bucket_rows, heads, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("packed"),
+            OUT("q"),
+            KV_K("cache"),
+            KV_V("cache"),
+            q_norm_arg,
+            k_norm_arg,
+            pos_arg,
+            IN_AUX("cache", 4),
+            IN_AUX("cache", 5),
+            IN_AUX("cache", 6),
+            IN("write_page"),
+            IN("write_offset"),
+            IN_AUX("cache", 7),
+            WINDOW,
+            LIVE_ROWS,
+            q_heads,
+            kv_heads,
+            hd,
+            page_size,
+            hnd_layout,
+            theta,
+            eps,
+            v_norm,
+            rotary_dim,
+            u64_val(stride),
+        ],
+    )
+
+kernel(
+    "fused.qkv_fused_qknorm_rope_vnorm_write",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"packed.dtype": dtype.bf16}, configure = _rocm_qkv_fused)],
+)
+
+kernel(
+    "fused.qkv_fused_qknorm_rope_vnorm_write",
+    target = "rocm",
+    form = "padded",
+    stage = "pre",
+    variants = [variant(when = {"packed.dtype": dtype.bf16}, configure = _rocm_qkv_fused)],
+)
+
+def _rocm_q_gate_norm_rope_append(call, dev):
+    hd = call.attr("head_dim", 0)
+    if hd not in [64, 128, 256, 512]:
+        return None
+    if not call.attr("kv_bf16", True) or call.attr("kv_has_envelopes", False):
+        return None
+    rotary_dim = call.attr("rotary", 0)
+    span = call.attr("span", 0)
+    if rotary_dim <= 0 or rotary_dim > hd or rotary_dim % 2 != 0:
+        return None
+    if span < rotary_dim // 2 or span + rotary_dim // 2 > hd:
+        return None
+    qg_cols = call.cols("qg")
+    k_cols = call.cols("k")
+    v_cols = call.cols("v")
+    if qg_cols <= 0 or k_cols <= 0 or v_cols != k_cols:
+        return None
+    if qg_cols % (2 * hd) != 0 or k_cols % hd != 0:
+        return None
+    q_heads = qg_cols // (2 * hd)
+    kv_heads = k_cols // hd
+    heads = q_heads + kv_heads
+    waves = 4
+    grid_y = (heads + waves - 1) // waves
+
+    page_size = call.attr("kv_page_size", 16)
+    hnd_layout = 1 if call.attr("kv_layout_hnd", False) else 0
+    stride = call.attr("kv_page_stride_elems", 0)
+    if stride <= 0:
+        stride = page_size * kv_heads * hd
+    q_eps = call.attr("q_eps", 1e-6)
+    k_eps = call.attr("k_eps", q_eps)
+    theta = call.attr("theta", 10000.0)
+    q_split_arg = OUT("q") if (call.attr("written", False) and call.has("q")) else NULL_PTR
+
+    return launch(
+        source = "qkv_fused.hip",
+        entry = "pie_q_gate_norm_rope_append_d{}".format(hd),
+        grid = [call.bucket_rows, grid_y, 1],
+        block = [64 * waves, 1, 1],
+        args = [
+            IN("qg"),
+            IN("k"),
+            IN("v"),
+            IN("q_norm", offset = False),
+            IN("k_norm", offset = False),
+            IN("positions"),
+            OUT("q_out"),
+            OUT("gate"),
+            q_split_arg,
+            KV_K("cache"),
+            KV_V("cache"),
+            IN("write_page"),
+            IN("write_offset"),
+            IN_AUX("cache", 7),
+            WINDOW,
+            LIVE_ROWS,
+            q_heads,
+            kv_heads,
+            page_size,
+            hnd_layout,
+            q_eps,
+            k_eps,
+            rotary_dim,
+            span,
+            theta,
+            u64_val(stride),
+        ],
+    )
+
+kernel(
+    "fused.q_gate_norm_rope_append",
+    target = "rocm",
+    form = "written",
+    stage = "pre",
+    variants = [variant(when = {"qg.dtype": dtype.bf16}, configure = _rocm_q_gate_norm_rope_append)],
+)
+
+kernel(
+    "fused.q_gate_norm_rope_append",
+    target = "rocm",
+    form = "unwritten",
+    stage = "pre",
+    variants = [variant(when = {"qg.dtype": dtype.bf16}, configure = _rocm_q_gate_norm_rope_append)],
+)

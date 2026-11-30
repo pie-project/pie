@@ -102,7 +102,7 @@ kernel(
     "fused.residual_add_rmsnorm",
     target = "rocm",
     stage = "post_anchor",
-    unconditional = False,
+    unconditional = True,
     inplace = {"y_out": "y"},
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_rmsnorm_bf16)],
 )
@@ -141,15 +141,15 @@ kernel(
     ],
 )
 
-# 5. fused.relu2
+# 5. fused.relu2 (handles both `[Tokens, W]` and MoE `[TokensTimes(top_k), W]` via `call.fan`)
 def _rocm_relu2_bf16(call, dev):
     w = call.cols("x")
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_relu2_bf16",
-        grid = [call.bucket_rows, 1, 1],
+        grid = [call.bucket_rows * call.fan, 1, 1],
         block = [_hip_block(w), 1, 1],
-        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w],
+        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, call.fan],
     )
 
 def _rocm_relu2_f32(call, dev):
@@ -157,9 +157,9 @@ def _rocm_relu2_f32(call, dev):
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_relu2_f32",
-        grid = [call.bucket_rows, 1, 1],
+        grid = [call.bucket_rows * call.fan, 1, 1],
         block = [_hip_block(w), 1, 1],
-        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w],
+        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, call.fan],
     )
 
 kernel(

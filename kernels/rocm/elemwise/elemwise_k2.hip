@@ -235,10 +235,11 @@ extern "C" __global__ void pie_relu2_bf16(
     pie::bf16* __restrict__ y,
     const pie::PieWindow* __restrict__ win,
     uint32_t live_rows_fallback,
-    uint32_t width
+    uint32_t width,
+    uint32_t fan
 ) {
     uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+    resolve_row_window_fan(win, live_rows_fallback, fan, live_rows, row_offset);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
     const size_t base = static_cast<size_t>(row + row_offset) * width;
@@ -253,10 +254,11 @@ extern "C" __global__ void pie_relu2_f32(
     float* __restrict__ y,
     const pie::PieWindow* __restrict__ win,
     uint32_t live_rows_fallback,
-    uint32_t width
+    uint32_t width,
+    uint32_t fan
 ) {
     uint32_t live_rows, row_offset;
-    resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
+    resolve_row_window_fan(win, live_rows_fallback, fan, live_rows, row_offset);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
     const size_t base = static_cast<size_t>(row + row_offset) * width;

@@ -1,6 +1,11 @@
 #![allow(unsafe_code)]
 use core::ffi::c_void;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+#[cfg(feature = "device")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(feature = "device")]
+static NEXT_CAPTURE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 use crate::error::{Fault, Result};
 
@@ -40,6 +45,14 @@ unsafe impl Send for PatchableKernelNode {}
 
 thread_local! {
     static CAPTURE_PATCHES: RefCell<Option<Vec<PatchableKernelNode>>> = const { RefCell::new(None) };
+    static ACTIVE_CAPTURE_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Returns a unique non-zero monotonic epoch while executing inside
+/// [`Graph::capture`], or `0` outside graph capture.
+#[must_use]
+pub fn active_capture_epoch() -> u64 {
+    ACTIVE_CAPTURE_EPOCH.with(Cell::get)
 }
 
 /// Records a captured Layer-1 kernel node into the active `Graph::capture`, if any.
@@ -135,8 +148,11 @@ impl Graph {
                 }
             })?;
 
+            let epoch = NEXT_CAPTURE_EPOCH.fetch_add(1, Ordering::Relaxed);
+            let prev_epoch = ACTIVE_CAPTURE_EPOCH.with(|e| e.replace(epoch));
             let prev_patches = CAPTURE_PATCHES.with(|s| s.borrow_mut().replace(Vec::new()));
             let walked = body();
+            ACTIVE_CAPTURE_EPOCH.with(|e| e.set(prev_epoch));
             let patches = CAPTURE_PATCHES
                 .with(|s| std::mem::replace(&mut *s.borrow_mut(), prev_patches))
                 .unwrap_or_default();

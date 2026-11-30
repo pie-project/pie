@@ -329,6 +329,56 @@ mod tests {
         assert!(refused.is_empty(), "formed, then refused: {refused:?}");
     }
 
+    /// Regression test for AMD MI300X P1: Qwen3-0.6B on ROCm must annotate and
+    /// configure BOTH `fused.qkv_fused_qknorm_rope_vnorm_write` (stage `pre`)
+    /// and `fused.residual_add_rmsnorm` (stage `post_anchor`, `unconditional`)
+    /// before `synth_regions` runs, so decode does not fall back to 9 separate
+    /// kernels per layer.
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn rocm_qwen3_decode_fusions_annotate_and_configure() {
+        let catalog = poem_compiler::kernels::builtin_catalog("rocm");
+        let empty = std::collections::BTreeMap::new();
+        let row = poem_compiler::catalog::deployment("qwen3-0.6b-bf16-kv-bf16")
+            .expect("qwen3-0.6b-bf16-kv-bf16");
+        let trace = row.trace(poem_ir::Platform::Cuda);
+        let trace = crate::split_arm::split_into_arms(trace);
+        // Mirror `serve/load.rs` ROCm annotation order: Pre -> PostAnchor (unconditional)
+        let trace = poem_compiler::fuse::select::annotate_specs_where(
+            trace,
+            &catalog,
+            |spec| spec.stage == poem_ir::KernelStage::Pre,
+            &empty,
+        );
+        let trace = poem_compiler::fuse::select::annotate_specs_where(
+            trace,
+            &catalog,
+            |spec| spec.stage == poem_ir::KernelStage::PostAnchor && spec.unconditional,
+            &empty,
+        );
+        let mut qkv_covers = 0usize;
+        let mut res_norm_covers = 0usize;
+        for cover in &trace.covers {
+            for cand in &cover.candidates {
+                if let Some(call) = cand.call.as_ref() {
+                    if call.symbol == "fused.qkv_fused_qknorm_rope_vnorm_write" {
+                        qkv_covers += 1;
+                    } else if call.symbol == "fused.residual_add_rmsnorm" {
+                        res_norm_covers += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            qkv_covers >= 28,
+            "Qwen3-0.6B on ROCm must annotate >= 28 fused.qkv_fused_qknorm_rope_vnorm_write covers (got {qkv_covers})"
+        );
+        assert!(
+            res_norm_covers >= 28,
+            "Qwen3-0.6B on ROCm must annotate >= 28 fused.residual_add_rmsnorm covers (got {res_norm_covers})"
+        );
+    }
+
     /// Every RMSNorm site across every catalog deployment is claimed by a CUDA
     /// `fused.*` cover (`fused.rmsnorm` or a larger fused cover such as
     /// `fused.residual_add_rmsnorm`, `fused.norm_rope_pair`, `fused.hc_pre`,

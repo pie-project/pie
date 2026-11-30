@@ -107,12 +107,14 @@ extern "C" __global__ void pie_paged_step_prepare(
     // 2. Monotonic binary search over chunk size C in [lo, s_max_kv] for minimum
     //    C such that sum_i q_i * ceil(eff_kv_i / C) <= max_work_items and
     //    ceil(s_max_kv / C) <= max_splits_cap.
-    //    For prefill (`total_q >= 16`) or decode KV `<= 1024`, keep `splits = 1`
-    //    (the 16-subwarp `uint4` GQA kernel already parallelizes a full 16-token
-    //    page per iteration in registers, eliminating split-KV scratch & merge).
+    //    For small-batch decode (`total_q <= 4`), split across 2-page (32-token)
+    //    chunks so the 16-subwarp kernel fans out across idle SMs and merges
+    //    in-kernel via atomic reduction (0 extra merge launches). For medium
+    //    batches (`<= 16`), split above 128 tokens; for larger batches / prefill,
+    //    keep `splits = 1` (SMs are already saturated by query rows).
     const uint32_t cap = (max_splits_cap == 0u) ? 1u : max_splits_cap;
     const uint32_t min_for_splits = (s_max_kv + cap - 1u) / cap;
-    uint32_t lo = (total_q >= 16u) ? s_max_kv : 1024u;
+    uint32_t lo = (total_q <= 4u) ? 32u : ((total_q <= 16u) ? 128u : s_max_kv);
     if (min_for_splits > lo) lo = min_for_splits;
     uint32_t hi = s_max_kv;
     if (lo > hi) lo = hi;
@@ -826,12 +828,76 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_impl(
         }
         __syncthreads();
     }
+
+    if (item.num_splits > 1u && item.split_idx < max_splits_cap) {
+        const uint32_t scratch_row = item.q_row - item._pad0;
+        const size_t total_slots = static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap;
+        float* partial_o = partial_buf;
+        float* partial_lse = partial_buf + total_slots * head_dim;
+        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_lse + total_slots);
+        __threadfence();
+        __shared__ uint32_t s_is_last;
+        if (threadIdx.x == 0u) {
+            const size_t cidx = static_cast<size_t>(scratch_row) * kv_heads + kvh;
+            const uint32_t done = atomicAdd(&split_counters[cidx], 1u) + 1u;
+            if (done == item.num_splits) {
+                split_counters[cidx] = 0u;
+                s_is_last = 1u;
+            } else {
+                s_is_last = 0u;
+            }
+        }
+        __syncthreads();
+        if (s_is_last && warp == 0u) {
+            const uint32_t nsp = (item.num_splits < max_splits_cap) ? item.num_splits : max_splits_cap;
+#pragma unroll
+            for (uint32_t g = 0u; g < GROUP; ++g) {
+                const uint32_t qh = qh0 + g;
+                const size_t base_slot = (static_cast<size_t>(scratch_row) * q_heads + qh) * max_splits_cap;
+                float m = -1.0e38f;
+                for (uint32_t sp = 0u; sp < nsp; ++sp) {
+                    const float lse = __ldcg(&partial_lse[base_slot + sp]);
+                    if (lse > m) m = lse;
+                }
+                float denom = 0.0f;
+                float acc[ELEMS];
+#pragma unroll
+                for (uint32_t e = 0u; e < ELEMS; ++e) acc[e] = 0.0f;
+                for (uint32_t sp = 0u; sp < nsp; ++sp) {
+                    const float lse = __ldcg(&partial_lse[base_slot + sp]);
+                    if (lse > -1.0e37f) {
+                        const float w = expf(lse - m);
+                        denom += w;
+                        const float* po = partial_o + (base_slot + sp) * head_dim;
+#pragma unroll
+                        for (uint32_t e = 0u; e < ELEMS; ++e) {
+                            acc[e] = fmaf(w, __ldcg(&po[d0 + e]), acc[e]);
+                        }
+                    }
+                }
+                const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                pie::bf16* orow = out + (static_cast<size_t>(item.q_row) * q_heads + qh) * head_dim;
+                if constexpr (ELEMS == 4u) {
+                    pie::bf16 out4[4];
+#pragma unroll
+                    for (uint32_t e = 0u; e < 4u; ++e) out4[e] = pie::f32_to_bf16(acc[e] * inv_d);
+                    reinterpret_cast<uint2*>(orow)[lane] = *reinterpret_cast<const uint2*>(out4);
+                } else {
+                    pie::bf16 out2[2];
+                    out2[0] = pie::f32_to_bf16(acc[0] * inv_d);
+                    out2[1] = pie::f32_to_bf16(acc[1] * inv_d);
+                    reinterpret_cast<uint32_t*>(orow)[lane] = *reinterpret_cast<const uint32_t*>(out2);
+                }
+            }
+        }
+    }
 }
 
 // 16-subwarp (256-thread, 16 threads/token, `uint4` 128-bit coalesced loads)
 // GQA-shared paged attention for `head_dim == 128`. Processes a full 16-token
-// KV page in parallel per iteration with 4-step half-warp shuffles and zero
-// local-memory register spills.
+// KV page per iteration with 4-step half-warp shuffles, single-barrier parallel
+// per-head epilogue merge (for `GROUP <= 4`), in-kernel atomic split-KV merge,
+// and zero local-memory register spills.
 template <uint32_t GROUP>
 __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
     const pie::bf16* __restrict__ q,
@@ -873,8 +939,9 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
         : v_page_stride_elems;
 
     const uint32_t slane = threadIdx.x & 15u;  // 0..15 (each owns 8 BF16 = 16 bytes)
-    const uint32_t sw = threadIdx.x >> 4;      // 0..15 (16 tokens in parallel!)
+    const uint32_t sw = threadIdx.x >> 4;      // 0..15 (16 tokens = 1 full page!)
     const uint32_t d0 = slane * 8u;
+    const uint32_t half_mask = (sw & 1u) ? 0xffff0000u : 0x0000ffffu;
 
     constexpr float kLog2E = 1.4426950408889634f;
     constexpr float kLn2 = 0.6931471805599453f;
@@ -974,7 +1041,6 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
                     for (uint32_t e = 1u; e < 8u; ++e) {
                         dot = fmaf(q_reg[g][e], kf[e], dot);
                     }
-                    const uint32_t half_mask = (sw & 1u) ? 0xffff0000u : 0x0000ffffu;
 #pragma unroll
                     for (int s = 8; s > 0; s >>= 1) {
                         dot += __shfl_xor_sync(half_mask, dot, s);
@@ -999,27 +1065,26 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
         }
     }
 
-    // 16-subwarp shared-memory merge (8.5 KiB SMEM).
     __shared__ float s_m[16][GROUP];
     __shared__ float s_l[16][GROUP];
-    __shared__ float s_acc[16][128];
-    if (slane == 0u) {
+    if constexpr (GROUP <= 4u) {
+        // Single-barrier parallel per-head merge (`GROUP <= 4`: 8..32 KiB SMEM).
+        __shared__ float s_acc[16][GROUP][128];
 #pragma unroll
         for (uint32_t g = 0u; g < GROUP; ++g) {
-            s_m[sw][g] = m_max[g];
-            s_l[sw][g] = l_sum[g];
-        }
-    }
-    __syncthreads();
-
+            if (slane == 0u) {
+                s_m[sw][g] = m_max[g];
+                s_l[sw][g] = l_sum[g];
+            }
 #pragma unroll
-    for (uint32_t g = 0u; g < GROUP; ++g) {
-#pragma unroll
-        for (uint32_t e = 0u; e < 8u; ++e) {
-            s_acc[sw][d0 + e] = acc_reg[g][e];
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                s_acc[sw][g][d0 + e] = acc_reg[g][e];
+            }
         }
         __syncthreads();
-        if (sw == 0u) {
+
+        if (sw < GROUP) {
+            const uint32_t g = sw;
             float mg = -1.0e38f;
 #pragma unroll
             for (uint32_t w = 0u; w < 16u; ++w) {
@@ -1034,7 +1099,7 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
                     l_tot += s_l[w][g] * sc;
 #pragma unroll
                     for (uint32_t e = 0u; e < 8u; ++e) {
-                        out_f[e] = fmaf(sc, s_acc[w][d0 + e], out_f[e]);
+                        out_f[e] = fmaf(sc, s_acc[w][g][d0 + e], out_f[e]);
                     }
                 }
             }
@@ -1063,53 +1128,182 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
                 }
             }
         }
+    } else {
+        // `GROUP == 8`: reuse 8 KiB accumulator buffer across heads to stay well
+        // under the 48 KiB default static SMEM limit.
+        __shared__ float s_acc[16][128];
+        if (slane == 0u) {
+#pragma unroll
+            for (uint32_t g = 0u; g < GROUP; ++g) {
+                s_m[sw][g] = m_max[g];
+                s_l[sw][g] = l_sum[g];
+            }
+        }
         __syncthreads();
+#pragma unroll
+        for (uint32_t g = 0u; g < GROUP; ++g) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                s_acc[sw][d0 + e] = acc_reg[g][e];
+            }
+            __syncthreads();
+            if (sw == 0u) {
+                float mg = -1.0e38f;
+#pragma unroll
+                for (uint32_t w = 0u; w < 16u; ++w) {
+                    if (s_l[w][g] > 0.0f && s_m[w][g] > mg) mg = s_m[w][g];
+                }
+                float l_tot = 0.0f;
+                float out_f[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (uint32_t w = 0u; w < 16u; ++w) {
+                    if (s_l[w][g] > 0.0f) {
+                        const float sc = exp2f(s_m[w][g] - mg);
+                        l_tot += s_l[w][g] * sc;
+#pragma unroll
+                        for (uint32_t e = 0u; e < 8u; ++e) {
+                            out_f[e] = fmaf(sc, s_acc[w][d0 + e], out_f[e]);
+                        }
+                    }
+                }
+                const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+                const uint32_t qh = qh0 + g;
+                if (item.num_splits == 1u) {
+                    pie::bf16* orow = out + (static_cast<size_t>(item.q_row) * q_heads + qh) * 128u;
+                    pie::bf16 out8[8];
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) out8[e] = pie::f32_to_bf16(out_f[e] * inv_l);
+                    reinterpret_cast<uint4*>(orow)[slane] = *reinterpret_cast<const uint4*>(out8);
+                } else if (item.split_idx < max_splits_cap) {
+                    float* partial_o = partial_buf;
+                    float* partial_lse = partial_buf
+                        + static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap * 128u;
+                    const uint32_t scratch_row = item.q_row - item._pad0;
+                    const size_t slot =
+                        (static_cast<size_t>(scratch_row) * q_heads + qh) * max_splits_cap + item.split_idx;
+                    float* po = partial_o + slot * 128u;
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        po[d0 + e] = out_f[e] * inv_l;
+                    }
+                    if (slane == 0u) {
+                        partial_lse[slot] = (l_tot > 0.0f) ? (mg * kLn2 + logf(l_tot)) : -1.0e38f;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (item.num_splits > 1u && item.split_idx < max_splits_cap) {
+        __syncthreads();
+        const uint32_t scratch_row = item.q_row - item._pad0;
+        const size_t total_slots = static_cast<size_t>(bucket_rows) * q_heads * max_splits_cap;
+        float* partial_o = partial_buf;
+        float* partial_lse = partial_buf + total_slots * 128u;
+        uint32_t* split_counters = reinterpret_cast<uint32_t*>(partial_lse + total_slots);
+        __threadfence();
+        __shared__ uint32_t s_is_last;
+        if (threadIdx.x == 0u) {
+            const size_t cidx = static_cast<size_t>(scratch_row) * kv_heads + kvh;
+            const uint32_t done = atomicAdd(&split_counters[cidx], 1u) + 1u;
+            if (done == item.num_splits) {
+                split_counters[cidx] = 0u;
+                s_is_last = 1u;
+            } else {
+                s_is_last = 0u;
+            }
+        }
+        __syncthreads();
+        if (s_is_last && sw < GROUP) {
+            const uint32_t g = sw;
+            const uint32_t nsp = (item.num_splits < max_splits_cap) ? item.num_splits : max_splits_cap;
+            const uint32_t qh = qh0 + g;
+            const size_t base_slot = (static_cast<size_t>(scratch_row) * q_heads + qh) * max_splits_cap;
+            float m = -1.0e38f;
+            for (uint32_t sp = 0u; sp < nsp; ++sp) {
+                const float lse = __ldcg(&partial_lse[base_slot + sp]);
+                if (lse > m) m = lse;
+            }
+            float denom = 0.0f;
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (uint32_t sp = 0u; sp < nsp; ++sp) {
+                const float lse = __ldcg(&partial_lse[base_slot + sp]);
+                if (lse > -1.0e37f) {
+                    const float w = expf(lse - m);
+                    denom += w;
+                    const float* po = partial_o + (base_slot + sp) * 128u;
+#pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        acc[e] = fmaf(w, __ldcg(&po[d0 + e]), acc[e]);
+                    }
+                }
+            }
+            const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+            pie::bf16* orow = out + (static_cast<size_t>(item.q_row) * q_heads + qh) * 128u;
+            pie::bf16 out8[8];
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) out8[e] = pie::f32_to_bf16(acc[e] * inv_d);
+            reinterpret_cast<uint4*>(orow)[slane] = *reinterpret_cast<const uint4*>(out8);
+        }
     }
 }
 
 }  // namespace pie::attn
 
-// High-throughput KV-parallel + GQA-shared paged attention worker for
-// `head_dim == 64` (128 threads, 4 warps) and `head_dim == 128` (256 threads,
-// 16 subwarps with `uint4` 128-bit loads), `group_size in {1, 2, 4, 8}`.
-extern "C" __global__ void pie_paged_attn_bf16_gqa(
-    const pie::bf16* __restrict__ q,
-    const pie::bf16* __restrict__ k_pages,
-    const pie::bf16* __restrict__ v_pages,
-    const pie::PieSeqKvMeta* __restrict__ meta,
-    const void* __restrict__ step_plan_slab,
-    const float* __restrict__ sinks,
-    float* __restrict__ partial_buf,
-    pie::bf16* __restrict__ out,
-    uint32_t bucket_rows,
-    uint32_t q_heads,
-    uint32_t kv_heads,
-    uint32_t head_dim,
-    uint64_t k_page_stride_elems,
-    uint64_t v_page_stride_elems,
-    float sm_scale,
-    float softcap,
+// Specialized KV-parallel + GQA-shared paged attention entry points for
+// `head_dim in {64, 128}` and `group_size in {1, 2, 4, 8}`, selected at
+// `load()` time by `attn.poem` so each variant gets its exact minimal register
+// count and shared-memory footprint (no cross-case register/SMEM bloat).
+#define PIE_PAGED_GQA_ARGS                                                            \
+    const pie::bf16* __restrict__ q,                                                  \
+    const pie::bf16* __restrict__ k_pages,                                            \
+    const pie::bf16* __restrict__ v_pages,                                            \
+    const pie::PieSeqKvMeta* __restrict__ meta,                                       \
+    const void* __restrict__ step_plan_slab,                                          \
+    const float* __restrict__ sinks,                                                  \
+    float* __restrict__ partial_buf,                                                  \
+    pie::bf16* __restrict__ out,                                                      \
+    uint32_t bucket_rows,                                                             \
+    uint32_t q_heads,                                                                 \
+    uint32_t kv_heads,                                                                \
+    uint32_t head_dim,                                                                \
+    uint64_t k_page_stride_elems,                                                     \
+    uint64_t v_page_stride_elems,                                                     \
+    float sm_scale,                                                                   \
+    float softcap,                                                                    \
     uint32_t max_splits_cap
-) {
-    const uint32_t group_size = q_heads / kv_heads;
-    if (head_dim == 128u) {
-        switch (group_size) {
-            case 1u: pie::attn::paged_attn_bf16_gqa_d128_impl<1u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap); break;
-            case 2u: pie::attn::paged_attn_bf16_gqa_d128_impl<2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap); break;
-            case 4u: pie::attn::paged_attn_bf16_gqa_d128_impl<4u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap); break;
-            case 8u: pie::attn::paged_attn_bf16_gqa_d128_impl<8u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap); break;
-            default: break;
-        }
-    } else if (head_dim == 64u) {
-        switch (group_size) {
-            case 1u: pie::attn::paged_attn_bf16_gqa_impl<1u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap); break;
-            case 2u: pie::attn::paged_attn_bf16_gqa_impl<2u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap); break;
-            case 4u: pie::attn::paged_attn_bf16_gqa_impl<4u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap); break;
-            case 8u: pie::attn::paged_attn_bf16_gqa_impl<8u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap); break;
-            default: break;
-        }
-    }
+
+extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g1(PIE_PAGED_GQA_ARGS) {
+    (void)head_dim;
+    pie::attn::paged_attn_bf16_gqa_d128_impl<1u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
+extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g2(PIE_PAGED_GQA_ARGS) {
+    (void)head_dim;
+    pie::attn::paged_attn_bf16_gqa_d128_impl<2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+}
+extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g4(PIE_PAGED_GQA_ARGS) {
+    (void)head_dim;
+    pie::attn::paged_attn_bf16_gqa_d128_impl<4u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+}
+extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g8(PIE_PAGED_GQA_ARGS) {
+    (void)head_dim;
+    pie::attn::paged_attn_bf16_gqa_d128_impl<8u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+}
+extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g1(PIE_PAGED_GQA_ARGS) {
+    pie::attn::paged_attn_bf16_gqa_impl<1u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+}
+extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g2(PIE_PAGED_GQA_ARGS) {
+    pie::attn::paged_attn_bf16_gqa_impl<2u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+}
+extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g4(PIE_PAGED_GQA_ARGS) {
+    pie::attn::paged_attn_bf16_gqa_impl<4u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+}
+extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g8(PIE_PAGED_GQA_ARGS) {
+    pie::attn::paged_attn_bf16_gqa_impl<8u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
+}
+
+#undef PIE_PAGED_GQA_ARGS
 
 // Merge pass: combines split-KV partials for rows whose `num_splits > 1`.
 extern "C" __global__ void pie_paged_merge_bf16(

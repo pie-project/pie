@@ -491,7 +491,8 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             "pie_paged_step_prepare",
             "pie_paged_attn_bf16",
             "pie_paged_attn_bf16_warp",
-            "pie_paged_attn_bf16_gqa",
+            "pie_paged_attn_bf16_gqa_d128_g4",
+            "pie_paged_attn_bf16_gqa_d64_g4",
             "pie_paged_merge_bf16",
         ],
     )
@@ -499,7 +500,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
 
     let mut module: dr::CUmodule = core::ptr::null_mut();
     #[allow(unsafe_code)]
-    let (fn_prep, fn_work_scalar, fn_work_warp, fn_work_gqa, fn_merge) = unsafe {
+    let (fn_prep, fn_work_scalar, fn_work_warp, fn_work_gqa_d128_g4, fn_work_gqa_d64_g4, fn_merge) = unsafe {
         assert_eq!(
             dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
             dr::CUresult::CUDA_SUCCESS
@@ -518,7 +519,8 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             get_fn("pie_paged_step_prepare"),
             get_fn("pie_paged_attn_bf16"),
             get_fn("pie_paged_attn_bf16_warp"),
-            get_fn("pie_paged_attn_bf16_gqa"),
+            get_fn("pie_paged_attn_bf16_gqa_d128_g4"),
+            get_fn("pie_paged_attn_bf16_gqa_d64_g4"),
             get_fn("pie_paged_merge_bf16"),
         )
     };
@@ -576,6 +578,15 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             test_graph_replay: false,
         },
         Case {
+            name: "decode_long_kv_atomic_split_merge_hd128",
+            head_dim: 128,
+            q_lens: &[1, 1],
+            kv_lens: &[2500, 1800],
+            window_len: 0,
+            causal: true,
+            test_graph_replay: true,
+        },
+        Case {
             name: "sliding_window_32_hd96_scalar",
             head_dim: 96,
             q_lens: &[1, 4],
@@ -612,9 +623,10 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let PassOp::Launch(work_pass) = &plan.passes[0] else {
             panic!("expected work LaunchPass");
         };
-        let PassOp::Launch(merge_pass) = &plan.passes[1] else {
-            panic!("expected merge LaunchPass");
-        };
+        let merge_pass = plan.passes.get(1).map(|p| match p {
+            PassOp::Launch(lp) => lp,
+            _ => panic!("expected merge LaunchPass"),
+        });
 
         // Build ragged KV page tables.
         let mut qo_indptr = vec![0u32];
@@ -716,15 +728,17 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let d_out = Buffer::zeroed(q_h.len() * 2).expect("d_out");
         let d_counter = Buffer::zeroed(4).expect("d_counter");
 
-        let fn_work = if work_pass.entry == "pie_paged_attn_bf16_gqa" {
-            fn_work_gqa
+        let fn_work = if work_pass.entry == "pie_paged_attn_bf16_gqa_d128_g4" {
+            fn_work_gqa_d128_g4
+        } else if work_pass.entry == "pie_paged_attn_bf16_gqa_d64_g4" {
+            fn_work_gqa_d64_g4
         } else if work_pass.entry == "pie_paged_attn_bf16_warp" {
             fn_work_warp
         } else {
             fn_work_scalar
         };
         let max_work_items = work_pass.grid[0];
-        let max_splits = if props.num_sm >= 100 { 32u32 } else { 16u32 };
+        let max_splits = 16u32;
 
         let launch_step_4_layers = || {
             let mut p_meta = d_meta.ptr();
@@ -818,27 +832,6 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
                     attrs: core::ptr::null_mut(),
                     numAttrs: 0,
                 };
-                let mut merge_args: [*mut c_void; 7] = [
-                    (&raw mut p_plan).cast(),
-                    (&raw mut p_scratch).cast(),
-                    (&raw mut p_out).cast(),
-                    (&raw mut p_bucket).cast(),
-                    (&raw mut p_qh).cast(),
-                    (&raw mut p_hd).cast(),
-                    (&raw mut p_max_sp).cast(),
-                ];
-                let merge_cfg = dr::CUlaunchConfig {
-                    gridDimX: merge_pass.grid[0],
-                    gridDimY: merge_pass.grid[1],
-                    gridDimZ: merge_pass.grid[2],
-                    blockDimX: merge_pass.block[0],
-                    blockDimY: merge_pass.block[1],
-                    blockDimZ: merge_pass.block[2],
-                    sharedMemBytes: 0,
-                    hStream: stream.cast(),
-                    attrs: core::ptr::null_mut(),
-                    numAttrs: 0,
-                };
                 #[allow(unsafe_code)]
                 unsafe {
                     assert_eq!(
@@ -850,15 +843,41 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
                         ),
                         dr::CUresult::CUDA_SUCCESS
                     );
-                    assert_eq!(
-                        dr::cuLaunchKernelEx(
-                            &raw const merge_cfg,
-                            fn_merge,
-                            merge_args.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        dr::CUresult::CUDA_SUCCESS
-                    );
+                }
+                if let Some(merge_pass) = merge_pass {
+                    let mut merge_args: [*mut c_void; 7] = [
+                        (&raw mut p_plan).cast(),
+                        (&raw mut p_scratch).cast(),
+                        (&raw mut p_out).cast(),
+                        (&raw mut p_bucket).cast(),
+                        (&raw mut p_qh).cast(),
+                        (&raw mut p_hd).cast(),
+                        (&raw mut p_max_sp).cast(),
+                    ];
+                    let merge_cfg = dr::CUlaunchConfig {
+                        gridDimX: merge_pass.grid[0],
+                        gridDimY: merge_pass.grid[1],
+                        gridDimZ: merge_pass.grid[2],
+                        blockDimX: merge_pass.block[0],
+                        blockDimY: merge_pass.block[1],
+                        blockDimZ: merge_pass.block[2],
+                        sharedMemBytes: 0,
+                        hStream: stream.cast(),
+                        attrs: core::ptr::null_mut(),
+                        numAttrs: 0,
+                    };
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        assert_eq!(
+                            dr::cuLaunchKernelEx(
+                                &raw const merge_cfg,
+                                fn_merge,
+                                merge_args.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            dr::CUresult::CUDA_SUCCESS
+                        );
+                    }
                 }
             }
         };

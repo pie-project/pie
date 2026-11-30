@@ -188,15 +188,15 @@ kernel(
     ],
 )
 
-# 5. fused.relu2
+# 5. fused.relu2 (handles both `[Tokens, W]` and MoE `[TokensTimes(top_k), W]` via `call.fan`)
 def _relu2_bf16(call, dev):
     w = call.cols("x")
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_relu2_bf16",
-        grid = [call.bucket_rows, 1, 1],
+        grid = [call.bucket_rows * call.fan, 1, 1],
         block = [_block_for(w), 1, 1],
-        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w],
+        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, call.fan],
     )
 
 def _relu2_f32(call, dev):
@@ -204,9 +204,9 @@ def _relu2_f32(call, dev):
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_relu2_f32",
-        grid = [call.bucket_rows, 1, 1],
+        grid = [call.bucket_rows * call.fan, 1, 1],
         block = [_block_for(w), 1, 1],
-        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w],
+        args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, call.fan],
     )
 
 kernel(
