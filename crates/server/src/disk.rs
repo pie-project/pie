@@ -4,25 +4,6 @@ pub fn engine_cache_dir(home: &Path) -> PathBuf {
     home.join("cache")
 }
 
-/// Pre-populates the engine's on-disk JIT code-object cache with the standard
-/// score-capture kernels (`score_capture` across head-dim stamps, `score_pages`,
-/// `score_gather`, and `score_scatter`) on `ordinal` so serving boots hit warm
-/// code objects with zero cold JIT. Returns the number of kernels ensured in
-/// the cache (0 on backends without JIT code-object caches).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn prewarm_score_kernels(ordinal: i32, cache_dir: &Path) -> anyhow::Result<usize> {
-    #[cfg(feature = "engine-cuda")]
-    {
-        engine_cuda::scores::prewarm_score_kernels(ordinal, Some(cache_dir))
-            .map_err(|why| anyhow::anyhow!("prewarm score kernels on device {ordinal}: {why}"))
-    }
-    #[cfg(not(feature = "engine-cuda"))]
-    {
-        let _ = (ordinal, cache_dir);
-        Ok(0)
-    }
-}
-
 /// Where a load's kv slot files live when the config names no path.
 ///
 /// A persistent tier holds kv computed from these exact weights and is read

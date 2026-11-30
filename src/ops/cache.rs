@@ -13,20 +13,12 @@ pub enum CacheCmd {
         #[arg(long)]
         yes: bool,
     },
-
-    /// Pre-compile and cache JIT score-capture kernels so serving boots avoid cold JIT.
-    Warm {
-        /// Device ordinal to compile code objects for.
-        #[arg(long, default_value_t = 0)]
-        device: i32,
-    },
 }
 
 pub fn run(cmd: CacheCmd) -> Result<Answer> {
     match cmd {
         CacheCmd::List => list(),
         CacheCmd::Clear { names, yes } => clear(names, yes),
-        CacheCmd::Warm { device } => warm(device),
     }
 }
 
@@ -224,20 +216,6 @@ fn clear(names: Vec<String>, skip_confirm: bool) -> Result<Answer> {
         }
     }
     Ok(Answer::did(format!("freed {}", ui::bytes(freed))))
-}
-
-fn warm(device: i32) -> Result<Answer> {
-    let cache_dir = disk::engine_cache_dir(&crate::paths::pie_home());
-    let warmed = disk::prewarm_score_kernels(device, &cache_dir)?;
-    if warmed == 0 {
-        return Ok(Answer::noop(
-            "no JIT score-capture kernels to prewarm on this build/device",
-        ));
-    }
-    Ok(Answer::did(format!(
-        "cached {warmed} score-capture kernel(s) under {}",
-        ui::short_path(&cache_dir)
-    )))
 }
 
 #[cfg(test)]

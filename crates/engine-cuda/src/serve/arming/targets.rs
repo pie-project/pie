@@ -523,12 +523,7 @@ impl Shell {
             Kind::Idle => 5,
         };
         targets.sort_by_key(|(bucket, target, _)| {
-            (
-                Some(*bucket) != top,
-                rank(target.kind()),
-                *bucket,
-                target_is_scored(target, &deployment.scored),
-            )
+            (Some(*bucket) != top, rank(target.kind()), *bucket)
         });
         if targets.is_empty() {
             return None;
