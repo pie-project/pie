@@ -509,14 +509,17 @@ impl RsStore {
     /// Attaches a logical VM tracker to this store's device record and buffer pools
     /// so `VmPool` mirrors every logical record / `RsBuffer` / `WindowBuffer` slot.
     pub fn attach_vm_tracker(&mut self, tracker: std::sync::Arc<crate::store::vm::VmTracker>) {
-        // Partition logical ID bands cleanly (1M IDs each, all well below DISK_ROWS)
-        // so suspended working sets can retain logical IDs without colliding across shapes.
+        // Partition logical ID bands into strictly disjoint 1M-ID ranges (all well
+        // below DISK_ROWS) so suspended working sets retain logical IDs without
+        // overlapping across slots/pages/wpages/host pools.
         const BAND: u32 = 1 << 20;
-        self.slots.set_vm_base(0);
-        self.pages.set_vm_base(BAND);
+        self.slots.set_vm_band(0, BAND);
+        self.pages.set_vm_band(BAND, BAND);
         self.pages_at = BAND;
-        self.wpages.set_vm_base(BAND * 2);
-        self.host_slots.set_vm_base(BAND * 3);
+        self.wpages.set_vm_band(BAND * 2, BAND);
+        self.host_slots.set_vm_band(BAND * 3, BAND);
+        self.host_pages.set_vm_band(BAND * 4, BAND);
+        self.host_wpages.set_vm_band(BAND * 5, BAND);
         if self.slots.is_shared() {
             self.slots.attach_vm(
                 std::sync::Arc::clone(&tracker),

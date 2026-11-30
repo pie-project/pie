@@ -53,6 +53,13 @@ struct VmIdMap {
 }
 
 impl VmIdMap {
+    fn starting_at(start: u32) -> Self {
+        Self {
+            next_id: start,
+            ..Self::default()
+        }
+    }
+
     fn mint(&mut self, credit: u32) -> u32 {
         let lid = if let Some(id) = self.free_ids.pop() {
             id
@@ -265,24 +272,33 @@ impl<I: PoolId> ShapePool<I> {
     }
 
     /// Attaches a Phase 0b logical VM `Pin`/`Unpin` tracker to this pool.
+    ///
+    /// For shared list/ring shapes (`Backing::Shape`), ref `0` is the reserved
+    /// null-chunk sentinel (e.g. `pipeline::fire::rs::note_reads` treats `id == 0`
+    /// as unmapped/null), so logical IDs start at `1` just like `SharedPool`.
     pub fn attach_vm(
         &mut self,
         tracker: Arc<crate::store::vm::VmTracker>,
         kind: ::engine::wire::PageKind,
     ) {
+        let first_id = match self.slots {
+            Backing::Shape(_, _) => 1,
+            Backing::Own(_) | Backing::Records(_) => 0,
+        };
         self.vm = Some((tracker, kind));
-        self.vm_ids = Some(VmIdMap::default());
+        self.vm_ids = Some(VmIdMap::starting_at(first_id));
     }
 
-    /// Re-bases this pool's logical ID band before any allocations occur (used by
-    /// `RsStore` to give Records / RsBuffer / WindowBuffer non-overlapping 16M-ID bands).
-    pub fn set_vm_base(&mut self, base: u32) {
+    /// Re-bases this pool's logical ID band `[base, base + width)` before any
+    /// allocations occur (used by `RsStore` to give every sub-pool a strictly
+    /// disjoint logical ID band well below `DISK_ROWS`).
+    pub fn set_vm_band(&mut self, base: u32, width: u32) {
         debug_assert!(
             self.vm_ids.as_ref().is_none_or(|m| m.live.is_empty()),
-            "set_vm_base must be called before any allocation"
+            "set_vm_band must be called before any allocation"
         );
         self.base = base;
-        self.ids_end = base.saturating_add(1 << 24);
+        self.ids_end = base.saturating_add(width);
     }
 
     /// Returns the number of logical IDs currently held in VM-suspended state.
@@ -1210,6 +1226,12 @@ mod seats_tests {
 
         // Fill all 12 device slots (3 non-reserved chunks * 4 slots/chunk).
         let first = pool.try_alloc_n(12).expect("initial 12 slots");
+        // Ref 0 is the reserved null-chunk sentinel; Backing::Shape logical IDs
+        // must never mint 0 (regression test for RsStore note_reads id != 0).
+        assert!(
+            first.iter().all(|id| id.0 >= 1),
+            "Backing::Shape VM pool must never mint null sentinel ID 0: {first:?}"
+        );
         assert!(pool.try_alloc_n(1).is_none());
 
         // Suspend all 12 logical pages (releases device credits back to SharedPool).
