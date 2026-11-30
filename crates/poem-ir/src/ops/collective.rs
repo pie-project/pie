@@ -3,16 +3,21 @@ use serde::{Deserialize, Serialize};
 use crate::Op;
 use crate::value::ValueId;
 
-/// Which communicator group a collective synchronises over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CommId {
-    /// Tensor-parallel group: ranks share the cohort's exact batch classes.
-    Tp,
-    /// Expert-parallel group: ranks run independent DP-Attention batches
-    /// (including idle ranks), so collectives may never sit under a batch guard.
-    Ep,
-    /// Pipeline-parallel stage link.
-    Pp,
+/// A logical communicator: the channel a collective synchronises over,
+/// shared by `poem-ir`, `comm`, the engines and `shard`.
+///
+/// The number names a channel; it carries no meaning for compiler rules.
+/// Rules that depend on what a collective does ask the variant
+/// ([`Collective::is_tp_reduce`], [`Collective::is_expert_exchange`]), never
+/// the id.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct CommId(pub u32);
+
+impl CommId {
+    /// The default intra-stage tensor-parallel communicator.
+    pub const DEFAULT_TP: CommId = CommId(0);
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
@@ -94,14 +99,82 @@ pub enum Collective {
 }
 
 impl Collective {
-    /// The communicator group this collective synchronises across.
+    /// A tensor-parallel reduction over one stage's ranks: `AllReduce`,
+    /// `AllGather` or `ReduceScatter`. Every variant is listed, so a new one
+    /// (a pipeline `Send`/`Recv`, say) is classified on purpose.
     #[must_use]
-    pub const fn comm(&self) -> CommId {
+    pub const fn is_tp_reduce(&self) -> bool {
         match self {
             Collective::AllReduce { .. }
             | Collective::AllGather { .. }
-            | Collective::ReduceScatter { .. } => CommId::Tp,
-            Collective::Dispatch { .. } | Collective::Combine { .. } => CommId::Ep,
+            | Collective::ReduceScatter { .. } => true,
+            Collective::Dispatch { .. } | Collective::Combine { .. } => false,
         }
+    }
+
+    /// An expert-parallel token exchange: `Dispatch` or `Combine`. EP ranks
+    /// run independent batches, so these never sit under a batch-class guard.
+    #[must_use]
+    pub const fn is_expert_exchange(&self) -> bool {
+        match self {
+            Collective::Dispatch { .. } | Collective::Combine { .. } => true,
+            Collective::AllReduce { .. }
+            | Collective::AllGather { .. }
+            | Collective::ReduceScatter { .. } => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn every_variant() -> Vec<Collective> {
+        let v = ValueId(0);
+        vec![
+            Collective::AllReduce { buf: v, buf_out: v },
+            Collective::AllGather { x: v, y: v },
+            Collective::ReduceScatter { x: v, y: v },
+            Collective::Dispatch {
+                x: v,
+                routes: v,
+                weights: None,
+                ep: 2,
+                experts: 8,
+                slots: 4,
+                top_k: 2,
+                layer: 0,
+                rows: v,
+                local: v,
+                row_weights: None,
+                origin: v,
+                counts: v,
+            },
+            Collective::Combine {
+                y: v,
+                origin: v,
+                local: v,
+                ep: 2,
+                top_k: 2,
+                routed: v,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_collective_is_a_tp_reduce_or_an_expert_exchange_never_both() {
+        for c in every_variant() {
+            let (tp, ep) = (c.is_tp_reduce(), c.is_expert_exchange());
+            assert!(tp != ep, "{c:?}: tp_reduce={tp} expert_exchange={ep}");
+            let want_ep = matches!(c, Collective::Dispatch { .. } | Collective::Combine { .. });
+            assert_eq!(ep, want_ep, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn comm_ids_are_plain_channel_numbers() {
+        assert_eq!(CommId::default(), CommId::DEFAULT_TP);
+        assert_eq!(CommId::DEFAULT_TP, CommId(0));
+        assert!(CommId(1) < CommId(100));
     }
 }

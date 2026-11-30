@@ -737,6 +737,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "comm"
+version = "0.6.0"
+dependencies = [
+ "cudarc",
+ "libc",
+ "libloading 0.9.0",
+ "pie-poem-ir",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "compact_str"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

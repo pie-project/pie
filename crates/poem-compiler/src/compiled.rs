@@ -309,8 +309,8 @@ pub struct Region {
     pub open: Option<EventId>,
     pub close: Option<EventId>,
     pub collective: bool,
-    /// True when this region contains a `CommId::Ep` collective (e.g.
-    /// `Dispatch`/`Combine`), which must NEVER be placed under a batch-class
+    /// True when this region contains an expert exchange
+    /// ([`poem_ir::Collective::is_expert_exchange`]: `Dispatch`/`Combine`), which must NEVER be placed under a batch-class
     /// `If`/`Switch` guard because EP ranks run independent batches.
     pub ep_collective: bool,
     /// True when this region contains a cover whose realization unconditionally

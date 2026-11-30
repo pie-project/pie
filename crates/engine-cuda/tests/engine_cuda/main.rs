@@ -105,6 +105,8 @@ mod an_exported_kv_stays_mapped;
 mod an_output_of_ids_reads_as_stored;
 #[cfg(feature = "rocm")]
 mod blocks_that_meet_run_on_a_few_units;
+#[cfg(feature = "rocm")]
+mod score_rows_gather_and_scatter_on_rocm;
 mod every_catalog_deployment_dispatches;
 mod every_diagnostic_is_a_word_the_boot_states;
 #[cfg(feature = "device")]

@@ -43,6 +43,7 @@ members = [
 
     "crates/poem-ir",
     "crates/poem-ir-macros",
+    "crates/comm",
     "crates/poem",
     "crates/poem-compiler",
     "crates/pie-kernel-abi",
@@ -91,6 +92,7 @@ default-members = [
     "crates/eta-exec",
     "crates/poem-ir",
     "crates/poem-ir-macros",
+    "crates/comm",
     "crates/poem",
     "crates/poem-compiler",
     "crates/pie-kernel-abi",

@@ -60,11 +60,12 @@ pub(crate) fn coalesce_breaking(
         let j = j as u32;
         let phase = phase_of(trace, node, &mut outs);
         let axis = node_axis(trace, j, node, &mut outs)?;
+        // Every collective, whatever it synchronises (a TP reduction, an EP
+        // exchange, and a pipeline Send/Recv once the IR states one), makes a
+        // collective region: its peers issue it whatever their batch, so it
+        // never sits under a batch-class guard.
         let collective = matches!(node.op, Operation::Collective(_));
-        let ep_collective = matches!(
-            &node.op,
-            Operation::Collective(c) if c.comm() == poem_ir::CommId::Ep
-        );
+        let ep_collective = matches!(&node.op, Operation::Collective(c) if c.is_expert_exchange());
         let eager_only = cover_of[j as usize]
             .and_then(|cid| trace.covers.get(cid.0 as usize))
             .is_some_and(|cover| cover_forces_eager(trace, cover));
