@@ -136,25 +136,173 @@ pub struct GdnGatesMatch {
 pub fn decode_gdn_gates(nodes: &[crate::Node]) -> Option<GdnGatesMatch> {
     use crate::{BinaryOp, Elemwise, Gather, Node, Operation, UnaryOp};
     let [
-        Node { op: Operation::Gather(Gather::SplitRows { x: ba, left: b, right: a, .. }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Cast { x: b_in, y: bf }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Cast { x: a_in, y: af }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: z0, y: dt_bias, op: BinaryOp::Add, z }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Unary { x: ez_in, op: UnaryOp::Exp, y: ez }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Fill { like: f1, value: v1, width: 1, y: one }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: p0, y: p1, op: BinaryOp::Add, z: ez1 }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Unary { x: ln_in, op: UnaryOp::Log, y: sp_raw }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Fill { like: f20, value: v20, width: 1, y: twenty }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: gt0, y: gt1, op: BinaryOp::Gt, z: over }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Select { cond, a: sa, b: sb, y: sp }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Fill { like: f0, value: v0, width: 1, y: zero }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: zm0, y: zm1, op: BinaryOp::Mul, z: zero_af }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: al0, y: a_log, op: BinaryOp::Add, z: al_row }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Unary { x: ea_in, op: UnaryOp::Exp, y: exp_al }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Binary { x: gm0, y: gm1, op: BinaryOp::Mul, z: g_pos }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Unary { x: ng_in, op: UnaryOp::Neg, y: g }), .. },
-        Node { op: Operation::Elemwise(Elemwise::Unary { x: sg_in, op: UnaryOp::Sigmoid, y: beta }), .. },
-        Node { op: Operation::Gather(Gather::ConcatCols { xs, y: gates }), .. },
+        Node {
+            op:
+                Operation::Gather(Gather::SplitRows {
+                    x: ba,
+                    left: b,
+                    right: a,
+                    ..
+                }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: b_in, y: bf }),
+            ..
+        },
+        Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: a_in, y: af }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: z0,
+                    y: dt_bias,
+                    op: BinaryOp::Add,
+                    z,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: ez_in,
+                    op: UnaryOp::Exp,
+                    y: ez,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: f1,
+                    value: v1,
+                    width: 1,
+                    y: one,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: p0,
+                    y: p1,
+                    op: BinaryOp::Add,
+                    z: ez1,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: ln_in,
+                    op: UnaryOp::Log,
+                    y: sp_raw,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: f20,
+                    value: v20,
+                    width: 1,
+                    y: twenty,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: gt0,
+                    y: gt1,
+                    op: BinaryOp::Gt,
+                    z: over,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Select {
+                    cond,
+                    a: sa,
+                    b: sb,
+                    y: sp,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: f0,
+                    value: v0,
+                    width: 1,
+                    y: zero,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: zm0,
+                    y: zm1,
+                    op: BinaryOp::Mul,
+                    z: zero_af,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: al0,
+                    y: a_log,
+                    op: BinaryOp::Add,
+                    z: al_row,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: ea_in,
+                    op: UnaryOp::Exp,
+                    y: exp_al,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: gm0,
+                    y: gm1,
+                    op: BinaryOp::Mul,
+                    z: g_pos,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: ng_in,
+                    op: UnaryOp::Neg,
+                    y: g,
+                }),
+            ..
+        },
+        Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: sg_in,
+                    op: UnaryOp::Sigmoid,
+                    y: beta,
+                }),
+            ..
+        },
+        Node {
+            op: Operation::Gather(Gather::ConcatCols { xs, y: gates }),
+            ..
+        },
     ] = nodes
     else {
         return None;
@@ -319,10 +467,7 @@ pub fn gdn_gates_of_slices(
 
     let split_idx = def_node(*b_id)?;
     let Operation::Gather(Gather::SplitRows {
-        x: ba,
-        left,
-        right,
-        ..
+        x: ba, left, right, ..
     }) = &nodes.get(split_idx)?.op
     else {
         return None;

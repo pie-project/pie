@@ -2,7 +2,7 @@
 //! reference: three rows over two adapters and a row with none, added onto a
 //! live output, at the baseline and (on SPIR-V) the subgroup tier.
 
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -59,7 +59,9 @@ fn the_lora_correction_answers_the_reference() {
             std::slice::from_ref(&want),
             &|g, o| {
                 let y = t(o[0].0, rows, out, Dtype::Bf16);
-                g.run(|c| kernels_slang::linear::lora::correct(c, tier, xt, at, bt, rt, y));
+                g.run(|c| {
+                    engine_gpu::kernels_slang::linear::lora::correct(c, tier, xt, at, bt, rt, y)
+                });
             },
         );
     }

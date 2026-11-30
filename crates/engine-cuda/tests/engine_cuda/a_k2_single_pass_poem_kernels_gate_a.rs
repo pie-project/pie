@@ -162,7 +162,10 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
         );
     }
     let get_fn = |name: &str| -> dr::CUfunction {
-        let lowered = compiled.lowered_names.get(name).map_or(name, String::as_str);
+        let lowered = compiled
+            .lowered_names
+            .get(name)
+            .map_or(name, String::as_str);
         let cname = CString::new(lowered).unwrap();
         let mut f: dr::CUfunction = core::ptr::null_mut();
         #[allow(unsafe_code)]
@@ -208,7 +211,12 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
         #[allow(unsafe_code)]
         unsafe {
             assert_eq!(
-                dr::cuLaunchKernelEx(&raw const cfg, func, args.as_mut_ptr(), core::ptr::null_mut()),
+                dr::cuLaunchKernelEx(
+                    &raw const cfg,
+                    func,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut()
+                ),
                 dr::CUresult::CUDA_SUCCESS
             );
         }
@@ -489,9 +497,7 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
             ],
         );
         let got = readback_bf16(&d_out, n);
-        let expected: Vec<f32> = (0..n)
-            .map(|i| x_f[i] / (1.0 + (-g_f[i]).exp()))
-            .collect();
+        let expected: Vec<f32> = (0..n).map(|i| x_f[i] / (1.0 + (-g_f[i]).exp())).collect();
         let c = cosine(&expected, &got);
         assert!(c >= 0.9999, "gate_sigmoid_mul Gate A failed: {c}");
     }
@@ -672,7 +678,9 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
         assert!(c >= 0.9999, "glu swiglu Gate A failed: {c}");
     }
 
-    eprintln!("Phase K2: all 14 elemwise_k2.cu single-pass kernels PASSED Gate A (>= 0.9999) on L40S!");
+    eprintln!(
+        "Phase K2: all 14 elemwise_k2.cu single-pass kernels PASSED Gate A (>= 0.9999) on L40S!"
+    );
 
     #[allow(unsafe_code)]
     unsafe {

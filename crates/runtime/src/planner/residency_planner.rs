@@ -16,7 +16,7 @@ use super::pool::{PoolPort, RunNeed};
 use super::proc::{PendingBind, Proc, Residency};
 use super::rank::Rank;
 use super::reclaim::Reclaim;
-use super::short::{Shortfall, Sink, WeightShed};
+use super::short::{Shortfall, Sink};
 use super::stats::PlannerStats;
 use super::wait::{EntryKey, WaitKind, Waiter};
 use super::{ProcessId, exec};
@@ -120,9 +120,6 @@ pub struct ResidencyPlanner {
     pub(super) short: parking_lot::Mutex<Shortfall>,
     /// Where that is said (`pressure::raise`, for this planner's engine).
     sink: Sink,
-    /// The engine's weight cache, shed before the device's shortfall is
-    /// said; `None` where no cache stands in front of the pool.
-    weight_shed: Option<WeightShed>,
 }
 
 /// How long a process waits at admission before it says why, and again
@@ -187,17 +184,7 @@ impl ResidencyPlanner {
             seat_room: Notify::new(),
             short: parking_lot::Mutex::new(Shortfall::default()),
             sink,
-            weight_shed: None,
         }
-    }
-
-    /// Sheds `shed` (the engine's weight cache) before a device shortfall
-    /// is said, so the policy lets no kv or state go while streamed weights
-    /// above their floor could go instead.
-    #[must_use]
-    pub fn weight_shed(mut self, shed: WeightShed) -> Self {
-        self.weight_shed = Some(shed);
-        self
     }
 
     /// What `units` take, in bytes, at this engine's scale; a unit of
@@ -291,18 +278,6 @@ impl ResidencyPlanner {
             short.take_said()
         };
         for (tier, bytes) in said {
-            // What the weight cache gave back comes free as the fires
-            // reading it retire; the next report says what is still short.
-            if tier == crate::policy::pressure::Tier::Device
-                && bytes > 0
-                && self.weight_shed.as_ref().is_some_and(|shed| shed() > 0)
-            {
-                tracing::debug!(
-                    bytes,
-                    "planner: the weight cache sheds before tier pressure"
-                );
-                continue;
-            }
             (self.sink)(tier, bytes);
         }
     }
@@ -2096,6 +2071,121 @@ impl ResidencyPlanner {
                 proc.reseating = false;
             }
         });
+    }
+
+    /// Preempts active resident Inferlets in Worker PLEX victim order when a
+    /// shard reports active-pin debt (`pinned_pages > target_capacity_pages`,
+    /// Rev 7 §2.4 / Phase 2 Track D).
+    ///
+    /// Selects the lowest-priority victims via [`Self::quote_and_pick`],
+    /// suspends them in the scheduler, and issues
+    /// `UnpinPages { mode: UnpinMode::Preserve }` through the engine's
+    /// [`crate::store::vm::VmTracker`] so the shard autonomously swaps their
+    /// pages to host/disk without losing computed state.
+    pub fn preempt_for_pin_debt(self: &Arc<Self>, debt_pages: u32) -> Vec<(ProcessId, Vec<u32>)> {
+        if debt_pages == 0 {
+            return Vec::new();
+        }
+        let candidates: Vec<(ProcessId, Rank)> = self.with_inner(|inner| {
+            inner
+                .procs
+                .iter()
+                .filter(|&(&pid, proc)| {
+                    proc.admitted
+                        && proc.state == Residency::Resident
+                        && !inner.killing.contains(&pid)
+                        && !inner.evicting.contains_key(&pid)
+                })
+                .map(|(&pid, proc)| (pid, proc.rank()))
+                .collect()
+        });
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let (model, engine) = self.port.locus();
+        let deficit = Reclaim {
+            pages: debt_pages,
+            rs: RsUnits::default(),
+        };
+        let room = Reclaim {
+            pages: u32::MAX,
+            rs: RsUnits {
+                slots: u32::MAX,
+                pages: u32::MAX,
+                ..RsUnits::default()
+            },
+        };
+        let (picks, _) = self.quote_and_pick(candidates, deficit, room, 0, model, engine);
+        if picks.is_empty() {
+            return Vec::new();
+        }
+
+        let stores = crate::store::registry::try_get(model, engine);
+        let tracker = crate::store::vm::tracker(engine);
+        let mut preempted = Vec::with_capacity(picks.len());
+
+        for (pid, _expected) in picks {
+            let ws_ids =
+                crate::inferlet::process::residency::kv_working_set_ids(pid, model, engine);
+            let rs_ws_ids =
+                crate::inferlet::process::residency::rs_working_set_ids(pid, model, engine);
+            let pages: Vec<u32> = if let Some(stores) = &stores
+                && !ws_ids.is_empty()
+            {
+                crate::store::registry::with_kv_lock(&stores.kv, "vm-debt-pages", |kv| {
+                    let movable: Vec<u32> = kv
+                        .movable_resident_pages_each(std::slice::from_ref(&ws_ids))
+                        .into_iter()
+                        .flatten()
+                        .map(|p| p.0)
+                        .collect();
+                    let _ = kv.vm_suspend(&ws_ids);
+                    movable
+                })
+            } else {
+                Vec::new()
+            };
+            if let Some(stores) = &stores
+                && !rs_ws_ids.is_empty()
+            {
+                let _ = stores.rs.lock().unwrap().vm_suspend(&rs_ws_ids);
+            }
+
+            self.with_inner(|inner| {
+                if let Some(proc) = inner.procs.get_mut(&pid)
+                    && proc.state == Residency::Resident
+                {
+                    proc.state = Residency::Evicted;
+                }
+            });
+            crate::scheduler::worker::notify_process_suspend(pid);
+            if let Some(tracker) = &tracker
+                && !pages.is_empty()
+                && stores
+                    .as_ref()
+                    .is_none_or(|s| s.kv.lock().vm_suspended_total() == 0)
+            {
+                // Fallback for mock unit tests whose KvStore has no VmTracker attached.
+                tracker.note_unpin(
+                    ::engine::wire::PageKind::Kv,
+                    &pages,
+                    ::engine::wire::UnpinMode::Preserve,
+                );
+            }
+            tracing::info!(
+                %pid,
+                engine,
+                debt_pages,
+                unpinned_pages = pages.len(),
+                "planner: Worker PLEX preempted victim for active-pin debt (UnpinPages Preserve)"
+            );
+            preempted.push((pid, pages));
+        }
+        if !preempted.is_empty() {
+            crate::scheduler::flush_vm_nonblocking(engine);
+            crate::scheduler::nudge(engine);
+        }
+        preempted
     }
 
     pub fn can_pause(&self) -> bool {

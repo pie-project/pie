@@ -73,7 +73,9 @@ pub fn send_fds(stream: &UnixStream, payload: &[u8], fds: &[RawFd]) -> CommResul
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(CommError::Transport(format!("sendmsg(SCM_RIGHTS) failed: {err}")));
+            return Err(CommError::Transport(format!(
+                "sendmsg(SCM_RIGHTS) failed: {err}"
+            )));
         }
         return Ok(());
     }
@@ -126,12 +128,16 @@ pub fn recv_fds(
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(CommError::Transport(format!("recvmsg(SCM_RIGHTS) failed: {err}")));
+            return Err(CommError::Transport(format!(
+                "recvmsg(SCM_RIGHTS) failed: {err}"
+            )));
         }
         break r as usize;
     };
     if n == 0 {
-        return Err(CommError::Transport("recvmsg(SCM_RIGHTS): peer closed socket".into()));
+        return Err(CommError::Transport(
+            "recvmsg(SCM_RIGHTS): peer closed socket".into(),
+        ));
     }
 
     let mut out_fds = Vec::new();
@@ -180,8 +186,9 @@ pub struct FdExchanger {
 impl FdExchanger {
     pub fn bind(path: &Path, policy: HandshakePolicy) -> CommResult<Self> {
         let _ = std::fs::remove_file(path);
-        let listener = UnixListener::bind(path)
-            .map_err(|e| CommError::Transport(format!("bind fd exchanger {}: {e}", path.display())))?;
+        let listener = UnixListener::bind(path).map_err(|e| {
+            CommError::Transport(format!("bind fd exchanger {}: {e}", path.display()))
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -291,8 +298,12 @@ fn handle_peer(
     }
     // Send each rank's `(rank, meta, fds)` back to this client in rank order.
     for (r, entry) in g.deposited.iter().enumerate() {
-        let Some((rmeta, rfds)) = entry else { return; };
-        let Ok(encoded) = rmp_serde::to_vec(&(r as u32, rmeta)) else { return; };
+        let Some((rmeta, rfds)) = entry else {
+            return;
+        };
+        let Ok(encoded) = rmp_serde::to_vec(&(r as u32, rmeta)) else {
+            return;
+        };
         let raw_fds: Vec<RawFd> = rfds.iter().map(AsRawFd::as_raw_fd).collect();
         if send_fds(&stream, &encoded, &raw_fds).is_err() {
             return;
@@ -310,7 +321,10 @@ pub fn exchange_all_fds(
     fds_per_rank: usize,
 ) -> CommResult<Vec<(Vec<u8>, Vec<OwnedFd>)>> {
     let stream = UnixStream::connect(exchanger_path).map_err(|e| {
-        CommError::Transport(format!("connect fd exchanger {}: {e}", exchanger_path.display()))
+        CommError::Transport(format!(
+            "connect fd exchanger {}: {e}",
+            exchanger_path.display()
+        ))
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));

@@ -432,21 +432,16 @@ impl SchedulerHandle {
             .await?
     }
 
-    /// Queues `op` on the lane without waiting on it: what the lane answers
-    /// arrives on the receiver.
-    pub(crate) fn host_kv_queued(
-        &self,
-        op: HostKvOp,
-    ) -> Result<tokio::sync::oneshot::Receiver<Result<Vec<u8>>>> {
-        let (response, receiver) = tokio::sync::oneshot::channel();
-        self.send(SchedulerItem::HostKv { op, response })?;
-        Ok(receiver)
-    }
-
     /// Between frames, on the lane that owns the engine.
     pub(crate) async fn pool(&self, op: PoolOp) -> Result<()> {
         self.request(|response| SchedulerItem::Pool { op, response })
             .await?
+    }
+
+    /// Fire-and-forget control op on the engine lane (used for async VM debt flushes).
+    pub(crate) fn pool_nonblocking(&self, op: PoolOp) {
+        let (response, _receiver) = tokio::sync::oneshot::channel();
+        let _ = self.send(SchedulerItem::Pool { op, response });
     }
 
     pub fn close_instance(&self, id: ::engine::InstanceId, pacing_wait_id: u64) -> Result<()> {

@@ -979,6 +979,47 @@ pub(super) async fn evict(planner: Arc<ResidencyPlanner>, pid: ProcessId) {
     let rs_sets: Vec<_> = rs_working_sets.iter().copied().collect();
     crate::store::rs::device_folds_settled(&stores.rs, &rs_sets).await;
     let quiesced = began.elapsed();
+    // Shard-autonomous VM eviction (`Unpin(Preserve)`): release runtime device
+    // credits while retaining logical IDs so `VmPool` swaps to HostPinned/LocalDisk
+    // autonomously with zero `Tiers` calls from runtime.
+    if crate::store::vm::tracker(engine).is_some() {
+        let freed = crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-evict", |kv| {
+            let live: HashSet<WorkingSetId> = working_sets
+                .iter()
+                .copied()
+                .filter(|&ws| kv.page_len(ws).is_ok())
+                .collect();
+            if live.is_empty() {
+                0
+            } else {
+                kv.vm_suspend(&live)
+            }
+        });
+        let rs_freed = if rs_working_sets.is_empty() {
+            Default::default()
+        } else {
+            stores.rs.lock().unwrap().vm_suspend(&rs_working_sets)
+        };
+        if freed == 0 && rs_freed.is_zero() {
+            tracing::debug!(pid = %pid, "planner: vm eviction found nothing reclaimable");
+            planner.eviction_found_nothing(pid);
+            return;
+        }
+        if let Err(error) = crate::scheduler::flush_vm(engine).await {
+            tracing::warn!(pid = %pid, %error, "planner: vm eviction flush failed");
+        }
+        fence.keep_raised();
+        tracing::debug!(
+            "vm-evict pid={} drained_ms={} quiesced_ms={} done_ms={} freed={}",
+            pid,
+            drained.as_millis(),
+            quiesced.as_millis(),
+            began.elapsed().as_millis(),
+            freed
+        );
+        planner.report_evicted(pid, freed as u32, rs_freed);
+        return;
+    }
     // Host room is for what is paused before what is cached: idle cache on
     // a host short of room goes on down to disk first, not dropped.
     let spilling = crate::store::registry::with_kv_lock(&stores.kv, "planner-evict", |kv| {
@@ -1324,6 +1365,103 @@ async fn restore(
         crate::inferlet::process::residency::rs_working_set_ids(pid, model, engine);
     let stores = crate::store::registry::get(model, engine);
     let began = Instant::now();
+    // Shard-autonomous VM restore (`PinPages` / `PinRecords`): transfer granted
+    // device credits back onto the victim's saved logical IDs and pin them in
+    // `VmPool` without any `Tiers` calls from runtime.
+    if crate::store::vm::tracker(engine).is_some() {
+        let mut pin_ops = Vec::new();
+        let resumed_kv = if !working_sets.is_empty() {
+            let prepared =
+                crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-restore", |kv| {
+                    kv.vm_prepare_restore(&working_sets, pages.lend())
+                });
+            match prepared {
+                Ok((resumed, ops)) => {
+                    pin_ops.extend(ops);
+                    resumed
+                }
+                Err(KvStoreError::GrantMismatch { .. }) => {
+                    planner.requeue_restore(pid);
+                    return;
+                }
+                Err(error) => {
+                    planner.restore_faulted(pid, &format!("kv vm restore prepare: {error}"));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        drop(pages);
+        let resumed_rs = if !rs_working_sets.is_empty() {
+            let prepared = stores
+                .rs
+                .lock()
+                .unwrap()
+                .vm_prepare_restore(&rs_working_sets, slots.lend());
+            match prepared {
+                Ok(restored) => {
+                    pin_ops.extend(restored.pin_ops);
+                    Some((restored.slots, restored.pages, restored.wpages))
+                }
+                Err(error) => {
+                    if !resumed_kv.is_empty() {
+                        crate::store::registry::with_kv_lock(
+                            &stores.kv,
+                            "planner-vm-abort",
+                            |kv| {
+                                kv.vm_abort_restore(&resumed_kv);
+                            },
+                        );
+                    }
+                    if error.contains("grant mismatch") {
+                        planner.requeue_restore(pid);
+                    } else {
+                        planner.restore_faulted(pid, &format!("rs vm restore prepare: {error}"));
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        drop(slots);
+        if !pin_ops.is_empty()
+            && let Err(error) = crate::scheduler::pin_vm(engine, pin_ops).await
+        {
+            tracing::warn!(pid = %pid, %error, "planner: vm restore pin failed; requeueing");
+            if !resumed_kv.is_empty() {
+                crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-abort", |kv| {
+                    kv.vm_abort_restore(&resumed_kv);
+                });
+            }
+            if let Some((s, p, w)) = resumed_rs {
+                stores.rs.lock().unwrap().vm_abort_restore(&s, &p, &w);
+            }
+            planner.requeue_restore(pid);
+            return;
+        }
+        if !working_sets.is_empty() {
+            crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-commit", |kv| {
+                kv.vm_commit_restore(&working_sets);
+            });
+        }
+        if !rs_working_sets.is_empty() {
+            stores
+                .rs
+                .lock()
+                .unwrap()
+                .vm_commit_restore(&rs_working_sets);
+        }
+        tracing::debug!(
+            "vm-restore-done pid={} ms={}",
+            pid,
+            began.elapsed().as_millis()
+        );
+        planner.report_restored(pid);
+        crate::scheduler::nudge(engine);
+        return;
+    }
     let mut kv = None;
     if !working_sets.is_empty() {
         // Another move may hold pages this process shares: it lands soon,

@@ -29,7 +29,13 @@ impl Kernel for ShortConv {
     }
 
     fn sources(&self) -> &'static [Source] {
-        &[("sconv.csl", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../kernels/cerebras/ssm/sconv.csl")))]
+        &[(
+            "sconv.csl",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../kernels/cerebras/ssm/sconv.csl"
+            )),
+        )]
     }
 
     fn unit(&self) -> Option<&dyn UnitKernel> {

@@ -3351,7 +3351,13 @@ fn slot_rows(
         };
         let elem = f.elem(table);
         let rows = f.convert(rows, elem);
-        out.push(f.put_rows_hinted(table, slot, rows, crate::lower::stablehlo::hlo::Combine::Set, true)?);
+        out.push(f.put_rows_hinted(
+            table,
+            slot,
+            rows,
+            crate::lower::stablehlo::hlo::Combine::Set,
+            true,
+        )?);
     }
     Ok(out)
 }
@@ -3750,8 +3756,14 @@ mod tests {
     #[test]
     fn a_fire_past_two_to_the_31_key_places_is_refused() {
         let mut f = Func::new("geometry");
-        let indptr = f.param(crate::lower::stablehlo::hlo::Ty::new(Elem::I32, &[257]), None);
-        let indices = f.param(crate::lower::stablehlo::hlo::Ty::new(Elem::I32, &[1 << 20]), None);
+        let indptr = f.param(
+            crate::lower::stablehlo::hlo::Ty::new(Elem::I32, &[257]),
+            None,
+        );
+        let indices = f.param(
+            crate::lower::stablehlo::hlo::Ty::new(Elem::I32, &[1 << 20]),
+            None,
+        );
         let fits = geometry(&mut f, indptr, indices, 16, (1 << 19) / 16);
         assert!(fits.is_ok(), "256 lanes of 512K keys fit: {fits:?}");
         let wide = geometry(&mut f, indptr, indices, 16, (8 << 20) / 16);

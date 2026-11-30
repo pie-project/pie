@@ -9,9 +9,9 @@
 
 use poem_ir::{Dtype, Operation, Ssm, Trace, ValueId};
 
+use poem_compiler::fuse::chain::{Chain, In, Out};
 use poem_loop::build::Ops;
 use poem_loop::{Binary, Op, Region, Shape, Unary};
-use poem_compiler::fuse::chain::{Chain, In, Out};
 
 use super::moe::SYNTH;
 

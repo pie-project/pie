@@ -1,5 +1,5 @@
 use poem_ir::{
-    CacheRow, Dim, Dtype, GeomKind, Guard, InputAxis, Platform, RuntimeInput, Selection, Shard,
+    CacheRow, Dim, Dtype, GeomKind, Guard, InputAxis, Platform, RuntimeInput, Selection, Split,
     Trace, Ty, ValueId,
 };
 
@@ -37,7 +37,7 @@ impl StateRows {
             window: None,
             head_dim,
             live: None,
-            shard: Shard::Replicated,
+            shard: Split::Replicated,
             rows: None,
         });
         DeclaredCache(self.rows.last_mut().expect("a row was just pushed"))
@@ -53,7 +53,7 @@ impl StateRows {
             name: name.into(),
             slab: slab.into_iter().collect(),
             dtype,
-            shard: Shard::Replicated,
+            shard: Split::Replicated,
         });
         DeclaredCache(self.rows.last_mut().expect("a row was just pushed"))
     }
@@ -103,7 +103,7 @@ impl DeclaredCache<'_> {
         let CacheRow::Kv { planes, shard, .. } = self.0 else {
             panic!("only a kv row holds heads");
         };
-        *shard = Shard::Cut {
+        *shard = Split::Cut {
             axis: 0,
             segments: planes.clone(),
             heads: Vec::new(),
@@ -118,7 +118,7 @@ impl DeclaredCache<'_> {
         let extent = *slab
             .get(axis as usize)
             .unwrap_or_else(|| panic!("a slab of {slab:?} has no axis {axis}"));
-        *shard = Shard::Cut {
+        *shard = Split::Cut {
             axis,
             segments: vec![extent],
             heads: Vec::new(),

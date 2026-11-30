@@ -49,7 +49,7 @@ impl Platform {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum Shard {
+pub enum Split {
     #[default]
     Replicated,
     Cut {
@@ -67,7 +67,7 @@ pub enum Shard {
     Inferred,
 }
 
-impl Shard {
+impl Split {
     /// How many ways the ranks cut a segment of `heads` heads (none stated:
     /// every rank's own share): `world`, or the head count when there are
     /// fewer heads than ranks, each head then held by `world / heads` ranks.
@@ -114,7 +114,7 @@ pub enum ParamPlacement {
 pub struct Param {
     pub name: String,
     pub shape: Vec<u64>,
-    pub shard: Shard,
+    pub shard: Split,
     pub dtype: Dtype,
     #[serde(default)]
     pub source: ParamSource,
@@ -220,7 +220,7 @@ pub enum CacheRow {
         /// `Cut { axis: 0, .. }` when every plane holds heads the ranks
         /// split between them.
         #[serde(default)]
-        shard: Shard,
+        shard: Split,
         /// The block-scaled rows a u8 plane holds, a position's row each:
         /// the element format the deployment declares, fixed at compile
         /// time. `None` for planes of `dtype`'s own elements.
@@ -233,7 +233,7 @@ pub enum CacheRow {
         dtype: Dtype,
         /// The slab axis the ranks split between them, if any.
         #[serde(default)]
-        shard: Shard,
+        shard: Split,
     },
 }
 
@@ -296,7 +296,7 @@ pub struct BankDecl {
     pub name: String,
     pub shape: Vec<u64>,
     pub dtype: Dtype,
-    pub shard: Shard,
+    pub shard: Split,
     pub kind: BankKind,
     pub unpin: UnpinMode,
 }

@@ -275,6 +275,14 @@ pub struct Gpu<B: Host> {
     /// What the work behind serving was last said to be doing
     /// ([`Gpu::behind_state`]).
     said_behind: Option<&'static str>,
+    /// Optional host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
+    #[cfg(not(target_arch = "wasm32"))]
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// Global rank of the Eta-owning overlay root (`(pp_size - 1) * tp_size`).
+    overlay_root: u32,
+    /// Set by `resolve_step_control` when prologues for the upcoming step were
+    /// already executed ahead of `fire_step`.
+    pre_resolved_prologues: bool,
 }
 
 impl<B: Host> Gpu<B> {
@@ -438,6 +446,23 @@ impl<B: Host> Gpu<B> {
             warned_in_fire: false,
             vocab: None,
             said_behind: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            host_comm: None,
+            overlay_root: 0,
+            pre_resolved_prologues: false,
+        }
+    }
+
+    /// True if this GPU engine has host-bridged cross-process `comm` channels active.
+    #[must_use]
+    pub fn has_host_comm(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.host_comm.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
         }
     }
 
@@ -914,6 +939,8 @@ fn adapter_of<B: Host>(
         .map_err(fault)
 }
 
+engine::impl_device_driver_for_engine!([B: Host] Gpu<B> where Gpu<B>: Send);
+
 impl<B: Host> Engine for Gpu<B>
 where
     Gpu<B>: Send,
@@ -983,6 +1010,73 @@ where
             Some(shell) => shell.bind_thread().map_err(fault),
             None => Ok(()),
         }
+    }
+
+    fn configure_shard(
+        &mut self,
+        coord: engine::wire::ShardCoord,
+        comm_cfg: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> EngineResult<()> {
+        self.overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
+            if !bridge.is_empty() {
+                self.host_comm = Some(std::sync::Arc::new(bridge));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (comm_cfg, auth_token);
+        }
+        Ok(())
+    }
+
+    fn resolve_step_control(
+        &mut self,
+        step: &Step,
+        mut control: engine::wire::StepControl,
+    ) -> EngineResult<engine::wire::StepControl> {
+        use crate::backend::Buffer as _;
+        if step.attachments.is_empty() {
+            return Ok(control);
+        }
+        if let Some(shell) = self.shell.as_mut() {
+            shell.reap().map_err(fault)?;
+        }
+        let mut faulted = engine::StepOutcome::committed();
+        B::run_prologues(self, step, &mut faulted)?;
+        self.pre_resolved_prologues = true;
+        let lanes = step.lanes.len();
+        let mut envelope = Envelope {
+            tokens: vec![None; lanes],
+            masks: vec![None; lanes],
+            feeds: vec![None; lanes],
+        };
+        B::envelope(self, step, &mut envelope, &mut faulted)?;
+        let _ = self.device_lanes(step, &mut envelope, &mut faulted);
+
+        for lane_idx in 0..lanes {
+            if lane_idx + 1 >= control.qo_indptr.len() {
+                break;
+            }
+            let start = control.qo_indptr[lane_idx] as usize;
+            let end = (control.qo_indptr[lane_idx + 1] as usize).min(control.tokens.len());
+            if let Some(cell) = &envelope.feeds[lane_idx] {
+                let mut raw = [0u8; 4];
+                cell.buffer.read(cell.at, &mut raw).map_err(fault)?;
+                let tok = u32::from_le_bytes(raw);
+                if start < end {
+                    control.tokens[start] = tok;
+                }
+            } else if let Some(toks) = &envelope.tokens[lane_idx] {
+                for (dst, &tok) in control.tokens[start..end].iter_mut().zip(toks) {
+                    *dst = tok;
+                }
+            }
+        }
+        Ok(control)
     }
 
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {
@@ -1057,6 +1151,11 @@ where
         .map_err(fault)?;
         self.programs.load(&place(&shell)).map_err(refusal)?;
         shell.programs_placed();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(hc) = &self.host_comm {
+            shell.set_host_comm(Some(std::sync::Arc::clone(hc)));
+            shell.set_overlay_root(self.overlay_root);
+        }
         tracing::info!(engine = B::KIND, "after load phases: the bind walk begins");
         let started = crate::Instant::now();
         let walked = shell.walk_binds().map_err(fault)?;
@@ -1175,6 +1274,8 @@ where
                 dispatch_depth: 0,
             },
             has_lora: true,
+            pages_per_lane: false,
+            hold_for_arrivals: false,
             has_attn_page_mask: false,
             draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
             draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),
@@ -1335,16 +1436,7 @@ where
     }
 
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
-        let submitted = self.submit_frame(frame);
-        // A frame whose step refused its lanes by name fired the steps
-        // before it alone: a refusal too.
-        if submitted
-            .as_ref()
-            .is_ok_and(|ticket| !ticket.refused.is_empty())
-        {
-            self.live.tally(engine::live::Tally::Refused, 1);
-        }
-        self.refused(submitted)
+        self.submit_with_frame_id(None, frame)
     }
 
     fn measures_behind(&self) -> bool {
@@ -1947,8 +2039,27 @@ impl<B: Host> Gpu<B>
 where
     Gpu<B>: Send,
 {
+    fn submit_with_frame_id(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
+        let submitted = self.submit_frame(frame_id, frame);
+        if submitted
+            .as_ref()
+            .is_ok_and(|ticket| !ticket.refused.is_empty())
+        {
+            self.live.tally(engine::live::Tally::Refused, 1);
+        }
+        self.refused(submitted)
+    }
+
     /// [`Engine::submit`] as fired, before its refusal is counted.
-    fn submit_frame(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
+    fn submit_frame(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
         frame.validate_for(
             self.caps
                 .as_ref()
@@ -1965,8 +2076,11 @@ where
                 step.validate_captures(|word| facts.holds(word, poem_ir::Builtin::Scores))?;
             }
         }
-        let id = FrameId(self.next_frame);
-        self.next_frame = self.next_frame.wrapping_add(1);
+        let id = frame_id.unwrap_or_else(|| {
+            let id = FrameId(self.next_frame);
+            self.next_frame = self.next_frame.wrapping_add(1);
+            id
+        });
 
         self.pending = None;
         // The frame before can no longer be asked for its rows.
@@ -2103,7 +2217,9 @@ impl<B: Host> Gpu<B> {
         // The lanes whose guest passes refused ahead of the forward: they
         // fault, and the forward runs for every lane all the same.
         let mut faulted = engine::StepOutcome::committed();
-        B::run_prologues(self, submission, &mut faulted)?;
+        if !std::mem::take(&mut self.pre_resolved_prologues) {
+            B::run_prologues(self, submission, &mut faulted)?;
+        }
         let mut staged: Vec<Vec<u8>> = Vec::new();
         if !submission.media.is_empty() {
             let Some(element) = self.loaded()?.patch_element() else {

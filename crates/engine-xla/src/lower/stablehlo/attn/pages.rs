@@ -17,7 +17,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::lower::stablehlo::hlo::{Built, Elem, Func, Malformed, Val};
-use crate::lower::stablehlo::mosaic::{Body, Compiled, Grid, ICmp, Kernel, MTy, Operand, Sem, Space, V, Window};
+use crate::lower::stablehlo::mosaic::{
+    Body, Compiled, Grid, ICmp, Kernel, MTy, Operand, Sem, Space, V, Window,
+};
 use crate::lower::stablehlo::tensor::PageMap;
 
 use super::paged::{Flashed, Heads};

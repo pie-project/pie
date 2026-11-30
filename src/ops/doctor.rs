@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Result;
@@ -98,17 +98,18 @@ pub fn run(global: &crate::args::GlobalArgs) -> Result<crate::ui::Answer> {
 
     let mut sections: Vec<(&'static str, Checks)> = Vec::new();
 
-    let (path, origin) = crate::args::config_path(global);
+    let cfg = crate::args::config_path(global);
+    let cfg_path = cfg.as_ref().map(|(p, _)| p.as_path());
 
     let mut system = vec![check_platform()];
     system.extend(Language::ALL.into_iter().map(check_language));
     sections.push(("system", system));
     sections.push(("built-in inferlets", check_builtin_inferlets()));
     sections.push(("models", check_models()));
-    sections.push(("gpus", check_gpus(configured_engine(&path).as_deref())));
+    sections.push(("gpus", check_gpus(configured_engine(cfg_path).as_deref())));
     sections.push((
         "engines",
-        worker::backend::flavor::compiled_embedded()
+        server::backend::flavor::compiled_embedded()
             .iter()
             .map(|(name, on)| {
                 if *on {
@@ -119,8 +120,8 @@ pub fn run(global: &crate::args::GlobalArgs) -> Result<crate::ui::Answer> {
             })
             .collect(),
     ));
-    sections.push(("config", check_config(&path, origin)));
-    sections.push(("tuning", check_tuning(&path)));
+    sections.push(("config", check_config(cfg.as_ref())));
+    sections.push(("tuning", check_tuning(cfg_path)));
     sections.push(("device profiles", check_profiles()));
 
     for (_, checks) in &sections {
@@ -163,28 +164,24 @@ pub fn run(global: &crate::args::GlobalArgs) -> Result<crate::ui::Answer> {
     })
 }
 
-fn check_config(path: &Path, origin: crate::args::Origin) -> Checks {
+fn check_config(cfg: Option<&(PathBuf, crate::args::Origin)>) -> Checks {
+    let Some((path, origin)) = cfg else {
+        return vec![(
+            "config".into(),
+            "CLI-first mode (no --config passed)".into(),
+            Status::Pass,
+        )];
+    };
     if !path.exists() {
-        return if origin == crate::args::Origin::Default {
-            vec![(
-                "config".into(),
-                format!(
-                    "none at {} — running on defaults",
-                    crate::ui::short_path(path)
-                ),
-                Status::Warn,
-            )]
-        } else {
-            vec![(
-                "config".into(),
-                format!(
-                    "{} does not exist ({})",
-                    crate::ui::short_path(path),
-                    origin.describe()
-                ),
-                Status::Fail,
-            )]
-        };
+        return vec![(
+            "config".into(),
+            format!(
+                "{} does not exist ({})",
+                crate::ui::short_path(path),
+                origin.describe()
+            ),
+            Status::Fail,
+        )];
     }
 
     let combined = match std::fs::read_to_string(path) {
@@ -197,7 +194,7 @@ fn check_config(path: &Path, origin: crate::args::Origin) -> Checks {
             )];
         }
     };
-    let worker = match worker::standalone::derive_standalone(&combined, Some(path)) {
+    let worker = match server::standalone::derive_standalone(&combined, Some(path)) {
         Ok((_controller, _gateway, worker)) => worker,
         Err(e) => {
             return vec![(
@@ -213,20 +210,20 @@ fn check_config(path: &Path, origin: crate::args::Origin) -> Checks {
         format!("{} parses", crate::ui::short_path(path)),
         Status::Pass,
     )];
-    let flavor = worker::backend::flavor::resolve(worker.engine.kind, &worker.model.name);
+    let flavor = server::backend::flavor::resolve(worker.engine.kind, &worker.model.name);
     let overrides = worker.model.overrides().ok();
-    let want = worker::weights::Want {
+    let want = server::weights::Want {
         backend: flavor.as_ref().ok().map(|flavor| flavor.as_str()),
         overrides: overrides.as_ref(),
     };
-    match worker::weights::resolve(&worker.model.source, want, &crate::paths::pie_home()) {
+    match server::weights::resolve(&worker.model.source, want, &crate::paths::pie_home()) {
         Ok(resolved) => out.push((
             "weights".into(),
             match resolved {
-                worker::weights::Model::Artifact(path) => {
+                server::weights::Model::Artifact(path) => {
                     format!("artifact {}", crate::ui::short_path(&path))
                 }
-                worker::weights::Model::Snapshot(path) => format!(
+                server::weights::Model::Snapshot(path) => format!(
                     "raw snapshot {} — `pie model import` makes an artifact",
                     crate::ui::short_path(&path)
                 ),
@@ -236,7 +233,7 @@ fn check_config(path: &Path, origin: crate::args::Origin) -> Checks {
         Err(error) => out.push(("weights".into(), format!("{error}"), Status::Fail)),
     }
     let kind = worker.engine.kind.as_str();
-    let compiled = worker::backend::flavor::compiled_embedded()
+    let compiled = server::backend::flavor::compiled_embedded()
         .iter()
         .find(|(name, _)| *name == kind)
         .map(|(_, on)| *on)
@@ -476,11 +473,12 @@ fn check_language(language: Language) -> (String, String, Status) {
     }
 }
 
-fn configured_engine(config_path: &Path) -> Option<String> {
+fn configured_engine(config_path: Option<&Path>) -> Option<String> {
+    let config_path = config_path?;
     let file: toml::Value = std::fs::read_to_string(config_path)
         .ok()
         .and_then(|content| toml::from_str(&content).ok())?;
-    worker::config::schema::lookup(&file, "engine.type")
+    server::config::schema::lookup(&file, "engine.type")
         .and_then(|v| v.as_str())
         .map(str::to_string)
 }
@@ -488,7 +486,7 @@ fn configured_engine(config_path: &Path) -> Option<String> {
 fn nvidia_probe_applies(named_engine: Option<&str>) -> bool {
     match named_engine {
         Some(kind) => kind == "cuda",
-        None => worker::backend::flavor::compiled_embedded()
+        None => server::backend::flavor::compiled_embedded()
             .iter()
             .any(|(name, on)| *name == "cuda" && *on),
     }
@@ -542,7 +540,7 @@ fn check_gpus(named_engine: Option<&str>) -> Checks {
 fn check_profiles() -> Checks {
     let mut checks = Vec::new();
     let dir = crate::paths::pie_home().join("profiles");
-    for backend in runtime::engine::profiles::backends() {
+    for backend in tune::backends() {
         let Some((device, facts)) = (backend.probe)() else {
             checks.push((
                 backend.name.to_string(),
@@ -596,12 +594,12 @@ fn check_profiles() -> Checks {
     checks
 }
 
-fn check_tuning(config_path: &Path) -> Checks {
-    let file: toml::Value = std::fs::read_to_string(config_path)
-        .ok()
+fn check_tuning(config_path: Option<&Path>) -> Checks {
+    let file: toml::Value = config_path
+        .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|content| toml::from_str(&content).ok())
         .unwrap_or_else(|| toml::Value::Table(Default::default()));
-    let set = |key: &str| worker::config::schema::lookup(&file, key).map(|v| v.to_string());
+    let set = |key: &str| server::config::schema::lookup(&file, key).map(|v| v.to_string());
 
     let mut checks = Vec::new();
 
@@ -643,7 +641,7 @@ mod tests {
             std::thread::current().id()
         ));
         std::fs::write(&path, config).unwrap();
-        let checks = check_tuning(&path);
+        let checks = check_tuning(Some(&path));
         let _ = std::fs::remove_file(&path);
         checks
     }

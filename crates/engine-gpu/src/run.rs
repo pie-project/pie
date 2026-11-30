@@ -5,7 +5,7 @@ use crate::kernels_slang::{Bank, Ctx, KvPool, RaggedTensor, Tensor};
 use poem_exec::fire::At;
 use poem_ir::{Def, Dim, Dtype, GeomKind, Node, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
 
-use crate::backend::Backend;
+use crate::backend::GpuApi;
 use crate::dispatch::copy::CopyPlan;
 use crate::handles::Handles;
 use crate::scratch::FireScratch;
@@ -253,7 +253,7 @@ struct Split {
     begun: u32,
 }
 
-pub struct Run<'c, B: Backend> {
+pub struct Run<'c, B: GpuApi> {
     pub ctx: &'c Ctx<'c>,
 
     handles: &'c Handles<B>,
@@ -315,9 +315,26 @@ pub struct Run<'c, B: Backend> {
 
     /// The dense matmul's tactic at each rung.
     dense: &'c crate::dense::Dense,
+
+    /// Host-bridged `comm` execution mode for cross-process TCP PP / UDS+SHM TP.
+    #[cfg(not(target_arch = "wasm32"))]
+    host_comm: HostCommMode<'c>,
 }
 
-impl<'c, B: Backend> Run<'c, B> {
+/// How host-bridged `comm` collectives execute during a walk.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default)]
+pub enum HostCommMode<'c> {
+    /// No host-bridged `comm` configured (unsupported ops return `Unsupported`).
+    #[default]
+    Disabled,
+    /// Configured, but this walk is a load-time bind/arm walk (no-op, zero I/O).
+    DryNoOp,
+    /// Live serving fire: flush recording, read/write device buffers, and transfer.
+    Live(&'c comm::HostBridge),
+}
+
+impl<'c, B: GpuApi> Run<'c, B> {
     pub fn tuning(&self) -> &'c B::Tuning {
         self.tuning
     }
@@ -372,7 +389,22 @@ impl<'c, B: Backend> Run<'c, B> {
             picks: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             tier,
             dense,
+            #[cfg(not(target_arch = "wasm32"))]
+            host_comm: HostCommMode::Disabled,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_host_comm(mut self, mode: HostCommMode<'c>) -> Self {
+        self.host_comm = mode;
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub(crate) fn host_comm(&self) -> HostCommMode<'c> {
+        self.host_comm
     }
 
     pub fn tier(&self) -> crate::kernels_slang::Tier {
@@ -1158,7 +1190,10 @@ impl<'c, B: Backend> Run<'c, B> {
         bank: Option<ValueId>,
         bias: Option<ValueId>,
         routes: Tensor,
-    ) -> Result<Option<crate::kernels_slang::linear::moe::select::ExpertTable>, crate::kernels_slang::Error> {
+    ) -> Result<
+        Option<crate::kernels_slang::linear::moe::select::ExpertTable>,
+        crate::kernels_slang::Error,
+    > {
         let (Some(experts), Some(pool), Some(host)) =
             (self.expert_caches, self.cache_pool, self.host)
         else {
@@ -1216,7 +1251,8 @@ impl<'c, B: Backend> Run<'c, B> {
         &self,
         table: ValueId,
         ids_value: ValueId,
-    ) -> Result<Option<crate::kernels_slang::gather::embed::RowTable>, crate::kernels_slang::Error> {
+    ) -> Result<Option<crate::kernels_slang::gather::embed::RowTable>, crate::kernels_slang::Error>
+    {
         let ids = self.tensor(ids_value);
         // The fire's own token ids, this window's rows of them: the host
         // staged their misses in the arm's stage before the fire, which the
@@ -1284,11 +1320,12 @@ impl<'c, B: Backend> Run<'c, B> {
         let (Some(rows), Some(host)) = (self.rows, self.host) else {
             return Ok(None);
         };
-        rows.stage(self.handles, host, bank, ids)
-            .map_err(|why| crate::kernels_slang::Error::Backend {
+        rows.stage(self.handles, host, bank, ids).map_err(|why| {
+            crate::kernels_slang::Error::Backend {
                 op: "gather.embed",
                 detail: why.to_string(),
-            })
+            }
+        })
     }
 
     pub fn experts(&self, routes: ValueId) -> u32 {
@@ -1341,7 +1378,10 @@ impl<'c, B: Backend> Run<'c, B> {
         }))
     }
 
-    pub fn pool_state(&self, pages: ValueId) -> Option<crate::kernels_slang::attn::pool::PoolState> {
+    pub fn pool_state(
+        &self,
+        pages: ValueId,
+    ) -> Option<crate::kernels_slang::attn::pool::PoolState> {
         let at = pages.0 as usize;
         let Some(Def::Cache(row)) = self.values.get(at).map(|v| &v.def) else {
             panic!("value {at} is not a cache row; the pooled state is keyed by one")

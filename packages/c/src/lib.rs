@@ -7,8 +7,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
-use worker::Server;
-use worker::embedded::Settings;
+use server::{Server, Settings};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

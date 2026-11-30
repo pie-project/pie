@@ -1,6 +1,8 @@
 //! The lane table a grid rule derives from another (`derive_grid`).
 
-use crate::lower::stablehlo::conv::{GridRule, add_k, boxes, cmp_k, div_k, exclusive, k, lane_pair, mul_k, rem_k};
+use crate::lower::stablehlo::conv::{
+    GridRule, add_k, boxes, cmp_k, div_k, exclusive, k, lane_pair, mul_k, rem_k,
+};
 use crate::lower::stablehlo::error::Error;
 use crate::lower::stablehlo::hlo::{Cmp, Elem, Func, Val};
 use crate::lower::stablehlo::tensor::{Landing, Operand};

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use poem_ir::{
-    Attn, CacheRow, Conv, Def, Dim, Dtype, Gather, KvRows, Operands, Operation, Shard, Ssm, Trace,
+    Attn, CacheRow, Conv, Def, Dim, Dtype, Gather, KvRows, Operands, Operation, Split, Ssm, Trace,
     Ty, ValueId,
 };
 
@@ -69,7 +69,7 @@ pub struct TokenRow {
     pub window: Option<u32>,
     /// The positions a compressed pool folds into one entry (1: none).
     pub ratio: u32,
-    pub shard: Shard,
+    pub shard: Split,
 }
 
 impl TokenRow {
@@ -86,7 +86,7 @@ pub struct FixedRow {
     pub layer: Option<u32>,
     pub bytes: u64,
     pub atom: Atom,
-    pub shard: Shard,
+    pub shard: Split,
 }
 
 /// What one rs row buffers, as an engine lays it in an rs-list slot of
@@ -386,7 +386,7 @@ fn attn_ratio(attn: &Attn) -> Option<u32> {
 }
 
 /// The cuttable axis of a state row, if every reader agrees on one.
-fn atom(slab: &[u64], bytes: u64, read: &Read, shard: &Shard) -> Atom {
+fn atom(slab: &[u64], bytes: u64, read: &Read, shard: &Split) -> Atom {
     let [contract] = read.contracts.as_slice() else {
         return Atom::whole(bytes);
     };
@@ -404,7 +404,7 @@ fn atom(slab: &[u64], bytes: u64, read: &Read, shard: &Shard) -> Atom {
     };
     let extent = slab[axis].max(1);
     let grain = match shard {
-        Shard::Cut { axis: cut, .. } if *cut as usize == axis => gcd(extent, MOST_RANKS),
+        Split::Cut { axis: cut, .. } if *cut as usize == axis => gcd(extent, MOST_RANKS),
         _ => 1,
     };
     Atom {
@@ -588,15 +588,15 @@ fn rs_rows(
         // The rs planes are cut as the recurrence's own state is: as many
         // parts as its heads let the ranks cut.
         let shard = match row.and_then(|row| trace.caches.get(row as usize)) {
-            Some(CacheRow::State { shard, .. }) if *shard != Shard::Replicated => Shard::Cut {
+            Some(CacheRow::State { shard, .. }) if *shard != Split::Replicated => Split::Cut {
                 axis: 1,
                 segments: vec![width],
                 heads: match shard {
-                    Shard::Cut { heads, .. } => heads.clone(),
+                    Split::Cut { heads, .. } => heads.clone(),
                     _ => Vec::new(),
                 },
             },
-            _ => Shard::Replicated,
+            _ => Split::Replicated,
         };
         push(planes, row, layer, shard);
     }
@@ -613,7 +613,7 @@ fn rs_rows(
             vec![RsPlane { value: ids, bytes }],
             Some(row),
             layer,
-            Shard::Replicated,
+            Split::Replicated,
         );
     }
     Ok(rows)

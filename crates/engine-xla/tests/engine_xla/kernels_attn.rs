@@ -782,7 +782,13 @@ fn long_decode(qh: usize, kvh: usize, d: usize) {
 }
 
 fn long_decode_in(qh: usize, kvh: usize, d: usize, window: Option<u32>) {
-    long_decode_with(qh, kvh, d, window, engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT);
+    long_decode_with(
+        qh,
+        kvh,
+        d,
+        window,
+        engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT,
+    );
 }
 
 fn long_decode_with(

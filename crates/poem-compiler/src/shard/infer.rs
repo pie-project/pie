@@ -33,7 +33,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use poem_ir::{CacheRow, Def, Dim, Operands, Operation, ParamPlacement, Shard, Trace, Ty, ValueId};
+use poem_ir::{CacheRow, Def, Dim, Operands, Operation, ParamPlacement, Split, Trace, Ty, ValueId};
 
 use super::rules::{self, Rule};
 use crate::tree::{self, Tree};
@@ -105,7 +105,7 @@ const GROUPED: [(&str, &str, &str); 1] = [("ssm.mamba2", "norm", "groups")];
 /// Each param's cut, inferred from `trace`'s dataflow whatever the model
 /// states.
 #[must_use]
-pub fn infer(trace: &Trace) -> Vec<Shard> {
+pub fn infer(trace: &Trace) -> Vec<Split> {
     inferred(trace, 1).0
 }
 
@@ -114,8 +114,8 @@ pub fn infer(trace: &Trace) -> Vec<Shard> {
 /// shape, by name, for an import to read it by. A trace that leaves none to the compiler is as it was. A weight
 /// whose cut `world` ranks cannot split (a vocabulary of an odd count of
 /// rows, a block of scales fewer than the ranks) is whole.
-pub fn resolve(trace: &mut Trace, world: u32) -> Vec<(String, Shard)> {
-    if !trace.params.iter().any(|p| p.shard == Shard::Inferred) {
+pub fn resolve(trace: &mut Trace, world: u32) -> Vec<(String, Split)> {
+    if !trace.params.iter().any(|p| p.shard == Split::Inferred) {
         return Vec::new();
     }
     let owner = Reading::of(trace).owner;
@@ -123,7 +123,7 @@ pub fn resolve(trace: &mut Trace, world: u32) -> Vec<(String, Shard)> {
     let mut cuts = Vec::new();
     for (p, cut) in shards.into_iter().enumerate() {
         let param = &mut trace.params[p];
-        if param.shard != Shard::Inferred {
+        if param.shard != Split::Inferred {
             continue;
         }
         if owner[p].is_none() {
@@ -136,7 +136,7 @@ pub fn resolve(trace: &mut Trace, world: u32) -> Vec<(String, Shard)> {
 
 /// Each param's cut and each leading param's cut over its logical shape; a
 /// cut `world` ranks cannot split is put back whole.
-fn inferred(trace: &Trace, world: u32) -> (Vec<Shard>, Vec<Shard>) {
+fn inferred(trace: &Trace, world: u32) -> (Vec<Split>, Vec<Split>) {
     let reading = Reading::of(trace);
     let mut whole = BTreeSet::new();
     loop {
@@ -160,15 +160,15 @@ fn inferred(trace: &Trace, world: u32) -> (Vec<Shard>, Vec<Shard>) {
 }
 
 /// Whether `world` ranks split `cut`: each segment into its parts.
-fn splits(cut: &Shard, world: u32) -> bool {
-    let Shard::Cut {
+fn splits(cut: &Split, world: u32) -> bool {
+    let Split::Cut {
         segments, heads, ..
     } = cut
     else {
         return true;
     };
     segments.iter().enumerate().all(|(i, segment)| {
-        Shard::parts(heads.get(i).copied(), u64::from(world))
+        Split::parts(heads.get(i).copied(), u64::from(world))
             .is_ok_and(|parts| segment.is_multiple_of(parts))
     })
 }
@@ -690,9 +690,7 @@ impl<'r, 't> Walk<'r, 't> {
         };
         let in_from_reduce = ins.iter().any(|v| self.from_reduce[v.0 as usize]);
         let in_after_reduce = ins.iter().any(|v| self.after_reduce[v.0 as usize]);
-        let in_split = ins
-            .iter()
-            .any(|v| matches!(self.held(*v), Held::Split(_)));
+        let in_split = ins.iter().any(|v| matches!(self.held(*v), Held::Split(_)));
         let is_elemwise = matches!(op, Operation::Elemwise(_));
         for (&o, h) in outs.iter().zip(held) {
             if is_elemwise && in_from_reduce && self.width(o) == Some(1) {
@@ -868,10 +866,9 @@ impl<'r, 't> Walk<'r, 't> {
                     .iter()
                     .find(|(_, sub)| tree::ids(sub).contains(v))
                     .map_or("", |(n, _)| *n);
-                let per_channel_binary = matches!(
-                    op,
-                    Operation::Elemwise(poem_ir::Elemwise::Binary { .. })
-                ) && like.and_then(|l| self.width(l)) == self.width(*v);
+                let per_channel_binary =
+                    matches!(op, Operation::Elemwise(poem_ir::Elemwise::Binary { .. }))
+                        && like.and_then(|l| self.width(l)) == self.width(*v);
                 if PER_HEAD.contains(&(op.name(), name)) || per_channel_binary {
                     self.beside(p, like, &Held::Split(all.clone()), true);
                     let count = GROUPED
@@ -1024,19 +1021,17 @@ impl<'r, 't> Walk<'r, 't> {
                 }
             }
             ("ssm.kda", "mixed") => vec![(width / 3, None); 3],
-            ("ssm.mamba2", "xbc") => {
-                match (int("heads"), int("groups"), int("state_dim")) {
-                    (Some(heads), Some(groups), Some(state)) => {
-                        let bc = groups * state;
-                        vec![
-                            (width.saturating_sub(2 * bc), Some(heads)),
-                            (bc, Some(groups)),
-                            (bc, Some(groups)),
-                        ]
-                    }
-                    _ => Vec::new(),
+            ("ssm.mamba2", "xbc") => match (int("heads"), int("groups"), int("state_dim")) {
+                (Some(heads), Some(groups), Some(state)) => {
+                    let bc = groups * state;
+                    vec![
+                        (width.saturating_sub(2 * bc), Some(heads)),
+                        (bc, Some(groups)),
+                        (bc, Some(groups)),
+                    ]
                 }
-            }
+                _ => Vec::new(),
+            },
             ("ssm.mamba2", "z" | "dt") => {
                 vec![(width, int("heads"))]
             }
@@ -1131,21 +1126,21 @@ impl<'r, 't> Walk<'r, 't> {
 
     /// Each param's cut and each leading param's logical one: a weight one
     /// of whose planes cannot be stored cut so is whole.
-    fn shards(&self) -> (Vec<Shard>, Vec<Shard>) {
+    fn shards(&self) -> (Vec<Split>, Vec<Split>) {
         let trace = self.trace();
-        let mut lead: Vec<Shard> = (0..trace.params.len())
+        let mut lead: Vec<Split> = (0..trace.params.len())
             .map(|p| self.logical_shard(p).unwrap_or_default())
             .collect();
-        let restated = |lead: &[Shard], p: usize| -> Result<Shard, String> {
+        let restated = |lead: &[Split], p: usize| -> Result<Split, String> {
             let at = self.reading.owner[p].unwrap_or(p);
             match &self.reading.logical[at] {
                 Some(logical) => poem::restate(&lead[at], logical, &trace.params[p].shape),
-                None => Ok(Shard::Replicated),
+                None => Ok(Split::Replicated),
             }
         };
         for p in 0..trace.params.len() {
             if restated(&lead, p).is_err() {
-                lead[self.reading.owner[p].unwrap_or(p)] = Shard::Replicated;
+                lead[self.reading.owner[p].unwrap_or(p)] = Split::Replicated;
             }
         }
         let shards = (0..trace.params.len())
@@ -1185,20 +1180,20 @@ impl<'r, 't> Walk<'r, 't> {
     }
 
     /// Param `p`'s cut over its logical shape.
-    fn logical_shard(&self, p: usize) -> Option<Shard> {
+    fn logical_shard(&self, p: usize) -> Option<Split> {
         let shape = self.reading.logical[p].as_ref()?;
         match self.cuts[p].as_ref()? {
             Cut::Whole => None,
             Cut::Column(axis) => {
                 let extent = *shape.get(*axis as usize)?;
                 let (segments, heads) = self.segments(p, 0, extent);
-                Some(Shard::Cut {
+                Some(Split::Cut {
                     axis: *axis,
                     segments,
                     heads,
                 })
             }
-            Cut::Row(axis) => Some(Shard::Cut {
+            Cut::Row(axis) => Some(Split::Cut {
                 axis: *axis,
                 segments: vec![*shape.get(*axis as usize)?],
                 heads: Vec::new(),
@@ -1229,7 +1224,7 @@ impl<'r, 't> Walk<'r, 't> {
                 if let (Some(groups), [_]) = (self.grouped.get(&p), &segments[..]) {
                     heads = vec![*groups];
                 }
-                Some(Shard::Cut {
+                Some(Split::Cut {
                     axis: *axis,
                     segments,
                     heads,
@@ -1286,10 +1281,10 @@ fn cache_cut(row: &CacheRow) -> bool {
     matches!(
         row,
         CacheRow::Kv {
-            shard: Shard::Cut { .. },
+            shard: Split::Cut { .. },
             ..
         } | CacheRow::State {
-            shard: Shard::Cut { .. },
+            shard: Split::Cut { .. },
             ..
         }
     )

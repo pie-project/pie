@@ -6,7 +6,9 @@
 
 use crate::lower::stablehlo::hlo::{Built, Cmp, Elem, Fold, Func, Val};
 use crate::lower::stablehlo::lanes::{clamp_i, cmp_i};
-use crate::lower::stablehlo::mosaic::{Body, Grid, ICmp, Kernel, MTy, Operand, Sem, Space, V, Window};
+use crate::lower::stablehlo::mosaic::{
+    Body, Grid, ICmp, Kernel, MTy, Operand, Sem, Space, V, Window,
+};
 
 use super::Heads;
 

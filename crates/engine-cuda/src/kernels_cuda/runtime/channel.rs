@@ -983,7 +983,10 @@ mod kernel_names {
     #[test]
     fn every_fired_kernel_is_defined_in_its_namespace() {
         let wrappers = include_str!("channel.rs");
-        let kernels = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../kernels/cuda/runtime/channel.cu"));
+        let kernels = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../kernels/cuda/runtime/channel.cu"
+        ));
         let namespace = "::pie::runtime::channel::";
         assert!(
             kernels.contains("namespace pie::runtime::channel {"),

@@ -85,6 +85,11 @@ impl Context {
     }
 
     #[must_use]
+    pub(crate) fn binds_overlap(&self) -> bool {
+        match self.never {}
+    }
+
+    #[must_use]
     pub fn resident(&self) -> Option<u32> {
         match self.never {}
     }

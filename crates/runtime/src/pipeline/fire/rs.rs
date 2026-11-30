@@ -195,6 +195,9 @@ pub struct PreparedRs {
     /// `Lane::fixed`, and a copy is the engine's `[run, cow]`, not a
     /// `StateCopy`.
     pub shared: bool,
+    /// Whether `RsStore` is backed by a shard-autonomous `VmPool` (logical
+    /// record/buffer IDs are translated by `VmPool::translate_step`).
+    pub vm_active: bool,
     /// Lanes whose `slot_ids` name a record their working set writes or
     /// holds.
     pub bound: Vec<bool>,
@@ -321,9 +324,15 @@ pub fn apply_shared(
         };
         lane.tables = pool.lane_tables(list);
         let records = rs.filter(|rs| rs.shared).and_then(|rs| rs.run_cow(row));
+        let vm_active = rs.is_some_and(|rs| rs.vm_active);
         // A load that holds state states every lane's record: its pieces,
-        // or none.
+        // or none. Under shard-autonomous VmPool, emit logical `[run, cow]`
+        // record IDs with sentinel `ShapeId(u32::MAX)` for `VmPool::translate_step`.
         lane.record = match records {
+            Some((run, cow)) if vm_active => ::engine::LaneRecord::Pieces(vec![(
+                ::engine::chunk::ShapeId(u32::MAX),
+                vec![[run, cow]],
+            )]),
             Some((run, cow)) => ::engine::LaneRecord::Pieces(pool.lane_fixed(run, cow)),
             None if pool.holds_records() => ::engine::LaneRecord::Null,
             None => ::engine::LaneRecord::Unstated,
@@ -359,7 +368,7 @@ pub fn apply_shared(
                     .filter(|(_, pairs)| !pairs.is_empty()),
             )
             .collect();
-        if records.is_some() {
+        if records.is_some() && !vm_active {
             for snap in &mut lane.rs_snapshots {
                 snap.pieces = pool.snapshot_pieces(snap.slot);
                 snap.fixed = pool.record_refs(snap.slot);
@@ -496,6 +505,7 @@ pub fn prepare_many(
         slot_ids: vec![0; lanes],
         slot_flags: vec![0; lanes],
         shared: store.is_shared(),
+        vm_active: store.is_vm_attached(),
         bound: vec![false; lanes],
         window_tables: vec![None; lanes],
         window_buffer_apart: store.window_buffer_apart(),

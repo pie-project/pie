@@ -1,5 +1,5 @@
-use super::*;
 pub use super::compat::linear::glu;
+use super::*;
 use poem_ir::RouteScore;
 
 /// `act . w^T`; a weight whose precision quantizes its activations has
@@ -434,10 +434,16 @@ pub fn try_einsum(spec: &str, a: &Value, b: &Weight) -> Result<Value, String> {
         }
         for (i, &c) in axes.iter().enumerate() {
             if !c.is_ascii_lowercase() {
-                return Err(format!("{label} index `{}` must be lowercase ASCII", c as char));
+                return Err(format!(
+                    "{label} index `{}` must be lowercase ASCII",
+                    c as char
+                ));
             }
             if axes[..i].contains(&c) {
-                return Err(format!("{label} repeats index `{}` (traces/diagonals unsupported)", c as char));
+                return Err(format!(
+                    "{label} repeats index `{}` (traces/diagonals unsupported)",
+                    c as char
+                ));
             }
         }
         Ok(())
@@ -509,7 +515,13 @@ pub fn try_einsum(spec: &str, a: &Value, b: &Weight) -> Result<Value, String> {
         } else {
             return Err(format!(
                 "rank-3 weight axes `{}` must be `{}{}{}` or `{}{}{}`",
-                parts[1], b_ax as char, n_ax as char, k_ax as char, b_ax as char, k_ax as char, n_ax as char
+                parts[1],
+                b_ax as char,
+                n_ax as char,
+                k_ax as char,
+                b_ax as char,
+                k_ax as char,
+                n_ax as char
             ));
         };
         let heads = a_static[0];

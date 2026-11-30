@@ -19,8 +19,7 @@ use poem_ir::{
 };
 
 const CEILING: u32 = 256;
-const OPS_ONLY: &str =
-    "[compiler]\nsynth_regions = false\nsynth_anchors = false\n[fuse]\nresidual_add_rmsnorm = false\n";
+const OPS_ONLY: &str = "[compiler]\nsynth_regions = false\nsynth_anchors = false\n[fuse]\nresidual_add_rmsnorm = false\n";
 
 struct Scratch(PathBuf);
 
@@ -76,8 +75,8 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 fn fire_logits(trace: &Trace, container: &Path, prompt: &[u32]) -> Vec<f32> {
     let source = ztensor::Source::open(container).expect("open checkpoint");
-    let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
-        .expect("contract");
+    let contract =
+        poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda).expect("contract");
     drop(source);
     let knobs = engine_cuda::Knobs {
         chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
@@ -116,8 +115,12 @@ fn a_declined_unaliased_cover_writes_its_residual_output() {
         return;
     }
 
-    let base_trace =
-        poem_compiler::catalog::trace_of("qwen3-micro-text", Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
+    let base_trace = poem_compiler::catalog::trace_of(
+        "qwen3-micro-text",
+        Dtype::Bf16,
+        Dtype::Bf16,
+        Platform::Cuda,
+    );
     let dir = std::env::temp_dir().join(format!("pie-unaliased-fallback-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let _scratch = Scratch(dir.clone());

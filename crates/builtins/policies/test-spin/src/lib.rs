@@ -1,7 +1,7 @@
 //! Stages a row, then never returns: the host must cut it off at its
 //! deadline and discard the row.
 
-use plex::prelude::*;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct Spin;
@@ -16,4 +16,4 @@ impl Policy for Spin {
     }
 }
 
-plex::export!(Spin);
+policy::export!(Spin);

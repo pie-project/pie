@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use engine_cpu::Forward;
-use engine_cpu::forward::{Captured, StreamLane, StreamStep, Values};
 use crate::kernels_cerebras::compile::emit::state::{Pe, StateRoot};
 use crate::kernels_cerebras::compile::stream::host::{Span, Word, apply, apply_spans};
+use engine_cpu::Forward;
+use engine_cpu::forward::{Captured, StreamLane, StreamStep, Values};
 use poem_ir::{Def, InputAxis, Operands, RuntimeInput, Trace, ValueId};
 use serde_json::Value;
 
@@ -640,7 +640,9 @@ impl Reading {
         for a in &self.h2d {
             for w in a.entry.iter().flatten() {
                 let v = ValueId(w[0]);
-                if w[0] != crate::kernels_cerebras::compile::stream::host::NONE && !wanted.contains(&v) {
+                if w[0] != crate::kernels_cerebras::compile::stream::host::NONE
+                    && !wanted.contains(&v)
+                {
                     wanted.push(v);
                 }
             }
@@ -860,21 +862,22 @@ impl Reading {
         // values made a batch at a time (one pass of the weights' forward, up to PREFETCH of them),
         // each handed out once
         const PREFETCH: usize = 8;
-        let made = |vs: &[u32]| -> R<Vec<(u32, crate::kernels_cerebras::compile::stream::host::Rows)>> {
-            let want: Vec<ValueId> = vs.iter().map(|&v| ValueId(v)).collect();
-            Ok(weights
-                .borrow_mut()
-                .stream_values(step, &[], &want)?
-                .into_iter()
-                .map(|c| {
-                    let vals = match c.values {
-                        Values::F32(v) => v,
-                        Values::I32(v) => v.into_iter().map(|x| x as f32).collect(),
-                    };
-                    (c.value.0, (c.rows, c.width, Rc::new(vals)))
-                })
-                .collect())
-        };
+        let made =
+            |vs: &[u32]| -> R<Vec<(u32, crate::kernels_cerebras::compile::stream::host::Rows)>> {
+                let want: Vec<ValueId> = vs.iter().map(|&v| ValueId(v)).collect();
+                Ok(weights
+                    .borrow_mut()
+                    .stream_values(step, &[], &want)?
+                    .into_iter()
+                    .map(|c| {
+                        let vals = match c.values {
+                            Values::F32(v) => v,
+                            Values::I32(v) => v.into_iter().map(|x| x as f32).collect(),
+                        };
+                        (c.value.0, (c.rows, c.width, Rc::new(vals)))
+                    })
+                    .collect())
+            };
         for a in &self.h2d {
             if a.entry.is_some() || a.group.is_some() {
                 continue;

@@ -1,5 +1,5 @@
-use crate::run::Run;
 use crate::kernels_metal::ssm;
+use crate::run::Run;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm};
 
@@ -22,7 +22,9 @@ impl Run<'_> {
             // The committed walk's conv takes no bias.
             Ssm::CausalConv1d {
                 bias: Some(_), x, ..
-            } if self.rs_buffers(*x) => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            } if self.rs_buffers(*x) => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
             Ssm::Mamba2 { .. } if self.rs_seat().is_some() => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
@@ -500,9 +502,11 @@ fn plane_row_bytes(
     plane: usize,
     op: &'static str,
 ) -> Result<u32, crate::kernels_metal::Error> {
-    u32::try_from(seat.layout.planes[plane].row_bytes).map_err(|_| crate::kernels_metal::Error::Backend {
-        op,
-        detail: "a buffered plane's row is past a u32 of bytes".to_string(),
+    u32::try_from(seat.layout.planes[plane].row_bytes).map_err(|_| {
+        crate::kernels_metal::Error::Backend {
+            op,
+            detail: "a buffered plane's row is past a u32 of bytes".to_string(),
+        }
     })
 }
 

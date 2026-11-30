@@ -40,7 +40,6 @@ mod a_dropped_shell_takes_its_queues_with_it;
 mod a_faulted_epilogue_faults_its_own_lanes;
 #[cfg(feature = "cuda")]
 mod a_fired_router_and_mega_moe_answer_what_their_legs_answer;
-mod a_four_rank_group_fires_a_sharded_plan;
 mod a_fragmented_window_gets_a_view_per_run;
 mod a_fused_geglu_reads_its_affine_bank_as_planes;
 #[cfg(feature = "cuda")]
@@ -49,14 +48,15 @@ mod a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane;
 mod a_grouped_window_is_one_window_and_a_segment_list;
 mod a_guest_reads_no_row_past_its_seat;
 mod a_guest_slot_parks_on_the_host_and_comes_back;
+mod a_host_function_runs_off_the_drivers_thread;
+#[cfg(feature = "cuda")]
+mod a_joined_projection_answers_what_its_legs_answer;
 #[cfg(feature = "cuda")]
 mod a_k2_single_pass_poem_kernels_gate_a;
 #[cfg(feature = "cuda")]
 mod a_k3_macro_p2p_and_tier2_so_gate;
 #[cfg(feature = "cuda")]
 mod a_k4_consensus_and_overlay_fallback_gate;
-#[cfg(feature = "cuda")]
-mod a_joined_projection_answers_what_its_legs_answer;
 mod a_lane_reads_no_slot_its_set_has_not_written;
 mod a_lane_sampler_draws_what_the_interpreter_draws;
 mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
@@ -68,9 +68,9 @@ mod a_nucleus_cut_agrees_with_the_host_interpreter;
 mod a_padded_row_writes_nothing;
 #[cfg(feature = "cuda")]
 mod a_pie_kernels_pack_and_no_kernels_floor_match_on_gpu;
+mod a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate;
 #[cfg(feature = "cuda")]
 mod a_poem_launcher_rmsnorm_and_paged_attn_gate_a;
-mod a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate;
 mod a_port_describing_a_neighbours_lane_is_refused;
 mod a_prefill_past_the_gemvs_grid_is_served;
 mod a_prologue_put_input_is_the_cell_the_forward_reads;
@@ -84,6 +84,7 @@ mod a_schedule_is_carved_where_it_is_launched;
 mod a_second_fire_reads_the_input_cells_it_was_handed;
 mod a_second_load_on_a_serving_thread_lays_its_own;
 mod a_served_models_lanes_answer_as_each_lane_alone;
+mod a_shard_local_and_loopback_match_cuda;
 mod a_shared_adapter_is_one_slot_and_one_load;
 mod a_shifted_body_admits_the_split_that_moved;
 mod a_small_ring_table_copies_what_a_large_one_does;
@@ -96,6 +97,7 @@ mod a_tower_region_reads_the_patch_window;
 mod a_two_axis_plan_arms_its_token_bodies;
 mod a_two_class_plan_reads_each_lane_back_from_its_own_seam;
 mod a_verify_lands_what_the_point_rule_reads;
+mod a_vm_pin_unpin_cuda;
 mod a_wide_class_attends_every_key_without_a_mask;
 mod a_windowed_row_reads_what_the_full_row_reads;
 mod an_adapted_lane_beside_a_plain_one_answers_as_alone;
@@ -105,8 +107,6 @@ mod an_exported_kv_stays_mapped;
 mod an_output_of_ids_reads_as_stored;
 #[cfg(feature = "rocm")]
 mod blocks_that_meet_run_on_a_few_units;
-#[cfg(feature = "rocm")]
-mod score_rows_gather_and_scatter_on_rocm;
 mod every_catalog_deployment_dispatches;
 mod every_diagnostic_is_a_word_the_boot_states;
 #[cfg(feature = "device")]
@@ -116,5 +116,7 @@ mod every_suite_step_agrees_with_the_host_interpreter;
 mod masked_axis;
 mod no_shell_reads_the_environment;
 mod routed_experts_stream;
+#[cfg(feature = "rocm")]
+mod score_rows_gather_and_scatter_on_rocm;
 mod the_operators_fraction_sizes_the_pool;
 mod the_score_rows_are_the_oracles;

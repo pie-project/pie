@@ -394,6 +394,11 @@ impl Buffer {
         self.bytes
     }
 
+    #[must_use]
+    pub fn vk_buffer(&self) -> vk::Buffer {
+        self.slab.buffer
+    }
+
     pub(crate) fn slab(&self) -> &Slab {
         &self.slab
     }

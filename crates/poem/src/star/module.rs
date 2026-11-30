@@ -70,9 +70,15 @@ impl Drop for StageGuard {
 pub(crate) fn require_forward(what: &str) -> anyhow::Result<()> {
     match STAGE.with(Cell::get) {
         Stage::Forward | Stage::None => Ok(()),
-        Stage::Declare => anyhow::bail!("`{what}` is legal only inside `forward`, not `layout`/`declare`"),
-        Stage::Formats => anyhow::bail!("`{what}` is legal only inside `forward`, not `formats`/`LENSES`"),
-        Stage::TopLevel => anyhow::bail!("`{what}` is legal only inside `forward`, not module top-level"),
+        Stage::Declare => {
+            anyhow::bail!("`{what}` is legal only inside `forward`, not `layout`/`declare`")
+        }
+        Stage::Formats => {
+            anyhow::bail!("`{what}` is legal only inside `forward`, not `formats`/`LENSES`")
+        }
+        Stage::TopLevel => {
+            anyhow::bail!("`{what}` is legal only inside `forward`, not module top-level")
+        }
     }
 }
 
@@ -81,9 +87,15 @@ pub(crate) fn require_forward(what: &str) -> anyhow::Result<()> {
 pub(crate) fn require_declare(what: &str) -> anyhow::Result<()> {
     match STAGE.with(Cell::get) {
         Stage::Declare | Stage::None => Ok(()),
-        Stage::Forward => anyhow::bail!("`{what}` is legal only inside `layout`/`declare`, not `forward`"),
-        Stage::Formats => anyhow::bail!("`{what}` is legal only inside `layout`/`declare`, not `formats`/`LENSES`"),
-        Stage::TopLevel => anyhow::bail!("`{what}` is legal only inside `layout`/`declare`, not module top-level"),
+        Stage::Forward => {
+            anyhow::bail!("`{what}` is legal only inside `layout`/`declare`, not `forward`")
+        }
+        Stage::Formats => anyhow::bail!(
+            "`{what}` is legal only inside `layout`/`declare`, not `formats`/`LENSES`"
+        ),
+        Stage::TopLevel => {
+            anyhow::bail!("`{what}` is legal only inside `layout`/`declare`, not module top-level")
+        }
     }
 }
 
@@ -96,9 +108,19 @@ fn next_leaf_id() -> u64 {
 /// The kind of leaf a [`DeferredLeaf`] materializes into once its path is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LeafKind {
-    Linear { in_dim: u64, out_dim: u64 },
-    Embed { vocab: u64, hidden: u64 },
-    ExpertBank { experts: u64, out_dim: u64, in_dim: u64 },
+    Linear {
+        in_dim: u64,
+        out_dim: u64,
+    },
+    Embed {
+        vocab: u64,
+        hidden: u64,
+    },
+    ExpertBank {
+        experts: u64,
+        out_dim: u64,
+        in_dim: u64,
+    },
 }
 
 impl LeafKind {
@@ -186,9 +208,7 @@ impl DeferredLeaf {
         let stated = match self.dtype {
             Some(p) => p,
             None => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "`{name}` states no dtype and its deployment computes in none"
-                )
+                anyhow::anyhow!("`{name}` states no dtype and its deployment computes in none")
             })?),
         };
         let shape = self.kind.shape();
@@ -202,7 +222,7 @@ impl DeferredLeaf {
             }
         }
         Ok(Weight {
-            shard: crate::Shard::Inferred,
+            shard: crate::Split::Inferred,
             values: self.values.clone(),
             turn: self.turn.clone(),
             ..Weight::at(name, shape, stated)
@@ -221,13 +241,11 @@ impl DeferredLeaf {
         let stated = match bias_dt {
             Some(p) => p,
             None => Precision::of(COMPUTE.with(Cell::get).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "`{name}.bias` states no dtype and its deployment computes in none"
-                )
+                anyhow::anyhow!("`{name}.bias` states no dtype and its deployment computes in none")
             })?),
         };
         Ok(Some(Weight {
-            shard: crate::Shard::Inferred,
+            shard: crate::Split::Inferred,
             ..Weight::at(format!("{name}.bias"), vec![out_dim], stated)
         }))
     }
@@ -287,16 +305,13 @@ impl<'v> StarlarkValue<'v> for BuiltinForward {
                         pos.len().saturating_sub(1)
                     )));
                 }
-                let w = crate::star::values::weight(pos[0])
-                    .map_err(starlark::Error::new_other)?;
-                let x = pos[1]
-                    .downcast_ref::<ValueHandle>()
-                    .ok_or_else(|| {
-                        starlark::Error::new_other(anyhow::anyhow!(
-                            "linear module expects a tensor Value, not {}",
-                            pos[1].get_type()
-                        ))
-                    })?;
+                let w = crate::star::values::weight(pos[0]).map_err(starlark::Error::new_other)?;
+                let x = pos[1].downcast_ref::<ValueHandle>().ok_or_else(|| {
+                    starlark::Error::new_other(anyhow::anyhow!(
+                        "linear module expects a tensor Value, not {}",
+                        pos[1].get_type()
+                    ))
+                })?;
                 let out = crate::star::forward::dsl("linear", || {
                     let xv = crate::star::forward::held(*x);
                     let y = crate::ops::linear::matmul(&xv, &w);
@@ -313,24 +328,20 @@ impl<'v> StarlarkValue<'v> for BuiltinForward {
                         pos.len().saturating_sub(1)
                     )));
                 }
-                let w_val = pos[0]
-                    .get_attr("w", heap)?
-                    .ok_or_else(|| starlark::Error::new_other(anyhow::anyhow!("biased linear missing `w`")))?;
-                let b_val = pos[0]
-                    .get_attr("bias", heap)?
-                    .ok_or_else(|| starlark::Error::new_other(anyhow::anyhow!("biased linear missing `bias`")))?;
-                let w = crate::star::values::weight(w_val)
-                    .map_err(starlark::Error::new_other)?;
-                let b = crate::star::values::weight(b_val)
-                    .map_err(starlark::Error::new_other)?;
-                let x = pos[1]
-                    .downcast_ref::<ValueHandle>()
-                    .ok_or_else(|| {
-                        starlark::Error::new_other(anyhow::anyhow!(
-                            "linear module expects a tensor Value, not {}",
-                            pos[1].get_type()
-                        ))
-                    })?;
+                let w_val = pos[0].get_attr("w", heap)?.ok_or_else(|| {
+                    starlark::Error::new_other(anyhow::anyhow!("biased linear missing `w`"))
+                })?;
+                let b_val = pos[0].get_attr("bias", heap)?.ok_or_else(|| {
+                    starlark::Error::new_other(anyhow::anyhow!("biased linear missing `bias`"))
+                })?;
+                let w = crate::star::values::weight(w_val).map_err(starlark::Error::new_other)?;
+                let b = crate::star::values::weight(b_val).map_err(starlark::Error::new_other)?;
+                let x = pos[1].downcast_ref::<ValueHandle>().ok_or_else(|| {
+                    starlark::Error::new_other(anyhow::anyhow!(
+                        "linear module expects a tensor Value, not {}",
+                        pos[1].get_type()
+                    ))
+                })?;
                 let out = crate::star::forward::dsl("linear", || {
                     let xv = crate::star::forward::held(*x);
                     let y = crate::ops::linear::matmul(&xv, &w);
@@ -348,19 +359,16 @@ impl<'v> StarlarkValue<'v> for BuiltinForward {
                         pos.len().saturating_sub(1)
                     )));
                 }
-                let w = crate::star::values::weight(pos[0])
-                    .map_err(starlark::Error::new_other)?;
+                let w = crate::star::values::weight(pos[0]).map_err(starlark::Error::new_other)?;
                 let vocab = u32::try_from(w.shape[0]).map_err(|_| {
                     starlark::Error::new_other(anyhow::anyhow!("embed vocab overflows u32"))
                 })?;
-                let ids = pos[1]
-                    .downcast_ref::<ValueHandle>()
-                    .ok_or_else(|| {
-                        starlark::Error::new_other(anyhow::anyhow!(
-                            "embed module expects a tensor Value, not {}",
-                            pos[1].get_type()
-                        ))
-                    })?;
+                let ids = pos[1].downcast_ref::<ValueHandle>().ok_or_else(|| {
+                    starlark::Error::new_other(anyhow::anyhow!(
+                        "embed module expects a tensor Value, not {}",
+                        pos[1].get_type()
+                    ))
+                })?;
                 let out = crate::star::forward::dsl("embed", || {
                     let iv = crate::star::forward::held(*ids);
                     let y = crate::ops::gather::embed(&iv, &w, vocab);
@@ -424,7 +432,11 @@ where
         if attribute == "spec" && !self.spec.to_value().is_none() {
             return Some(self.spec.to_value());
         }
-        self.state.to_value().get_attr(attribute, heap).ok().flatten()
+        self.state
+            .to_value()
+            .get_attr(attribute, heap)
+            .ok()
+            .flatten()
     }
 
     fn has_attr(&self, attribute: &str, heap: Heap<'v>) -> bool {
@@ -452,10 +464,8 @@ where
         positional.push(self.state.to_value());
         positional.extend(args.positions(heap)?);
         let names_map = args.names_map()?;
-        let named: Vec<(&str, Value<'v>)> = names_map
-            .iter()
-            .map(|(k, v)| (k.as_str(), *v))
-            .collect();
+        let named: Vec<(&str, Value<'v>)> =
+            names_map.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         eval.eval_function(self.forward.to_value(), &positional, &named)
     }
 }
@@ -465,8 +475,7 @@ fn module_methods(builder: &mut MethodsBuilder) {
     /// Reuse a weight-backed module (such as `embed(...)`) as a linear
     /// projection (`matmul`), sharing its canonical path and storage.
     fn as_linear<'v>(this: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
-        let m = Module::from_value(this)
-            .ok_or_else(|| anyhow::anyhow!("expected a module"))?;
+        let m = Module::from_value(this).ok_or_else(|| anyhow::anyhow!("expected a module"))?;
         let state = m.state;
         if let Some(leaf) = state.downcast_ref::<DeferredLeaf>() {
             let mut aliased = leaf.clone();
@@ -491,10 +500,17 @@ fn parse_turn<'v>(turn: NoneOr<Value<'v>>) -> anyhow::Result<Option<Box<crate::T
     let Some(v) = turn.into_option().filter(|v| !v.is_none()) else {
         return Ok(None);
     };
-    let tup = starlark::values::tuple::TupleRef::from_value(v)
-        .ok_or_else(|| anyhow::anyhow!("`turn` must be a `(signs, block)` tuple, not {}", v.get_type()))?;
+    let tup = starlark::values::tuple::TupleRef::from_value(v).ok_or_else(|| {
+        anyhow::anyhow!(
+            "`turn` must be a `(signs, block)` tuple, not {}",
+            v.get_type()
+        )
+    })?;
     if tup.len() != 2 {
-        anyhow::bail!("`turn` must be a `(signs, block)` pair, got {} items", tup.len());
+        anyhow::bail!(
+            "`turn` must be a `(signs, block)` pair, got {} items",
+            tup.len()
+        );
     }
     let signs = tup.content()[0];
     let block = tup.content()[1]
@@ -545,7 +561,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos, default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] bias: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] turn: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] values: NoneOr<UnpackList<UnpackFloat>>,
+        #[starlark(require = named, default = NoneOr::None)] values: NoneOr<
+            UnpackList<UnpackFloat>,
+        >,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("linear")?;
         let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
@@ -576,7 +594,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] hidden: u64,
         #[starlark(require = pos, default = NoneOr::None)] dtype: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] turn: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] values: NoneOr<UnpackList<UnpackFloat>>,
+        #[starlark(require = named, default = NoneOr::None)] values: NoneOr<
+            UnpackList<UnpackFloat>,
+        >,
     ) -> anyhow::Result<DeferredLeaf> {
         require_declare("embed")?;
         let dtype = match dtype.into_option().filter(|d| !d.is_none()) {
@@ -768,8 +788,7 @@ def checkpoints(m):
         let d = deploy_bf16();
 
         let t_legacy = legacy.trace("m", &d, "m", Platform::Cuda).unwrap();
-        let (t_modern_res, found_aliases) =
-            aliases(|| modern.trace("m", &d, "m", Platform::Cuda));
+        let (t_modern_res, found_aliases) = aliases(|| modern.trace("m", &d, "m", Platform::Cuda));
         let t_modern = t_modern_res.unwrap();
 
         assert_eq!(
@@ -796,7 +815,12 @@ def checkpoints(m):
         let ckpt_path = dir.path().join("model.zt");
         let mut writer = ztensor::Writer::create(&ckpt_path).unwrap();
         writer
-            .add("embed.weight", vec![64, 16], ztensor::Leaf::BF16, &[0u8; 64 * 16 * 2])
+            .add(
+                "embed.weight",
+                vec![64, 16],
+                ztensor::Leaf::BF16,
+                &[0u8; 64 * 16 * 2],
+            )
             .unwrap();
         for l in 0..2 {
             writer
@@ -902,7 +926,12 @@ def checkpoints(m):
         let ckpt_path = dir.path().join("m.zt");
         let mut writer = ztensor::Writer::create(&ckpt_path).unwrap();
         writer
-            .add("e.weight", vec![8, 8], ztensor::Leaf::BF16, &[0u8; 8 * 8 * 2])
+            .add(
+                "e.weight",
+                vec![8, 8],
+                ztensor::Leaf::BF16,
+                &[0u8; 8 * 8 * 2],
+            )
             .unwrap();
         writer.finish().unwrap();
         let src = ztensor::Source::open(&ckpt_path).unwrap();
@@ -1013,11 +1042,26 @@ def checkpoints(m):
     ]
 "#;
         let files = [
-            ("//lib/attn.poem", include_str!("../../../../models/lib/attn.poem")),
-            ("//lib/elemwise.poem", include_str!("../../../../models/lib/elemwise.poem")),
-            ("//lib/mlp.poem", include_str!("../../../../models/lib/mlp.poem")),
-            ("//lib/nn.poem", include_str!("../../../../models/lib/nn.poem")),
-            ("//lib/norm.poem", include_str!("../../../../models/lib/norm.poem")),
+            (
+                "//lib/attn.poem",
+                include_str!("../../../../models/lib/attn.poem"),
+            ),
+            (
+                "//lib/elemwise.poem",
+                include_str!("../../../../models/lib/elemwise.poem"),
+            ),
+            (
+                "//lib/mlp.poem",
+                include_str!("../../../../models/lib/mlp.poem"),
+            ),
+            (
+                "//lib/nn.poem",
+                include_str!("../../../../models/lib/nn.poem"),
+            ),
+            (
+                "//lib/norm.poem",
+                include_str!("../../../../models/lib/norm.poem"),
+            ),
             ("example.poem", src),
         ];
         let pkg = Package::new("example", &files).expect("package loads");
@@ -1043,28 +1087,55 @@ def checkpoints(m):
         ];
         for l in 0..2 {
             entries.push((format!("model.layers.{l}.input_layernorm.weight"), vec![16]));
-            entries.push((format!("model.layers.{l}.post_attention_layernorm.weight"), vec![16]));
+            entries.push((
+                format!("model.layers.{l}.post_attention_layernorm.weight"),
+                vec![16],
+            ));
             for p in ["q_proj", "k_proj", "v_proj"] {
-                entries.push((format!("model.layers.{l}.self_attn.{p}.weight"), vec![16, 16]));
+                entries.push((
+                    format!("model.layers.{l}.self_attn.{p}.weight"),
+                    vec![16, 16],
+                ));
                 entries.push((format!("model.layers.{l}.self_attn.{p}.bias"), vec![16]));
             }
-            entries.push((format!("model.layers.{l}.self_attn.o_proj.weight"), vec![16, 16]));
-            entries.push((format!("model.layers.{l}.mlp.gate_proj.weight"), vec![32, 16]));
+            entries.push((
+                format!("model.layers.{l}.self_attn.o_proj.weight"),
+                vec![16, 16],
+            ));
+            entries.push((
+                format!("model.layers.{l}.mlp.gate_proj.weight"),
+                vec![32, 16],
+            ));
             entries.push((format!("model.layers.{l}.mlp.up_proj.weight"), vec![32, 16]));
-            entries.push((format!("model.layers.{l}.mlp.down_proj.weight"), vec![16, 32]));
+            entries.push((
+                format!("model.layers.{l}.mlp.down_proj.weight"),
+                vec![16, 32],
+            ));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, shape) in entries {
             let nbytes = (shape.iter().product::<u64>() * 2) as usize;
-            writer.add(name, shape, ztensor::Leaf::BF16, &vec![0u8; nbytes]).unwrap();
+            writer
+                .add(name, shape, ztensor::Leaf::BF16, &vec![0u8; nbytes])
+                .unwrap();
         }
         writer.finish().unwrap();
         let cfg = ztensor::format::cbor::Value::Map(vec![
-            (ztensor::format::cbor::Value::Text("hidden_size".into()), ztensor::format::cbor::Value::Uint(16)),
-            (ztensor::format::cbor::Value::Text("num_hidden_layers".into()), ztensor::format::cbor::Value::Uint(2)),
+            (
+                ztensor::format::cbor::Value::Text("hidden_size".into()),
+                ztensor::format::cbor::Value::Uint(16),
+            ),
+            (
+                ztensor::format::cbor::Value::Text("num_hidden_layers".into()),
+                ztensor::format::cbor::Value::Uint(2),
+            ),
         ]);
-        let ckpt = ztensor::Source::open(&ckpt_path).unwrap().with_attribute("config", cfg);
-        let contract = pkg.import("example-tiny", &d, &ckpt, Platform::Cuda).expect("import succeeds");
+        let ckpt = ztensor::Source::open(&ckpt_path)
+            .unwrap()
+            .with_attribute("config", cfg);
+        let contract = pkg
+            .import("example-tiny", &d, &ckpt, Platform::Cuda)
+            .expect("import succeeds");
         assert!(contract.tensors.iter().any(|t| t.name == "layers.0.q.w"));
         assert!(contract.tensors.iter().any(|t| t.name == "layers.0.q.bias"));
     }

@@ -12,9 +12,7 @@ fn the_full_row_emits_the_gather_the_planner_keys_on() {
     let mut tables: Vec<(String, Vec<u64>)> = Vec::new();
     for node in &trace.nodes {
         match &node.op {
-            Operation::Gather(
-                Gather::NgramIds { primes, .. },
-            ) => heads.push(primes.len()),
+            Operation::Gather(Gather::NgramIds { primes, .. }) => heads.push(primes.len()),
             Operation::Gather(Gather::Embed {
                 table,
                 weights: None,

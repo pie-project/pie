@@ -25,5 +25,7 @@ pub use manifest::{Manifest, Model, Published, Template, Tokenizer, dtype_of, pr
 pub use package::Package;
 pub use paths::{AliasOf, aliases, renamed};
 pub use run::{Deploy, ImageSpec};
-pub use schema::{AxisRegistry, InstantiatedPackage, Rejection, Schema, SchemaField, SchemaType, SchemaVal};
+pub use schema::{
+    AxisRegistry, InstantiatedPackage, Rejection, Schema, SchemaField, SchemaType, SchemaVal,
+};
 pub use values::{precision_word, word};

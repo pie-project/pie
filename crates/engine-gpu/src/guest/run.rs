@@ -5,10 +5,10 @@ use eta_compiler::codegen::launch::{LaunchPackage, LaunchValue, ValueOrigin};
 use eta_exec::Value;
 use eta_ir::Dtype;
 
-use crate::backend::Backend;
+use crate::backend::GpuApi;
 use crate::error::{Fault, Result};
 
-pub struct Readout<'a, B: Backend> {
+pub struct Readout<'a, B: GpuApi> {
     /// The output it holds.
     pub output: &'a str,
 
@@ -22,13 +22,13 @@ pub struct Readout<'a, B: Backend> {
     pub dtype: Dtype,
 }
 
-impl<B: Backend> Clone for Readout<'_, B> {
+impl<B: GpuApi> Clone for Readout<'_, B> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<B: Backend> Copy for Readout<'_, B> {}
+impl<B: GpuApi> Copy for Readout<'_, B> {}
 
 /// The seats a pass reads output root `root` from, `values` values of it,
 /// in the order its rows lie: row `r` of an output the pass reads at lane
@@ -37,7 +37,7 @@ impl<B: Backend> Copy for Readout<'_, B> {}
 /// for the pass's lane `k`). A root a lane's seat holds whole reads that
 /// seat alone. Each entry is a seat and the values read from it, rows whose
 /// seats lie end to end one entry.
-pub fn row_seats<'a, B: Backend>(
+pub fn row_seats<'a, B: GpuApi>(
     seats: &[Vec<Readout<'a, B>>],
     root: &LaunchValue,
     values: u32,
@@ -116,7 +116,7 @@ pub fn row_seats<'a, B: Backend>(
 /// `package` reads a row of, as its output and lane: a root of `held` bytes
 /// read at lane `k` reads rows `k..k + rows`, a seat's width a row.
 /// `held(stage, local)` is a stage's value's bytes.
-pub fn unread_seat<B: Backend>(
+pub fn unread_seat<B: GpuApi>(
     package: &LaunchPackage,
     held: impl Fn(usize, u32) -> Option<u64>,
     seats: &[Vec<Readout<'_, B>>],

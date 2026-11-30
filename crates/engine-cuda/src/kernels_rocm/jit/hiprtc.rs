@@ -66,8 +66,8 @@ pub(crate) fn compile_text(job: &Job<'_>) -> Result<Built, Fault> {
         log: format!("the unit name `{unit}` has a NUL"),
     })?;
 
-    let (header_texts, header_names) =
-        crate::kernels_cuda::source::as_rtc_arrays(job.headers).map_err(|log| Fault::Compile { unit, log })?;
+    let (header_texts, header_names) = crate::kernels_cuda::source::as_rtc_arrays(job.headers)
+        .map_err(|log| Fault::Compile { unit, log })?;
     let text_ptrs: Vec<*const c_char> = header_texts.iter().map(|t| t.as_ptr()).collect();
     let name_ptrs: Vec<*const c_char> = header_names.iter().map(|n| n.as_ptr()).collect();
     let count = i32::try_from(text_ptrs.len()).map_err(|_| Fault::Compile {

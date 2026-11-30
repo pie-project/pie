@@ -4,7 +4,7 @@
 //! with no slot), at dilations 1 and 2. Both the SiLU'd rows and the rolled
 //! history are compared.
 
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{CSR_AT, Gpu, Out, csr_at, landed, lane_cuts, noise, row_cuts};
@@ -65,7 +65,7 @@ fn the_conv1d_answers_the_reference() {
         let bank0: Vec<f32> = noise(2 + dil as u64, SLOTS * slab);
         let bank64: Vec<f64> = bank0.iter().map(|v| f64::from(*v)).collect();
         let pool = |bank: u32, slots: u32, rows: usize| {
-            kernels_slang::ssm::StatePool::bank(
+            engine_gpu::kernels_slang::ssm::StatePool::bank(
                 t(bank, SLOTS, slab, Dtype::F32),
                 t(slots, rows, 1, Dtype::U32),
             )
@@ -103,7 +103,7 @@ fn the_conv1d_answers_the_reference() {
                 &|g, o| {
                     g.run(|c| {
                         for &span in &spans {
-                            kernels_slang::ssm::conv1d::conv1d(
+                            engine_gpu::kernels_slang::ssm::conv1d::conv1d(
                                 c,
                                 x,
                                 wt,
@@ -163,7 +163,7 @@ fn the_conv1d_answers_the_reference() {
                     &|g, o| {
                         g.run(|c| {
                             for &(row0, csr) in &windows {
-                                kernels_slang::ssm::conv1d::conv1d_chunked(
+                                engine_gpu::kernels_slang::ssm::conv1d::conv1d_chunked(
                                     c,
                                     x,
                                     csr,
@@ -216,7 +216,7 @@ fn the_conv1d_answers_the_reference() {
             begin += span;
         }
         let i32s = |buf: u32, n: usize| t(buf, n, 1, Dtype::I32);
-        let committed = kernels_slang::ssm::Committed {
+        let committed = engine_gpu::kernels_slang::ssm::Committed {
             replay: i32s(rb, 4),
             commit: i32s(cb, 4),
             slots: i32s(sb, 4),
@@ -232,7 +232,7 @@ fn the_conv1d_answers_the_reference() {
                 &[want_y.clone(), want_s.clone()],
                 &|g, o| {
                     g.run(|c| {
-                        kernels_slang::ssm::conv1d::conv1d_committed(
+                        engine_gpu::kernels_slang::ssm::conv1d::conv1d_committed(
                             c,
                             x,
                             csr,

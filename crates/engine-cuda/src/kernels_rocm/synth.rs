@@ -180,10 +180,7 @@ impl Out {
 /// Whether a scheduled body is purely pointwise and eligible for the
 /// Universal Loop Floor at arbitrary widths.
 fn is_pointwise(body: &Body) -> bool {
-    body.passes == 1
-        && !body.shares
-        && body.table == 0
-        && !body.source.contains("reduce_")
+    body.passes == 1 && !body.shares && body.table == 0 && !body.source.contains("reduce_")
 }
 
 /// Why the skeleton does not take a region: the condition it breaks.
@@ -369,10 +366,7 @@ pub fn synth_body_typed(
         return Err(refuse(OP, "a region of no parameter or no result"));
     }
     if ins.len() > MAX_PARAMS || outs.len() > MAX_PARAMS {
-        return Err(refuse(
-            OP,
-            "a region of more than 32 parameters or results",
-        ));
+        return Err(refuse(OP, "a region of more than 32 parameters or results"));
     }
     let ones = (0u32..)
         .zip(ins)

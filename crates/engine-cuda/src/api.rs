@@ -76,15 +76,21 @@ pub struct Cuda {
     /// This rank's place in its expert-parallel group (`size` 1 outside
     /// one): which experts' planes its banks load.
     expert: World,
-    /// Run between a load's staging and its arming: an expert-parallel
-    /// group wires its ranks there, since arming fires their collectives.
-    before_arming: Option<BeforeArming>,
+    /// Optional host-bridged `comm` client table configured by `configure_shard`
+    /// (remote / heterogeneous TCP or SHM only).
+    host_comm: Option<Arc<comm::HostBridge>>,
+    /// Pending GPU transport configuration (`CudaIpc` / `Nccl`) opened on the bound
+    /// device ordinal inside `load()` before CUDA graph arming.
+    pending_gpu_comm: Option<(comm::CommConfig, Option<String>)>,
+    /// Opened direct GPU-to-GPU transport (`CudaIpc` / `Nccl`).
+    gpu_comm: Option<Arc<comm::GpuComm>>,
+    /// Rank of the Eta owner (`Stage P-1, TP Rank 0`) inside the `OverlayFeedback`
+    /// GPU communicator (`(pp_size - 1) * tp_size`).
+    overlay_root: u32,
     /// A weight reload failed partway: the weights are part old, part new,
     /// and nothing fires until a reload lands whole.
     torn: bool,
 }
-
-pub(crate) type BeforeArming = Box<dyn FnMut(&mut Shell) -> std::result::Result<(), String> + Send>;
 
 impl Cuda {
     #[must_use]
@@ -107,19 +113,17 @@ impl Cuda {
             adapters: BTreeMap::new(),
             replay: None,
             expert: World::default(),
-            before_arming: None,
+            host_comm: None,
+            pending_gpu_comm: None,
+            gpu_comm: None,
+            overlay_root: 0,
             torn: false,
         }
     }
 
-    pub(crate) fn before_arming(&mut self, hook: BeforeArming) {
-        self.before_arming = Some(hook);
-    }
-
     /// Returns this rank's 32-byte BLAKE3 kernel catalog consensus digest once
-    /// a shell is loaded, used by [`crate::group::Group::load`] to catch
-    /// mismatched `$PIE_HOME/kernels/` overlays or mutated kernel assets
-    /// across TP/EP ranks before launching collectives.
+    /// a shell is loaded, used to catch mismatched `$PIE_HOME/kernels/` overlays
+    /// or mutated kernel assets across TP/EP ranks before launching collectives.
     #[must_use]
     pub fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
         self.shell.as_ref().map(Shell::catalog_digest)
@@ -127,6 +131,7 @@ impl Cuda {
 
     /// Places this engine at `rank` of an expert-parallel group of `size`,
     /// before it loads.
+    #[allow(dead_code)]
     pub(crate) fn set_expert_rank(&mut self, rank: u32, size: u32) {
         self.expert = World { rank, size };
     }
@@ -230,73 +235,6 @@ impl Cuda {
                 self.boot.world.size,
             )
         }
-    }
-
-    /// A frame an expert-parallel rank brings to its group: validated, its
-    /// id minted, and the token bucket each of its steps needs. A step the
-    /// replay would split fires twice, which the group's other ranks would
-    /// not match: refused.
-    pub(crate) fn lockstep_frame(
-        &mut self,
-        frame: &FrameSubmission,
-    ) -> EngineResult<(FrameId, Vec<u32>)> {
-        frame.validate_for(
-            self.caps
-                .as_ref()
-                .map_or(engine::Serves::NONE, engine::Serves::of),
-        )?;
-        // The runtime's stamp of each step's stated shape, cross-checked
-        // against this load's stated set in debug builds.
-        if let Some(caps) = self.caps.as_ref() {
-            frame.debug_check_shapes(&caps.steps);
-        }
-        self.validate_captures(frame)?;
-        if let Some((replay, shell)) = self.replay.zip(self.shell.as_ref())
-            && frame.steps.iter().any(|step| {
-                replay
-                    .split(step, |word| {
-                        shell.trace().facts.plain(word) && !shell.wide(word)
-                    })
-                    .is_some()
-            })
-        {
-            return Err(Error::Unsupported {
-                verb: "an encoder replay split under expert parallelism",
-                engine: "cuda",
-            });
-        }
-        let shell = self.loaded_mut()?;
-        let buckets = frame
-            .steps
-            .iter()
-            .map(|step| shell.bucket_for(step.rows()))
-            .collect::<Option<Vec<u32>>>()
-            .ok_or_else(|| Error::Invalid("a step wider than the widest bucket".into()))?;
-        let id = FrameId(self.next_frame);
-        self.next_frame = self.next_frame.wrapping_add(1);
-        self.pending = None;
-        Ok((id, buckets))
-    }
-
-    /// Fires `step` at its group's `bucket`.
-    pub(crate) fn fire_step_at(
-        &mut self,
-        step: &Step,
-        at: engine::StepDone,
-        bucket: u32,
-    ) -> EngineResult<(FireTicket, PendingStep)> {
-        self.loaded_mut()?.at_bucket(bucket);
-        self.fire_step(step, at, true)
-    }
-
-    /// Fires a step with no lanes at the group's `bucket`.
-    pub(crate) fn fire_idle(&mut self, bucket: u32) -> EngineResult<()> {
-        self.loaded_mut()?.fire_idle(bucket).map_err(fault)
-    }
-
-    /// The steps of frame `id` its group fired, to settle as a frame.
-    pub(crate) fn adopt(&mut self, id: FrameId, settled: Vec<PendingStep>) {
-        self.pending = Some((id, settled));
     }
 
     fn loaded_mut(&mut self) -> EngineResult<&mut Shell> {
@@ -626,6 +564,10 @@ impl Engine for Cuda {
         crate::chip::COVERS
     }
 
+    fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
+        Cuda::kernel_consensus_digest(self)
+    }
+
     fn measured_at_load(&self) -> Vec<String> {
         self.shell
             .as_ref()
@@ -652,6 +594,59 @@ impl Engine for Cuda {
             Some(shell) => shell.bind_thread().map_err(fault),
             None => Ok(()),
         }
+    }
+
+    fn configure_shard(
+        &mut self,
+        coord: engine::wire::ShardCoord,
+        comm_cfg: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> EngineResult<()> {
+        self.boot.world = World {
+            rank: coord.tp_rank,
+            size: coord.tp_size.max(1),
+        };
+        self.overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
+        let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
+        if !bridge.is_empty() {
+            self.host_comm = Some(Arc::new(bridge));
+        }
+        let has_gpu = comm_cfg.channels.iter().any(|c| {
+            matches!(
+                c.transport,
+                comm::CommTransportKind::CudaIpc
+                    | comm::CommTransportKind::Nccl
+                    | comm::CommTransportKind::HipIpc
+                    | comm::CommTransportKind::Rccl
+            )
+        });
+        if has_gpu {
+            self.pending_gpu_comm = Some((comm_cfg.clone(), auth_token.map(str::to_string)));
+        }
+        Ok(())
+    }
+
+    fn resolve_step_control(
+        &mut self,
+        step: &Step,
+        control: engine::wire::StepControl,
+    ) -> EngineResult<engine::wire::StepControl> {
+        let Some(shell) = self.shell.as_mut() else {
+            return Ok(control);
+        };
+        let attachments: Vec<Attached> = step
+            .attachments
+            .iter()
+            .map(|a| Attached {
+                lane: a.lane,
+                lanes: a.lanes.max(1),
+                instance: a.instance,
+                adapter_only: self.adapters.contains_key(&a.instance),
+            })
+            .collect();
+        shell
+            .resolve_step_control(&step.lanes, &attachments, control)
+            .map_err(fault)
     }
 
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {
@@ -788,13 +783,28 @@ impl Engine for Cuda {
             steps: steps.clone(),
         })
         .map_err(fault)?;
-        if let Some(hook) = self.before_arming.as_mut() {
-            hook(&mut staged.shell).map_err(Error::Load)?;
-        }
         // Another worker reads the kv pages in place: the pool's chunks lie
         // in one run from its base.
         if residency.kv_export {
             staged.shell.keep_contiguous();
+        }
+        // Install host-bridged comm BEFORE `finish()` so arming admits host-comm
+        // collective regions as `Admit::Island` inside captured CUDA graphs.
+        if let Some(hc) = &self.host_comm {
+            staged.shell.set_host_comm(Some(Arc::clone(hc)));
+        }
+        // Open direct GPU-to-GPU transport (`CudaIpc` / `Nccl`) on `bound` BEFORE
+        // `finish()` so peer IPC handles / NCCL communicators are live when CUDA
+        // graphs are captured (zero islands, zero host syncs per step).
+        if let Some((comm_cfg, auth_token)) = self.pending_gpu_comm.take() {
+            let gpu = comm::GpuComm::open(&comm_cfg, auth_token, bound)
+                .map_err(|e| Error::Load(format!("open GPU comm transport: {e}")))?;
+            if !gpu.is_empty() {
+                let gpu = Arc::new(gpu);
+                staged.shell.set_gpu_comm(Some(Arc::clone(&gpu)));
+                staged.shell.set_overlay_root(self.overlay_root);
+                self.gpu_comm = Some(gpu);
+            }
         }
         let mut shell = staged.finish().map_err(fault)?;
         // The context the load serves, a declared one as the load's room cut it.
@@ -892,6 +902,8 @@ impl Engine for Cuda {
                 dispatch_depth: 0,
             },
             has_lora: true,
+            pages_per_lane: false,
+            hold_for_arrivals: false,
             has_attn_page_mask: false,
             draft_block: drafter.map_or(0, |d| d.rows),
             draft_mask_token: drafter.map_or(0, |d| d.mask_token),
@@ -978,26 +990,7 @@ impl Engine for Cuda {
     }
 
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
-        // The load serves from its first frame: no device buffer is made on
-        // this thread after (`device::alloc::serving_from_here`).
-        crate::device::alloc::serving_from_here();
-        if self.torn {
-            return Err(Error::Load(
-                "a weight reload failed partway, so this engine's weights are part old and \
-                 part new; reload them again before anything fires"
-                    .into(),
-            ));
-        }
-        let submitted = self.submit_frame(frame);
-        // A frame whose step refused its lanes by name fired the steps
-        // before it alone: a refusal too.
-        if submitted
-            .as_ref()
-            .is_ok_and(|ticket| !ticket.refused.is_empty())
-        {
-            engine::Engine::live(self).tally(engine::live::Tally::Refused, 1);
-        }
-        self.refused(submitted)
+        self.submit_with_frame_id(None, frame)
     }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {
@@ -1023,6 +1016,15 @@ impl Engine for Cuda {
             shell
                 .read_out_rows(&mut step.settled, &step.readout)
                 .map_err(fault)?;
+        }
+        if let Some(reason) = self
+            .gpu_comm
+            .as_deref()
+            .and_then(comm::GpuComm::abort_reason)
+        {
+            return Err(Error::Disconnected(format!(
+                "gpu collective peer faulted: {reason}"
+            )));
         }
         for (receipt, step) in ticket.steps.iter_mut().zip(&settled) {
             receipt.readouts = readouts_of(step);
@@ -1705,6 +1707,18 @@ impl Peers for Cuda {
             .write_host_kv(slots, bytes)
             .map_err(fault)
     }
+
+    fn read_device_kv_bytes(&mut self, pages: &[u32]) -> EngineResult<Vec<u8>> {
+        let shell = self.loaded_mut()?;
+        shell.take_refs();
+        shell.read_device_kv_bytes(pages).map_err(fault)
+    }
+
+    fn write_device_kv_bytes(&mut self, pages: &[u32], bytes: &[u8]) -> EngineResult<()> {
+        let shell = self.loaded_mut()?;
+        shell.take_refs();
+        shell.write_device_kv_bytes(pages, bytes).map_err(fault)
+    }
 }
 
 impl Taps for Cuda {
@@ -1729,6 +1743,9 @@ impl Cuda {
         let Some(shell) = self.shell.as_ref() else {
             return Ok(());
         };
+        if shell.capture_is_intermediate() {
+            return Ok(());
+        }
         let facts = &shell.trace().facts;
         for step in &frame.steps {
             step.validate_captures(|word| facts.holds(word, poem_ir::Builtin::Scores))?;
@@ -1744,7 +1761,43 @@ impl Cuda {
         result
     }
 
-    fn submit_frame(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
+    fn submit_with_frame_id(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
+        crate::device::alloc::serving_from_here();
+        if self.torn {
+            return Err(Error::Load(
+                "a weight reload failed partway, so this engine's weights are part old and \
+                 part new; reload them again before anything fires"
+                    .into(),
+            ));
+        }
+        if let Some(reason) = self
+            .gpu_comm
+            .as_deref()
+            .and_then(comm::GpuComm::abort_reason)
+        {
+            return Err(Error::Disconnected(format!(
+                "gpu collective peer faulted: {reason}"
+            )));
+        }
+        let submitted = self.submit_frame(frame_id, frame);
+        if submitted
+            .as_ref()
+            .is_ok_and(|ticket| !ticket.refused.is_empty())
+        {
+            engine::Engine::live(self).tally(engine::live::Tally::Refused, 1);
+        }
+        self.refused(submitted)
+    }
+
+    fn submit_frame(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
         frame.validate_for(
             self.caps
                 .as_ref()
@@ -1756,8 +1809,11 @@ impl Cuda {
             frame.debug_check_shapes(&caps.steps);
         }
         self.validate_captures(frame)?;
-        let id = FrameId(self.next_frame);
-        self.next_frame = self.next_frame.wrapping_add(1);
+        let id = frame_id.unwrap_or_else(|| {
+            let id = FrameId(self.next_frame);
+            self.next_frame = self.next_frame.wrapping_add(1);
+            id
+        });
         self.pending = None;
 
         let mut steps = Vec::with_capacity(frame.steps.len());
@@ -1830,6 +1886,7 @@ impl Cuda {
     }
 
     /// `submission` fired; its completion told the sink where `announce`.
+    #[inline]
     fn fire_step(
         &mut self,
         submission: &Step,
@@ -2371,12 +2428,33 @@ mod tests {
     }
 }
 
-fn width_free(deployment: &str) -> &str {
-    match deployment.rsplit_once("-tp") {
-        Some((base, width)) if !width.is_empty() && width.bytes().all(|b| b.is_ascii_digit()) => {
-            base
+fn width_free(mut deployment: &str) -> &str {
+    loop {
+        if let Some((base, rest)) = deployment.rsplit_once("-pp")
+            && let Some((stage, total)) = rest.split_once("of")
+            && !stage.is_empty()
+            && !total.is_empty()
+            && stage.bytes().all(|b| b.is_ascii_digit())
+            && total.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
         }
-        _ => deployment,
+        if let Some((base, width)) = deployment.rsplit_once("-tp")
+            && !width.is_empty()
+            && width.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        if let Some((base, width)) = deployment.rsplit_once("-ep")
+            && !width.is_empty()
+            && width.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        return deployment;
     }
 }
 
@@ -2460,3 +2538,5 @@ pub(crate) fn readout_facts() -> engine::ReadoutFacts {
         store_rows: None,
     }
 }
+
+engine::impl_device_driver_for_engine!([] Cuda);

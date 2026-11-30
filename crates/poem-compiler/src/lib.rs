@@ -17,6 +17,7 @@ pub mod lowering;
 pub mod pack;
 mod pq;
 pub mod prefetch;
+pub mod project;
 pub mod regime;
 mod region;
 pub mod rs;
@@ -35,7 +36,9 @@ mod fixture;
 
 use poem_ir::{Operation, Trace};
 
-pub use arena::{ArenaMap, Concurrency, CoverScratchSlot, Extent, FireRows, Placement, RowExpr, Span};
+pub use arena::{
+    ArenaMap, Concurrency, CoverScratchSlot, Extent, FireRows, Placement, RowExpr, Span,
+};
 pub use budget::{
     Budget, Budgets, DeviceProfile, FamilyCosts, Ladder, PATCH_LATTICE_FLOOR, PatchLadder,
     VoxelLadder, fit_frame_slots, state_slots, voxels_within,

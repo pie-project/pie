@@ -185,11 +185,14 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
     .unwrap();
     {
         let _guard = EnvGuard::set_pie_home(&bad_poem_home);
-        let recovered = fire_with(false)
-            .expect("broken .poem overlay must atomically roll back to built-ins");
+        let recovered =
+            fire_with(false).expect("broken .poem overlay must atomically roll back to built-ins");
         let cos = cosine(&baseline, &recovered);
         eprintln!("[K4 Overlay Fallback] broken .poem -> built-in cos={cos:.6}");
-        assert!(cos >= 0.999999, "expected exact built-in recovery, got cos={cos}");
+        assert!(
+            cos >= 0.999999,
+            "expected exact built-in recovery, got cos={cos}"
+        );
     }
 
     // 2. Non-compiling `.cu` overlay overriding `fused.rmsnorm` -> returns clean

@@ -256,6 +256,10 @@ impl Shell {
                         + usize::from(request.captures_scores())
             })
             .map(|request| (request.drafts(), request.captures_scores()))
+            // A scored form needs the load's capture seat (its `attn.scores`
+            // outputs): a pipeline stage ahead of the last holds score ops of
+            // its layers but no outputs, so it arms none.
+            .filter(|&(_, scores)| !scores || self.capture.is_some())
             .collect();
         forms.sort_unstable();
         forms.dedup();
@@ -437,12 +441,18 @@ impl Shell {
         let walked = (|| -> Result<u32> {
             let mut fires = 0u32;
             for (rung, rows, reads, form, verb) in plan {
-                if self.rung != rung {
-                    self.set_rung(self.rung, rung)?;
-                }
+                let (drafts, _) = form;
                 let (verb, held) = (&verbs[verb].0, verbs[verb].1);
                 let rows = rows.min(context.saturating_sub(held)).max(1);
                 let reads = reads.min(rows).min(readouts).max(1);
+                // A draft head takes a token and its trunk logits at each
+                // position. The speculative pass reads every row.
+                if drafts && reads != rows {
+                    continue;
+                }
+                if self.rung != rung {
+                    self.set_rung(self.rung, rung)?;
+                }
                 let tokens = vec![0u32; rows as usize];
                 let tail: Vec<u32> = (rows - reads..rows).collect();
                 let lane = [Seated {
@@ -512,8 +522,13 @@ impl Shell {
         let mut unbuilt: Vec<String> = Vec::new();
         for &(columns, contraction, f32_out, most) in &shapes {
             for rows in 1..=most {
-                let entry =
-                    crate::kernels_metal::linear::gemm::route(tuning, rows, columns, contraction, f32_out);
+                let entry = crate::kernels_metal::linear::gemm::route(
+                    tuning,
+                    rows,
+                    columns,
+                    contraction,
+                    f32_out,
+                );
                 if !built.contains(&entry) {
                     unbuilt.push(format!("{entry} at {rows} x {columns} x {contraction}"));
                 }

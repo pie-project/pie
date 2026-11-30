@@ -138,12 +138,13 @@ impl LoadedMetalPacks {
             None => {
                 let slots = self.slots.get(&call.symbol);
                 let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows)?;
-                let computed = eval_configure_variants(cfg, &call_snap, &self.dev).map_err(|e| {
-                    KernelError::Backend {
-                        op: "metal_poem_configure",
-                        detail: format!("configure() failed for `{}`: {e}", call.symbol),
-                    }
-                })?;
+                let computed =
+                    eval_configure_variants(cfg, &call_snap, &self.dev).map_err(|e| {
+                        KernelError::Backend {
+                            op: "metal_poem_configure",
+                            detail: format!("configure() failed for `{}`: {e}", call.symbol),
+                        }
+                    })?;
                 if let Ok(mut g) = self.plans.lock() {
                     g.insert(cache_key, computed.clone());
                 }
@@ -236,11 +237,12 @@ fn intern_constants(
             (idx, fc)
         })
         .collect();
-    static TABLE: std::sync::OnceLock<
-        Mutex<HashMap<Vec<(u32, FunctionConst)>, &'static [(u32, FunctionConst)]>>,
-    > = std::sync::OnceLock::new();
+    type ConstTable = HashMap<Vec<(u32, FunctionConst)>, &'static [(u32, FunctionConst)]>;
+    static TABLE: std::sync::OnceLock<Mutex<ConstTable>> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = table
+        .lock()
+        .expect("metal function constant table lock poisoned");
     if let Some(&existing) = guard.get(&converted) {
         return existing;
     }
@@ -458,6 +460,60 @@ fn find_attr<'a>(
     call.attrs.get(idx)
 }
 
+/// Resolves a Metal kernel `(file, entrypoint)` registered in `kernels/metal/**/*.poem`
+/// via `PoemConfigure` (no hardcoded `.metal` file paths at call sites), memoized by
+/// `(symbol, slot, dtype)`.
+pub(crate) fn resolve_manifest_fire(
+    symbol: &'static str,
+    slot: &'static str,
+    dtype: ::dtype::Dtype,
+) -> Result<Fire, crate::kernels_metal::error::Error> {
+    type ManifestKey = (&'static str, &'static str, ::dtype::Dtype);
+    type ManifestCache = HashMap<ManifestKey, (&'static str, &'static str)>;
+    static CACHE: LazyLock<Mutex<ManifestCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Some(&(file, entry)) = CACHE
+        .lock()
+        .expect("metal manifest cache lock")
+        .get(&(symbol, slot, dtype))
+    {
+        return Ok(Fire::at(file, entry));
+    }
+
+    let specs = poem_compiler::kernels::builtin_specs("metal");
+    let spec = specs
+        .iter()
+        .find(|s| s.symbol == symbol)
+        .ok_or(crate::kernels_metal::error::Error::Unsupported { op: symbol })?;
+    let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+        return Err(crate::kernels_metal::error::Error::Unsupported { op: symbol });
+    };
+    let mut call = CallSnapshot {
+        symbol: symbol.to_owned(),
+        bucket_rows: 1,
+        ..Default::default()
+    };
+    call.dtypes.insert(slot.to_owned(), dtype);
+    call.cols.insert(slot.to_owned(), 1);
+    let dev = metal_dev_snapshot();
+    let plan = eval_configure_variants(cfg, &call, &dev)
+        .map_err(|_| crate::kernels_metal::error::Error::Unsupported { op: symbol })?
+        .ok_or(crate::kernels_metal::error::Error::DtypeUnsupported { op: symbol, dtype })?;
+    let Some(PassOp::Launch(pass)) = plan.passes.first() else {
+        return Err(crate::kernels_metal::error::Error::Unsupported { op: symbol });
+    };
+    let canonical_file = crate::kernels_metal::sources::SOURCES
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|&name| name == pass.source || name.ends_with(&format!("/{}", pass.source)))
+        .unwrap_or_else(|| intern_static(&pass.source));
+    let entry = intern_static(&pass.entry);
+    CACHE
+        .lock()
+        .expect("metal manifest cache lock")
+        .insert((symbol, slot, dtype), (canonical_file, entry));
+    Ok(Fire::at(canonical_file, entry))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +563,33 @@ mod tests {
                 (2, crate::kernels_metal::encode::FunctionConst::Bool(true)),
             ]
         );
+    }
+
+    #[test]
+    fn metal_tp_and_embed_vocab_shard_resolve_via_manifest() {
+        let f_copy =
+            resolve_manifest_fire("collective.tp_copy", "x", Dtype::Bf16).expect("tp_copy bf16");
+        assert_eq!(f_copy.file, "tp/exchange.metal");
+        assert_eq!(f_copy.entrypoint, "tp_copy_bfloat16");
+
+        let f_sum =
+            resolve_manifest_fire("collective.tp_sum", "x", Dtype::F32).expect("tp_sum f32");
+        assert_eq!(f_sum.file, "tp/exchange.metal");
+        assert_eq!(f_sum.entrypoint, "tp_sum_float32");
+
+        let f_gather =
+            resolve_manifest_fire("collective.tp_gather", "x", Dtype::U32).expect("tp_gather u32");
+        assert_eq!(f_gather.file, "tp/exchange.metal");
+        assert_eq!(f_gather.entrypoint, "tp_gather_uint32");
+
+        let f_rows = resolve_manifest_fire("collective.tp_gather_rows", "x", Dtype::F16)
+            .expect("tp_gather_rows f16");
+        assert_eq!(f_rows.file, "tp/exchange.metal");
+        assert_eq!(f_rows.entrypoint, "tp_gather_rows_float16");
+
+        let f_embed = resolve_manifest_fire("gather.embed_vocab_shard", "x", Dtype::Bf16)
+            .expect("embed_vocab_shard bf16");
+        assert_eq!(f_embed.file, "gather/embed.metal");
+        assert_eq!(f_embed.entrypoint, "embed_vocab_shard_bfloat16");
     }
 }

@@ -1,3 +1,7 @@
+#[cfg(all(feature = "vulkan", target_os = "linux"))]
+#[path = "vk_ipc.rs"]
+pub mod vk_ipc;
+
 use std::sync::{Arc, Barrier};
 
 use crate::device::{Buffer, Context};

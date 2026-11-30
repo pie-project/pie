@@ -2,13 +2,15 @@
 //! rendezvous coordinator + client (Rev 7 §3.4).
 
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(unix)]
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -42,8 +44,10 @@ enum Stream {
 
 impl Stream {
     fn write_frame<T: Serialize>(&mut self, msg: &T) -> CommResult<()> {
-        let payload = rmp_serde::to_vec(msg).map_err(|e| CommError::Transport(format!("encode: {e}")))?;
-        let len = u32::try_from(payload.len()).map_err(|_| CommError::Transport("frame too large".into()))?;
+        let payload =
+            rmp_serde::to_vec(msg).map_err(|e| CommError::Transport(format!("encode: {e}")))?;
+        let len = u32::try_from(payload.len())
+            .map_err(|_| CommError::Transport("frame too large".into()))?;
         self.write_all(&len.to_le_bytes())?;
         self.write_all(&payload)
     }
@@ -53,7 +57,9 @@ impl Stream {
         self.read_exact(&mut hdr)?;
         let len = u32::from_le_bytes(hdr) as usize;
         if len > MAX_FRAME_BYTES {
-            return Err(CommError::Transport(format!("frame length {len} exceeds {MAX_FRAME_BYTES}")));
+            return Err(CommError::Transport(format!(
+                "frame length {len} exceeds {MAX_FRAME_BYTES}"
+            )));
         }
         let mut buf = vec![0u8; len];
         self.read_exact(&mut buf)?;
@@ -77,20 +83,66 @@ impl Stream {
         };
         r.map_err(|e| CommError::Disconnected(format!("read EOF/error: {e}")))
     }
+
+    fn try_clone(&self) -> CommResult<Self> {
+        match self {
+            Stream::Tcp(s) => s.try_clone().map(Stream::Tcp),
+            #[cfg(unix)]
+            Stream::Uds(s) => s.try_clone().map(Stream::Uds),
+        }
+        .map_err(|e| CommError::Transport(format!("stream try_clone: {e}")))
+    }
+
+    fn shutdown_both(&self) {
+        match self {
+            Stream::Tcp(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            #[cfg(unix)]
+            Stream::Uds(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 enum WireReq {
-    AllReduceU64 { op: ReduceOp, value: u64 },
-    AllGatherU64 { value: u64 },
-    AllReduceF32 { op: ReduceOp, data: Vec<f32> },
-    AllGatherBytes { data: Vec<u8> },
-    ReduceScatterF32 { op: ReduceOp, data: Vec<f32> },
-    SendBytes { dst_rank: u32, tag: u32, data: Vec<u8> },
-    RecvBytes { src_rank: u32, tag: u32 },
+    AllReduceU64 {
+        op: ReduceOp,
+        value: u64,
+    },
+    AllGatherU64 {
+        value: u64,
+    },
+    AllReduceF32 {
+        op: ReduceOp,
+        data: Vec<f32>,
+    },
+    AllGatherBytes {
+        data: Vec<u8>,
+    },
+    ReduceScatterF32 {
+        op: ReduceOp,
+        data: Vec<f32>,
+    },
+    SendBytes {
+        dst_rank: u32,
+        tag: u32,
+        data: Vec<u8>,
+    },
+    RecvBytes {
+        src_rank: u32,
+        tag: u32,
+    },
     Barrier,
-    EpAnnounce { is_busy: bool },
-    EpArrive { local_tokens: u32 },
+    EpAnnounce {
+        is_busy: bool,
+    },
+    EpArrive {
+        local_tokens: u32,
+    },
+    WatchFault,
     Close,
 }
 
@@ -116,7 +168,11 @@ struct BarrierEpoch<In, Out> {
 
 impl<In, Out> Default for BarrierEpoch<In, Out> {
     fn default() -> Self {
-        Self { epoch: 0, posts: BTreeMap::new(), completed: BTreeMap::new() }
+        Self {
+            epoch: 0,
+            posts: BTreeMap::new(),
+            completed: BTreeMap::new(),
+        }
     }
 }
 
@@ -148,16 +204,21 @@ struct CoordState {
     barrier: BarrierEpoch<(), ()>,
     p2p: BTreeMap<(u32, u32, u32), VecDeque<Vec<u8>>>,
     rendezvous: Option<RendezvousState>,
+    /// Persistent fault-watcher streams (TCP or UDS) notified and closed immediately
+    /// when any peer disconnects or the coordinator aborts.
+    watchers: Vec<(u32, Stream)>,
 }
 
 impl CoordState {
     fn new(world_size: u32, ep_cfg: Option<EpRendezvousConfig>) -> CommResult<Self> {
         let rendezvous = ep_cfg
-            .map(|cfg| Ok::<_, CommError>(RendezvousState {
-                machine: StageRendezvous::new(cfg)?,
-                first_arrival: None,
-                completed: BTreeMap::new(),
-            }))
+            .map(|cfg| {
+                Ok::<_, CommError>(RendezvousState {
+                    machine: StageRendezvous::new(cfg)?,
+                    first_arrival: None,
+                    completed: BTreeMap::new(),
+                })
+            })
             .transpose()?;
         Ok(Self {
             world_size,
@@ -170,6 +231,7 @@ impl CoordState {
             barrier: BarrierEpoch::default(),
             p2p: BTreeMap::new(),
             rendezvous,
+            watchers: Vec::new(),
         })
     }
 
@@ -190,10 +252,18 @@ struct CoordShared {
 
 impl CoordShared {
     fn mark_peer_disconnected(&self, rank: u32, detail: &str) {
-        let mut st = self.state.lock().expect("comm lock poisoned");
-        if st.faulted.is_none() {
-            st.faulted = Some(format!("peer rank {rank} disconnected: {detail}"));
-            self.cv.notify_all();
+        let (reason, watchers) = {
+            let mut st = self.state.lock().expect("comm lock poisoned");
+            if st.faulted.is_none() {
+                st.faulted = Some(format!("peer rank {rank} disconnected: {detail}"));
+                self.cv.notify_all();
+            }
+            let reason = st.faulted.clone().unwrap_or_default();
+            (reason, std::mem::take(&mut st.watchers))
+        };
+        for (_, mut s) in watchers {
+            let _ = s.write_frame(&WireResp::Err(CommError::Disconnected(reason.clone())));
+            s.shutdown_both();
         }
     }
 }
@@ -236,16 +306,34 @@ fn barrier_round<In, Out: Clone>(
     }
 }
 
-fn reduce_f32_vecs(world: u32, op: ReduceOp, posts: &BTreeMap<u32, (ReduceOp, Vec<f32>)>) -> CommResult<Vec<f32>> {
+fn reduce_f32_vecs(
+    world: u32,
+    op: ReduceOp,
+    posts: &BTreeMap<u32, (ReduceOp, Vec<f32>)>,
+) -> CommResult<Vec<f32>> {
     let len = posts[&0].1.len();
-    let mut acc = vec![match op { ReduceOp::Sum => 0.0, ReduceOp::Max => f32::NEG_INFINITY, ReduceOp::Min => f32::INFINITY }; len];
+    let mut acc = vec![
+        match op {
+            ReduceOp::Sum => 0.0,
+            ReduceOp::Max => f32::NEG_INFINITY,
+            ReduceOp::Min => f32::INFINITY,
+        };
+        len
+    ];
     for r in 0..world {
         let (_, v) = &posts[&r];
         if v.len() != len {
-            return Err(CommError::SizeMismatch { expected: len as u64, actual: v.len() as u64 });
+            return Err(CommError::SizeMismatch {
+                expected: len as u64,
+                actual: v.len() as u64,
+            });
         }
         for (a, &x) in acc.iter_mut().zip(v.iter()) {
-            *a = match op { ReduceOp::Sum => *a + x, ReduceOp::Max => a.max(x), ReduceOp::Min => a.min(x) };
+            *a = match op {
+                ReduceOp::Sum => *a + x,
+                ReduceOp::Max => a.max(x),
+                ReduceOp::Min => a.min(x),
+            };
         }
     }
     Ok(acc)
@@ -264,16 +352,27 @@ impl HostCoordinator {
         policy: HandshakePolicy,
         ep_rendezvous: Option<EpRendezvousConfig>,
     ) -> CommResult<Self> {
-        let listener = TcpListener::bind(bind_addr).map_err(|e| CommError::Transport(format!("tcp bind {bind_addr}: {e}")))?;
-        listener.set_nonblocking(true).map_err(|e| CommError::Transport(format!("set_nonblocking: {e}")))?;
-        let local_addr = listener.local_addr().map_err(|e| CommError::Transport(format!("local_addr: {e}")))?;
-        Self::spawn_with_listener(TransportAddr::Tcp(local_addr), policy, ep_rendezvous, "pie-comm-tcp-coord", move || {
-            listener.accept().map(|(s, _)| {
-                let _ = s.set_nonblocking(false);
-                let _ = s.set_nodelay(true);
-                Stream::Tcp(s)
-            })
-        })
+        let listener = TcpListener::bind(bind_addr)
+            .map_err(|e| CommError::Transport(format!("tcp bind {bind_addr}: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| CommError::Transport(format!("set_nonblocking: {e}")))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| CommError::Transport(format!("local_addr: {e}")))?;
+        Self::spawn_with_listener(
+            TransportAddr::Tcp(local_addr),
+            policy,
+            ep_rendezvous,
+            "pie-comm-tcp-coord",
+            move || {
+                listener.accept().map(|(s, _)| {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_nodelay(true);
+                    Stream::Tcp(s)
+                })
+            },
+        )
     }
 
     #[cfg(unix)]
@@ -284,19 +383,29 @@ impl HostCoordinator {
     ) -> CommResult<Self> {
         let socket_path = socket_path.as_ref().to_path_buf();
         if let Some(parent) = socket_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| CommError::Transport(format!("mkdir uds parent: {e}")))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| CommError::Transport(format!("mkdir uds parent: {e}")))?;
         }
         let _ = fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path).map_err(|e| CommError::Transport(format!("uds bind: {e}")))?;
+        let listener = UnixListener::bind(&socket_path)
+            .map_err(|e| CommError::Transport(format!("uds bind: {e}")))?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
             .map_err(|e| CommError::Transport(format!("chmod 0600 uds: {e}")))?;
-        listener.set_nonblocking(true).map_err(|e| CommError::Transport(format!("set_nonblocking: {e}")))?;
-        Self::spawn_with_listener(TransportAddr::Uds(socket_path), policy, ep_rendezvous, "pie-comm-uds-coord", move || {
-            listener.accept().map(|(s, _)| {
-                let _ = s.set_nonblocking(false);
-                Stream::Uds(s)
-            })
-        })
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| CommError::Transport(format!("set_nonblocking: {e}")))?;
+        Self::spawn_with_listener(
+            TransportAddr::Uds(socket_path),
+            policy,
+            ep_rendezvous,
+            "pie-comm-uds-coord",
+            move || {
+                listener.accept().map(|(s, _)| {
+                    let _ = s.set_nonblocking(false);
+                    Stream::Uds(s)
+                })
+            },
+        )
     }
 
     fn spawn_with_listener(
@@ -320,15 +429,23 @@ impl HostCoordinator {
                     match accept() {
                         Ok(stream) => {
                             let s = Arc::clone(&s_bg);
-                            let _ = std::thread::Builder::new().name("pie-comm-peer".into()).spawn(move || handle_peer(stream, s));
+                            let _ = std::thread::Builder::new()
+                                .name("pie-comm-peer".into())
+                                .spawn(move || handle_peer(stream, s));
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1))
+                        }
                         Err(_) => break,
                     }
                 }
             })
             .map_err(|e| CommError::Transport(format!("spawn coord: {e}")))?;
-        Ok(Self { addr, shared, accept_thread: Some(handle) })
+        Ok(Self {
+            addr,
+            shared,
+            accept_thread: Some(handle),
+        })
     }
 
     #[must_use]
@@ -338,7 +455,12 @@ impl HostCoordinator {
 
     #[must_use]
     pub fn fault_reason(&self) -> Option<String> {
-        self.shared.state.lock().expect("comm lock poisoned").faulted.clone()
+        self.shared
+            .state
+            .lock()
+            .expect("comm lock poisoned")
+            .faulted
+            .clone()
     }
 
     pub fn abort(&self, reason: &str) {
@@ -349,43 +471,86 @@ impl HostCoordinator {
 impl Drop for HostCoordinator {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
-        {
+        let watchers = {
             let mut st = self.shared.state.lock().expect("comm lock poisoned");
-            if st.faulted.is_none() { st.faulted = Some("coordinator shutting down".into()); }
+            if st.faulted.is_none() {
+                st.faulted = Some("coordinator shutting down".into());
+            }
             self.shared.cv.notify_all();
+            std::mem::take(&mut st.watchers)
+        };
+        for (_, s) in watchers {
+            s.shutdown_both();
         }
-        if let Some(h) = self.accept_thread.take() { let _ = h.join(); }
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
         #[cfg(unix)]
         if let TransportAddr::Uds(socket_path) = &self.addr {
             let _ = fs::remove_file(socket_path);
-            if let Some(parent) = socket_path.parent() { let _ = fs::remove_dir(parent); }
+            if let Some(parent) = socket_path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
         }
     }
 }
 
 fn handle_peer(mut stream: Stream, shared: Arc<CoordShared>) {
-    let Ok(handshake) = stream.read_frame::<CommHandshake>() else { return; };
+    let Ok(handshake) = stream.read_frame::<CommHandshake>() else {
+        return;
+    };
     if let Err(err) = verify_handshake(&shared.policy, &handshake) {
         let _ = stream.write_frame(&WireResp::Err(err));
         return;
     }
-    if stream.write_frame(&WireResp::HandshakeOk).is_err() { return; }
+    if stream.write_frame(&WireResp::HandshakeOk).is_err() {
+        return;
+    }
     let rank = handshake.rank;
     loop {
         let req = match stream.read_frame::<WireReq>() {
             Ok(r) => r,
             Err(e) => {
-                if !shared.shutdown.load(Ordering::Acquire) { shared.mark_peer_disconnected(rank, &e.to_string()); }
+                if !shared.shutdown.load(Ordering::Acquire) {
+                    shared.mark_peer_disconnected(rank, &e.to_string());
+                }
                 return;
             }
         };
         if matches!(req, WireReq::Close) {
+            {
+                let mut st = shared.state.lock().expect("comm lock poisoned");
+                st.watchers.retain(|(r, _)| *r != rank);
+            }
             let _ = stream.write_frame(&WireResp::Unit);
             return;
         }
+        if matches!(req, WireReq::WatchFault) {
+            let faulted_now = {
+                let mut st = shared.state.lock().expect("comm lock poisoned");
+                if let Some(reason) = st.faulted.clone() {
+                    Some(reason)
+                } else if shared.shutdown.load(Ordering::Acquire) {
+                    Some("coordinator shutting down".into())
+                } else {
+                    if let Ok(cloned) = stream.try_clone() {
+                        st.watchers.push((rank, cloned));
+                    }
+                    None
+                }
+            };
+            if let Some(reason) = faulted_now {
+                let _ = stream.write_frame(&WireResp::Err(CommError::Disconnected(reason)));
+                return;
+            }
+            // Keep reading on this connection so peer death delivers immediate EOF.
+            continue;
+        }
         let resp = dispatch_req(&shared, rank, req).unwrap_or_else(WireResp::Err);
         if stream.write_frame(&resp).is_err() {
-            if !shared.shutdown.load(Ordering::Acquire) { shared.mark_peer_disconnected(rank, "reply write failed"); }
+            if !shared.shutdown.load(Ordering::Acquire) {
+                shared.mark_peer_disconnected(rank, "reply write failed");
+            }
             return;
         }
     }
@@ -394,38 +559,65 @@ fn handle_peer(mut stream: Stream, shared: Arc<CoordShared>) {
 fn dispatch_req(shared: &CoordShared, rank: u32, req: WireReq) -> CommResult<WireResp> {
     match req {
         WireReq::AllReduceU64 { op, value } => Ok(WireResp::U64(barrier_round(
-            shared, rank, (op, value), |st| &mut st.u64_reduce,
+            shared,
+            rank,
+            (op, value),
+            |st| &mut st.u64_reduce,
             |_, posts| {
-                let mut acc = match op { ReduceOp::Sum | ReduceOp::Max => 0u64, ReduceOp::Min => u64::MAX };
+                let mut acc = match op {
+                    ReduceOp::Sum | ReduceOp::Max => 0u64,
+                    ReduceOp::Min => u64::MAX,
+                };
                 for &(_, v) in posts.values() {
-                    acc = match op { ReduceOp::Sum => acc.wrapping_add(v), ReduceOp::Max => acc.max(v), ReduceOp::Min => acc.min(v) };
+                    acc = match op {
+                        ReduceOp::Sum => acc.wrapping_add(v),
+                        ReduceOp::Max => acc.max(v),
+                        ReduceOp::Min => acc.min(v),
+                    };
                 }
                 Ok(acc)
             },
         )?)),
         WireReq::AllGatherU64 { value } => Ok(WireResp::U64Vec(barrier_round(
-            shared, rank, value, |st| &mut st.u64_gather,
+            shared,
+            rank,
+            value,
+            |st| &mut st.u64_gather,
             |world, posts| Ok((0..world).map(|r| posts[&r]).collect()),
         )?)),
         WireReq::AllReduceF32 { op, data } => Ok(WireResp::F32Vec(barrier_round(
-            shared, rank, (op, data), |st| &mut st.f32_reduce,
+            shared,
+            rank,
+            (op, data),
+            |st| &mut st.f32_reduce,
             |world, posts| reduce_f32_vecs(world, op, posts),
         )?)),
         WireReq::AllGatherBytes { data } => Ok(WireResp::Bytes(barrier_round(
-            shared, rank, data, |st| &mut st.bytes_gather,
+            shared,
+            rank,
+            data,
+            |st| &mut st.bytes_gather,
             |world, posts| {
                 let mut out = Vec::new();
-                for r in 0..world { out.extend_from_slice(&posts[&r]); }
+                for r in 0..world {
+                    out.extend_from_slice(&posts[&r]);
+                }
                 Ok(out)
             },
         )?)),
         WireReq::ReduceScatterF32 { op, data } => {
             let (chunk, full) = barrier_round(
-                shared, rank, (op, data), |st| &mut st.f32_rs,
+                shared,
+                rank,
+                (op, data),
+                |st| &mut st.f32_rs,
                 |world, posts| {
                     let (w, len) = (world as usize, posts[&0].1.len());
                     if !len.is_multiple_of(w) {
-                        return Err(CommError::SizeMismatch { expected: (len / w * w) as u64, actual: len as u64 });
+                        return Err(CommError::SizeMismatch {
+                            expected: (len / w * w) as u64,
+                            actual: len as u64,
+                        });
                     }
                     Ok((len / w, reduce_f32_vecs(world, op, posts)?))
                 },
@@ -433,10 +625,17 @@ fn dispatch_req(shared: &CoordShared, rank: u32, req: WireReq) -> CommResult<Wir
             let start = (rank as usize) * chunk;
             Ok(WireResp::F32Vec(full[start..start + chunk].to_vec()))
         }
-        WireReq::SendBytes { dst_rank, tag, data } => {
+        WireReq::SendBytes {
+            dst_rank,
+            tag,
+            data,
+        } => {
             let mut st = shared.state.lock().expect("comm lock poisoned");
             st.check_fault()?;
-            st.p2p.entry((rank, dst_rank, tag)).or_default().push_back(data);
+            st.p2p
+                .entry((rank, dst_rank, tag))
+                .or_default()
+                .push_back(data);
             shared.cv.notify_all();
             Ok(WireResp::Unit)
         }
@@ -459,7 +658,10 @@ fn dispatch_req(shared: &CoordShared, rank: u32, req: WireReq) -> CommResult<Wir
         WireReq::EpAnnounce { is_busy } => {
             let mut st = shared.state.lock().expect("comm lock poisoned");
             st.check_fault()?;
-            let rdv = st.rendezvous.as_mut().ok_or_else(|| CommError::Unsupported("EP rendezvous disabled".into()))?;
+            let rdv = st
+                .rendezvous
+                .as_mut()
+                .ok_or_else(|| CommError::Unsupported("EP rendezvous disabled".into()))?;
             if let Some(dec) = rdv.machine.announce(rank, is_busy)? {
                 rdv.first_arrival = None;
                 rdv.record_completed(dec);
@@ -470,10 +672,15 @@ fn dispatch_req(shared: &CoordShared, rank: u32, req: WireReq) -> CommResult<Wir
         WireReq::EpArrive { local_tokens } => {
             let mut st = shared.state.lock().expect("comm lock poisoned");
             st.check_fault()?;
-            let rdv = st.rendezvous.as_mut().ok_or_else(|| CommError::Unsupported("EP rendezvous disabled".into()))?;
+            let rdv = st
+                .rendezvous
+                .as_mut()
+                .ok_or_else(|| CommError::Unsupported("EP rendezvous disabled".into()))?;
             let target_seq = rdv.machine.step_seq() + 1;
             let grace = Duration::from_micros(rdv.machine.config().straggler_grace_us);
-            if rdv.first_arrival.is_none() { rdv.first_arrival = Some(Instant::now()); }
+            if rdv.first_arrival.is_none() {
+                rdv.first_arrival = Some(Instant::now());
+            }
             if let Some(dec) = rdv.machine.arrive(rank, local_tokens)? {
                 rdv.first_arrival = None;
                 rdv.record_completed(dec.clone());
@@ -486,7 +693,9 @@ fn dispatch_req(shared: &CoordShared, rank: u32, req: WireReq) -> CommResult<Wir
                 if let Some(dec) = rdv.completed.get(&target_seq) {
                     return Ok(WireResp::Rendezvous(dec.clone()));
                 }
-                let rem = rdv.first_arrival.map_or(grace, |t0| grace.saturating_sub(t0.elapsed()));
+                let rem = rdv
+                    .first_arrival
+                    .map_or(grace, |t0| grace.saturating_sub(t0.elapsed()));
                 if rem.is_zero()
                     && let Some(dec) = rdv.machine.close_on_timeout()
                 {
@@ -495,10 +704,14 @@ fn dispatch_req(shared: &CoordShared, rank: u32, req: WireReq) -> CommResult<Wir
                     shared.cv.notify_all();
                     return Ok(WireResp::Rendezvous(dec));
                 }
-                st = shared.cv.wait_timeout(st, rem).expect("comm lock poisoned").0;
+                st = shared
+                    .cv
+                    .wait_timeout(st, rem)
+                    .expect("comm lock poisoned")
+                    .0;
             }
         }
-        WireReq::Close => Ok(WireResp::Unit),
+        WireReq::WatchFault | WireReq::Close => Ok(WireResp::Unit),
     }
 }
 
@@ -522,7 +735,10 @@ macro_rules! expect_resp {
 
 fn copy_checked<T: Copy>(src: &[T], dst: &mut [T]) -> CommResult<()> {
     if src.len() != dst.len() {
-        return Err(CommError::SizeMismatch { expected: dst.len() as u64, actual: src.len() as u64 });
+        return Err(CommError::SizeMismatch {
+            expected: dst.len() as u64,
+            actual: src.len() as u64,
+        });
     }
     dst.copy_from_slice(src);
     Ok(())
@@ -532,29 +748,39 @@ impl HostClient {
     pub fn connect(addr: &TransportAddr, handshake: CommHandshake) -> CommResult<Self> {
         let mut stream = match addr {
             TransportAddr::Tcp(sock) => {
-                let s = TcpStream::connect(sock).map_err(|e| CommError::Transport(format!("tcp connect {sock}: {e}")))?;
+                let s = TcpStream::connect(sock)
+                    .map_err(|e| CommError::Transport(format!("tcp connect {sock}: {e}")))?;
                 let _ = s.set_nodelay(true);
                 Stream::Tcp(s)
             }
             #[cfg(unix)]
             TransportAddr::Uds(socket_path) => {
-                let s = UnixStream::connect(socket_path).map_err(|e| CommError::Transport(format!("uds connect: {e}")))?;
+                let s = UnixStream::connect(socket_path)
+                    .map_err(|e| CommError::Transport(format!("uds connect: {e}")))?;
                 Stream::Uds(s)
             }
         };
         stream.write_frame(&handshake)?;
         match stream.read_frame::<WireResp>()? {
             WireResp::HandshakeOk => Ok(Self {
-                comm: handshake.comm, rank: handshake.rank, world_size: handshake.world_size,
+                comm: handshake.comm,
+                rank: handshake.rank,
+                world_size: handshake.world_size,
                 stream: Mutex::new(stream),
             }),
             WireResp::Err(err) => Err(err),
-            other => Err(CommError::Transport(format!("unexpected handshake response: {other:?}"))),
+            other => Err(CommError::Transport(format!(
+                "unexpected handshake response: {other:?}"
+            ))),
         }
     }
 
     fn check_comm(&self, comm: CommId) -> CommResult<()> {
-        if comm != self.comm { Err(CommError::UnknownChannel(comm)) } else { Ok(()) }
+        if comm != self.comm {
+            Err(CommError::UnknownChannel(comm))
+        } else {
+            Ok(())
+        }
     }
 
     fn rpc(&self, req: &WireReq) -> CommResult<WireResp> {
@@ -573,6 +799,69 @@ impl HostClient {
     pub fn close(self) {
         let _ = self.rpc(&WireReq::Close);
     }
+
+    /// Transitions this connected client into a persistent peer-fault watcher.
+    /// The returned `(FaultWatcherReader, FaultWatcherCloser)` pair lets a background
+    /// thread block for immediate peer-EOF/abort notification (over TCP or UDS)
+    /// while the owner can cleanly close the watch on normal drop.
+    pub fn into_fault_watcher(self) -> CommResult<(FaultWatcherReader, FaultWatcherCloser)> {
+        let mut stream = self.stream.into_inner().expect("comm lock poisoned");
+        stream.write_frame(&WireReq::WatchFault)?;
+        let closer_stream = stream.try_clone()?;
+        Ok((
+            FaultWatcherReader { stream },
+            FaultWatcherCloser {
+                stream: Mutex::new(Some(closer_stream)),
+            },
+        ))
+    }
+}
+
+/// Blocking reader half of a persistent [`HostCoordinator`] fault watch.
+pub struct FaultWatcherReader {
+    stream: Stream,
+}
+
+impl FaultWatcherReader {
+    /// Blocks until the coordinator reports a peer disconnect/abort or the
+    /// underlying socket closes, returning a human-readable fault reason.
+    pub fn wait_for_fault(mut self) -> String {
+        match self.stream.read_frame::<WireResp>() {
+            Ok(WireResp::Err(err)) => err.to_string(),
+            Ok(WireResp::Unit) => "fault watch closed".into(),
+            Ok(other) => format!("unexpected fault watch reply: {other:?}"),
+            Err(err) => err.to_string(),
+        }
+    }
+}
+
+/// Shutdown handle for a persistent [`HostCoordinator`] fault watch.
+/// The watcher's socket: readable (a fault frame, or EOF) the moment a
+/// sibling disconnects or the coordinator aborts, for a kqueue/poll loop that
+/// cannot block in [`FaultWatcherReader::wait_for_fault`].
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for FaultWatcherReader {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match &self.stream {
+            Stream::Tcp(s) => s.as_raw_fd(),
+            Stream::Uds(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+pub struct FaultWatcherCloser {
+    stream: Mutex<Option<Stream>>,
+}
+
+impl FaultWatcherCloser {
+    /// Sends `Close` and shuts down the socket so normal teardown neither
+    /// leaves the watcher thread blocked nor poisons sibling ranks.
+    pub fn close(&self) {
+        if let Some(mut s) = self.stream.lock().expect("comm lock poisoned").take() {
+            let _ = s.write_frame(&WireReq::Close);
+            s.shutdown_both();
+        }
+    }
 }
 
 impl HostCollective for HostClient {
@@ -588,8 +877,14 @@ impl HostCollective for HostClient {
 }
 
 impl CollectiveBackend for HostClient {
-    fn rank(&self, comm: CommId) -> CommResult<u32> { self.check_comm(comm)?; Ok(self.rank) }
-    fn world_size(&self, comm: CommId) -> CommResult<u32> { self.check_comm(comm)?; Ok(self.world_size) }
+    fn rank(&self, comm: CommId) -> CommResult<u32> {
+        self.check_comm(comm)?;
+        Ok(self.rank)
+    }
+    fn world_size(&self, comm: CommId) -> CommResult<u32> {
+        self.check_comm(comm)?;
+        Ok(self.world_size)
+    }
 
     fn all_reduce_f32(&self, comm: CommId, op: ReduceOp, buf: &mut [f32]) -> CommResult<()> {
         expect_resp!(self, comm, WireReq::AllReduceF32 { op, data: buf.to_vec() }, WireResp::F32Vec(v) => copy_checked(&v, buf))
@@ -599,7 +894,13 @@ impl CollectiveBackend for HostClient {
         expect_resp!(self, comm, WireReq::AllGatherBytes { data: send.to_vec() }, WireResp::Bytes(b) => copy_checked(&b, recv))
     }
 
-    fn reduce_scatter_f32(&self, comm: CommId, op: ReduceOp, send: &[f32], recv: &mut [f32]) -> CommResult<()> {
+    fn reduce_scatter_f32(
+        &self,
+        comm: CommId,
+        op: ReduceOp,
+        send: &[f32],
+        recv: &mut [f32],
+    ) -> CommResult<()> {
         expect_resp!(self, comm, WireReq::ReduceScatterF32 { op, data: send.to_vec() }, WireResp::F32Vec(v) => copy_checked(&v, recv))
     }
 
@@ -620,15 +921,20 @@ impl EpRendezvousClient for HostClient {
     fn announce(&self, comm: CommId, _rank: u32, is_busy: bool) -> CommResult<()> {
         expect_resp!(self, comm, WireReq::EpAnnounce { is_busy }, WireResp::Unit => Ok(()))
     }
-    fn arrive(&self, comm: CommId, _rank: u32, local_tokens: u32) -> CommResult<RendezvousDecision> {
+    fn arrive(
+        &self,
+        comm: CommId,
+        _rank: u32,
+        local_tokens: u32,
+    ) -> CommResult<RendezvousDecision> {
         expect_resp!(self, comm, WireReq::EpArrive { local_tokens }, WireResp::Rendezvous(d) => Ok(d))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn barrier_round_evicts_epochs_and_unblocks_on_size_mismatch() {
@@ -637,32 +943,65 @@ mod tests {
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             HandshakePolicy::open_loopback(comm, 2),
             None,
-        ).unwrap();
+        )
+        .unwrap();
         let addr = coord.addr().clone();
         let c0 = HostClient::connect(&addr, CommHandshake::new(comm, 0, 2)).unwrap();
         let c1 = HostClient::connect(&addr, CommHandshake::new(comm, 1, 2)).unwrap();
 
         let (r0, r1) = std::thread::scope(|s| {
-            let h0 = s.spawn(|| { let mut b = [1.0f32, 2.0]; c0.all_reduce_f32(comm, ReduceOp::Sum, &mut b).unwrap(); b });
-            let h1 = s.spawn(|| { let mut b = [3.0f32, 4.0]; c1.all_reduce_f32(comm, ReduceOp::Sum, &mut b).unwrap(); b });
+            let h0 = s.spawn(|| {
+                let mut b = [1.0f32, 2.0];
+                c0.all_reduce_f32(comm, ReduceOp::Sum, &mut b).unwrap();
+                b
+            });
+            let h1 = s.spawn(|| {
+                let mut b = [3.0f32, 4.0];
+                c1.all_reduce_f32(comm, ReduceOp::Sum, &mut b).unwrap();
+                b
+            });
             (h0.join().unwrap(), h1.join().unwrap())
         });
         assert_eq!((r0, r1), ([4.0, 6.0], [4.0, 6.0]));
-        assert!(coord.shared.state.lock().unwrap().f32_reduce.completed.is_empty());
+        assert!(
+            coord
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .f32_reduce
+                .completed
+                .is_empty()
+        );
 
         let (e0, e1) = std::thread::scope(|s| {
             let h0 = s.spawn(|| c0.all_reduce_f32(comm, ReduceOp::Sum, &mut [1.0, 2.0]));
             let h1 = s.spawn(|| c1.all_reduce_f32(comm, ReduceOp::Sum, &mut [3.0]));
             (h0.join().unwrap(), h1.join().unwrap())
         });
-        assert!(matches!((e0, e1), (Err(CommError::SizeMismatch { .. }), Err(CommError::SizeMismatch { .. }))));
+        assert!(matches!(
+            (e0, e1),
+            (
+                Err(CommError::SizeMismatch { .. }),
+                Err(CommError::SizeMismatch { .. })
+            )
+        ));
 
         let (rs0, rs1) = std::thread::scope(|s| {
-            let h0 = s.spawn(|| c0.reduce_scatter_f32(comm, ReduceOp::Sum, &[1.0, 2.0, 3.0, 4.0], &mut [0.0; 2]));
-            let h1 = s.spawn(|| c1.reduce_scatter_f32(comm, ReduceOp::Sum, &[1.0, 2.0], &mut [0.0; 1]));
+            let h0 = s.spawn(|| {
+                c0.reduce_scatter_f32(comm, ReduceOp::Sum, &[1.0, 2.0, 3.0, 4.0], &mut [0.0; 2])
+            });
+            let h1 =
+                s.spawn(|| c1.reduce_scatter_f32(comm, ReduceOp::Sum, &[1.0, 2.0], &mut [0.0; 1]));
             (h0.join().unwrap(), h1.join().unwrap())
         });
-        assert!(matches!((rs0, rs1), (Err(CommError::SizeMismatch { .. }), Err(CommError::SizeMismatch { .. }))));
+        assert!(matches!(
+            (rs0, rs1),
+            (
+                Err(CommError::SizeMismatch { .. }),
+                Err(CommError::SizeMismatch { .. })
+            )
+        ));
         c0.close();
         c1.close();
     }

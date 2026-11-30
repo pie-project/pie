@@ -99,14 +99,17 @@ pub fn geglu(
     let c = kernel
         .build(|b, blk| {
             let x = b.vload_all(blk.ins[0])?;
-            let product =
-                |b: &mut Body, w: crate::lower::stablehlo::mosaic::V| -> crate::lower::stablehlo::hlo::Built<crate::lower::stablehlo::mosaic::V> {
-                    let w = b.vload_all(w)?;
-                    let acc = b.splat_f(&[bm, bn], Elem::F32, 0.0)?;
-                    let y = b.matmul(x, w, acc, false)?;
-                    let y = b.convert_f(y, Elem::Bf16)?;
-                    b.convert_f(y, Elem::F32)
-                };
+            let product = |b: &mut Body,
+                           w: crate::lower::stablehlo::mosaic::V|
+             -> crate::lower::stablehlo::hlo::Built<
+                crate::lower::stablehlo::mosaic::V,
+            > {
+                let w = b.vload_all(w)?;
+                let acc = b.splat_f(&[bm, bn], Elem::F32, 0.0)?;
+                let y = b.matmul(x, w, acc, false)?;
+                let y = b.convert_f(y, Elem::Bf16)?;
+                b.convert_f(y, Elem::F32)
+            };
             let g = product(b, blk.ins[1])?;
             let u = product(b, blk.ins[2])?;
             let a = super::moe_gmm::glu_of(b, ExpertGlu::GegluTanh, g, u, &[bm, bn])?;

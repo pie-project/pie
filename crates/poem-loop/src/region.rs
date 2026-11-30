@@ -411,10 +411,7 @@ impl Region {
                     (Shape::Row, es)
                 }
                 Op::BitUnpack {
-                    word,
-                    lane,
-                    bits,
-                    ..
+                    word, lane, bits, ..
                 } => {
                     let ((sw, ew), (sl, el)) = (get(word)?, get(lane)?);
                     if ew != Elem::U32

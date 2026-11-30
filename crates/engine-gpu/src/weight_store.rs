@@ -1,6 +1,6 @@
 use std::fs::File;
 
-use crate::backend::{Backend, Buffer as _, Memory};
+use crate::backend::{Buffer as _, GpuApi, Memory};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 
@@ -9,12 +9,12 @@ type Job = (u64, u64, u64);
 type ChunkJobs = (usize, Vec<Job>);
 
 #[derive(Debug)]
-struct Chunk<B: Backend> {
+struct Chunk<B: GpuApi> {
     start: u64,
     buffer: B::Buffer,
 }
 
-impl<B: Backend> Clone for Chunk<B> {
+impl<B: GpuApi> Clone for Chunk<B> {
     fn clone(&self) -> Self {
         Chunk {
             start: self.start,
@@ -24,12 +24,12 @@ impl<B: Backend> Clone for Chunk<B> {
 }
 
 #[derive(Debug)]
-pub struct Store<B: Backend> {
+pub struct Store<B: GpuApi> {
     chunks: Vec<Chunk<B>>,
     bytes: u64,
 }
 
-impl<B: Backend> Clone for Store<B> {
+impl<B: GpuApi> Clone for Store<B> {
     fn clone(&self) -> Self {
         Store {
             chunks: self.chunks.clone(),
@@ -38,7 +38,7 @@ impl<B: Backend> Clone for Store<B> {
     }
 }
 
-impl<B: Backend> Store<B> {
+impl<B: GpuApi> Store<B> {
     pub fn zeroed(device: &B::Context, spans: &[(u64, u64)], ceiling: u64) -> Result<Store<B>> {
         Store::with(device, spans, ceiling, Memory::Device)
     }

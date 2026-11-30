@@ -363,7 +363,9 @@ pub fn annotate_anchors(
         let key = a.anchored.key();
         let (binding, ins) = if a.landed {
             let mut outs_buf = Vec::new();
-            trace.nodes[mapped_all[0] as usize].op.outputs(&mut outs_buf);
+            trace.nodes[mapped_all[0] as usize]
+                .op
+                .outputs(&mut outs_buf);
             let Some(&y) = outs_buf.first() else {
                 continue;
             };
@@ -471,7 +473,9 @@ pub fn annotate_chains(
                     Some(Def::Weight(_))
                 );
                 if input.by.is_some() && is_weight {
-                    u8::try_from(k).ok().map(|idx| (idx, LayoutReq::DeviceResident))
+                    u8::try_from(k)
+                        .ok()
+                        .map(|idx| (idx, LayoutReq::DeviceResident))
                 } else {
                     None
                 }

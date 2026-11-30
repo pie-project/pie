@@ -38,8 +38,15 @@ pub(super) fn lt_solution(
     op: &'static str,
     dtype: Dtype,
     k: u32,
-) -> Result<(&'static crate::kernels_cuda::hip::lt_grouped::Library, usize), Error> {
-    let lib = crate::kernels_cuda::hip::lt_grouped::library(dtype).map_err(|why| refuse(op, why))?;
+) -> Result<
+    (
+        &'static crate::kernels_cuda::hip::lt_grouped::Library,
+        usize,
+    ),
+    Error,
+> {
+    let lib =
+        crate::kernels_cuda::hip::lt_grouped::library(dtype).map_err(|why| refuse(op, why))?;
     let t = ctx.tuning();
     let tile = if k >= t.moe_lt_deep_k() {
         t.moe_lt_tile_deep()

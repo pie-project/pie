@@ -1783,7 +1783,8 @@ fn root_file(p: &Program, ui: usize, b: &Built, r: &Reader, side: Side, idx: u32
                     (*v, v.from + j.v_head(idx) * dv, dv),
                 ];
                 // what else its column takes a head (a recurrence's beta and decay logits)
-                parts.extend(crate::kernels_cerebras::kernel::column(Some(&j))?.head_parts(&j, idx));
+                parts
+                    .extend(crate::kernels_cerebras::kernel::column(Some(&j))?.head_parts(&j, idx));
                 for (c, f, len) in parts {
                     for (_, src, m) in g.pieces(c.base, f, len)? {
                         g.put(late, &format!("  @fmovs(fab.fout(q_ks, {m}), {src});\n"));
@@ -2387,7 +2388,10 @@ fn kv_pe_params(p: &Program, c: Coord) -> (Vec<(String, u32)>, u32) {
 }
 
 /// A K / V column's attention: its block's first unit's (the reading's first where none).
-pub(crate) fn kv_joint(p: &Program, ks: &place::KvSched) -> crate::kernels_cerebras::compile::stream::unit::Joint {
+pub(crate) fn kv_joint(
+    p: &Program,
+    ks: &place::KvSched,
+) -> crate::kernels_cerebras::compile::stream::unit::Joint {
     let a = &p.shape.attn;
     ks.units
         .first()

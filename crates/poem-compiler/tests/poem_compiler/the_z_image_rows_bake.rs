@@ -454,18 +454,52 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
             let matched = if let Some(
                 [
                     poem_ir::Node {
-                        op: Operation::Gather(poem_ir::Gather::Rows { x: m, rows: lanes, y: mr }),
+                        op:
+                            Operation::Gather(poem_ir::Gather::Rows {
+                                x: m,
+                                rows: lanes,
+                                y: mr,
+                            }),
                         ..
                     },
-                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
-                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x: mc, .. }), .. },
                     poem_ir::Node {
-                        op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                        op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
                         ..
                     },
-                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Binary { op: poem_ir::BinaryOp::Add, .. }), .. },
-                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Binary { op: poem_ir::BinaryOp::Mul, .. }), .. },
-                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { .. }), .. },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: mc, .. }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Fill {
+                                like,
+                                value,
+                                width: 1,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Add,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Mul,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { .. }),
+                        ..
+                    },
                 ],
             ) = plan.nodes.get(i..i + 7)
                 && mc == mr
@@ -475,7 +509,10 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
                 Some((*x, *m, Some(*lanes), poem::ModulateForm::Scale, 7usize))
             } else if let Some(
                 [
-                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                        ..
+                    },
                     poem_ir::Node {
                         op: Operation::Gather(poem_ir::Gather::SplitRows { x: m, .. }),
                         ..
@@ -483,13 +520,22 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
                     _,
                     _,
                     poem_ir::Node {
-                        op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                        op:
+                            Operation::Elemwise(Elemwise::Fill {
+                                like,
+                                value,
+                                width: 1,
+                                ..
+                            }),
                         ..
                     },
                     _,
                     _,
                     _,
-                    poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { .. }), .. },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { .. }),
+                        ..
+                    },
                 ],
             ) = plan.nodes.get(i..i + 9)
                 && like == xf
@@ -554,8 +600,7 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
         for w in plan.nodes.windows(7) {
             if let Some(m) = poem_ir::decode_gated_residual_add(w) {
                 assert_eq!(
-                    plan.values[m.y.0 as usize].ty,
-                    plan.values[m.y_out.0 as usize].ty,
+                    plan.values[m.y.0 as usize].ty, plan.values[m.y_out.0 as usize].ty,
                     "a gated fold preserves its residual's type"
                 );
                 folds += 1;

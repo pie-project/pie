@@ -245,6 +245,7 @@ fn readout_extent(rows: u32, bucket: u32, readouts: usize) -> u64 {
 impl Shell {
     /// Prepares a step: its lanes' pages, records and tables, ahead of its
     /// fire.
+    #[inline]
     fn prepare_step<'a>(&mut self, step: StepView<'a>) -> Result<Prepared<'a>> {
         let StepView {
             lanes,
@@ -349,7 +350,9 @@ impl Shell {
         }
         super::btrace::mark("reap");
         // A prologue that moves a channel runs before the ports resolve.
-        self.prologue(attachments)?;
+        if !std::mem::take(&mut self.skip_next_prologues) {
+            self.prologue(attachments)?;
+        }
         super::btrace::mark("prologue");
         let mut resolved: Vec<engine::ports::Envelope> = Vec::new();
         let mut token_src_of: Vec<Option<(u64, u32)>> = vec![None; lanes.len()];
@@ -736,7 +739,8 @@ impl Shell {
         // A buffering step with a prompt's rows composes at its stated rung,
         // where the walk recorded it: the stamped shape's,
         // else the rung its lanes' rows make (`Shell::buffered_rung`).
-        let at = self.forced_bucket.take().or_else(|| match shape {
+        let forced = self.forced_bucket.take();
+        let mut at = forced.or_else(|| match shape {
             Some(shape) => self.stamped_bucket(shape),
             None => {
                 let buffers = lanes
@@ -748,6 +752,33 @@ impl Shell {
                     .flatten()
             }
         });
+        // Scored classes arm at sparse decode (`[1, decode_top]`) and prefill
+        // (`64, 256, 1024, ... + top`) rungs; a live scored fire pads up to
+        // the next armed rung of its kind and replays its recorded body there.
+        if forced.is_none()
+            && !self.budget.buckets.is_empty()
+            && lanes.iter().any(|seated| {
+                self.trace
+                    .facts
+                    .holds(seated.lane.word, poem_ir::Builtin::Scores)
+            })
+        {
+            let rows = at.unwrap_or_else(|| lane_rows.iter().sum());
+            let all_decode = lane_rows.iter().all(|&r| r == 1);
+            let rung = if all_decode {
+                let ceiling = self.lane_ceiling();
+                let decode_top = self.bucket_for(ceiling).unwrap_or(ceiling);
+                super::arming::targets::scored_decode_bucket(&self.budget.buckets, decode_top, rows)
+                    .or_else(|| {
+                        super::arming::targets::scored_prefill_bucket(&self.budget.buckets, rows)
+                    })
+            } else {
+                super::arming::targets::scored_prefill_bucket(&self.budget.buckets, rows)
+            };
+            if let Some(rung) = rung {
+                at = Some(rung);
+            }
+        }
         let composition = compose_axes_at(&self.compiled, &self.budgets, &submitted, at)?;
         let mut readout_rows: Vec<i32> = Vec::with_capacity(lanes.len());
         let mut readout_first = vec![0u32; lanes.len()];

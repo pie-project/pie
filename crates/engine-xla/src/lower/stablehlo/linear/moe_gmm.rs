@@ -32,7 +32,9 @@
 //! expert (-1 after the last).
 
 use crate::lower::stablehlo::hlo::{Built, Elem, Malformed};
-use crate::lower::stablehlo::mosaic::{Body, Compiled, Grid, ICmp, Kernel, MTy, Operand, Sem, Space, V, Window};
+use crate::lower::stablehlo::mosaic::{
+    Body, Compiled, Grid, ICmp, Kernel, MTy, Operand, Sem, Space, V, Window,
+};
 
 /// How the bank `[E·N, K]` sits in HBM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

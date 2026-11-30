@@ -17,10 +17,10 @@ use poem_ir::{
     Operands, PatternSpec, Realization, RealizeGuard, TensorReq, Trace, ValueId,
 };
 
+use super::Match;
 use super::bound;
 use super::cover::cluster_and_attach_in_place;
 use super::search::{self, OpTag, Shape, Uses};
-use super::Match;
 use crate::tree::Tree;
 use crate::view_layout::ViewLayout;
 
@@ -147,10 +147,7 @@ pub(super) fn check_tensor_reqs(
             let Some(attr_val) = m.get_u32(attr_name) else {
                 return false;
             };
-            if attr_val == 0
-                || m.width(slot)
-                    .is_none_or(|w| w % u64::from(attr_val) != 0)
-            {
+            if attr_val == 0 || m.width(slot).is_none_or(|w| w % u64::from(attr_val) != 0) {
                 return false;
             }
         }
@@ -417,8 +414,7 @@ pub fn annotate_specs_where(
         // Do not nest over or inside an already-chosen `Unconditional` cover
         // (an unconditional cover never dynamically declines at runtime).
         let conflicts_unconditional = chosen.iter().any(|c| {
-            !c.matched.is_disjoint(&cand.matched)
-                && catalog.specs[c.spec_idx].unconditional
+            !c.matched.is_disjoint(&cand.matched) && catalog.specs[c.spec_idx].unconditional
         });
         if conflicts_unconditional {
             continue;
@@ -466,11 +462,7 @@ pub fn annotate_specs_where(
 /// `KernelImpl::ByBucketRows` into per-arm `RealizeGuard::BucketRange` candidates
 /// so Dual-Arena carving excludes inactive arms and `is_class_total` recognizes
 /// exhaustive bucket tables).
-fn build_spec_realizations(
-    spec: &KernelSpec,
-    spec_idx: u32,
-    cand: &Candidate,
-) -> Vec<Realization> {
+fn build_spec_realizations(spec: &KernelSpec, spec_idx: u32, cand: &Candidate) -> Vec<Realization> {
     let mode = spec.abi.infer_capability();
     if let poem_ir::KernelImpl::ByBucketRows(arms) = &spec.impl_
         && !arms.is_empty()
@@ -621,8 +613,8 @@ optim(
             ],
         )
         .expect("eval patterns");
-        let specs = poem::star::pattern::eval_optim_source("optim.poem", optim_src)
-            .expect("eval optim");
+        let specs =
+            poem::star::pattern::eval_optim_source("optim.poem", optim_src).expect("eval optim");
         let catalog = CompiledCatalog::compile(patterns, specs);
 
         let trace = trace_hybrid("star_e2e", &ResidualNormModel, Platform::Cuda);

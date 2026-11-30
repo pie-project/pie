@@ -1,6 +1,8 @@
 use crate::kernels_cuda::error::Error;
 
-use crate::kernels_cuda::attn::plan::sched::{AlignedAllocator, Staging, at, narrow, narrow_all, spans};
+use crate::kernels_cuda::attn::plan::sched::{
+    AlignedAllocator, Staging, at, narrow, narrow_all, spans,
+};
 use crate::kernels_cuda::attn::plan::{Built, Device, Live, PrefillPlanInfo};
 use crate::kernels_cuda::jit::refuse;
 

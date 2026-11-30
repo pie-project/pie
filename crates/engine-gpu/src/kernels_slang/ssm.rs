@@ -87,7 +87,11 @@ impl StatePool {
     /// The table's first lane, after a scan's scalars; none without one.
     pub(crate) fn snap_lane0(&self, op: &'static str) -> Result<Vec<ArgValue>, Error> {
         self.snapshots
-            .map(|s| Ok(vec![crate::kernels_slang::encode::stated(op, s.lane0)?.arg()]))
+            .map(|s| {
+                Ok(vec![
+                    crate::kernels_slang::encode::stated(op, s.lane0)?.arg(),
+                ])
+            })
             .unwrap_or_else(|| Ok(Vec::new()))
     }
 

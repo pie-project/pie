@@ -1,5 +1,5 @@
 //! What engine-vulkan and engine-wgpu share. Everything here is generic
-//! over a [`Backend`]: the API half (buffers, frames, kernel encoding) stays
+//! over a [`GpuApi`]: the API half (buffers, frames, kernel encoding) stays
 //! in each backend crate, which instantiates these types with its own.
 
 /// The clock this crate reads: std's, or on wasm32, where std's panics, the
@@ -57,7 +57,7 @@ pub mod weight_store;
 pub mod weights;
 pub mod window;
 
-pub use backend::{Backend, Buffer, Memory};
+pub use backend::{Buffer, GpuApi, Memory};
 pub use books::{Books, Owner};
 pub use error::{Fault, Result, kernel, storage_buffers, workgroups};
 pub use handles::{Binding, Handles, NIL};

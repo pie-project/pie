@@ -26,28 +26,6 @@ pub fn trace(name: &str, platform: Platform) -> Result<Trace> {
         .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))
 }
 
-/// What the deployment `name` needs of this Mac's GPU to hold one sequence
-/// of `context` tokens, where the operator states no budget: the rule a boot
-/// admits by, run before any weight is read. Beside it, this Mac's physical
-/// memory.
-#[cfg(all(feature = "metal", target_vendor = "apple"))]
-pub fn need(name: &str, context: u32) -> Result<(engine_metal::store::accounting::Need, u64)> {
-    let trace = trace(name, Platform::Metal)?;
-    let device = engine_metal::Context::bind().map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
-    let caches = device
-        .hold_resident(std::iter::empty(), true)
-        .map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
-    let need = engine_metal::store::accounting::Need::of(
-        &trace,
-        context,
-        device.working_set(),
-        device.allocated(),
-        caches,
-    )
-    .map_err(|why| anyhow!("`{name}` at {context} tokens: {why}"))?;
-    Ok((need, engine_metal::Context::physical_memory()))
-}
-
 fn no_such_deployment(name: &str) -> String {
     format!(
         "{name:?} names no deployment of a model this build ships; it lists:\n  {}",
@@ -340,62 +318,6 @@ fn first_fit(
     Err(misses)
 }
 
-#[must_use]
-pub fn this_box() -> Option<Platform> {
-    #[cfg(feature = "engine-cuda")]
-    {
-        return Some(Platform::Cuda);
-    }
-    #[cfg(all(
-        not(feature = "engine-cuda"),
-        feature = "metal",
-        target_vendor = "apple"
-    ))]
-    {
-        return Some(Platform::Metal);
-    }
-    #[cfg(all(
-        not(feature = "engine-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        feature = "vulkan"
-    ))]
-    {
-        return Some(Platform::Vulkan);
-    }
-    #[cfg(all(
-        not(feature = "engine-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        not(feature = "vulkan"),
-        feature = "wgpu"
-    ))]
-    {
-        return Some(Platform::Wgpu);
-    }
-    #[cfg(all(
-        not(feature = "engine-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        not(feature = "vulkan"),
-        not(feature = "wgpu"),
-        feature = "xla"
-    ))]
-    {
-        return Some(Platform::Xla);
-    }
-    #[cfg(all(
-        not(feature = "engine-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        not(feature = "vulkan"),
-        not(feature = "wgpu"),
-        not(feature = "xla"),
-        feature = "cerebras"
-    ))]
-    {
-        return Some(Platform::Cerebras);
-    }
-    #[allow(unreachable_code)]
-    None
-}
-
 pub fn verify_artifact(artifact: &Path, platform: Platform) -> Result<String> {
     let (name, tp, trace) = packaged(artifact, &Overrides::default(), platform)?;
     let source = open_source(artifact)?;
@@ -565,44 +487,6 @@ pub fn request(
         // compositions it will be sent from them before its arm walk.
         steps: ::engine::StepRules::runtime(),
     })
-}
-
-#[cfg(feature = "engine-cuda")]
-#[must_use]
-pub fn sequence(trace: &Trace) -> Option<Vec<String>> {
-    let at: std::collections::BTreeMap<&str, usize> = trace
-        .params
-        .iter()
-        .enumerate()
-        .map(|(at, param)| (param.name.as_str(), at))
-        .collect();
-    let mut pairings = engine_cuda::experts::Attachments::new();
-    for (codes, param) in trace.params.iter().enumerate() {
-        let mut companions = Vec::new();
-        if let Some(&scales) = at.get(poem::scales_name(&param.name).as_str()) {
-            companions.push(scales);
-        }
-        if let Some(&biases) = at.get(poem::biases_name(&param.name).as_str()) {
-            companions.push(biases);
-        }
-        if !companions.is_empty() {
-            pairings.insert(codes, companions);
-        }
-    }
-    let order = engine_cuda::experts::serving_order(trace, &pairings).ok()?;
-    Some(
-        order
-            .into_iter()
-            .filter_map(|param| trace.params.get(param))
-            .map(|param| param.name.clone())
-            .collect(),
-    )
-}
-
-#[cfg(not(feature = "engine-cuda"))]
-#[must_use]
-pub fn sequence(_trace: &Trace) -> Option<Vec<String>> {
-    None
 }
 
 #[cfg(test)]

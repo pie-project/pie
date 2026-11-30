@@ -133,7 +133,9 @@ impl SourceTensorDesc {
                 padded_rows.saturating_mul(cols) / 2
             }
             Layout::Natural | Layout::ColMajor => {
-                rows.saturating_mul(cols).saturating_mul(u64::from(self.elem_bits)) / 8
+                rows.saturating_mul(cols)
+                    .saturating_mul(u64::from(self.elem_bits))
+                    / 8
             }
         }
     }
@@ -233,18 +235,25 @@ impl RecipePlan {
     pub fn extra_bytes(&self) -> u64 {
         match self {
             RecipePlan::ZeroCopy { .. } => 0,
-            RecipePlan::Transform { out_shape, out_layout, kind, .. } => {
+            RecipePlan::Transform {
+                out_shape,
+                out_layout,
+                kind,
+                ..
+            } => {
                 let elem_bits: u64 = match kind {
                     TransformKind::SliceNatural { elem_bits, .. } => u64::from(*elem_bits),
-                    TransformKind::TransposeToColMajor { elem_bytes, .. } => (*elem_bytes as u64) * 8,
+                    TransformKind::TransposeToColMajor { elem_bytes, .. } => {
+                        (*elem_bytes as u64) * 8
+                    }
                     TransformKind::PackU4g64Tiled { .. }
                     | TransformKind::UntileU4g64ToNatural { .. }
                     | TransformKind::RetileU4g64Unaligned { .. } => 4,
                 };
                 match out_layout {
                     Layout::U4g64Tiled => {
-                        let padded = out_shape[0].div_ceil(u64::from(TILED_BAND))
-                            * u64::from(TILED_BAND);
+                        let padded =
+                            out_shape[0].div_ceil(u64::from(TILED_BAND)) * u64::from(TILED_BAND);
                         padded * out_shape[1] / 2
                     }
                     Layout::Natural | Layout::ColMajor => {
@@ -450,8 +459,8 @@ impl TensorRecipe {
                 let quads_per_band = cols / step;
                 let quad_bytes: u64 = 512; // 32 lanes * 4 words * 4 bytes
                 let band_bytes = quads_per_band * quad_bytes;
-                let row_aligned = r0.is_multiple_of(band)
-                    && (rn.is_multiple_of(band) || r0 + rn == rows);
+                let row_aligned =
+                    r0.is_multiple_of(band) && (rn.is_multiple_of(band) || r0 + rn == rows);
                 let col_aligned = c0.is_multiple_of(step) && cn.is_multiple_of(step);
 
                 if row_aligned && col_aligned {
@@ -874,12 +883,17 @@ fn slice_natural(
         } else {
             // Odd nibble boundary: shift nibbles.
             for r in 0..row_count {
-                let src_row = &src[(row_start + r) * src_row_bytes..(row_start + r + 1) * src_row_bytes];
+                let src_row =
+                    &src[(row_start + r) * src_row_bytes..(row_start + r + 1) * src_row_bytes];
                 let dst_row = &mut out[r * dst_row_bytes..(r + 1) * dst_row_bytes];
                 for c in 0..col_count {
                     let sc = col_start + c;
                     let sb = src_row[sc / 2];
-                    let nib = if sc.is_multiple_of(2) { sb & 0xF } else { sb >> 4 };
+                    let nib = if sc.is_multiple_of(2) {
+                        sb & 0xF
+                    } else {
+                        sb >> 4
+                    };
                     if c.is_multiple_of(2) {
                         dst_row[c / 2] |= nib;
                     } else {
@@ -932,7 +946,10 @@ pub fn transpose_elems(bytes: &[u8], rows: usize, cols: usize, elem_bytes: usize
     }
     let per = cols.div_ceil(threads).div_ceil(B) * B;
     std::thread::scope(|scope| {
-        for (t, out) in dst.chunks_mut((elem_bytes * per * rows).max(elem_bytes)).enumerate() {
+        for (t, out) in dst
+            .chunks_mut((elem_bytes * per * rows).max(elem_bytes))
+            .enumerate()
+        {
             scope.spawn(move || {
                 let c0 = t * per;
                 let c1 = (c0 + per).min(cols);
@@ -1118,13 +1135,13 @@ mod tests {
         for tp in [1u32, 2, 4] {
             for rank in 0..tp {
                 // Row-split TP
-                let plan_r = TensorRecipe::plan(
-                    &desc,
-                    Split::Rows { rank, world: tp },
-                    Layout::U4g64Tiled,
-                )
-                .expect("plan row split");
-                assert!(plan_r.is_zero_copy(), "row tp={tp} rank={rank} must be zero-copy");
+                let plan_r =
+                    TensorRecipe::plan(&desc, Split::Rows { rank, world: tp }, Layout::U4g64Tiled)
+                        .expect("plan row split");
+                assert!(
+                    plan_r.is_zero_copy(),
+                    "row tp={tp} rank={rank} must be zero-copy"
+                );
                 assert_eq!(plan_r.extra_bytes(), 0);
                 let mat_r = TensorRecipe::materialize(&plan_r, &mmap, None).expect("materialize");
                 assert!(mat_r.is_zero_copy());
@@ -1132,43 +1149,29 @@ mod tests {
 
                 // Bitwise-identical to slicing logical natural rows and packing fresh
                 let r_per = rows / tp as usize;
-                let r_slice = slice_natural(
-                    &natural,
-                    cols,
-                    rank as usize * r_per,
-                    r_per,
-                    0,
-                    cols,
-                    4,
-                )
-                .expect("slice natural rows");
+                let r_slice =
+                    slice_natural(&natural, cols, rank as usize * r_per, r_per, 0, cols, 4)
+                        .expect("slice natural rows");
                 let expected_r = pack_u4g64_tiled(&r_slice, r_per, cols).expect("pack row slice");
                 assert_eq!(mat_r.as_contiguous().as_ref(), expected_r.as_slice());
 
                 // Col-split TP (strided zero-copy slices per band!)
-                let plan_c = TensorRecipe::plan(
-                    &desc,
-                    Split::Cols { rank, world: tp },
-                    Layout::U4g64Tiled,
-                )
-                .expect("plan col split");
-                assert!(plan_c.is_zero_copy(), "col tp={tp} rank={rank} must be zero-copy");
+                let plan_c =
+                    TensorRecipe::plan(&desc, Split::Cols { rank, world: tp }, Layout::U4g64Tiled)
+                        .expect("plan col split");
+                assert!(
+                    plan_c.is_zero_copy(),
+                    "col tp={tp} rank={rank} must be zero-copy"
+                );
                 assert_eq!(plan_c.extra_bytes(), 0);
                 let mat_c = TensorRecipe::materialize(&plan_c, &mmap, None).expect("materialize");
                 assert!(mat_c.is_zero_copy());
                 assert_eq!(mat_c.extra_bytes(), 0);
 
                 let c_per = cols / tp as usize;
-                let c_slice = slice_natural(
-                    &natural,
-                    cols,
-                    0,
-                    rows,
-                    rank as usize * c_per,
-                    c_per,
-                    4,
-                )
-                .expect("slice natural cols");
+                let c_slice =
+                    slice_natural(&natural, cols, 0, rows, rank as usize * c_per, c_per, 4)
+                        .expect("slice natural cols");
                 let expected_c = pack_u4g64_tiled(&c_slice, rows, c_per).expect("pack col slice");
                 assert_eq!(mat_c.as_contiguous().as_ref(), expected_c.as_slice());
             }
@@ -1197,12 +1200,8 @@ mod tests {
             byte_len: tiled.len() as u64,
             source_digest: 0x1111_2222_3333_4444,
         };
-        let plan = TensorRecipe::plan(
-            &desc,
-            Split::Rows { rank: 1, world: 2 },
-            Layout::U4g64Tiled,
-        )
-        .expect("plan unaligned tp=2");
+        let plan = TensorRecipe::plan(&desc, Split::Rows { rank: 1, world: 2 }, Layout::U4g64Tiled)
+            .expect("plan unaligned tp=2");
         assert!(!plan.is_zero_copy(), "24 rows is not TILED_BAND-aligned");
 
         // Boot 1: transform miss -> populates cache.
@@ -1211,7 +1210,10 @@ mod tests {
         // Boot 2: hits cache.
         let boot2 = TensorRecipe::materialize(&plan, &tiled, Some(&store)).expect("boot 2");
         assert!(boot2.cache_hit());
-        assert_eq!(boot1.as_contiguous().as_ref(), boot2.as_contiguous().as_ref());
+        assert_eq!(
+            boot1.as_contiguous().as_ref(),
+            boot2.as_contiguous().as_ref()
+        );
 
         // Bitwise identical to untiling -> slicing rows 24..48 -> packing fresh.
         let ref_slice = slice_natural(&natural, cols, 24, 24, 0, cols, 4).expect("ref slice");
@@ -1231,13 +1233,15 @@ mod tests {
             byte_len: bf16_bytes.len() as u64,
             source_digest: 0x5555_6666_7777_8888,
         };
-        let plan_cm = TensorRecipe::plan(&desc_cm, Split::Whole, Layout::ColMajor)
-            .expect("plan col-major");
+        let plan_cm =
+            TensorRecipe::plan(&desc_cm, Split::Whole, Layout::ColMajor).expect("plan col-major");
         assert!(!plan_cm.is_zero_copy());
 
-        let cm1 = TensorRecipe::materialize(&plan_cm, &bf16_bytes, Some(&store)).expect("cm boot 1");
+        let cm1 =
+            TensorRecipe::materialize(&plan_cm, &bf16_bytes, Some(&store)).expect("cm boot 1");
         assert!(!cm1.cache_hit());
-        let cm2 = TensorRecipe::materialize(&plan_cm, &bf16_bytes, Some(&store)).expect("cm boot 2");
+        let cm2 =
+            TensorRecipe::materialize(&plan_cm, &bf16_bytes, Some(&store)).expect("cm boot 2");
         assert!(cm2.cache_hit());
 
         // Bitwise identical to naive reference transpose.
@@ -1253,8 +1257,8 @@ mod tests {
         assert_eq!(cm2.as_contiguous().as_ref(), expected_cm.as_slice());
 
         // 3. U4g64Tiled -> Natural untile (XLA/CPU/Metal consumer of a CUDA tiled checkpoint).
-        let plan_nat = TensorRecipe::plan(&desc, Split::Whole, Layout::Natural)
-            .expect("plan untile");
+        let plan_nat =
+            TensorRecipe::plan(&desc, Split::Whole, Layout::Natural).expect("plan untile");
         let nat1 = TensorRecipe::materialize(&plan_nat, &tiled, Some(&store)).expect("nat boot 1");
         assert!(!nat1.cache_hit());
         assert_eq!(nat1.as_contiguous().as_ref(), natural.as_slice());

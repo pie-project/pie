@@ -17,7 +17,9 @@ use poem_ir::ValueId;
 use crate::kernels_cerebras::compile::emit::grid::{GridArray, GridFill};
 use crate::kernels_cerebras::compile::emit::stream::COMMON;
 use crate::kernels_cerebras::compile::floor::Coord;
-use crate::kernels_cerebras::compile::stream::gemm::{GOp, GVal, GemmProgram, RArg, local, piece, tape_spans};
+use crate::kernels_cerebras::compile::stream::gemm::{
+    GOp, GVal, GemmProgram, RArg, local, piece, tape_spans,
+};
 use crate::kernels_cerebras::compile::stream::host::{CLAMP, NONE, ONE, Word};
 
 type R<T> = Result<T, String>;
@@ -163,7 +165,9 @@ pub fn table(p: &GemmProgram) -> R<Table> {
                 }
                 let rows = if *lane { 1 } else { tb };
                 let most = (0..p.c)
-                    .map(|ci| crate::kernels_cerebras::compile::stream::gemm::local_width(val, p.c, ci))
+                    .map(|ci| {
+                        crate::kernels_cerebras::compile::stream::gemm::local_width(val, p.c, ci)
+                    })
                     .max()
                     .unwrap_or(0);
                 let o = take(&mut hin_cls, *mask, rows * most);
@@ -471,7 +475,10 @@ fn reg_fn(p: &GemmProgram) -> String {
 }
 
 /// The GEMM regime's PE ops (`gemm_pe.csl`): every PE's code but its config and its modules.
-pub const GPE_OPS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../kernels/cerebras/runtime/gemm_pe.csl"));
+pub const GPE_OPS: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../kernels/cerebras/runtime/gemm_pe.csl"
+));
 
 /// `gseg.csl`: the all-reduces of the array's rows and heads' bands.
 fn gseg_file() -> String {

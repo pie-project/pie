@@ -309,7 +309,12 @@ impl Cores {
 /// activation row in and product row out.
 #[cfg(feature = "cuda")]
 #[must_use]
-pub fn price(leg: Leg, shape: Shape, cores: Cores, roof: &crate::kernels_cuda::tuning::RoofRates) -> f64 {
+pub fn price(
+    leg: Leg,
+    shape: Shape,
+    cores: Cores,
+    roof: &crate::kernels_cuda::tuning::RoofRates,
+) -> f64 {
     let Shape {
         routes,
         experts,

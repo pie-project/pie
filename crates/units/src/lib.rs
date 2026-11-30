@@ -83,6 +83,9 @@ impl Serialize for Duration {
 pub struct ByteSize(u64);
 
 impl ByteSize {
+    pub const fn from_bytes(bytes: u64) -> Self {
+        Self(bytes)
+    }
     pub const fn from_mib(mib: u64) -> Self {
         Self(mib * 1024 * 1024)
     }

@@ -434,8 +434,7 @@ fn a_layer2_so_plugin_enforces_global_capture_policing_and_abi() {
     let _scratch = Scratch(dir.clone());
     std::fs::create_dir_all(&dir).expect("mkdir");
 
-    let include_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../pie-kernel-abi/include");
+    let include_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../pie-kernel-abi/include");
 
     // 1. Clean Layer-2 `.so` plugin that validates borrowed handles and stays capture-safe.
     let good_c = dir.join("good_plugin.c");
@@ -610,7 +609,7 @@ const PieKernelVtable* pie_kernel_bad_abi(void) { return &BAD_ABI_VT; }
         library: bad_so.to_string_lossy().into_owned(),
         entry: "pie_kernel_bad".into(),
         scratch: Default::default(),
-        };
+    };
     trace.covers[0].candidates[0].mode = poem_ir::ExecCapability::CaptureSafe;
     let err = engine_cuda::plugins::LoadedPacks::load(&device, &trace, &[], &[bad_spec])
         .err()
@@ -697,16 +696,17 @@ fn a_three_replay_gpu_canary_passes_clean_ptx_and_rejects_padding_clobber() {
                 let full_out_poison = vec![f32::from_bits(POISON_F32_BITS); total_f32s];
                 #[allow(unsafe_code)]
                 // SAFETY: `full_in` holds `total_f32s` initialized `f32`s (`total_bytes` bytes).
-                let in_bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(full_in.as_ptr().cast(), total_bytes)
-                };
+                let in_bytes: &[u8] =
+                    unsafe { std::slice::from_raw_parts(full_in.as_ptr().cast(), total_bytes) };
                 #[allow(unsafe_code)]
                 // SAFETY: `full_out_poison` holds `total_f32s` initialized `f32`s (`total_bytes` bytes).
                 let out_poison_bytes: &[u8] = unsafe {
                     std::slice::from_raw_parts(full_out_poison.as_ptr().cast(), total_bytes)
                 };
                 d_in.write(0, in_bytes).expect("upload d_in");
-                d_out.write(0, out_poison_bytes).expect("upload d_out poison");
+                d_out
+                    .write(0, out_poison_bytes)
+                    .expect("upload d_out poison");
 
                 // Launch at `offset * width` with `grid.x = max(live, 1)` (for buggy
                 // kernel, launch with `bucket` grid blocks so its `row <= live` bug fires!).
@@ -753,12 +753,10 @@ fn a_three_replay_gpu_canary_passes_clean_ptx_and_rejects_padding_clobber() {
                 d_out.read(0, &mut readback).expect("readback");
                 #[allow(unsafe_code)]
                 // SAFETY: `readback` has `total_bytes == total_f32s * 4` bytes and `f32` read is aligned via `read_unaligned`/alloc alignment.
-                let out_f32: &[f32] = unsafe {
-                    std::slice::from_raw_parts(readback.as_ptr().cast(), total_f32s)
-                };
-                h_out_payload.copy_from_slice(
-                    &out_f32[GUARD_ZONE_F32S..GUARD_ZONE_F32S + bucket * width],
-                );
+                let out_f32: &[f32] =
+                    unsafe { std::slice::from_raw_parts(readback.as_ptr().cast(), total_f32s) };
+                h_out_payload
+                    .copy_from_slice(&out_f32[GUARD_ZONE_F32S..GUARD_ZONE_F32S + bucket * width]);
             },
             |_win, live_in| live_in.iter().map(|&x| x * scale).collect(),
         )

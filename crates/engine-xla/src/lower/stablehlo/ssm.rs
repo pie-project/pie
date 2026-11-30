@@ -160,7 +160,12 @@ fn conv_lanes(
             let kept = f.take_rows(p, from)?;
             let row = f.reshape(row, &[l * o])?;
             let padded = f.pad(shifted, zero, &[0, 0], &[1, 0], &[0, 0])?;
-            let patched = f.put_rows(padded, row, kept, crate::lower::stablehlo::hlo::Combine::Set)?;
+            let patched = f.put_rows(
+                padded,
+                row,
+                kept,
+                crate::lower::stablehlo::hlo::Combine::Set,
+            )?;
             f.slice_axis(patched, 0, 0, t)?
         };
         let tap = f.convert(tap, Elem::F32);
@@ -328,7 +333,12 @@ fn conv_fixed(
     let row = f.select(inside, row, spare)?;
     let row = f.reshape(row, &[l * reach])?;
     let padded = f.pad(full, zero_land, &[0, 0], &[1, 0], &[0, 0])?;
-    let patched = f.put_rows(padded, row, fixed, crate::lower::stablehlo::hlo::Combine::Set)?;
+    let patched = f.put_rows(
+        padded,
+        row,
+        fixed,
+        crate::lower::stablehlo::hlo::Combine::Set,
+    )?;
     f.slice_axis(patched, 0, 0, t)
 }
 
@@ -2294,7 +2304,8 @@ fn mamba2_out(
     let y = f.mul(y, gate)?;
     let y = f.convert(y, Elem::Bf16);
     let y = f.convert(y, Elem::F32);
-    let normed = crate::lower::stablehlo::elemwise::norm::inv_rms_rows(f, op, y, z.width / m.groups, m.eps)?;
+    let normed =
+        crate::lower::stablehlo::elemwise::norm::inv_rms_rows(f, op, y, z.width / m.groups, m.eps)?;
     let w = flat_f32(f, m.norm)?;
     let w = f.broadcast(w, &[t, inner], &[1])?;
     Ok(f.mul(normed, w)?)

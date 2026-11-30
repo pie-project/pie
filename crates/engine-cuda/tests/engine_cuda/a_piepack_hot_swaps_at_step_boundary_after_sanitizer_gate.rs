@@ -109,11 +109,7 @@ fn step_slot(shell: &mut Shell, trace: &Trace, slot: u32, tokens: &[u32]) -> Vec
         false,
     ));
     let mut rows = shell
-        .fire(&[Lane {
-            slot,
-            word,
-            tokens,
-        }])
+        .fire(&[Lane { slot, word, tokens }])
         .expect("step fires");
     rows.swap_remove(0)
 }
@@ -124,10 +120,7 @@ fn run_nan_padded_gpu_sanitizer_gate() {
     let live_in: Vec<f32> = (0..(win.live * win.width))
         .map(|i| ((i as f32) * 0.03125) - 2.0)
         .collect();
-    let want_live: Vec<f32> = live_in
-        .iter()
-        .map(|&x| x / (1.0 + (-x).exp()))
-        .collect();
+    let want_live: Vec<f32> = live_in.iter().map(|&x| x / (1.0 + (-x).exp())).collect();
 
     let host_in = poison_f32_buffer(win, &live_in).expect("poison input");
     let host_poison = vec![f32::from_bits(POISON_F32_BITS); win.bucket * win.width];
@@ -173,10 +166,18 @@ fn run_nan_padded_gpu_sanitizer_gate() {
     // Now simulate a broken kernel that freezes host row count (`bucket = 16`)
     // and overwrites padding rows: gate MUST reject with PaddingClobbered!
     d_out.write(0, &poison_bytes).expect("reset poison output");
-    let x_bad =
-        engine_cuda::kernels_cuda::Tensor::new(d_in.ptr(), win.bucket as u32, win.width as u32, Dtype::F32);
-    let mut o_bad =
-        engine_cuda::kernels_cuda::Tensor::new(d_out.ptr(), win.bucket as u32, win.width as u32, Dtype::F32);
+    let x_bad = engine_cuda::kernels_cuda::Tensor::new(
+        d_in.ptr(),
+        win.bucket as u32,
+        win.width as u32,
+        Dtype::F32,
+    );
+    let mut o_bad = engine_cuda::kernels_cuda::Tensor::new(
+        d_out.ptr(),
+        win.bucket as u32,
+        win.width as u32,
+        Dtype::F32,
+    );
     engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bad, &mut o_bad)
         .expect("bad silu full bucket");
     device.synchronize().expect("sync bad launch");
@@ -208,7 +209,8 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
 
     // 2. Boot `qwen3-micro-text` with synth_regions off (uncovered chains).
     let model = "qwen3-micro-text";
-    let base_trace = poem_compiler::catalog::trace_of(model, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
+    let base_trace =
+        poem_compiler::catalog::trace_of(model, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
     let dir = std::env::temp_dir().join(format!("pie-hotswap-{model}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let _scratch = Scratch(dir.clone());
@@ -249,7 +251,10 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
     })
     .expect("initial shell loads");
 
-    assert!(shell.regions().is_empty(), "baseline loads without synth regions");
+    assert!(
+        shell.regions().is_empty(),
+        "baseline loads without synth regions"
+    );
     let old_digest = shell.plan_digest();
     let old_fp = shell.cover_fingerprint();
     assert!(
@@ -432,7 +437,10 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
             .expect("re-load synthesized regions"),
         )
         .expect("same-spec SynthRegion hot-swap commits");
-    assert_ne!(same_spec_plan.new_digest, old_digest, "SynthRegion covers bump PlanDigest");
+    assert_ne!(
+        same_spec_plan.new_digest, old_digest,
+        "SynthRegion covers bump PlanDigest"
+    );
     assert_eq!(same_spec_plan.buckets_to_rearm, armed_before);
     let same_spec_fp = shell.cover_fingerprint();
     assert_ne!(
@@ -444,13 +452,24 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
     // 7b. Commit a second reload with bumped `specs_v2` `impl_hash` on an active
     //     `Pack` cover, verifying `PlanDigest` and `cover_fingerprint` bump again!
     let plan = shell
-        .reload_plan(specs_v2, proposed_trace, proposed_compiled, proposed_regions)
+        .reload_plan(
+            specs_v2,
+            proposed_trace,
+            proposed_compiled,
+            proposed_regions,
+        )
         .expect("valid step-boundary ReloadPlan commits");
-    assert_ne!(plan.new_digest, same_spec_plan.new_digest, "impl_hash bump must change PlanDigest");
+    assert_ne!(
+        plan.new_digest, same_spec_plan.new_digest,
+        "impl_hash bump must change PlanDigest"
+    );
     assert_ne!(plan.new_digest, old_digest, "plan digest must bump");
     assert_eq!(plan.buckets_to_rearm, armed_before);
     let new_fp = shell.cover_fingerprint();
-    assert_ne!(new_fp, same_spec_fp, "cover_fingerprint must bump on reload");
+    assert_ne!(
+        new_fp, same_spec_fp,
+        "cover_fingerprint must bump on reload"
+    );
     assert!(
         new_fp.contains(&plan.cover_fingerprint),
         "new cover_fingerprint must contain bumped PlanDigest + schedule hash"

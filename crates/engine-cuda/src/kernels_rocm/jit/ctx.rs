@@ -317,12 +317,18 @@ impl Ctx {
     }
 
     #[must_use]
-    pub fn with_routes(mut self, routes: std::sync::Arc<crate::kernels_cuda::linear::routes::Routes>) -> Self {
+    pub fn with_routes(
+        mut self,
+        routes: std::sync::Arc<crate::kernels_cuda::linear::routes::Routes>,
+    ) -> Self {
         self.routes = Some(routes);
         self
     }
 
-    pub fn set_routes(&mut self, routes: std::sync::Arc<crate::kernels_cuda::linear::routes::Routes>) {
+    pub fn set_routes(
+        &mut self,
+        routes: std::sync::Arc<crate::kernels_cuda::linear::routes::Routes>,
+    ) {
         self.routes = Some(routes);
     }
 
@@ -361,7 +367,10 @@ impl Ctx {
     /// Every pointer in `peers` must stay live, and mapped on this context's
     /// device, for as long as this context fires collectives.
     #[must_use]
-    pub const unsafe fn with_peers(mut self, peers: crate::kernels_cuda::collective::Peers) -> Self {
+    pub const unsafe fn with_peers(
+        mut self,
+        peers: crate::kernels_cuda::collective::Peers,
+    ) -> Self {
         self.peers = Some(peers);
         self
     }
@@ -370,6 +379,10 @@ impl Ctx {
     pub const fn with_rank(mut self, rank: Option<u32>) -> Self {
         self.rank = rank;
         self
+    }
+
+    pub const fn set_rank(&mut self, rank: Option<u32>) {
+        self.rank = rank;
     }
 
     #[must_use]
@@ -419,8 +432,14 @@ impl Ctx {
     ) -> Result<*mut c_void, Error> {
         #[cfg(feature = "rocm")]
         {
-            crate::kernels_cuda::jit::device::take(self.slabs.0, self.stream, name, self.region.get(), bytes)
-                .map_err(|fault| fault.at(op))
+            crate::kernels_cuda::jit::device::take(
+                self.slabs.0,
+                self.stream,
+                name,
+                self.region.get(),
+                bytes,
+            )
+            .map_err(|fault| fault.at(op))
         }
         #[cfg(not(feature = "rocm"))]
         {
@@ -599,7 +618,12 @@ impl Ctx {
         // per kernel parameter, in order, is each entry's to keep: the
         // instantiation's signature is not checked here.
         let fired = unsafe {
-            crate::kernels_cuda::jit::launch::issue(resolved.function, launch, bound.slots_mut(), self.stream)
+            crate::kernels_cuda::jit::launch::issue(
+                resolved.function,
+                launch,
+                bound.slots_mut(),
+                self.stream,
+            )
         };
         match fired {
             Ok(()) => Ok(()),

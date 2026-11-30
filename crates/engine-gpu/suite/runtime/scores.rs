@@ -505,7 +505,7 @@ fn a_capturing_load_names_its_capture_kernels_at_the_baseline_tier() {
             .unwrap_or_else(|| panic!("the load names no `{prefix}` kernel"));
         assert_eq!(kernel.unit, "attn/score.slang");
         assert_eq!(
-            kernels_slang::key(kernel.key, kernels_slang::Tier::Baseline),
+            engine_gpu::kernels_slang::key(kernel.key, engine_gpu::kernels_slang::Tier::Baseline),
             Some(kernel.key),
             "`{}` is the baseline tier's",
             kernel.key

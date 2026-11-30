@@ -28,12 +28,10 @@ mod error;
 pub mod experts;
 pub mod exports;
 pub mod floor;
-pub mod group;
 pub mod inputs;
 pub mod jit;
 pub(crate) mod landing_ring;
 pub mod layout_abi;
-pub mod lockstep;
 pub mod mask;
 pub mod narrow;
 pub mod plugins;
@@ -133,11 +131,10 @@ pub fn lane_shifted(op: &poem_ir::Operation) -> bool {
     reads(op) == Reads::RowsAndLanes
 }
 
+pub use crate::kernels_cuda::{EntryInfo, Reads};
 pub use api::{ContractFor, Cuda, DeviceBoot, World};
 pub use boot::{open, ordinal_of};
 pub use error::{Fault, Result};
-pub use group::{Group, open_group};
-pub use crate::kernels_cuda::{EntryInfo, Reads};
 pub use mask::{LaneMask, Staged as StagedMask};
 pub use program::{Fired, Plane as ProgramPlane, Session as ProgramSession};
 pub use record::{
@@ -182,7 +179,10 @@ mod tests {
             .map(|spec| spec.symbol.as_str())
             .filter(|sym| super::dispatch::refuses_symbol(sym))
             .collect();
-        assert!(unhandled.is_empty(), "unhandled fusion cover: {unhandled:?}");
+        assert!(
+            unhandled.is_empty(),
+            "unhandled fusion cover: {unhandled:?}"
+        );
     }
 
     /// The hand rules CUDA does not hold, their chains generated row
@@ -220,26 +220,31 @@ mod tests {
             matches!(&t.values[v.0 as usize].ty,
                 Ty::Tensor { shape, .. } if matches!(shape.last(), Some(Dim::Const(n)) if n % 8 != 0))
         };
-        let live_catalog = poem_compiler::kernels::builtin_catalog("cuda")
-            .for_stage(poem_ir::KernelStage::Pre);
+        let live_catalog =
+            poem_compiler::kernels::builtin_catalog("cuda").for_stage(poem_ir::KernelStage::Pre);
         let retired: Vec<(&str, poem_compiler::fuse::select::CompiledCatalog)> =
             super::retired_forms()
                 .iter()
-                .map(|&(sym, form)| (sym, poem_compiler::kernels::catalog_for_forms(&[(sym, form)])))
+                .map(|&(sym, form)| {
+                    (
+                        sym,
+                        poem_compiler::kernels::catalog_for_forms(&[(sym, form)]),
+                    )
+                })
                 .collect();
         let empty = std::collections::BTreeMap::new();
         for row in poem_compiler::catalog::deployments() {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Cuda) else {
                 continue;
             };
-            let covered =
-                poem_compiler::fuse::select::annotate_specs(trace, &live_catalog, &empty);
+            let covered = poem_compiler::fuse::select::annotate_specs(trace, &live_catalog, &empty);
             let (anchored, _) = crate::synth::annotate_anchors(covered.clone());
             let (folded, _) =
                 poem_compiler::fuse::cover::annotate_chains(anchored, &crate::synth::serves_region);
             for (kernel, r_cat) in &retired {
                 let count_uncovered = |t: &Trace| {
-                    let probe = poem_compiler::fuse::select::annotate_specs(t.clone(), r_cat, &empty);
+                    let probe =
+                        poem_compiler::fuse::select::annotate_specs(t.clone(), r_cat, &empty);
                     let mut held = (0usize, 0usize);
                     for c in &probe.covers {
                         if !c.candidates.iter().any(|cand| {
@@ -255,22 +260,25 @@ mod tests {
                         if already_synth {
                             continue;
                         }
-                        let (fused_ok, thin) = match probe.nodes.get(c.span.start as usize).map(|n| &n.op) {
-                            Some(Operation::Linear(Linear::Matmul { act, w, y, .. }))
-                                if matches!(
-                                    *kernel,
-                                    "fused.matmul_bias" | "fused.matmul_softcap" | "fused.matmul_glu"
-                                ) =>
-                            {
-                                (bf16(&probe, *act) && bf16(&probe, *w), narrow(&probe, *y))
-                            }
-                            Some(Operation::Gather(poem_ir::Gather::SplitQkvPadded { .. }))
-                                if *kernel == "fused.qkv_fused_qknorm_rope_vnorm_write" =>
-                            {
-                                (false, false)
-                            }
-                            _ => (true, false),
-                        };
+                        let (fused_ok, thin) =
+                            match probe.nodes.get(c.span.start as usize).map(|n| &n.op) {
+                                Some(Operation::Linear(Linear::Matmul { act, w, y, .. }))
+                                    if matches!(
+                                        *kernel,
+                                        "fused.matmul_bias"
+                                            | "fused.matmul_softcap"
+                                            | "fused.matmul_glu"
+                                    ) =>
+                                {
+                                    (bf16(&probe, *act) && bf16(&probe, *w), narrow(&probe, *y))
+                                }
+                                Some(Operation::Gather(poem_ir::Gather::SplitQkvPadded {
+                                    ..
+                                })) if *kernel == "fused.qkv_fused_qknorm_rope_vnorm_write" => {
+                                    (false, false)
+                                }
+                                _ => (true, false),
+                            };
                         if fused_ok {
                             held.0 += 1;
                             held.1 += usize::from(thin);

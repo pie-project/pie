@@ -4,7 +4,7 @@
 //! exact, so the reference is the moved values themselves.
 
 use crate::gpu::{Gpu, landed, noise};
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 const W: usize = 48;
@@ -41,7 +41,7 @@ fn the_row_movers_answer_the_reference() {
             &[want],
             &|g, o| {
                 g.run(|c| {
-                    kernels_slang::gather::rows::gather_rows(
+                    engine_gpu::kernels_slang::gather::rows::gather_rows(
                         c,
                         t(src, rows, W, dtype),
                         it,
@@ -62,7 +62,7 @@ fn the_row_movers_answer_the_reference() {
             &[want],
             &|g, o| {
                 g.run(|c| {
-                    kernels_slang::gather::rows::scatter_rows(
+                    engine_gpu::kernels_slang::gather::rows::scatter_rows(
                         c,
                         t(src, k, W, dtype),
                         it,
@@ -89,7 +89,7 @@ fn the_row_movers_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::gather::rows::scatter_live_rows(
+                engine_gpu::kernels_slang::gather::rows::scatter_live_rows(
                     c,
                     t(xb, 3, W, Dtype::Bf16),
                     rt,
@@ -108,7 +108,7 @@ fn the_row_movers_answer_the_reference() {
         .collect();
     let packed = gpu.zeros(rows * W);
     gpu.run(|c| {
-        kernels_slang::gather::rows::pack_rows(
+        engine_gpu::kernels_slang::gather::rows::pack_rows(
             c,
             t(xb, rows, W, Dtype::Bf16),
             pt,
@@ -118,7 +118,7 @@ fn the_row_movers_answer_the_reference() {
     crate::gpu::close(&gpu.down(packed, rows * W), &packed_want, "pack rows");
     let back = gpu.zeros(rows * W);
     gpu.run(|c| {
-        kernels_slang::gather::rows::unpack_rows(
+        engine_gpu::kernels_slang::gather::rows::unpack_rows(
             c,
             t(packed, rows, W, Dtype::Bf16),
             pt,
@@ -145,7 +145,7 @@ fn the_row_movers_answer_the_reference() {
         &[pooled],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::gather::rows::pool_rows(
+                engine_gpu::kernels_slang::gather::rows::pool_rows(
                     c,
                     t(sb, 8, W, Dtype::Bf16),
                     2,
@@ -161,7 +161,7 @@ fn the_row_movers_answer_the_reference() {
         std::slice::from_ref(&sr),
         &|g, o| {
             g.run(|c| {
-                kernels_slang::gather::rows::merge_rows(
+                engine_gpu::kernels_slang::gather::rows::merge_rows(
                     c,
                     t(sb, 8, W, Dtype::Bf16),
                     2,
@@ -182,7 +182,7 @@ fn the_row_movers_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::gather::rows::select(
+                engine_gpu::kernels_slang::gather::rows::select(
                     c,
                     t(xb, rows, W, Dtype::Bf16),
                     1,
@@ -209,7 +209,7 @@ fn the_row_movers_answer_the_reference() {
         &[cut(0, 20), cut(20, 28)],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::gather::rows::split_rows(
+                engine_gpu::kernels_slang::gather::rows::split_rows(
                     c,
                     t(xb, rows, W, Dtype::Bf16),
                     20,
@@ -232,7 +232,7 @@ fn the_row_movers_answer_the_reference() {
         &|g, o| {
             let p = |i: usize| t(o[i].0, rows, 16, Dtype::Bf16);
             g.run(|c| {
-                kernels_slang::gather::rows::split_qkv(
+                engine_gpu::kernels_slang::gather::rows::split_qkv(
                     c,
                     t(xb, rows, W, Dtype::Bf16),
                     16,
@@ -265,7 +265,7 @@ fn the_row_movers_answer_the_reference() {
         &[q_want, g_want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::gather::rows::split_q_gate(
+                engine_gpu::kernels_slang::gather::rows::split_q_gate(
                     c,
                     t(xb, rows, W, Dtype::Bf16),
                     8,
@@ -284,7 +284,7 @@ fn the_row_movers_answer_the_reference() {
         std::slice::from_ref(&xf64),
         &|g, o| {
             g.run(|c| {
-                kernels_slang::gather::rows::copy_words(
+                engine_gpu::kernels_slang::gather::rows::copy_words(
                     c,
                     t(xf, rows * W, 1, Dtype::U32),
                     0,
@@ -314,7 +314,7 @@ fn a_copy_lands_its_run_at_its_offsets_and_no_further() {
     let t = |b: u32, words: usize| Tensor::new(b, words as u32, 1, Dtype::U32);
     let (src_at, dst_at, words) = (37u32, 1001u32, 523usize);
     gpu.run(|c| {
-        kernels_slang::gather::rows::copy_words(
+        engine_gpu::kernels_slang::gather::rows::copy_words(
             c,
             t(s, N),
             src_at,
@@ -329,8 +329,14 @@ fn a_copy_lands_its_run_at_its_offsets_and_no_further() {
     assert!(got == want, "the run did not land at word {dst_at} alone");
     gpu.run(|c| {
         for (from, into) in [(N as u32 - 4, 0), (0, N as u32 - 4)] {
-            let refused =
-                kernels_slang::gather::rows::copy_words(c, t(s, N), from, t(d, N), into, 32);
+            let refused = engine_gpu::kernels_slang::gather::rows::copy_words(
+                c,
+                t(s, N),
+                from,
+                t(d, N),
+                into,
+                32,
+            );
             assert!(
                 refused.is_err(),
                 "a run of 8 words at {from} -> {into} of {N} was not refused"

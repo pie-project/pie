@@ -24,11 +24,28 @@ use crate::shard::Unshardable;
 
 /// The trace each of `ep` ranks runs, `extra` replica slots on each.
 pub fn lower(trace: Trace, ep: u32, extra: u32) -> Result<Trace, Unshardable> {
+    lower_with_comm(trace, ep, extra, poem_ir::CommId::DEFAULT_TP)
+}
+
+/// The trace each of `ep` ranks runs, stamping `comm` on all inserted EP collectives.
+pub fn lower_with_comm(
+    trace: Trace,
+    ep: u32,
+    extra: u32,
+    comm: poem_ir::CommId,
+) -> Result<Trace, Unshardable> {
     if ep == 1 {
         return Ok(trace);
     }
     let name = trace.name.clone();
-    Pass { trace, ep, extra }.run().map_err(|why| Unshardable {
+    Pass {
+        trace,
+        ep,
+        extra,
+        comm,
+    }
+    .run()
+    .map_err(|why| Unshardable {
         trace: name,
         world: ep,
         why,
@@ -39,6 +56,7 @@ struct Pass {
     trace: Trace,
     ep: u32,
     extra: u32,
+    comm: poem_ir::CommId,
 }
 
 /// One layer's routed experts, as found in the trace.
@@ -289,6 +307,7 @@ impl Pass {
                 slots,
                 top_k: k,
                 layer: index,
+                comm: self.comm,
                 rows,
                 local,
                 row_weights,
@@ -341,6 +360,7 @@ impl Pass {
                     local,
                     ep,
                     top_k: k,
+                    comm: self.comm,
                     routed,
                 }),
                 guard,

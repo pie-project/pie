@@ -24,10 +24,10 @@
 use crate::common::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits};
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use engine_metal::store::kv::Paging;
-use engine_metal::store::pool_demand;
 use engine_metal::kernels_metal::attn;
 use engine_metal::kernels_metal::{KvPool, Tensor};
+use engine_metal::store::kv::Paging;
+use engine_metal::store::pool_demand;
 use poem_ir::{CacheRow, Dtype, Platform, Trace};
 
 /// Packed bytes for one head at codec block `block`: `block/2` nibble bytes plus

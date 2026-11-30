@@ -1010,8 +1010,9 @@ pub(super) fn matmul_select_mxfp4(
     // The tcgen05 Blackwells widen the codes with their e2m1 converts: the
     // same bits at fewer ALU slots a code.
     #[cfg(feature = "cuda")]
-    let cvt = (!lean && ctx.tuning().mxfp4_cvt() && crate::kernels_cuda::linear::gemm_sm100::supported())
-        .then_some(SELECT_FP4_SM100);
+    let cvt =
+        (!lean && ctx.tuning().mxfp4_cvt() && crate::kernels_cuda::linear::gemm_sm100::supported())
+            .then_some(SELECT_FP4_SM100);
     #[cfg(not(feature = "cuda"))]
     let cvt: Option<&'static str> = None;
     let (file, entry) = if let Some(file) = cvt {
@@ -1446,8 +1447,9 @@ pub(crate) fn select_nvfp4_routed(
     // The tcgen05 Blackwells widen the codes with their e2m1 converts, as
     // the MXFP4 select does: the same bits.
     #[cfg(feature = "cuda")]
-    let cvt = (!lean && ctx.tuning().mxfp4_cvt() && crate::kernels_cuda::linear::gemm_sm100::supported())
-        .then_some(SELECT_FP4_SM100);
+    let cvt =
+        (!lean && ctx.tuning().mxfp4_cvt() && crate::kernels_cuda::linear::gemm_sm100::supported())
+            .then_some(SELECT_FP4_SM100);
     #[cfg(not(feature = "cuda"))]
     let cvt: Option<&'static str> = None;
     let (file, entry) = if let Some(file) = cvt {

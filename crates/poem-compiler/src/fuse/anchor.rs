@@ -45,13 +45,13 @@
 
 use std::collections::BTreeMap;
 
-use poem_loop::{
-    Anchored, Binary, CacheDtype, CachePlane, Contraction, Input, Layout, Op, Paged, Pointwise,
-    Quant, Region, Shape, Window,
-};
 use poem_ir::{
     Attn, CacheRow, Def, Dim, Dtype, Elemwise, Gather, Linear, Operands, Operation, Trace, Ty,
     ValueId,
+};
+use poem_loop::{
+    Anchored, Binary, CacheDtype, CachePlane, Contraction, Input, Layout, Op, Paged, Pointwise,
+    Quant, Region, Shape, Window,
 };
 
 use super::chain::{self, Builder, Escapes, Form, In, Out};
@@ -317,9 +317,7 @@ fn glu_of(trace: &Trace, node: u32, product: &Product) -> Option<(usize, u32)> {
         && m.intermediate.checked_mul(2) == Some(product.rows)
         && matches!(
             m.act,
-            poem_ir::GluAct::Swiglu
-                | poem_ir::GluAct::GegluTanh
-                | poem_ir::GluAct::Situ { .. }
+            poem_ir::GluAct::Swiglu | poem_ir::GluAct::GegluTanh | poem_ir::GluAct::Situ { .. }
         ))
     .then_some((len, m.intermediate))
 }
@@ -678,8 +676,7 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
             }
             let input = match chain::form(trace, v)? {
                 Form::Shared { width: w }
-                    if heads.iter().any(|&size| u64::from(size) == w)
-                        && w < u64::from(width) =>
+                    if heads.iter().any(|&size| u64::from(size) == w) && w < u64::from(width) =>
                 {
                     Input::Head(u32::try_from(w).ok()?)
                 }

@@ -12,7 +12,9 @@ use crate::kernels_cerebras::compile::floorplan::stream::KvColumn;
 use crate::kernels_cerebras::compile::stream::build::Program;
 use crate::kernels_cerebras::compile::stream::place::KvSched;
 use crate::kernels_cerebras::compile::stream::unit::{Joint, Lowering, Side, Step, side_of};
-use crate::kernels_cerebras::kernel::{Column, ColumnAsk, GemmForm, Kernel, LineAlong, R, Source, UnitKernel};
+use crate::kernels_cerebras::kernel::{
+    Column, ColumnAsk, GemmForm, Kernel, LineAlong, R, Source, UnitKernel,
+};
 use crate::kernels_cerebras::tuning;
 use poem_ir::{Attn, Operation};
 
@@ -28,21 +30,25 @@ impl Kernel for Attention {
     }
 
     fn ops(&self) -> &'static [&'static str] {
-        &[
-            "attn.ragged",
-            "attn.paged",
-            "attn.kv_append",
-            "attn.sink",
-        ]
+        &["attn.ragged", "attn.paged", "attn.kv_append", "attn.sink"]
     }
 
     fn sources(&self) -> &'static [Source] {
         &[
             (
                 "cy_satt.csl",
-                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../kernels/cerebras/attn/cy_satt.csl")),
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../kernels/cerebras/attn/cy_satt.csl"
+                )),
             ),
-            ("satt.csl", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../kernels/cerebras/attn/satt.csl"))),
+            (
+                "satt.csl",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../kernels/cerebras/attn/satt.csl"
+                )),
+            ),
         ]
     }
 
@@ -222,9 +228,14 @@ static GEMM: GemmForm = GemmForm {
 
 /// Its GEMM op's cycles: per key block, its turn, the scores' product and all-reduces, the
 /// softmax and the values' product, plus a block's fitted overhead (`gemm_key_block`).
-fn gemm_price(p: &crate::kernels_cerebras::compile::stream::gemm::GemmProgram, i: usize, _: &mut [f64; 5]) -> f64 {
+fn gemm_price(
+    p: &crate::kernels_cerebras::compile::stream::gemm::GemmProgram,
+    i: usize,
+    _: &mut [f64; 5],
+) -> f64 {
     use crate::kernels_cerebras::compile::cost::gemm::{allred, mac};
-    let crate::kernels_cerebras::compile::stream::gemm::GOp::Attend { causal, .. } = &p.l.ops[i] else {
+    let crate::kernels_cerebras::compile::stream::gemm::GOp::Attend { causal, .. } = &p.l.ops[i]
+    else {
         return 0.0;
     };
     let tb = p.tb;
@@ -295,7 +306,12 @@ impl Column for Attention {
     }
 
     fn pya(&self, a: &ColumnAsk) -> u32 {
-        crate::kernels_cerebras::compile::stream::build::kv_pya_split(a.positions, a.q_per_kv, a.head_dim, a.split)
+        crate::kernels_cerebras::compile::stream::build::kv_pya_split(
+            a.positions,
+            a.q_per_kv,
+            a.head_dim,
+            a.split,
+        )
     }
 
     fn root_file(&self, p: &Program, k: usize, ks: &KvSched) -> R<(String, String)> {

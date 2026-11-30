@@ -152,7 +152,10 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
         .iter()
         .find(|s| s.symbol == "custom.star_residual_rmsnorm")
         .expect("user custom pattern spec overlaid");
-    assert_eq!(custom_spec.abi.infer_capability(), ExecCapability::CaptureSafe);
+    assert_eq!(
+        custom_spec.abi.infer_capability(),
+        ExecCapability::CaptureSafe
+    );
 
     let eager_spec = specs
         .iter()
@@ -160,8 +163,12 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
         .expect("overlaid fused.softcap present");
     assert_eq!(eager_spec.abi.infer_capability(), ExecCapability::EagerOnly);
 
-    let base_trace =
-        poem_compiler::catalog::trace_of("qwen3-micro-text", Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
+    let base_trace = poem_compiler::catalog::trace_of(
+        "qwen3-micro-text",
+        Dtype::Bf16,
+        Dtype::Bf16,
+        Platform::Cuda,
+    );
 
     let builtin_cat = poem_compiler::kernels::builtin_catalog("cuda");
     let builtin_fused = poem_compiler::fuse::select::annotate_specs(
@@ -171,8 +178,7 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
     );
     let builtin_digest = plan_consensus_digest(&builtin_fused, &builtin_cat.specs);
 
-    let overlaid_cat =
-        poem_compiler::fuse::select::CompiledCatalog::compile(patterns, specs);
+    let overlaid_cat = poem_compiler::fuse::select::CompiledCatalog::compile(patterns, specs);
     let overlaid_fused = poem_compiler::fuse::select::annotate_specs(
         base_trace.clone(),
         &overlaid_cat,
@@ -206,9 +212,8 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
 
     let run_shell = |fuse_chains: bool| -> (Vec<f32>, usize, usize) {
         let source = ztensor::Source::open(&container).expect("open checkpoint");
-        let contract =
-            poem::import::own_contract(&source, &base_trace.params, 1, Platform::Cuda)
-                .expect("contract");
+        let contract = poem::import::own_contract(&source, &base_trace.params, 1, Platform::Cuda)
+            .expect("contract");
         drop(source);
         let mut knobs = engine_cuda::Knobs {
             chip: Some(engine_cuda::chip::profile(OPS_ONLY)),

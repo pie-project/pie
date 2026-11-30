@@ -9,7 +9,9 @@ use std::fmt::Write as _;
 use poem_ir::ValueId;
 
 use crate::kernels_cerebras::compile::emit::placed::Placed;
-use crate::kernels_cerebras::compile::emit::stream::{COMMON, Tiles, buf, cfg_decl, dedup, placed_of};
+use crate::kernels_cerebras::compile::emit::stream::{
+    COMMON, Tiles, buf, cfg_decl, dedup, placed_of,
+};
 use crate::kernels_cerebras::compile::fabric::Endpoint;
 use crate::kernels_cerebras::compile::floor::Coord;
 use crate::kernels_cerebras::compile::floorplan::stream::{
@@ -95,8 +97,8 @@ fn parked(g: &GridProgram, c: Coord, mut v: Vec<(String, u32)>) -> Vec<(String, 
         .filter(|(k, x)| k.starts_with("C_") && *x != 0xff)
         .map(|(_, x)| *x as u8)
         .collect();
-    let mut free =
-        (0..crate::kernels_cerebras::compile::fabric::COLOURS).filter(|k| !routed.contains(k) && !taken.contains(k));
+    let mut free = (0..crate::kernels_cerebras::compile::fabric::COLOURS)
+        .filter(|k| !routed.contains(k) && !taken.contains(k));
     for (k, x) in &mut v {
         if k.starts_with("C_") && *x == 0xff {
             *x = u32::from(free.next().unwrap_or(20));

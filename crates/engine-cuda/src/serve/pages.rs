@@ -456,7 +456,8 @@ fn rs_lists(
             entry: group.rows_at + beam as u32,
             list: group.state
                 + u64::from(
-                    crate::kernels_cuda::runtime::channel::BEAM_HEADER + beam as u32 * group.layout.cap,
+                    crate::kernels_cuda::runtime::channel::BEAM_HEADER
+                        + beam as u32 * group.layout.cap,
                 ) * 4,
             cap: group.layout.cap,
             f0,

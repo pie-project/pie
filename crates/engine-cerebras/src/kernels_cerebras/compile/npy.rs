@@ -3,8 +3,33 @@
 //! build writes ([`u32_bytes`]).
 
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+
+/// `read_exact_at` on Windows, whose `FileExt::seek_read` may return short:
+/// the loop fills the whole buffer.
+#[cfg(windows)]
+trait FileExt {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
+}
+
+#[cfg(windows)]
+impl FileExt for File {
+    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt as _;
+        while !buf.is_empty() {
+            match self.seek_read(buf, offset)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 type R<T> = std::result::Result<T, String>;
 
@@ -203,4 +228,24 @@ pub fn read_f32_or_i32(path: &Path) -> R<(Vec<usize>, Vec<f32>)> {
         })
         .collect();
     Ok((shape, v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A written u32 npy reads back through `Npy` (header and data by offset),
+    /// on every platform the crate builds for.
+    #[test]
+    fn u32_npy_reads_back_by_offset() {
+        let data: Vec<u32> = (0..24).map(|i| i * 7 + 1).collect();
+        let path = std::env::temp_dir().join(format!("npy-roundtrip-{}.npy", std::process::id()));
+        std::fs::write(&path, u32_bytes(&[2, 3, 4], &data)).unwrap();
+        let npy = Npy::open(&path).unwrap();
+        assert_eq!(npy.shape, vec![2, 3, 4]);
+        let mut out = Vec::new();
+        npy.words(5, 10, &mut out).unwrap();
+        assert_eq!(out, data[5..15]);
+        let _ = std::fs::remove_file(&path);
+    }
 }

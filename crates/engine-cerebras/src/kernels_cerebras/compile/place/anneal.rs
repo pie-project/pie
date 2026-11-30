@@ -898,7 +898,8 @@ mod tests {
             .unwrap_or_else(|| panic!("{model}"))
             .trace(poem_ir::Platform::Cerebras);
         let classes = poem_compiler::spatial::layer::stream::decode_classes(&t, 1);
-        let mut s = crate::kernels_cerebras::compile::stream::shape(&t, "decode", &classes).unwrap();
+        let mut s =
+            crate::kernels_cerebras::compile::stream::shape(&t, "decode", &classes).unwrap();
         s.cache = Some(128);
         crate::kernels_cerebras::compile::stream::build::program_py(
             &t,
@@ -1026,8 +1027,12 @@ mod tests {
         assert_eq!(rm.moves, 100 * blocks);
         let (n, _) = super::maybe(&p, &ask).unwrap().unwrap();
         assert_eq!(
-            crate::kernels_cerebras::compile::emit::stream::emit(&m).unwrap().files,
-            crate::kernels_cerebras::compile::emit::stream::emit(&n).unwrap().files
+            crate::kernels_cerebras::compile::emit::stream::emit(&m)
+                .unwrap()
+                .files,
+            crate::kernels_cerebras::compile::emit::stream::emit(&n)
+                .unwrap()
+                .files
         );
     }
 

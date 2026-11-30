@@ -41,9 +41,8 @@ static SPECS_WGPU: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
 static SPECS_CEREBRAS: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_SPECS_CEREBRAS_BYTES).expect("cerebras specs")
 });
-static SPECS_XLA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_XLA_BYTES).expect("xla specs")
-});
+static SPECS_XLA: LazyLock<Vec<KernelSpec>> =
+    LazyLock::new(|| rmp_serde::from_slice(generated::BUILTIN_SPECS_XLA_BYTES).expect("xla specs"));
 
 /// Looks up an embedded kernel source asset (e.g. `"cuda/elemwise/norm_k1.cu"`).
 #[must_use]
@@ -303,8 +302,8 @@ pub fn try_overlay_user_dir(
             .collect();
         files.sort();
         for path in files {
-            let src = std::fs::read_to_string(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let src =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let fname = path.file_name().unwrap().to_string_lossy();
             let user_pats = poem::star::pattern::eval_pattern_source(
                 &fname,
@@ -350,8 +349,7 @@ pub fn try_overlay_user_dir(
     }
     optim_files.sort();
     for path in optim_files {
-        let src = std::fs::read_to_string(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let fname = path.to_string_lossy();
         let base_dir = path.parent().unwrap_or(dir);
         let user_specs =
@@ -459,12 +457,8 @@ fn resolve_impl_rec(
         }
         poem_ir::KernelImpl::MosaicCall(m) => {
             let resolved = resolve_path(base_dir, &m.mlir_path);
-            let body = std::fs::read_to_string(&resolved).map_err(|e| {
-                format!(
-                    "failed to read Mosaic MLIR `{}`: {e}",
-                    resolved.display()
-                )
-            })?;
+            let body = std::fs::read_to_string(&resolved)
+                .map_err(|e| format!("failed to read Mosaic MLIR `{}`: {e}", resolved.display()))?;
             hasher.update(b":mosaic:");
             hasher.update(body.as_bytes());
             m.mlir_path = resolved.to_string_lossy().into_owned();
@@ -549,7 +543,11 @@ mod tests {
             }
             n
         }
-        assert_eq!(count_star(&root), 0, "zero .star files allowed under kernels/");
+        assert_eq!(
+            count_star(&root),
+            0,
+            "zero .star files allowed under kernels/"
+        );
     }
 
     #[test]
@@ -563,7 +561,9 @@ mod tests {
                 .entry(name)
                 .and_modify(|cur| {
                     if row.model.layers < cur.model.layers
-                        || (row.model.layers == cur.model.layers && row.model.mini && !cur.model.mini)
+                        || (row.model.layers == cur.model.layers
+                            && row.model.mini
+                            && !cur.model.mini)
                     {
                         *cur = row;
                     }
@@ -579,7 +579,8 @@ mod tests {
             let Ok(base) = row.try_trace(poem_ir::Platform::Cuda) else {
                 continue;
             };
-            let fused_a = crate::fuse::select::annotate_specs(base.clone(), &all_cat, &BTreeMap::new());
+            let fused_a =
+                crate::fuse::select::annotate_specs(base.clone(), &all_cat, &BTreeMap::new());
             let fused_b = crate::fuse::select::annotate_specs(base, &all_cat, &BTreeMap::new());
             assert_eq!(
                 poem_ir::cover::verify_laminar(&fused_a.covers, fused_a.nodes.len()),
@@ -603,8 +604,15 @@ mod tests {
                 }
             }
         }
-        assert!(total_covers > 500, "expected >500 covers, got {total_covers}");
-        assert!(seen_symbols.len() >= 30, "expected >=30 distinct symbols, got {}", seen_symbols.len());
+        assert!(
+            total_covers > 500,
+            "expected >500 covers, got {total_covers}"
+        );
+        assert!(
+            seen_symbols.len() >= 30,
+            "expected >=30 distinct symbols, got {}",
+            seen_symbols.len()
+        );
     }
 
     #[test]
@@ -618,7 +626,9 @@ mod tests {
                 .entry(name)
                 .and_modify(|cur| {
                     if row.model.layers < cur.model.layers
-                        || (row.model.layers == cur.model.layers && row.model.mini && !cur.model.mini)
+                        || (row.model.layers == cur.model.layers
+                            && row.model.mini
+                            && !cur.model.mini)
                     {
                         *cur = row;
                     }
@@ -723,12 +733,15 @@ mod tests {
                 call.attrs.insert("heads".into(), BoundAttr::U32(2));
                 call.attrs.insert("streams".into(), BoundAttr::U32(4));
                 call.attrs.insert("hidden".into(), BoundAttr::U32(128));
-                call.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+                call.attrs
+                    .insert("kv_lora_rank".into(), BoundAttr::U32(512));
                 call.attrs.insert("pe_dim".into(), BoundAttr::U32(64));
                 call.attrs.insert("top_k".into(), BoundAttr::U32(2));
                 call.attrs.insert("experts".into(), BoundAttr::U32(8));
-                call.attrs.insert("score_kind".into(), BoundAttr::Str("softmax".into()));
-                call.attrs.insert("renormalize".into(), BoundAttr::Bool(false));
+                call.attrs
+                    .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+                call.attrs
+                    .insert("renormalize".into(), BoundAttr::Bool(false));
                 call.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
                 call.attrs.insert("world_size".into(), BoundAttr::U32(2));
                 call.attrs.insert("scale".into(), BoundAttr::F32(0.5));
@@ -737,8 +750,10 @@ mod tests {
                 call.attrs.insert("lo".into(), BoundAttr::F32(-5.0));
                 call.attrs.insert("hi".into(), BoundAttr::F32(5.0));
                 call.attrs.insert("inter".into(), BoundAttr::U32(128));
-                call.attrs.insert("act".into(), BoundAttr::Str("swiglu".into()));
-                call.attrs.insert("form".into(), BoundAttr::Str("scale_shift".into()));
+                call.attrs
+                    .insert("act".into(), BoundAttr::Str("swiglu".into()));
+                call.attrs
+                    .insert("form".into(), BoundAttr::Str("scale_shift".into()));
                 call.attrs.insert("causal".into(), BoundAttr::Bool(true));
                 call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
 
@@ -748,14 +763,19 @@ mod tests {
                     ..dev.clone()
                 };
                 let plan = eval_configure_variants(cfg, &call, &dev)
-                    .unwrap_or_else(|e| panic!("[{target}] `{}` configure() errored: {e}", spec.symbol))
+                    .unwrap_or_else(|e| {
+                        panic!("[{target}] `{}` configure() errored: {e}", spec.symbol)
+                    })
                     .or_else(|| {
                         eval_configure_variants(cfg, &call, &dev_sm100).unwrap_or_else(|e| {
                             panic!("[{target}] `{}` configure(sm100) errored: {e}", spec.symbol)
                         })
                     })
                     .unwrap_or_else(|| {
-                        panic!("[{target}] `{}` had 0 matching variants on synthetic input", spec.symbol)
+                        panic!(
+                            "[{target}] `{}` had 0 matching variants on synthetic input",
+                            spec.symbol
+                        )
                     });
                 assert!(
                     !plan.passes.is_empty(),
@@ -803,11 +823,7 @@ mod tests {
                             pass.entry
                         ),
                         "metal" => {
-                            let stem = pass
-                                .entry
-                                .split("_bfloat16")
-                                .next()
-                                .unwrap_or(&pass.entry);
+                            let stem = pass.entry.split("_bfloat16").next().unwrap_or(&pass.entry);
                             assert!(
                                 src.contains(&pass.entry)
                                     || src.contains(&format!("\"{stem}_\""))
@@ -937,10 +953,8 @@ mod tests {
         // 3. Valid `$PIE_HOME/kernels/` overlay matches across identical ranks,
         //    and mutating the overlay `.cu` source on Rank 1 deterministically
         //    changes `impl_hash` and `catalog_consensus_digest` (catching rank drift).
-        let tmp = std::env::temp_dir().join(format!(
-            "pie-k4-consensus-overlay-{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("pie-k4-consensus-overlay-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let rank0_dir = tmp.join("rank0/cuda/elemwise");
         let rank1_dir = tmp.join("rank1/cuda/elemwise");
@@ -974,12 +988,19 @@ kernel(
         let mut s0 = builtin_specs("cuda").to_vec();
         try_overlay_user_dir(&tmp.join("rank0"), "cuda", &mut p0, &mut s0).expect("rank0 overlay");
         let d0 = catalog_consensus_digest("cuda", &s0);
-        assert_ne!(d0, base_digest, "overlay must change consensus digest vs built-in");
+        assert_ne!(
+            d0, base_digest,
+            "overlay must change consensus digest vs built-in"
+        );
 
         let mut p1 = builtin_patterns().to_vec();
         let mut s1 = builtin_specs("cuda").to_vec();
         try_overlay_user_dir(&tmp.join("rank1"), "cuda", &mut p1, &mut s1).expect("rank1 overlay");
-        assert_eq!(d0, catalog_consensus_digest("cuda", &s1), "identical ranks must agree");
+        assert_eq!(
+            d0,
+            catalog_consensus_digest("cuda", &s1),
+            "identical ranks must agree"
+        );
 
         // Mutate ONLY the `.cu` file on Rank 1 -> consensus MUST diverge!
         std::fs::write(rank1_dir.join("custom_softcap.cu"), "// rank 1 DRIFT v2\n").unwrap();
@@ -998,7 +1019,11 @@ kernel(
         let bad_dir = tmp.join("broken/cuda/elemwise");
         std::fs::create_dir_all(&bad_dir).unwrap();
         std::fs::write(bad_dir.join("01_valid.poem"), overlay_poem).unwrap();
-        std::fs::write(bad_dir.join("02_broken.poem"), "def broken(:\n    return ???\n").unwrap();
+        std::fs::write(
+            bad_dir.join("02_broken.poem"),
+            "def broken(:\n    return ???\n",
+        )
+        .unwrap();
         let mut p_err = builtin_patterns().to_vec();
         let mut s_err = builtin_specs("cuda").to_vec();
         assert!(

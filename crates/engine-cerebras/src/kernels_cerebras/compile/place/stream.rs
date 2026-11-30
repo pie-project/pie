@@ -184,8 +184,10 @@ mod tests {
             .expect("a unit");
         // (the column's last PE one row into the unit's top row)
         let (r, h) = (sol.rect(&pr, unit), pr.blocks[kv].rect.h);
-        sol.at[kv] =
-            crate::kernels_cerebras::compile::floor::Coord::new(r.x + r.w / 2, r.y + 1 + r.h / 2 - h.min(r.h / 2));
+        sol.at[kv] = crate::kernels_cerebras::compile::floor::Coord::new(
+            r.x + r.w / 2,
+            r.y + 1 + r.h / 2 - h.min(r.h / 2),
+        );
         let got = super::stream(&pr, &p.stream, &sol)
             .and_then(|q| super::relay(&p, q))
             .and_then(|q| crate::kernels_cerebras::compile::emit::stream::emit(&q).map(|_| ()));
@@ -214,14 +216,16 @@ mod tests {
             None,
             None,
             false,
-            crate::kernels_cerebras::compile::floorplan::stream::Bounds::system().narrowed(Some(38)),
+            crate::kernels_cerebras::compile::floorplan::stream::Bounds::system()
+                .narrowed(Some(38)),
         )
         .unwrap();
         same(&p, "flux2-mini denoise in 38 columns");
         // (as `stream::compile_decode` builds it: a row a step, 64 positions)
         let t = trace("qwen3-0.6b-bf16-kv-bf16");
         let classes = poem_compiler::spatial::layer::stream::decode_classes(&t, 1);
-        let mut s = crate::kernels_cerebras::compile::stream::shape(&t, "decode", &classes).unwrap();
+        let mut s =
+            crate::kernels_cerebras::compile::stream::shape(&t, "decode", &classes).unwrap();
         s.cache = Some(64);
         let p = crate::kernels_cerebras::compile::stream::build::program_py(
             &t,

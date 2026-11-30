@@ -33,11 +33,7 @@ fn quant_str(q: Option<ActQuant>) -> BoundAttr {
     }
 }
 
-fn glu_attrs(
-    act: GluAct,
-    limit: Option<f32>,
-    inter: u32,
-) -> [BoundAttr; 5] {
+fn glu_attrs(act: GluAct, limit: Option<f32>, inter: u32) -> [BoundAttr; 5] {
     let (name, param, up_cap) = match act {
         GluAct::Swiglu => ("swiglu", None, None),
         GluAct::SwigluAlpha { alpha } => ("swiglu_alpha", Some(alpha), None),
@@ -101,7 +97,11 @@ fn find_glu(sym: &str, nodes: &[Node], values: &[poem_ir::ValueDecl]) -> poem_ir
     }
     poem_ir::decode_glu(nodes, values).unwrap_or_else(|| {
         let ops: Vec<String> = nodes.iter().map(|n| format!("{:?}", n.op)).collect();
-        panic!("find_glu failed for `{sym}` ({} nodes):\n{}", nodes.len(), ops.join("\n"))
+        panic!(
+            "find_glu failed for `{sym}` ({} nodes):\n{}",
+            nodes.len(),
+            ops.join("\n")
+        )
     })
 }
 
@@ -300,7 +300,14 @@ fn rope_last_attrs(op: &Operation) -> (u32, u32, f32, bool, bool, Option<Yarn>) 
                     yarn,
                 },
             ..
-        }) => (*head_dim, *rotary_dim, *theta, *interleaved, *inverse, *yarn),
+        }) => (
+            *head_dim,
+            *rotary_dim,
+            *theta,
+            *interleaved,
+            *inverse,
+            *yarn,
+        ),
         other => panic!("expected Turn::Last Rope, got {other:?}"),
     }
 }
@@ -324,12 +331,7 @@ fn build(
 /// Builds the canonical [`BoundCall`] for any of the 61 built-in fusion
 /// symbols, returning `None` for external / drop-in `.star` symbols (which
 /// build their [`BoundCall`] purely declaratively from `PatternSpec`).
-pub(super) fn bind_call_builtin(
-    sym: &str,
-    form: &str,
-    alt: usize,
-    m: &Match,
-) -> Option<BoundCall> {
+pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) -> Option<BoundCall> {
     let nodes = m.span_nodes();
     let values = &m.trace.values;
 
@@ -431,7 +433,11 @@ pub(super) fn bind_call_builtin(
             build(
                 sym,
                 alt,
-                vec![Some(m.value("x")), Some(m.value("y")), Some(m.value("weight"))],
+                vec![
+                    Some(m.value("x")),
+                    Some(m.value("y")),
+                    Some(m.value("weight")),
+                ],
                 vec![Some(m.value("y_out")), Some(m.value("out"))],
                 vec![BoundAttr::Bool(plus_one), BoundAttr::F32(rm.eps)],
             )
@@ -646,11 +652,7 @@ pub(super) fn bind_call_builtin(
             build(
                 sym,
                 alt,
-                vec![
-                    Some(m.value("x")),
-                    Some(m.value("m")),
-                    m.get("lane_of_row"),
-                ],
+                vec![Some(m.value("x")), Some(m.value("m")), m.get("lane_of_row")],
                 vec![Some(m.value("y"))],
                 vec![BoundAttr::Str(form.into()), BoundAttr::Bool(by_lane)],
             )
@@ -698,7 +700,8 @@ pub(super) fn bind_call_builtin(
             vec![Some(m.value("streams"))],
             vec![Some(m.value("y"))],
             vec![BoundAttr::F32(
-                m.get_f32("eps").unwrap_or_else(|| find_hc_rmsnorm_eps(&nodes)),
+                m.get_f32("eps")
+                    .unwrap_or_else(|| find_hc_rmsnorm_eps(&nodes)),
             )],
         ),
         "fused.hc_collapse" => {
@@ -848,7 +851,10 @@ pub(super) fn bind_call_builtin(
                 vec![Some(m.value("streams")), Some(m.value("weight"))],
                 vec![Some(m.value("mixes"))],
                 vec![
-                    BoundAttr::F32(m.get_f32("eps").unwrap_or_else(|| find_hc_rmsnorm_eps(&nodes))),
+                    BoundAttr::F32(
+                        m.get_f32("eps")
+                            .unwrap_or_else(|| find_hc_rmsnorm_eps(&nodes)),
+                    ),
                     BoundAttr::U32(streams),
                 ],
             )
@@ -1004,7 +1010,13 @@ pub(super) fn bind_call_builtin(
             build(
                 sym,
                 alt,
-                vec![Some(m.value("act")), Some(m.value("w")), *bias, *scale, *hint],
+                vec![
+                    Some(m.value("act")),
+                    Some(m.value("w")),
+                    *bias,
+                    *scale,
+                    *hint,
+                ],
                 vec![Some(m.value("routes")), Some(m.value("weights"))],
                 vec![
                     BoundAttr::U32(*experts),
@@ -1139,9 +1151,9 @@ pub(super) fn bind_call_builtin(
         "fused.moe_experts" => {
             let (bias, bank_in_s, bank_q, bank_qt) = select_info(m.op("packed"));
             let (down_bias, down_in_s, down_q, down_qt) = select_info(m.op("routed"));
-            let has_relu2 = !nodes.iter().any(|n| {
-                matches!(n.op, Operation::Gather(Gather::SplitRows { .. }))
-            });
+            let has_relu2 = !nodes
+                .iter()
+                .any(|n| matches!(n.op, Operation::Gather(Gather::SplitRows { .. })));
             let (glu_a, weights_first) = if has_relu2 {
                 (
                     [
@@ -1155,7 +1167,10 @@ pub(super) fn bind_call_builtin(
                 )
             } else {
                 let gm = find_glu(sym, &nodes[1..], values);
-                (glu_attrs(gm.act, gm.limit, gm.intermediate), gm.weights.is_some())
+                (
+                    glu_attrs(gm.act, gm.limit, gm.intermediate),
+                    gm.weights.is_some(),
+                )
             };
             let (norm_eps, norm_gate_scale) = if m.get("route_scale").is_some() {
                 let mut found = (Some(1e-5f32), 1.0f32);
@@ -1752,11 +1767,7 @@ pub(super) fn bind_call_builtin(
                     Some(m.value("a_log")),
                     Some(m.value("state")),
                 ],
-                vec![
-                    Some(m.value("qkv")),
-                    Some(m.value("z")),
-                    Some(m.value("y")),
-                ],
+                vec![Some(m.value("qkv")), Some(m.value("z")), Some(m.value("y"))],
                 vec![
                     BoundAttr::U32(qkv_width),
                     BoundAttr::U32(conv_width),

@@ -190,7 +190,11 @@ fn spill_free(
     let mut local: i32 = 0;
     // SAFETY: a live out-parameter and the function this module just named.
     let code = unsafe {
-        crate::kernels_cuda::hip::rt::hipFuncGetAttribute(&raw mut local, LOCAL_SIZE_BYTES, function.cast())
+        crate::kernels_cuda::hip::rt::hipFuncGetAttribute(
+            &raw mut local,
+            LOCAL_SIZE_BYTES,
+            function.cast(),
+        )
     };
     if code == sys::HIP_SUCCESS && local > 0 {
         return Err(Fault::Compile {
@@ -206,7 +210,10 @@ fn spill_free(
 
 fn disk_path(key: &str) -> Option<PathBuf> {
     let digest = crate::kernels_cuda::source::fnv1a64(key.as_bytes());
-    Some(crate::kernels_cuda::disk::dir(crate::kernels_cuda::disk::CODE_OBJECTS)?.join(format!("{digest:016x}.hsaco")))
+    Some(
+        crate::kernels_cuda::disk::dir(crate::kernels_cuda::disk::CODE_OBJECTS)?
+            .join(format!("{digest:016x}.hsaco")),
+    )
 }
 
 fn read_disk(key: &str) -> Option<(Vec<u8>, String)> {

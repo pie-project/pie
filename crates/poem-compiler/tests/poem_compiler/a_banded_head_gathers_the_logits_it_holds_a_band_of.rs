@@ -1,8 +1,8 @@
-use poem::{Collective, Def, Dim, Linear, Operation, Platform, Shard, Trace, Ty, ValueId};
+use poem::{Collective, Def, Dim, Linear, Operation, Platform, Split, Trace, Ty, ValueId};
 
 fn banded(trace: &Trace, w: ValueId) -> bool {
     match trace.values[w.0 as usize].def {
-        Def::Weight(at) => matches!(trace.params[at as usize].shard, Shard::Cut { axis: 0, .. }),
+        Def::Weight(at) => matches!(trace.params[at as usize].shard, Split::Cut { axis: 0, .. }),
         _ => false,
     }
 }

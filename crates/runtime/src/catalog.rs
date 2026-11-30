@@ -581,7 +581,10 @@ mod tests {
         std::fs::create_dir_all(home_models.parent().unwrap()).unwrap();
         symlink(&shared, &home_models).unwrap();
         let outcome = seed(&home_models).unwrap();
-        assert!(outcome.is_empty(), "symlinked models dir must be skipped: {outcome:?}");
+        assert!(
+            outcome.is_empty(),
+            "symlinked models dir must be skipped: {outcome:?}"
+        );
         assert_eq!(
             std::fs::read_to_string(shared.join("qwen_3.poem")).unwrap(),
             sentinel,

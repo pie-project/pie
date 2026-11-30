@@ -51,9 +51,8 @@ impl Run<'_> {
             let t = self.tensor(v);
             let read = reads.get(k).copied().unwrap_or_default();
             planes.push(match form {
-                crate::kernels_cuda::synth::In::Shared(_) | crate::kernels_cuda::synth::In::One(_) => {
-                    Plane::shared(&t)
-                }
+                crate::kernels_cuda::synth::In::Shared(_)
+                | crate::kernels_cuda::synth::In::One(_) => Plane::shared(&t),
                 // a table's rows, each row reading the one its id picks
                 crate::kernels_cuda::synth::In::Gathered(_) => {
                     let by = read.by.and_then(|by| ins.get(by as usize)).ok_or_else(|| {

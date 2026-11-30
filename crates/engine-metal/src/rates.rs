@@ -35,10 +35,10 @@
 //! serving runs, and every backend times the same bytes. Index and page
 //! tables, gates, outputs and the launch probe stay as laid.
 
-use engine::rates::{AttnShape, SCAN_SHAPE, Touched};
 use crate::kernels_metal::linear::gemm;
 use crate::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
 use crate::kernels_metal::{KvPool, PrefillPlan, StateMap, Tensor, Tuning, attn, ssm};
+use engine::rates::{AttnShape, SCAN_SHAPE, Touched};
 use poem_ir::Dtype;
 use profile::rates::Rates;
 

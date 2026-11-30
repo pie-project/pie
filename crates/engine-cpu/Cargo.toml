@@ -3,8 +3,8 @@ name = "engine-cpu"
 version.workspace = true
 rust-version.workspace = true
 edition = "2024"
-authors = ["In Gim <in.gim@icloud.com>"]
-description = "The CPU engine: host memory for state no device holds. Today a pool of sealed pages, kept by key for any model and served over the bulk link, for workers that load no model."
+authors = ["In Gim <in.gim@yale.edu>"]
+description = "Reference CPU Poem trace executor (`Forward`) and in-memory collective mesh (`Exchange`, `MeshComm`) for bitwise distributed verification."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -12,18 +12,14 @@ repository = "https://github.com/pie-project/pie"
 engine = { path = "../engine" }
 poem-loop = { path = "../poem-loop" }
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
-transport = { path = "../transport", features = ["tcp"] }
-tokio = { version = "1.53", features = ["sync", "rt"] }
-tracing = "0.1"
+state = { path = "../state" }
 
-[features]
-# Keeps pages in an object store a NIXL storage plugin fronts.
-nixl = ["transport/nixl"]
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+comm = { path = "../comm" }
 
 [dev-dependencies]
 poem = { package = "pie-poem", path = "../poem" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
-tokio = { version = "1.53", features = ["sync", "rt", "macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

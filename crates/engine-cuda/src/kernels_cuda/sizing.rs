@@ -11,7 +11,10 @@
 use core::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-type RecordedCalls = (HashSet<(&'static str, usize, Vec<usize>)>, Vec<RecordedCall>);
+type RecordedCalls = (
+    HashSet<(&'static str, usize, Vec<usize>)>,
+    Vec<RecordedCall>,
+);
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -70,11 +73,11 @@ pub fn validate_footprint(fp: &Footprint) -> Result<(), crate::kernels_cuda::Err
     {
         let batch_res = crate::kernels_cuda::jit::load_batch(&fp.kernels);
         for call in &fp.calls {
-            let resolved = call
-                .kernel
-                .resolve()
-                .map_err(|why| crate::kernels_cuda::jit::ctx::unfireable_pub(call.op, call.kernel, &why))?;
-            if let Some(why) = crate::kernels_cuda::jit::ctx::mismatch_widths(&resolved.params, &call.arg_widths)
+            let resolved = call.kernel.resolve().map_err(|why| {
+                crate::kernels_cuda::jit::ctx::unfireable_pub(call.op, call.kernel, &why)
+            })?;
+            if let Some(why) =
+                crate::kernels_cuda::jit::ctx::mismatch_widths(&resolved.params, &call.arg_widths)
             {
                 return Err(crate::kernels_cuda::Error::Backend {
                     op: call.op,

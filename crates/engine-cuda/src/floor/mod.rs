@@ -896,7 +896,9 @@ pub fn floor_func(
 }
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-fn current_floor_func(entry: &str) -> Result<crate::device::dr::CUfunction, crate::kernels_cuda::Error> {
+fn current_floor_func(
+    entry: &str,
+) -> Result<crate::device::dr::CUfunction, crate::kernels_cuda::Error> {
     let mut ord = 0i32;
     // SAFETY: `ord` is a valid stack `i32` out-pointer for `cudaGetDevice`.
     let rc = unsafe { cudarc::runtime::sys::cudaGetDevice(&raw mut ord) };
@@ -906,7 +908,10 @@ fn current_floor_func(entry: &str) -> Result<crate::device::dr::CUfunction, crat
             detail: format!("cudaGetDevice failed: {}", rc as i32),
         });
     }
-    floor_func(ord, 8, 0, entry).map_err(|detail| crate::kernels_cuda::Error::Backend { op: "floor", detail })
+    floor_func(ord, 8, 0, entry).map_err(|detail| crate::kernels_cuda::Error::Backend {
+        op: "floor",
+        detail,
+    })
 }
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
@@ -936,11 +941,12 @@ fn launch_1d(
         return Ok(());
     }
     let block = 256u32;
-    let grid = u32::try_from(total_elems.div_ceil(u64::from(block)))
-        .map_err(|_| crate::kernels_cuda::Error::Backend {
+    let grid = u32::try_from(total_elems.div_ceil(u64::from(block))).map_err(|_| {
+        crate::kernels_cuda::Error::Backend {
             op: "floor",
             detail: format!("grid overflow for {total_elems} elements"),
-        })?;
+        }
+    })?;
     // SAFETY: `func` lives in the leaked `'static FloorModule`, `ctx.stream()` is
     // valid, and `params` points to properly typed scalar/pointer arguments.
     let rc = unsafe {
@@ -983,7 +989,9 @@ pub fn dispatch_binary(
         let (Some(mut x_dt), Some(mut y_dt), Some(mut z_dt)) =
             (dtype_tag(x.dtype), dtype_tag(y.dtype), dtype_tag(z.dtype))
         else {
-            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.binary" });
+            return Err(crate::kernels_cuda::Error::Unsupported {
+                op: "elemwise.binary",
+            });
         };
         let mut op_code: u32 = match op {
             B::Add => 0,
@@ -1022,12 +1030,19 @@ pub fn dispatch_binary(
             (&raw mut zc).cast(),
             (&raw mut op_code).cast(),
         ];
-        launch_1d(ctx, "floor_binary_op", u64::from(zr) * u64::from(zc), &mut params)
+        launch_1d(
+            ctx,
+            "floor_binary_op",
+            u64::from(zr) * u64::from(zc),
+            &mut params,
+        )
     }
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, x, x_is_weight, y, y_is_weight, z, op);
-        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.binary" })
+        Err(crate::kernels_cuda::Error::Unsupported {
+            op: "elemwise.binary",
+        })
     }
 }
 
@@ -1040,7 +1055,9 @@ pub fn dispatch_cast(
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         let (Some(mut x_dt), Some(mut y_dt)) = (dtype_tag(x.dtype), dtype_tag(y.dtype)) else {
-            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.cast" });
+            return Err(crate::kernels_cuda::Error::Unsupported {
+                op: "elemwise.cast",
+            });
         };
         let (mut px, mut py) = (x.ptr, y.ptr);
         let (mut rows, mut cols) = (y.rows, y.width);
@@ -1052,7 +1069,12 @@ pub fn dispatch_cast(
             (&raw mut rows).cast(),
             (&raw mut cols).cast(),
         ];
-        launch_1d(ctx, "floor_cast_op", u64::from(rows) * u64::from(cols), &mut params)
+        launch_1d(
+            ctx,
+            "floor_cast_op",
+            u64::from(rows) * u64::from(cols),
+            &mut params,
+        )
     }
     #[cfg(feature = "rocm")]
     {
@@ -1062,7 +1084,9 @@ pub fn dispatch_cast(
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         let _ = (ctx, x, y);
-        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.cast" })
+        Err(crate::kernels_cuda::Error::Unsupported {
+            op: "elemwise.cast",
+        })
     }
 }
 
@@ -1077,7 +1101,9 @@ pub fn dispatch_unary(
     {
         use poem_ir::UnaryOp as U;
         let (Some(mut x_dt), Some(mut y_dt)) = (dtype_tag(x.dtype), dtype_tag(y.dtype)) else {
-            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.unary" });
+            return Err(crate::kernels_cuda::Error::Unsupported {
+                op: "elemwise.unary",
+            });
         };
         let mut op_code: u32 = match op {
             U::Exp => 0,
@@ -1109,12 +1135,19 @@ pub fn dispatch_unary(
             (&raw mut cols).cast(),
             (&raw mut op_code).cast(),
         ];
-        launch_1d(ctx, "floor_unary_op", u64::from(rows) * u64::from(cols), &mut params)
+        launch_1d(
+            ctx,
+            "floor_unary_op",
+            u64::from(rows) * u64::from(cols),
+            &mut params,
+        )
     }
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, x, y, op);
-        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.unary" })
+        Err(crate::kernels_cuda::Error::Unsupported {
+            op: "elemwise.unary",
+        })
     }
 }
 
@@ -1138,7 +1171,9 @@ pub fn dispatch_select(
             dtype_tag(b.dtype),
             dtype_tag(y.dtype),
         ) else {
-            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.select" });
+            return Err(crate::kernels_cuda::Error::Unsupported {
+                op: "elemwise.select",
+            });
         };
         let (mut pc, mut pa, mut pb, mut py) = (cond.ptr, a.ptr, b.ptr, y.ptr);
         let (mut cr, mut cc, mut cw) = (cond.rows, cond.width, u32::from(c_is_weight));
@@ -1166,12 +1201,19 @@ pub fn dispatch_select(
             (&raw mut yr).cast(),
             (&raw mut yc).cast(),
         ];
-        launch_1d(ctx, "floor_select_op", u64::from(yr) * u64::from(yc), &mut params)
+        launch_1d(
+            ctx,
+            "floor_select_op",
+            u64::from(yr) * u64::from(yc),
+            &mut params,
+        )
     }
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, cond, c_is_weight, a, a_is_weight, b, b_is_weight, y);
-        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.select" })
+        Err(crate::kernels_cuda::Error::Unsupported {
+            op: "elemwise.select",
+        })
     }
 }
 
@@ -1185,7 +1227,9 @@ pub fn dispatch_fill(
     {
         let mut value = value;
         let Some(mut y_dt) = dtype_tag(y.dtype) else {
-            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.fill" });
+            return Err(crate::kernels_cuda::Error::Unsupported {
+                op: "elemwise.fill",
+            });
         };
         let mut py = y.ptr;
         let (mut rows, mut cols) = (y.rows, y.width);
@@ -1196,12 +1240,19 @@ pub fn dispatch_fill(
             (&raw mut cols).cast(),
             (&raw mut value).cast(),
         ];
-        launch_1d(ctx, "floor_fill_op", u64::from(rows) * u64::from(cols), &mut params)
+        launch_1d(
+            ctx,
+            "floor_fill_op",
+            u64::from(rows) * u64::from(cols),
+            &mut params,
+        )
     }
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, y, value);
-        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.fill" })
+        Err(crate::kernels_cuda::Error::Unsupported {
+            op: "elemwise.fill",
+        })
     }
 }
 
@@ -1213,7 +1264,9 @@ pub fn dispatch_iota(
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         let Some(mut y_dt) = dtype_tag(y.dtype) else {
-            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.iota" });
+            return Err(crate::kernels_cuda::Error::Unsupported {
+                op: "elemwise.iota",
+            });
         };
         let mut py = y.ptr;
         let (mut rows, mut cols) = (y.rows, y.width);
@@ -1223,12 +1276,19 @@ pub fn dispatch_iota(
             (&raw mut rows).cast(),
             (&raw mut cols).cast(),
         ];
-        launch_1d(ctx, "floor_iota_op", u64::from(rows) * u64::from(cols), &mut params)
+        launch_1d(
+            ctx,
+            "floor_iota_op",
+            u64::from(rows) * u64::from(cols),
+            &mut params,
+        )
     }
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, y);
-        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.iota" })
+        Err(crate::kernels_cuda::Error::Unsupported {
+            op: "elemwise.iota",
+        })
     }
 }
 
@@ -1244,7 +1304,9 @@ pub fn dispatch_peer(
         let (Some(mut x_dt), Some(mut at_dt), Some(mut y_dt)) =
             (dtype_tag(x.dtype), dtype_tag(at.dtype), dtype_tag(y.dtype))
         else {
-            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.peer" });
+            return Err(crate::kernels_cuda::Error::Unsupported {
+                op: "elemwise.peer",
+            });
         };
         let (mut px, mut pat, mut py) = (x.ptr, at.ptr, y.ptr);
         let (mut rows, mut xc, mut yc) = (y.rows, x.width, y.width);
@@ -1259,12 +1321,19 @@ pub fn dispatch_peer(
             (&raw mut xc).cast(),
             (&raw mut yc).cast(),
         ];
-        launch_1d(ctx, "floor_peer_op", u64::from(rows) * u64::from(yc), &mut params)
+        launch_1d(
+            ctx,
+            "floor_peer_op",
+            u64::from(rows) * u64::from(yc),
+            &mut params,
+        )
     }
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, x, at, y);
-        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.peer" })
+        Err(crate::kernels_cuda::Error::Unsupported {
+            op: "elemwise.peer",
+        })
     }
 }
 
@@ -1279,7 +1348,9 @@ pub fn dispatch_reduce(
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
         let (Some(mut x_dt), Some(mut y_dt)) = (dtype_tag(x.dtype), dtype_tag(y.dtype)) else {
-            return Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.reduce" });
+            return Err(crate::kernels_cuda::Error::Unsupported {
+                op: "elemwise.reduce",
+            });
         };
         let (mut axis_kind, mut axis_param): (u32, u32) = match axis {
             poem_ir::ReduceAxis::Row => (0, 0),
@@ -1305,12 +1376,19 @@ pub fn dispatch_reduce(
             (&raw mut axis_param).cast(),
             (&raw mut op_code).cast(),
         ];
-        launch_1d(ctx, "floor_reduce_op", u64::from(rows) * u64::from(yc), &mut params)
+        launch_1d(
+            ctx,
+            "floor_reduce_op",
+            u64::from(rows) * u64::from(yc),
+            &mut params,
+        )
     }
     #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
     {
         let _ = (ctx, x, y, op, axis);
-        Err(crate::kernels_cuda::Error::Unsupported { op: "elemwise.reduce" })
+        Err(crate::kernels_cuda::Error::Unsupported {
+            op: "elemwise.reduce",
+        })
     }
 }
 
@@ -1358,8 +1436,8 @@ mod tests {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]
     fn floor_kernels_pass_gate_b_on_gpu() {
-        use std::ffi::c_void;
         use cudarc::runtime::sys as rt;
+        use std::ffi::c_void;
 
         if !crate::device::present() {
             return;
@@ -1399,15 +1477,34 @@ mod tests {
             let mut d_b: *mut c_void = std::ptr::null_mut();
             let mut d_c: *mut c_void = std::ptr::null_mut();
             unsafe {
-                assert_eq!(rt::cudaMalloc(&raw mut d_a, h_a.len() * 4), rt::cudaError::cudaSuccess);
-                assert_eq!(rt::cudaMalloc(&raw mut d_b, h_b.len() * 4), rt::cudaError::cudaSuccess);
-                assert_eq!(rt::cudaMalloc(&raw mut d_c, h_c.len() * 4), rt::cudaError::cudaSuccess);
                 assert_eq!(
-                    rt::cudaMemcpy(d_a, h_a.as_ptr().cast(), h_a.len() * 4, rt::cudaMemcpyKind::cudaMemcpyHostToDevice),
+                    rt::cudaMalloc(&raw mut d_a, h_a.len() * 4),
                     rt::cudaError::cudaSuccess
                 );
                 assert_eq!(
-                    rt::cudaMemcpy(d_b, h_b.as_ptr().cast(), h_b.len() * 4, rt::cudaMemcpyKind::cudaMemcpyHostToDevice),
+                    rt::cudaMalloc(&raw mut d_b, h_b.len() * 4),
+                    rt::cudaError::cudaSuccess
+                );
+                assert_eq!(
+                    rt::cudaMalloc(&raw mut d_c, h_c.len() * 4),
+                    rt::cudaError::cudaSuccess
+                );
+                assert_eq!(
+                    rt::cudaMemcpy(
+                        d_a,
+                        h_a.as_ptr().cast(),
+                        h_a.len() * 4,
+                        rt::cudaMemcpyKind::cudaMemcpyHostToDevice
+                    ),
+                    rt::cudaError::cudaSuccess
+                );
+                assert_eq!(
+                    rt::cudaMemcpy(
+                        d_b,
+                        h_b.as_ptr().cast(),
+                        h_b.len() * 4,
+                        rt::cudaMemcpyKind::cudaMemcpyHostToDevice
+                    ),
                     rt::cudaError::cudaSuccess
                 );
             }
@@ -1443,7 +1540,12 @@ mod tests {
                 );
                 assert_eq!(rt::cudaDeviceSynchronize(), rt::cudaError::cudaSuccess);
                 assert_eq!(
-                    rt::cudaMemcpy(h_c.as_mut_ptr().cast(), d_c, h_c.len() * 4, rt::cudaMemcpyKind::cudaMemcpyDeviceToHost),
+                    rt::cudaMemcpy(
+                        h_c.as_mut_ptr().cast(),
+                        d_c,
+                        h_c.len() * 4,
+                        rt::cudaMemcpyKind::cudaMemcpyDeviceToHost
+                    ),
                     rt::cudaError::cudaSuccess
                 );
                 let _ = rt::cudaFree(d_a);
@@ -1455,13 +1557,17 @@ mod tests {
                 for c in 0..n {
                     let mut ref_v = 0.0f64;
                     for i in 0..k {
-                        ref_v += f64::from(h_a[(r * k + i) as usize]) * f64::from(h_b[(c * k + i) as usize]);
+                        ref_v += f64::from(h_a[(r * k + i) as usize])
+                            * f64::from(h_b[(c * k + i) as usize]);
                     }
                     let diff = (h_c[(r * n + c) as usize] - ref_v as f32).abs();
                     max_abs = max_abs.max(diff);
                 }
             }
-            assert!(max_abs <= 1e-5, "Gate B f32 matmul failed: max_abs={max_abs}");
+            assert!(
+                max_abs <= 1e-5,
+                "Gate B f32 matmul failed: max_abs={max_abs}"
+            );
         }
 
         // 2. Verify `floor_rmsnorm_bf16`: Gate B `min_row_cos >= 0.9995`
@@ -1480,19 +1586,39 @@ mod tests {
             let mut d_w: *mut c_void = std::ptr::null_mut();
             let mut d_y: *mut c_void = std::ptr::null_mut();
             unsafe {
-                assert_eq!(rt::cudaMalloc(&raw mut d_x, h_x.len() * 2), rt::cudaError::cudaSuccess);
-                assert_eq!(rt::cudaMalloc(&raw mut d_w, h_w.len() * 2), rt::cudaError::cudaSuccess);
-                assert_eq!(rt::cudaMalloc(&raw mut d_y, h_y.len() * 2), rt::cudaError::cudaSuccess);
                 assert_eq!(
-                    rt::cudaMemcpy(d_x, h_x.as_ptr().cast(), h_x.len() * 2, rt::cudaMemcpyKind::cudaMemcpyHostToDevice),
+                    rt::cudaMalloc(&raw mut d_x, h_x.len() * 2),
                     rt::cudaError::cudaSuccess
                 );
                 assert_eq!(
-                    rt::cudaMemcpy(d_w, h_w.as_ptr().cast(), h_w.len() * 2, rt::cudaMemcpyKind::cudaMemcpyHostToDevice),
+                    rt::cudaMalloc(&raw mut d_w, h_w.len() * 2),
+                    rt::cudaError::cudaSuccess
+                );
+                assert_eq!(
+                    rt::cudaMalloc(&raw mut d_y, h_y.len() * 2),
+                    rt::cudaError::cudaSuccess
+                );
+                assert_eq!(
+                    rt::cudaMemcpy(
+                        d_x,
+                        h_x.as_ptr().cast(),
+                        h_x.len() * 2,
+                        rt::cudaMemcpyKind::cudaMemcpyHostToDevice
+                    ),
+                    rt::cudaError::cudaSuccess
+                );
+                assert_eq!(
+                    rt::cudaMemcpy(
+                        d_w,
+                        h_w.as_ptr().cast(),
+                        h_w.len() * 2,
+                        rt::cudaMemcpyKind::cudaMemcpyHostToDevice
+                    ),
                     rt::cudaError::cudaSuccess
                 );
             }
-            let func = floor_func(0, major, minor, "floor_rmsnorm_bf16").expect("floor_rmsnorm_bf16");
+            let func =
+                floor_func(0, major, minor, "floor_rmsnorm_bf16").expect("floor_rmsnorm_bf16");
             let mut p_x = d_x as u64;
             let mut p_w = d_w as u64;
             let mut p_y = d_y as u64;
@@ -1525,7 +1651,12 @@ mod tests {
                 );
                 assert_eq!(rt::cudaDeviceSynchronize(), rt::cudaError::cudaSuccess);
                 assert_eq!(
-                    rt::cudaMemcpy(h_y.as_mut_ptr().cast(), d_y, h_y.len() * 2, rt::cudaMemcpyKind::cudaMemcpyDeviceToHost),
+                    rt::cudaMemcpy(
+                        h_y.as_mut_ptr().cast(),
+                        d_y,
+                        h_y.len() * 2,
+                        rt::cudaMemcpyKind::cudaMemcpyDeviceToHost
+                    ),
                     rt::cudaError::cudaSuccess
                 );
                 let _ = rt::cudaFree(d_x);
@@ -1548,7 +1679,10 @@ mod tests {
                     got_row.push(bf16_to_f32(h_y[r * width as usize + c]));
                 }
                 let cos = row_cos(&ref_row, &got_row);
-                assert!(cos >= 0.9995, "Gate B bf16 rmsnorm failed row {r}: cos={cos}");
+                assert!(
+                    cos >= 0.9995,
+                    "Gate B bf16 rmsnorm failed row {r}: cos={cos}"
+                );
             }
         }
     }

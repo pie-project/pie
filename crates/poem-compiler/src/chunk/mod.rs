@@ -37,7 +37,7 @@ pub mod weights;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use poem_ir::{Shard, Trace};
+use poem_ir::{Split, Trace};
 
 pub use census::{Atom, Contract, MOST_RANKS, RsPlane, RsRow};
 pub use profile::ChunkProfile;
@@ -298,7 +298,7 @@ pub struct ChunkRecipe {
     /// Each fixed row's bytes and cuttable axis.
     pub atoms: BTreeMap<RowId, Atom>,
     /// How the ranks cut each row; per-rank sizes divide by it.
-    pub shards: BTreeMap<RowId, Shard>,
+    pub shards: BTreeMap<RowId, Split>,
     /// Layers of a token slot whose run is under [`MIN_RUN`] because a slot
     /// long enough would not fit a chunk.
     pub short_runs: Vec<RowId>,
@@ -330,7 +330,7 @@ pub struct WindowedRow {
     /// How the ranks cut the layer's rows (its kv heads): each rank holds
     /// the layer's ring at its own per-rank bytes
     /// ([`WindowedRecipe::rank_layer_bytes`]).
-    pub shard: Shard,
+    pub shard: Split,
 }
 
 /// Where the ring region lies, as the engine's ring hook answers.
@@ -695,8 +695,8 @@ impl ChunkRecipe {
             let parts = shard.map_or(1, |shard| parts(shard, tp));
             let on_atoms = parts > 1
                 && match shard {
-                    Some(Shard::Cut { axis, .. }) => *axis == atom.axis,
-                    Some(Shard::Inferred) => atom.axis == 0,
+                    Some(Split::Cut { axis, .. }) => *axis == atom.axis,
+                    Some(Split::Inferred) => atom.axis == 0,
                     _ => false,
                 }
                 && run.atoms_per_piece % parts == 0;
@@ -932,7 +932,7 @@ fn plan_with(
         });
     }
 
-    let mut shards: BTreeMap<RowId, Shard> = BTreeMap::new();
+    let mut shards: BTreeMap<RowId, Split> = BTreeMap::new();
     let mut short_runs = Vec::new();
     let mut token_shapes = Vec::new();
     let mut fixed_rows: Vec<FixedRow> = census.fixed;
@@ -1113,7 +1113,7 @@ fn plan_with(
                 layer: None,
                 bytes,
                 atom,
-                shard: Shard::Replicated,
+                shard: Split::Replicated,
             },
         );
     }
@@ -1809,14 +1809,14 @@ fn weigh(
 }
 
 /// The parts `tp` ranks cut a row into.
-fn parts(shard: &Shard, tp: u32) -> u64 {
+fn parts(shard: &Split, tp: u32) -> u64 {
     let world = u64::from(tp.max(1));
     match shard {
-        Shard::Replicated => 1,
-        Shard::Inferred => world,
-        Shard::Cut { heads, .. } => heads
+        Split::Replicated => 1,
+        Split::Inferred => world,
+        Split::Cut { heads, .. } => heads
             .iter()
-            .map(|h| Shard::parts(Some(*h), world).unwrap_or(1))
+            .map(|h| Split::parts(Some(*h), world).unwrap_or(1))
             .min()
             .unwrap_or(world),
     }

@@ -64,13 +64,10 @@ impl Deployment {
         platform: Platform,
     ) -> Result<ModelContract, poem::import::Error> {
         whole(self.deploy.tp)?;
-        self.package.import_lazy_lowered(
-            &self.model.id,
-            &self.deploy,
-            src,
-            platform,
-            || self.lowering(platform),
-        )
+        self.package
+            .import_lazy_lowered(&self.model.id, &self.deploy, src, platform, || {
+                self.lowering(platform)
+            })
     }
 
     /// What the compiler decides of this deployment's weights that its
@@ -451,6 +448,18 @@ impl Catalog {
     /// The contract `trace`'s params land from `checkpoint` by: a stamped artifact's own
     /// planes, else the import contract of the deployment `trace` names.
     pub fn contract_for(&self, trace: &Trace, checkpoint: &Path) -> Result<ModelContract, String> {
+        fn strip_pp_suffix(name: &str) -> &str {
+            if let Some((base, rest)) = name.rsplit_once("-pp")
+                && let Some((stage, total)) = rest.split_once("of")
+                && !stage.is_empty()
+                && !total.is_empty()
+                && stage.bytes().all(|b| b.is_ascii_digit())
+                && total.bytes().all(|b| b.is_ascii_digit())
+            {
+                return base;
+            }
+            name
+        }
         let said = |error: &dyn std::fmt::Display| format!("{error:#}");
         let source = checkpoint::file::snapshot::open(checkpoint)
             .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
@@ -468,7 +477,8 @@ impl Catalog {
                     stamp.package
                 )
             })?;
-            let (_, deploy) = package.manifest().parse(&trace.name).ok_or_else(|| {
+            let base_name = strip_pp_suffix(&trace.name);
+            let (_, deploy) = package.manifest().parse(base_name).ok_or_else(|| {
                 format!(
                     "{:?} names no deployment of the package `{}` {checkpoint:?} carries",
                     trace.name,
@@ -483,7 +493,8 @@ impl Catalog {
                     )
                 });
         }
-        let deployment = self.parse(&trace.name).ok_or_else(|| {
+        let base_name = strip_pp_suffix(&trace.name);
+        let deployment = self.parse(base_name).ok_or_else(|| {
             format!(
                 "{:?} names no deployment of a model this build ships, so a checkpoint's \
                  tensors cannot be mapped onto its params",
@@ -957,7 +968,12 @@ mod lb1_tests {
     #[test]
     fn route_hints_are_disabled_on_all_platforms_for_deepseek_and_glm5() {
         let mut checked = 0usize;
-        for platform in [Platform::Metal, Platform::Wgpu, Platform::Xla, Platform::Cuda] {
+        for platform in [
+            Platform::Metal,
+            Platform::Wgpu,
+            Platform::Xla,
+            Platform::Cuda,
+        ] {
             for dep in deployments().filter(|d| {
                 d.name.starts_with("dsv4-flash-mini-") || d.name.starts_with("glm53-flash-mini-")
             }) {
@@ -983,14 +999,23 @@ mod lb1_tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 8, "expected both deepseek_v4 and glm_5_next mini deployments across 4 platforms, got {checked}");
+        assert!(
+            checked >= 8,
+            "expected both deepseek_v4 and glm_5_next mini deployments across 4 platforms, got {checked}"
+        );
     }
 
     #[test]
     fn n2_n4_all_31_packages_trace_desugar_and_check_clean() {
         let deployments_list: &[(&str, &str)] = &[
-            ("deepseek_v4", "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16"),
-            ("diffusion_gemma", "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16"),
+            (
+                "deepseek_v4",
+                "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
+            ),
+            (
+                "diffusion_gemma",
+                "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
+            ),
             ("dots3_note", "dots3-note-mini-bf16-kv-bf16"),
             ("flux_2", "flux2-mini-bf16-kv-bf16"),
             ("gemma_4", "gemma4-sim-bf16-kv-bf16"),
@@ -1010,7 +1035,10 @@ mod lb1_tests {
             ("minimax_m3", "minimax-m3-mxfp8a8g32-kv-bf16"),
             ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
             ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16"),
-            ("nemotron_h", "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3"),
+            (
+                "nemotron_h",
+                "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
+            ),
             ("qwen3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
             ("qwen3_dense", "qwen3-sim-bf16-kv-bf16"),
             ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
@@ -1050,13 +1078,23 @@ mod lb1_tests {
             }
         }
         // Also verify the 31st package (`qwen36_bonsai`, schema = []).
-        let mut bonsai_trace = trace_of("qwen36-27b-bonsai", Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
+        let mut bonsai_trace = trace_of(
+            "qwen36-27b-bonsai",
+            Dtype::Bf16,
+            Dtype::Bf16,
+            Platform::Cuda,
+        );
         poem_ir::check(&bonsai_trace).expect("raw trace check qwen36_bonsai");
-        crate::regime::desugar_with_defaults(&mut bonsai_trace, &[]).expect("desugar qwen36_bonsai");
+        crate::regime::desugar_with_defaults(&mut bonsai_trace, &[])
+            .expect("desugar qwen36_bonsai");
         poem_ir::check(&bonsai_trace).expect("desugared trace check qwen36_bonsai");
-        if let Err(poem::import::Error::Illegible { detail, .. }) =
-            import_of("qwen36-27b-bonsai", Dtype::Bf16, Dtype::Bf16, &empty_src, Platform::Cuda)
-        {
+        if let Err(poem::import::Error::Illegible { detail, .. }) = import_of(
+            "qwen36-27b-bonsai",
+            Dtype::Bf16,
+            Dtype::Bf16,
+            &empty_src,
+            Platform::Cuda,
+        ) {
             assert!(
                 !detail.contains("Traceback")
                     && !detail.contains("has no attribute")
@@ -1086,7 +1124,11 @@ mod lb1_tests {
             }
         }
         files.sort();
-        assert_eq!(files.len(), 31, "expected 31 single-file model packages in models/");
+        assert_eq!(
+            files.len(),
+            31,
+            "expected 31 single-file model packages in models/"
+        );
 
         let mut violations = Vec::new();
         for path in &files {
@@ -1099,17 +1141,28 @@ mod lb1_tests {
 
             for (idx, line) in text.lines().enumerate() {
                 let lineno = idx + 1;
-                if line.starts_with(' ') || line.starts_with('\t') || line.starts_with('#') || line.is_empty() {
+                if line.starts_with(' ')
+                    || line.starts_with('\t')
+                    || line.starts_with('#')
+                    || line.is_empty()
+                {
                     continue;
                 }
                 if let Some(rest) = line.strip_prefix("def ") {
                     let fn_name = rest.split('(').next().unwrap_or("").trim();
                     last_def_line = Some((lineno, fn_name.to_string()));
-                    if matches!(fn_name, "declare" | "layout" | "forward" | "formats" | "lenses") {
-                        violations.push(format!("{name}:{lineno}: forbidden legacy entry `def {fn_name}`"));
+                    if matches!(
+                        fn_name,
+                        "declare" | "layout" | "forward" | "formats" | "lenses"
+                    ) {
+                        violations.push(format!(
+                            "{name}:{lineno}: forbidden legacy entry `def {fn_name}`"
+                        ));
                     }
                     if fn_name.starts_with("run_") {
-                        violations.push(format!("{name}:{lineno}: forbidden free function `def {fn_name}`"));
+                        violations.push(format!(
+                            "{name}:{lineno}: forbidden free function `def {fn_name}`"
+                        ));
                     }
                     if fn_name == "model" {
                         model_line = Some(lineno);
@@ -1133,12 +1186,15 @@ mod lb1_tests {
                     if var == "SPECS" {
                         specs_line = Some(lineno);
                     } else if matches!(var, "MODELS" | "CHECKPOINTS" | "LENSES") {
-                        violations.push(format!("{name}:{lineno}: forbidden legacy global `{var}`"));
+                        violations
+                            .push(format!("{name}:{lineno}: forbidden legacy global `{var}`"));
                     } else if !(var.starts_with("TEMPLATE")
                         || var.starts_with("TOKENIZER")
                         || var == "PUBLISHED")
                     {
-                        violations.push(format!("{name}:{lineno}: forbidden top-level global `{var}`"));
+                        violations.push(format!(
+                            "{name}:{lineno}: forbidden top-level global `{var}`"
+                        ));
                     }
                 }
             }
@@ -1159,7 +1215,9 @@ mod lb1_tests {
                 if let Some((last_ln, last_fn)) = &last_def_line
                     && *last_ln > cp
                 {
-                    violations.push(format!("{name}:{last_ln}: top-level `def {last_fn}` after `def checkpoints(m)`"));
+                    violations.push(format!(
+                        "{name}:{last_ln}: top-level `def {last_fn}` after `def checkpoints(m)`"
+                    ));
                 }
             }
         }
@@ -1167,7 +1225,10 @@ mod lb1_tests {
         // Article 1.3: zero synthetic pico/micro fixtures in models/ catalog.
         for pkg in repository().packages() {
             for m in &pkg.manifest().models {
-                if m.id.contains("-pico") || m.id.contains("-micro") || m.id.contains("uncached-bank") {
+                if m.id.contains("-pico")
+                    || m.id.contains("-micro")
+                    || m.id.contains("uncached-bank")
+                {
                     violations.push(format!(
                         "{}: synthetic test fixture `{}` must live in tests/fixtures/, not models/",
                         pkg.name(),

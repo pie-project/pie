@@ -88,6 +88,27 @@ pub struct Metal {
     poison: Option<engine::chunk::PoisonQueue>,
     /// A reload that failed part way: the weights are torn until one lands.
     torn: bool,
+    /// Optional host-bridged `comm` channel configured via `Engine::configure_shard`
+    /// for cross-process / heterogeneous PP.
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// Global rank of the `ControlPlan::Overlay` root (last PP stage's tp_rank 0).
+    overlay_root: u32,
+    /// The tensor-parallel group this rank opens once loaded (the bootstrap's).
+    #[cfg(target_vendor = "apple")]
+    tp_spec: Option<crate::tp::GroupSpec>,
+    /// The bootstrap's fault watcher: its fd is the group's death
+    /// descriptor, live as long as the engine; its closer closes it on a
+    /// clean teardown, so a clean exit poisons no peer.
+    #[cfg(target_vendor = "apple")]
+    tp_boot: Option<comm::metal_tp::MetalTpBootstrap>,
+    /// This rank of its tensor-parallel group and the group's ranks: the
+    /// share of each cut weight the load lands.
+    tp: (u32, u32),
+    /// This shard reads rows out to the lanes' guests: the last pipeline
+    /// stage's (or the only one's) first tensor-parallel rank. A stage ahead
+    /// hands its hidden state on, and the other ranks of a TP group compute
+    /// their share; neither reads out, and no guest attaches there.
+    reads_out: bool,
 }
 
 impl Metal {
@@ -123,6 +144,14 @@ impl Metal {
             #[cfg(feature = "test-slot-fill")]
             poison: None,
             torn: false,
+            host_comm: None,
+            overlay_root: 0,
+            #[cfg(target_vendor = "apple")]
+            tp_spec: None,
+            #[cfg(target_vendor = "apple")]
+            tp_boot: None,
+            tp: (0, 1),
+            reads_out: true,
         }
     }
 
@@ -535,6 +564,123 @@ fn adapter_of(
         .map_err(fault)
 }
 
+impl Metal {
+    fn submit_with_frame_id(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
+        if self.torn {
+            return Err(Error::Load(
+                "a weight reload failed partway, so this engine's weights are part old and \
+                 part new; reload them again before anything runs"
+                    .into(),
+            ));
+        }
+        frame.validate_for(
+            self.caps
+                .as_ref()
+                .map_or(engine::fire::Serves::NONE, engine::fire::Serves::of),
+        )?;
+        // The runtime's stamp of each step's stated shape, cross-checked
+        // against this load's stated set in debug builds.
+        if let Some(caps) = self.caps.as_ref() {
+            frame.debug_check_shapes(&caps.steps);
+        }
+        if let Some(shell) = self.shell.as_ref() {
+            let facts = &shell.trace().facts;
+            for step in &frame.steps {
+                step.validate_captures(|word| facts.holds(word, poem_ir::Builtin::Scores))?;
+            }
+        }
+        // Test builds: what was given back is poisoned before any step.
+        #[cfg(feature = "test-slot-fill")]
+        if self.shell.is_some() {
+            self.loaded_mut()?;
+        }
+        let id = frame_id.unwrap_or_else(|| {
+            let id = FrameId(self.next_frame);
+            self.next_frame = self.next_frame.wrapping_add(1);
+            id
+        });
+        // A frame's rows are held while it is the open one: the steps of one
+        // its caller never settled are let go now.
+        if let Some((_, unsettled)) = self.pending.take()
+            && let Some(shell) = self.shell.as_mut()
+        {
+            for step in unsettled.iter().filter(|step| step.rows.is_none()) {
+                shell.forget(&step.landed);
+            }
+        }
+
+        let mut steps = Vec::with_capacity(frame.steps.len());
+        let mut pending = Vec::with_capacity(frame.steps.len());
+        let mut refused = None;
+        for (index, step) in frame.steps.iter().enumerate() {
+            if let Some(next) = frame.steps.get(index + 1) {
+                engine::Completion::expect_fire(self, next);
+            }
+            let at = engine::StepDone {
+                frame: id,
+                step: index as u32,
+            };
+            match self.fire_step(step, at) {
+                Ok((ticket, step_pending)) => {
+                    steps.push(ticket);
+                    pending.push(step_pending);
+                }
+                // A step's lanes refused past the first step: the frame is
+                // the steps before it (`engine::Error::Lanes`).
+                Err(error) if error.stops_frame_at(index) => {
+                    refused = Some(error);
+                    break;
+                }
+                Err(error) => {
+                    self.pending = None;
+                    // The steps this frame fired before the one that failed:
+                    // no one asks their rows.
+                    if let Some(shell) = self.shell.as_mut() {
+                        for step in &pending {
+                            shell.forget(&step.landed);
+                        }
+                    }
+                    self.tally_unbuilt();
+                    return Err(error);
+                }
+            }
+        }
+        self.tally_unbuilt();
+        let mut ticket = FrameTicket::of(id, steps, refused);
+        self.pending = Some((id, pending));
+        if !engine::Completion::asynchronous(self) {
+            self.settle_frame(&mut ticket)?;
+        }
+        Ok(ticket)
+    }
+}
+
+engine::impl_device_driver_for_engine!([] Metal);
+
+impl Drop for Metal {
+    fn drop(&mut self) {
+        // A clean teardown closes the TP fault watcher itself, so the peers
+        // read a goodbye, not a death.
+        #[cfg(target_vendor = "apple")]
+        if let Some(closer) = self.tp_boot.as_ref().and_then(|boot| boot.closer.as_ref()) {
+            closer.close();
+        }
+    }
+}
+
+impl Metal {
+    /// Names the tensor-parallel group this rank opens once it loads (the
+    /// bootstrap's spec; its slots sized at load where left zero).
+    #[cfg(target_vendor = "apple")]
+    pub fn set_tp_group(&mut self, spec: crate::tp::GroupSpec) {
+        self.tp_spec = Some(spec);
+    }
+}
+
 impl Engine for Metal {
     /// The device shares the host's memory: the governor holds the pool
     /// within what the GPU can still be given (`Context::host_room`), read
@@ -587,6 +733,75 @@ impl Engine for Metal {
             Some(shell) => shell.bind_thread().map_err(fault),
             None => Ok(()),
         }
+    }
+
+    fn configure_shard(
+        &mut self,
+        coord: engine::wire::ShardCoord,
+        comm_cfg: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> EngineResult<()> {
+        let overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
+        self.overlay_root = overlay_root;
+        self.reads_out = coord.pp_stage + 1 >= coord.pp_size.max(1) && coord.tp_rank == 0;
+        self.tp = (coord.tp_rank, coord.tp_size.max(1));
+        if let Some(shell) = self.shell.as_mut() {
+            shell.set_overlay_root(overlay_root);
+        }
+        let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
+        if !bridge.is_empty() {
+            let hc = std::sync::Arc::new(bridge);
+            if let Some(shell) = self.shell.as_mut() {
+                shell.set_host_comm(Some(std::sync::Arc::clone(&hc)));
+            }
+            self.host_comm = Some(hc);
+        }
+        // A same-node Metal TP group: agree its name and pids over the
+        // channel's coordinator now; the group opens once the load sizes it.
+        #[cfg(target_vendor = "apple")]
+        if coord.tp_size > 1
+            && let Some(ch) = comm_cfg.channels.iter().find(|ch| {
+                ch.kind == comm::CommGroupKind::Tp
+                    && ch.transport == comm::CommTransportKind::MetalShm
+            })
+        {
+            let boot = comm::metal_tp::bootstrap(ch, auth_token).map_err(|why| {
+                engine::Error::Device(format!("metal TP bootstrap on channel {:?}: {why}", ch.id))
+            })?;
+            self.tp_spec = Some(crate::tp::GroupSpec {
+                shm_name: boot.shm_name.clone(),
+                rank: boot.rank,
+                world: boot.world,
+                peer_pids: boot.peer_pids.clone(),
+                death_fds: boot.death_fds(),
+                slot_bytes: 0,
+            });
+            self.tp_boot = Some(boot);
+        }
+        Ok(())
+    }
+
+    fn resolve_step_control(
+        &mut self,
+        step: &Step,
+        control: engine::wire::StepControl,
+    ) -> EngineResult<engine::wire::StepControl> {
+        if step.attachments.is_empty() {
+            return Ok(control);
+        }
+        let attached: Vec<Attached> = step
+            .attachments
+            .iter()
+            .map(|attachment| Attached {
+                lane: attachment.lane,
+                lanes: attachment.lanes,
+                instance: attachment.instance,
+                adapter_only: attachment.adapter_only,
+            })
+            .collect();
+        self.loaded_mut()?
+            .resolve_step_control(&attached, control)
+            .map_err(fault)
     }
 
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {
@@ -714,7 +929,7 @@ impl Engine for Metal {
                     kv_budget: residency.device_kv_budget,
                     allowance: residency.device,
                     runahead: engine::runahead::Runahead::of(frames_in_flight),
-                    residency: experts::Plan::default(),
+                    residency: experts::Plan::default().with_partition(self.tp.0, self.tp.1),
                     profiles: self.boot.profiles.clone(),
                     top: self.boot.top(),
                     measure: self.boot.measure,
@@ -740,8 +955,11 @@ impl Engine for Metal {
 
             accounting(weights, scratch).admit().map_err(fault)?;
 
-            prepared
-                .set_residency(experts::Plan::default().with_weights_held(residency.weights_held));
+            prepared.set_residency(
+                experts::Plan::default()
+                    .with_weights_held(residency.weights_held)
+                    .with_partition(self.tp.0, self.tp.1),
+            );
             prepared.set_ane_cache(self.boot.cache.clone());
             match prepared.load_for_runtime() {
                 Ok(shell) => break shell,
@@ -766,6 +984,15 @@ impl Engine for Metal {
         }
 
         told_within(&mut budgets, shell.budget());
+        shell.set_overlay_root(self.overlay_root);
+        if let Some(hc) = self.host_comm.as_ref() {
+            shell.set_host_comm(Some(std::sync::Arc::clone(hc)));
+        }
+        shell.set_tp_rank(self.tp.0);
+        #[cfg(target_vendor = "apple")]
+        if let Some(spec) = self.tp_spec.clone() {
+            shell.attach_tp(spec).map_err(fault)?;
+        }
         shell
             .seat_disk_kv(
                 residency.disk_kv_budget,
@@ -831,6 +1058,8 @@ impl Engine for Metal {
                 dispatch_depth: 0,
             },
             has_lora: true,
+            pages_per_lane: false,
+            hold_for_arrivals: false,
             has_attn_page_mask: false,
             draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
             draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),
@@ -966,89 +1195,7 @@ impl Engine for Metal {
     }
 
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
-        if self.torn {
-            return Err(Error::Load(
-                "a weight reload failed partway, so this engine's weights are part old and \
-                 part new; reload them again before anything runs"
-                    .into(),
-            ));
-        }
-        frame.validate_for(
-            self.caps
-                .as_ref()
-                .map_or(engine::fire::Serves::NONE, engine::fire::Serves::of),
-        )?;
-        // The runtime's stamp of each step's stated shape, cross-checked
-        // against this load's stated set in debug builds.
-        if let Some(caps) = self.caps.as_ref() {
-            frame.debug_check_shapes(&caps.steps);
-        }
-        if let Some(shell) = self.shell.as_ref() {
-            let facts = &shell.trace().facts;
-            for step in &frame.steps {
-                step.validate_captures(|word| facts.holds(word, poem_ir::Builtin::Scores))?;
-            }
-        }
-        // Test builds: what was given back is poisoned before any step.
-        #[cfg(feature = "test-slot-fill")]
-        if self.shell.is_some() {
-            self.loaded_mut()?;
-        }
-        let id = FrameId(self.next_frame);
-        self.next_frame = self.next_frame.wrapping_add(1);
-        // A frame's rows are held while it is the open one: the steps of one
-        // its caller never settled are let go now.
-        if let Some((_, unsettled)) = self.pending.take()
-            && let Some(shell) = self.shell.as_mut()
-        {
-            for step in unsettled.iter().filter(|step| step.rows.is_none()) {
-                shell.forget(&step.landed);
-            }
-        }
-
-        let mut steps = Vec::with_capacity(frame.steps.len());
-        let mut pending = Vec::with_capacity(frame.steps.len());
-        let mut refused = None;
-        for (index, step) in frame.steps.iter().enumerate() {
-            if let Some(next) = frame.steps.get(index + 1) {
-                engine::Completion::expect_fire(self, next);
-            }
-            let at = engine::StepDone {
-                frame: id,
-                step: index as u32,
-            };
-            match self.fire_step(step, at) {
-                Ok((ticket, step_pending)) => {
-                    steps.push(ticket);
-                    pending.push(step_pending);
-                }
-                // A step's lanes refused past the first step: the frame is
-                // the steps before it (`engine::Error::Lanes`).
-                Err(error) if error.stops_frame_at(index) => {
-                    refused = Some(error);
-                    break;
-                }
-                Err(error) => {
-                    self.pending = None;
-                    // The steps this frame fired before the one that failed:
-                    // no one asks their rows.
-                    if let Some(shell) = self.shell.as_mut() {
-                        for step in &pending {
-                            shell.forget(&step.landed);
-                        }
-                    }
-                    self.tally_unbuilt();
-                    return Err(error);
-                }
-            }
-        }
-        self.tally_unbuilt();
-        let mut ticket = FrameTicket::of(id, steps, refused);
-        self.pending = Some((id, pending));
-        if !engine::Completion::asynchronous(self) {
-            self.settle_frame(&mut ticket)?;
-        }
-        Ok(ticket)
+        self.submit_with_frame_id(None, frame)
     }
 
     fn live(&self) -> engine::live::Live {
@@ -1139,9 +1286,11 @@ impl Engine for Metal {
 
 impl engine::Completion for Metal {
     fn asynchronous(&self) -> bool {
-        self.shell
-            .as_ref()
-            .is_some_and(|shell| shell.frames_in_flight() > 1)
+        self.host_comm.is_none()
+            && self
+                .shell
+                .as_ref()
+                .is_some_and(|shell| shell.frames_in_flight() > 1)
     }
 
     fn on_complete(&mut self, sink: engine::CompletionSink) {
@@ -1620,7 +1769,8 @@ impl Metal {
                 let count = a.lanes.max(1) as usize; // an attachment covers at least its first lane
                 index >= first && index < first + count && !a.adapter_only
             });
-            if listed && !served {
+            // Guests attach on the shard that reads out alone.
+            if listed && !served && self.reads_out {
                 return Err(Error::unsupported("metal", "row-selected readout"));
             }
         }
@@ -1804,6 +1954,12 @@ impl Metal {
             })
             .collect::<EngineResult<Vec<_>>>()?;
 
+        let wants_host_rows = submission
+            .lanes
+            .iter()
+            .any(|lane| matches!(lane.readout, Readout::Last))
+            && attached.iter().all(|a| a.adapter_only);
+
         let landed = {
             use engine::frame::Shell as FrameShell;
             let done = sink.map(|sink| Done { at, sink });
@@ -1819,7 +1975,10 @@ impl Metal {
                 None,
             )
             .map_err(fault)?;
-            let enqueued = FrameShell::enqueue(shell, prepared).map_err(fault)?;
+            shell.set_rows_wanted(wants_host_rows);
+            let enqueued = FrameShell::enqueue(shell, prepared);
+            shell.set_rows_wanted(false);
+            let enqueued = enqueued.map_err(fault)?;
             FrameShell::settle(shell, enqueued).map_err(fault)?
         };
 

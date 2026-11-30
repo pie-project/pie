@@ -426,6 +426,11 @@ pub struct Shell {
     /// program which of them its trailing outputs hold.
     probes: Vec<ValueId>,
     probed: std::collections::HashMap<[u8; 32], Vec<ValueId>>,
+    /// Shard rank & TP world size (`1` on single-device loads) and optional
+    /// host-bridged `comm::HostBridge` configured via `Engine::configure_shard`.
+    shard_rank: u32,
+    shard_world: u32,
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
     /// The width cached programs load behind serving at (`load_behind`).
     load_width: LoadWidth,
     /// The scope this load's traced fires' records lie in (`trace_scope`),
@@ -1332,6 +1337,9 @@ impl Shell {
             token_feeds: Vec::new(),
             probes: Vec::new(),
             probed: std::collections::HashMap::new(),
+            shard_rank: 0,
+            shard_world: 1,
+            host_comm: None,
             trace_scope: None,
             steps: None,
             load_width,
@@ -2411,6 +2419,19 @@ impl Shell {
     /// states laid.
     pub fn state_limits(&mut self, limits: engine::FireLimits) {
         self.stated_limits = Some(limits);
+    }
+
+    /// Configures shard rank, TP world size, and optional host-bridged `comm`
+    /// for StableHLO collective emission and cross-slice PP boundaries.
+    pub fn set_shard_config(
+        &mut self,
+        rank: u32,
+        world: u32,
+        host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    ) {
+        self.shard_rank = rank;
+        self.shard_world = world.max(1);
+        self.host_comm = host_comm;
     }
 
     /// The decode lanes beside `prompt_lanes` prompt lanes (their rung, the
@@ -4594,7 +4615,8 @@ impl Shell {
                 &place,
             )
             .with_readout_rowed(&self.readout_rowed)
-            .with_streamed(self.fire_streamed.clone());
+            .with_streamed(self.fire_streamed.clone())
+            .with_shard(self.shard_rank, self.shard_world, self.host_comm.is_some());
             for &node in &self.readout_slice.0 {
                 poem_exec::dispatch::Dispatch::exec(&mut run, &self.trace.nodes[node]).map_err(
                     |e| Fault::Program {
@@ -4630,7 +4652,11 @@ impl Shell {
                 let mut whole = cx.read(root)?;
                 for (layer, &rows) in layers.iter().enumerate() {
                     let f = cx.func();
-                    let at = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, layer as i64 * cap, &[]);
+                    let at = f.const_i(
+                        crate::lower::stablehlo::hlo::Elem::I32,
+                        layer as i64 * cap,
+                        &[],
+                    );
                     let col = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, 0, &[]);
                     whole = f.dynamic_update_slice(whole, rows, &[at, col])?;
                 }
@@ -4868,7 +4894,8 @@ impl Shell {
             .with_readout_rowed(&self.readout_rowed)
             .with_probes(self.probes.clone())
             .with_head_norms(Self::head_norms(&self.trace))
-            .with_streamed(self.fire_streamed.clone());
+            .with_streamed(self.fire_streamed.clone())
+            .with_shard(self.shard_rank, self.shard_world, self.host_comm.is_some());
             walk(
                 &self.trace,
                 &self.compiled,
@@ -4903,28 +4930,30 @@ impl Shell {
             let mut layers = Vec::with_capacity(plane.handles.len());
             for &handle in &plane.handles {
                 let whole = tracer.value(handle)?;
-                layers.push(tracer.with(|f| -> Result<crate::lower::stablehlo::hlo::Val> {
-                    let picked = match (readout, ids) {
-                        (false, _) => whole,
-                        (true, None) => f.slice_axis(whole, 0, 0, n)?,
-                        (true, Some(ids)) => {
-                            let ids = f.reshape(ids, &[n])?;
-                            f.take_rows(whole, ids)?
-                        }
-                    };
-                    // the real lanes' readouts alone, where the fire drops
-                    // its padding lanes'
-                    let picked = match (readout, pick) {
-                        (true, Some((at, m))) => {
-                            let at = f.reshape(at, &[m])?;
-                            f.take_rows(picked, at)?
-                        }
-                        _ => picked,
-                    };
-                    // f32 comes back faster than bf16: the device relayouts a
-                    // bf16 plane on its way to a row-major host buffer.
-                    Ok(f.convert(picked, elem))
-                })?);
+                layers.push(
+                    tracer.with(|f| -> Result<crate::lower::stablehlo::hlo::Val> {
+                        let picked = match (readout, ids) {
+                            (false, _) => whole,
+                            (true, None) => f.slice_axis(whole, 0, 0, n)?,
+                            (true, Some(ids)) => {
+                                let ids = f.reshape(ids, &[n])?;
+                                f.take_rows(whole, ids)?
+                            }
+                        };
+                        // the real lanes' readouts alone, where the fire drops
+                        // its padding lanes'
+                        let picked = match (readout, pick) {
+                            (true, Some((at, m))) => {
+                                let at = f.reshape(at, &[m])?;
+                                f.take_rows(picked, at)?
+                            }
+                            _ => picked,
+                        };
+                        // f32 comes back faster than bf16: the device relayouts a
+                        // bf16 plane on its way to a row-major host buffer.
+                        Ok(f.convert(picked, elem))
+                    })?,
+                );
             }
             {
                 let (ring, _) = plane.fixed;
@@ -5401,7 +5430,9 @@ fn append_runs(
 ) -> Result<()> {
     let n = page.len();
     let ps = i64::from(page_size);
-    let Some(m) = crate::lower::stablehlo::attn::paged::append_run_capacity(n as i64, ps, lanes as i64) else {
+    let Some(m) =
+        crate::lower::stablehlo::attn::paged::append_run_capacity(n as i64, ps, lanes as i64)
+    else {
         return Ok(());
     };
     let refuse = |why: String| Fault::Program {

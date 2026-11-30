@@ -50,9 +50,7 @@ impl AbortWatchdog {
                     if rem.is_zero() {
                         break;
                     }
-                    let (guard, _) = cv
-                        .wait_timeout(disarmed, rem)
-                        .expect("comm lock poisoned");
+                    let (guard, _) = cv.wait_timeout(disarmed, rem).expect("comm lock poisoned");
                     disarmed = guard;
                 }
                 if !*disarmed {

@@ -1141,18 +1141,22 @@ fn the_routed_mlp_on_one_sort_answers_its_parts() {
                 engine_xla::lower::lower(ctx, |l| {
                     let p_v = l.read(packed)?;
                     let v = match glu {
-                        moe::ExpertGlu::Swiglu => engine_xla::lower::stablehlo::linear::mlp::swiglu(
-                            l.f(),
-                            p_v,
-                            i as u32,
-                            hidden.landing(),
-                        )?,
-                        moe::ExpertGlu::GegluTanh => engine_xla::lower::stablehlo::linear::mlp::geglu_tanh_packed(
-                            l.f(),
-                            p_v,
-                            i as u32,
-                            hidden.landing(),
-                        )?,
+                        moe::ExpertGlu::Swiglu => {
+                            engine_xla::lower::stablehlo::linear::mlp::swiglu(
+                                l.f(),
+                                p_v,
+                                i as u32,
+                                hidden.landing(),
+                            )?
+                        }
+                        moe::ExpertGlu::GegluTanh => {
+                            engine_xla::lower::stablehlo::linear::mlp::geglu_tanh_packed(
+                                l.f(),
+                                p_v,
+                                i as u32,
+                                hidden.landing(),
+                            )?
+                        }
                     };
                     l.land(hidden, v)
                 })?;
@@ -1398,12 +1402,13 @@ fn the_routed_mlp_over_pooled_experts_lands_the_banks_bits() {
             (4, true, 1),
         ] {
             let run = |pooled: bool| {
-                let mut b = Bench::new().with_tuning(engine_xla::lower::stablehlo::tuning::Tuning {
-                    moe_gmm_run: steps,
-                    moe_gmm_glu: in_kernel,
-                    moe_gmm_fuse_from: one,
-                    ..engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT
-                });
+                let mut b =
+                    Bench::new().with_tuning(engine_xla::lower::stablehlo::tuning::Tuning {
+                        moe_gmm_run: steps,
+                        moe_gmm_glu: in_kernel,
+                        moe_gmm_fuse_from: one,
+                        ..engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT
+                    });
                 let xt = b.bf16(t as u32, h as u32, &x);
                 let ut = b.bf16((e * 2 * i) as u32, h as u32, &wu);
                 let dt = b.bf16((e * h) as u32, i as u32, &wd);
@@ -1423,20 +1428,23 @@ fn the_routed_mlp_over_pooled_experts_lands_the_banks_bits() {
                             let tv = l.read(tt)?.val;
                             let tv = l.f().reshape(tv, &[e as i64])?;
                             let mut view = |offset: usize, n: usize, k: usize| {
-                                let v = l.f().bank_view(engine_xla::lower::stablehlo::hlo::BankAt {
-                                    pool: pool_v,
-                                    table: tv,
-                                    offset: offset as i64,
-                                    experts: e as i64,
-                                    n: n as i64,
-                                    k: k as i64,
-                                })?;
-                                Ok::<_, engine_xla::lower::stablehlo::hlo::Malformed>(engine_xla::lower::stablehlo::tensor::Operand {
-                                    val: v,
-                                    rows: (e * n) as u32,
-                                    width: k as u32,
-                                    dtype: Dtype::Bf16,
-                                })
+                                let v =
+                                    l.f().bank_view(engine_xla::lower::stablehlo::hlo::BankAt {
+                                        pool: pool_v,
+                                        table: tv,
+                                        offset: offset as i64,
+                                        experts: e as i64,
+                                        n: n as i64,
+                                        k: k as i64,
+                                    })?;
+                                Ok::<_, engine_xla::lower::stablehlo::hlo::Malformed>(
+                                    engine_xla::lower::stablehlo::tensor::Operand {
+                                        val: v,
+                                        rows: (e * n) as u32,
+                                        width: k as u32,
+                                        dtype: Dtype::Bf16,
+                                    },
+                                )
                             };
                             (view(0, 2 * i, h)?, view(up_rows, h, i)?)
                         } else {

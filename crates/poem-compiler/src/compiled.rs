@@ -131,7 +131,7 @@ mod n1_tests {
             let x = inputs.input("x", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
             // Column-parallel projection so `Rule::Heads` splits `heads` across TP ranks.
             let mut w_in = Weight::sym("w_in", [64, 64], Dtype::Bf16);
-            w_in.shard = poem_ir::Shard::Cut {
+            w_in.shard = poem_ir::Split::Cut {
                 axis: 0,
                 segments: vec![64],
                 heads: Vec::new(),
@@ -139,11 +139,15 @@ mod n1_tests {
             let proj = ops::linear::matmul(&x, &w_in);
             // Zero-copy reshape `[T, 64] -> [T, 4, 16]`
             let r = ops::gather::reshape(&proj, &[4, 16]);
-            assert_eq!(r.id(), proj.id(), "reshape must be zero-copy (same ValueId)");
+            assert_eq!(
+                r.id(),
+                proj.id(),
+                "reshape must be zero-copy (same ValueId)"
+            );
             assert_eq!(r.shape(), &[Dim::Tokens, Dim::Const(4), Dim::Const(16)]);
             // Form 2 BatchedMatmul (`thk,hnk->thn`)
             let mut w_batched = Weight::sym("w_batched", [4, 8, 16], Dtype::Bf16);
-            w_batched.shard = poem_ir::Shard::Cut {
+            w_batched.shard = poem_ir::Split::Cut {
                 axis: 0,
                 segments: vec![4],
                 heads: Vec::new(),
@@ -153,7 +157,7 @@ mod n1_tests {
             // Form 1 Dense Matmul (`tk,nk->tn`) after zero-copy reshape back to 2D
             let flat = ops::gather::reshape(&b, &[32]);
             let mut w_dense = Weight::sym("w_dense", [32, 32], Dtype::Bf16);
-            w_dense.shard = poem_ir::Shard::Cut {
+            w_dense.shard = poem_ir::Split::Cut {
                 axis: 1,
                 segments: vec![32],
                 heads: Vec::new(),
@@ -188,10 +192,12 @@ mod n1_tests {
                 ..
             })
         )));
-        assert!(trace
-            .nodes
-            .iter()
-            .any(|n| matches!(n.op, Operation::Linear(Linear::Matmul { .. }))));
+        assert!(
+            trace
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, Operation::Linear(Linear::Matmul { .. })))
+        );
 
         // 1. Before chain folding: both `gather.slice` and `gather.transpose` are materialized views.
         let unchained = crate::compile(
@@ -207,7 +213,10 @@ mod n1_tests {
         //    leaving ONLY `gather.transpose` in `report.materialized_views`.
         let (chained, regions) =
             crate::fuse::cover::annotate_chains(trace.clone(), &|_region, _ins, _outs| true);
-        assert!(!regions.is_empty(), "slice + silu must fold into SynthRegion");
+        assert!(
+            !regions.is_empty(),
+            "slice + silu must fold into SynthRegion"
+        );
         let compiled = crate::compile(
             &chained,
             &crate::Budget::new(4, 16),

@@ -415,7 +415,9 @@ pub fn kernel(error: crate::lower::stablehlo::Error) -> KernelError {
         crate::lower::stablehlo::Error::DtypeUnsupported { op, dtype } => {
             KernelError::DtypeUnsupported { op, dtype }
         }
-        crate::lower::stablehlo::Error::Backend { op, detail } => KernelError::Backend { op, detail },
+        crate::lower::stablehlo::Error::Backend { op, detail } => {
+            KernelError::Backend { op, detail }
+        }
         crate::lower::stablehlo::Error::Malformed(m) => KernelError::Backend {
             op: "stablehlo",
             detail: m.to_string(),

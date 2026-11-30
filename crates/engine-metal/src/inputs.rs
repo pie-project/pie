@@ -884,8 +884,8 @@ impl Inputs {
         let rs_replay = take(lanes * 4);
         let rs_ext_replay = take(lanes * 4);
         let rs_commit = take(lanes * 4);
-        let snap_ints =
-            u64::from(crate::kernels_metal::ssm::RS_SNAPSHOTS) * (bands.len().max(1) as u64 + width);
+        let snap_ints = u64::from(crate::kernels_metal::ssm::RS_SNAPSHOTS)
+            * (bands.len().max(1) as u64 + width);
         let rs_snaps = take(lanes * snap_ints.max(u64::from(SNAP_INTS)) * 4);
         let rs_pages = take(lanes * u64::from(rs_page_ints) * 4);
         let rs_folds = take((lanes + 1) * 2 * 4);

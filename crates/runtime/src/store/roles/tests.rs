@@ -519,12 +519,8 @@ pub(crate) fn registered(
         Some(holder(by)),
         |engine, plan| {
             Ok(
-                crate::engine::verbs::serve(
-                    engine,
-                    ::engine::Engine::channels,
-                    "register_channel",
-                )?
-                .open(plan)?,
+                super::calls::serve(engine, ::engine::Engine::channels, "register_channel")?
+                    .open(plan)?,
             )
         },
     )
@@ -705,7 +701,7 @@ fn a_cell_past_a_chunk_is_refused_by_name() {
     };
     let error = register_channel(Some(&roles), &mut engine, &plan, None, |engine, plan| {
         Ok(
-            crate::engine::verbs::serve(engine, ::engine::Engine::channels, "register_channel")?
+            super::calls::serve(engine, ::engine::Engine::channels, "register_channel")?
                 .open(plan)?,
         )
     })

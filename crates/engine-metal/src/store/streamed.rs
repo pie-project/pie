@@ -54,10 +54,10 @@
 //! is in that set already). A device without that set (not Metal 4) states
 //! no weight shape.
 
-use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightShape};
 use crate::kernels_metal::Tensor;
 use crate::kernels_metal::gather::RowTable;
 use crate::kernels_metal::linear::moe::ExpertTable;
+use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightShape};
 
 /// The address table a streamed weight is read through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

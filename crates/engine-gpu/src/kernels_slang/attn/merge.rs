@@ -4,7 +4,9 @@
 use dtype::Dtype;
 
 use super::{pairs, row_heads};
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, head_grid, refuse, stated};
+use crate::kernels_slang::encode::{
+    Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, head_grid, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 

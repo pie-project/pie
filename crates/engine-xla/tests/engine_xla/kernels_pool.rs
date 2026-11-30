@@ -30,10 +30,11 @@ fn cell(req: usize, pos: usize) -> usize {
 }
 
 /// Compressor kv pages at `3p + 1` of the plane, garbage between.
-const KV_MAP: engine_xla::lower::stablehlo::tensor::PageMap = engine_xla::lower::stablehlo::tensor::PageMap {
-    stride: 3,
-    offset: 1,
-};
+const KV_MAP: engine_xla::lower::stablehlo::tensor::PageMap =
+    engine_xla::lower::stablehlo::tensor::PageMap {
+        stride: 3,
+        offset: 1,
+    };
 
 /// The plane pages a `map` lays the pool's 5 pages over, one more as a sink.
 fn laid_pages(map: engine_xla::lower::stablehlo::tensor::PageMap) -> usize {
@@ -55,7 +56,11 @@ fn lay(plane: &[f32], w: usize, map: engine_xla::lower::stablehlo::tensor::PageM
 }
 
 /// A laid plane read back as its 5 pages, and whether the garbage stood.
-fn unlay(laid: &[f32], w: usize, map: engine_xla::lower::stablehlo::tensor::PageMap) -> (Vec<f32>, bool) {
+fn unlay(
+    laid: &[f32],
+    w: usize,
+    map: engine_xla::lower::stablehlo::tensor::PageMap,
+) -> (Vec<f32>, bool) {
     let mut out = vec![0.0f32; 5 * PS * w];
     let mut held = vec![false; laid_pages(map)];
     for p in 0..5 {
@@ -72,10 +77,11 @@ fn unlay(laid: &[f32], w: usize, map: engine_xla::lower::stablehlo::tensor::Page
 }
 
 /// Compressor score pages at `2p + 3`.
-const SCORE_MAP: engine_xla::lower::stablehlo::tensor::PageMap = engine_xla::lower::stablehlo::tensor::PageMap {
-    stride: 2,
-    offset: 3,
-};
+const SCORE_MAP: engine_xla::lower::stablehlo::tensor::PageMap =
+    engine_xla::lower::stablehlo::tensor::PageMap {
+        stride: 2,
+        offset: 3,
+    };
 
 /// The compressor's kv and score planes laid by maps of their own: each
 /// plane filed one at a time (`state_write_plane`) lands what the

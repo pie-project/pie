@@ -954,7 +954,9 @@ pub fn lower_through(
                     routed: &mut routed,
                     appended: &mut appended,
                 };
-                let lowered = match crate::kernels_cerebras::kernel::by_op(op.name()).and_then(|k| k.unit()) {
+                let lowered = match crate::kernels_cerebras::kernel::by_op(op.name())
+                    .and_then(|k| k.unit())
+                {
                     Some(k) => k.lower(&mut cx, at)?,
                     None => false,
                 };

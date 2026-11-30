@@ -159,10 +159,7 @@ pub fn enforce_zero_cliff(
         let is_boundary = consumers[out.0 as usize]
             .iter()
             .any(|&c| !weight_only_node[c])
-            || trace
-                .outputs
-                .iter()
-                .any(|o| o.values().any(|v| v == out));
+            || trace.outputs.iter().any(|o| o.values().any(|v| v == out));
         if !is_boundary {
             continue;
         }
@@ -229,7 +226,10 @@ fn estimate_tensor_bytes(ty: &Ty) -> u64 {
                 .product();
             let bpe = match dtype {
                 poem_ir::Dtype::F32 | poem_ir::Dtype::I32 | poem_ir::Dtype::U32 => 4u64,
-                poem_ir::Dtype::F16 | poem_ir::Dtype::Bf16 | poem_ir::Dtype::I16 | poem_ir::Dtype::U16 => 2u64,
+                poem_ir::Dtype::F16
+                | poem_ir::Dtype::Bf16
+                | poem_ir::Dtype::I16
+                | poem_ir::Dtype::U16 => 2u64,
                 poem_ir::Dtype::I64 | poem_ir::Dtype::U64 => 8u64,
                 _ => 1u64,
             };
@@ -356,7 +356,7 @@ mod tests {
     use super::*;
     use poem_ir::{
         Cover, CoverHint, Def, Dim, Dtype, Elemwise, Gather, Guard, Node, Operation, Param,
-        ParamLayout, ParamSource, Platform, Realization, Shard, Trace, Ty, ValueDecl, ValueId,
+        ParamLayout, ParamSource, Platform, Realization, Split, Trace, Ty, ValueDecl, ValueId,
     };
 
     fn weight_unpack_trace(with_cover: bool, feed_embed: bool) -> Trace {
@@ -464,7 +464,7 @@ mod tests {
                 name: "layers.0.q".into(),
                 shape: vec![1024, 128],
                 dtype: Dtype::U8,
-                shard: Shard::Replicated,
+                shard: Split::Replicated,
                 source: ParamSource::Checkpoint,
                 layout: ParamLayout::default(),
                 placement: poem_ir::ParamPlacement::default(),

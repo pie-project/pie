@@ -1,0 +1,23 @@
+# Metal Gather Kernel Manifest (`kernels/metal/gather/gather.poem`).
+# Registers `embed_vocab_shard` in `gather/embed.metal` through PoemConfigure
+# so `engine-metal` resolves it from the compiled Metal catalog (and hashes
+# `embed.metal` into Metal's kernel consensus digest).
+
+def _metal_embed_vocab_shard_bf16(call, dev):
+    w = max(call.cols("x"), 1)
+    return launch(
+        source = "embed.metal",
+        entry = "embed_vocab_shard_bfloat16",
+        grid = [w, max(call.bucket_rows, 1), 1],
+        block = [256, 1, 1],
+        args = [IN("ids"), IN("x", offset = False), OUT("y"), w],
+    )
+
+kernel(
+    "gather.embed_vocab_shard",
+    target = "metal",
+    stage = "pre",
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_embed_vocab_shard_bf16),
+    ],
+)

@@ -1,10 +1,10 @@
-//! A cluster probe of pie's PLEX extension (`pie:plex-ext/share-groups`):
+//! A cluster probe of pie's PLEX extension (`pie:policy/share-groups`):
 //! grants the group `team` to the tenants `acme` and `beta`, and the
 //! default (every other group) to `acme` alone, on every call. Unloaded, its
 //! rows are withdrawn and no group crosses tenants.
 
-use plex::ext::share_groups;
-use plex::prelude::*;
+use policy::ext::share_groups;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct Share;
@@ -18,4 +18,4 @@ impl Policy for Share {
     }
 }
 
-plex::export!(Share);
+policy::export!(Share);

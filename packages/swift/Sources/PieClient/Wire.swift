@@ -1,6 +1,6 @@
 import Foundation
 
-/// crates/client-api's frames, as far as this client speaks them.
+/// crates/client's frames, as far as this client speaks them.
 enum ClientFrame {
     case ping
     case launch(inferlet: String, input: String, captureOutputs: Bool, handles: [String: UInt64], returns: [String: UInt64])
@@ -42,7 +42,7 @@ enum ClientFrame {
     }
 }
 
-/// crates/client-api's `HandleOp`.
+/// crates/client's `HandleOp`.
 enum HandleOp: Sendable {
     case new(name: UInt64, kind: Kind)
     case fork(name: UInt64, from: UInt64)

@@ -352,7 +352,11 @@ pub fn eval(region: &Region, args: &[Arg]) -> Result<Vec<Vec<f32>>, InterpError>
                             .mul_add(at(&vals, b, e).f(), at(&vals, c, e).f()),
                     ),
                     Op::Column => V::U(u32::try_from(e).unwrap_or(u32::MAX)),
-                    Op::Peer(src, idx) | Op::CodebookLut { table: src, index: idx } => {
+                    Op::Peer(src, idx)
+                    | Op::CodebookLut {
+                        table: src,
+                        index: idx,
+                    } => {
                         let c = at(&vals, idx, e).u() as usize;
                         at(&vals, src, if c < width { c } else { 0 })
                     }

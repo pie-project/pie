@@ -32,11 +32,11 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::{
     Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, Guard, Linear, Operands,
-    Operation, ParamSource, RegionRead, RouteScore, RuntimeInput, Shard, Ssm, Trace, Turn, Ty,
+    Operation, ParamSource, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty,
     ValueId,
 };
 
-pub use crate::exchange::{Exchange, Post};
+pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
 pub use stream::{Captured, StreamLane, StreamStep};
 
 mod stream;
@@ -90,6 +90,7 @@ struct Lane {
 
 /// A layer's placement: the dispatch's table (`stride` i32 an expert) and
 /// the experts each rank's slots hold.
+#[derive(Clone)]
 struct Placed {
     table: Vec<i32>,
     stride: usize,
@@ -152,6 +153,7 @@ pub struct Group {
 pub struct Forward {
     trace: Trace,
     group: Option<Group>,
+    mesh: Option<MeshComm>,
     weights: Vec<Option<Held>>,
     lanes: Vec<Lane>,
     placed: std::collections::BTreeMap<u32, Placed>,
@@ -161,6 +163,9 @@ pub struct Forward {
     /// ([`Forward::at_context`]): what a score capture's row is a mass a
     /// key, or a page, of.
     context: Option<(u32, u32)>,
+    /// Values consumed directly by `Collective::AllReduce`: keep full f32
+    /// partial sums until after reduction so TP=N matches TP=1 bf16 rounding.
+    pre_allreduce: Vec<bool>,
 }
 
 fn bf16(x: f32) -> f32 {
@@ -198,8 +203,15 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum::<f64>()
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    dot_f64(a, b) as f32
 }
 
 /// A value's elements a row: its shape past the first axis.
@@ -216,6 +228,237 @@ fn width(ty: &Ty) -> usize {
 }
 
 impl Forward {
+    /// Resets per-sequence KV/recurrent state in place while retaining shared weights.
+    pub fn reset_state(&mut self) {
+        for lane in &mut self.lanes {
+            *lane = Lane::default();
+        }
+    }
+
+    /// Creates a new `Forward` slot sharing the exact same immutable `Arc` weights
+    /// with fresh empty KV/recurrent state (zero weight re-allocation).
+    #[must_use]
+    pub fn fork_empty_state(&self) -> Self {
+        let lanes = (0..self.trace.caches.len())
+            .map(|_| Lane::default())
+            .collect();
+        Self {
+            trace: self.trace.clone(),
+            group: self.group.as_ref().map(|g| Group {
+                rank: g.rank,
+                exchange: Arc::clone(&g.exchange),
+            }),
+            mesh: self.mesh.clone(),
+            weights: self.weights.clone(),
+            lanes,
+            placed: self.placed.clone(),
+            context: self.context,
+            pre_allreduce: self.pre_allreduce.clone(),
+            regions: self.regions.clone(),
+        }
+    }
+
+    /// Returns the number of contiguous cached token positions held in the first KV cache.
+    #[must_use]
+    pub fn kv_len(&self) -> usize {
+        self.lanes
+            .iter()
+            .find(|l| !l.k.is_empty())
+            .map_or(0, |l| l.k.len())
+    }
+
+    /// Exports one logical KV (+ hybrid recurrent) page at `page_idx` (`page_idx * page_size ..`)
+    /// in the canonical [`state::ShardLayout`] byte format used by `Shard -> Pool -> Shard`
+    /// resharding (`PageAxisOrder::Nhd`/`Hnd`, dense f32 or bf16, plus recurrent `hist`).
+    #[must_use]
+    pub fn export_kv_page(
+        &self,
+        page_idx: usize,
+        page_size: u32,
+        layout: &state::ShardLayout,
+    ) -> Vec<u8> {
+        let mut sorted = layout.layers.clone();
+        sorted.sort_by_key(|l| l.layer);
+        let page_tokens = page_size as usize;
+        let base_pos = page_idx * page_tokens;
+        let mut out = Vec::new();
+        for layer in &sorted {
+            let Some(lane) = self.lanes.get(layer.layer as usize) else {
+                continue;
+            };
+            let dtype_bits = match layer.encoding {
+                state::ElementEncoding::Dense { dtype_bits } => dtype_bits,
+                state::ElementEncoding::BlockScaled(_) => 16,
+            };
+            let push_val = |dst: &mut Vec<u8>, val: f32| match dtype_bits {
+                32 => dst.extend_from_slice(&val.to_le_bytes()),
+                _ => {
+                    let b = (bf16(val).to_bits() >> 16) as u16;
+                    dst.extend_from_slice(&b.to_le_bytes());
+                }
+            };
+            match layer.kind {
+                state::LayerKind::Recurrent { state_bytes } => {
+                    let elem_bytes = (dtype_bits / 8).max(1) as usize;
+                    let want_elems = (state_bytes as usize) / elem_bytes;
+                    let start_len = out.len();
+                    for i in 0..want_elems {
+                        let v = lane.hist.get(i).copied().unwrap_or(0.0);
+                        push_val(&mut out, v);
+                    }
+                    let written = out.len() - start_len;
+                    if written < state_bytes as usize {
+                        out.resize(start_len + state_bytes as usize, 0);
+                    }
+                }
+                state::LayerKind::FullKv
+                | state::LayerKind::WindowedKv { .. }
+                | state::LayerKind::Latent { .. } => {
+                    let planes = layer.planes as usize;
+                    let heads = layer.heads.local_heads() as usize;
+                    let hd = layer.head_dim as usize;
+                    for plane in 0..planes {
+                        let src_plane = if plane == 0 { &lane.k } else { &lane.v };
+                        match layer.axis_order {
+                            state::PageAxisOrder::Nhd => {
+                                for tok in 0..page_tokens {
+                                    let row =
+                                        src_plane.get(base_pos + tok).and_then(Option::as_deref);
+                                    for h in 0..heads {
+                                        for d in 0..hd {
+                                            let idx = h * hd + d;
+                                            let v = row
+                                                .and_then(|r| r.get(idx))
+                                                .copied()
+                                                .unwrap_or(0.0);
+                                            push_val(&mut out, v);
+                                        }
+                                    }
+                                }
+                            }
+                            state::PageAxisOrder::Hnd => {
+                                for h in 0..heads {
+                                    for tok in 0..page_tokens {
+                                        let row = src_plane
+                                            .get(base_pos + tok)
+                                            .and_then(Option::as_deref);
+                                        for d in 0..hd {
+                                            let idx = h * hd + d;
+                                            let v = row
+                                                .and_then(|r| r.get(idx))
+                                                .copied()
+                                                .unwrap_or(0.0);
+                                            push_val(&mut out, v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Imports one canonical [`state::ShardLayout`] KV (+ hybrid recurrent) page into
+    /// `self.lanes` at token positions `page_idx * page_size .. (page_idx + 1) * page_size`.
+    pub fn import_kv_page(
+        &mut self,
+        page_idx: usize,
+        page_size: u32,
+        layout: &state::ShardLayout,
+        bytes: &[u8],
+    ) {
+        let mut sorted = layout.layers.clone();
+        sorted.sort_by_key(|l| l.layer);
+        let page_tokens = page_size as usize;
+        let base_pos = page_idx * page_tokens;
+        let mut cursor = 0usize;
+        for layer in &sorted {
+            let Some(lane) = self.lanes.get_mut(layer.layer as usize) else {
+                continue;
+            };
+            let dtype_bits = match layer.encoding {
+                state::ElementEncoding::Dense { dtype_bits } => dtype_bits,
+                state::ElementEncoding::BlockScaled(_) => 16,
+            };
+            let elem_bytes = (dtype_bits / 8).max(1) as usize;
+            let read_val = |cur: &mut usize| -> f32 {
+                if *cur + elem_bytes > bytes.len() {
+                    return 0.0;
+                }
+                let slice = &bytes[*cur..*cur + elem_bytes];
+                *cur += elem_bytes;
+                match dtype_bits {
+                    32 => f32::from_le_bytes(slice.try_into().unwrap_or([0; 4])),
+                    _ => {
+                        let bits = u16::from_le_bytes(slice.try_into().unwrap_or([0; 2]));
+                        f32::from_bits(u32::from(bits) << 16)
+                    }
+                }
+            };
+            match layer.kind {
+                state::LayerKind::Recurrent { state_bytes } => {
+                    let want_elems = (state_bytes as usize) / elem_bytes;
+                    let start = cursor;
+                    lane.hist.clear();
+                    lane.hist.reserve(want_elems);
+                    for _ in 0..want_elems {
+                        lane.hist.push(read_val(&mut cursor));
+                    }
+                    cursor = start + state_bytes as usize;
+                }
+                state::LayerKind::FullKv
+                | state::LayerKind::WindowedKv { .. }
+                | state::LayerKind::Latent { .. } => {
+                    let planes = layer.planes as usize;
+                    let heads = layer.heads.local_heads() as usize;
+                    let hd = layer.head_dim as usize;
+                    let row_width = heads * hd;
+                    let end_pos = base_pos + page_tokens;
+                    if lane.k.len() < end_pos {
+                        lane.k.resize(end_pos, None);
+                    }
+                    if planes > 1 && lane.v.len() < end_pos {
+                        lane.v.resize(end_pos, None);
+                    }
+                    for plane in 0..planes {
+                        let dst_plane = if plane == 0 { &mut lane.k } else { &mut lane.v };
+                        for tok in 0..page_tokens {
+                            let slot = &mut dst_plane[base_pos + tok];
+                            if slot.as_ref().is_none_or(|v| v.len() != row_width) {
+                                *slot = Some(vec![0.0f32; row_width]);
+                            }
+                        }
+                        match layer.axis_order {
+                            state::PageAxisOrder::Nhd => {
+                                for tok in 0..page_tokens {
+                                    let row = dst_plane[base_pos + tok].as_mut().unwrap();
+                                    for h in 0..heads {
+                                        for d in 0..hd {
+                                            row[h * hd + d] = read_val(&mut cursor);
+                                        }
+                                    }
+                                }
+                            }
+                            state::PageAxisOrder::Hnd => {
+                                for h in 0..heads {
+                                    for tok in 0..page_tokens {
+                                        let row = dst_plane[base_pos + tok].as_mut().unwrap();
+                                        for d in 0..hd {
+                                            row[h * hd + d] = read_val(&mut cursor);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// `trace` as rank `group.rank` runs it, or alone without a group.
     /// `plane(name, elements)` is a checkpoint plane's values, whole: a
     /// rank keeps the experts its slots hold of a bank the group spreads.
@@ -227,6 +470,41 @@ impl Forward {
     ) -> Result<Forward, String> {
         let world = group.as_ref().map_or(1, |g| g.exchange.world());
         let rank = group.as_ref().map_or(0, |g| g.rank);
+        Self::build(trace, group, None, rank, world, rank, world, plane)
+    }
+
+    /// `trace` as one rank inside a `PP x TP x EP` [`MeshComm`] grid, supporting
+    /// simultaneous TP (`CommId(0)`), EP (`CommId(1)`), and PP P2P (`CommId(100+s)`).
+    pub fn with_mesh(
+        trace: Trace,
+        mesh: MeshComm,
+        plane: &dyn Fn(&str, usize) -> Vec<f32>,
+    ) -> Result<Forward, String> {
+        let (tp_rank, tp_world, ep_rank, ep_world) =
+            (mesh.tp_rank, mesh.tp_world, mesh.ep_rank, mesh.ep_world);
+        Self::build(
+            trace,
+            None,
+            Some(mesh),
+            tp_rank,
+            tp_world,
+            ep_rank,
+            ep_world,
+            plane,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        trace: Trace,
+        group: Option<Group>,
+        mesh: Option<MeshComm>,
+        tp_rank: usize,
+        tp_world: usize,
+        ep_rank: usize,
+        ep_world: usize,
+        plane: &dyn Fn(&str, usize) -> Vec<f32>,
+    ) -> Result<Forward, String> {
         let mut placed = std::collections::BTreeMap::new();
         for node in &trace.nodes {
             if let Operation::Collective(Collective::Dispatch {
@@ -237,8 +515,10 @@ impl Forward {
                 ..
             }) = node.op
             {
-                if ep as usize != world {
-                    return Err(format!("a dispatch over {ep} ranks in a group of {world}"));
+                if ep as usize != ep_world {
+                    return Err(format!(
+                        "a dispatch over {ep} ranks in a group of {ep_world}"
+                    ));
                 }
                 placed
                     .entry(layer)
@@ -256,13 +536,13 @@ impl Forward {
             let v = match (param.source, param.experts) {
                 (ParamSource::Registered, _) => vec![0.0; rows * each],
                 (ParamSource::Checkpoint, None) => match &param.shard {
-                    Shard::Cut {
+                    Split::Cut {
                         axis,
                         segments,
                         heads,
-                    } if world > 1 => {
+                    } if tp_world > 1 => {
                         let parts = (0..segments.len())
-                            .map(|i| Shard::parts(heads.get(i).copied(), world as u64))
+                            .map(|i| Split::parts(heads.get(i).copied(), tp_world as u64))
                             .collect::<Result<Vec<_>, _>>()
                             .map_err(|why| format!("`{}`: {why}", param.name))?;
                         let cut = Cut {
@@ -271,20 +551,44 @@ impl Forward {
                             segments,
                             parts: &parts,
                         };
-                        cut.share(&plane(&param.name, cut.whole()), rank, world)
+                        cut.share(&plane(&param.name, cut.whole()), tp_rank, tp_world)
                     }
                     _ => plane(&param.name, rows * each),
                 },
                 (ParamSource::Checkpoint, Some(cut)) => {
-                    let whole = plane(&param.name, cut.experts as usize * each);
+                    // Support BOTH EP-only and simultaneous EP + TP on expert banks!
+                    let expert_slice_vals: Vec<f32> = match &param.shard {
+                        Split::Cut {
+                            axis,
+                            segments,
+                            heads,
+                        } if tp_world > 1 => {
+                            let parts = (0..segments.len())
+                                .map(|i| Split::parts(heads.get(i).copied(), tp_world as u64))
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|why| format!("`{}`: {why}", param.name))?;
+                            // Whole bank has `cut.experts` on axis 0 and full TP width on `*axis`.
+                            let mut whole_bank_shape = param.shape.clone();
+                            whole_bank_shape[0] = u64::from(cut.experts);
+                            let tp_cut = Cut {
+                                shape: &whole_bank_shape,
+                                axis: *axis as usize,
+                                segments,
+                                parts: &parts,
+                            };
+                            let whole = plane(&param.name, tp_cut.whole());
+                            tp_cut.share(&whole, tp_rank, tp_world)
+                        }
+                        _ => plane(&param.name, cut.experts as usize * each),
+                    };
                     let held = &placed
                         .get(&cut.layer)
                         .ok_or_else(|| format!("`{}`: no dispatch places its layer", param.name))?
                         .held;
                     (0..cut.slots as usize)
                         .flat_map(|s| {
-                            let e = held[rank * cut.slots as usize + s] as usize;
-                            whole[e * each..(e + 1) * each].iter().copied()
+                            let e = held[ep_rank * cut.slots as usize + s] as usize;
+                            expert_slice_vals[e * each..(e + 1) * each].iter().copied()
                         })
                         .collect()
                 }
@@ -302,15 +606,59 @@ impl Forward {
                 v: std::sync::Arc::new(laid(param.layout, v.into_iter().map(bf16).collect())),
             });
         }
+        let mut pre_allreduce = vec![false; trace.values.len()];
+        for node in &trace.nodes {
+            if let Operation::Collective(Collective::AllReduce { buf, .. }) = node.op
+                && let Some(slot) = pre_allreduce.get_mut(buf.0 as usize)
+            {
+                *slot = true;
+            }
+        }
+        // Propagate backwards across passthrough nodes (`LoraCorrect`, `Merge`)
+        // so the matmul feeding an AllReduce keeps full f32 partial sums until
+        // after the reduction.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for node in &trace.nodes {
+                if let Operation::Linear(Linear::LoraCorrect { y, y_out, .. }) = node.op
+                    && pre_allreduce
+                        .get(y_out.0 as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    && let Some(slot) = pre_allreduce.get_mut(y.0 as usize)
+                    && !*slot
+                {
+                    *slot = true;
+                    changed = true;
+                }
+            }
+            for (id, decl) in trace.values.iter().enumerate() {
+                if pre_allreduce[id]
+                    && let Def::Merge(arms) = &decl.def
+                {
+                    for &(arm, _) in arms {
+                        if let Some(slot) = pre_allreduce.get_mut(arm.0 as usize)
+                            && !*slot
+                        {
+                            *slot = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
         let lanes = (0..trace.caches.len()).map(|_| Lane::default()).collect();
         Ok(Forward {
             trace,
             group,
+            mesh,
             weights,
             lanes,
             placed,
             regions: std::collections::BTreeMap::new(),
             context: None,
+            pre_allreduce,
         })
     }
 
@@ -338,16 +686,19 @@ impl Forward {
     /// ([`Forward::stream_values`]). A node that reads a weight errs.
     #[must_use]
     pub fn host(trace: Trace) -> Forward {
+        let pre_allreduce = vec![false; trace.values.len()];
         let weights = vec![None; trace.values.len()];
         let lanes = (0..trace.caches.len()).map(|_| Lane::default()).collect();
         Forward {
             trace,
             group: None,
+            mesh: None,
             weights,
             lanes,
             placed: std::collections::BTreeMap::new(),
             regions: std::collections::BTreeMap::new(),
             context: None,
+            pre_allreduce,
         }
     }
 
@@ -412,9 +763,12 @@ impl Forward {
             positions: &positions,
             lanes: &mut self.lanes,
             group: self.group.as_ref(),
+            mesh: self.mesh.as_ref(),
             placed: &self.placed,
             regions: &self.regions,
             context: self.context,
+            pre_allreduce: &self.pre_allreduce,
+            f64_partials: std::collections::HashMap::new(),
             rows: None,
         };
         let mut aliases = Vec::new();
@@ -423,15 +777,11 @@ impl Forward {
             // Check for a top-level SynthRegion Cover starting at `at`.
             if let Some(cover) = self.trace.covers.iter().find(|c| {
                 c.span.start as usize == at
-                    && !self
-                        .trace
-                        .covers
-                        .iter()
-                        .any(|outer| {
-                            outer.span != c.span
-                                && outer.span.start <= c.span.start
-                                && c.span.end <= outer.span.end
-                        })
+                    && !self.trace.covers.iter().any(|outer| {
+                        outer.span != c.span
+                            && outer.span.start <= c.span.start
+                            && c.span.end <= outer.span.end
+                    })
             }) && let Some(cand) = cover
                 .candidates
                 .iter()
@@ -444,7 +794,9 @@ impl Forward {
                     .as_ref()
                     .map_or((&[][..], 0u32), |s| (s.reads.as_slice(), s.width));
                 run.fused_region(&cover.ins, reads, width, key, &cover.outs)
-                    .map_err(|why| format!("cover {}..{}: {why}", cover.span.start, cover.span.end))?;
+                    .map_err(|why| {
+                        format!("cover {}..{}: {why}", cover.span.start, cover.span.end)
+                    })?;
                 at = cover.span.end as usize;
                 continue;
             }
@@ -457,6 +809,11 @@ impl Forward {
                 for &(out, into) in &aliases {
                     let kept = run.held(into).ok().cloned();
                     run.vals[out.0 as usize] = kept;
+                    if let Ok(resolved) = run.resolve(into)
+                        && let Some(p) = run.f64_partials.get(&resolved).cloned()
+                    {
+                        run.f64_partials.insert(out, p);
+                    }
                 }
                 at += 1;
                 continue;
@@ -530,14 +887,6 @@ pub enum Values {
     I32(Vec<i32>),
 }
 
-/// The width of the rows every rank posted, `rows` of them.
-fn held_width(all: &[Arc<Post>], rows: usize) -> Result<usize, String> {
-    match all.first().map(|p| &**p) {
-        Some(Post::Floats { v, .. }) => Ok(v.len().checked_div(rows).unwrap_or(0)),
-        _ => Err("no rank posted rows".into()),
-    }
-}
-
 struct Run<'a> {
     trace: &'a Trace,
     vals: Vec<Option<Held>>,
@@ -545,9 +894,12 @@ struct Run<'a> {
     positions: &'a [i32],
     lanes: &'a mut Vec<Lane>,
     group: Option<&'a Group>,
+    mesh: Option<&'a MeshComm>,
     placed: &'a std::collections::BTreeMap<u32, Placed>,
     regions: &'a std::collections::BTreeMap<u64, poem_loop::Region>,
     context: Option<(u32, u32)>,
+    pre_allreduce: &'a [bool],
+    f64_partials: std::collections::HashMap<ValueId, Vec<f64>>,
     /// A stream step's lanes ([`Forward::stream`]): each row's lane, the merges made ahead.
     rows: Option<&'a stream::RowLanes>,
 }
@@ -613,10 +965,15 @@ impl Run<'_> {
                 v.len()
             ));
         }
+        let keep_f32 = self
+            .pre_allreduce
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false);
         let v = match ty {
             Ty::Tensor {
                 dtype: Dtype::Bf16, ..
-            } => v.into_iter().map(bf16).collect(),
+            } if !keep_f32 => v.into_iter().map(bf16).collect(),
             _ => v,
         };
         self.vals[id.0 as usize] = Some(Held::Floats {
@@ -739,7 +1096,8 @@ impl Run<'_> {
                                     rows: hr,
                                     width: hw,
                                     v: iv,
-                                } => {
+                                } =>
+                                {
                                     #[allow(clippy::cast_precision_loss)]
                                     if *hr == 1 && *hw == 1 {
                                         iv[0] as f32
@@ -1150,7 +1508,11 @@ impl Run<'_> {
                 let a = self.floats(*x)?;
                 let (off, w) = (*offset as usize, *width as usize);
                 if off + w > a.width {
-                    return Err(format!("gather.slice {off}..{} exceeds width {}", off + w, a.width));
+                    return Err(format!(
+                        "gather.slice {off}..{} exceeds width {}",
+                        off + w,
+                        a.width
+                    ));
                 }
                 let mut out = Vec::with_capacity(a.rows * w);
                 for t in 0..a.rows {
@@ -1166,8 +1528,12 @@ impl Run<'_> {
                 for i in (0..rank.saturating_sub(1)).rev() {
                     in_strides[i] = in_strides[i + 1] * dims[i + 1] as usize;
                 }
-                let out_dims: Vec<usize> = perm.iter().map(|&p| dims[usize::from(p)] as usize).collect();
-                let out_strides: Vec<usize> = perm.iter().map(|&p| in_strides[usize::from(p)]).collect();
+                let out_dims: Vec<usize> = perm
+                    .iter()
+                    .map(|&p| dims[usize::from(p)] as usize)
+                    .collect();
+                let out_strides: Vec<usize> =
+                    perm.iter().map(|&p| in_strides[usize::from(p)]).collect();
                 let width = a.width;
                 let mut out = Vec::with_capacity(a.rows * width);
                 for t in 0..a.rows {
@@ -1213,7 +1579,11 @@ impl Run<'_> {
                 // A table of fewer rows than the vocabulary is this rank's
                 // band of it, the bands in rank order: a token another band
                 // holds looks up zeros, the ranks' rows summed after.
-                let rank = self.group.as_ref().map_or(0, |g| g.rank);
+                let rank = self
+                    .mesh
+                    .map(|m| m.tp_rank)
+                    .or_else(|| self.group.map(|g| g.rank))
+                    .unwrap_or(0);
                 let (ids, table) = (self.ints(ids)?, self.floats(table)?);
                 let first = if table.rows < vocab as usize {
                     rank * table.rows
@@ -1304,12 +1674,31 @@ impl Run<'_> {
                 if a.width != w.width {
                     return Err(format!("a product of {} by {}", a.width, w.width));
                 }
-                let mut out = Vec::with_capacity(a.rows * w.rows);
-                for t in 0..a.rows {
-                    out.extend((0..w.rows).map(|o| dot(a.row(t), w.row(o))));
-                }
+                let keep_f64 = self
+                    .pre_allreduce
+                    .get(y.0 as usize)
+                    .copied()
+                    .unwrap_or(false);
                 let rows = a.rows;
-                self.put(y, rows, out)
+                if keep_f64 {
+                    let mut out64 = Vec::with_capacity(rows * w.rows);
+                    let mut out32 = Vec::with_capacity(rows * w.rows);
+                    for t in 0..rows {
+                        for o in 0..w.rows {
+                            let s = dot_f64(a.row(t), w.row(o));
+                            out64.push(s);
+                            out32.push(s as f32);
+                        }
+                    }
+                    self.f64_partials.insert(y, out64);
+                    self.put(y, rows, out32)
+                } else {
+                    let mut out = Vec::with_capacity(rows * w.rows);
+                    for t in 0..rows {
+                        out.extend((0..w.rows).map(|o| dot(a.row(t), w.row(o))));
+                    }
+                    self.put(y, rows, out)
+                }
             }
             Linear::BatchedMatmul {
                 act,
@@ -1356,6 +1745,10 @@ impl Run<'_> {
             } => {
                 if self.ints(routes)?.v.iter().any(|&r| r >= 0) {
                     return Err("an adapter's correction, which this forward does not run".into());
+                }
+                let resolved = self.resolve(y)?;
+                if let Some(p) = self.f64_partials.get(&resolved).cloned() {
+                    self.f64_partials.insert(y_out, p);
                 }
                 let ys = self.floats(y)?;
                 let (rows, v) = (ys.rows, ys.v.to_vec());
@@ -1522,38 +1915,111 @@ impl Run<'_> {
         }
     }
 
+    fn collective_endpoint(
+        &self,
+        comm: poem_ir::CommId,
+    ) -> Result<(usize, &Arc<Exchange>), String> {
+        if let Some(mesh) = self.mesh
+            && let Some(ep) = mesh.collective(comm)
+        {
+            return Ok(ep);
+        }
+        if let Some(group) = self.group {
+            return Ok((group.rank, &group.exchange));
+        }
+        Err(format!(
+            "a collective on {comm:?} with no bound group or mesh communicator"
+        ))
+    }
+
     fn collective(&mut self, op: &Collective) -> Result<(), String> {
-        let group = self.group.ok_or("a collective on a forward in no group")?;
         match *op {
+            // Point-to-point pipeline send across stages.
+            Collective::Send { x, comm, tag, .. } => {
+                let mesh = self
+                    .mesh
+                    .ok_or_else(|| format!("Collective::Send on {comm:?} has no bound mesh"))?;
+                let payload = match self.held(x)? {
+                    Held::Floats { rows, width, v } => P2pPayload::Floats {
+                        rows: *rows,
+                        width: *width,
+                        v: v.as_ref().clone(),
+                    },
+                    Held::Ints { rows, width, v } => P2pPayload::Ints {
+                        rows: *rows,
+                        width: *width,
+                        v: v.clone(),
+                    },
+                    Held::Opaque => {
+                        return Err(format!("Collective::Send cannot send opaque value {}", x.0));
+                    }
+                };
+                mesh.send_p2p(comm, tag, payload)
+            }
+            // Point-to-point pipeline receive from upstream stage.
+            Collective::Recv { comm, tag, y, .. } => {
+                let mesh = self
+                    .mesh
+                    .ok_or_else(|| format!("Collective::Recv on {comm:?} has no bound mesh"))?;
+                match mesh.recv_p2p(comm, tag)? {
+                    P2pPayload::Floats { rows, width: _, v } => self.put(y, rows, v),
+                    P2pPayload::Ints { rows, width, v } => {
+                        self.put_ints(y, rows, width, v);
+                        Ok(())
+                    }
+                }
+            }
             // A sum's terms added in rank order, so every rank lands the
             // same bits.
-            Collective::AllReduce { buf, buf_out } => {
+            Collective::AllReduce { buf, buf_out, comm } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some((_, client)) = self.mesh.and_then(|m| m.remote_collective(comm)) {
+                    use comm::{CollectiveBackend, ReduceOp};
+                    let held = self.floats(buf)?;
+                    let rows = held.rows;
+                    let mut data = held.v.to_vec();
+                    client
+                        .lock()
+                        .map_err(|_| "remote collective mutex poisoned".to_string())?
+                        .all_reduce_f32(comm, ReduceOp::Sum, &mut data)
+                        .map_err(|e| format!("remote AllReduce on {comm:?}: {e}"))?;
+                    return self.put(buf_out, rows, data);
+                }
+                let (rank, exchange) = self.collective_endpoint(comm)?;
+                let resolved = self.resolve(buf)?;
                 let held = self.floats(buf)?;
-                let (rows, mine) = (held.rows, held.v.to_vec());
-                let all = group
-                    .exchange
-                    .all(group.rank, Post::Floats { rows, v: mine });
-                let mut sum = vec![0.0f32; rows * held_width(&all, rows)?];
+                let rows = held.rows;
+                let mine64 = self
+                    .f64_partials
+                    .get(&resolved)
+                    .cloned()
+                    .unwrap_or_else(|| held.v.iter().map(|&x| f64::from(x)).collect());
+                let all = exchange.all(rank, Post::Floats64 { rows, v: mine64 });
+                let len = match &*all[0] {
+                    Post::Floats64 { v, .. } => v.len(),
+                    _ => return Err("a peer posted no f64 rows to AllReduce".into()),
+                };
+                let mut sum = vec![0.0f64; len];
                 for post in &all {
-                    let Post::Floats { v, .. } = &**post else {
+                    let Post::Floats64 { v, .. } = &**post else {
                         return Err("a peer posted no rows to a sum".into());
                     };
                     if v.len() != sum.len() {
                         return Err("the ranks' terms differ in size".into());
                     }
-                    for (s, v) in sum.iter_mut().zip(v) {
+                    for (s, &v) in sum.iter_mut().zip(v) {
                         *s += v;
                     }
                 }
-                self.put(buf_out, rows, sum)
+                let reduced: Vec<f32> = sum.into_iter().map(|s| s as f32).collect();
+                self.put(buf_out, rows, reduced)
             }
             // Each row the ranks' shares of it side by side, in rank order.
-            Collective::AllGather { x, y } => {
+            Collective::AllGather { x, y, comm } => {
+                let (rank, exchange) = self.collective_endpoint(comm)?;
                 let held = self.floats(x)?;
                 let (rows, width, mine) = (held.rows, held.width, held.v.to_vec());
-                let all = group
-                    .exchange
-                    .all(group.rank, Post::Floats { rows, v: mine });
+                let all = exchange.all(rank, Post::Floats { rows, v: mine });
                 let mut out = Vec::with_capacity(rows * width * all.len());
                 for t in 0..rows {
                     for post in &all {
@@ -1572,6 +2038,7 @@ impl Run<'_> {
                 top_k,
                 layer,
                 slots,
+                comm,
                 rows,
                 local,
                 row_weights,
@@ -1579,6 +2046,7 @@ impl Run<'_> {
                 counts,
                 ..
             } => {
+                let (rank, exchange) = self.collective_endpoint(comm)?;
                 let xs = self.floats(x)?;
                 let r = self.ints(routes)?;
                 let w = self.opt_floats(weights)?;
@@ -1592,7 +2060,7 @@ impl Run<'_> {
                     routes: r.v.to_vec(),
                     weights: w.map_or(Vec::new(), |w| w.v.to_vec()),
                 };
-                let all = group.exchange.all(group.rank, post);
+                let all = exchange.all(rank, post);
                 let place = self
                     .placed
                     .get(&layer)
@@ -1601,7 +2069,7 @@ impl Run<'_> {
                 let tokens = (all.iter())
                     .map(|p| match &**p {
                         Post::Tokens { rows, .. } => *rows,
-                        Post::Outputs { .. } | Post::Floats { .. } => 0,
+                        Post::Outputs { .. } | Post::Floats { .. } | Post::Floats64 { .. } => 0,
                     })
                     .max()
                     .unwrap_or(0);
@@ -1632,7 +2100,7 @@ impl Run<'_> {
                                 let row = &place.table[e as usize * place.stride..];
                                 let replica = (s + t * k + j) % row[0] as usize;
                                 let p = row[1 + replica] as usize;
-                                if p / slots == group.rank {
+                                if p / slots == rank {
                                     (p % slots) as i32
                                 } else {
                                     -1
@@ -1672,9 +2140,11 @@ impl Run<'_> {
                 origin,
                 local,
                 top_k,
+                comm,
                 routed,
                 ..
             } => {
+                let (rank, exchange) = self.collective_endpoint(comm)?;
                 let ys = self.floats(y)?;
                 let k = top_k as usize;
                 let post = Post::Outputs {
@@ -1683,10 +2153,10 @@ impl Run<'_> {
                     local: self.ints(local)?.v.to_vec(),
                 };
                 let width = ys.width;
-                let all = group.exchange.all(group.rank, post);
-                let cap = match &*all[group.rank] {
+                let all = exchange.all(rank, post);
+                let cap = match &*all[rank] {
                     Post::Outputs { origin, .. } => origin.len(),
-                    Post::Tokens { .. } | Post::Floats { .. } => 0,
+                    Post::Tokens { .. } | Post::Floats { .. } | Post::Floats64 { .. } => 0,
                 };
                 let tokens = cap / all.len();
                 // This rank's tokens, `tokens` the most any rank brought:
@@ -1703,7 +2173,7 @@ impl Run<'_> {
                         return Err(format!("rank {d} fired another collective"));
                     };
                     for (i, &o) in origin.iter().enumerate() {
-                        if o < 0 || o as usize / tokens != group.rank {
+                        if o < 0 || o as usize / tokens != rank {
                             continue;
                         }
                         let t = o as usize % tokens;
@@ -1753,23 +2223,30 @@ mod tests {
             shape: vec![4, w],
             dtype: Dtype::Bf16,
             source: ParamSource::Checkpoint,
-            shard: Shard::Replicated,
+            shard: Split::Replicated,
             layout: ParamLayout::Natural,
             placement: ParamPlacement::Device,
             experts: None,
         });
-        let push_val = |trace: &mut Trace, def: Def, rows: Dim, cols: u64, dtype: Dtype| -> ValueId {
-            let id = ValueId(trace.values.len() as u32);
-            trace.values.push(poem_ir::ValueDecl {
-                def,
-                ty: Ty::Tensor {
-                    shape: vec![rows, Dim::Const(cols)],
-                    dtype,
-                },
-            });
-            id
-        };
-        let ids = push_val(&mut trace, Def::Input(RuntimeInput::Tokens), Dim::Tokens, 1, Dtype::I32);
+        let push_val =
+            |trace: &mut Trace, def: Def, rows: Dim, cols: u64, dtype: Dtype| -> ValueId {
+                let id = ValueId(trace.values.len() as u32);
+                trace.values.push(poem_ir::ValueDecl {
+                    def,
+                    ty: Ty::Tensor {
+                        shape: vec![rows, Dim::Const(cols)],
+                        dtype,
+                    },
+                });
+                id
+            };
+        let ids = push_val(
+            &mut trace,
+            Def::Input(RuntimeInput::Tokens),
+            Dim::Tokens,
+            1,
+            Dtype::I32,
+        );
         let table = push_val(&mut trace, Def::Weight(0), Dim::Const(4), w, Dtype::Bf16);
         let e = push_val(&mut trace, Def::Op(0), Dim::Tokens, w, Dtype::Bf16);
         trace.nodes.push(poem_ir::Node {

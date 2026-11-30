@@ -7,7 +7,7 @@ use poem_ir::{Attn, Def, Dim, Dtype, Linear, Operation, Trace, Ty, ValueId};
 
 use crate::store::kv::Paging;
 
-use crate::backend::{Backend, Tactics};
+use crate::backend::{GpuApi, Tactics};
 use crate::error::Result;
 use crate::handles::Handles;
 
@@ -38,7 +38,7 @@ impl Room {
         u64::from(self.rows) * u64::from(self.width) * self.dtype.bytes_ceil()
     }
 
-    fn bind<B: Backend>(
+    fn bind<B: GpuApi>(
         &self,
         handles: &Handles<B>,
         plane: &B::Buffer,
@@ -280,7 +280,9 @@ impl Rooms {
                 }) => of(*q).map(|rect| (rect.width / (*head_dim).max(1), *observe)),
                 _ => None,
             })
-            .map(|(heads, observe)| crate::kernels_slang::attn::score::stats_floats(1, heads, observe))
+            .map(|(heads, observe)| {
+                crate::kernels_slang::attn::score::stats_floats(1, heads, observe)
+            })
             .max()
             .filter(|floats| *floats > 0)
             .map(|floats| {
@@ -369,7 +371,7 @@ pub fn narrowed(budget: &Budget, tokens: u32) -> Budget {
 
 /// One fire's rooms where they lie: a rung's [`Rooms`] at `base` of the
 /// span's buffer.
-pub struct FireScratch<'a, B: Backend> {
+pub struct FireScratch<'a, B: GpuApi> {
     rooms: &'a Rooms,
     plane: &'a B::Buffer,
     base: u64,
@@ -377,15 +379,15 @@ pub struct FireScratch<'a, B: Backend> {
     routers: &'a [u32],
 }
 
-impl<B: Backend> Clone for FireScratch<'_, B> {
+impl<B: GpuApi> Clone for FireScratch<'_, B> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<B: Backend> Copy for FireScratch<'_, B> {}
+impl<B: GpuApi> Copy for FireScratch<'_, B> {}
 
-impl<'a, B: Backend> FireScratch<'a, B> {
+impl<'a, B: GpuApi> FireScratch<'a, B> {
     /// `rooms` at `base` of `plane`; `capacity` the rows each value's
     /// placement holds in the carve the fire takes, `routers` each route
     /// value's expert count.
@@ -488,7 +490,10 @@ impl<'a, B: Backend> FireScratch<'a, B> {
         Some(self.bind(handles, self.rooms.index?))
     }
 
-    pub fn split(&self, handles: &Handles<B>) -> Option<Result<crate::kernels_slang::attn::sdpa::Split>> {
+    pub fn split(
+        &self,
+        handles: &Handles<B>,
+    ) -> Option<Result<crate::kernels_slang::attn::sdpa::Split>> {
         let rooms = self.rooms.split?;
         Some((|| {
             Ok(crate::kernels_slang::attn::sdpa::Split {

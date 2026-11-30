@@ -3,7 +3,7 @@
 
 use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand};
-use runtime::engine::profiles::backends;
+use tune::backends;
 
 use super::profile::text;
 use crate::ui::{self, Answer, Palette};
@@ -135,12 +135,12 @@ pub fn run(args: TuneArgs) -> Result<Answer> {
     let artifacts = crate::paths::pie_home().join("artifacts");
     let cache = crate::paths::pie_home().join("tune");
     let mix = match args.mix.as_deref() {
-        Some(text) => runtime::engine::profiles::Mix::parse(text).map_err(|e| anyhow!(e))?,
-        None => runtime::engine::profiles::Mix::default(),
+        Some(text) => tune::Mix::parse(text).map_err(|e| anyhow!(e))?,
+        None => tune::Mix::default(),
     };
     let mut check = args.check.clone();
     check.extend(args.check_estimate.iter().flatten().cloned());
-    let req = runtime::engine::profiles::TuneRequest {
+    let req = tune::TuneRequest {
         full: args.full,
         check: &check,
         no_check: args.no_check,
@@ -149,12 +149,11 @@ pub fn run(args: TuneArgs) -> Result<Answer> {
         dissect: &args.dissect,
         rates: args.rates,
         mix,
-        ..runtime::engine::profiles::TuneRequest::at(&dir, &artifacts, &cache)
+        ..tune::TuneRequest::at(&dir, &artifacts, &cache)
     };
     // A check of the estimate is a test: it writes nothing.
     if req.check_estimate {
-        let checked = runtime::engine::profiles::check_estimate(&backend, &req, &mut say)
-            .map_err(|e| anyhow!(e))?;
+        let checked = tune::check_estimate(&backend, &req, &mut say).map_err(|e| anyhow!(e))?;
         let mut out = String::new();
         for c in &checked {
             out.push_str(&c.report);
@@ -166,8 +165,7 @@ pub fn run(args: TuneArgs) -> Result<Answer> {
         return Ok(text(out));
     }
     if req.rates {
-        let rated =
-            runtime::engine::profiles::rates(&backend, &req, &mut say).map_err(|e| anyhow!(e))?;
+        let rated = tune::rates(&backend, &req, &mut say).map_err(|e| anyhow!(e))?;
         let head = format!(
             "{}: rates measured in {:.0} s\n{}",
             rated.device, rated.seconds, rated.block
@@ -230,7 +228,7 @@ pub fn run(args: TuneArgs) -> Result<Answer> {
 /// `--dry-run`, print it), the previous one kept beside it; `out` is what
 /// the run says so far, the answer's head.
 fn write_profile(
-    backend: &runtime::engine::profiles::Backend,
+    backend: &tune::Backend,
     args: &TuneArgs,
     dir: &std::path::Path,
     device: &str,
@@ -282,8 +280,7 @@ fn export(engine: &str, device: Option<u32>, out: &std::path::Path) -> Result<St
     let cache = crate::paths::pie_home().join("cache");
     // The bodies records first: a home whose rates all came from a committed
     // profile stores none of its own, and still records its bodies.
-    let bodies =
-        runtime::engine::profiles::export_bodies(backend, &cache, out).map_err(|e| anyhow!(e))?;
+    let bodies = tune::export_bodies(backend, &cache, out).map_err(|e| anyhow!(e))?;
     let bodies = if bodies.is_empty() {
         String::new()
     } else {
@@ -295,8 +292,8 @@ fn export(engine: &str, device: Option<u32>, out: &std::path::Path) -> Result<St
         )
     };
     let dir = crate::paths::pie_home().join("profiles");
-    let exported = runtime::engine::profiles::export(backend, &dir, &cache, device.unwrap_or(0))
-        .map_err(|e| anyhow!(e))?;
+    let exported =
+        tune::export(backend, &dir, &cache, device.unwrap_or(0)).map_err(|e| anyhow!(e))?;
     let named = match &exported.unprobed {
         Some(why) => format!(
             "the {} engine was not probed ({why}): the device is `{}`, the one the home's stored \

@@ -349,6 +349,114 @@ impl Search<'_> {
     }
 }
 
+/// What a ring is chosen for: each sequence's positions at least, and `stream` positions a
+/// sequence for every seat at once (none: a launch's).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Want {
+    pub positions: Option<u32>,
+    pub stream: Option<u32>,
+}
+
+/// A ring the memory model fits: its plan, its predicted stack room and lap (ms).
+#[derive(Clone, Debug)]
+pub struct Seated {
+    pub plan: Plan,
+    pub room: f64,
+    pub lap: f64,
+}
+
+/// Tokens a ms within this share of the best ring's tie it (the fewer seats win).
+const TIE: f64 = 0.01;
+
+/// The rings of `plan`'s partition that build, serve `want` and fit (the memory model's room at
+/// least [`STACK_ROOM`]), the most tokens a ms first (within [`TIE`], the fewest seats), and of
+/// those the largest pool (`seats`: those alone).
+pub fn seats(plan: &Plan, want: &Want, seats: Option<u32>) -> R<Vec<Seated>> {
+    let p = &plan.partition;
+    let anchor = memory::anchor(&plan.shape);
+    let rows = p.kv_rows.max(1);
+    // (past a seat more than the units, the lap is the units' work: the loop's latency hidden)
+    let top = p.units + 1;
+    let most = POSITIONS.div_ceil(rows).max(p.kv_entries.per_row);
+    let mut out = Vec::new();
+    for m in seats.map_or(1..=top, |m| m..=m).rev() {
+        for ne in (m..=most).rev() {
+            let Some(q) = ring(plan, m, ne) else {
+                continue;
+            };
+            let pool = ne * rows;
+            let least = (q.contract.cap / m).max(1).div_ceil(rows) * rows;
+            let serves = want.positions.is_none_or(|n| q.contract.positions >= n) && {
+                let l = want.stream.unwrap_or(q.contract.cap);
+                l <= q.contract.positions && m * l.div_ceil(rows).max(least / rows) <= ne
+            };
+            let room = memory::room(&q, anchor);
+            if serves
+                && room >= f64::from(STACK_ROOM)
+                && crate::kernels_cerebras::compile::check::hazard::seat_pool(pool).is_none()
+                && Program::build(q.clone())
+                    .and_then(|g| crate::kernels_cerebras::compile::emit::rcfg::all(&g).map(|_| ()))
+                    .is_ok()
+            {
+                let lap = crate::kernels_cerebras::compile::cost::time::lap(&q);
+                out.push(Seated { plan: q, room, lap });
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "seats: no ring of {} serves {want:?} and fits",
+            p.units
+        ));
+    }
+    // a seat count's rate its best pool's; the sort keeps each count's pools largest first
+    let mut rates = std::collections::BTreeMap::<u32, f64>::new();
+    for s in &out {
+        let r = rates.entry(s.plan.seats).or_insert(0.0);
+        *r = r.max(f64::from(s.plan.seats) / s.lap);
+    }
+    let best = rates.values().copied().fold(0.0, f64::max);
+    let key = |s: &Seated| {
+        let r = rates[&s.plan.seats];
+        let near = r >= best * (1.0 - TIE);
+        (!near, if near { f64::from(s.plan.seats) } else { -r })
+    };
+    out.sort_by(|a, b| {
+        key(a)
+            .partial_cmp(&key(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(out)
+}
+
+/// `plan` as a ring of `m` seats over `ne` KV entries a row: a sequence holds what the others'
+/// least windows leave, within the RoPE tables' reach.
+fn ring(plan: &Plan, m: u32, ne: u32) -> Option<Plan> {
+    let mut q = plan.clone();
+    let rows = q.partition.kv_rows.max(1);
+    let e = &mut q.partition.kv_entries;
+    if e.sliding.is_some_and(|n| n > ne) {
+        return None;
+    }
+    e.per_row = ne;
+    if e.global.is_some() {
+        e.global = Some(ne);
+    }
+    let c = &mut q.contract;
+    let least = (c.cap / m).max(1).div_ceil(rows) * rows;
+    let pool = ne * rows;
+    if m > ne || (m - 1) * least >= pool {
+        return None;
+    }
+    let reach = 1u32 << (c.rope_bits * c.rope_levels).min(31);
+    c.positions = (pool - (m - 1) * least)
+        .min(reach)
+        .min(POSITIONS.max(plan.contract.positions));
+    q.seats = m;
+    q.validate().ok()?;
+    Some(q)
+}
+
 /// Whether `plan` builds (its blocks compose, its fabric fits the wafer, its routes and colours
 /// hold).
 fn builds(plan: &Plan) -> bool {

@@ -60,6 +60,9 @@ const STRICT_WATCHDOG_US: u64 = 1_000_000;
 
 const GATHER_POLL_US: u64 = 500;
 const JOIN_HOLD_US: u64 = 2_000;
+/// How long past its admission a process that has not fired yet holds a
+/// frame with the device idle ([`FramePolicy::with_arrival_hold`]).
+const ARRIVAL_HOLD_US: u64 = 4_000;
 
 struct ArrivedFire {
     slot: u32,
@@ -264,6 +267,13 @@ pub(crate) struct FramePolicy {
     /// `frames_parked_on_lane`).
     parked_on_lane: bool,
     join_hold: Option<Instant>,
+    /// A frame with the device idle waits for processes just admitted
+    /// ([`Self::with_arrival_hold`]).
+    arrival_hold: bool,
+    /// Processes admitted to execute that have not fired yet, as of their
+    /// admission: each holds a frame with the device idle for
+    /// [`ARRIVAL_HOLD_US`] at most, until its first fire.
+    arriving: BTreeMap<ProcessId, Instant>,
     gather_seq: u64,
     quiesce_mark: Option<u64>,
     /// The lanes with a fire in a posted frame, exactly
@@ -309,6 +319,16 @@ impl FramePolicy {
                 Ok(())
             }
         }
+    }
+
+    /// A frame with the device idle waits for processes just admitted that
+    /// have not fired yet, each for [`ARRIVAL_HOLD_US`] past its admission at
+    /// most ([`::engine::Capabilities::hold_for_arrivals`]): on an engine
+    /// whose frames run long, lanes arriving together start in one frame
+    /// rather than the later ones waiting out the first one's.
+    pub fn with_arrival_hold(mut self, hold: bool) -> Self {
+        self.arrival_hold = hold;
+        self
     }
 
     /// Waves read out no more than `readouts` rows (the engine refuses a
@@ -458,6 +478,8 @@ impl FramePolicy {
             hold_said: None,
             parked_on_lane: false,
             join_hold: None,
+            arrival_hold: false,
+            arriving: BTreeMap::new(),
             gather_seq: 0,
             quiesce_mark: None,
             in_flight_lanes: BTreeSet::new(),
@@ -544,6 +566,7 @@ impl FramePolicy {
         if let Some(owner) = owner {
             self.staged.remove(&owner);
             self.joins_in_flight.remove(&owner);
+            self.arriving.remove(&owner);
         }
         let lane_owner = owner.or_else(|| self.lanes.get(&stamp.lane).and_then(|lane| lane.owner));
         // An owner suspended or blocked is not waited for, nor a lane whose
@@ -728,6 +751,9 @@ impl FramePolicy {
     }
 
     pub fn on_execution_slot_consumed(&mut self, pid: ProcessId) {
+        if self.arrival_hold && !self.lanes.values().any(|lane| lane.owner == Some(pid)) {
+            self.arriving.insert(pid, Instant::now());
+        }
         self.pending_slots = self.pending_slots.saturating_sub(1);
         self.admission_queue.retain(|queued| *queued != pid);
         self.slotted.insert(pid);
@@ -750,6 +776,16 @@ impl FramePolicy {
         if self.slotted.remove(&pid) {
             self.departing.insert(pid);
         }
+    }
+
+    /// Until when a frame with the device idle waits for the processes
+    /// admitted in the last [`ARRIVAL_HOLD_US`] that have not fired yet;
+    /// `None` where none is.
+    fn arrivals_until(&mut self, now: Instant) -> Option<Instant> {
+        let hold = Duration::from_micros(ARRIVAL_HOLD_US);
+        self.arriving
+            .retain(|_, at| now.saturating_duration_since(*at) < hold);
+        self.arriving.values().max().map(|&at| at + hold)
     }
 
     pub fn has_pending_binds(&self) -> bool {
@@ -1034,6 +1070,7 @@ impl FramePolicy {
     }
 
     fn forget_staged(&mut self, pid: ProcessId) {
+        self.arriving.remove(&pid);
         self.staged.remove(&pid);
         self.joins_in_flight.remove(&pid);
         self.in_flight_since.remove(&pid);

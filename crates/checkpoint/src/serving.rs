@@ -100,18 +100,44 @@ impl Mismatch {
     }
 }
 
-/// A deployment's name without its `-kv-{kv}` segment, nor an `-ep{n}`
-/// split: the artifact holds every expert whatever ranks load it.
+fn is_shard_suffix(rest: &str) -> bool {
+    if rest.is_empty() {
+        return false;
+    }
+    if rest.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    rest.split_once("of").is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// A deployment's name without its `-kv-{kv}`, `-yarn{f}`, `-tp{n}`, `-ep{n}`,
+/// `-pp{n}`, or projected `-pp{s}of{p}`/`-tp{r}of{t}`/`-ep{r}of{e}` segments:
+/// a single canonical `.zt` serving artifact serves every parallelism topology
+/// via zero-copy / 2D-strided `TensorRecipe` slicing (Rev 7 §2.3).
 fn without_kv(name: &str) -> String {
-    let name = match name.rsplit_once("-ep") {
-        Some((head, ranks)) if !ranks.is_empty() && ranks.bytes().all(|b| b.is_ascii_digit()) => {
-            head
+    let mut s = name;
+    loop {
+        let mut stripped = false;
+        for tag in ["-ep", "-tp", "-pp"] {
+            if let Some((head, suffix)) = s.rsplit_once(tag)
+                && is_shard_suffix(suffix)
+            {
+                s = head;
+                stripped = true;
+            }
         }
-        _ => name,
-    };
-    match name.find("-kv-") {
+        if !stripped {
+            break;
+        }
+    }
+    match s.find("-kv-") {
         Some(at) => {
-            let rest = &name[at + "-kv-".len()..];
+            let rest = &s[at + "-kv-".len()..];
             let tail = rest.find('-').map_or("", |end| &rest[end..]);
             // Nor does a YaRN stretch (`-yarn{f}`): it turns the rotation, no
             // plane.
@@ -122,9 +148,9 @@ fn without_kv(name: &str) -> String {
                 }
                 None => tail,
             };
-            format!("{}{tail}", &name[..at])
+            format!("{}{tail}", &s[..at])
         }
-        None => name.to_string(),
+        None => s.to_string(),
     }
 }
 
@@ -710,11 +736,9 @@ mod deployment_words {
         let base = without_kv("qwen3-0.6b-bf16-kv-bf16");
         assert_eq!(without_kv("qwen3-0.6b-bf16-kv-e4m3"), base);
         assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-yarn4"), base);
-        assert_eq!(
-            without_kv("qwen3-0.6b-bf16-kv-bf16-yarn4-tp2"),
-            without_kv("qwen3-0.6b-bf16-kv-bf16-tp2")
-        );
-        assert_ne!(without_kv("qwen3-0.6b-bf16-kv-bf16-tp2"), base);
+        assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-yarn4-tp2"), base);
+        assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-tp2"), base);
+        assert_eq!(without_kv("qwen3-0.6b-bf16-kv-bf16-pp2-tp4"), base);
         assert_eq!(
             without_kv("qwen3-30b-a3b-bf16-kv-bf16-ep4"),
             without_kv("qwen3-30b-a3b-bf16-kv-bf16")

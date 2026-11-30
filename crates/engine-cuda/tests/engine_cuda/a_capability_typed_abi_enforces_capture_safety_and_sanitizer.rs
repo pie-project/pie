@@ -23,9 +23,7 @@ use crate::common::fnv;
 use engine_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_exec::sanitize::{
-    POISON_F32_BITS, SanitizerWindow, poison_f32_buffer, verify_f32_output,
-};
+use poem_exec::sanitize::{POISON_F32_BITS, SanitizerWindow, poison_f32_buffer, verify_f32_output};
 use poem_ir::{
     Binding, BindingAbi, BindingId, BucketRows, Cover, DeviceWindowPtr, ExecCapability,
     HostLiveRows, KernelSpec, ParamSource, Realization, RealizeGuard, RowSource, Trace,
@@ -97,10 +95,7 @@ fn run_captured_graph_sanitizer_gate() {
     let live_in: Vec<f32> = (0..(win.live * win.width))
         .map(|i| ((i as f32) * 0.03125) - 2.0)
         .collect();
-    let want_live: Vec<f32> = live_in
-        .iter()
-        .map(|&x| x / (1.0 + (-x).exp()))
-        .collect();
+    let want_live: Vec<f32> = live_in.iter().map(|&x| x / (1.0 + (-x).exp())).collect();
 
     let host_in = poison_f32_buffer(win, &live_in).expect("poison input");
     let host_poison = vec![f32::from_bits(POISON_F32_BITS); win.bucket * win.width];
@@ -116,11 +111,22 @@ fn run_captured_graph_sanitizer_gate() {
     // module load happens outside capture.
     let capture_win: [u32; 4] = [bucket_rows.0, 0, 1, 0];
     let capture_win_bytes: Vec<u8> = capture_win.iter().flat_map(|w| w.to_le_bytes()).collect();
-    d_win.write(0, &capture_win_bytes).expect("upload capture win");
+    d_win
+        .write(0, &capture_win_bytes)
+        .expect("upload capture win");
 
-    let x_bucket = engine_cuda::kernels_cuda::Tensor::new(d_in.ptr(), bucket_rows.0, win.width as u32, Dtype::F32);
-    let mut o_bucket =
-        engine_cuda::kernels_cuda::Tensor::new(d_out.ptr(), bucket_rows.0, win.width as u32, Dtype::F32);
+    let x_bucket = engine_cuda::kernels_cuda::Tensor::new(
+        d_in.ptr(),
+        bucket_rows.0,
+        win.width as u32,
+        Dtype::F32,
+    );
+    let mut o_bucket = engine_cuda::kernels_cuda::Tensor::new(
+        d_out.ptr(),
+        bucket_rows.0,
+        win.width as u32,
+        Dtype::F32,
+    );
     device.ctx().arm_stage(win_ptr.0);
     engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bucket, &mut o_bucket)
         .expect("warm silu");
@@ -130,7 +136,9 @@ fn run_captured_graph_sanitizer_gate() {
     let graph = engine_cuda::device::graph::Graph::capture(device.stream(), || {
         device.ctx().arm_stage(win_ptr.0);
         engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bucket, &mut o_bucket)
-            .map_err(|e| engine_cuda::Fault::Unbound { what: e.to_string() })
+            .map_err(|e| engine_cuda::Fault::Unbound {
+                what: e.to_string(),
+            })
     })
     .expect("capture graph at BucketRows(16)");
     let exec = graph
@@ -141,11 +149,15 @@ fn run_captured_graph_sanitizer_gate() {
     // WITHOUT recapturing the graph!
     let replay_win: [u32; 4] = [live_rows.0, win.offset as u32, 1, 0];
     let replay_win_bytes: Vec<u8> = replay_win.iter().flat_map(|w| w.to_le_bytes()).collect();
-    d_win.write(0, &replay_win_bytes).expect("upload replay win");
+    d_win
+        .write(0, &replay_win_bytes)
+        .expect("upload replay win");
     let in_bytes: Vec<u8> = host_in.iter().flat_map(|v| v.to_le_bytes()).collect();
     let poison_bytes: Vec<u8> = host_poison.iter().flat_map(|v| v.to_le_bytes()).collect();
     d_in.write(0, &in_bytes).expect("upload poisoned input");
-    d_out.write(0, &poison_bytes).expect("upload poisoned output");
+    d_out
+        .write(0, &poison_bytes)
+        .expect("upload poisoned output");
 
     // Replay the captured graph!
     exec.launch(device.stream()).expect("replay captured graph");
@@ -187,8 +199,12 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
     // 3. Unconditional EagerOnly cover forces its compiled region eager_only=true
     //    (excluded from CUDA Graph capture), while Dynamic EagerOnly on a live
     //    Shell falls back down the laminar tree during capture and matches logits.
-    let base_trace =
-        poem_compiler::catalog::trace_of("qwen3-micro-text", Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
+    let base_trace = poem_compiler::catalog::trace_of(
+        "qwen3-micro-text",
+        Dtype::Bf16,
+        Dtype::Bf16,
+        Platform::Cuda,
+    );
 
     // 3a. Verify compiler marks an unconditional EagerOnly cover's region eager_only=true.
     let mut uncond_eager_trace = base_trace.clone();

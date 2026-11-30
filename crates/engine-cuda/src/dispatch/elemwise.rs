@@ -226,8 +226,7 @@ impl Run<'_> {
                 ..
             } => {
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
-                let mut k_dst =
-                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
                 elemwise::rope::full(
                     self.ctx(),
                     &mut q_dst,
@@ -254,8 +253,7 @@ impl Run<'_> {
                 ..
             } => {
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
-                let mut k_dst =
-                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
                 elemwise::rope::partial(
                     self.ctx(),
                     &mut q_dst,
@@ -298,8 +296,7 @@ impl Run<'_> {
                     }
                 };
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
-                let mut k_dst =
-                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
                 f(
                     self.ctx(),
                     &mut q_dst,
@@ -410,8 +407,7 @@ impl Run<'_> {
                 };
                 let positions = self.tensor(*positions);
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
-                let mut k_dst =
-                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
                 rope::yarn(self.ctx(), &mut q_dst, &mut k_dst, positions, r)
             }
             // The pairs no builder makes.
@@ -610,7 +606,9 @@ impl Run<'_> {
                 self.tensor(*at),
                 self.tensor(*y),
             ),
-            Elemwise::BitUnpack { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
+            Elemwise::BitUnpack { .. } => {
+                Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
+            }
             Elemwise::RopeAxes {
                 x,
                 positions,
@@ -638,9 +636,4 @@ impl Run<'_> {
             ),
         }
     }
-
-
-
-
-
 }

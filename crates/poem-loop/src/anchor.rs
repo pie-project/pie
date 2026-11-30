@@ -516,9 +516,7 @@ impl Pointwise {
                 Op::ReduceHeads(_, _, size) => heads = lcm(heads, size),
                 // the row whole: one group of every column
                 Op::Reduce(..) => heads = lcm(heads, n),
-                Op::Peer(_, mate) | Op::CodebookLut { index: mate, .. } => {
-                    peers.push((at, mate))
-                }
+                Op::Peer(_, mate) | Op::CodebookLut { index: mate, .. } => peers.push((at, mate)),
                 _ => {}
             }
         }

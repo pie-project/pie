@@ -621,7 +621,9 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
             }
             // a conv's state holds its taps by channel: where the channels
             // feed heads, the ranks cut them, its last axis
-            Operation::Ssm(Ssm::CausalConv1d { state, y, .. } | Ssm::ShortConv { state, y, .. }) => {
+            Operation::Ssm(
+                Ssm::CausalConv1d { state, y, .. } | Ssm::ShortConv { state, y, .. },
+            ) => {
                 if let Some(i) = row(*state)
                     && feeds_heads(*y)
                 {
@@ -631,9 +633,7 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
             // a recurrence's state holds a slab a head: the ranks cut the
             // heads, its first axis
             Operation::Ssm(
-                Ssm::GatedDelta { state, .. }
-                | Ssm::Kda { state, .. }
-                | Ssm::Mamba2 { state, .. },
+                Ssm::GatedDelta { state, .. } | Ssm::Kda { state, .. } | Ssm::Mamba2 { state, .. },
             ) => {
                 if let Some(i) = row(*state) {
                     out[i].split(&name(i), Ok(0))?;

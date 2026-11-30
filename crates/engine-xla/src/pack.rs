@@ -2,9 +2,9 @@
 //! the device type a bank's codes plane lands as, and the transforms that
 //! land a checkpoint plane's bytes in that form (PJRT's host layout).
 
-use dtype::Dtype;
 use crate::lower::stablehlo::hlo::Ty;
 use crate::lower::stablehlo::pack::{code_bits, code_elem, codes_per_row};
+use dtype::Dtype;
 
 /// The device type of a codes plane `rows` x `width` (as declared), or
 /// `None` for a dtype that is not a bank's codes.

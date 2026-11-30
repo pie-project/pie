@@ -9,7 +9,7 @@ use checkpoint::executor::sink::MemorySink;
 use checkpoint::file::read::parse_metadata;
 use checkpoint::plan::{StorageTarget, compile_streaming};
 use checkpoint::types::BackendKind;
-use poem::{Dtype, Param, ParamSource, Platform, Shard};
+use poem::{Dtype, Param, ParamSource, Platform, Split};
 
 const RANKS: u32 = 4;
 const EXPERTS: usize = 2;
@@ -61,7 +61,7 @@ fn write(dir: &Path) {
 
 /// The params as a rank of four holds them.
 fn params() -> Vec<Param> {
-    let param = |name: &str, shape: Vec<u64>, shard: Shard, dtype: Dtype| Param {
+    let param = |name: &str, shape: Vec<u64>, shard: Split, dtype: Dtype| Param {
         name: name.into(),
         shape,
         shard,
@@ -78,7 +78,7 @@ fn params() -> Vec<Param> {
         param(
             "bank",
             vec![EXPERTS as u64, ROWS as u64, share, 16],
-            Shard::Cut {
+            Split::Cut {
                 axis: 2,
                 segments: vec![share],
                 heads: Vec::new(),
@@ -88,7 +88,7 @@ fn params() -> Vec<Param> {
         param(
             "bias",
             vec![EXPERTS as u64, 2 * leg],
-            Shard::Cut {
+            Split::Cut {
                 axis: 1,
                 segments: vec![leg, leg],
                 heads: Vec::new(),

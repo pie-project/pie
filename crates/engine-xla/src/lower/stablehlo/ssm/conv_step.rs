@@ -12,7 +12,9 @@
 //! weighed sum (bias added), so the activation is the XLA form's own.
 
 use crate::lower::stablehlo::hlo::{Built, Cmp, Elem, Fold, Func, Val};
-use crate::lower::stablehlo::mosaic::{Body, Grid, ICmp, Kernel, MTy, Operand, Sem, Space, V, Window};
+use crate::lower::stablehlo::mosaic::{
+    Body, Grid, ICmp, Kernel, MTy, Operand, Sem, Space, V, Window,
+};
 
 /// The most VMEM the kernel's windows take (both copies of every lane's).
 const MOST_WINDOWS: i64 = 16 << 20;

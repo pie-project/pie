@@ -184,7 +184,10 @@ impl NvrtcMod {
                 dr::CUresult::CUDA_SUCCESS,
                 "cuLaunchKernel `{name}` failed"
             );
-            assert_eq!(dr::cuStreamSynchronize(cu_stream), dr::CUresult::CUDA_SUCCESS);
+            assert_eq!(
+                dr::cuStreamSynchronize(cu_stream),
+                dr::CUresult::CUDA_SUCCESS
+            );
         }
     }
 }
@@ -399,7 +402,13 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
             ];
             #[allow(unsafe_code)]
             unsafe {
-                m.launch("pie_hc_mix_bf16", (rows, 1, 1), (64, 1, 1), &mut args, stream);
+                m.launch(
+                    "pie_hc_mix_bf16",
+                    (rows, 1, 1),
+                    (64, 1, 1),
+                    &mut args,
+                    stream,
+                );
             }
             let got = readback_bf16(&d_out, (rows * hidden) as usize);
             let mut want = vec![0.0f32; (rows * hidden) as usize];
@@ -649,8 +658,12 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
             let sm_scale = 1.0 / ((rank + pe_dim) as f32).sqrt();
             let (qn_b, qn_f) =
                 gen_bf16("k3_mla_qn", (num_seqs * q_heads * rank) as usize, 1.0, 0.0);
-            let (qp_b, qp_f) =
-                gen_bf16("k3_mla_qp", (num_seqs * q_heads * pe_dim) as usize, 1.0, 0.0);
+            let (qp_b, qp_f) = gen_bf16(
+                "k3_mla_qp",
+                (num_seqs * q_heads * pe_dim) as usize,
+                1.0,
+                0.0,
+            );
             let (kv_b, kv_f) = gen_bf16(
                 "k3_mla_kv",
                 (num_pages * page_size * total) as usize,
@@ -681,10 +694,14 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
             };
             let d_meta = upload_bytes(meta_bytes);
             let d_out = Buffer::zeroed((num_seqs * q_heads * rank * 2) as usize).unwrap();
-            let (mut p_qn, mut p_qp, mut p_kv, mut p_meta, mut p_out) =
-                (d_qn.ptr(), d_qp.ptr(), d_kv.ptr(), d_meta.ptr(), d_out.ptr());
-            let (mut p_qh, mut p_rank, mut p_pe, mut p_scale) =
-                (q_heads, rank, pe_dim, sm_scale);
+            let (mut p_qn, mut p_qp, mut p_kv, mut p_meta, mut p_out) = (
+                d_qn.ptr(),
+                d_qp.ptr(),
+                d_kv.ptr(),
+                d_meta.ptr(),
+                d_out.ptr(),
+            );
+            let (mut p_qh, mut p_rank, mut p_pe, mut p_scale) = (q_heads, rank, pe_dim, sm_scale);
             let mut args: [*mut c_void; 9] = [
                 (&raw mut p_qn).cast(),
                 (&raw mut p_qp).cast(),

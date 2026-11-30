@@ -2613,7 +2613,7 @@ fn the_default_policy_drops_what_an_exit_left_and_noop_drops_it_too() {
         crate::policy::Resting {
             tenant: "t".into(),
             session: None,
-            props: client_api::Props::default(),
+            props: client::Props::default(),
             tokens: 32,
             folded: 0,
         },

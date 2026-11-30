@@ -38,12 +38,12 @@
 
 use std::collections::BTreeMap;
 
-use poem_loop::build::{self, Ops};
-use poem_loop::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
     ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, Operands, Operation, ReduceAxis, ReduceOp,
     RopeForm, Trace, Turn, Ty, UnaryOp, ValueId,
 };
+use poem_loop::build::{self, Ops};
+use poem_loop::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 
 /// The most ops one chain holds.
 pub const MAX_CHAIN: usize = 128;
@@ -600,8 +600,7 @@ fn joins(trace: &Trace, run: &[u32], node: u32, row: Rows) -> bool {
     }
     let first = &trace.nodes[run[0] as usize];
     let next = &trace.nodes[node as usize];
-    next.guard == first.guard
-        && (reads_from(trace, run, node) || joins_generator(trace, run, node))
+    next.guard == first.guard && (reads_from(trace, run, node) || joins_generator(trace, run, node))
 }
 
 /// How a value a chain touches is laid out.

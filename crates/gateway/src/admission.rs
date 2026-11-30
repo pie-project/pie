@@ -2,7 +2,7 @@
 //! for it is the cluster policy's (`placement/workers`, an empty row holds
 //! it); the gateway refuses only what no worker could take.
 
-use controller_api::{Health, RoutingTable};
+use fabric::control::{Health, RoutingTable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionDecision {

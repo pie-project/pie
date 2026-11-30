@@ -122,7 +122,8 @@ impl DispatchFused for Run<'_> {
                         crate::lower::lower(self.ctx(), |l| {
                             let x_v = l.read(self.tensor(call.req_in(0)))?;
                             let o_y = self.tensor(call.req_out(0));
-                            let v = crate::lower::stablehlo::elemwise::clip::clamp(l.f(), lo, hi, x_v)?;
+                            let v =
+                                crate::lower::stablehlo::elemwise::clip::clamp(l.f(), lo, hi, x_v)?;
                             l.land(o_y, v)
                         })
                         .map_err(crate::error::kernel)?;
@@ -134,8 +135,12 @@ impl DispatchFused for Run<'_> {
                             let lo_v = l.read(self.tensor(lo))?;
                             let hi_v = l.read(self.tensor(hi))?;
                             let o_y = self.tensor(call.req_out(0));
-                            let v =
-                                crate::lower::stablehlo::elemwise::clip::clamp_learned(l.f(), lo_v, hi_v, x_v)?;
+                            let v = crate::lower::stablehlo::elemwise::clip::clamp_learned(
+                                l.f(),
+                                lo_v,
+                                hi_v,
+                                x_v,
+                            )?;
                             l.land(o_y, v)
                         })
                         .map_err(crate::error::kernel)?;
@@ -248,7 +253,11 @@ impl DispatchFused for Run<'_> {
                         crate::lower::lower(self.ctx(), |l| {
                             let gate_v = l.read(gate_t)?;
                             let x_v = l.read(x_t)?;
-                            let v = crate::lower::stablehlo::elemwise::gate::sigmoid_mul(l.f(), gate_v, x_v)?;
+                            let v = crate::lower::stablehlo::elemwise::gate::sigmoid_mul(
+                                l.f(),
+                                gate_v,
+                                x_v,
+                            )?;
                             l.land(o_y, v)
                         })
                         .map_err(crate::error::kernel)?;
@@ -401,7 +410,11 @@ impl DispatchFused for Run<'_> {
                         crate::lower::lower(self.ctx(), |l| {
                             let x_v = l.read(x_t)?;
                             let y_v = l.read(y_t)?;
-                            let v = crate::lower::stablehlo::elemwise::norm::residual_add(l.f(), x_v, y_v)?;
+                            let v = crate::lower::stablehlo::elemwise::norm::residual_add(
+                                l.f(),
+                                x_v,
+                                y_v,
+                            )?;
                             l.land(out_t, v)
                         })
                         .map_err(crate::error::kernel)?;
@@ -414,7 +427,11 @@ impl DispatchFused for Run<'_> {
                         let bias_v = l.read(self.tensor(call.req_in(1)))?;
                         let out_v = l.read(self.tensor(call.req_in(0)))?;
                         let o_out = self.tensor(call.req_out(0));
-                        let v = crate::lower::stablehlo::elemwise::norm::add_bias(l.f(), bias_v, out_v)?;
+                        let v = crate::lower::stablehlo::elemwise::norm::add_bias(
+                            l.f(),
+                            bias_v,
+                            out_v,
+                        )?;
                         l.land(o_out, v)
                     })
                     .map_err(crate::error::kernel)?;
@@ -539,7 +556,8 @@ impl DispatchFused for Run<'_> {
                     crate::lower::lower(self.ctx(), |l| {
                         let x_v = l.read(self.tensor(call.req_in(0)))?;
                         let o_y = self.tensor(call.req_out(0));
-                        let v = crate::lower::stablehlo::linear::mlp::relu2(l.f(), x_v, o_y.landing())?;
+                        let v =
+                            crate::lower::stablehlo::linear::mlp::relu2(l.f(), x_v, o_y.landing())?;
                         l.land(o_y, v)
                     })
                     .map_err(crate::error::kernel)?;
@@ -620,11 +638,7 @@ impl DispatchFused for Run<'_> {
                     return Ok(true);
                 }
                 "fused.norm_gate" => {
-                    let next = match (
-                        call.opt_in(4),
-                        call.attr(2).as_opt_f32(),
-                        call.opt_out(1),
-                    ) {
+                    let next = match (call.opt_in(4), call.attr(2).as_opt_f32(), call.opt_out(1)) {
                         (Some(weight), Some(eps), Some(y)) => Some(poem_ir::NormGateNext {
                             weight,
                             eps,
@@ -834,7 +848,8 @@ impl Run<'_> {
                 Some(v) => {
                     fused = true;
                     if let Some((shared, gate)) = gate_add {
-                        let elem = crate::lower::stablehlo::elem_of("linear.moe_experts", o_y.dtype)?;
+                        let elem =
+                            crate::lower::stablehlo::elem_of("linear.moe_experts", o_y.dtype)?;
                         let v = l.f().convert(v, elem);
                         let v = l
                             .f()

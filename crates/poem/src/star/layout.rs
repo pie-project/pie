@@ -45,7 +45,7 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
         // A weight states no cut until the layout says otherwise; the
         // compiler infers it.
         let mut w = Weight {
-            shard: crate::Shard::Inferred,
+            shard: crate::Split::Inferred,
             ..Weight::at(String::new(), shape.items, stated)
         };
         if let Some(values) = values {

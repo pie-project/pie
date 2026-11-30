@@ -179,7 +179,8 @@ mod tests {
     #[test]
     fn a_stamping_build_probes_every_unit_and_its_phases() {
         for file in ["llama31-8b-bf16-kv-bf16", "gptoss-20b-bf16-mxfp4-kv-bf16"] {
-            let prog = Program::of(crate::kernels_cerebras::compile::target::searched(file).plan).unwrap();
+            let prog =
+                Program::of(crate::kernels_cerebras::compile::target::searched(file).plan).unwrap();
             let plain = kernels(&prog, &Levers::of(&prog.plan.levers, "").unwrap()).unwrap();
             assert!(!on(&plain), "{file}");
             let ks = kernels(&prog, &Levers::of(&prog.plan.levers, "TSTAMP:1").unwrap()).unwrap();

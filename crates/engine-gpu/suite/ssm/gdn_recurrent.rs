@@ -5,8 +5,8 @@
 //! kernels) and 32-wide ones (the state walked in memory), at the baseline and (on SPIR-V) the subgroup tier.
 //! The f32 outputs and every slot's state are compared.
 
-use kernels_slang::Tensor;
-use kernels_slang::ssm::gdn_recurrent::Tactic;
+use engine_gpu::kernels_slang::Tensor;
+use engine_gpu::kernels_slang::ssm::gdn_recurrent::Tactic;
 use poem_ir::Dtype;
 
 use crate::gpu::{CSR_AT, Gpu, Out, committed_batches, csr_at, landed, lane_cuts, noise, row_cuts};
@@ -123,7 +123,7 @@ fn the_gdn_recurrence_answers_the_reference() {
             let bank64 = f64s(&bank0);
             let bank0 = &bank0;
             let pool = |bank: u32, slots: u32, rows: usize| {
-                kernels_slang::ssm::StatePool::bank(
+                engine_gpu::kernels_slang::ssm::StatePool::bank(
                     t(bank, SLOTS, slab, Dtype::F32),
                     t(slots, rows, 1, Dtype::U32),
                 )
@@ -176,7 +176,7 @@ fn the_gdn_recurrence_answers_the_reference() {
                     &|g, o| {
                         g.run(|c| {
                             for &span in &spans {
-                                kernels_slang::ssm::gdn_recurrent::gated_delta(
+                                engine_gpu::kernels_slang::ssm::gdn_recurrent::gated_delta(
                                     c,
                                     tactic,
                                     qkv,
@@ -225,7 +225,7 @@ fn the_gdn_recurrence_answers_the_reference() {
                         &|g, o| {
                             g.run(|c| {
                                 for &(span, csr, _) in &windows {
-                                    kernels_slang::ssm::gdn_recurrent::gated_delta_chunked(
+                                    engine_gpu::kernels_slang::ssm::gdn_recurrent::gated_delta_chunked(
                                         c,
                                         tactic,
                                         qkv,
@@ -254,11 +254,11 @@ fn the_gdn_recurrence_answers_the_reference() {
             let slot_rows = [1u32, 1, 1, 2, 2];
             let (qkv, qr, gates, gr) = inputs(&mut gpu, 40, rows);
             let sb = gpu.up_u32(&slot_rows);
-            let max = kernels_slang::ssm::RS_SNAPSHOTS as usize;
+            let max = engine_gpu::kernels_slang::ssm::RS_SNAPSHOTS as usize;
             let mut table = vec![0i32; 4 * 2 * max];
             table[2 * max] = 2;
             table[2 * max + max] = 0;
-            let snaps = kernels_slang::ssm::Snapshots {
+            let snaps = engine_gpu::kernels_slang::ssm::Snapshots {
                 table: t(gpu.up_i32(&table), table.len(), 1, Dtype::I32),
                 lane0: 1,
             };
@@ -290,17 +290,17 @@ fn the_gdn_recurrence_answers_the_reference() {
                             g.run(|c| {
                                 for &(span, csr, lane) in &windows {
                                     // A window's snapshots from its own first lane.
-                                    let snaps = kernels_slang::ssm::Snapshots {
+                                    let snaps = engine_gpu::kernels_slang::ssm::Snapshots {
                                         lane0: snaps.lane0 + lane,
                                         ..snaps
                                     };
-                                    kernels_slang::ssm::gdn_recurrent::gated_delta_chunked(
+                                    engine_gpu::kernels_slang::ssm::gdn_recurrent::gated_delta_chunked(
                                         c,
                                         tactic,
                                         qkv,
                                         csr,
                                         gates,
-                                        &kernels_slang::ssm::StatePool {
+                                        &engine_gpu::kernels_slang::ssm::StatePool {
                                             snapshots: Some(snaps),
                                             ..pool(o[1].0, sb, rows)
                                         },
@@ -350,26 +350,26 @@ fn the_gdn_recurrence_answers_the_reference() {
                 begin += span;
             }
             let i32s = |buf: u32, n: usize| t(buf, n, 1, Dtype::I32);
-            let committed = kernels_slang::ssm::Committed {
+            let committed = engine_gpu::kernels_slang::ssm::Committed {
                 replay: i32s(rb, 5),
                 commit: i32s(cb, 5),
                 slots: i32s(sb, 5),
                 lane0: lane0 as u32,
             };
             // No lane lands a row in an rs buffer: each header's `at` is -1.
-            let header = kernels_slang::ssm::CARRY_HEADER as usize;
+            let header = engine_gpu::kernels_slang::ssm::CARRY_HEADER as usize;
             let mut table = vec![0i32; 5 * header];
             for lane in 0..5 {
                 table[lane * header] = -1;
             }
-            let carry = kernels_slang::ssm::Carry {
+            let carry = engine_gpu::kernels_slang::ssm::Carry {
                 table: i32s(gpu.up_i32(&table), table.len()),
                 slots: i32s(sb, 5),
                 lane0: lane0 as u32,
                 page_tokens: 16,
                 stride_words: 0,
             };
-            let unlanded = kernels_slang::ssm::CarryPlane { at: 0, row: 0 };
+            let unlanded = engine_gpu::kernels_slang::ssm::CarryPlane { at: 0, row: 0 };
             let work = 5 * slab;
             // The window's 4 lanes in one dispatch, and in dispatches of a
             // work plane holding 2 and 1 of them.
@@ -388,16 +388,16 @@ fn the_gdn_recurrence_answers_the_reference() {
                         &|g, o| {
                             g.run(|c| {
                                 for &(first, lanes, row0) in &batches {
-                                    kernels_slang::ssm::gdn_recurrent::gated_delta_committed(
+                                    engine_gpu::kernels_slang::ssm::gdn_recurrent::gated_delta_committed(
                                         c,
                                         tactic,
                                         qkv,
-                                        kernels_slang::ssm::Csr {
+                                        engine_gpu::kernels_slang::ssm::Csr {
                                             at: csr.at + first,
                                             lanes,
                                             ..csr
                                         },
-                                        &kernels_slang::ssm::Committed {
+                                        &engine_gpu::kernels_slang::ssm::Committed {
                                             lane0: committed.lane0 + first,
                                             ..committed
                                         },
@@ -410,7 +410,7 @@ fn the_gdn_recurrence_answers_the_reference() {
                                         dv,
                                         y(o[0].0, rows),
                                         row0,
-                                        &kernels_slang::ssm::Carry {
+                                        &engine_gpu::kernels_slang::ssm::Carry {
                                             lane0: committed.lane0 + first,
                                             ..carry
                                         },
@@ -433,11 +433,15 @@ fn windows_of(
     gpu: &mut Gpu,
     cuts: &[(u32, Vec<i32>)],
     at: usize,
-) -> Vec<(kernels_slang::ssm::RowSpan, kernels_slang::ssm::Csr, u32)> {
+) -> Vec<(
+    engine_gpu::kernels_slang::ssm::RowSpan,
+    engine_gpu::kernels_slang::ssm::Csr,
+    u32,
+)> {
     let mut lane = 0u32;
     cuts.iter()
         .map(|(row0, indptr)| {
-            let span = kernels_slang::ssm::RowSpan {
+            let span = engine_gpu::kernels_slang::ssm::RowSpan {
                 row0: *row0,
                 rows: *indptr.last().expect("a CSR has a boundary") as u32,
             };

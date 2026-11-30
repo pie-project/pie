@@ -45,8 +45,8 @@ pub struct ProcessCtx {
     /// Handed to each KV working set it makes: see [`crate::planner::Departure`].
     departure: Option<Arc<crate::planner::Departure>>,
     prewarm_permit: Option<OrderedPermit>,
-    props: client_api::Props,
-    files: Arc<client_api::Files>,
+    props: client::Props,
+    files: Arc<client::Files>,
     /// What this launch was lent, and what it has given back.
     handles: Option<crate::handle::Bag>,
     bind_admitted: bool,
@@ -262,7 +262,7 @@ impl ProcessCtx {
             },
             departure: crate::planner::planner_of(id).and_then(|planner| planner.departure(id)),
             prewarm_permit: None,
-            props: client_api::Props::new(),
+            props: client::Props::new(),
             files: Arc::default(),
             handles: None,
             bind_admitted: false,
@@ -317,7 +317,7 @@ impl ProcessCtx {
         self.prewarm_permit = permit;
     }
 
-    pub(crate) fn props(&self) -> &client_api::Props {
+    pub(crate) fn props(&self) -> &client::Props {
         &self.props
     }
 
@@ -333,7 +333,7 @@ impl ProcessCtx {
         self.handles.as_mut()
     }
 
-    pub(crate) fn set_files(&mut self, files: Arc<client_api::Files>) {
+    pub(crate) fn set_files(&mut self, files: Arc<client::Files>) {
         self.files = files;
     }
 
@@ -345,7 +345,7 @@ impl ProcessCtx {
         self.keying.as_ref()
     }
 
-    pub(crate) fn set_props(&mut self, props: client_api::Props) {
+    pub(crate) fn set_props(&mut self, props: client::Props) {
         self.props = props;
     }
 

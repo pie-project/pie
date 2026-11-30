@@ -16,6 +16,7 @@ pub(crate) mod beam;
 pub mod boot;
 pub mod chip;
 pub mod chunks;
+pub mod comm_shm;
 pub mod device;
 pub mod diag;
 mod dispatch;
@@ -46,6 +47,7 @@ pub mod settle;
 pub mod store;
 pub mod stored;
 pub mod top;
+pub mod tp;
 pub mod tune;
 pub mod weights;
 pub mod window;
@@ -143,8 +145,9 @@ mod tests {
             &catalog,
             &std::collections::BTreeMap::new(),
         );
-        let dsv41_compiled = poem_compiler::compile(&covered, &budget, &profile)
-            .expect("dsv41-flash-mini-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover");
+        let dsv41_compiled = poem_compiler::compile(&covered, &budget, &profile).expect(
+            "dsv41-flash-mini-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover",
+        );
         // F1 regression: every non-aliased `BoundCall::outs` of `fused.hc_gates`
         // (including dead outputs like `x = v212` or `post`/`comb`) must receive
         // a concrete Arena slot rather than `Placement::Elided`.
@@ -210,11 +213,9 @@ mod tests {
         let aliased_res = res_covers
             .iter()
             .filter(|c| {
-                c.candidates.iter().any(|cand| {
-                    cand.aliases
-                        .iter()
-                        .any(|pair| aliases.contains(pair))
-                })
+                c.candidates
+                    .iter()
+                    .any(|cand| cand.aliases.iter().any(|pair| aliases.contains(pair)))
             })
             .count();
         assert_eq!(

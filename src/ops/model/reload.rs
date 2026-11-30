@@ -55,7 +55,9 @@ pub fn run(args: ReloadArgs, global: &crate::args::GlobalArgs) -> Result<crate::
 }
 
 fn listen_of(global: &crate::args::GlobalArgs) -> Result<String> {
-    let (path, _) = crate::args::config_path(global);
+    let Some((path, _)) = crate::args::config_path(global) else {
+        return Ok("127.0.0.1:8080".to_string());
+    };
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("read {} (or pass `--server host:port`)", path.display()))?;
     let table: toml::Table = toml::from_str(&text)?;

@@ -371,13 +371,8 @@ fn try_candidate(
         return false;
     }
     binding.nodes[p] = Some(t);
-    unify(
-        trace,
-        shape,
-        &shape.trees[p],
-        &uses.trees[t],
-        &mut binding,
-    ) && extend(trace, uses, shape, step + 1, anchor, binding, done)
+    unify(trace, shape, &shape.trees[p], &uses.trees[t], &mut binding)
+        && extend(trace, uses, shape, step + 1, anchor, binding, done)
 }
 
 fn extend(
@@ -393,13 +388,15 @@ fn extend(
         return done(&binding);
     };
     match how {
-        Step::Anchor(p) => try_candidate(trace, uses, shape, step, anchor, p, anchor, binding, done),
+        Step::Anchor(p) => {
+            try_candidate(trace, uses, shape, step, anchor, p, anchor, binding, done)
+        }
         Step::Defines(p, v) => {
             let bound = binding.values[v.0 as usize].expect("a step follows a bound value");
             match trace.values[bound.0 as usize].def {
-                Def::Op(i) if (i as usize) < trace.nodes.len() => {
-                    try_candidate(trace, uses, shape, step, anchor, p, i as usize, binding, done)
-                }
+                Def::Op(i) if (i as usize) < trace.nodes.len() => try_candidate(
+                    trace, uses, shape, step, anchor, p, i as usize, binding, done,
+                ),
                 _ => false,
             }
         }

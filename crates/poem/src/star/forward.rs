@@ -101,10 +101,7 @@ fn operand_value(like: &Value, v: Star<'_>, op: &str) -> anyhow::Result<Value> {
     match unpack_operand(v) {
         Some(Operand::Val(y)) => Ok(y),
         Some(Operand::Scalar(s)) => dsl(op, || ew::fill(like, s)),
-        None => anyhow::bail!(
-            "{op}: expected a value or number, got {}",
-            v.get_type()
-        ),
+        None => anyhow::bail!("{op}: expected a value or number, got {}", v.get_type()),
     }
 }
 
@@ -925,8 +922,8 @@ pub(crate) fn ops(builder: &mut GlobalsBuilder) {
             ("gather", "transpose"),
             ("linear", "einsum"),
         ] {
-            if let Some(op) = crate::star::bind::every_op()
-                .find(|op| op.module == module && op.name == name)
+            if let Some(op) =
+                crate::star::bind::every_op().find(|op| op.module == module && op.name == name)
             {
                 ops.set(name, crate::star::bind::OpValue(op));
             }
@@ -1008,9 +1005,9 @@ fn extern_op_fn(builder: &mut GlobalsBuilder) {
             if let Some(h) = item.downcast_ref::<ValueHandle>() {
                 val_ins.push(held(*h));
             } else if let Some(w) = item.downcast_ref::<crate::star::values::WeightValue>() {
-                let first = val_ins
-                    .first()
-                    .ok_or_else(|| anyhow::anyhow!("`ops.extern_op`: first input must be a tensor Value"))?;
+                let first = val_ins.first().ok_or_else(|| {
+                    anyhow::anyhow!("`ops.extern_op`: first input must be a tensor Value")
+                })?;
                 extra_ids.push(first.rec().weight(&w.0));
             } else if let Some(c) = item.downcast_ref::<CacheHandle>() {
                 extra_ids.push(c.0);
@@ -1021,9 +1018,9 @@ fn extern_op_fn(builder: &mut GlobalsBuilder) {
                 );
             }
         }
-        let first = val_ins
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("`ops.extern_op` requires at least one tensor Value input"))?;
+        let first = val_ins.first().ok_or_else(|| {
+            anyhow::anyhow!("`ops.extern_op` requires at least one tensor Value input")
+        })?;
         let lead_rows = first.rows();
 
         let mut out_tys: Vec<Ty> = Vec::with_capacity(outs.items.len());
@@ -1094,8 +1091,10 @@ fn extern_op_fn(builder: &mut GlobalsBuilder) {
                 .into_iter()
                 .map(|(o, i)| {
                     Ok((
-                        usize::try_from(o).map_err(|_| anyhow::anyhow!("negative alias out index"))?,
-                        usize::try_from(i).map_err(|_| anyhow::anyhow!("negative alias in index"))?,
+                        usize::try_from(o)
+                            .map_err(|_| anyhow::anyhow!("negative alias out index"))?,
+                        usize::try_from(i)
+                            .map_err(|_| anyhow::anyhow!("negative alias in index"))?,
                     ))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?,
@@ -1113,13 +1112,17 @@ fn extern_op_fn(builder: &mut GlobalsBuilder) {
             )
         })?;
         if produced.len() == 1 {
-            Ok(eval.heap().alloc(hold(produced.into_iter().next().unwrap())))
+            Ok(eval
+                .heap()
+                .alloc(hold(produced.into_iter().next().unwrap())))
         } else {
             let handles: Vec<Star<'v>> = produced
                 .into_iter()
                 .map(|v| eval.heap().alloc(hold(v)))
                 .collect();
-            Ok(eval.heap().alloc(starlark::values::tuple::AllocTuple(handles)))
+            Ok(eval
+                .heap()
+                .alloc(starlark::values::tuple::AllocTuple(handles)))
         }
     }
 }

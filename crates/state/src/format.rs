@@ -413,7 +413,8 @@ mod tests {
         assert_eq!(p1.planes[1].heads, 0);
         assert_eq!(p1.bytes(2), 2 * 2 * 4 * 2);
         let src: Vec<u8> = (0..p1.bytes(2) as u8).collect();
-        let replicated = reshard(&src, 2, &p1, &p4).expect("reshards replicated latent + 0-head plane");
+        let replicated =
+            reshard(&src, 2, &p1, &p4).expect("reshards replicated latent + 0-head plane");
         assert_eq!(replicated.len(), p4.bytes(2));
         // Every destination rank holds an identical copy of the latent plane.
         for rank in 0..4 {

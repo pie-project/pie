@@ -11,7 +11,9 @@ use dtype::Dtype;
 use crate::lower::stablehlo::check::expect;
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Built, Cmp, Combine, Elem, Fold, Func, ScatterDims, Val};
-use crate::lower::stablehlo::lanes::{DROP, ci, clamp_i, cmp_i, flat_i32, loop_at_most, nonzero, take};
+use crate::lower::stablehlo::lanes::{
+    DROP, ci, clamp_i, cmp_i, flat_i32, loop_at_most, nonzero, take,
+};
 use crate::lower::stablehlo::tensor::{KvPool, Landing, Operand, PageMap, Stored};
 
 /// Keys per step of the pooled readers' flash loop.

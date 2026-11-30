@@ -822,7 +822,9 @@ fn stored_codes(op: &'static str, codes: impl Stored, bits: u32) -> Result<u64, 
     if matches!(codes.dtype(), Dtype::E5m2 | Dtype::E4m3) {
         return Ok(codes.elements());
     }
-    if let Some(per) = crate::lower::stablehlo::pack::codes_per_row(codes.dtype(), u64::from(codes.width())) {
+    if let Some(per) =
+        crate::lower::stablehlo::pack::codes_per_row(codes.dtype(), u64::from(codes.width()))
+    {
         if crate::lower::stablehlo::pack::code_bits(codes.dtype()) != Some(bits) {
             return Err(refuse(
                 op,
@@ -1246,7 +1248,9 @@ pub(crate) fn tile_projection(
 }
 
 /// A kernel spec landing its rows in bf16 (no bias follows).
-fn bf16_rows(spec: Option<crate::lower::stablehlo::linear::moe_gmm::Gmm>) -> Option<crate::lower::stablehlo::linear::moe_gmm::Gmm> {
+fn bf16_rows(
+    spec: Option<crate::lower::stablehlo::linear::moe_gmm::Gmm>,
+) -> Option<crate::lower::stablehlo::linear::moe_gmm::Gmm> {
     spec.map(|s| crate::lower::stablehlo::linear::moe_gmm::Gmm {
         out: Elem::Bf16,
         ..s
@@ -2614,11 +2618,15 @@ pub fn experts(
     } else {
         1
     };
-    let stepped = |s: crate::lower::stablehlo::linear::moe_gmm::Gmm| crate::lower::stablehlo::linear::moe_gmm::Gmm { run, ..s };
+    let stepped = |s: crate::lower::stablehlo::linear::moe_gmm::Gmm| {
+        crate::lower::stablehlo::linear::moe_gmm::Gmm { run, ..s }
+    };
     let (up, dn) = if run > 1 && stepped(up).stepping() && stepped(dn).stepping() {
-        let slack = |s: crate::lower::stablehlo::linear::moe_gmm::Gmm| crate::lower::stablehlo::linear::moe_gmm::Gmm {
-            tiles: s.tiles + run - 1,
-            ..stepped(s)
+        let slack = |s: crate::lower::stablehlo::linear::moe_gmm::Gmm| {
+            crate::lower::stablehlo::linear::moe_gmm::Gmm {
+                tiles: s.tiles + run - 1,
+                ..stepped(s)
+            }
         };
         (slack(up), slack(dn))
     } else {
@@ -2707,9 +2715,16 @@ pub fn experts(
                     dtype: Dtype::Bf16,
                 };
                 let hidden = match glu {
-                    ExpertGlu::Swiglu => crate::lower::stablehlo::linear::mlp::swiglu(f, held, intermediate, into)?,
+                    ExpertGlu::Swiglu => {
+                        crate::lower::stablehlo::linear::mlp::swiglu(f, held, intermediate, into)?
+                    }
                     ExpertGlu::GegluTanh => {
-                        crate::lower::stablehlo::linear::mlp::geglu_tanh_packed(f, held, intermediate, into)?
+                        crate::lower::stablehlo::linear::mlp::geglu_tanh_packed(
+                            f,
+                            held,
+                            intermediate,
+                            into,
+                        )?
                     }
                 };
                 let wb = f.broadcast(ws, &[rows, i64::from(intermediate)], &[0])?;

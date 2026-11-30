@@ -25,9 +25,6 @@
 //! drops state, and nothing here decides how long idle cache stays: that is
 //! the policy's retention keys' (`policy::retention`).
 
-pub mod run;
-pub mod steered;
-
 use std::time::Duration;
 
 pub use ::engine::pressure::{Source, Yield, YieldOutOfRange};

@@ -222,5 +222,8 @@ fn lower_ep_before_shard_tp_propagates_ep_collectives_cleanly() {
         .any(|n| matches!(n.op, Operation::Collective(Collective::AllReduce { .. })));
     assert!(has_ep_dispatch, "EP dispatch preserved after TP sharding");
     assert!(has_ep_combine, "EP combine preserved after TP sharding");
-    assert!(has_tp_allreduce, "TP all-reduce emitted alongside EP collectives");
+    assert!(
+        has_tp_allreduce,
+        "TP all-reduce emitted alongside EP collectives"
+    );
 }

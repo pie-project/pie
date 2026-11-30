@@ -903,19 +903,27 @@ fn expr(e: &Expr, at: At, elem: Elem) -> String {
             let v = o(value);
             match (fmt, to_f32) {
                 (poem_loop::MinifloatFmt::E8m0, true) => {
-                    format!("((({v}) & 0xFFu) == 0u ? __uint_as_float(0x00400000u) : __uint_as_float((({v}) & 0xFFu) << 23u))")
+                    format!(
+                        "((({v}) & 0xFFu) == 0u ? __uint_as_float(0x00400000u) : __uint_as_float((({v}) & 0xFFu) << 23u))"
+                    )
                 }
                 (poem_loop::MinifloatFmt::E8m0, false) => {
                     format!("((__float_as_uint({v}) >> 23u) & 0xFFu)")
                 }
                 (poem_loop::MinifloatFmt::E2m1, true) => {
-                    format!("((((({v}) & 8u) != 0u) ? -1.0f : 1.0f) * (((({v}) & 7u) == 0u) ? 0.0f : (((({v}) & 7u) == 1u) ? 0.5f : (((({v}) & 7u) == 2u) ? 1.0f : (((({v}) & 7u) == 3u) ? 1.5f : (((({v}) & 7u) == 4u) ? 2.0f : (((({v}) & 7u) == 5u) ? 3.0f : (((({v}) & 7u) == 6u) ? 4.0f : 6.0f))))))))")
+                    format!(
+                        "((((({v}) & 8u) != 0u) ? -1.0f : 1.0f) * (((({v}) & 7u) == 0u) ? 0.0f : (((({v}) & 7u) == 1u) ? 0.5f : (((({v}) & 7u) == 2u) ? 1.0f : (((({v}) & 7u) == 3u) ? 1.5f : (((({v}) & 7u) == 4u) ? 2.0f : (((({v}) & 7u) == 5u) ? 3.0f : (((({v}) & 7u) == 6u) ? 4.0f : 6.0f))))))))"
+                    )
                 }
                 (poem_loop::MinifloatFmt::E4m3, true) => {
-                    format!("((((({v}) & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((({v}) >> 3u) & 0xFu) == 0u) ? (float(({v}) & 7u) * 0.001953125f) : ((1.0f + float(({v}) & 7u) * 0.125f) * __uint_as_float(((((({v}) >> 3u) & 0xFu) + 120u) << 23u)))))")
+                    format!(
+                        "((((({v}) & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((({v}) >> 3u) & 0xFu) == 0u) ? (float(({v}) & 7u) * 0.001953125f) : ((1.0f + float(({v}) & 7u) * 0.125f) * __uint_as_float(((((({v}) >> 3u) & 0xFu) + 120u) << 23u)))))"
+                    )
                 }
                 (poem_loop::MinifloatFmt::E5m2, true) => {
-                    format!("((((({v}) & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((({v}) >> 2u) & 0x1Fu) == 0u) ? (float(({v}) & 3u) * 0.000015258789f) : ((1.0f + float(({v}) & 3u) * 0.25f) * __uint_as_float(((((({v}) >> 2u) & 0x1Fu) + 112u) << 23u)))))")
+                    format!(
+                        "((((({v}) & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((({v}) >> 2u) & 0x1Fu) == 0u) ? (float(({v}) & 3u) * 0.000015258789f) : ((1.0f + float(({v}) & 3u) * 0.25f) * __uint_as_float(((((({v}) >> 2u) & 0x1Fu) + 112u) << 23u)))))"
+                    )
                 }
                 (_, false) => format!("__float_as_uint({v})"),
             }

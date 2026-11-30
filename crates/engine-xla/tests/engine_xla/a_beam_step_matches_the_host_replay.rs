@@ -139,10 +139,11 @@ fn search(lanes: u32, rung: u32, folded: u32, steps: u32, seed: u64) -> Option<(
                     let p = f.dynamic_slice(parents_v, &[ci, zero], &[1, i64::from(rung)])?;
                     let p = f.reshape(p, &[i64::from(rung)])?;
                     let a = f.dynamic_slice(at_v, &[ci, zero], &[1, 4])?;
-                    let scalar = |f: &mut Func, k: i64| -> engine_xla::lower::stablehlo::hlo::Built<_> {
-                        let v = f.slice_axis(a, 1, k, k + 1)?;
-                        f.reshape(v, &[])
-                    };
+                    let scalar =
+                        |f: &mut Func, k: i64| -> engine_xla::lower::stablehlo::hlo::Built<_> {
+                            let v = f.slice_axis(a, 1, k, k + 1)?;
+                            f.reshape(v, &[])
+                        };
                     let at = At {
                         folded: scalar(f, 0)?,
                         reserve: scalar(f, 1)?,
@@ -150,9 +151,10 @@ fn search(lanes: u32, rung: u32, folded: u32, steps: u32, seed: u64) -> Option<(
                         live: scalar(f, 3)?,
                     };
                     let step = engine_xla::lower::stablehlo::beam::step(f, layout, st[0], p, at)?;
-                    let row = |f: &mut Func, v, w: u32| -> engine_xla::lower::stablehlo::hlo::Built<_> {
-                        f.reshape(v, &[1, i64::from(w)])
-                    };
+                    let row =
+                        |f: &mut Func, v, w: u32| -> engine_xla::lower::stablehlo::hlo::Built<_> {
+                            f.reshape(v, &[1, i64::from(w)])
+                        };
                     let s_row = row(f, step.state, words)?;
                     let l_row = row(f, step.lists, rung * cap)?;
                     let c_row = row(f, step.copies, rung * 3)?;

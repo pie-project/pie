@@ -69,9 +69,9 @@ fn tiles(trace: &Trace) -> Vec<u32> {
 mod tests {
     use super::*;
     use crate::fixture::{Build, act};
-    use poem_ir::{Dim, Guard, Param, ParamSource, Shard, Ty};
+    use poem_ir::{Dim, Guard, Param, ParamSource, Split, Ty};
 
-    fn u4_matmul_trace(n: u64, k: u64, shard: Shard) -> Trace {
+    fn u4_matmul_trace(n: u64, k: u64, shard: Split) -> Trace {
         let mut b = Build::new();
         let x = b.input(k);
         b.trace.params.push(Param {
@@ -116,7 +116,7 @@ mod tests {
     ///   `U4g64` rather than illegally inheriting a pre-shard `U4g64tiled` tag.
     #[test]
     fn tile_runs_orthogonally_after_shard_and_handles_unaligned_tp() {
-        let cut = |n: u64| Shard::Cut {
+        let cut = |n: u64| Split::Cut {
             axis: 0,
             segments: vec![n],
             heads: vec![],

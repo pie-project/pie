@@ -80,7 +80,8 @@ fn compile(trace: &Trace, gold: &Path, out: &Path) {
 }
 
 fn words(path: &Path) -> Vec<u32> {
-    let (_, v) = engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(path).expect("an h2d file");
+    let (_, v) = engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(path)
+        .expect("an h2d file");
     v.iter().map(|x| x.to_bits()).collect()
 }
 

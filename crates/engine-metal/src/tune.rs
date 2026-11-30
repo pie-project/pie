@@ -1672,7 +1672,9 @@ mod tests {
         std::fs::write(&path, file).unwrap();
         let chip = takes("a tune");
         assert_eq!(
-            chip.ladder::<crate::kernels_metal::tuning::Qmm>().values().next(),
+            chip.ladder::<crate::kernels_metal::tuning::Qmm>()
+                .values()
+                .next(),
             Some(&crate::kernels_metal::tuning::Qmm::Tiled { crossover_tg: 120 }),
             "the tuned decision is there"
         );

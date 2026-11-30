@@ -34,10 +34,10 @@ pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, S
 
 /// The engine the `[cerebras]` boot table describes: the model forward as a wafer program,
 /// guests on the host.
-pub fn open_engine(
+pub fn open(
     config_bytes: &[u8],
     contract_for: ContractFor,
-) -> Result<Box<dyn engine::Engine>, String> {
+) -> Result<Box<dyn engine::DeviceDriver>, String> {
     Ok(Box::new(CerebrasEngine::new(
         Config::parse(config_bytes)?,
         contract_for,

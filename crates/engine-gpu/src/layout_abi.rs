@@ -89,14 +89,17 @@ mod tests {
             .parent()
             .and_then(Path::parent)
             .expect("workspace root");
-        let text = std::fs::read_to_string(
-            root.join("kernels/include/slang_common/pie_layout.slang"),
-        )
-        .expect("missing kernels/include/slang_common/pie_layout.slang");
+        let text =
+            std::fs::read_to_string(root.join("kernels/include/slang_common/pie_layout.slang"))
+                .expect("missing kernels/include/slang_common/pie_layout.slang");
         assert!(text.contains(&format!(
             "static const uint PIE_LAYOUT_ABI_VERSION = {PIE_LAYOUT_ABI_VERSION}u;"
         )));
-        for sym in ["struct PieWindow", "struct PieSeqKvMeta", "struct PieKvRingMeta"] {
+        for sym in [
+            "struct PieWindow",
+            "struct PieSeqKvMeta",
+            "struct PieKvRingMeta",
+        ] {
             assert!(text.contains(sym), "pie_layout.slang missing `{sym}`");
         }
     }

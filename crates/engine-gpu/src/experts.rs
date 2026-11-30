@@ -6,7 +6,7 @@ use checkpoint::plan::{LoadPlan, StorageInstr};
 use engine::load::Tiers;
 use poem_ir::{Def, Operation, Trace, ValueId};
 
-use crate::backend::{Backend, Buffer as _, Frame as _};
+use crate::backend::{Buffer as _, Frame as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 use crate::kernels_slang::Tensor;
@@ -360,7 +360,7 @@ pub fn identity_runs(
 }
 
 #[derive(Debug)]
-pub struct HostTier<B: Backend> {
+pub struct HostTier<B: GpuApi> {
     map: Mapping,
     planes: BTreeMap<u32, HostPlane>,
 
@@ -368,7 +368,7 @@ pub struct HostTier<B: Backend> {
     bytes: u64,
 }
 
-impl<B: Backend> HostTier<B> {
+impl<B: GpuApi> HostTier<B> {
     pub fn new(
         device: &B::Context,
         handles: &Handles<B>,
@@ -439,7 +439,7 @@ impl Kind {
 }
 
 #[derive(Debug)]
-pub struct Seats<B: Backend> {
+pub struct Seats<B: GpuApi> {
     slabs: Vec<(Kind, B::Buffer)>,
 
     seat: [Option<(u32, u64)>; 3],
@@ -453,7 +453,7 @@ pub struct Seats<B: Backend> {
     pending: Cell<usize>,
 }
 
-impl<B: Backend> Seats<B> {
+impl<B: GpuApi> Seats<B> {
     pub fn reserve(
         device: &B::Context,
         handles: &Handles<B>,
@@ -809,7 +809,7 @@ fn admit_streaming(tiers: Tiers) -> Result<()> {
     )))
 }
 
-pub struct Gathered<B: Backend> {
+pub struct Gathered<B: GpuApi> {
     seats: Seats<B>,
 
     key: Cell<Option<(u32, u32, u32)>>,
@@ -817,7 +817,7 @@ pub struct Gathered<B: Backend> {
     unique: RefCell<Vec<i32>>,
 }
 
-impl<B: Backend> std::fmt::Debug for Gathered<B> {
+impl<B: GpuApi> std::fmt::Debug for Gathered<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gathered")
             .field("capacity", &self.seats.capacity())
@@ -825,7 +825,7 @@ impl<B: Backend> std::fmt::Debug for Gathered<B> {
     }
 }
 
-impl<B: Backend> Gathered<B> {
+impl<B: GpuApi> Gathered<B> {
     pub fn reserve(
         device: &B::Context,
         handles: &Handles<B>,

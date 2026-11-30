@@ -391,7 +391,10 @@ pub fn select_bf16_copy(
         || !bank.is_multiple_of(16)
         || fan.route_count < ctx.tuning().mxfp4_bf16_from().max(1)
         || bias.is_some_and(|b| b.dtype != Dtype::Bf16)
-        || matches!(glu, Some(crate::kernels_cuda::linear::gemm_sm100::Glu::Relu2))
+        || matches!(
+            glu,
+            Some(crate::kernels_cuda::linear::gemm_sm100::Glu::Relu2)
+        )
     {
         return Ok(false);
     }

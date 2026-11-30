@@ -60,12 +60,14 @@ fn mixer(s: &Shape, l: usize) -> Mixer {
     };
     match s.layers[l] {
         LayerKind::Gdn => {
-            let g = s.gdn.unwrap_or(crate::kernels_cerebras::compile::plan::GdnSpec {
-                key_heads: 0,
-                value_heads: 0,
-                key_dim: 0,
-                value_dim: 0,
-            });
+            let g = s
+                .gdn
+                .unwrap_or(crate::kernels_cerebras::compile::plan::GdnSpec {
+                    key_heads: 0,
+                    value_heads: 0,
+                    key_dim: 0,
+                    value_dim: 0,
+                });
             Mixer::Gdn {
                 k_heads: g.key_heads,
                 v_heads: g.value_heads,
@@ -111,11 +113,7 @@ fn body(s: &Shape, l: usize) -> LayerBody {
     // the q / k / v projections' biases and head norms at the column roots
     let mut qk = Vec::new();
     if a.bias {
-        qk.push(with(
-            "elemwise.binary",
-            0,
-            &["q_bias", "k_bias", "v_bias"],
-        ));
+        qk.push(with("elemwise.binary", 0, &["q_bias", "k_bias", "v_bias"]));
     }
     if a.qk_norm && !matches!(s.layers[l], LayerKind::Gdn) {
         qk.push(with("elemwise.rmsnorm", 0, &["q_norm"]));

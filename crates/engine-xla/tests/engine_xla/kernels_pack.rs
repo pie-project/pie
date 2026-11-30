@@ -13,13 +13,13 @@ use engine_xla::bench::{assert_close, client, round_bf16};
 use engine_xla::device::element_type;
 use engine_xla::emit::{Cx, Emit, Env};
 use engine_xla::handle::{Bank, Tensor};
-use engine_xla::pack;
-use engine_xla::pjrt::Arg;
-use engine_xla::trace::storage;
 use engine_xla::lower::stablehlo::gather;
 use engine_xla::lower::stablehlo::hlo::{Func, Val, bf16_bits};
 use engine_xla::lower::stablehlo::linear::moe;
 use engine_xla::lower::stablehlo::tuning::{MoePath, Tuning};
+use engine_xla::pack;
+use engine_xla::pjrt::Arg;
+use engine_xla::trace::storage;
 
 fn hash(i: usize, seed: u32) -> u32 {
     (i as u32)
@@ -128,7 +128,11 @@ struct Roots {
 }
 
 impl Env for Roots {
-    fn read(&mut self, f: &mut Func, t: Tensor) -> Result<Val, engine_xla::lower::stablehlo::Error> {
+    fn read(
+        &mut self,
+        f: &mut Func,
+        t: Tensor,
+    ) -> Result<Val, engine_xla::lower::stablehlo::Error> {
         let v = if let Some(&v) = self.current.get(&t.buf) {
             v
         } else {
@@ -148,7 +152,12 @@ impl Env for Roots {
         }
     }
 
-    fn write(&mut self, _f: &mut Func, t: Tensor, v: Val) -> Result<(), engine_xla::lower::stablehlo::Error> {
+    fn write(
+        &mut self,
+        _f: &mut Func,
+        t: Tensor,
+        v: Val,
+    ) -> Result<(), engine_xla::lower::stablehlo::Error> {
         self.current.insert(t.buf, v);
         self.written.insert(t.buf);
         Ok(())

@@ -3,7 +3,9 @@
 //! groups), `cy.csl`. Their params from the plan ([`kernels`]) and their rcfg writers.
 
 use crate::kernels_cerebras::compile::abi::{Kernel, KernelBuild, Kernels, params};
-use crate::kernels_cerebras::compile::block::head_groups::{CHAIN_IN, CHAIN_OUT, FORWARD, group_dims};
+use crate::kernels_cerebras::compile::block::head_groups::{
+    CHAIN_IN, CHAIN_OUT, FORWARD, group_dims,
+};
 use crate::kernels_cerebras::compile::block::row_runs::{PLAIN_ROW, dims_of};
 use crate::kernels_cerebras::compile::block::token_loop::EMB_IN;
 use crate::kernels_cerebras::compile::block::units::{RELAY_POST, RELAY_PRE, X_IN, X_OUT};

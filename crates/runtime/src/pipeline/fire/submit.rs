@@ -1016,15 +1016,12 @@ pub async fn submit_pass_stamped<C: FireContext>(
             u64::from(keyed),
             page_size,
         );
-        let attach = if !shares || !cuttable || !keyable || !plain_rows(&full) || ends_no_page {
-            Attach::No
-        } else if rs_ws_ids.is_empty() {
-            Attach::Kv
-        } else if let Some(rs) = state {
-            Attach::Checkpoint(rs)
-        } else {
-            Attach::No
-        };
+        let attach = super::promote::attach_of(
+            shares && cuttable && keyable && plain_rows(&full) && !ends_no_page,
+            crate::model::model().eta_caps().pages_per_lane,
+            rs_ws_ids.is_empty(),
+            state,
+        );
         // What this pass claims to compute for others to wait on, held until
         // its last piece settles.
         let mut coalesced: Option<crate::pipeline::coalesce::ClaimGuard> = None;
@@ -1122,18 +1119,35 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // What the fire writes and reads out, for the policies' prompt and
         // generated counts: rows mapped in from the cache are rows of the
         // prompt too.
+        let read_outs: Vec<u64> = full
+            .lanes
+            .iter()
+            .map(|lane| match &lane.readout {
+                ::engine::Readout::None => 0,
+                ::engine::Readout::Last => 1,
+                ::engine::Readout::Rows(rows) => rows.len() as u64,
+            })
+            .collect();
         crate::policy::report(crate::policy::Event::Fired(
             pid,
             full.lanes.iter().map(|lane| lane.tokens.len() as u64).sum(),
-            full.lanes
-                .iter()
-                .map(|lane| match &lane.readout {
-                    ::engine::Readout::None => 0,
-                    ::engine::Readout::Last => 1,
-                    ::engine::Readout::Rows(rows) => rows.len() as u64,
-                })
-                .sum(),
+            read_outs.iter().sum(),
         ));
+        // What the request's output limit leaves the lanes past this pass
+        // (a sequence's: a beam group's lanes read out a row each).
+        let read_out = read_outs.iter().copied().max().unwrap_or(0);
+        let read = ctx
+            .resources()
+            .get(&this)?
+            .read_out
+            .fetch_add(read_out, std::sync::atomic::Ordering::Relaxed)
+            + read_out;
+        let rows_left = ctx
+            .max_tokens()
+            .map(|most| u32::try_from(most.saturating_sub(read)).unwrap_or(u32::MAX));
+        for lane in &mut full.lanes {
+            lane.rows_left = rows_left;
+        }
         if pass_slots.is_some() && shares {
             // It looked, so what it found is measured, nothing included.
             ctx.note_cached(u64::from(supplied));

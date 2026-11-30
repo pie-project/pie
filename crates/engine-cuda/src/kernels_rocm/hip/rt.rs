@@ -314,7 +314,8 @@ pub unsafe fn hipMemcpy(
     // A size-only walk (`crate::kernels_cuda::sizing`) copies nothing to or from a
     // stand-in: a read of one back to the host has no answer, so it refuses.
     if crate::kernels_cuda::sizing::active()
-        && (crate::kernels_cuda::sizing::stands_in(dst.addr()) || crate::kernels_cuda::sizing::stands_in(src.addr()))
+        && (crate::kernels_cuda::sizing::stands_in(dst.addr())
+            || crate::kernels_cuda::sizing::stands_in(src.addr()))
     {
         return if kind == sys::MEMCPY_DEVICE_TO_HOST {
             hipErrorNotSupported
@@ -339,7 +340,8 @@ pub unsafe fn hipMemcpyAsync(
     // A size-only walk (`crate::kernels_cuda::sizing`) copies nothing to or from a
     // stand-in: a read of one back to the host has no answer, so it refuses.
     if crate::kernels_cuda::sizing::active()
-        && (crate::kernels_cuda::sizing::stands_in(dst.addr()) || crate::kernels_cuda::sizing::stands_in(src.addr()))
+        && (crate::kernels_cuda::sizing::stands_in(dst.addr())
+            || crate::kernels_cuda::sizing::stands_in(src.addr()))
     {
         return if kind == sys::MEMCPY_DEVICE_TO_HOST {
             hipErrorNotSupported
@@ -371,7 +373,8 @@ pub unsafe fn hipMemcpyBatchAsync(
         && (0..count).any(|at| {
             // SAFETY: the caller's arrays hold `count` entries.
             let (dst, src) = unsafe { (*dsts.add(at), *srcs.add(at)) };
-            crate::kernels_cuda::sizing::stands_in(dst.addr()) || crate::kernels_cuda::sizing::stands_in(src.addr())
+            crate::kernels_cuda::sizing::stands_in(dst.addr())
+                || crate::kernels_cuda::sizing::stands_in(src.addr())
         })
     {
         return hipSuccess;

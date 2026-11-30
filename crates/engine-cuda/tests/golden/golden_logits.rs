@@ -4232,9 +4232,20 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
 
     // Budget 8192 bytes: stale qwen key is pruned first, then oldest other (`llama`) is evicted
     // so `fresh_qwen` + `newer_other` fit within 8192 bytes.
-    prune_fixtures_dir(&dir, "qwen3-micro-text", "qwen3-micro-text-00000000000000bb.zt", 8192);
-    assert!(!stale_qwen.exists(), "stale key for same model must be pruned");
-    assert!(!old_other.exists(), "oldest fixture must be evicted to satisfy size cap");
+    prune_fixtures_dir(
+        &dir,
+        "qwen3-micro-text",
+        "qwen3-micro-text-00000000000000bb.zt",
+        8192,
+    );
+    assert!(
+        !stale_qwen.exists(),
+        "stale key for same model must be pruned"
+    );
+    assert!(
+        !old_other.exists(),
+        "oldest fixture must be evicted to satisfy size cap"
+    );
     assert!(newer_other.exists(), "newer fixture within cap must remain");
     assert!(fresh_qwen.exists(), "active fixture must never be evicted");
 

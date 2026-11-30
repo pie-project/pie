@@ -43,7 +43,7 @@ fn the_modulations_answer_the_reference() {
         return;
     };
     let t = |buf: u32, rows: usize, width: usize, dtype: Dtype| {
-        kernels_slang::Tensor::new(buf, rows as u32, width as u32, dtype)
+        engine_gpu::kernels_slang::Tensor::new(buf, rows as u32, width as u32, dtype)
     };
     let (rows, width) = (4usize, 96usize);
     let n = rows * width;
@@ -80,14 +80,14 @@ fn the_modulations_answer_the_reference() {
                 let shape =
                     format!("form {form}, {act:?} rows, {md:?} modulation, mapped {mapped}");
                 let sf = [
-                    kernels_slang::elemwise::modulate::Form::ScaleShift,
-                    kernels_slang::elemwise::modulate::Form::Scale,
-                    kernels_slang::elemwise::modulate::Form::TanhGate,
+                    engine_gpu::kernels_slang::elemwise::modulate::Form::ScaleShift,
+                    engine_gpu::kernels_slang::elemwise::modulate::Form::Scale,
+                    engine_gpu::kernels_slang::elemwise::modulate::Form::TanhGate,
                 ][form];
 
                 let y = gpu.zeros(2 * n);
                 gpu.run(|c| {
-                    kernels_slang::elemwise::modulate::modulate(
+                    engine_gpu::kernels_slang::elemwise::modulate::modulate(
                         c,
                         sf,
                         t(x, rows, width, act),
@@ -121,7 +121,7 @@ fn the_modulations_answer_the_reference() {
 
             let r = up(&mut gpu, &rv, act);
             gpu.run(|c| {
-                kernels_slang::elemwise::modulate::gated_residual_add(
+                engine_gpu::kernels_slang::elemwise::modulate::gated_residual_add(
                     c,
                     t(r, rows, width, act),
                     gt,

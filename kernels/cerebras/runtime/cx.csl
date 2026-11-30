@@ -35,6 +35,9 @@ param SSQL: u16 = 1;   // (NRM 0) 1: x g goes first, the sum of squares (only CY
 param XKEEP: u16 = 0;  // 1 (diagnostics): copies of each reduction's sum (xred) and x after each layer
 param XDLY: u16 = 0;   // (NRM 2, diagnostics) unit 0's wait after the embedding chunk arrives
 param FIFOW: u16 = 32; // the reductions' FIFO depth (words)
+param SEATS: u16 = 1;  // a ring of seats (ops/seats.csl): unit 0 takes each seat's first x from xs //+seats
+param EMQ: u16 = 0;    // (seats) 1: the token loop's embeddings into a FIFO (at least a seat a unit) //+seats
+param EMW: u16 = 1;    // (seats, HG 1) the most words a group root takes a pass (its x and its chain's) //+seats
 
 const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
 const fab = @import_module("ops/fabric.csl", .{ .NQ = if (HG == 1) 6 else 5 });
@@ -73,6 +76,9 @@ const x_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Hc} -> x[i] });
 const xw_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{HW} -> x[i] });
 const t_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Hc} -> t[i] });
 const t1_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NT} -> t[i] });
+var xs = @zeros([SEATS * Hc]f32);   // (host-written, unit 0) each seat's x at the launch's first lap //+seats
+var xs_ptr: [*]f32 = &xs; //+seats
+const xs_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Hc} -> xs[i] }); //+seats
 fn keep_red(i: u16) void { if (XKEEP == 0) { return; } @fmovs(@set_dsd_length(@increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |j|{NXRED} -> xred[j] }), @as(i16, i * Hc), f32), Hc), t_d); }
 fn keep_x(l: u16) void { if (XKEEP == 0) { return; } @fmovs(@set_dsd_length(@increment_dsd_offset(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NDBG} -> xdbg[i] }), @as(i16, l * Hc), f32), Hc), x_d); }
 
@@ -91,6 +97,44 @@ const C_PARK: color = @get_color(16);
 const ut_a = @get_ut_id(4);
 const ut_b = @get_ut_id(5);
 const red = @import_module("ops/red.csl", .{ .fab = fab, .IN1 = q_e, .IN2 = q_w, .OUT = q_lo, .LOOP = q_lb, .UT1 = ut_a, .UT2 = ut_b, .FIFOW = FIFOW });
+// (seats, unit 0) the token loop's embeddings into a FIFO of a seat's passes, its receive posted //+seats
+// for the launch at its start: the head never waits on unit 0, so more seats than units ride //+seats
+// the loop without the hand-offs closing a cycle; a pass's read out through the loop-back, idle //+seats
+// between the reductions //+seats
+const EMN: u16 = if (EMQ == 1) SEATS * (if (HG == 0) Hc else EMW) else 1; //+seats
+var embuf = @zeros([EMN]f32); //+seats
+const emq = @allocate_fifo(embuf); //+seats
+const ut_e = @get_ut_id(6); //+seats
+const ut_f = @get_ut_id(7); //+seats
+// (HG 1: a group's root alone faces the head, its chain's words after its x) //+seats
+fn em_words(fl: u32) u16 { return Hc + (if (HG == 1) @as(u16, rcfg[RQ + 13]) else 0); } //+seats
+fn em_post(fl: u32) void { //+seats
+  if (EMQ == 1 and (fl & 4) != 0 and (HG == 0 or (fl & 128) == 0)) { @fmovs(emq, fab.fin(q_em, @as(u16, n_steps) * em_words(fl)), .{ .async = true, .ut_id = ut_e }); } //+seats
+} //+seats
+fn em_take(fl: u32, d: mem1d_dsd) void { //+seats
+  if (EMQ == 0) { //+seats
+    @fmovs(d, fab.fin(q_em, Hc)); //+seats
+    if (HG == 1 and em_words(fl) > Hc) { @fmovs(fab.fout(q_co, em_words(fl) - Hc), fab.fin(q_em, em_words(fl) - Hc)); } //+seats
+    return; //+seats
+  } //+seats
+  @fmovs(fab.fout(q_lo, em_words(fl)), emq, .{ .async = true, .ut_id = ut_f }); //+seats
+  @fmovs(d, fab.fin(q_lb, Hc)); //+seats
+  if (HG == 1 and em_words(fl) > Hc) { @fmovs(fab.fout(q_co, em_words(fl) - Hc), fab.fin(q_lb, em_words(fl) - Hc)); } //+seats
+} //+seats
+// (the head sends the last laps' tokens too: after its passes, unit 0 keeps their embeddings in xs, //+seats
+// the next launch's first lap's x wherever the host writes none) //+seats
+fn em_keep(fl: u32) void { //+seats
+  if ((HOSTX == 0 and (fl & 1) == 0) or (fl & 4) == 0) { return; } //+seats
+  var k: u16 = 0; //+seats
+  while (k < SEATS and @as(u32, k) < n_steps) : (k += 1) { //+seats
+    const d = @increment_dsd_offset(xs_d, @as(i16, k * Hc), f32); //+seats
+    if (HG == 1 and (fl & 128) != 0) { //+seats
+      @fmovs(d, fab.fin(q_ci, Hc)); //+seats
+      const nfe = @as(u16, rcfg[RQ + 13]); //+seats
+      if (nfe > 0) { @fmovs(fab.fout(q_co, nfe), fab.fin(q_ci, nfe)); } //+seats
+    } else { em_take(fl, d); } //+seats
+  } //+seats
+} //+seats
 
 // rcfg: see the header (runtime words, so every unit shares the image)
 const NR: u16 = 12;
@@ -207,18 +251,22 @@ fn take(go: u16, i: u16) void {
 // x in: the host's, the handoff's (2 Hc + 1), or (unit 0) the token loop's embedding, scaled
 fn x_in1(s: u32, fl: u32) void {
   if (HOSTX == 0 and (fl & 1) == 0) { @fmovs(xw_d, fab.fin(q_hi, HW)); return; }
-  if (s > 0 and (fl & 4) != 0) {     // the wafer loop's next token (else the host's x)
+  if (s > 0 and (fl & 4) != 0) {     // the wafer loop's next token (else the host's x) //-seats
+  if (s < SEATS) { @fmovs(x_d, @increment_dsd_offset(xs_d, @as(i16, @as(u16, s) * Hc), f32)); }   // a seat's first lap //+seats
+  else if ((fl & 4) != 0) {     // the wafer loop's next token (else the host's x) //+seats
     if (HG == 1) {
       const nfe = @as(u16, rcfg[RQ + 13]);
       if ((fl & 128) != 0) {
         @fmovs(x_d, fab.fin(q_ci, Hc));
         if (nfe > 0) { @fmovs(fab.fout(q_co, nfe), fab.fin(q_ci, nfe)); }
       } else {
-        @fmovs(x_d, fab.fin(q_em, Hc));
-        if (nfe > 0) { @fmovs(fab.fout(q_co, nfe), fab.fin(q_em, nfe)); }
+        @fmovs(x_d, fab.fin(q_em, Hc)); //-seats
+        if (nfe > 0) { @fmovs(fab.fout(q_co, nfe), fab.fin(q_em, nfe)); } //-seats
+        em_take(fl, x_d); //+seats
       }
     } else {
-      @fmovs(x_d, fab.fin(q_em, Hc));
+      @fmovs(x_d, fab.fin(q_em, Hc)); //-seats
+      em_take(fl, x_d); //+seats
     }
   }
   @fmuls(x_d, x_d, gam32[K * GL]);                                 // the embedding scale
@@ -338,9 +386,12 @@ task pass_task() void {
   var s: u32 = 0;
   while (s < n_steps) : (s += 1) {
     const fl = rcfg[RQ + 7];
+    if (s == 0) { em_post(fl); } //+seats
     if (NRM == 1) { x_in1(s, fl); }
     else if (HOSTX == 0 and (fl & 1) == 0) { @fmovs(x_d, fab.fin(q_hi, Hc)); }
-    else if (s > 0 and (fl & 4) != 0) { @fmovs(x_d, fab.fin(q_em, Hc)); if (NRM == 2) { xdly(); } }   // the wafer loop's next token
+    else if (s < SEATS) { @fmovs(x_d, @increment_dsd_offset(xs_d, @as(i16, @as(u16, s) * Hc), f32)); }   // a seat's first lap //+seats
+    else if (s > 0 and (fl & 4) != 0) { @fmovs(x_d, fab.fin(q_em, Hc)); if (NRM == 2) { xdly(); } }   // the wafer loop's next token //-seats
+    else if ((fl & 4) != 0) { em_take(fl, x_d); if (NRM == 2) { xdly(); } }   // the wafer loop's next token //+seats
     stamp(0);
     var l: u16 = 0;
     while ((DIAG & 1) == 0 and l < (if ((DIAG & 2) != 0) 1 else K)) : (l += 1) {
@@ -351,6 +402,7 @@ task pass_task() void {
     else if (HOSTX == 0 and (fl & 2) == 0) { @fmovs(fab.fout(q_ho, Hc), x_d); }
     stamp(K + 1);
   }
+  em_keep(rcfg[RQ + 7]); //+seats
   sys_mod.unblock_cmd_stream();
 }
 fn compute(steps: u32, start_pos: u32) void {
@@ -373,6 +425,7 @@ comptime {
   @initialize_queue(q_mc, .{ .color = C_PARK });
   @initialize_queue(q_ho, .{ .color = C_PARK });
   @export_symbol(x_ptr, "x");
+  @export_symbol(xs_ptr, "xs"); //+seats
   @export_symbol(xdbg_ptr, "xdbg");
   @export_symbol(xred_ptr, "xred");
   @export_symbol(tdbg_ptr, "tdbg");

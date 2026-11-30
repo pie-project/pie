@@ -1,5 +1,5 @@
-use crate::run::{Run, one_token};
 use crate::kernels_cuda::RaggedTensor;
+use crate::run::{Run, one_token};
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::Ssm;
 use poem_ir::ValueId;

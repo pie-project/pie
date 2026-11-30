@@ -4,12 +4,12 @@ use crate::Op;
 use crate::value::ValueId;
 
 /// A logical communicator: the channel a collective synchronises over,
-/// shared by `poem-ir`, `comm`, the engines and `shard`.
+/// shared by `poem-ir`, `comm`, `engine`, and `shard`.
 ///
 /// The number names a channel; it carries no meaning for compiler rules.
 /// Rules that depend on what a collective does ask the variant
-/// ([`Collective::is_tp_reduce`], [`Collective::is_expert_exchange`]), never
-/// the id.
+/// ([`Collective::is_tp_reduce`], [`Collective::is_expert_exchange`], [`Collective::is_p2p`]),
+/// never the id.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -28,16 +28,44 @@ pub enum Collective {
         buf: ValueId,
         #[output(alias = buf)]
         buf_out: ValueId,
+        #[serde(default)]
+        comm: CommId,
     },
     AllGather {
         #[input]
         x: ValueId,
         #[output]
         y: ValueId,
+        #[serde(default)]
+        comm: CommId,
     },
     ReduceScatter {
         #[input]
         x: ValueId,
+        #[output]
+        y: ValueId,
+        #[serde(default)]
+        comm: CommId,
+    },
+    /// Point-to-point activation / side-output send across pipeline stages or
+    /// peers on `comm` (DCE liveness root; inherits the producing value's `Guard`).
+    Send {
+        #[input]
+        x: ValueId,
+        #[serde(default)]
+        comm: CommId,
+        dst_stage: u32,
+        #[serde(default)]
+        tag: u32,
+    },
+    /// Point-to-point activation / side-output receive from an upstream pipeline
+    /// stage or peer on `comm` (inherits the matching `Send`'s `Guard`).
+    Recv {
+        #[serde(default)]
+        comm: CommId,
+        src_stage: u32,
+        #[serde(default)]
+        tag: u32,
         #[output]
         y: ValueId,
     },
@@ -46,7 +74,7 @@ pub enum Collective {
     /// each rank holding one of its `top_k` routes. `routes` are logical
     /// experts (of `experts`); the engine attaches the placement of MoE layer
     /// `layer` (logical expert → physical slots, `slots` on each rank, a
-    /// replica picked per route as a pure function of the source rank, token
+    /// replica picked per route as a pure function of the source rank, token,
     /// and route) from its expert tier. This rank receives `rows`
     /// (`ep · tokens` rows, ordered by source rank and token, padding past
     /// the received ones), and in `local` the local slot each of a row's
@@ -68,6 +96,8 @@ pub enum Collective {
         slots: u32,
         top_k: u32,
         layer: u32,
+        #[serde(default)]
+        comm: CommId,
         #[output]
         rows: ValueId,
         #[output(I32)]
@@ -93,6 +123,8 @@ pub enum Collective {
         local: ValueId,
         ep: u32,
         top_k: u32,
+        #[serde(default)]
+        comm: CommId,
         #[output]
         routed: ValueId,
     },
@@ -101,14 +133,17 @@ pub enum Collective {
 impl Collective {
     /// A tensor-parallel reduction over one stage's ranks: `AllReduce`,
     /// `AllGather` or `ReduceScatter`. Every variant is listed, so a new one
-    /// (a pipeline `Send`/`Recv`, say) is classified on purpose.
+    /// (such as pipeline `Send`/`Recv`) is classified on purpose.
     #[must_use]
     pub const fn is_tp_reduce(&self) -> bool {
         match self {
             Collective::AllReduce { .. }
             | Collective::AllGather { .. }
             | Collective::ReduceScatter { .. } => true,
-            Collective::Dispatch { .. } | Collective::Combine { .. } => false,
+            Collective::Dispatch { .. }
+            | Collective::Combine { .. }
+            | Collective::Send { .. }
+            | Collective::Recv { .. } => false,
         }
     }
 
@@ -120,8 +155,36 @@ impl Collective {
             Collective::Dispatch { .. } | Collective::Combine { .. } => true,
             Collective::AllReduce { .. }
             | Collective::AllGather { .. }
-            | Collective::ReduceScatter { .. } => false,
+            | Collective::ReduceScatter { .. }
+            | Collective::Send { .. }
+            | Collective::Recv { .. } => false,
         }
+    }
+
+    /// Returns the logical [`CommId`] carrying this collective or P2P operation.
+    #[must_use]
+    pub const fn comm(&self) -> CommId {
+        match *self {
+            Collective::AllReduce { comm, .. }
+            | Collective::AllGather { comm, .. }
+            | Collective::ReduceScatter { comm, .. }
+            | Collective::Send { comm, .. }
+            | Collective::Recv { comm, .. }
+            | Collective::Dispatch { comm, .. }
+            | Collective::Combine { comm, .. } => comm,
+        }
+    }
+
+    /// True for point-to-point pipeline/peer transfers (`Send` / `Recv`).
+    #[must_use]
+    pub const fn is_p2p(&self) -> bool {
+        matches!(self, Collective::Send { .. } | Collective::Recv { .. })
+    }
+
+    /// True if DCE must retain this node as a side-effectful liveness root.
+    #[must_use]
+    pub const fn is_liveness_root(&self) -> bool {
+        matches!(self, Collective::Send { .. })
     }
 }
 
@@ -132,9 +195,33 @@ mod tests {
     fn every_variant() -> Vec<Collective> {
         let v = ValueId(0);
         vec![
-            Collective::AllReduce { buf: v, buf_out: v },
-            Collective::AllGather { x: v, y: v },
-            Collective::ReduceScatter { x: v, y: v },
+            Collective::AllReduce {
+                buf: v,
+                buf_out: v,
+                comm: CommId::DEFAULT_TP,
+            },
+            Collective::AllGather {
+                x: v,
+                y: v,
+                comm: CommId::DEFAULT_TP,
+            },
+            Collective::ReduceScatter {
+                x: v,
+                y: v,
+                comm: CommId::DEFAULT_TP,
+            },
+            Collective::Send {
+                x: v,
+                comm: CommId(100),
+                dst_stage: 1,
+                tag: 0,
+            },
+            Collective::Recv {
+                comm: CommId(100),
+                src_stage: 0,
+                tag: 0,
+                y: v,
+            },
             Collective::Dispatch {
                 x: v,
                 routes: v,
@@ -144,6 +231,7 @@ mod tests {
                 slots: 4,
                 top_k: 2,
                 layer: 0,
+                comm: CommId(1),
                 rows: v,
                 local: v,
                 row_weights: None,
@@ -156,18 +244,17 @@ mod tests {
                 local: v,
                 ep: 2,
                 top_k: 2,
+                comm: CommId(1),
                 routed: v,
             },
         ]
     }
 
     #[test]
-    fn every_collective_is_a_tp_reduce_or_an_expert_exchange_never_both() {
+    fn every_collective_variant_classification_is_disjoint() {
         for c in every_variant() {
-            let (tp, ep) = (c.is_tp_reduce(), c.is_expert_exchange());
-            assert!(tp != ep, "{c:?}: tp_reduce={tp} expert_exchange={ep}");
-            let want_ep = matches!(c, Collective::Dispatch { .. } | Collective::Combine { .. });
-            assert_eq!(ep, want_ep, "{c:?}");
+            let (tp, ep, p2p) = (c.is_tp_reduce(), c.is_expert_exchange(), c.is_p2p());
+            assert_eq!(u8::from(tp) + u8::from(ep) + u8::from(p2p), 1, "{c:?}");
         }
     }
 

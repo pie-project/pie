@@ -1619,10 +1619,15 @@ mod tests {
 
     #[test]
     fn external_mosaic_mlir_config_embeds_base64_and_scoped_vmem() {
-        let cfg = emit_external_mlir_config("module attributes {stable_mosaic.version = 17 : i32} {}", 16384);
+        let cfg = emit_external_mlir_config(
+            "module attributes {stable_mosaic.version = 17 : i32} {}",
+            16384,
+        );
         assert!(cfg.contains("\"serialization_format\": 1"));
         assert!(cfg.contains("\"needs_layout_passes\": true"));
-        assert!(cfg.contains("\"scoped_memory_configs\": [{\"memory_space\": 1, \"offset\": 0, \"size\": 16384}]"));
+        assert!(cfg.contains(
+            "\"scoped_memory_configs\": [{\"memory_space\": 1, \"offset\": 0, \"size\": 16384}]"
+        ));
         let plain = emit_external_mlir_config("module {}", 0);
         assert!(!plain.contains("scoped_memory_configs"));
     }

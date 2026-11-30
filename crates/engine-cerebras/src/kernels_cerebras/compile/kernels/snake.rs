@@ -3,11 +3,15 @@
 //! attention / GDN mixers), `cx.csl`, `cy.csl`. Their params from the plan ([`kernels`]) and
 //! their rcfg writers.
 
-use crate::kernels_cerebras::compile::abi::{FILLER, Kernel, KernelBuild, Kernels, Lit, Params, params};
+use crate::kernels_cerebras::compile::abi::{
+    FILLER, Kernel, KernelBuild, Kernels, Lit, Params, params,
+};
 use crate::kernels_cerebras::compile::block::gdn::{GDN, Gdn, SOURCE_NONE};
 use crate::kernels_cerebras::compile::block::segments::{ONORM, ONORM_CAST};
 use crate::kernels_cerebras::compile::block::token_loop::EMB_IN;
-use crate::kernels_cerebras::compile::block::units::{RELAY_POST, RELAY_PRE, ROW_CAST, X_IN, X_OUT};
+use crate::kernels_cerebras::compile::block::units::{
+    RELAY_POST, RELAY_PRE, ROW_CAST, X_IN, X_OUT,
+};
 use crate::kernels_cerebras::compile::plan::LayerKind;
 use crate::kernels_cerebras::compile::program::Program;
 use crate::kernels_cerebras::compile::role::{Kind, Place};

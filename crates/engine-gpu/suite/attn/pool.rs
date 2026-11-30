@@ -4,8 +4,8 @@
 //! the block mean, the entry store, and the attention over pooled entries
 //! with its LSE, causal and selected.
 
-use kernels_slang::attn::pool::PoolState;
-use kernels_slang::{KvPool, RaggedTensor, Segments, Tensor};
+use engine_gpu::kernels_slang::attn::pool::PoolState;
+use engine_gpu::kernels_slang::{KvPool, RaggedTensor, Segments, Tensor};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -80,7 +80,7 @@ fn the_compressed_pool_answers_the_reference() {
         let vt = t(vb, n, 1, Dtype::U8);
         if prefill {
             gpu.run(|c| {
-                kernels_slang::attn::pool::boundary_prefill(
+                engine_gpu::kernels_slang::attn::pool::boundary_prefill(
                     c,
                     rag,
                     i32t(own, n),
@@ -93,7 +93,7 @@ fn the_compressed_pool_answers_the_reference() {
             });
         } else {
             gpu.run(|c| {
-                kernels_slang::attn::pool::boundary_decode(
+                engine_gpu::kernels_slang::attn::pool::boundary_decode(
                     c,
                     i32t(pos, n),
                     i32t(own, n),
@@ -150,7 +150,7 @@ fn the_compressed_pool_answers_the_reference() {
         &[[want_kv, want_sc].concat()],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::pool::state_write(
+                engine_gpu::kernels_slang::attn::pool::state_write(
                     c,
                     bt(kv, 3, width),
                     bt(sc, 3, width),
@@ -215,7 +215,7 @@ fn the_compressed_pool_answers_the_reference() {
             &[want],
             &|g, o| {
                 g.run(|c| {
-                    kernels_slang::attn::pool::gather(
+                    engine_gpu::kernels_slang::attn::pool::gather(
                         c,
                         i32t(bpb, 3),
                         i32t(brb, 3),
@@ -257,7 +257,7 @@ fn the_compressed_pool_answers_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::index::block_mean(
+                engine_gpu::kernels_slang::attn::index::block_mean(
                     c,
                     i32t(bpb, 3),
                     i32t(brb, 3),
@@ -285,7 +285,7 @@ fn the_compressed_pool_answers_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::pool::kv_append(
+                engine_gpu::kernels_slang::attn::pool::kv_append(
                     c,
                     bt(ent, 3, HD),
                     i32t(bpb, 3),
@@ -380,7 +380,7 @@ fn the_compressed_pool_answers_the_reference() {
         &[causal_o, causal_l],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::pool::attention_lse(
+                engine_gpu::kernels_slang::attn::pool::attention_lse(
                     c,
                     qt,
                     i32t(ap, 3),
@@ -404,7 +404,7 @@ fn the_compressed_pool_answers_the_reference() {
         &[sel_o, sel_l],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::pool::attention_lse_selected(
+                engine_gpu::kernels_slang::attn::pool::attention_lse_selected(
                     c,
                     qt,
                     i32t(ap, 3),

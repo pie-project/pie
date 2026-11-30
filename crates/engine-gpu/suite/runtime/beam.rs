@@ -12,8 +12,8 @@
 
 use engine::beam::{Fire, State, fault, step};
 use engine_gpu::guest::state::BeamLayout;
-use kernels_slang::runtime::beam::{self as kb, Records};
-use kernels_slang::{Segments, Tensor};
+use engine_gpu::kernels_slang::runtime::beam::{self as kb, Records};
+use engine_gpu::kernels_slang::{Segments, Tensor};
 use poem_ir::Dtype;
 
 use crate::gpu::Gpu;

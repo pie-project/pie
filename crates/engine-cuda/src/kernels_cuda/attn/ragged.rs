@@ -5,7 +5,9 @@ use crate::kernels_cuda::attn::fa2::{self, RaggedArm, RaggedPoint};
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::attn::plan::Device;
 use crate::kernels_cuda::error::Error;
-use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
+};
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
 

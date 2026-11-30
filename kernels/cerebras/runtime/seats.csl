@@ -1,0 +1,73 @@
+// wafer/ops/seats.csl: a ring of M seats (block/seats.rs). A launch's passes stream first: seat
+// j's sstr[j] rows one pass after another, a seat after another; then laps, pass s past the streams
+// seat s % M's lap s / M. Each seat holds its own sequence. The host writes each seat's position at
+// its first row and the rows it streams above (spos: written where the launch before left it
+// elsewhere: a launch ends with each windowed seat's spos at its next row) and its KV window's first
+// position (sbase, changed only at a seat's position 0); a seat at position 0 restarts its own state
+// alone.
+//
+// Params: M (seats).
+param M: u16;
+
+var spos = @zeros([M]u32);   // host-written: each seat's position at its first row of the launch,
+var spos_ptr: [*]u32 = &spos; // its rows streamed before the laps above (2^16 sstr + position)
+var sstr = @zeros([M]u32);
+var sbase = @zeros([M]u32);  // host-written: each seat's KV window's first position (any)
+var sbase_ptr: [*]u32 = &sbase;
+// the pass's and the next pass's: [0] the seat, [1] its row of its stream or its lap, [2] 1 once
+// lapping
+var cur = @zeros([3]u32);
+var nxt = @zeros([3]u32);
+var cp: [*]u32 = &cur;
+var np: [*]u32 = &nxt;
+
+// (a stream run out: the next seat's, else the laps)
+fn skip(c: [*]u32) void {
+  while (c[2] == 0 and c[1] >= sstr[@as(u16, c[0])]) {
+    c[1] = 0;
+    c[0] += 1;
+    if (c[0] >= @as(u32, M)) { c[0] = 0; c[2] = 1; }
+  }
+}
+fn adv(c: [*]u32) void {
+  if (c[2] == 0) { c[1] += 1; } else {
+    c[0] += 1;
+    if (c[0] >= @as(u32, M)) { c[0] = 0; c[1] += 1; }
+  }
+  skip(c);
+}
+fn pos_of(c: [*]u32) u32 {
+  const j = @as(u16, c[0]);
+  return spos[j] + c[1] + (if (c[2] != 0) sstr[j] else 0);
+}
+fn begin() void {
+  var j: u16 = 0;
+  while (j < M) : (j += 1) { sstr[j] = spos[j] >> 16; spos[j] &= 0xffff; }
+  cur[0] = 0; cur[1] = 0; cur[2] = 0;
+  skip(cp);
+  nxt[0] = cur[0]; nxt[1] = cur[1]; nxt[2] = cur[2];
+  adv(np);
+}
+// tab[0] the pass's position, tab[1] its seat, tab[2] the next pass's position, tab[3] its seat's
+// window's first position
+fn at(tab: [*]u32) void {
+  tab[0] = pos_of(cp);
+  tab[1] = cur[0];
+  tab[2] = pos_of(np);
+  tab[3] = sbase[@as(u16, cur[0])];
+}
+fn next() void {
+  cur[0] = nxt[0]; cur[1] = nxt[1]; cur[2] = nxt[2];
+  adv(np);
+}
+// (the launch's passes run: each seat with a window at its next row's position, the host's write
+// of spos left out where it holds)
+fn end() void {
+  var j: u16 = 0;
+  while (j < M) : (j += 1) {
+    if (sbase[j] < 0x800000) {
+      spos[j] += sstr[j] + cur[1];
+      if (j < @as(u16, cur[0])) { spos[j] += 1; }
+    }
+  }
+}

@@ -366,7 +366,8 @@ impl Pipelines {
     pub fn entrypoints(&self, device: &super::Context, file: &'static str) -> Result<Vec<String>> {
         #[cfg(target_vendor = "apple")]
         {
-            let library = self.library(device.device(), crate::kernels_metal::Fire::at(file, ""))?;
+            let library =
+                self.library(device.device(), crate::kernels_metal::Fire::at(file, ""))?;
             Ok(library
                 .functionNames()
                 .iter()
@@ -390,11 +391,12 @@ impl Pipelines {
         if let Some(library) = self.libraries.borrow().get(&key) {
             return Ok(library.clone());
         }
-        let mut flat = crate::kernels_metal::resolve(fire.file).map_err(|missing| Fault::Shader {
-            file: fire.file,
-            entrypoint: fire.entrypoint,
-            why: format!("includes `{missing}`, which this crate does not ship"),
-        })?;
+        let mut flat =
+            crate::kernels_metal::resolve(fire.file).map_err(|missing| Fault::Shader {
+                file: fire.file,
+                entrypoint: fire.entrypoint,
+                why: format!("includes `{missing}`, which this crate does not ship"),
+            })?;
         if !fire.stamp.is_empty() {
             flat.push('\n');
             flat.push_str(fire.stamp);

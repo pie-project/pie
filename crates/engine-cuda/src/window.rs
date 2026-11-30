@@ -302,9 +302,7 @@ fn copyable(trace: &Trace, region: &Region) -> bool {
                         | Dim::Ragged { .. }
                         | Dim::Clips
                         | Dim::ClipsPlus(_),
-                    ) => {
-                        false
-                    }
+                    ) => false,
                 },
             },
         }
@@ -326,9 +324,7 @@ impl Windows {
         let mut axes: Vec<poem_ir::RowAxis> = Vec::with_capacity(compiled.template().len());
         let mut eager_only: Vec<bool> = Vec::with_capacity(compiled.template().len());
         let mut step_regime: Vec<Option<bool>> = Vec::with_capacity(compiled.template().len());
-        let has_single_token = trace
-            .facts
-            .holds(u64::MAX, poem_ir::Builtin::SingleToken);
+        let has_single_token = trace.facts.holds(u64::MAX, poem_ir::Builtin::SingleToken);
         let mut spans: Vec<MaskSpan> = Vec::new();
         let segment_cap = fallback::max_runs(compiled);
 
@@ -341,10 +337,7 @@ impl Windows {
                 let mut any_multi = false;
                 for class in region.mask.iter() {
                     if let Some(c) = compiled.classes.classes.get(class) {
-                        if trace
-                            .facts
-                            .holds(c.word(), poem_ir::Builtin::SingleToken)
-                        {
+                        if trace.facts.holds(c.word(), poem_ir::Builtin::SingleToken) {
                             any_step = true;
                         } else {
                             any_multi = true;
@@ -759,8 +752,18 @@ impl Windows {
             return Admit::Island;
         }
         // Axiom 4.1: an EagerOnly cover with no CaptureSafe fallback is never
-        // placed inside a captured CUDA Graph.
-        if self.eager_only.get(region as usize).copied().unwrap_or(false) {
+        // placed inside a captured CUDA Graph, nor is a host-staged collective.
+        if self
+            .eager_only
+            .get(region as usize)
+            .copied()
+            .unwrap_or(false)
+            || staging
+                .always
+                .get(region as usize)
+                .copied()
+                .unwrap_or(false)
+        {
             return Admit::Island;
         }
         // A staging attention at a prefill's width launches eagerly: what it
@@ -811,12 +814,16 @@ impl Windows {
 pub struct Staging<'a> {
     pub regions: &'a [bool],
     pub from: u32,
+    /// Regions that must always execute as an [`Admit::Island`] regardless of
+    /// row count (e.g., host-bridged `comm` PP/TP collective boundaries).
+    pub always: &'a [bool],
 }
 
 impl Staging<'_> {
     pub const NONE: Staging<'static> = Staging {
         regions: &[],
         from: 0,
+        always: &[],
     };
 }
 

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use plex::prelude::*;
+use policy::prelude::*;
 use worker_defaults::{Defaults, IdleCache, wake};
 
 /// Above any key this worker gives a working set named nowhere here.
@@ -98,4 +98,4 @@ impl Policy for KeepSession {
     }
 }
 
-plex::export!(KeepSession);
+policy::export!(KeepSession);

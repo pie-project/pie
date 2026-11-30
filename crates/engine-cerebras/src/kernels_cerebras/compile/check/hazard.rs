@@ -8,11 +8,20 @@
 //! - **Line windows** ([`lines`]): a GEMM-regime queue rebound among a line's colours: H1-H4.
 //! - **Hub loops** ([`hub_loops`]): a tiled-regime blocking send of more words than the hub's
 //!   loop holds before its receive is posted.
+//! - **Re-binds**: an output queue re-coloured during a launch with no drain wait.
+//! - **Late inputs** ([`late_inputs`]): a ring's input queue re-coloured during a launch to a
+//!   colour another unit sends on.
+//! - **Seats** ([`seat_pool`], [`seat_bus`], [`seat_turns`]): a ring's limits.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::code::{Code, Module};
 use super::{call_args, eval};
+use crate::kernels_cerebras::compile::abi::Kernels;
+use crate::kernels_cerebras::compile::fabric::Colour;
+use crate::kernels_cerebras::compile::floor::Coord;
+use crate::kernels_cerebras::compile::program::Program;
+use crate::kernels_cerebras::compile::wiring::{Link, Port};
 
 /// The hazards of `file` at `params` (its imports from `files`), one line each.
 #[must_use]
@@ -26,7 +35,361 @@ pub fn hazards(
     startup(&c, file, &mut out);
     host_words(&c, file, &mut out);
     overlaps(&c, file, &mut out);
+    rebinds(&c, file, &mut out);
     out.into_iter().collect()
+}
+
+/// A ring's KV pool of `pool` positions: CY's word to the attention carries 16 bits of it.
+#[must_use]
+pub fn seat_pool(pool: u32) -> Option<String> {
+    (pool > 1 << 16).then(|| {
+        format!("a KV pool of {pool} positions: past the 65536 the attention's seat word holds")
+    })
+}
+
+/// A ring's per-layer-input bus of `words` words a pass (and one more) over launches of `cap`
+/// passes: one CY receive (a u16 extent) takes them all.
+#[must_use]
+pub fn seat_bus(cap: u32, words: u32) -> Option<String> {
+    let n = u64::from(cap) * u64::from(words + 1);
+    (n > 0xffff).then(|| {
+        format!("{cap} passes of {words} per-layer-input words: past the 65535 a CY receive takes")
+    })
+}
+
+/// A ring's head control source (`text`): its token words feed PEs that turn a route to send, so
+/// they go one a pass; a send of them in a loop within the pass loop is refused.
+#[must_use]
+pub fn seat_turns(text: &str) -> Option<String> {
+    const FEEDS: [&str; 2] = ["fout(q_tb", "fout(q_ww"];
+    // the open blocks: (a while loop, a task's body)
+    let mut open: Vec<(bool, bool)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        let mut ev: Vec<(usize, u8)> = code
+            .match_indices(['{', '}'])
+            .map(|(i, c)| (i, c.as_bytes()[0]))
+            .collect();
+        for f in FEEDS {
+            ev.extend(code.match_indices(f).map(|(i, _)| (i, b's')));
+        }
+        ev.sort_unstable();
+        for (i, c) in ev {
+            match c {
+                b'{' => {
+                    let head = &code[..i];
+                    let task = head.contains("task ") || open.last().is_some_and(|o| o.1);
+                    open.push((head.contains("while"), task));
+                }
+                b'}' => {
+                    open.pop();
+                }
+                _ => {
+                    let loops = open.iter().filter(|o| o.0).count();
+                    let task = open.last().is_some_and(|o| o.1);
+                    if loops > usize::from(task) {
+                        return Some(format!(
+                            "head control line {}: a token word sent in a loop within a pass: \
+                             back to back, a route-turning PE's next turn cuts the last one's \
+                             words (send one a pass)",
+                            n + 1
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The input queues of a ring of seats re-coloured during a launch to a colour whose words come
+/// from outside the PE's unit (a pass ahead may already be sending on it), or to one the unit's
+/// CX sends on after the PE's last partial ([`Late::Posted`]) where bound after that partial.
+pub fn late_inputs(
+    prog: &Program,
+    kinds: &Kernels,
+    own: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    let files: BTreeMap<String, String> = own.iter().cloned().collect();
+    let mut binds: BTreeMap<(&str, Env), (String, Words)> = BTreeMap::new();
+    let mut out = BTreeSet::new();
+    for (at, colour, late) in late_links(prog)? {
+        let kind = prog.floor.roles.get(at).kind;
+        // (its kind's params and the PE's overrides)
+        let params: Env = crate::kernels_cerebras::compile::emit::params::tile(prog, kinds, at)?
+            .into_iter()
+            .flat_map(|(_, p)| p.items)
+            .filter_map(|(n, v)| Some((n.to_string(), eval(&v.render(), &BTreeMap::new())?)))
+            .collect();
+        let key = (kind.stem, params);
+        if !binds.contains_key(&key) {
+            let file = format!("{}.csl", kind.stem);
+            let words = bound_words(&super::code::code(&files, &file, &key.1))
+                .map_err(|e| format!("`{file}` {e}"))?;
+            binds.insert(key.clone(), (file, words));
+        }
+        let (file, words) = &binds[&key];
+        if words.is_empty() {
+            continue;
+        }
+        let rcfg = crate::kernels_cerebras::compile::emit::rcfg::of(prog, at)?;
+        for (&i, &before) in words {
+            if late == Late::Posted && before {
+                continue;
+            }
+            if usize::try_from(i).ok().and_then(|i| rcfg.get(i)) == Some(&u32::from(colour.0)) {
+                let why = match late {
+                    Late::Outside => {
+                        "a colour from outside the PE's unit (a later pass's words may come on it \
+                         before the queue is restored)"
+                    }
+                    Late::Posted => {
+                        "a colour the unit's CX sends on, after the PE's last partial (a later \
+                         pass's words may come on the queue's own colour before it is re-coloured)"
+                    }
+                };
+                out.insert(format!(
+                    "`{file}`: an input queue re-coloured during a launch to rcfg[{i}], {why}"
+                ));
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// A kernel's params, evaluated.
+type Env = BTreeMap<String, i64>;
+/// The rcfg words a kernel's queues are re-bound to, and whether each is before the last partial.
+type Words = BTreeMap<i64, bool>;
+
+/// When a unit PE's input from another PE comes, seen from the PE's own pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Late {
+    /// From outside the unit: at any time.
+    Outside,
+    /// The unit's CX sends it once it holds the PE's last partial of a pass.
+    Posted,
+}
+
+/// The unit PEs a link from outside their unit, or a path from their unit's CX, delivers to, and
+/// its colour.
+fn late_links(prog: &Program) -> Result<Vec<(Coord, Colour, Late)>, String> {
+    let unit = |c: Coord| prog.floor.units.iter().position(|u| u.rect.contains(c));
+    let mut out = Vec::new();
+    for l in &prog.wiring.links {
+        let (src, class, to): (Option<&Coord>, _, Vec<Coord>) = match l {
+            Link::Path(p) => (
+                p.pts.first(),
+                p.class,
+                p.pts.last().copied().into_iter().collect(),
+            ),
+            Link::Multicast(m) => (m.pts.get(m.src), m.class, m.pts.clone()),
+            Link::Broadcast(b) => {
+                let to = b.pts.iter().zip(&b.recv).filter(|(_, r)| **r);
+                (b.pts.get(b.src), b.class, to.map(|(c, _)| *c).collect())
+            }
+            _ => continue,
+        };
+        let Some(&src) = src else { continue };
+        let colour = prog.palette.get(class)?;
+        let path = matches!(l, Link::Path(_));
+        for c in to {
+            let Some(u) = unit(c) else { continue };
+            if unit(src) != Some(u) {
+                out.push((c, colour, Late::Outside));
+            } else if path && src.x == prog.floor.units[u].cx_x() {
+                out.push((c, colour, Late::Posted));
+            }
+        }
+    }
+    // a line laid by turns: its ramps' sends to its ramps' receives
+    let mut lines: BTreeMap<_, (Vec<Coord>, Vec<Coord>)> = BTreeMap::new();
+    for l in &prog.wiring.links {
+        if let Link::Turn(t) = l {
+            let e = lines.entry(t.class).or_default();
+            if t.from == Port::Ramp {
+                e.0.push(t.at);
+            }
+            if t.to.contains(&Port::Ramp) && t.from != Port::Ramp {
+                e.1.push(t.at);
+            }
+        }
+    }
+    let units = |cs: &[Coord]| cs.iter().filter_map(|&c| unit(c)).collect::<BTreeSet<_>>();
+    for (class, (srcs, to)) in &lines {
+        let su = units(srcs);
+        let colour = prog.palette.get(*class)?;
+        for &c in to {
+            if unit(c).is_some_and(|u| !su.contains(&u)) {
+                out.push((c, colour, Late::Outside));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The rcfg words a task's input-queue re-binds (`iqc`) take their colours from, a function's
+/// parameter by each of its call sites: whether a row partial's send (`send_x`) follows at every
+/// one, in the function or after its call.
+fn bound_words(c: &Code) -> Result<BTreeMap<i64, bool>, String> {
+    let reached = c.task_reached();
+    let mut out = BTreeMap::new();
+    for (m, func) in &reached {
+        let f = &c.modules[*m].funcs[func];
+        for (at, _) in f.body.match_indices("iqc(") {
+            let args = call_args(&f.body[at..]).unwrap_or_default();
+            let Some(colour) = args.get(1).filter(|_| args.len() == 2) else {
+                continue;
+            };
+            for (w, _) in colour.match_indices("rcfg[") {
+                let e = &colour[w + 5..];
+                let e = &e[..e.find(']').unwrap_or(e.len())];
+                for (mut env, after) in site_envs(c, &reached, *m, func) {
+                    if ruled_out(&f.body, at, &env) {
+                        continue;
+                    }
+                    // (a name of an imported module: `pe.RQ`)
+                    let mut flat = e.to_string();
+                    for (alias, inst) in &c.modules[*m].aliases {
+                        for (n, v) in &c.modules[*inst].env {
+                            let q = format!("{alias}.{n}");
+                            if flat.contains(&q) {
+                                flat = flat.replace(&q, n);
+                                env.insert(n.clone(), *v);
+                            }
+                        }
+                    }
+                    let word = eval(&flat, &env)
+                        .ok_or_else(|| format!("{func}(): a queue's colour from rcfg[{e}]"))?;
+                    *out.entry(word).or_insert(true) &= after || sends_row(c, *m, &f.body[at..]);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A row partial's send.
+const SEND_ROW: &str = "send_x(";
+
+/// Whether `text` (module `m`'s) sends a row partial: itself, or by a call of a function (of the
+/// module or one it imports) that does.
+fn sends_row(c: &Code, m: usize, text: &str) -> bool {
+    text.contains(SEND_ROW)
+        || text.match_indices('(').any(|(i, _)| {
+            let b = &text[..i];
+            let s = b.rfind(|ch: char| !ident(ch)).map_or(0, |p| p + 1);
+            let qual = b[..s]
+                .strip_suffix('.')
+                .map(|q| &q[q.rfind(|ch: char| !ident(ch)).map_or(0, |p| p + 1)..]);
+            s < i
+                && c.resolve(m, qual, &b[s..])
+                    .is_some_and(|(t, f)| c.modules[t].funcs[&f].body.contains(SEND_ROW))
+        })
+}
+
+/// Whether the call at `i` of `body` sits in an `if` whose condition is a conjunction with a term
+/// false at `env` (a branch the params rule out).
+fn ruled_out(body: &str, i: usize, env: &BTreeMap<String, i64>) -> bool {
+    let b = body.as_bytes();
+    let mut depth = 0i32;
+    let mut at = i;
+    while at > 0 {
+        at -= 1;
+        match b[at] {
+            b'}' => depth += 1,
+            b'{' if depth > 0 => depth -= 1,
+            b'{' => {
+                let head = body[..at].trim_end();
+                if let Some(h) = head.strip_suffix(')') {
+                    let mut d = 1;
+                    let open = h.char_indices().rev().find(|&(_, ch)| {
+                        d += match ch {
+                            ')' => 1,
+                            '(' => -1,
+                            _ => 0,
+                        };
+                        d == 0
+                    });
+                    if let Some((o, _)) = open {
+                        let cond = &h[o + 1..];
+                        if h[..o].trim_end().ends_with("if")
+                            && !cond.contains(" or ")
+                            && cond.split(" and ").any(|t| eval(t.trim(), env) == Some(0))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The values of `func`'s (module `m`'s) names at each call of it from what a task reaches, and
+/// whether its caller sends a row partial after it.
+fn site_envs(
+    c: &Code,
+    reached: &BTreeSet<(usize, String)>,
+    m: usize,
+    func: &str,
+) -> Vec<(BTreeMap<String, i64>, bool)> {
+    let (base, params) = (&c.modules[m].env, &c.modules[m].funcs[func].params);
+    let mut out = Vec::new();
+    let mut ruled = false;
+    for (at, caller) in reached {
+        let body = &c.modules[*at].funcs[caller].body;
+        for (i, _) in body.match_indices(&format!("{func}(")) {
+            let before = &body[..i];
+            if before.ends_with(ident) {
+                continue;
+            }
+            let qual = before.strip_suffix('.').map(|b| {
+                let s = b.rfind(|ch| !ident(ch)).map_or(0, |p| p + 1);
+                &b[s..]
+            });
+            if c.resolve(*at, qual, func) != Some((m, func.to_string())) {
+                continue;
+            }
+            if ruled_out(body, i, &c.modules[*at].env) {
+                ruled = true;
+                continue;
+            }
+            let args = call_args(&body[i..]).unwrap_or_default();
+            let mut env = base.clone();
+            for (p, a) in params.iter().zip(&args) {
+                if let Some(v) = eval(a, &c.modules[*at].env) {
+                    env.insert(p.clone(), v);
+                }
+            }
+            out.push((env, sends_row(c, *at, &body[i..])));
+        }
+    }
+    if out.is_empty() && !ruled {
+        out.push((base.clone(), false));
+    }
+    out
+}
+
+/// Output queues re-coloured by what a task runs (`oqc`), in a function with no drain wait
+/// (`output_queue_status`) of its own or of a function it calls.
+fn rebinds(c: &Code, file: &str, out: &mut BTreeSet<String>) {
+    let spins = |m: usize, f: &str| c.modules[m].funcs[f].body.contains("output_queue_status");
+    for (m, func) in c.task_reached() {
+        let body = &c.modules[m].funcs[&func].body;
+        if !body.contains("oqc(") {
+            continue;
+        }
+        if spins(m, &func) || c.callees(m, &func).iter().any(|(t, g)| spins(*t, g)) {
+            continue;
+        }
+        out.insert(format!(
+            "`{file}` {func}(): an output queue re-bound during a launch with no drain wait (a \
+             send still in it leaves on the new colour)"
+        ));
+    }
 }
 
 /// Data tasks and activations at startup.
@@ -713,7 +1076,10 @@ pub(crate) fn attention_orders_row(pe: &str) -> bool {
 ///
 /// A line on queues of its own (no queue rebound) has no window.
 #[must_use]
-pub fn lines(p: &crate::kernels_cerebras::compile::stream::gemm::GemmProgram, pe: &str) -> Vec<String> {
+pub fn lines(
+    p: &crate::kernels_cerebras::compile::stream::gemm::GemmProgram,
+    pe: &str,
+) -> Vec<String> {
     use crate::kernels_cerebras::compile::stream::gemm::GOp;
     use crate::kernels_cerebras::kernel::LineAlong;
     let ls = line_queues(pe);
@@ -841,7 +1207,10 @@ fn blocking_sends(text: &str) -> Vec<String> {
 /// before the receive is posted and sends more than [`HUB_LOOP_WORDS`]: the broadcast fills the
 /// PE's queue, stalling the tree, the hub and the send.
 #[must_use]
-pub fn hub_loops(p: &crate::kernels_cerebras::compile::stream::tiled::TileProgram, pe: &str) -> Vec<String> {
+pub fn hub_loops(
+    p: &crate::kernels_cerebras::compile::stream::tiled::TileProgram,
+    pe: &str,
+) -> Vec<String> {
     let blocking = |func: &str| {
         body(pe, func)
             .and_then(|b| before_receive(b, "q_bi"))
@@ -850,7 +1219,8 @@ pub fn hub_loops(p: &crate::kernels_cerebras::compile::stream::tiled::TileProgra
     };
     let mut out = Vec::new();
     for (i, op) in p.ops.iter().enumerate() {
-        let Some(f) = crate::kernels_cerebras::kernel::tiled_form(op).and_then(|f| f.hub.as_ref()) else {
+        let Some(f) = crate::kernels_cerebras::kernel::tiled_form(op).and_then(|f| f.hub.as_ref())
+        else {
             continue;
         };
         let (words, sends) = ((f.words)(p, op), blocking(f.func));
@@ -920,6 +1290,25 @@ mod tests {
         assert!(h.iter().any(|l| l.contains("activation at startup")));
     }
 
+    #[test]
+    fn a_queue_rebound_in_a_task_without_a_drain_and_a_seat_pool_past_its_bits_are_found() {
+        let pe = "const fab = @import_module(\"ops/fabric.csl\");\n\
+                  const tile_config = @import_module(\"<tile_config>\");\n\
+                  fn init() void { fab.oqc(4, 9); }\n\
+                  fn send() void { fab.oqc(4, 7); }\n\
+                  fn wait() void { while ((tile_config.output_queue_status.get_raw() & 0x1000) == 0) {} }\n\
+                  fn safe() void { wait(); fab.oqc(4, 7); }\n\
+                  task go() void { send(); safe(); }\n\
+                  comptime {\n  @bind_local_task(go, @get_local_task_id(8));\n  @export_symbol(init);\n}\n";
+        let h = hazards(&files(pe), "pe.csl", &BTreeMap::new());
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert!(h[0].contains("send(): an output queue re-bound"), "{h:?}");
+        assert_eq!(seat_pool(1 << 16), None);
+        assert!(seat_pool((1 << 16) + 1).is_some());
+        assert_eq!(seat_bus(256, 24), None);
+        assert!(seat_bus(4096, 24).is_some());
+    }
+
     /// klein's tiled decode at a 4 x 4 latent, first 19 ops: with the sends blocking, its
     /// attention's keys are a hub loop and its norms none; as emitted (async sends), none.
     #[test]
@@ -968,8 +1357,10 @@ mod tests {
             .parse("flux2-mini-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
-        let l = crate::kernels_cerebras::compile::stream::gemm::lower(&t, &o, &[]).unwrap_or_else(|e| panic!("{e}"));
-        crate::kernels_cerebras::compile::stream::gemm::laid(&l, 32, 8, 8).unwrap_or_else(|e| panic!("{}", e.text()))
+        let l = crate::kernels_cerebras::compile::stream::gemm::lower(&t, &o, &[])
+            .unwrap_or_else(|e| panic!("{e}"));
+        crate::kernels_cerebras::compile::stream::gemm::laid(&l, 32, 8, 8)
+            .unwrap_or_else(|e| panic!("{}", e.text()))
     }
 
     /// The GEMM PE's lines: the column line (iq6, `KF` / `KB`) in its attention; the row line's
@@ -1049,8 +1440,10 @@ mod tests {
                 .iter()
                 .enumerate()
                 .filter(|(i, o)| {
-                    matches!(o, crate::kernels_cerebras::compile::stream::gemm::GOp::Attend { .. })
-                        && i + 1 < p.l.ops.len()
+                    matches!(
+                        o,
+                        crate::kernels_cerebras::compile::stream::gemm::GOp::Attend { .. }
+                    ) && i + 1 < p.l.ops.len()
                 })
                 .count();
         assert!(after > 0);
@@ -1077,7 +1470,12 @@ mod tests {
         let attends =
             p.l.ops
                 .iter()
-                .filter(|o| matches!(o, crate::kernels_cerebras::compile::stream::gemm::GOp::Attend { .. }))
+                .filter(|o| {
+                    matches!(
+                        o,
+                        crate::kernels_cerebras::compile::stream::gemm::GOp::Attend { .. }
+                    )
+                })
                 .count();
         assert!(attends > 1, "{attends} attentions");
         let start = "  if (rev) { fab.iqc(6, C_KB); } else { fab.iqc(6, C_KF); }\n";

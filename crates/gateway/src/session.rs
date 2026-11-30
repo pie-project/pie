@@ -6,13 +6,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use client_api::{ClientMessage, ServerMessage};
+use client::{ClientMessage, ServerMessage};
+use fabric::gateway::{BlobRef, Priority, Request, Tokens};
 use ids::{ReqId, SessionId, TenantId, WorkerId};
 use tokio::sync::{mpsc, watch};
-use worker_api::{BlobRef, Priority, Request, Tokens};
 
 use crate::policy::By;
-use controller_api::Outcome;
+use fabric::control::Outcome;
 
 const DEFAULT_PIPE_CAP: usize = 256;
 
@@ -34,6 +34,8 @@ pub struct TurnInput {
     /// How a launch goes on after output it has sent, if it can: then it
     /// can be moved once running.
     pub resume: Option<Resume>,
+    /// Target model filter (`None` matches any healthy decode worker).
+    pub want_model: Option<String>,
 }
 
 /// Given each `message` a launch emits, in order, the input that launches
@@ -266,8 +268,8 @@ impl Inner {
         open: &Arc<AtomicBool>,
     ) -> Result<(ReqId, TokenRx, WorkerId), SessionError> {
         if let ClientMessage::LaunchProcess { props, session, .. } = &mut input.message {
-            client_api::props::from_client(props).map_err(SessionError::Launch)?;
-            client_api::props::check_session(session.as_deref()).map_err(SessionError::Launch)?;
+            client::props::from_client(props).map_err(SessionError::Launch)?;
+            client::props::check_session(session.as_deref()).map_err(SessionError::Launch)?;
         }
         let req_id = ReqId(self.next_req.fetch_add(1, Ordering::Relaxed));
         let request = Request {
@@ -280,6 +282,7 @@ impl Inner {
             message: input.message,
             cluster_props: Default::default(),
             executors: Vec::new(),
+            want_model: input.want_model,
         };
 
         if let Err(refusal) = self
@@ -390,6 +393,7 @@ impl Inner {
                 message: input.message.clone(),
                 cluster_props: Default::default(),
                 executors: Vec::new(),
+                want_model: input.want_model.clone(),
             };
             let (tx, rx) = mpsc::channel(self.pipe_cap);
             self.turns.lock().unwrap().insert(
@@ -619,7 +623,7 @@ impl Sessions {
         }
     }
 
-    pub async fn feed(&self, req_id: ReqId, chunk: Tokens) -> worker_api::Control {
+    pub async fn feed(&self, req_id: ReqId, chunk: Tokens) -> fabric::gateway::Control {
         self.feed_from(req_id, chunk, None).await
     }
 
@@ -630,8 +634,8 @@ impl Sessions {
         req_id: ReqId,
         mut chunk: Tokens,
         from: Option<WorkerId>,
-    ) -> worker_api::Control {
-        use worker_api::Control;
+    ) -> fabric::gateway::Control {
+        use fabric::gateway::Control;
 
         let sink = {
             let mut turns = self.inner.turns.lock().unwrap();
@@ -829,8 +833,14 @@ impl Sessions {
         });
     }
 
-    pub async fn drain(&self, max: Duration) {
+    /// Marks the gateway as draining so no new turns (or worker-loss
+    /// continuations) are admitted while in-flight streams flush their errors.
+    pub fn begin_drain(&self) {
         self.inner.draining.store(true, Ordering::Release);
+    }
+
+    pub async fn drain(&self, max: Duration) {
+        self.begin_drain();
         let deadline = Instant::now() + max;
         while self.inner.live.load(Ordering::Acquire) > 0 {
             if Instant::now() >= deadline {
@@ -1010,9 +1020,14 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
                         // An upload goes on with the workers that still
                         // have it whole.
                         Next::End
-                    } else if turn.emitted || turn.request.message.uses_handles() {
-                        // Its handles went with the worker: run again, it
-                        // would be a turn on state that no longer exists.
+                    } else if turn.emitted
+                        || turn.request.message.uses_handles()
+                        || inner.draining.load(Ordering::Acquire)
+                    {
+                        // Its handles went with the worker, output was already
+                        // sent, or the gateway is draining on a fatal fault:
+                        // fail the turn immediately so clients receive a
+                        // structured error instead of hanging on a relaunch.
                         turn.lost.store(true, Ordering::Release);
                         tracing::info!(req = %req_id, from = %old, "a turn that sent output lost its worker");
                         Next::Lost(turn.sink.clone(), turn.process.clone())
@@ -1056,8 +1071,8 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use client_api::ServerMessage;
-    use worker_api::Control;
+    use client::ServerMessage;
+    use fabric::gateway::Control;
 
     struct MockRouter {
         admit_ok: AtomicBool,
@@ -1177,6 +1192,7 @@ mod tests {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: None,
+            want_model: None,
         }
     }
 
@@ -1189,6 +1205,7 @@ mod tests {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: None,
+            want_model: None,
         }
     }
 
@@ -1294,6 +1311,7 @@ mod tests {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: None,
+            want_model: None,
         }
     }
 

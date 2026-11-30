@@ -1231,7 +1231,6 @@ impl SharedPool {
             });
         }
         let weights_first = ShapeId::try_from(shapes.len()).expect("shapes fit a shape id");
-        shapes.extend(super::weights::pool_shapes(&facts.weights));
         let mut pool = SlotPool::new(SlotPoolFacts {
             chunk_bytes: facts.chunk_bytes,
             total_chunks: facts.total_chunks,

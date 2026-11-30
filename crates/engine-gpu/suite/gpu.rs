@@ -372,7 +372,7 @@ impl Gpu {
     }
 
     /// Whether this device lays its pool in one segment: a pool of planes
-    /// of their own is then one buffer ([`kernels_slang::KvPool::packed`]).
+    /// of their own is then one buffer ([`engine_gpu::kernels_slang::KvPool::packed`]).
     pub fn one_segment(&self) -> bool {
         engine_gpu::backend::Context::pool_segments(&self.device) == 1
     }
@@ -424,7 +424,7 @@ impl Gpu {
         handle
     }
 
-    pub fn run(&self, f: impl FnOnce(&Sink<'_>) -> Result<(), kernels_slang::Error>) {
+    pub fn run(&self, f: impl FnOnce(&Sink<'_>) -> Result<(), engine_gpu::kernels_slang::Error>) {
         let frame = self.device.frame().expect("a frame");
         {
             let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
@@ -489,13 +489,18 @@ impl Gpu {
 /// A window's query CSR at int `at` of a table whose other ints are zero
 /// (a scan blind to `at` reads empty requests there): `at` 0 is the CSR
 /// alone, a later one a window's cut of the fire's packed table.
-pub fn csr_at(gpu: &mut Gpu, indptr: &[i32], at: usize) -> kernels_slang::ssm::Csr {
+pub fn csr_at(gpu: &mut Gpu, indptr: &[i32], at: usize) -> engine_gpu::kernels_slang::ssm::Csr {
     let mut table = vec![0i32; at];
     table.extend_from_slice(indptr);
     table.extend_from_slice(&[0; 3]);
     let buf = gpu.up_i32(&table);
-    kernels_slang::ssm::Csr {
-        table: kernels_slang::Tensor::new(buf, table.len() as u32, 1, poem_ir::Dtype::I32),
+    engine_gpu::kernels_slang::ssm::Csr {
+        table: engine_gpu::kernels_slang::Tensor::new(
+            buf,
+            table.len() as u32,
+            1,
+            poem_ir::Dtype::I32,
+        ),
         at: at as u32,
         lanes: indptr.len() as u32 - 1,
     }
@@ -509,14 +514,14 @@ pub const CSR_AT: [usize; 2] = [0, 5];
 /// planes (the second from a third of the rows on), as a fire whose lanes
 /// lie in two runs of a region takes them.
 #[must_use]
-pub fn row_cuts(rows: u32) -> Vec<Vec<kernels_slang::ssm::RowSpan>> {
-    let whole = kernels_slang::ssm::RowSpan { row0: 0, rows };
+pub fn row_cuts(rows: u32) -> Vec<Vec<engine_gpu::kernels_slang::ssm::RowSpan>> {
+    let whole = engine_gpu::kernels_slang::ssm::RowSpan { row0: 0, rows };
     let cut = (rows / 3).max(1);
     let mut cuts = vec![vec![whole]];
     if rows > 1 {
         cuts.push(vec![
-            kernels_slang::ssm::RowSpan { row0: 0, rows: cut },
-            kernels_slang::ssm::RowSpan {
+            engine_gpu::kernels_slang::ssm::RowSpan { row0: 0, rows: cut },
+            engine_gpu::kernels_slang::ssm::RowSpan {
                 row0: cut,
                 rows: rows - cut,
             },
@@ -570,11 +575,14 @@ pub fn lane_cuts(indptr: &[i32]) -> Vec<Vec<(u32, Vec<i32>)>> {
     cuts
 }
 
-pub fn tiers() -> &'static [kernels_slang::Tier] {
+pub fn tiers() -> &'static [engine_gpu::kernels_slang::Tier] {
     if crate::backend::SPIRV {
-        &[kernels_slang::Tier::Baseline, kernels_slang::Tier::Subgroup]
+        &[
+            engine_gpu::kernels_slang::Tier::Baseline,
+            engine_gpu::kernels_slang::Tier::Subgroup,
+        ]
     } else {
-        &[kernels_slang::Tier::Baseline]
+        &[engine_gpu::kernels_slang::Tier::Baseline]
     }
 }
 
@@ -631,25 +639,25 @@ pub fn landed(
 }
 
 /// A paged pool of two planes as this device holds them: two buffers
-/// ([`kernels_slang::KvPool::planes`]), or, on a device of one segment, one
-/// ([`kernels_slang::KvPool::packed`]) laid by [`Gpu::zeros_planes`] /
+/// ([`engine_gpu::kernels_slang::KvPool::planes`]), or, on a device of one segment, one
+/// ([`engine_gpu::kernels_slang::KvPool::packed`]) laid by [`Gpu::zeros_planes`] /
 /// [`Gpu::up_planes`], the values past the keys.
 #[allow(clippy::too_many_arguments)]
 pub fn kv_planes(
     one_segment: bool,
-    keys: kernels_slang::Tensor,
-    values: kernels_slang::Tensor,
-    page_indices: kernels_slang::Tensor,
-    page_indptr: kernels_slang::Tensor,
+    keys: engine_gpu::kernels_slang::Tensor,
+    values: engine_gpu::kernels_slang::Tensor,
+    page_indices: engine_gpu::kernels_slang::Tensor,
+    page_indptr: engine_gpu::kernels_slang::Tensor,
     page_size: i32,
     seq_stride: u64,
     head_stride: u64,
-) -> kernels_slang::KvPool {
+) -> engine_gpu::kernels_slang::KvPool {
     if one_segment && keys.buf != values.buf {
-        kernels_slang::KvPool::packed(
+        engine_gpu::kernels_slang::KvPool::packed(
             keys,
             values,
-            kernels_slang::words_of(keys),
+            engine_gpu::kernels_slang::words_of(keys),
             page_indices,
             page_indptr,
             page_size,
@@ -657,7 +665,7 @@ pub fn kv_planes(
             head_stride,
         )
     } else {
-        kernels_slang::KvPool::planes(
+        engine_gpu::kernels_slang::KvPool::planes(
             keys,
             values,
             page_indices,

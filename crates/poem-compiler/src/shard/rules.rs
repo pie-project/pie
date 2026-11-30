@@ -4,7 +4,7 @@
 
 use poem_ir::{
     ActFn, Attn, BinaryOp, Dim, Elemwise, Gather, Linear, Operands, Operation, RaggedMask,
-    ReduceAxis, ReduceOp, Shard, Ty, UnaryOp, ValueId,
+    ReduceAxis, ReduceOp, Split, Ty, UnaryOp, ValueId,
 };
 
 use super::{Block, Dist, Pass};
@@ -262,6 +262,12 @@ pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
         }
         match bin {
             BinaryOp::Mul => {
+                // Scalar partial sum (e.g. local `Reduce(Sum, Row)` in split-row
+                // M9 RMSNorm) multiplied by a scalar `Fill` (e.g. `1 / GLOBAL_width`)
+                // reduces via `AllReduce` on `comm_tp` BEFORE scaling.
+                if wx == Some(1) && wy == Some(1) && (is_fill(*x) || is_fill(*y)) {
+                    return Rule::Whole;
+                }
                 if (wx == Some(1) && wy != Some(1)) || (is_fill(*x) && !is_fill(*y)) {
                     return Rule::Linear { follow: &["y"] };
                 }
@@ -783,7 +789,7 @@ impl At {
                 let unsplit = format!("`{op}`.{field} of [{q}, {kv}] does not split {world} ways");
                 let heads = u64::try_from(*kv).ok().filter(|h| *h > 0);
                 let kv_parts = if kv_split {
-                    Shard::parts(heads, u64::from(pass.world))
+                    Split::parts(heads, u64::from(pass.world))
                         .map(i128::from)
                         .map_err(|_| unsplit.clone())?
                 } else {
@@ -802,7 +808,7 @@ impl At {
             let unsplit = format!("`{op}`.{field} of {n} does not split {world} ways");
             let parts = if *field == KV_HEADS {
                 let heads = u64::try_from(*n).ok().filter(|h| *h > 0);
-                Shard::parts(heads, u64::from(pass.world))
+                Split::parts(heads, u64::from(pass.world))
                     .map(i128::from)
                     .map_err(|_| unsplit.clone())?
             } else {
@@ -871,7 +877,7 @@ impl At {
             (Some(parts), _) => parts,
             (None, Some(Tree::Int(n))) => {
                 let n = u64::try_from(*n).map_err(|_| "a negative head count")?;
-                Shard::parts(Some(n), u64::from(pass.world))
+                Split::parts(Some(n), u64::from(pass.world))
                     .map_err(|why| format!("`{}`: {why}", self.name))?
             }
             (None, _) => return Ok(()),

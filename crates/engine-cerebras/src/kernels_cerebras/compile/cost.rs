@@ -50,6 +50,12 @@ impl Features {
     /// The features of `plan`.
     #[must_use]
     pub fn of(plan: &Plan) -> Features {
+        Self::of_layers(plan, 0..plan.shape.layers.len())
+    }
+
+    /// The features of `plan`'s layers `at` (a unit's), its head's and token loop's whole.
+    #[must_use]
+    pub fn of_layers(plan: &Plan, at: std::ops::Range<usize>) -> Features {
         let s = &plan.shape;
         let p = &plan.partition;
         let (rows, cols) = (f64::from(p.rows), f64::from(p.cols));
@@ -61,7 +67,7 @@ impl Features {
         let h = f64::from(s.hidden);
         let mut matvec = 0.0;
         let mut kv = 0.0;
-        for (l, kind) in s.layers.iter().enumerate() {
+        for (l, kind) in s.layers.iter().enumerate().take(at.end).skip(at.start) {
             let (mix, own_cache) = mixer_elements(s, *kind);
             matvec += mix / (rows * att_cols);
             let mlp = match s.moe {
@@ -85,7 +91,7 @@ impl Features {
                 kv += 2.0 * entries * dims;
             }
         }
-        let layers = s.layers.len() as f64;
+        let layers = at.len() as f64;
         let span_c = att_cols.min(mlp_cols).max(1.0);
         let (span_rows, span_cols) = (layers * rows, layers * span_c);
         // a unit's halves either side of its roots: CX after the first cols / 2 columns (gpt-oss:

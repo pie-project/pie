@@ -33,7 +33,9 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::attn::plan::{DecodePlan, PrefillPlan};
-use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, count, dtype_dispatch, kernel, nonzero, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, Ctx, Fire, Launch, count, dtype_dispatch, kernel, nonzero, refuse, stated,
+};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
 const BLOCK: u32 = 256;

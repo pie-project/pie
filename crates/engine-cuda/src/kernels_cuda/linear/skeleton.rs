@@ -1241,8 +1241,12 @@ impl Skeleton {
         {
             let (m, n, k) = (count_of(m)?, count_of(n)?, count_of(k)?);
             match self {
-                Skeleton::Gemv => Ok(crate::kernels_cuda::linear::gemv::gemv_kernel(epi, n, tuning).0),
-                Skeleton::Rows => Ok(crate::kernels_cuda::linear::gemv::rows_kernel(epi, m, n, k).0),
+                Skeleton::Gemv => {
+                    Ok(crate::kernels_cuda::linear::gemv::gemv_kernel(epi, n, tuning).0)
+                }
+                Skeleton::Rows => {
+                    Ok(crate::kernels_cuda::linear::gemv::rows_kernel(epi, m, n, k).0)
+                }
                 Skeleton::Skinny => Ok(crate::kernels_cuda::linear::skinny::kernel(epi)),
             }
         }
@@ -1277,7 +1281,9 @@ impl Skeleton {
                     if m != 1 {
                         return Err(refuse(OP, format!("the gemv serves one row, not {m}")));
                     }
-                    crate::kernels_cuda::linear::gemv::gemv(ctx, epi, w, act, ins, outs, paging, n, k)
+                    crate::kernels_cuda::linear::gemv::gemv(
+                        ctx, epi, w, act, ins, outs, paging, n, k,
+                    )
                 }
                 Skeleton::Rows => crate::kernels_cuda::linear::gemv::gemm_rows(
                     ctx,
@@ -1292,9 +1298,9 @@ impl Skeleton {
                     k,
                     ctx.tuning().pdl(),
                 ),
-                Skeleton::Skinny => {
-                    crate::kernels_cuda::linear::skinny::skinny(ctx, epi, w, act, ins, outs, paging, m, n, k)
-                }
+                Skeleton::Skinny => crate::kernels_cuda::linear::skinny::skinny(
+                    ctx, epi, w, act, ins, outs, paging, m, n, k,
+                ),
             }
         }
         #[cfg(not(feature = "cuda"))]
@@ -1365,7 +1371,8 @@ impl RowLeg {
             let mut pieces = Vec::with_capacity(shape.pieces.len());
             for piece in shape.pieces {
                 let kernel =
-                    crate::kernels_cuda::synth::synth(&piece.region, &shape.ins, piece.outs.len()).ok()?;
+                    crate::kernels_cuda::synth::synth(&piece.region, &shape.ins, piece.outs.len())
+                        .ok()?;
                 pieces.push(Piece {
                     kernel,
                     from: piece.from,

@@ -1,7 +1,9 @@
 use crate::kernels_metal::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Ctx, Fire, Grid, dtype_dispatch, head_grid, head_group, refuse};
+use crate::kernels_metal::encode::{
+    Ctx, Fire, Grid, dtype_dispatch, head_grid, head_group, refuse,
+};
 use crate::kernels_metal::tensor::Tensor;
 
 const FILE: &str = "attn/merge.metal";

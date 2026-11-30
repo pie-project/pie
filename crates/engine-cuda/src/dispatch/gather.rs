@@ -466,7 +466,9 @@ impl Run<'_> {
                     Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
                 }
             }
-            Gather::CodebookLut { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
+            Gather::CodebookLut { .. } => {
+                Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

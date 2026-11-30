@@ -461,7 +461,11 @@ impl Stream {
                 root: Coord::new(0, 0),
             },
             stores: Vec::new(),
-            roles: crate::kernels_cerebras::compile::floor::Grid::filled(self.w, self.h, PeRole::IDLE),
+            roles: crate::kernels_cerebras::compile::floor::Grid::filled(
+                self.w,
+                self.h,
+                PeRole::IDLE,
+            ),
         }
     }
 
@@ -612,9 +616,9 @@ impl Stream {
                 loopback: false,
                 slot: LANE_GATHER,
             });
-            w.link(crate::kernels_cerebras::compile::wiring::Link::Broadcast(lane_tree(
-                root, &lb.to,
-            )));
+            w.link(crate::kernels_cerebras::compile::wiring::Link::Broadcast(
+                lane_tree(root, &lb.to),
+            ));
         }
         w
     }

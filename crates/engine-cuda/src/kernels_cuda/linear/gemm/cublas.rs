@@ -26,7 +26,9 @@ use cudarc::runtime::sys::{cudaGetDevice, cudaGetLastError};
 
 use crate::kernels_cuda::jit::{Ctx, refuse};
 use crate::kernels_cuda::linear::skeleton::LtEpilogue;
-use crate::kernels_cuda::linear::skeleton::{Epilogue, In, MAX_INS, MAX_OUTS, Paging, RowLeg, Skeleton};
+use crate::kernels_cuda::linear::skeleton::{
+    Epilogue, In, MAX_INS, MAX_OUTS, Paging, RowLeg, Skeleton,
+};
 
 /// The skeleton that serves `m x n x k` with `epi`, its epilogue fused: the
 /// gemv (one row) or the rows skeleton (up to its 16-row tile, one part),
@@ -85,7 +87,12 @@ fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option
 /// (which split K to fill the device); the skeleton's coverage
 /// (`kernel.gemm.skinny_rows`, the chip's own) bounds whether it runs at all.
 #[must_use]
-pub fn skinny_rows(tuning: &crate::kernels_cuda::tuning::Tuning, m: u32, n: u32, k: u32) -> Option<u32> {
+pub fn skinny_rows(
+    tuning: &crate::kernels_cuda::tuning::Tuning,
+    m: u32,
+    n: u32,
+    k: u32,
+) -> Option<u32> {
     let skinny = m.next_multiple_of(16);
     if m <= crate::kernels_cuda::linear::skeleton::ROWS_M
         || skinny > crate::kernels_cuda::linear::skinny::ROWS.min(tuning.gemm_skinny_rows())
@@ -1077,7 +1084,12 @@ impl Device {
 /// heuristic algorithm's ([`tile`]). `None` where cuBLASLt offers none, or
 /// names a tile this does not know.
 #[must_use]
-pub fn tile_rows(tuning: &crate::kernels_cuda::tuning::Tuning, m: u32, n: u32, k: u32) -> Option<u32> {
+pub fn tile_rows(
+    tuning: &crate::kernels_cuda::tuning::Tuning,
+    m: u32,
+    n: u32,
+    k: u32,
+) -> Option<u32> {
     tile(tuning, m, n, k).map(|t| t.rows)
 }
 
@@ -1213,7 +1225,12 @@ fn skinny_code() -> u32 {
         let kernel = crate::kernels_cuda::linear::skinny::kernel(Epilogue::store());
         let fingerprint = kernel.root.as_ref().map_or_else(
             || format!("skinny {}", kernel.name),
-            |root| root.key(kernel.name, crate::kernels_cuda::jit::cache::arch().unwrap_or("?")),
+            |root| {
+                root.key(
+                    kernel.name,
+                    crate::kernels_cuda::jit::cache::arch().unwrap_or("?"),
+                )
+            },
         );
         crate::kernels_cuda::linear::routes::code(platform(), &fingerprint)
     })

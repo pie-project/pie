@@ -4,8 +4,8 @@
 //! paging and frames in flight. The step itself is `crate::lower::stablehlo::beam`,
 //! run in the fire's own program ahead of its first append or read.
 
-use eta_compiler::codegen::launch::LaunchPackage;
 use crate::lower::stablehlo::beam::Layout;
+use eta_compiler::codegen::launch::LaunchPackage;
 
 /// A program's beam group: its beams (the parents channel's elements) and
 /// the parents channel.

@@ -234,8 +234,8 @@ fn fire_exclusive(classes: &ClassTable, merge: ValueId, budget: &Budget) -> bool
 #[cfg(test)]
 mod tests {
     use poem_ir::{
-        Collective, Def, Dim, Dtype, Guard, Node, Operation, RuntimeInput, Trace,
-        Ty, ValueDecl, ValueId,
+        Collective, Def, Dim, Dtype, Guard, Node, Operation, RuntimeInput, Trace, Ty, ValueDecl,
+        ValueId,
     };
 
     use crate::{Budget, DeviceProfile, Lowering, compile};
@@ -268,8 +268,18 @@ mod tests {
             });
             id
         };
-        let x = add_val(Def::Input(RuntimeInput::Tokens), Dim::Tokens, 8, Dtype::Bf16);
-        let routes = add_val(Def::Input(RuntimeInput::Positions), Dim::Tokens, 2, Dtype::I32);
+        let x = add_val(
+            Def::Input(RuntimeInput::Tokens),
+            Dim::Tokens,
+            8,
+            Dtype::Bf16,
+        );
+        let routes = add_val(
+            Def::Input(RuntimeInput::Positions),
+            Dim::Tokens,
+            2,
+            Dtype::I32,
+        );
         let guard = Guard::Fact(0);
 
         let rows = add_val(Def::Op(0), Dim::Tokens, 8, Dtype::Bf16);
@@ -285,6 +295,7 @@ mod tests {
             slots: 4,
             top_k: 2,
             layer: 0,
+            comm: poem_ir::CommId(1),
             rows,
             local,
             row_weights: None,
@@ -305,6 +316,7 @@ mod tests {
             local,
             ep: 2,
             top_k: 2,
+            comm: poem_ir::CommId(1),
             routed,
         };
         assert!(combine.is_expert_exchange());
@@ -397,6 +409,7 @@ mod tests {
         trace.nodes.push(Node {
             op: Operation::Collective(Collective::AllReduce {
                 buf: h,
+                comm: poem_ir::CommId::DEFAULT_TP,
                 buf_out: reduced,
             }),
             guard: guard.clone(),

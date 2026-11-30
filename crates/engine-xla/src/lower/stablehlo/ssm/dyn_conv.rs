@@ -8,7 +8,9 @@ use dtype::Dtype;
 use crate::lower::stablehlo::check::expect;
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Cmp, Elem, Func, Val};
-use crate::lower::stablehlo::lanes::{clamp_i, cmp_i, count_le, csr_lanes, flat_i32, iota, nonzero, take};
+use crate::lower::stablehlo::lanes::{
+    clamp_i, cmp_i, count_le, csr_lanes, flat_i32, iota, nonzero, take,
+};
 use crate::lower::stablehlo::tensor::{Landing, Operand, RaggedTensor};
 
 /// A stateless causal depthwise conv whose taps move per row: row `t` of a

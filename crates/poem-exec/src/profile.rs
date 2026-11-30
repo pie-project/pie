@@ -243,6 +243,9 @@ mod tests {
 
         let after = profile_uncovered(&trace, 2);
         assert_eq!(after.len(), 1);
-        assert_eq!(after[0].occurrences, vec![(half as u32)..((2 * half) as u32)]);
+        assert_eq!(
+            after[0].occurrences,
+            vec![(half as u32)..((2 * half) as u32)]
+        );
     }
 }

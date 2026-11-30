@@ -4,7 +4,9 @@ use dtype::Dtype;
 use crate::kernels_cuda::elemwise::hc_project::TILE_FROM;
 use crate::kernels_cuda::elemwise::hc_project::prenorm_fits;
 use crate::kernels_cuda::elemwise::hc_project::prenorm_launch;
-use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+};
 use crate::kernels_cuda::tensor::Tensor;
 
 const HC: &str = "elemwise/hc.cu";

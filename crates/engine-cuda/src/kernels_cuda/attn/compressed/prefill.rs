@@ -221,7 +221,8 @@ pub fn prefill(
         let entries_bf16 = if pooled.entries.keys.ptr == window_pool.keys.ptr {
             window_bf16
         } else {
-            let pf = crate::kernels_cuda::attn::compressed::decode::rows_of(&ent_view).unwrap_or(wf);
+            let pf =
+                crate::kernels_cuda::attn::compressed::decode::rows_of(&ent_view).unwrap_or(wf);
             stage(ctx, op, &ent_view, Staged::Entries, pf)?
         };
         let staged = Pooled {
