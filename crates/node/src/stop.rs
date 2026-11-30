@@ -78,14 +78,43 @@ mod windows {
             return std::future::pending().await;
         }
         let raw = event as usize; // a kernel handle, valid on any thread
-        let waited = tokio::task::spawn_blocking(move || {
-            // SAFETY: `raw` is the live event created above; it stays open for
-            // the process's life (a stop ends the process).
-            unsafe { WaitForSingleObject(raw as _, INFINITE) }
-        })
-        .await;
-        if !matches!(waited, Ok(WAIT_OBJECT_0)) {
+        // A detached thread, not `spawn_blocking`: the runtime's shutdown
+        // waits for its blocking tasks, so a wait there that no stop request
+        // ever ends would hang every other way out (a fatal fault, Ctrl-C).
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("pie-stop-wait".to_string())
+            .spawn(move || {
+                // SAFETY: `raw` is the live event created above; it stays open
+                // for the process's life (a stop ends the process).
+                let waited = unsafe { WaitForSingleObject(raw as _, INFINITE) };
+                let _ = tx.send(waited);
+            });
+        if spawned.is_err() || !matches!(rx.await, Ok(WAIT_OBJECT_0)) {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A runtime with a stop wait still pending shuts down: the wait must not
+    /// hold the runtime open (a fatal-fault exit hung there forever).
+    #[test]
+    fn a_pending_stop_wait_does_not_hold_the_runtime_open() {
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().expect("a runtime");
+            rt.spawn(super::stop_requested());
+            rt.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+            drop(rt);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the runtime shut down with a stop wait pending");
     }
 }
