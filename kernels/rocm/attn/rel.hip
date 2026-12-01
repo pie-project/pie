@@ -19,7 +19,8 @@ template <bool HND>
 __global__ __launch_bounds__(kRelWaves* kWave) void paged_rel(
     const bf16* __restrict__ queries, const bf16* __restrict__ k_pages, const bf16* __restrict__ v_pages,
     const i32* __restrict__ qo_indptr, const i32* __restrict__ page_indices, const i32* __restrict__ page_indptr,
-    const i32* __restrict__ last_page_lens, const float* __restrict__ bias, bf16* __restrict__ o, i32 requests,
+    const i32* __restrict__ last_page_lens, const float* __restrict__ bias, bf16* __restrict__ o,
+    float* __restrict__ lse, i32 requests,
     i32 H, i32 KVH, i32 D, i32 page_size, float sm_scale, i32 window_left, i32 extent, i32 log_floor,
     float log_alpha, long long k_stride, long long v_stride, const u32* __restrict__ win) {
     constexpr int PER = kRelMaxDim / kWave;
@@ -97,6 +98,11 @@ __global__ __launch_bounds__(kRelWaves* kWave) void paged_rel(
         m = m_new;
     }
     const float inv = lsum > 0.f ? 1.f / lsum : 0.f;
+    // The row's log-sum-exp, log2-domain as every reader of the plane takes
+    // it (the paged kernels' `big + log2(sum)`), for a sink folded in after.
+    if (lse != nullptr && l == 0) {
+        lse[t_row * H + h] = lsum > 0.f ? m * 1.4426950408889634f + log2f(lsum) : neg_inf();
+    }
     bf16* orow = o + (t_row * H + h) * D;
 #pragma unroll
     for (int i = 0; i < PER; ++i) {
