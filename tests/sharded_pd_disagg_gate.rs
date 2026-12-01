@@ -547,10 +547,12 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
     let _ = pool_stop_tx.send(());
 }
 
-#[cfg(feature = "cuda")]
-fn run_cuda_two_process_pd_teacher_forced_logits_gate(
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+fn run_gpu_two_process_pd_teacher_forced_logits_gate(
     cuda_zt: &std::path::Path,
     tmp: &std::path::Path,
+    backend: &str,
+    dev_gib: u64,
 ) {
     use common::{
         argmax, build_load_req, kv_shape_id, make_recorded_step, single_token_word, spawn_shard,
@@ -574,7 +576,7 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(
             cuda_zt,
             poem::Platform::Cuda,
             test_budgets(16, 256, 512, 16),
-            test_residency(6, 256, false),
+            test_residency(dev_gib, 256, false),
             None,
             1,
         )
@@ -588,7 +590,7 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(
         "cuda",
         Some("cuda:0"),
         None,
-        "CUDA prefill shard",
+        &format!("{backend} prefill shard"),
     );
     let mut prefill_shard = Shard::connect(
         &prefill_addr.to_string(),
@@ -644,7 +646,7 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(
         "cuda",
         Some("cuda:0"),
         None,
-        "CUDA decode shard",
+        &format!("{backend} decode shard"),
     );
     let mut decode_shard =
         Shard::connect(&decode_addr.to_string(), RemoteConnectConfig::new(token)).unwrap();
@@ -684,31 +686,45 @@ fn run_cuda_two_process_pd_teacher_forced_logits_gate(
         }
     }
     eprintln!(
-        "2-proc 1-GPU CUDA P/D logits (32p+{DECODE_STEPS}d, exported={exported_bytes}B): mean={:.6}, max={max_rmse:.6}, argmax={matches}/{DECODE_STEPS}",
+        "2-proc 1-GPU {backend} P/D logits (32p+{DECODE_STEPS}d, exported={exported_bytes}B): mean={:.6}, max={max_rmse:.6}, argmax={matches}/{DECODE_STEPS}",
         sum_rmse / DECODE_STEPS as f64
     );
     let _ = pool_stop_tx.send(());
     assert!(
         max_rmse < 1e-3,
-        "2-proc CUDA P/D diverged: max_rel_rmse={max_rmse:.6}"
+        "2-proc {backend} P/D diverged: max_rel_rmse={max_rmse:.6}"
     );
     assert_eq!(
         matches, DECODE_STEPS,
-        "2-proc CUDA P/D argmax mismatch: {matches}/{DECODE_STEPS}"
+        "2-proc {backend} P/D argmax mismatch: {matches}/{DECODE_STEPS}"
     );
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn sharded_pd_single_gpu_cuda_two_process_gate() {
+    run_single_gpu_two_process_pd_gate("CUDA", 6);
+}
+
+/// ROCm runs the same gate: its engine is `cuda` over HIP, on `cuda:0`. Its
+/// working set is larger (MI300X's 304 CUs), so each shard is budgeted 8 GiB.
+#[cfg(all(feature = "rocm", not(feature = "cuda")))]
+#[test]
+fn sharded_pd_single_gpu_rocm_two_process_gate() {
+    run_single_gpu_two_process_pd_gate("ROCm", 8);
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+fn run_single_gpu_two_process_pd_gate(backend: &str, dev_gib: u64) {
     let Some(cuda_zt) = resolve_cuda_zt() else {
-        eprintln!("skipping sharded_pd_single_gpu_cuda_two_process_gate: missing CUDA .zt");
+        eprintln!("skipping the 1-GPU {backend} two-process P/D gate: missing CUDA .zt");
         return;
     };
     let tmp = tempfile::tempdir().expect("tempdir");
-    run_cuda_two_process_pd_teacher_forced_logits_gate(&cuda_zt, tmp.path());
+    run_gpu_two_process_pd_teacher_forced_logits_gate(&cuda_zt, tmp.path(), backend, dev_gib);
 
     let (ctrl_addr, gw_http_addr, gw_worker_addr, pool_addr, stop_infra) = start_cluster_infra();
+    let budget_device = (dev_gib << 30).to_string();
     let (zt_str, ctrl_s, gw_s, pool_s) = (
         cuda_zt.display().to_string(),
         ctrl_addr.to_string(),
@@ -728,7 +744,7 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
             "--device",
             "cuda:0",
             "--budget-device",
-            "6442450944",
+            &budget_device,
             "--budget-host",
             "268435456",
             "--no-measure",
@@ -744,7 +760,7 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
             &pool_s,
         ],
         "Cluster runtime ready",
-        "CUDA prefill runtime",
+        &format!("{backend} prefill runtime"),
         Duration::from_secs(120),
     );
     let mut decode_proc = spawn_serve(
@@ -756,7 +772,7 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
             "--device",
             "cuda:0",
             "--budget-device",
-            "6442450944",
+            &budget_device,
             "--budget-host",
             "268435456",
             "--no-measure",
@@ -774,7 +790,7 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
             "16",
         ],
         "Cluster runtime ready",
-        "CUDA decode runtime",
+        &format!("{backend} decode runtime"),
         Duration::from_secs(120),
     );
     std::thread::sleep(Duration::from_secs(2));
@@ -782,13 +798,13 @@ fn sharded_pd_single_gpu_cuda_two_process_gate() {
     let pd_out = query_chat_concurrent(gw_http_addr, &PD_PROMPTS, 64).unwrap_or_else(|e| {
         let _ = stop_infra.send(());
         panic!(
-            "1-GPU CUDA P/D failed: {e}\n--- prefill ---\n{}\n--- decode ---\n{}",
+            "1-GPU {backend} P/D failed: {e}\n--- prefill ---\n{}\n--- decode ---\n{}",
             prefill_proc.logs_raw(),
             decode_proc.logs_raw()
         );
     });
     for (i, (toks, txt)) in pd_out.iter().enumerate() {
-        eprintln!("pd_cuda prompt[{i}]: pd_toks={toks} text={txt:?}");
+        eprintln!("pd_{backend} prompt[{i}]: pd_toks={toks} text={txt:?}");
         assert!(*toks >= 8 && !txt.trim().is_empty());
     }
     assert_zero_runtime_proxy_logs(
