@@ -277,7 +277,11 @@ __device__ __forceinline__ void skinny_bf16_body(const bf16* __restrict__ weight
         if constexpr (WINDOWED && ROWS > 1) {
             const int live_packs = live_rows * packs;
             for (int i = wave * kWave + l; i < ROWS * packs; i += blockDim.y * kWave) {
-                act_s[i] = (i < live_packs) ? act_g[i] : b128{};
+                if (i < live_packs) {
+                    act_s[i] = act_g[i];
+                } else {
+                    act_s[i] = b128{};
+                }
             }
         } else {
             for (int i = wave * kWave + l; i < ROWS * packs; i += blockDim.y * kWave) act_s[i] = act_g[i];
@@ -619,10 +623,18 @@ __global__ __launch_bounds__(1024) void skinny4_bf16(const bf16* __restrict__ we
 // normed first as `SkinnyNorm` says (`act` unread), staged in the turn's LDS
 // with their partial sums (M x K bf16 and M x kNormGroups floats within
 // KS x 8 KB) and the activation slices loaded from there.
-template <int M, int R, int KS, int EPI = kSkinnyStore, bool NORM = false>
-__global__ __launch_bounds__(kWave* KS) void skinnyt_bf16(const bf16* __restrict__ weight, const bf16* __restrict__ act,
-                                                         bf16* __restrict__ out, int N, int K, float cap,
-                                                         const SkinnyNorm norm) {
+// WINDOWED (the `.poem` wrapper below): only the first `live_rows` rows are
+// read, normed and stored; the rest stage as zeros. Unwindowed, all M are.
+template <int M, int R, int KS, int EPI = kSkinnyStore, bool NORM = false, bool WINDOWED = false>
+__device__ __forceinline__ void skinnyt_bf16_body(const bf16* __restrict__ weight, const bf16* __restrict__ act,
+                                                  bf16* __restrict__ out, int N, int K, float cap,
+                                                  const bf16* __restrict__ nx, const bf16* __restrict__ ny,
+                                                  const bf16* __restrict__ nw, bf16* __restrict__ ny_out,
+                                                  bf16* __restrict__ nout, float eps, int plus_one, int live_rows) {
+    if constexpr (WINDOWED) {
+        if (live_rows <= 0) return;
+        if (live_rows > M) live_rows = M;
+    }
     constexpr int MB = (M + 15) / 16;
     static_assert(M >= 1 && MB <= 2, "one or two 16-row activation blocks");
     constexpr bool GLU = EPI == kSkinnySwiglu || EPI == kSkinnyGeglu;
@@ -703,7 +715,9 @@ __global__ __launch_bounds__(kWave* KS) void skinnyt_bf16(const bf16* __restrict
                     x = cap * tanhf(to_f32(from_f32<bf16>(x)) * (1.f / cap));
                 }
                 const int j = 16 * b + r, n = tile * COLS + 4 * q + v;
-                if (j < M && n < N && 4 * q < COLS) skinny_put<EPI>(out, static_cast<long long>(j) * N + n, x);
+                bool row_live = j < M;
+                if constexpr (WINDOWED) row_live = j < live_rows;
+                if (row_live && n < N && 4 * q < COLS) skinny_put<EPI>(out, static_cast<long long>(j) * N + n, x);
             }
         }
         __syncthreads();
@@ -724,7 +738,8 @@ __global__ __launch_bounds__(kWave* KS) void skinnyt_bf16(const bf16* __restrict
         // The rows' partial sums past them in the turn, so the block's LDS
         // stays the turn's alone (two blocks a compute unit).
         float* sums = reinterpret_cast<float*>(&turn[0][0]) + M * pitch * 4;
-        skinny_norm_stage<M>(norm, K, pitch, wave * kWave + l, KS * kWave, &turn[0][0], sums);
+        skinny_norm_stage<M, WINDOWED>(nx, ny, nw, ny_out, nout, eps, plus_one, K, pitch, wave * kWave + l, KS * kWave,
+                                       &turn[0][0], sums, live_rows);
         rows = &turn[0][0];
     }
 #pragma unroll
@@ -732,10 +747,13 @@ __global__ __launch_bounds__(kWave* KS) void skinnyt_bf16(const bf16* __restrict
 #pragma unroll
         for (int p = 0; p < R; ++p) {
             const int sl = wave + KS * p, j = 16 * b + r;
+            bool row_live = j < M;
+            if constexpr (WINDOWED) row_live = j < live_rows;
 #pragma unroll
             for (int s = 0; s < 8; ++s)
-                xv[b][p][s] = j < M && sl < slices ? rows[static_cast<long long>(j) * pitch + sl * 32 + 4 * s + q]
-                                                   : b128{};
+                xv[b][p][s] = row_live && sl < slices
+                                  ? rows[static_cast<long long>(j) * pitch + sl * 32 + 4 * s + q]
+                                  : b128{};
         }
     // The turn is the staged rows' until every wavefront holds its slices.
     if constexpr (NORM) __syncthreads();
@@ -749,6 +767,55 @@ __global__ __launch_bounds__(kWave* KS) void skinnyt_bf16(const bf16* __restrict
         work(wb, t1);
         if (t2 >= tiles) break;
         tile = t2;
+    }
+}
+
+template <int M, int R, int KS, int EPI = kSkinnyStore, bool NORM = false>
+__global__ __launch_bounds__(kWave* KS) void skinnyt_bf16(const bf16* __restrict__ weight, const bf16* __restrict__ act,
+                                                         bf16* __restrict__ out, int N, int K, float cap,
+                                                         const SkinnyNorm norm) {
+    skinnyt_bf16_body<M, R, KS, EPI, NORM, false>(weight, act, out, N, K, cap, norm.x, norm.y, norm.w, norm.y_out,
+                                                  norm.out, norm.eps, norm.plus_one, M);
+}
+
+// Flat-arg Tier-1 `.poem` wrapper of the turned kernel under `PieWindow`:
+// under NORM the rows are residual_add + rmsnorm'd where they stage (`x` +
+// `y` landed in `y_out`, the normed rows in `norm_out`; `act` unread), else
+// `act` is read. `win` (or `host_live_rows`) bounds the live rows and their
+// offset; the activation planes and `out` take the offset as stated.
+template <int M, int R, int KS, int EPI = kSkinnyStore, bool NORM = false>
+__global__ __launch_bounds__(kWave* KS) void pie_skinnyt_bf16(
+    const bf16* __restrict__ weight,
+    const bf16* __restrict__ act,
+    const bf16* __restrict__ x,
+    const bf16* __restrict__ y,
+    const bf16* __restrict__ norm_w,
+    bf16* __restrict__ y_out,
+    bf16* __restrict__ norm_out,
+    bf16* __restrict__ out,
+    const u32* __restrict__ win,
+    u32 host_live_rows,
+    int N,
+    int K,
+    float cap,
+    float eps,
+    int plus_one,
+    int act_uses_win,
+    int out_uses_win
+) {
+    const int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
+    if (live <= 0) return;
+    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
+    const long long k_off = (act_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(K);
+    const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
+    if constexpr (NORM) {
+        skinnyt_bf16_body<M, R, KS, EPI, true, true>(
+            weight, nullptr, out + n_off, N, K, cap, x + k_off, y + k_off, norm_w,
+            (y_out != nullptr) ? (y_out + k_off) : nullptr, (norm_out != nullptr) ? (norm_out + k_off) : nullptr, eps,
+            plus_one, live);
+    } else {
+        skinnyt_bf16_body<M, R, KS, EPI, false, true>(weight, act + k_off, out + n_off, N, K, cap, nullptr, nullptr,
+                                                      nullptr, nullptr, nullptr, 0.f, 0, live);
     }
 }
 

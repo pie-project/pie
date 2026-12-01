@@ -688,6 +688,8 @@ mod tests {
                 max_smem_optin: 101376,
                 ipc_p2p: true,
                 max_storage_buffers: 8,
+                launch_ns: None,
+                cached_gbps: None,
             };
             for spec in specs {
                 let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
@@ -1018,6 +1020,8 @@ mod tests {
         let constrained_wgpu = DevSnapshot {
             target: "wgpu".into(),
             max_storage_buffers: 3,
+            launch_ns: None,
+            cached_gbps: None,
             max_smem: 16384,
             ..Default::default()
         };
@@ -1952,6 +1956,8 @@ kernel(
                     max_smem_optin: 101376,
                     ipc_p2p: false,
                     max_storage_buffers: 16,
+                    launch_ns: None,
+                    cached_gbps: None,
                 },
             ),
             (
@@ -1966,6 +1972,8 @@ kernel(
                     max_smem_optin: 65536,
                     ipc_p2p: false,
                     max_storage_buffers: 16,
+                    launch_ns: None,
+                    cached_gbps: None,
                 },
             ),
             (
@@ -1980,6 +1988,8 @@ kernel(
                     max_smem_optin: 32768,
                     ipc_p2p: false,
                     max_storage_buffers: 31,
+                    launch_ns: None,
+                    cached_gbps: None,
                 },
             ),
             (
@@ -1994,6 +2004,8 @@ kernel(
                     max_smem_optin: 32768,
                     ipc_p2p: false,
                     max_storage_buffers: 16,
+                    launch_ns: None,
+                    cached_gbps: None,
                 },
             ),
             (
@@ -2008,6 +2020,8 @@ kernel(
                     max_smem_optin: 16384,
                     ipc_p2p: false,
                     max_storage_buffers: 8,
+                    launch_ns: None,
+                    cached_gbps: None,
                 },
             ),
             (
@@ -2022,6 +2036,8 @@ kernel(
                     max_smem_optin: 49152,
                     ipc_p2p: false,
                     max_storage_buffers: 16,
+                    launch_ns: None,
+                    cached_gbps: None,
                 },
             ),
         ];
