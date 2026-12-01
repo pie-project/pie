@@ -237,13 +237,12 @@ pub enum CacheRow {
     },
 }
 
-/// A value the model reads out to its guest under `name`. `layer` is the
-/// layer it was written in; `grid` lays out a voxel output's own clips.
+/// A value the model reads out to its guest under `name`. `grid` lays out a
+/// voxel output's own clips.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
     pub name: String,
     pub value: ValueId,
-    pub layer: Option<u32>,
     #[serde(default)]
     pub grid: Option<ValueId>,
     /// How one entry's `width` values factor, outermost first (each run
@@ -268,7 +267,6 @@ impl Output {
 pub struct Node {
     pub op: Operation,
     pub guard: Guard,
-    pub layer: Option<u32>,
 }
 
 /// Semantic role of a multi-slot [`Def::Bank`] (Poem v3.5 §3).
@@ -350,15 +348,33 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// The model's decoder layers: one past the deepest layer a node states,
-    /// 0 where none states one.
+    /// Approximate decoder depth: the number of distinct sequence-mixer
+    /// blocks (attention / SSM recurrences, deduplicating mutually-exclusive
+    /// regime arms that read the same primary input) in `self`.
     #[must_use]
     pub fn decoder_layers(&self) -> u32 {
-        self.nodes
-            .iter()
-            .filter_map(|n| n.layer)
-            .max()
-            .map_or(0, |l| l + 1)
+        use crate::ops::{Attn, Ssm};
+        let mut seen: Vec<(u8, ValueId)> = Vec::new();
+        for node in &self.nodes {
+            let key = match &node.op {
+                Operation::Attn(
+                    Attn::Paged { q, .. }
+                    | Attn::Dense { q, .. }
+                    | Attn::PagedReadout { q, .. }
+                    | Attn::Ragged { q, .. }
+                    | Attn::MlaDecode { q, .. }
+                    | Attn::MlaPrefill { q, .. },
+                ) => (0u8, *q),
+                Operation::Ssm(Ssm::GatedDelta { qkv, .. }) => (1u8, *qkv),
+                Operation::Ssm(Ssm::Kda { mixed, .. }) => (2u8, *mixed),
+                Operation::Ssm(Ssm::Mamba2 { xbc, .. }) => (3u8, *xbc),
+                _ => continue,
+            };
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+        }
+        u32::try_from(seen.len()).unwrap_or(u32::MAX)
     }
 }
 

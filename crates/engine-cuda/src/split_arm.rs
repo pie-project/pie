@@ -119,7 +119,6 @@ fn split_one(trace: &mut Trace, at: usize) -> Option<usize> {
             ty,
         });
     }
-    let layer = trace.nodes[at].layer;
     trace.nodes.insert(
         born,
         Node {
@@ -130,7 +129,6 @@ fn split_one(trace: &mut Trace, at: usize) -> Option<usize> {
                 right: r2,
             }),
             guard: arm,
-            layer,
         },
     );
     if let Some(other) = other {

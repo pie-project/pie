@@ -216,16 +216,12 @@ fn every_row_traces_on_every_platform_with_the_caches_and_readouts_it_states() {
                 "{deployment}: the encoder's `hidden` alone"
             );
             if deployment == TURBO {
-                let taps: BTreeSet<Option<u32>> = plan
-                    .outputs
-                    .iter()
-                    .filter(|s| s.name == "hidden")
-                    .map(|s| s.layer)
-                    .collect();
-                assert!(
-                    taps.contains(&Some(model::TE_LAYERS - 1)),
-                    "the encoder tap is the residual leaving layer {}: {taps:?}",
-                    model::TE_LAYERS - 1
+                let hidden_outs: Vec<_> =
+                    plan.outputs.iter().filter(|s| s.name == "hidden").collect();
+                assert_eq!(
+                    hidden_outs.len(),
+                    1,
+                    "the encoder emits one `hidden` tap output"
                 );
             }
         }

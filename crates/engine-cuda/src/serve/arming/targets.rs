@@ -879,7 +879,6 @@ mod tests {
                         scores: poem_ir::ValueId(2),
                     }),
                     guard: poem_ir::Guard::Always,
-                    layer: Some(0),
                 }],
                 outputs: Vec::new(),
                 drafter: None,

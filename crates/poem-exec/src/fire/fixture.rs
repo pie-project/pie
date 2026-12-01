@@ -173,7 +173,6 @@ impl Build {
         self.trace.outputs.push(Output {
             name: "logits".to_string(),
             value: v,
-            layer: None,
             grid: None,
             planes: Vec::new(),
         });
@@ -181,11 +180,7 @@ impl Build {
     }
 
     fn push(&mut self, op: Operation, guard: Guard) {
-        self.trace.nodes.push(Node {
-            op,
-            guard,
-            layer: None,
-        });
+        self.trace.nodes.push(Node { op, guard });
     }
 }
 

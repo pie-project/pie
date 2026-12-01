@@ -9,7 +9,6 @@ impl poem_exec::DispatchProbe for Run<'_> {
     fn probe(&mut self, node: &poem_ir::Node) {
         use poem_ir::Operands;
         crate::dissect::left(node.op.name());
-        self.walked(node);
         let tag = crate::record::PTR_TAG.load(std::sync::atomic::Ordering::Relaxed);
         if tag != 0 {
             let mut ins = Vec::new();
@@ -58,9 +57,8 @@ impl poem_exec::DispatchProbe for Run<'_> {
                     .join(" ")
             };
             eprintln!(
-                "[ptr-trace] tag={tag} {} layer={:?} in=[{}] out=[{}]",
+                "[ptr-trace] tag={tag} {} in=[{}] out=[{}]",
                 node.op.name(),
-                node.layer,
                 show(self, &ins),
                 show(self, &outs)
             );
@@ -113,9 +111,8 @@ impl poem_exec::DispatchProbe for Run<'_> {
             };
             if let Some(at) = bad {
                 eprintln!(
-                    "nan-check: {} layer={:?} value={} dtype={:?} rows={} width={} first non-finite at element {at}",
+                    "nan-check: {} value={} dtype={:?} rows={} width={} first non-finite at element {at}",
                     node.op.name(),
-                    node.layer,
                     id.0,
                     dtype,
                     t.rows,
@@ -123,5 +120,9 @@ impl poem_exec::DispatchProbe for Run<'_> {
                 );
             }
         }
+    }
+
+    fn reached(&mut self, node_end: u32) {
+        Run::reached(self, node_end);
     }
 }

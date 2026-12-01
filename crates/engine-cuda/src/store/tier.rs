@@ -290,7 +290,7 @@ pub(super) fn huge_tier(_bytes: usize) -> Option<crate::device::Pinned> {
 /// of a slot.
 #[derive(Debug, Clone, Default)]
 pub struct TapGroup {
-    pub layer: u32,
+    pub last_node: u32,
     pub planes: Vec<usize>,
     pub spans: Vec<(u64, u64)>,
 }
@@ -1043,13 +1043,13 @@ impl Pools {
         rows
     }
 
-    /// How a tap reads a host slot's planes out: a group a layer, each the
-    /// planes of the kv rows `row_layer` puts in it, as `(planes, spans of a
-    /// slot)`, in the layers' order. `None` where a tap cannot read a layer
-    /// whole: windowed rows (named by their own pages), compressor slabs, or
-    /// a kv row no layer writes.
+    /// How a tap reads a host slot's planes out: one group per completion node
+    /// `row_last_node` assigns to its kv rows, as `(planes, spans of a slot)`,
+    /// in execution order. `None` where a tap cannot read a group whole:
+    /// windowed rows (named by their own pages), compressor slabs, or a kv row
+    /// no node touches.
     #[must_use]
-    pub fn tap_groups(&self, row_layer: &[Option<u32>]) -> Option<Vec<TapGroup>> {
+    pub fn tap_groups(&self, row_last_node: &[Option<u32>]) -> Option<Vec<TapGroup>> {
         let windowed = self
             .shapes
             .iter()
@@ -1066,9 +1066,9 @@ impl Pools {
             .zip(self.paged_planes())
             .enumerate()
         {
-            let layer = (*row_layer.get(row)?)?;
-            let group = groups.entry(layer).or_insert_with(|| TapGroup {
-                layer,
+            let last_node = (*row_last_node.get(row)?)?;
+            let group = groups.entry(last_node).or_insert_with(|| TapGroup {
+                last_node,
                 ..TapGroup::default()
             });
             group.planes.push(plane);

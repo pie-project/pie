@@ -250,17 +250,19 @@ def decoder_layer(l, c, weights, experts_dt, kv_dt):
 
 def model(c, deploy):
     r = roles(deploy, "weights", "experts")
+    n_layers = deploy.layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden, r.weights),
         head = linear(c.hidden, c.vocab, r.weights),
-        layers = [decoder_layer(l, c, r.weights, r.experts, deploy.kv) for l in range(c.layers)],
+        layers = [decoder_layer(l, c, r.weights, r.experts, deploy.kv) for l in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
 
     def forward(s, inputs):
         y = s.embed(inputs.tokens())
         routes = inputs.adapter_routes()
-        y = inputs.fold_layers(s.layers, y, lambda l, layer, y: layer(y, inputs, routes))
+        for layer in s.layers:
+            y = layer(y, inputs, routes)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 

@@ -2262,7 +2262,6 @@ mod tests {
                 y: e,
             }),
             guard: Guard::Always,
-            layer: Some(0),
         });
         let a = push_val(&mut trace, Def::Op(1), Dim::Tokens, w, Dtype::Bf16);
         trace.nodes.push(poem_ir::Node {
@@ -2274,7 +2273,6 @@ mod tests {
                 x_out: a,
             }),
             guard: Guard::Always,
-            layer: Some(0),
         });
         let y = push_val(&mut trace, Def::Op(2), Dim::Tokens, w, Dtype::Bf16);
         trace.nodes.push(poem_ir::Node {
@@ -2285,12 +2283,10 @@ mod tests {
                 z: y,
             }),
             guard: Guard::Always,
-            layer: Some(0),
         });
         trace.outputs.push(IrOutput {
             name: "out".into(),
             value: y,
-            layer: None,
             grid: None,
             planes: Vec::new(),
         });

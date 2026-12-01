@@ -495,7 +495,6 @@ mod tests {
                 }
                 .into(),
                 guard: poem_ir::Guard::Always,
-                layer: None,
             }],
             outputs: vec![],
             drafter: None,

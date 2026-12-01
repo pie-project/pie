@@ -108,7 +108,8 @@ def qwen3_stack(n_layers, hidden, q_heads, kv_heads, head_dim, inter, theta, eps
 
     def forward(s, arm, y):
         positions = arm.positions()
-        y = arm.fold_layers(s.layers, y, lambda l, layer, y: layer(y, arm, positions))
+        for layer in s.layers:
+            y = layer(y, arm, positions)
         return s.norm(y)
 
     return module(s, forward)
@@ -255,7 +256,8 @@ def codec_prenet(c, dense):
         positions = arm.positions()
         y = s.pre(arm.input("taps", dtype.bf16, "row", 3 * c.codec_latent))
         y = s.input(y)
-        y = arm.fold_layers(s.layers, y, lambda l, layer, y: layer(y, arm, positions))
+        for layer in s.layers:
+            y = layer(y, arm, positions)
         y = s.output(s.norm(y))
         y = ops.gather.gather_rows(y, arm.readout_rows())
         output("hidden", y)

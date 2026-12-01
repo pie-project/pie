@@ -318,18 +318,14 @@ impl Package {
                      handle where the forward reads or writes it"
                 );
             }
-            crate::star::forward::DEPTH.with(|d| d.set(deploy.layers));
-            let trace = (|| {
-                if states.is_empty() {
-                    return traced(name, StateRows::default(), &mut eval, m, platform);
-                }
+            let trace = if states.is_empty() {
+                traced(name, StateRows::default(), &mut eval, m, platform)?
+            } else {
                 let first = crate::star::state::provisional(&states)?;
                 let first = traced(name, first, &mut eval, m, platform)?;
                 let spec = crate::star::state::lowered(&states, &first)?;
-                traced(name, spec, &mut eval, m, platform)
-            })();
-            crate::star::forward::DEPTH.with(|d| d.set(None));
-            let trace = trace?;
+                traced(name, spec, &mut eval, m, platform)?
+            };
             if let Some(factor) = deploy.yarn
                 && !stretched(&trace)
             {

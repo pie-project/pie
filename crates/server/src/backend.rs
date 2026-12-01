@@ -1542,9 +1542,14 @@ pub(crate) fn create_cpu_shard_group(
             }],
         )
     } else {
-        let mesh_plan = MeshPlan::new(pp, tp_per_stage[0], 1)
+        let mut mesh_plan = MeshPlan::new(pp, tp_per_stage[0], 1)
             .with_stage_cuts(to_compiler_stage_cut(stage_cut))
             .with_tp_per_stage(tp_per_stage.clone());
+        if let Some(n) =
+            runtime::engine::load::expected_layers(snapshot_dir, &base_request.trace.name)
+        {
+            mesh_plan = mesh_plan.with_expected_layers(n);
+        }
         let projected = project_all_stages(&base_request.trace, &mesh_plan)
             .map_err(|e| anyhow!("project_all_stages(pp={pp}, tp={tp_per_stage:?}): {e}"))?;
         let mut traces = BTreeMap::new();
@@ -2057,7 +2062,13 @@ pub(crate) fn create_gpu_pp_shard_group(
                 )?
             };
             let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_req.trace).ok();
-            let projected = project_all_stages(&base_req.trace, &mesh_plan).map_err(|e| {
+            let mut stage_mesh_plan = mesh_plan.clone();
+            if let Some(n) =
+                runtime::engine::load::expected_layers(snapshot_dir, &base_req.trace.name)
+            {
+                stage_mesh_plan = stage_mesh_plan.with_expected_layers(n);
+            }
+            let projected = project_all_stages(&base_req.trace, &stage_mesh_plan).map_err(|e| {
                 anyhow!("project_all_stages(pp={pp}, tp={tp_per_stage:?}, stage={s}, {kind}): {e}")
             })?;
             entry.insert((base_req, global_analysis, projected));

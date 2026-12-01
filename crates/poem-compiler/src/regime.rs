@@ -418,7 +418,6 @@ pub fn desugar_regime_splits(
             new_nodes.push(Node {
                 op: arm_op,
                 guard: arm_guard.clone(),
-                layer: node.layer,
             });
             report.arm_nodes_created += 1;
 
@@ -639,7 +638,6 @@ mod tests {
                 y: big_vid,
             }),
             guard: prefill_guard.clone(),
-            layer: None,
         });
         let sink_vid = ValueId(trace.values.len() as u32);
         trace.values.push(ValueDecl {
@@ -655,12 +653,10 @@ mod tests {
                 y: sink_vid,
             }),
             guard: prefill_guard,
-            layer: None,
         });
         trace.outputs.push(poem_ir::Output {
             name: "prefill_aux".into(),
             value: sink_vid,
-            layer: None,
             grid: None,
             planes: Vec::new(),
         });

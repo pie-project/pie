@@ -231,7 +231,6 @@ impl Pass {
                 self.before[at].push(Node {
                     op,
                     guard: node.guard.clone(),
-                    layer: node.layer,
                 });
             }
             self.nodes[at] = Some(Node { op, ..node });
@@ -492,11 +491,9 @@ impl Pass {
             Dist::Whole => unreachable!(),
         };
         let guard = self.trace.nodes[at as usize].guard.clone();
-        let layer = self.trace.nodes[at as usize].layer;
         self.after[at as usize].push(Node {
             op: Operation::Collective(op),
             guard,
-            layer,
         });
         self.whole.insert(v, out);
         Ok(out)

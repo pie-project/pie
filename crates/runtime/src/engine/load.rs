@@ -122,6 +122,36 @@ fn carried_config(artifact: &Path) -> Option<Vec<u8>> {
         .flatten()
 }
 
+/// Expected trunk layer count (`num_hidden_layers` from `config.json` / carried
+/// `.zt` metadata, or `deploy.layers` / `model.layers` from the embedded catalog)
+/// for validating PP block recovery before cutting stages.
+#[must_use]
+pub fn expected_layers(checkpoint: &Path, deployment_name: &str) -> Option<u32> {
+    let config_bytes = if checkpoint.is_dir() {
+        std::fs::read(checkpoint.join("config.json")).ok()
+    } else {
+        carried_config(checkpoint)
+    };
+    if let Some(bytes) = config_bytes
+        && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(n) = doc
+            .get("num_hidden_layers")
+            .or_else(|| {
+                doc.get("text_config")
+                    .and_then(|t| t.get("num_hidden_layers"))
+            })
+            .and_then(serde_json::Value::as_u64)
+        && let Ok(n) = u32::try_from(n)
+        && n > 0
+    {
+        return Some(n);
+    }
+    deployment(deployment_name)
+        .ok()
+        .map(|d| d.deploy.layers.unwrap_or(d.model.layers))
+        .filter(|&n| n > 0)
+}
+
 /// The deployment `base` becomes under `overrides`, checked on `platform`.
 pub fn compose(base: &str, overrides: &Overrides, platform: Platform) -> Result<String> {
     let base = deployment(base)?;

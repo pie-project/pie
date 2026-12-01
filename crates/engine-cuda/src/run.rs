@@ -1032,10 +1032,10 @@ impl<'c> Run<'c> {
         self.ceilings.pad_on(poem_ir::RowAxis::Tokens).bucket
     }
 
-    /// The walk has enqueued `node`.
-    pub(crate) fn walked(&self, node: &poem_ir::Node) {
+    /// The walk has completed all nodes strictly before `node_end`.
+    pub(crate) fn reached(&self, node_end: u32) {
         if let Some(tapping) = self.tapping {
-            tapping.saw(node.layer);
+            tapping.reached(node_end);
         }
     }
 

@@ -64,7 +64,6 @@ impl Build {
         self.trace.nodes.push(Node {
             op: Elemwise::Cast { x, y }.into(),
             guard,
-            layer: None,
         });
         y
     }
@@ -91,7 +90,6 @@ fn trunk_and_decoder() -> Trace {
     b.trace.outputs.push(poem_ir::Output {
         name: "logits".to_string(),
         value: y,
-        layer: None,
         grid: None,
         planes: Vec::new(),
     });
@@ -100,7 +98,6 @@ fn trunk_and_decoder() -> Trace {
     b.trace.outputs.push(poem_ir::Output {
         name: "pixels".to_string(),
         value: pixels,
-        layer: None,
         grid: None,
         planes: Vec::new(),
     });

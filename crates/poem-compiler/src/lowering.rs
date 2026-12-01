@@ -306,7 +306,6 @@ mod tests {
         trace.nodes.push(Node {
             op: Operation::Collective(dispatch),
             guard: guard.clone(),
-            layer: Some(0),
         });
 
         let routed = add_val(Def::Op(1), Dim::TokensTimes(2), 8, Dtype::Bf16);
@@ -323,7 +322,6 @@ mod tests {
         trace.nodes.push(Node {
             op: Operation::Collective(combine),
             guard: guard.clone(),
-            layer: Some(0),
         });
 
         // A second region on the complementary guard so both classes are active and lowering runs.
@@ -331,7 +329,6 @@ mod tests {
         trace.nodes.push(Node {
             op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, y: other }),
             guard: !guard.clone(),
-            layer: Some(0),
         });
 
         let out = add_val(
@@ -343,7 +340,6 @@ mod tests {
         trace.outputs.push(poem_ir::Output {
             name: "out".into(),
             value: out,
-            layer: None,
             grid: None,
             planes: Vec::new(),
         });
@@ -404,7 +400,6 @@ mod tests {
         trace.nodes.push(Node {
             op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, y: h }),
             guard: guard.clone(),
-            layer: Some(0),
         });
         trace.nodes.push(Node {
             op: Operation::Collective(Collective::AllReduce {
@@ -413,17 +408,14 @@ mod tests {
                 buf_out: reduced,
             }),
             guard: guard.clone(),
-            layer: Some(0),
         });
         trace.nodes.push(Node {
             op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, y: other }),
             guard: !guard,
-            layer: Some(0),
         });
         trace.outputs.push(poem_ir::Output {
             name: "out".into(),
             value: out,
-            layer: None,
             grid: None,
             planes: Vec::new(),
         });

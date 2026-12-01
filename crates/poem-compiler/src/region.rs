@@ -479,7 +479,6 @@ mod tests {
                 tag: 0,
             }),
             guard: Guard::Always,
-            layer: None,
         });
         let r = ValueId(b.trace.values.len() as u32);
         b.trace.values.push(poem_ir::ValueDecl {
@@ -497,7 +496,6 @@ mod tests {
                 y: r,
             }),
             guard: Guard::Always,
-            layer: None,
         });
         let y = ValueId(b.trace.values.len() as u32);
         b.trace.values.push(poem_ir::ValueDecl {
@@ -514,7 +512,6 @@ mod tests {
                 y,
             }),
             guard: Guard::Always,
-            layer: None,
         });
         b.out(y);
 

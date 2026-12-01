@@ -128,8 +128,10 @@ pub fn shape(trace: &Trace) -> R<Shape> {
     let mut layers: Vec<Layer> = Vec::new();
     // Every node that runs has a phase, or the trace is refused by its name.
     poem_compiler::spatial::layer::lower(trace, &analysis, &|g| runs(trace, g))?;
+    let active: Vec<bool> = trace.nodes.iter().map(|n| runs(trace, &n.guard)).collect();
+    let (_, partitioned) = poem_compiler::spatial::partition::partition_trunk(trace, &active);
     for (at, node) in trace.nodes.iter().enumerate() {
-        let Some(l) = analysis.layers[at] else {
+        let Some(l) = partitioned[at].map(|b| b.ordinal) else {
             match &node.op {
                 // The token embedding: the last plain (unweighted) gather before the first layer.
                 // A multimodal trace's encoders run before it and gather their own tables

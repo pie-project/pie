@@ -78,7 +78,6 @@ impl Build {
             }
             .into(),
             guard,
-            layer: None,
         });
         y
     }
@@ -98,7 +97,6 @@ fn subject() -> Trace {
     b.trace.outputs.push(poem_ir::Output {
         name: "logits".to_string(),
         value: y,
-        layer: None,
         grid: None,
         planes: Vec::new(),
     });

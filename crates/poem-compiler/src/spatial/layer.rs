@@ -734,23 +734,16 @@ fn op_routes(p: Option<&Phase>) -> bool {
 /// `<trace>: layer L node N: <op> has no spatial lowering`.
 pub fn lower(
     trace: &Trace,
-    analysis: &Analysis,
+    _analysis: &Analysis,
     runs: &dyn Fn(&Guard) -> bool,
 ) -> Result<LayerProgram, String> {
     let name = &trace.name;
     let running: Vec<bool> = trace.nodes.iter().map(|n| runs(&n.guard)).collect();
-    let first = analysis.layers.iter().position(Option::is_some);
-    let embed = trace
-        .nodes
-        .iter()
-        .enumerate()
-        .take(first.unwrap_or(trace.nodes.len()))
-        .filter(|(at, n)| {
-            running[*at] && matches!(n.op, Operation::Gather(Gather::Embed { weights: None, .. }))
-        })
-        .map(|(at, _)| at)
-        .next_back()
-        .ok_or_else(|| format!("{name}: no token embedding"))?;
+    let (embed, partitioned) = super::partition::partition_trunk(trace, &running);
+    let block_ordinals: Vec<Option<u32>> =
+        partitioned.iter().map(|b| b.map(|id| id.ordinal)).collect();
+    let first = block_ordinals.iter().position(Option::is_some);
+    let embed = embed.ok_or_else(|| format!("{name}: no token embedding"))?;
     let (table, vocab, hidden) = match &trace.nodes[embed].op {
         Operation::Gather(Gather::Embed { table, vocab, .. }) => {
             let hidden = match trace.values.get(table.0 as usize).map(|d| &d.def) {
@@ -766,7 +759,7 @@ pub fn lower(
     let mut owner = HashMap::new();
     for (at, n) in trace.nodes.iter().enumerate() {
         if let (true, Some(l), Operation::Attn(Attn::KvAppend { cache, .. })) =
-            (running[at], analysis.layers[at], &n.op)
+            (running[at], block_ordinals[at], &n.op)
         {
             owner.insert(*cache, l);
         }
@@ -776,12 +769,12 @@ pub fn lower(
         runs: running,
         hidden,
         owner,
-        layers: &analysis.layers,
+        layers: &block_ordinals,
         host: Vec::new(),
         stream: false,
         claims: None,
     };
-    let n_layers = analysis.layers.iter().flatten().max().map_or(0, |&l| l + 1);
+    let n_layers = block_ordinals.iter().flatten().max().map_or(0, |&l| l + 1);
     let mut bodies: Vec<Body> = (0..n_layers)
         .map(|layer| Body {
             r: &r,
@@ -801,7 +794,7 @@ pub fn lower(
         }
         let node = &trace.nodes[at];
         let op = node.op.name();
-        match analysis.layers[at] {
+        match block_ordinals[at] {
             Some(l) => bodies[l as usize]
                 .node(at)
                 .map_err(|e| format!("{name}: layer {l} node {at}: {e}"))?,

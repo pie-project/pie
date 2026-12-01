@@ -1058,7 +1058,6 @@ mod tests {
                     }
                     .into(),
                     guard: Guard::Always,
-                    layer: Some(0),
                 },
                 // Node 1: Cast consumes v2 -> v3
                 Node {
@@ -1068,13 +1067,11 @@ mod tests {
                     }
                     .into(),
                     guard: Guard::Always,
-                    layer: Some(0),
                 },
             ],
             outputs: vec![Output {
                 name: "out".into(),
                 value: ValueId(3),
-                layer: None,
                 grid: None,
                 planes: vec![],
             }],

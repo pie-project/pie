@@ -40,7 +40,8 @@ pub struct ExpertAtom {
     pub experts: u32,
     /// The most experts a token's route picks among those that read it.
     pub top_k: u32,
-    /// The layer of the first op that reads it, where the trace states one.
+    /// Topological group index of the first select that reads this bank
+    /// (dense `0, 1, …` in trace order, one per distinct `routes`).
     pub layer: Option<u32>,
     /// The routes the first select that reads it picks by: the banks one
     /// MoE layer's selects read share them, so an expert's whole FFN.
@@ -57,8 +58,8 @@ pub struct RowAtom {
     /// Whether every gather reads it through hashed n-gram ids
     /// ([`Gather::NgramIds`]) rather than a token's id itself.
     pub hashed: bool,
-    /// The layer of the first gather that reads it, where the trace states
-    /// one; `None` for a table read outside every layer.
+    /// Topological group index of the first gather that reads this table
+    /// (dense `0, 1, …` in trace order, one per distinct `(rows, ids_per_token, hashed)`).
     pub layer: Option<u32>,
 }
 
@@ -85,6 +86,8 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
     let mut seen: Vec<Option<Residency>> = vec![None; trace.params.len()];
     let mut mixed = vec![false; trace.params.len()];
     let mut reads = Vec::new();
+    let mut expert_groups: Vec<ValueId> = Vec::new();
+    let mut row_groups: Vec<(u64, u32, bool)> = Vec::new();
     for node in &trace.nodes {
         reads.clear();
         roles(trace, &node.op, &mut reads);
@@ -100,22 +103,42 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
                         || trace.params[p].shape.first().copied().unwrap_or(0),
                         |slots| u64::from(slots.experts),
                     );
+                    let group = expert_groups
+                        .iter()
+                        .position(|&r| r == routes)
+                        .unwrap_or_else(|| {
+                            let idx = expert_groups.len();
+                            expert_groups.push(routes);
+                            idx
+                        });
                     Residency::Expert(ExpertAtom {
                         experts: u32::try_from(experts).unwrap_or(0),
                         top_k,
-                        layer: node.layer,
+                        layer: u32::try_from(group).ok(),
                         routes,
                     })
                 }
                 Role::Rows {
                     ids_per_token,
                     hashed,
-                } => Residency::Rows(RowAtom {
-                    rows: trace.params[p].shape.first().copied().unwrap_or(0),
-                    ids_per_token,
-                    hashed,
-                    layer: node.layer,
-                }),
+                } => {
+                    let rows = trace.params[p].shape.first().copied().unwrap_or(0);
+                    let key = (rows, ids_per_token, hashed);
+                    let group = row_groups
+                        .iter()
+                        .position(|&k| k == key)
+                        .unwrap_or_else(|| {
+                            let idx = row_groups.len();
+                            row_groups.push(key);
+                            idx
+                        });
+                    Residency::Rows(RowAtom {
+                        rows,
+                        ids_per_token,
+                        hashed,
+                        layer: u32::try_from(group).ok(),
+                    })
+                }
             };
             seen[p] = Some(match (seen[p], class) {
                 (None, class) => class,
@@ -188,27 +211,21 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
 }
 
 /// The placement a param is served from: [`ParamPlacement::Host`] for the
-/// leading plane of a hashed table the model reads at its input, outside
-/// every layer, only through n-gram ids (a few rows a token out of a table
-/// no device should hold whole); everything else, its companions included,
-/// on the device.
+/// leading plane of a hashed n-gram table (read only through
+/// [`Gather::NgramIds`]: a few rows a token out of a table no device should
+/// hold whole); everything else, its companions included, on the device.
 ///
 /// This is the placement the packages once declared by hand (`.host()`),
 /// now inferred: it is narrower than [`Residency::Rows`], which a weight
-/// cache reads. A hashed table read inside a layer (DeepSeek-V4.1's Engram)
-/// and a table gathered by token ids alone (an untied embedding, Gemma's
-/// per-layer embeddings) are row-streamable but stay on the device here, as
-/// they always were.
+/// cache reads. A table gathered by token ids alone (an untied embedding,
+/// Gemma's per-layer embeddings) is row-streamable but stays on the device
+/// here, as it always was.
 #[must_use]
 pub fn placement(trace: &Trace, residency: &[Residency]) -> Vec<ParamPlacement> {
     let lead = leads(trace);
     (0..trace.params.len())
         .map(|p| match residency[p] {
-            Residency::Rows(RowAtom {
-                hashed: true,
-                layer: None,
-                ..
-            }) if lead[p] == p => ParamPlacement::Host,
+            Residency::Rows(RowAtom { hashed: true, .. }) if lead[p] == p => ParamPlacement::Host,
             _ => ParamPlacement::Device,
         })
         .collect()

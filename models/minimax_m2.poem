@@ -142,17 +142,19 @@ def model(c, deploy):
     r = roles(deploy, "proj", "experts")
     if deploy.drafter != None or deploy.parts:
         fail("{} ships no drafter and no parts".format(c.id))
+    n_layers = deploy.layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden),
         head = linear(c.hidden, c.vocab),
-        layers = [layer(c, r.proj, r.experts, state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)) for _ in range(c.layers)],
+        layers = [layer(c, r.proj, r.experts, state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)) for _ in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
     )
 
     def forward(s, inputs):
         positions = inputs.positions()
         y = s.embed(inputs.tokens())
-        y = inputs.fold_layers(s.layers, y, lambda l, blk, y: blk(y, inputs, positions))
+        for blk in s.layers:
+            y = blk(y, inputs, positions)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 

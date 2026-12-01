@@ -64,6 +64,11 @@ pub struct MeshPlan {
     /// non-uniform `TP x PP` meshes (e.g. `[1, 2]` for a 64 GiB TP=1 Stage 0 +
     /// 2x 128 GiB TP=2 Stage 1). When empty, every stage uses uniform `tp`.
     pub tp_per_stage: Vec<u32>,
+    /// Optional expected trunk block count (`deploy.layers` / `num_hidden_layers`).
+    /// When `pp > 1`, `project_all_stages` verifies the recovered block count
+    /// matches this value (or the catalog deployment's declared layer count)
+    /// and refuses with `"PP cuts need N recovered blocks, found M"` on mismatch.
+    pub expected_layers: Option<u32>,
 }
 
 impl MeshPlan {
@@ -76,6 +81,7 @@ impl MeshPlan {
             extra_experts: 0,
             stage_cuts: StageCut::Balanced,
             tp_per_stage: Vec::new(),
+            expected_layers: None,
         }
     }
 
@@ -88,6 +94,12 @@ impl MeshPlan {
     #[must_use]
     pub fn with_tp_per_stage(mut self, tp_per_stage: Vec<u32>) -> Self {
         self.tp_per_stage = tp_per_stage;
+        self
+    }
+
+    #[must_use]
+    pub fn with_expected_layers(mut self, expected_layers: u32) -> Self {
+        self.expected_layers = Some(expected_layers);
         self
     }
 
@@ -140,18 +152,34 @@ pub struct RankProjection {
     pub replicated_tied_params: Vec<String>,
 }
 
-/// Extracts a trunk decoder layer index from a weight/cache name when a trace
-/// does not explicitly stamp `Node::layer` (e.g. `qwen_4.poem`, `kimi_k3.poem`).
+fn is_drafter_name(name: &str) -> bool {
+    name.starts_with("mtp.")
+        || name.starts_with("drafter.")
+        || name.starts_with("dspark.")
+        || name.starts_with("assistant.")
+        || name.contains(".mtp.")
+        || name.contains(".dspark.")
+}
+
+fn max_producer_node(trace: &Trace, v: ValueId) -> Option<usize> {
+    match &trace.values.get(v.0 as usize)?.def {
+        Def::Op(n) => Some(*n as usize),
+        Def::Merge(arms) => arms
+            .iter()
+            .filter_map(|&(arm, _)| max_producer_node(trace, arm))
+            .max(),
+        _ => None,
+    }
+}
+
+/// Extracts a trunk decoder layer index from a weight/cache name as a fallback
+/// for synthetic mixer-free traces (e.g. MLP-only unit tests without `Attn`/`Ssm`).
 ///
 /// Recognizes `layers.<N>.`, `blk.<N>.`, `blocks.<N>.`, `layer_<N>.` while
 /// excluding drafter prefixes (`mtp.`, `drafter.`, `assistant.`) so post-trunk
 /// drafter blocks stay on Stage `P-1`.
 fn parse_trunk_layer(name: &str) -> Option<u32> {
-    if name.starts_with("mtp.")
-        || name.starts_with("drafter.")
-        || name.starts_with("assistant.")
-        || name.contains(".mtp.")
-    {
+    if is_drafter_name(name) {
         return None;
     }
     for prefix in ["layers.", "blk.", "blocks.", "layer_", "layer."] {
@@ -175,16 +203,36 @@ fn parse_trunk_layer(name: &str) -> Option<u32> {
     None
 }
 
-/// Returns effective `(node_layers, total_decoder_layers)` for `trace`:
-/// uses explicit `Node::layer` annotations when present, otherwise infers trunk
-/// layer indices from weight/cache names referenced by each node.
-fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
-    let explicit = trace.decoder_layers();
-    if explicit > 0 {
-        let layers = trace.nodes.iter().map(|n| n.layer).collect();
-        return (layers, explicit);
+fn validate_recovered_blocks(
+    pp: u32,
+    recovered_blocks: u32,
+    expected_layers: Option<u32>,
+) -> Result<(), String> {
+    if pp <= 1 {
+        return Ok(());
     }
+    if let Some(expected) = expected_layers
+        && recovered_blocks != expected
+    {
+        return Err(format!(
+            "PP cuts need {expected} recovered blocks, found {recovered_blocks}"
+        ));
+    }
+    Ok(())
+}
 
+/// Returns effective `(node_layers, total_blocks)` for `trace` purely from
+/// graph structure (no `Node.layer` tags):
+/// 1. Discovers repeating trunk residual blocks via
+///    [`crate::spatial::partition::partition_trunk`] (using `BlockId.ordinal`
+///    as the PP layer index and masking post-`"logits"` / drafter nodes so
+///    drafters stay on Stage `P-1`).
+/// 2. Falls back to weight/cache name inference ONLY for synthetic mixer-free
+///    traces where `partition_trunk` recovers 0 blocks (never guesses on real
+///    models with a block-count mismatch).
+/// 3. Keeps atomic M9 RMSNorm spans and `cover_hints`/`covers` whole inside a
+///    single block so PP cuts never split them across stages.
+fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
     let param_layer: Vec<Option<u32>> = trace
         .params
         .iter()
@@ -199,67 +247,132 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
             }
         })
         .collect();
+    let bank_layer: Vec<Option<u32>> = trace
+        .banks
+        .iter()
+        .map(|b| parse_trunk_layer(&b.name))
+        .collect();
 
-    let mut layers = vec![None; trace.nodes.len()];
-    let mut val_layer: Vec<Option<u32>> = vec![None; trace.values.len()];
-    let mut max_layer: Option<u32> = None;
+    // Mask out post-`"logits"` nodes (MTP/drafter heads) and nodes touching
+    // drafter weights/caches (e.g. pre-merge DSpark stages) before running
+    // `partition_trunk`, so drafters neither add spurious trunk blocks nor
+    // cause the final trunk block to absorb `final_norm`/`lm_head`/`mtp.fc`.
+    let logits_max_node = trace
+        .outputs
+        .iter()
+        .find(|o| o.name == "logits")
+        .and_then(|o| max_producer_node(trace, o.value));
+    let mut trunk_running = vec![true; trace.nodes.len()];
     let mut ins = Vec::new();
-    let mut outs = Vec::new();
     for (i, node) in trace.nodes.iter().enumerate() {
+        if logits_max_node.is_some_and(|ln| i > ln) {
+            trunk_running[i] = false;
+            continue;
+        }
         ins.clear();
         node.op.inputs(&mut ins);
-        let mut from_weight_or_op: Option<u32> = None;
-        let mut from_cache: Option<u32> = None;
-        for &v in &ins {
-            match trace.values[v.0 as usize].def {
-                Def::Weight(p) => {
-                    if let Some(l) = param_layer[p as usize] {
-                        from_weight_or_op = Some(from_weight_or_op.map_or(l, |cur| cur.max(l)));
-                    }
+        let touches_drafter = ins.iter().any(|&v| match trace.values[v.0 as usize].def {
+            Def::Weight(p) => is_drafter_name(&trace.params[p as usize].name),
+            Def::Cache(c) => match &trace.caches[c as usize] {
+                poem_ir::CacheRow::Kv { name, .. } | poem_ir::CacheRow::State { name, .. } => {
+                    is_drafter_name(name)
                 }
-                Def::Op(_) => {
-                    if let Some(l) = val_layer[v.0 as usize] {
-                        from_weight_or_op = Some(from_weight_or_op.map_or(l, |cur| cur.max(l)));
-                    }
-                }
-                Def::Merge(ref arms) => {
-                    for &(arm, _) in arms {
-                        if let Some(l) = val_layer[arm.0 as usize] {
+            },
+            Def::Bank(b) => is_drafter_name(&trace.banks[b as usize].name),
+            _ => false,
+        });
+        if touches_drafter {
+            trunk_running[i] = false;
+        }
+    }
+    let (_, blocks) = crate::spatial::partition::partition_trunk(trace, &trunk_running);
+
+    let mut layers = vec![None; trace.nodes.len()];
+    let mut total = 0u32;
+
+    if blocks.iter().any(Option::is_some) {
+        let mut distinct: BTreeSet<u32> = BTreeSet::new();
+        for (i, slot) in blocks.iter().enumerate() {
+            if let Some(bid) = slot {
+                layers[i] = Some(bid.ordinal);
+                distinct.insert(bid.ordinal);
+            }
+        }
+        total = distinct.len() as u32;
+    }
+
+    // Fallback ONLY for synthetic mixer-free traces (no Attn/Ssm ops -> 0
+    // recovered blocks). Never guess on real models when `partition_trunk`
+    // recovers a non-zero count that mismatches `expected_layers`.
+    if total == 0 {
+        let mut val_layer: Vec<Option<u32>> = vec![None; trace.values.len()];
+        let mut max_layer: Option<u32> = None;
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for (i, node) in trace.nodes.iter().enumerate() {
+            if !trunk_running[i] {
+                continue;
+            }
+            ins.clear();
+            node.op.inputs(&mut ins);
+            let mut from_weight_or_op: Option<u32> = None;
+            let mut from_cache: Option<u32> = None;
+            for &v in &ins {
+                match trace.values[v.0 as usize].def {
+                    Def::Weight(p) => {
+                        if let Some(l) = param_layer[p as usize] {
                             from_weight_or_op = Some(from_weight_or_op.map_or(l, |cur| cur.max(l)));
                         }
                     }
-                }
-                Def::Cache(c) => {
-                    if let Some(l) = cache_layer[c as usize] {
-                        from_cache = Some(from_cache.map_or(l, |cur| cur.max(l)));
+                    Def::Bank(b) => {
+                        if let Some(l) = bank_layer[b as usize] {
+                            from_weight_or_op = Some(from_weight_or_op.map_or(l, |cur| cur.max(l)));
+                        }
                     }
+                    Def::Op(_) => {
+                        if let Some(l) = val_layer[v.0 as usize] {
+                            from_weight_or_op = Some(from_weight_or_op.map_or(l, |cur| cur.max(l)));
+                        }
+                    }
+                    Def::Merge(ref arms) => {
+                        for &(arm, _) in arms {
+                            if let Some(l) = val_layer[arm.0 as usize] {
+                                from_weight_or_op =
+                                    Some(from_weight_or_op.map_or(l, |cur| cur.max(l)));
+                            }
+                        }
+                    }
+                    Def::Cache(c) => {
+                        if let Some(l) = cache_layer[c as usize] {
+                            from_cache = Some(from_cache.map_or(l, |cur| cur.max(l)));
+                        }
+                    }
+                    Def::Input(_) => {}
                 }
-                Def::Input(_) | Def::Bank(_) => {}
+            }
+            let is_non_trunk_weight = ins.iter().any(|&v| {
+                matches!(trace.values[v.0 as usize].def, Def::Weight(p) if param_layer[p as usize].is_none())
+            });
+            let found = if is_non_trunk_weight {
+                None
+            } else {
+                from_weight_or_op.or(from_cache)
+            };
+            if let Some(l) = found {
+                layers[i] = Some(l);
+                max_layer = Some(max_layer.map_or(l, |m| m.max(l)));
+                outs.clear();
+                node.op.outputs(&mut outs);
+                for v in &outs {
+                    val_layer[v.0 as usize] = Some(l);
+                }
             }
         }
-        // Only treat a node as layered if it touches a layer weight/cache or lies
-        // inside a layer's dataflow (not post-trunk final_norm/lm_head/mtp).
-        let is_non_trunk_weight = ins.iter().any(|&v| {
-            matches!(trace.values[v.0 as usize].def, Def::Weight(p) if param_layer[p as usize].is_none())
-        });
-        let found = if is_non_trunk_weight {
-            None
-        } else {
-            from_weight_or_op.or(from_cache)
-        };
-        if let Some(l) = found {
-            layers[i] = Some(l);
-            max_layer = Some(max_layer.map_or(l, |m| m.max(l)));
-            outs.clear();
-            node.op.outputs(&mut outs);
-            for v in &outs {
-                val_layer[v.0 as usize] = Some(l);
-            }
-        }
+        total = max_layer.map_or(0, |m| m + 1);
     }
 
     // Keep atomic M9 RMSNorm spans (and cover_hints / covers whose weight names
-    // a layer or post-trunk weight) whole inside that weight's layer so PP cuts
+    // a layer or post-trunk weight) whole inside that block's layer so PP cuts
     // never split `Cast..Rsqrt..Mul(xf, r)` onto Stage s-1 while `Mul(_, w)` runs
     // on Stage s.
     let assign_atomic_span = |start: usize, end: usize, layers: &mut [Option<u32>]| {
@@ -269,15 +382,18 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
         let mut span_layer: Option<u32> = None;
         let mut touches_non_trunk_weight = false;
         let mut span_ins = Vec::new();
-        for node in &trace.nodes[start..end] {
+        for (offset, node) in trace.nodes[start..end].iter().enumerate() {
+            if let Some(l) = layers[start + offset] {
+                span_layer = Some(span_layer.map_or(l, |cur| cur.max(l)));
+            }
             span_ins.clear();
             node.op.inputs(&mut span_ins);
             for &v in &span_ins {
-                if let Def::Weight(p) = trace.values[v.0 as usize].def {
-                    match param_layer[p as usize] {
-                        Some(l) => span_layer = Some(span_layer.map_or(l, |cur| cur.max(l))),
-                        None => touches_non_trunk_weight = true,
-                    }
+                if let Def::Weight(p) = trace.values[v.0 as usize].def
+                    && param_layer[p as usize].is_none()
+                    && layers[start + offset].is_none()
+                {
+                    touches_non_trunk_weight = true;
                 }
             }
         }
@@ -316,7 +432,6 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
         }
     }
 
-    let total = max_layer.map_or(0, |m| m + 1);
     (layers, total)
 }
 
@@ -435,7 +550,7 @@ fn layer_costs(
 /// maximum stage cost (memory + FLOPs + Stage 0 embed + Stage `P-1` tail overhead)
 /// while never cutting inside a cache-sharing interval ([`find_cut_forbidden_intervals`]).
 pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String> {
-    partition_stages_inner(trace, pp, None)
+    partition_stages_inner(trace, pp, None, None)
 }
 
 /// Partitions `0..effective_decoder_layers` into `pp` contiguous stages weighted by
@@ -456,18 +571,20 @@ pub fn partition_stages_weighted(
     if let Some((idx, &w)) = weights.iter().enumerate().find(|&(_, &w)| w == 0) {
         return Err(format!("pp_weights[{idx}] must be > 0, got {w}"));
     }
-    partition_stages_inner(trace, pp, Some(weights))
+    partition_stages_inner(trace, pp, Some(weights), None)
 }
 
 fn partition_stages_inner(
     trace: &Trace,
     pp: u32,
     weights: Option<&[u64]>,
+    expected_layers: Option<u32>,
 ) -> Result<Vec<StageSpec>, String> {
     if pp == 0 {
         return Err("pp must be >= 1".into());
     }
     let (node_layers, total_layers) = effective_node_layers(trace);
+    validate_recovered_blocks(pp, total_layers, expected_layers)?;
     let (costs, head_overhead, tail_overhead) = layer_costs(trace, &node_layers, total_layers);
     if pp == 1 {
         let wb: u64 = costs
@@ -637,8 +754,22 @@ pub fn project_all_stages(
 
     // 2. Compute or validate stage layer partitions on the canonical trace.
     let stages = match &mesh.stage_cuts {
-        StageCut::Balanced => partition_stages(whole_trace, mesh.pp)?,
-        StageCut::Weighted(weights) => partition_stages_weighted(whole_trace, mesh.pp, weights)?,
+        StageCut::Balanced => {
+            partition_stages_inner(whole_trace, mesh.pp, None, mesh.expected_layers)?
+        }
+        StageCut::Weighted(weights) => {
+            if weights.len() != mesh.pp as usize {
+                return Err(format!(
+                    "pp_weights has {} entries, expected pp={}",
+                    weights.len(),
+                    mesh.pp
+                ));
+            }
+            if let Some((idx, &w)) = weights.iter().enumerate().find(|&(_, &w)| w == 0) {
+                return Err(format!("pp_weights[{idx}] must be > 0, got {w}"));
+            }
+            partition_stages_inner(whole_trace, mesh.pp, Some(weights), mesh.expected_layers)?
+        }
         StageCut::Explicit(cuts) => {
             if cuts.len() != mesh.pp as usize {
                 return Err(format!(
@@ -648,6 +779,7 @@ pub fn project_all_stages(
                 ));
             }
             let (node_layers, total_layers) = effective_node_layers(whole_trace);
+            validate_recovered_blocks(mesh.pp, total_layers, mesh.expected_layers)?;
             let (costs, _, _) = layer_costs(whole_trace, &node_layers, total_layers);
             let forbidden = find_cut_forbidden_intervals_with_layers(whole_trace, &node_layers);
             let mut prev = 0u32;
@@ -867,6 +999,18 @@ fn assign_node_stages(trace: &Trace, stages: &[StageSpec]) -> Vec<u32> {
     let last_layered = node_layers.iter().rposition(|l| l.is_some());
     let first_layered = node_layers.iter().position(|l| l.is_some());
 
+    // Precompute the stage of the immediately following block for `None` nodes
+    // between blocks (Entry before first block -> Stage 0, Exit after last block
+    // -> tail_stage, inter-block `None` -> following block's stage).
+    let mut next_block_stage: Vec<Option<u32>> = vec![None; n];
+    let mut upcoming: Option<u32> = None;
+    for i in (0..n).rev() {
+        if let Some(l) = node_layers[i] {
+            upcoming = Some(stage_for_layer(stages, l));
+        }
+        next_block_stage[i] = upcoming;
+    }
+
     let mut owner = vec![0u32; n];
     let mut val_owner: Vec<Option<u32>> = vec![None; trace.values.len()];
     let mut ins = Vec::new();
@@ -878,10 +1022,8 @@ fn assign_node_stages(trace: &Trace, stages: &[StageSpec]) -> Vec<u32> {
             tail_stage
         } else if first_layered.is_some_and(|first| i < first) {
             0
-        } else if i > 0 {
-            owner[i - 1]
         } else {
-            0
+            next_block_stage[i].unwrap_or_default()
         };
 
         // Enforce topological monotonicity: a node's stage is always >= max stage
@@ -1249,7 +1391,6 @@ impl<'a> StageBuilder<'a> {
         self.new_nodes.push(Node {
             op: remapped_op,
             guard: orig.guard.clone(),
-            layer: orig.layer,
         });
         new_node_id
     }
@@ -1299,7 +1440,6 @@ fn extract_stage_trace(
                         y: recv_y,
                     }),
                     guard: edge.guard.clone(),
-                    layer: None,
                 });
                 b.val_map.insert(edge.value, recv_y);
             }
@@ -1336,7 +1476,6 @@ fn extract_stage_trace(
                         tag: edge.tag,
                     }),
                     guard: edge.guard.clone(),
-                    layer: None,
                 });
             }
         }
@@ -1363,7 +1502,6 @@ fn extract_stage_trace(
         new_outputs.push(Output {
             name: out.name.clone(),
             value,
-            layer: out.layer,
             grid,
             planes: out.planes.clone(),
         });
@@ -1471,16 +1609,20 @@ mod tests {
     }
 
     #[test]
-    fn projects_gemma4_qwen4_and_kimik3_passing_poem_ir_check() {
+    fn projects_gemma4_qwen4_and_dsv41_passing_poem_ir_check() {
         let catalog = crate::catalog::repository();
-        // Verify real catalog models: Gemma 4 (tied + shared_tail), Qwen 4 (MoE + MTP), Kimi-K3 (AttnRes).
+        // Verify real catalog models: Gemma 4 (tied + shared_tail), Qwen 4 (MoE + MTP),
+        // DeepSeek-V4.1 (mHC + MoE + MLA).
         let cases = [
             ("gemma4-e4b-mini-l6-bf16-kv-bf16", MeshPlan::new(2, 2, 1)),
             (
                 "qwen38-flash-next-mini-bf16-kv-bf16",
                 MeshPlan::new(2, 2, 2),
             ),
-            ("kimik3-mini-bf16-mxfp4-kv-bf16", MeshPlan::new(2, 2, 2)),
+            (
+                "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
+                MeshPlan::new(2, 2, 2),
+            ),
         ];
 
         for (dep_name, mesh) in cases {
@@ -1801,6 +1943,112 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn partition_based_layer_counts_and_explicit_cuts_without_node_layer() {
+        let catalog = crate::catalog::repository();
+        for (dep_name, expected_layers) in [
+            ("qwen3-0.6b-bf16-kv-bf16", 28u32),
+            ("llama31-8b-bf16-kv-bf16", 32u32),
+            ("gemma4-e4b-bf16-kv-bf16", 42u32),
+            ("gemma4-e4b-mini-l6-bf16-kv-bf16", 6u32),
+            ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", 24u32),
+            ("qwen38-flash-next-mini-bf16-kv-bf16", 4u32),
+            ("dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16", 8u32),
+            ("gptoss-20b-mini-bf16-mxfp4-kv-bf16", 5u32),
+        ] {
+            let dep = catalog
+                .deployment(dep_name)
+                .unwrap_or_else(|| panic!("missing `{dep_name}`"));
+            let whole = dep
+                .package
+                .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
+                .unwrap_or_else(|e| panic!("trace `{dep_name}`: {e}"));
+            let (_, total) = effective_node_layers(&whole);
+            assert_eq!(
+                total, expected_layers,
+                "{dep_name}: partition recovered blocks must match trunk depth without Node.layer"
+            );
+        }
+
+        // Explicit --pp-cuts indexing must place layers 0..8 on Stage 0 and 8..28 on Stage 1.
+        let qdep = catalog
+            .deployment("qwen3-0.6b-bf16-kv-bf16")
+            .expect("qwen3-0.6b in catalog");
+        let qwhole = qdep
+            .package
+            .trace(&qdep.model.id, &qdep.deploy, &qdep.name, Platform::Cuda)
+            .unwrap();
+        let mesh =
+            MeshPlan::new(2, 1, 1).with_stage_cuts(StageCut::Explicit(vec![(0, 8), (8, 28)]));
+        let stages = project_all_stages(&qwhole, &mesh).expect("explicit 0:8,8:28");
+        assert_eq!(stages[0].stage.layer_start, 0);
+        assert_eq!(stages[0].stage.layer_end, 8);
+        assert_eq!(stages[1].stage.layer_start, 8);
+        assert_eq!(stages[1].stage.layer_end, 28);
+        assert!(
+            stages[0]
+                .trace
+                .params
+                .iter()
+                .any(|p| p.name.contains("layers.7."))
+        );
+        assert!(
+            !stages[0]
+                .trace
+                .params
+                .iter()
+                .any(|p| p.name.contains("layers.8."))
+        );
+        assert!(
+            stages[1]
+                .trace
+                .params
+                .iter()
+                .any(|p| p.name.contains("layers.8."))
+        );
+        assert!(
+            !stages[1]
+                .trace
+                .params
+                .iter()
+                .any(|p| p.name.contains("layers.7."))
+        );
+
+        // Explicit expected_layers mismatch must be refused with the exact error
+        // message (never silently guess).
+        let mismatch =
+            project_all_stages(&qwhole, &MeshPlan::new(2, 1, 1).with_expected_layers(24))
+                .expect_err("expected_layers mismatch must fail");
+        assert_eq!(mismatch, "PP cuts need 24 recovered blocks, found 28");
+
+        // Models where `spatial::partition` does not recover 1 block per layer
+        // (Kimi-K3 fresh=True AttnRes, Nemotron-H mixer-free E layers) must be
+        // refused with `"PP cuts need N recovered blocks, found M"`.
+        for (dep_name, expected_err) in [
+            (
+                "kimik3-mini-bf16-mxfp4-kv-bf16",
+                "PP cuts need 8 recovered blocks, found 6",
+            ),
+            (
+                "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
+                "PP cuts need 9 recovered blocks, found 5",
+            ),
+        ] {
+            let dep = catalog.deployment(dep_name).unwrap();
+            let whole = dep
+                .package
+                .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
+                .unwrap();
+            let expected = dep.deploy.layers.unwrap_or(dep.model.layers);
+            let err = project_all_stages(
+                &whole,
+                &MeshPlan::new(2, 1, 1).with_expected_layers(expected),
+            )
+            .expect_err("recovered block mismatch must refuse PP");
+            assert_eq!(err, expected_err, "{dep_name} error message");
         }
     }
 }

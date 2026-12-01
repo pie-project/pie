@@ -314,7 +314,8 @@ def model(c, deploy):
         positions = inputs.positions()
         y = s.embed(inputs.tokens())
         routes = inputs.adapter_routes()
-        y = inputs.fold_layers(s.layers, y, lambda l, blk, y: blk(y, inputs, positions, routes))
+        for blk in s.layers:
+            y = blk(y, inputs, positions, routes)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 

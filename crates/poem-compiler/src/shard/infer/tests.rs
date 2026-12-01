@@ -44,7 +44,6 @@ fn mlp(hidden: u64, inner: u64, out: u64) -> (poem_ir::Trace, usize, usize) {
         b.trace.nodes.push(Node {
             op: op(y),
             guard: Guard::Always,
-            layer: None,
         });
         y
     };

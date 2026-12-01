@@ -46,14 +46,9 @@ pub fn profile_uncovered(trace: &Trace, min_ops: usize) -> Vec<UncoveredHotspot>
             continue;
         }
         let guard = &trace.nodes[i].guard;
-        let layer = trace.nodes[i].layer;
         let start = i;
         i += 1;
-        while i < n
-            && covered[i].is_none()
-            && trace.nodes[i].guard == *guard
-            && trace.nodes[i].layer == layer
-        {
+        while i < n && covered[i].is_none() && trace.nodes[i].guard == *guard {
             i += 1;
         }
         let len = i - start;
@@ -205,23 +200,17 @@ mod tests {
     #[test]
     fn profiles_uncovered_runs_and_drops_them_once_covered() {
         let mut trace = trace_hybrid("profile_test", &TwoLayerElemwise, Platform::Cuda);
-        // Tag layers 0 and 1 so each layer's [silu, rmsnorm] forms an identical hotspot.
-        let half = trace.nodes.len() / 2;
-        for (i, n) in trace.nodes.iter_mut().enumerate() {
-            n.layer = Some(if i < half { 0 } else { 1 });
-        }
+        let total = trace.nodes.len();
+        let half = total / 2;
 
         let before = profile_uncovered(&trace, 2);
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].op_names[0], "elemwise.act");
-        assert_eq!(before[0].op_names.len(), half);
-        assert_eq!(
-            before[0].occurrences,
-            vec![0..(half as u32), (half as u32)..((2 * half) as u32)]
-        );
-        assert_eq!(before[0].total_ops(), 2 * half);
+        assert_eq!(before[0].op_names.len(), total);
+        assert_eq!(before[0].occurrences, vec![0..(total as u32)]);
+        assert_eq!(before[0].total_ops(), total);
 
-        // Attach a Cover over layer 0 -> only layer 1 remains uncovered.
+        // Attach a Cover over the first half -> only the second half remains uncovered.
         trace.covers.push(Cover {
             span: 0..(half as u32),
             children: vec![],

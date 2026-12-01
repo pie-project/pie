@@ -333,8 +333,22 @@ fn a_residual_add_and_the_next_layers_norm_form_one_region() {
     let crossing = chains(&t, SERVES)
         .iter()
         .filter(|chain| {
-            t.nodes[chain.nodes[0] as usize].layer
-                != t.nodes[*chain.nodes.last().expect("ops") as usize].layer
+            let has_add = chain.nodes.iter().any(|&n| {
+                matches!(
+                    t.nodes[n as usize].op,
+                    poem::Operation::Elemwise(poem::Elemwise::Binary {
+                        op: poem_ir::BinaryOp::Add,
+                        ..
+                    })
+                )
+            });
+            let has_reduce = chain.nodes.iter().any(|&n| {
+                matches!(
+                    t.nodes[n as usize].op,
+                    poem::Operation::Elemwise(poem::Elemwise::Reduce { .. })
+                )
+            });
+            has_add && has_reduce
         })
         .count();
     assert!(crossing > 0, "a layer's stream is normed by the next");

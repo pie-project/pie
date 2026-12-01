@@ -1605,7 +1605,7 @@ impl Shell {
         // A tensor-parallel rank holds its band of every page's heads, not
         // the page: it reads nothing out.
         let kv_taps = (boot.world.size <= 1)
-            .then(|| crate::tap::row_layers(&boot.trace).and_then(|rows| pools.tap_groups(&rows)))
+            .then(|| pools.tap_groups(&crate::tap::row_last_nodes(&boot.trace)))
             .flatten();
         let ring_runs = pools
             .ring()

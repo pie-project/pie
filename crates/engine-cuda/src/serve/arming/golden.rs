@@ -113,10 +113,7 @@ impl Shell {
                                             {
                                                 let op = format!("{:?}", held.op);
                                                 let head: String = op.chars().take(90).collect();
-                                                eprintln!(
-                                                    "[golden-probe]     node {node} layer {:?}: {head}",
-                                                    held.layer
-                                                );
+                                                eprintln!("[golden-probe]     node {node}: {head}");
                                             }
                                         }
                                     }
@@ -160,19 +157,8 @@ impl Shell {
                             .get((*upto as usize).saturating_sub(1))
                             .map(|t| t.nodes.end)
                             .unwrap_or(0);
-                        let layers: Vec<Option<u32>> = {
-                            let mut seen = Vec::new();
-                            for n in nodes..nodes_end {
-                                if let Some(h) = self.trace.nodes.get(n as usize)
-                                    && seen.last() != Some(&h.layer)
-                                {
-                                    seen.push(h.layer);
-                                }
-                            }
-                            seen
-                        };
                         eprintln!(
-                            "[golden-probe] {key} exec {j} alone (step {at_step}, regions {from}..{upto}, nodes {nodes}..{nodes_end}, layers {layers:?}): {verdict}"
+                            "[golden-probe] {key} exec {j} alone (step {at_step}, regions {from}..{upto}, nodes {nodes}..{nodes_end}): {verdict}"
                         );
                     }
                     for (i, body_lane) in replayed.iter().enumerate() {

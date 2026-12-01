@@ -1241,13 +1241,38 @@ pub fn split_lane(
     Ok((first, rest))
 }
 
-/// The model's layers: the distinct layers its nodes state.
+/// Whether `op` marks a major compute-slice boundary (attention, SSM
+/// recurrence, or 3D convolution) used to bound per-submission GPU work.
+#[must_use]
+pub fn is_slice_anchor(op: &poem_ir::Operation) -> bool {
+    matches!(
+        op,
+        poem_ir::Operation::Attn(
+            poem_ir::Attn::Paged { .. }
+                | poem_ir::Attn::Dense { .. }
+                | poem_ir::Attn::PagedReadout { .. }
+                | poem_ir::Attn::Ragged { .. }
+                | poem_ir::Attn::Voxel { .. }
+                | poem_ir::Attn::MlaDecode { .. }
+                | poem_ir::Attn::MlaPrefill { .. }
+        ) | poem_ir::Operation::Ssm(
+            poem_ir::Ssm::GatedDelta { .. }
+                | poem_ir::Ssm::Kda { .. }
+                | poem_ir::Ssm::Mamba2 { .. }
+        ) | poem_ir::Operation::Conv(poem_ir::Conv::Conv3d { .. })
+    )
+}
+
+/// The model's compute slices: the number of major slice anchors (attention,
+/// SSM recurrence, or 3D convolution) in `trace`.
 #[must_use]
 pub fn layers(trace: &poem_ir::Trace) -> u32 {
-    let mut seen: Vec<u32> = trace.nodes.iter().filter_map(|node| node.layer).collect();
-    seen.sort_unstable();
-    seen.dedup();
-    u32::try_from(seen.len()).unwrap_or(u32::MAX)
+    let anchors = trace
+        .nodes
+        .iter()
+        .filter(|node| is_slice_anchor(&node.op))
+        .count();
+    u32::try_from(anchors).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

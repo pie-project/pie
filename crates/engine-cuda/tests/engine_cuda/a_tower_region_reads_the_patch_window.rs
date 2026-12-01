@@ -70,7 +70,6 @@ impl Build {
         self.trace.nodes.push(Node {
             op: Elemwise::Cast { x, y }.into(),
             guard,
-            layer: None,
         });
         y
     }
@@ -95,7 +94,6 @@ fn tower_and_trunk() -> Trace {
     b.trace.outputs.push(poem_ir::Output {
         name: "logits".to_string(),
         value: y,
-        layer: None,
         grid: None,
         planes: Vec::new(),
     });

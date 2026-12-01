@@ -297,7 +297,9 @@ def connector(dim, heads, layers, cross_dim, audio_cross_dim, side, banks):
         x = arm.input("context", dtype.bf16, "row", cross_dim + audio_cross_dim, rows = text_len)
         x = ops.gather.split_rows(x, cross_dim)[side]
         h = residual_add(ops.gather.embed_weighted(arm.positions(), pad, s.registers, text_len), x)
-        return arm.fold_layers(s.blocks, h, lambda l, b, h: b(h, g))
+        for b in s.blocks:
+            h = b(h, g)
+        return h
 
     return module(s, forward)
 
@@ -386,11 +388,8 @@ def denoiser(c, banks):
         ctx_rows = rmsnorm_no_scale(ctx_rows, c.cross_dim, eps)
         actx_rows = rmsnorm_no_scale(actx_rows, c.audio_cross_dim, eps)
 
-        xv, xa = arm.fold_layers(
-            s.blocks,
-            (xv, xa),
-            lambda l, b, carried: b(carried[0], carried[1], mods_v, mods_a, prompt_v, prompt_a, ctx_rows, actx_rows, vg, ag, v_time, cg, acg),
-        )
+        for b in s.blocks:
+            xv, xa = b(xv, xa, mods_v, mods_a, prompt_v, prompt_a, ctx_rows, actx_rows, vg, ag, v_time, cg, acg)
 
         vv = s.video.proj_out(modulate(layernorm_no_scale(xv, eps), mods_v.head, vg.lanes, "scale_shift"))
         va = s.audio.proj_out(modulate(layernorm_no_scale(xa, eps), mods_a.head, ag.lanes, "scale_shift"))
@@ -492,12 +491,11 @@ def text_encoder(c, banks, kv):
         y = s.embed(arm.tokens()) * f32(sqrt(hidden))
         last = layers - 1
 
-        def step(l, layer, carried):
-            y, states = carried
+        states = [rmsnorm_no_scale(y, hidden, eps)]
+        for l, layer in enumerate(s.layers):
             y = layer(y, arm, plans, positions)
-            return (y, states + [rmsnorm_no_scale(y, hidden, eps)] if l < last else states)
-
-        y, states = arm.fold_layers(s.layers, (y, [rmsnorm_no_scale(y, hidden, eps)]), step)
+            if l < last:
+                states = states + [rmsnorm_no_scale(y, hidden, eps)]
         states = states + [rmsnorm_no_scale(s.final_norm(y), hidden, eps)]
         x = ops.gather.concat_cols(states)
         out = ops.gather.concat_cols([p(x) for p in s.proj])

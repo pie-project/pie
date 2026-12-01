@@ -311,8 +311,10 @@ struct Read {
 
 fn readers(trace: &Trace) -> Vec<Read> {
     let mut out = vec![Read::default(); trace.caches.len()];
+    let mut first_node: Vec<Option<u32>> = vec![None; trace.caches.len()];
     let mut inputs = Vec::new();
-    for node in &trace.nodes {
+    for (at, node) in trace.nodes.iter().enumerate() {
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
         inputs.clear();
         node.op.inputs(&mut inputs);
         for value in &inputs {
@@ -322,8 +324,8 @@ fn readers(trace: &Trace) -> Vec<Read> {
             let Some(read) = out.get_mut(*row as usize) else {
                 continue;
             };
-            if read.layer.is_none() {
-                read.layer = node.layer;
+            if first_node[*row as usize].is_none() {
+                first_node[*row as usize] = Some(at);
             }
             if let Some(ratio) = ratio_of(&node.op) {
                 read.ratio = lcm(read.ratio.max(1), ratio.max(1));
@@ -341,6 +343,18 @@ fn readers(trace: &Trace) -> Vec<Read> {
             {
                 read.channels = width_of(trace, x);
             }
+        }
+    }
+    // Assign each referenced cache row a dense, strictly monotonic topological
+    // group index ordered by its first-use node in `trace.nodes`.
+    let mut order: Vec<u32> = first_node.iter().copied().flatten().collect();
+    order.sort_unstable();
+    order.dedup();
+    for (read, first) in out.iter_mut().zip(first_node) {
+        if let Some(at) = first
+            && let Ok(rank) = order.binary_search(&at)
+        {
+            read.layer = u32::try_from(rank).ok();
         }
     }
     out
@@ -459,11 +473,12 @@ fn rs_rows(
     let mut recurrences = Vec::new();
     let mut windows: Vec<(u32, ValueId, Option<u32>)> = Vec::new();
     for (at, node) in trace.nodes.iter().enumerate() {
+        let fallback_group = u32::try_from(at).ok();
         if let Some(conv) = buffered
             .iter()
             .find(|conv| conv.node == at && conv.feeds == crate::rs::Feeds::Alone)
         {
-            recurrences.push((vec![(conv.x, None)], conv.state, node.layer));
+            recurrences.push((vec![(conv.x, None)], conv.state, fallback_group));
             continue;
         }
         match &node.op {
@@ -496,7 +511,7 @@ fn rs_rows(
                             planes.push((*gates, Some(crate::rs::gdn_scalars_bytes(*v_heads))));
                         }
                     }
-                    recurrences.push((planes, *state, node.layer));
+                    recurrences.push((planes, *state, fallback_group));
                 }
             }
             // With `rs_corrected` a KDA row keeps its keys (the conv
@@ -519,7 +534,7 @@ fn rs_rows(
                         planes.push((*mixed, Some(width * RS_ELEMENT)));
                         planes.push((*y, Some(width * 4)));
                     }
-                    recurrences.push((planes, *state, node.layer));
+                    recurrences.push((planes, *state, fallback_group));
                 }
             }
             // A Mamba-2 layer replays its conv's input and its step sizes;
@@ -541,14 +556,14 @@ fn rs_rows(
                         let xb = xbc_width.saturating_sub(u64::from(groups * state_dim));
                         planes.push((*xbc, Some(xb * RS_ELEMENT)));
                     }
-                    recurrences.push((planes, *state, node.layer));
+                    recurrences.push((planes, *state, fallback_group));
                 }
             }
             Operation::Gather(Gather::NgramIds { ids, state, .. }) => {
                 if let Some(row) = cache(*state)
                     && !windows.iter().any(|(seen, ..)| *seen == row)
                 {
-                    windows.push((row, *ids, node.layer));
+                    windows.push((row, *ids, fallback_group));
                 }
             }
             _ => {}

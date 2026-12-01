@@ -252,7 +252,6 @@ mod tests {
                         y: ValueId(1),
                     }),
                     guard: Guard::Always,
-                    layer: Some(3),
                 },
                 Node {
                     op: Operation::Collective(Collective::Send {
@@ -262,13 +261,11 @@ mod tests {
                         tag: 0,
                     }),
                     guard: Guard::Always,
-                    layer: Some(3),
                 },
             ],
             outputs: vec![Output {
                 name: "logits".into(),
                 value: ValueId(1),
-                layer: Some(3),
                 grid: None,
                 planes: Vec::new(),
             }],
@@ -283,7 +280,7 @@ mod tests {
         crate::check(&trace).expect("trace with Collective::Recv + Send must pass poem_ir::check");
 
         let global = GlobalAnalysis::from_trace(&trace).expect("GlobalAnalysis::from_trace");
-        assert_eq!(global.decoder_layers, 4);
+        assert_eq!(global.decoder_layers, 0);
         assert!(global.classes.is_some());
         assert_eq!(global.ports.len(), 2);
         assert_eq!(global.port(PortId(0)).unwrap().name, "embeds");
