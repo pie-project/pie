@@ -3652,7 +3652,7 @@ mod rocm_attn_manifest_tests {
             (1536, 2048),
             (4096, 6144),
         ];
-        for &m in &[1u32, 2, 3, 4] {
+        for &m in &[1u32, 2, 3, 4, 5, 8, 16] {
             for &(k, n) in proj_shapes {
                 let mut call = CallSnapshot {
                     symbol: "fused.residual_add_rmsnorm_matmul".to_owned(),
@@ -3691,7 +3691,7 @@ mod rocm_attn_manifest_tests {
             (1536, 6144, 1536),
             (4096, 14_336, 4096),
         ];
-        for &m in &[1u32, 2, 3, 4, 8] {
+        for &m in &[1u32, 2, 3, 4, 5, 8] {
             for &(k, inter, n) in mlp_shapes {
                 let mut ncall = CallSnapshot {
                     symbol: "fused.residual_add_rmsnorm_matmul_swiglu_matmul".to_owned(),
@@ -3794,6 +3794,11 @@ mod rocm_attn_manifest_tests {
             !entries.is_empty(),
             "linear.poem must select at least one skinny entry"
         );
+        assert!(
+            entries.contains("::pie::linear::pie_skinnyt_bf16<8, 1, 4, 0, true>")
+                && entries.contains("::pie::linear::pie_skinnyt_bf16<8, 1, 4, 1, true>"),
+            "Qwen3-0.6B M=8 decode must take the turned kernel's norm/SwiGLU folds: {entries:?}"
+        );
 
         // 3. When `hipcc` is installed (e.g. on ROCm hosts), compile every collected
         //    instantiation for `gfx942` with `-Rpass-analysis=kernel-resource-usage` and
@@ -3820,6 +3825,10 @@ mod rocm_attn_manifest_tests {
             if sym.starts_with("::pie::linear::pie_skinny_norm_bf16<") {
                 src.push_str(&format!(
                     "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, const ::pie::u32* __restrict__, ::pie::u32, int, int, int, float, int, int);\n"
+                ));
+            } else if sym.starts_with("::pie::linear::pie_skinnyt_bf16<") {
+                src.push_str(&format!(
+                    "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, const ::pie::u32* __restrict__, ::pie::u32, int, int, float, float, int, int, int);\n"
                 ));
             } else if sym.starts_with("::pie::linear::pie_skinny_bf16<") {
                 src.push_str(&format!(
@@ -3858,7 +3867,11 @@ mod rocm_attn_manifest_tests {
         );
         let mut saw_scratch_report = false;
         let mut spills: Vec<String> = Vec::new();
+        let mut function = "";
         for line in stderr.lines() {
+            if line.contains("Function Name:") {
+                function = line;
+            }
             // hipcc prints "ScratchSize [bytes/lane]: 0".
             if let Some(rest) = line
                 .split_once("ScratchSize")
@@ -3872,7 +3885,7 @@ mod rocm_attn_manifest_tests {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(u64::MAX);
                 if bytes > 0 {
-                    spills.push(line.to_owned());
+                    spills.push(format!("{function}\n{line}"));
                 }
             }
         }
