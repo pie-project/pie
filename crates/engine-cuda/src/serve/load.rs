@@ -411,7 +411,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     }
     profile.synth_regions = false;
     let specs = catalog.specs;
-    let packs = crate::plugins::LoadedPacks::load(&device, &boot.trace, &catalog.patterns, &specs)?;
+    let rates = chip.rates();
+    let packs = crate::plugins::LoadedPacks::load_with_rates(
+        &device,
+        &boot.trace,
+        &catalog.patterns,
+        &specs,
+        rates.launch_ns.and_then(|ns| u32::try_from(ns).ok()),
+        rates.cached_gbps,
+    )?;
     // Zero-Cliff Weight Materialization Gate & O(1) CoverHint verification (Poem v3.5 §5.2).
     let zc = poem_compiler::zero_cliff::enforce_zero_cliff(
         &boot.trace,
