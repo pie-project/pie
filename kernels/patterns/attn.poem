@@ -532,6 +532,40 @@ pattern_def(
 )
 
 # ---------------------------------------------------------------------------
+# 11b. fused.sink / fused.sink_rows: an attention's rows rescaled by its
+# sinks after its log-sum-exp landed (`sink`, one a head every row shares;
+# `ops.attn.sink_rows`, Inkling 2's, each row's own), the attention apart
+# (a relative-bias attention, which `fused.lse_sink` does not span).
+# ---------------------------------------------------------------------------
+def _pat_sink(p):
+    o = p.rows("o", 4 * W)
+    lse = p.tensor("lse", ["tokens", 4], dtype.f32)
+    p.export("y", sink(o, lse, p.weight("sink", [4]), W))
+
+def _pat_sink_rows(p):
+    o = p.rows("o", 4 * W)
+    lse = p.tensor("lse", ["tokens", 4], dtype.f32)
+    p.export("y", ops.attn.sink_rows(o, lse, p.tensor("sink", ["tokens", 4], dtype.bf16), W))
+
+pattern_def(
+    symbol = "fused.sink",
+    patterns = [_pat_sink],
+    ins = ["o", "lse", "sink"],
+    outs = ["y"],
+    attrs = ["head_dim"],
+    priority = 20,
+)
+
+pattern_def(
+    symbol = "fused.sink_rows",
+    patterns = [_pat_sink_rows],
+    ins = ["o", "lse", "sink"],
+    outs = ["y"],
+    attrs = ["head_dim"],
+    priority = 20,
+)
+
+# ---------------------------------------------------------------------------
 # 12. fused.merge_lse
 # ---------------------------------------------------------------------------
 def _pat_merge_lse(p):

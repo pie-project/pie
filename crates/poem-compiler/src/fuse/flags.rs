@@ -79,6 +79,8 @@ flags! {
     NormRopePair = "fuse.norm_rope_pair" => "fused.norm_rope_pair",
     IndexTopkRope = "fuse.index_topk_rope" => "fused.index_topk_rope",
     LseSink = "fuse.lse_sink" => "fused.lse_sink",
+    Sink = "fuse.sink" => "fused.sink",
+    SinkRows = "fuse.sink_rows" => "fused.sink_rows",
     PoolAttention = "fuse.pool_attention" => "fused.pool_attention",
     MlaPrefillExpanded = "fuse.mla_prefill_expanded" => "fused.mla_prefill_expanded",
     HcPrenormProject = "fuse.hc_prenorm_project" => "fused.hc_prenorm_project",

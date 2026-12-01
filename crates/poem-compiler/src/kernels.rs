@@ -493,11 +493,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_catalog_loads_all_63_symbols_and_all_backends_with_zero_star_files() {
+    fn builtin_catalog_loads_all_65_symbols_and_all_backends_with_zero_star_files() {
         let pats = builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 63, "expected 63 unique symbols");
+        assert_eq!(unique_syms.len(), 65, "expected 65 unique symbols");
         assert!(builtin_specs("cuda").len() >= 25);
         assert!(builtin_specs("rocm").len() >= 4);
         assert!(builtin_specs("metal").len() >= 5);
@@ -1863,6 +1863,11 @@ mod tests {
                         for slot in ["h", "m", "forget", "gain"] {
                             set_slot(&mut call, slot, Dtype::Bf16, 16, 128);
                         }
+                    }
+                    "fused.sink" | "fused.sink_rows" => {
+                        set_slot(&mut call, "o", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "lse", Dtype::F32, 16, 4);
+                        set_slot(&mut call, "sink", Dtype::Bf16, 16, 4);
                     }
                     _ => {}
                 }
