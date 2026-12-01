@@ -345,6 +345,12 @@ pub trait Engine: Send {
         Ok(())
     }
 
+    /// See [`crate::driver::DeviceDriver::abort_comm`]: fails this shard's
+    /// host-bridged communicators on both ends. Idempotent.
+    fn abort_comm(&mut self, reason: &str) {
+        let _ = reason;
+    }
+
     /// Resolves dynamic Eta prologue/envelope control inputs (such as sampled
     /// next tokens) into `control` before a multi-shard wave fires.
     fn resolve_step_control(

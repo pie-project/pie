@@ -721,6 +721,8 @@ pub struct HostClient {
     rank: u32,
     world_size: u32,
     stream: Mutex<Stream>,
+    /// Lock-free handle for [`Self::abort`] (an RPC in flight holds `stream`).
+    shutdown: Option<Stream>,
 }
 
 macro_rules! expect_resp {
@@ -766,6 +768,7 @@ impl HostClient {
                 comm: handshake.comm,
                 rank: handshake.rank,
                 world_size: handshake.world_size,
+                shutdown: stream.try_clone().ok(),
                 stream: Mutex::new(stream),
             }),
             WireResp::Err(err) => Err(err),
@@ -798,6 +801,15 @@ impl HostClient {
 
     pub fn close(self) {
         let _ = self.rpc(&WireReq::Close);
+    }
+
+    /// Shuts the coordinator connection down without taking the RPC lock, so
+    /// an in-flight call returns an error and the coordinator sees this rank
+    /// drop. Idempotent.
+    pub fn abort(&self) {
+        if let Some(s) = &self.shutdown {
+            s.shutdown_both();
+        }
     }
 
     /// Transitions this connected client into a persistent peer-fault watcher.
