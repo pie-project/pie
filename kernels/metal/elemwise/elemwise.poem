@@ -671,3 +671,474 @@ kernel(
         variant(when = {"prefix.dtype": dtype.f32}, configure = _metal_res_blend),
     ],
 )
+
+# ---------------------------------------------------------------------------
+# Direct Primitive Ops (Step 7): elemwise.{unary,binary,cast,rope,rope_axes}
+# ---------------------------------------------------------------------------
+
+def _log2(x):
+    e = 0.0
+    v = x * 1.0
+    for _ in range(64):
+        if v >= 2.0:
+            v = v * 0.5
+            e = e + 1.0
+        elif v < 1.0:
+            v = v * 2.0
+            e = e - 1.0
+        else:
+            break
+    y = (v - 1.0) / (v + 1.0)
+    y2 = y * y
+    ln_v = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0)))))
+    return e + ln_v / 0.6931471805599453
+
+def _metal_dt_suffix(dt):
+    if dt == dtype.bf16:
+        return "bfloat16"
+    if dt == dtype.f32:
+        return "float32"
+    return None
+
+# P1. elemwise.unary
+def _metal_elemwise_unary(call, dev):
+    dt = call.dtype("x")
+    suf = _metal_dt_suffix(dt)
+    if suf == None or call.dtype("y") != dt:
+        return None
+    op = call.attr("op", "")
+    if op not in ("silu", "gelu_tanh", "gelu", "tanh", "sqrt"):
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
+        return None
+    g, b = _flat(rows * width)
+    return launch(
+        source = "pointwise.metal",
+        entry = "act_{}_{}".format(op, suf),
+        grid = g,
+        block = b,
+        args = [IN("x"), OUT("y")],
+    )
+
+kernel(
+    "elemwise.unary",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["op", "fan"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_elemwise_unary),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_elemwise_unary),
+    ],
+)
+
+# P2. elemwise.binary
+def _metal_elemwise_binary(call, dev):
+    op = call.attr("op", "")
+    x_dt = call.dtype("x")
+    y_dt = call.dtype("y")
+    z_dt = call.dtype("z")
+    x_rows = call.rows("x")
+    x_cols = call.cols("x")
+    y_rows = call.rows("y")
+    y_cols = call.cols("y")
+    z_rows = call.rows("z")
+    z_cols = call.cols("z")
+    if z_rows <= 0 or z_cols <= 0 or x_rows != z_rows or x_cols != z_cols:
+        return None
+
+    same_shape_dtype = (
+        x_dt == z_dt and y_dt == z_dt and y_rows == z_rows and y_cols == z_cols
+    )
+    if op == "mul" and not same_shape_dtype:
+        if y_rows == 1 and y_cols == 1 and x_dt == y_dt and x_dt == z_dt:
+            suf = _metal_dt_suffix(z_dt)
+            if suf == None:
+                return None
+            g, b = _flat(z_rows * z_cols)
+            return launch(
+                source = "pointwise.metal",
+                entry = "layer_scalar_mul_{}".format(suf),
+                grid = g,
+                block = b,
+                args = [IN("x"), IN("y"), OUT("z")],
+            )
+        if y_cols == 1 and (y_rows == 1 or y_rows == z_rows) and y_dt == dtype.f32 and z_dt == dtype.f32:
+            suf = _metal_dt_suffix(x_dt)
+            if suf == None:
+                return None
+            g, b = _cols(z_cols, z_rows)
+            return launch(
+                source = "pointwise.metal",
+                entry = "binary_mul_row_scalar_{}".format(suf),
+                grid = g,
+                block = b,
+                args = [IN("x"), IN("y"), OUT("z"), i32_val(z_cols), 1 if y_rows > 1 else 0],
+            )
+        return None
+
+    if not same_shape_dtype or op not in ("add", "mul", "div", "mod"):
+        return None
+    suf = _metal_dt_suffix(z_dt)
+    if suf == None:
+        return None
+    g, b = _flat(z_rows * z_cols)
+    return launch(
+        source = "pointwise.metal",
+        entry = "binary_{}_{}".format(op, suf),
+        grid = g,
+        block = b,
+        args = [IN("x"), IN("y"), OUT("z")],
+    )
+
+kernel(
+    "elemwise.binary",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "y"],
+    outs = ["z"],
+    attrs = ["op"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_elemwise_binary),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_elemwise_binary),
+    ],
+)
+
+# P3. elemwise.cast
+def _metal_elemwise_cast(call, dev):
+    x_dt = call.dtype("x")
+    y_dt = call.dtype("y")
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
+        return None
+    if x_dt == y_dt:
+        suf = _metal_dt_suffix(x_dt)
+        if suf == None:
+            return None
+        g, b = _cols_bounded(width, rows)
+        return launch(
+            source = "../gather/deinterleave.metal",
+            entry = "place_cols_{}".format(suf),
+            grid = g,
+            block = b,
+            args = [IN("x"), OUT("y"), i32_val(width), i32_val(0), i32_val(width)],
+        )
+    if x_dt == dtype.f32 and y_dt == dtype.bf16:
+        g, b = _flat(rows * width)
+        return launch(
+            source = "pointwise.metal",
+            entry = "cast_f32_to_bf16",
+            grid = g,
+            block = b,
+            args = [IN("x"), OUT("y")],
+        )
+    if x_dt == dtype.bf16 and y_dt == dtype.f32:
+        g, b = _flat(rows * width)
+        return launch(
+            source = "pointwise.metal",
+            entry = "cast_bf16_to_f32",
+            grid = g,
+            block = b,
+            args = [IN("x"), OUT("y")],
+        )
+    return None
+
+kernel(
+    "elemwise.cast",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_elemwise_cast),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_elemwise_cast),
+    ],
+)
+
+# P4. elemwise.rope
+def _metal_elemwise_rope(call, dev):
+    mode = call.attr("mode", "full")
+    head_dim = call.attr("head_dim", 0)
+    rotary_dim = call.attr("rotary_dim", head_dim)
+    span = call.attr("span", head_dim // 2)
+    theta = call.attr("theta", 10000.0)
+    interleaved = call.attr("interleaved", False)
+    inverse = call.attr("inverse", False)
+    s0 = call.attr("s0", 0)
+    s1 = call.attr("s1", 0)
+    s2 = call.attr("s2", 0)
+    factor = call.attr("factor", 1.0)
+    low_dim = call.attr("low_dim", 0.0)
+    high_dim = call.attr("high_dim", 0.0)
+    attn_factor = call.attr("attention_factor", 1.0)
+
+    if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
+        return None
+    if head_dim <= 0 or head_dim % 2 != 0 or theta <= 0.0:
+        return None
+    q_rows = call.rows("q")
+    q_width = call.cols("q")
+    if q_rows <= 0 or q_width <= 0 or q_width % head_dim != 0:
+        return None
+    if call.rows("positions") != q_rows:
+        return None
+    q_heads = q_width // head_dim
+    has_k = call.has("k")
+    k_heads = 0
+    if has_k:
+        if call.dtype("k") != dtype.bf16 or call.rows("k") != q_rows:
+            return None
+        k_width = call.cols("k")
+        if k_width <= 0 or k_width % head_dim != 0:
+            return None
+        k_heads = k_width // head_dim
+    base = _log2(theta)
+
+    if mode == "full":
+        if interleaved or not has_k:
+            return None
+        pairs = head_dim // 2
+        if pairs <= 0 or pairs > 1024:
+            return None
+        return plan(passes = [
+            launch(
+                source = "rope_neox.metal",
+                entry = "neox_mb_bfloat16",
+                grid = [1, q_heads, q_rows],
+                block = [pairs, 1, 1],
+                args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(pairs)],
+            ),
+            launch(
+                source = "rope_neox.metal",
+                entry = "neox_mb_bfloat16",
+                grid = [1, k_heads, q_rows],
+                block = [pairs, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), i32_val(pairs)],
+            ),
+        ])
+
+    if mode == "partial":
+        if rotary_dim <= 0 or rotary_dim % 2 != 0 or span <= 0:
+            return None
+        pairs = rotary_dim // 2
+        if pairs > 1024:
+            return None
+        p_q = launch(
+            source = "rope_neox.metal",
+            entry = "neox_mb_bfloat16",
+            grid = [1, q_heads, q_rows],
+            block = [pairs, 1, 1],
+            args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(span)],
+        )
+        if not has_k:
+            return p_q
+        return plan(passes = [
+            p_q,
+            launch(
+                source = "rope_neox.metal",
+                entry = "neox_mb_bfloat16",
+                grid = [1, k_heads, q_rows],
+                block = [pairs, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), i32_val(span)],
+            ),
+        ])
+
+    if mode == "last":
+        if has_k or rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
+            return None
+        pairs = rotary_dim // 2
+        if pairs > 1024:
+            return None
+        return launch(
+            source = "rope_neox.metal",
+            entry = "neox_last_mb_bfloat16",
+            grid = [1, q_heads, q_rows],
+            block = [pairs, 1, 1],
+            args = [
+                OUT("q_out"),
+                IN("positions"),
+                base,
+                i32_val(head_dim),
+                i32_val(1 if interleaved else 0),
+                -1.0 if inverse else 1.0,
+                factor,
+                low_dim,
+                high_dim,
+            ],
+        )
+
+    if mode == "yarn":
+        if not has_k:
+            return None
+        pairs = head_dim // 2
+        if pairs <= 0 or pairs > 1024:
+            return None
+        intl = i32_val(1 if interleaved else 0)
+        return plan(passes = [
+            launch(
+                source = "rope_neox.metal",
+                entry = "neox_yarn_mb_bfloat16",
+                grid = [1, q_heads, q_rows],
+                block = [pairs, 1, 1],
+                args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), factor, low_dim, high_dim, attn_factor, intl],
+            ),
+            launch(
+                source = "rope_neox.metal",
+                entry = "neox_yarn_mb_bfloat16",
+                grid = [1, k_heads, q_rows],
+                block = [pairs, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), factor, low_dim, high_dim, attn_factor, intl],
+            ),
+        ])
+
+    if mode in ("mrope_interleaved", "mrope_blocked", "mrope_split"):
+        if not has_k or call.cols("positions") != 3:
+            return None
+        if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
+            return None
+        total = s0 + s1 + s2
+        if total > head_dim // 2:
+            return None
+        if mode == "mrope_interleaved":
+            pairs = rotary_dim // 2
+            entry = "rope_mrope_interleaved_bfloat16"
+        else:
+            if total <= 0:
+                return None
+            pairs = min(rotary_dim // 2, total)
+            entry = "rope_mrope_blocked_bfloat16" if mode == "mrope_blocked" else "rope_mrope_split_bfloat16"
+        if pairs <= 0 or pairs > 1024:
+            return None
+        return plan(passes = [
+            launch(
+                source = "rope_mrope.metal",
+                entry = entry,
+                grid = [1, q_heads, q_rows],
+                block = [pairs, 1, 1],
+                args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(s0), i32_val(s1), i32_val(s2)],
+            ),
+            launch(
+                source = "rope_mrope.metal",
+                entry = entry,
+                grid = [1, k_heads, q_rows],
+                block = [pairs, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), i32_val(s0), i32_val(s1), i32_val(s2)],
+            ),
+        ])
+
+    return None
+
+kernel(
+    "elemwise.rope",
+    target = "metal",
+    stage = "pre",
+    ins = ["q", "k", "positions"],
+    outs = ["q_out", "k_out"],
+    attrs = [
+        "mode", "head_dim", "rotary_dim", "span", "theta",
+        "interleaved", "inverse", "s0", "s1", "s2",
+        "factor", "low_dim", "high_dim", "attention_factor", "aligned16",
+    ],
+    inplace = {"q_out": "q", "k_out": "k"},
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _metal_elemwise_rope),
+    ],
+)
+
+# P5. elemwise.rope_axes
+def _metal_elemwise_rope_axes(call, dev):
+    dt = call.dtype("x")
+    suf = _metal_dt_suffix(dt)
+    if suf == None or call.dtype("y") != dt or call.dtype("positions") != dtype.f32:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    head_dim = call.attr("head_dim", 0)
+    rotary_dim = call.attr("rotary_dim", 0)
+    form = call.attr("form", 0)
+    d0 = call.attr("d0", 0)
+    d1 = call.attr("d1", 0)
+    d2 = call.attr("d2", 0)
+    d3 = call.attr("d3", 0)
+    t0 = call.attr("t0", 10000.0)
+    t1 = call.attr("t1", 10000.0)
+    t2 = call.attr("t2", 10000.0)
+    t3 = call.attr("t3", 10000.0)
+    if rows <= 0 or head_dim <= 0 or width <= 0 or width % head_dim != 0:
+        return None
+    heads = width // head_dim
+    dims = [d0, d1, d2, d3]
+    axes = 0
+    span = 0
+    for d in dims:
+        if d == 0:
+            break
+        if d % 2 != 0:
+            return None
+        axes = axes + 1
+        span = span + d
+    if axes == 0:
+        return None
+    if form == 3:
+        if rotary_dim <= 0 or rotary_dim > head_dim:
+            return None
+        row_rot = heads * rotary_dim
+        if span <= 0 or span > row_rot or (row_rot - span) % 2 != 0:
+            return None
+        for i in range(axes):
+            if dims[i] != dims[0]:
+                return None
+    else:
+        if span != rotary_dim or rotary_dim <= 0 or rotary_dim > head_dim:
+            return None
+    if call.rows("positions") < rows or call.cols("positions") < axes:
+        return None
+    angles = rotary_dim // 2
+    lanes = heads * angles
+    if lanes <= 0:
+        return None
+    tg = min(256, lanes)
+    return launch(
+        source = "rope_axes.metal",
+        entry = "rope_axes_{}".format(suf),
+        grid = [(lanes + tg - 1) // tg, rows, 1],
+        block = [tg, 1, 1],
+        args = [
+            IN("x"),
+            IN("positions"),
+            OUT("y"),
+            d0,
+            d1,
+            d2,
+            d3,
+            t0,
+            t1,
+            t2,
+            t3,
+            axes,
+            rotary_dim,
+            head_dim,
+            heads,
+            i32_val(form),
+            0,
+        ],
+    )
+
+kernel(
+    "elemwise.rope_axes",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "positions"],
+    outs = ["y"],
+    attrs = ["d0", "d1", "d2", "d3", "t0", "t1", "t2", "t3", "form", "rotary_dim", "head_dim"],
+    inplace = {"y": "x"},
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_elemwise_rope_axes),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_elemwise_rope_axes),
+    ],
+)

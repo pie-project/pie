@@ -23,3 +23,413 @@ kernel(
         variant(when = {"x.dtype": dtype.bf16}, configure = _metal_embed_vocab_shard_bf16),
     ],
 )
+
+def _div_tg(n):
+    for t in [256, 128, 64, 32, 16, 8, 4, 2]:
+        if n % t == 0:
+            return t
+    return 1
+
+def _flat(n):
+    tg = _div_tg(n)
+    return [n // tg, 1, 1], [tg, 1, 1]
+
+def _cols(w, rows):
+    tg = _div_tg(w)
+    return [w // tg, rows, 1], [tg, 1, 1]
+
+def _cols_bounded(w, rows):
+    tg = min(256, w)
+    return [(w + tg - 1) // tg, rows, 1], [tg, 1, 1]
+
+# 1. gather.rows
+def _metal_gather_rows(call, dev):
+    dt = call.dtype("y")
+    if dt == dtype.bf16:
+        entry = "row_gather_bfloat16"
+    elif dt == dtype.f32:
+        entry = "row_gather_float32"
+    elif dt == dtype.i32:
+        entry = "row_gather_int32"
+    else:
+        return None
+    if call.dtype("x") != dt or call.dtype("rows") != dtype.i32:
+        return None
+    count = call.rows("y")
+    width = call.cols("y")
+    if count <= 0 or width <= 0 or call.cols("x") != width or call.rows("rows") != count:
+        return None
+    g, b = _cols_bounded(width, count)
+    return launch(
+        source = "rows.metal",
+        entry = entry,
+        grid = g,
+        block = b,
+        args = [IN_WIDE("x"), OUT("y"), IN("rows"), width, count],
+    )
+
+kernel(
+    "gather.rows",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "rows"],
+    outs = ["y"],
+    attrs = ["wide_x", "aligned16", "aligned4"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_gather_rows),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_gather_rows),
+        variant(when = {"x.dtype": dtype.i32}, configure = _metal_gather_rows),
+    ],
+)
+
+# 2. gather.slice
+def _metal_gather_slice(call, dev):
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        entry = "select_slice_bfloat16"
+    elif dt == dtype.f32:
+        entry = "select_slice_float32"
+    else:
+        return None
+    if call.dtype("y") != dt:
+        return None
+    rows = call.rows("y")
+    width = call.attr("width", call.cols("y"))
+    offset = call.attr("offset", 0)
+    x_width = call.cols("x")
+    if rows <= 0 or width <= 0 or offset < 0 or call.cols("y") != width or offset + width > x_width:
+        return None
+    g, b = _cols_bounded(width, rows)
+    return launch(
+        source = "deinterleave.metal",
+        entry = entry,
+        grid = g,
+        block = b,
+        args = [IN("x"), OUT("y"), i32_val(x_width), i32_val(offset), i32_val(width)],
+    )
+
+kernel(
+    "gather.slice",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["offset", "width"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_gather_slice),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_gather_slice),
+    ],
+)
+
+# 3. gather.split_heads
+def _metal_split_heads(call, dev):
+    if call.dtype("x") != dtype.bf16 or call.dtype("left") != dtype.bf16 or call.dtype("right") != dtype.bf16:
+        return None
+    heads = call.attr("heads", 0)
+    left_dim = call.attr("left_dim", 0)
+    right_dim = call.attr("right_dim", 0)
+    rows = call.rows("x")
+    x_width = call.cols("x")
+    left_width = call.cols("left")
+    right_width = call.cols("right")
+    if rows <= 0 or heads <= 0 or left_dim <= 0 or right_dim <= 0:
+        return None
+    if left_width != heads * left_dim or right_width != heads * right_dim or x_width != left_width + right_width:
+        return None
+    if left_dim == right_dim:
+        if left_dim > 1024:
+            return None
+        return launch(
+            source = "../elemwise/gate.metal",
+            entry = "q_gate_split_bfloat16",
+            grid = [1, heads, rows],
+            block = [left_dim, 1, 1],
+            args = [IN("x"), OUT("left"), OUT("right"), i32_val(left_dim), i32_val(x_width), i32_val(left_width)],
+        )
+    total = rows * heads * (left_dim + right_dim)
+    if total > 2147483647:
+        return None
+    return launch(
+        source = "../attn/mla.metal",
+        entry = "mla_split_q_b_bfloat16",
+        grid = [(total + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("left"), OUT("right"), i32_val(total), i32_val(heads), i32_val(left_dim), i32_val(right_dim)],
+    )
+
+kernel(
+    "gather.split_heads",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["left", "right"],
+    attrs = ["heads", "left_dim", "right_dim", "aligned16"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_split_heads),
+    ],
+)
+
+# 4. gather.split_cols (2-way split_rows and 3-way symmetric bf16 split_qkv)
+def _metal_split_cols(call, dev):
+    dt = call.dtype("x")
+    rows = call.rows("x")
+    x_width = call.cols("x")
+    if rows <= 0 or x_width <= 0:
+        return None
+    if call.has("o2"):
+        if dt != dtype.bf16 or call.dtype("o0") != dtype.bf16 or call.dtype("o1") != dtype.bf16 or call.dtype("o2") != dtype.bf16:
+            return None
+        q_w = call.cols("o0")
+        kv_w = call.cols("o1")
+        if kv_w != call.cols("o2") or q_w + 2 * kv_w != x_width:
+            return None
+        g, b = _cols_bounded(x_width, rows)
+        return launch(
+            source = "split_qkv.metal",
+            entry = "split_qkv_bf16",
+            grid = g,
+            block = b,
+            args = [IN("x"), OUT("o0"), OUT("o1"), OUT("o2"), q_w, kv_w],
+        )
+    if not call.has("o0") or not call.has("o1"):
+        return None
+    if dt == dtype.bf16:
+        entry = "split_rows_bfloat16"
+    elif dt == dtype.f32:
+        entry = "split_rows_float32"
+    else:
+        return None
+    if call.dtype("o0") != dt or call.dtype("o1") != dt:
+        return None
+    w0 = call.cols("o0")
+    w1 = call.cols("o1")
+    if w0 <= 0 or w1 <= 0 or w0 + w1 != x_width:
+        return None
+    g, b = _cols_bounded(x_width, rows)
+    return launch(
+        source = "deinterleave.metal",
+        entry = entry,
+        grid = g,
+        block = b,
+        args = [IN("x"), OUT("o0"), OUT("o1"), i32_val(w0), i32_val(w1)],
+    )
+
+kernel(
+    "gather.split_cols",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["o0", "o1", "o2"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_split_cols),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_split_cols),
+    ],
+)
+
+# 5. gather.pool_rows
+def _metal_pool_rows(call, dev):
+    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    side = call.attr("side", 0)
+    x_rows = call.rows("x")
+    width = call.cols("x")
+    if side <= 0 or width <= 0:
+        return None
+    block = side * side
+    if x_rows < block:
+        return None
+    out_rows = x_rows // block
+    if call.cols("y") != width or call.rows("y") < out_rows:
+        return None
+    g, b = _cols(width, out_rows)
+    return launch(
+        source = "fold.metal",
+        entry = "pool_rows_bfloat16",
+        grid = g,
+        block = b,
+        args = [IN("x"), OUT("y"), i32_val(width), i32_val(block)],
+    )
+
+kernel(
+    "gather.pool_rows",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["side"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_pool_rows),
+    ],
+)
+
+# 6. gather.merge_rows
+def _metal_merge_rows(call, dev):
+    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    side = call.attr("side", 0)
+    x_rows = call.rows("x")
+    width = call.cols("x")
+    if side <= 0 or width <= 0:
+        return None
+    block = side * side
+    if x_rows < block:
+        return None
+    out_rows = x_rows // block
+    merged = block * width
+    if call.cols("y") != merged or call.rows("y") < out_rows:
+        return None
+    g, b = _cols(merged, out_rows)
+    return launch(
+        source = "fold.metal",
+        entry = "merge_rows_bfloat16",
+        grid = g,
+        block = b,
+        args = [IN("x"), OUT("y"), i32_val(merged)],
+    )
+
+kernel(
+    "gather.merge_rows",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["side"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_merge_rows),
+    ],
+)
+
+# 7. gather.scatter_live_rows
+def _metal_scatter_live_rows(call, dev):
+    dt = call.dtype("src")
+    if dt == dtype.bf16:
+        entry = "row_scatter_live_bfloat16"
+    elif dt == dtype.f32:
+        entry = "row_scatter_live_float32"
+    else:
+        return None
+    if call.dtype("y") != dt or call.dtype("routes") != dtype.i32:
+        return None
+    count = call.rows("src")
+    width = call.cols("src")
+    if count <= 0 or width <= 0 or call.cols("y") != width or call.rows("routes") != count:
+        return None
+    g, b = _cols_bounded(width, count)
+    return launch(
+        source = "rows.metal",
+        entry = entry,
+        grid = g,
+        block = b,
+        args = [IN("src"), OUT_WIDE("y"), IN("routes"), width, count],
+    )
+
+kernel(
+    "gather.scatter_live_rows",
+    target = "metal",
+    stage = "pre",
+    ins = ["src", "routes"],
+    outs = ["y"],
+    attrs = [],
+    variants = [
+        variant(when = {"src.dtype": dtype.bf16}, configure = _metal_scatter_live_rows),
+        variant(when = {"src.dtype": dtype.f32}, configure = _metal_scatter_live_rows),
+    ],
+)
+
+# 8. gather.pixels
+def _metal_pixels(call, dev):
+    if call.dtype("x") != dtype.u8 or call.dtype("y") != dtype.bf16:
+        return None
+    patch = call.attr("patch", 0)
+    order = call.attr("order", 0)
+    temporal = call.attr("temporal", 0)
+    std0 = call.attr("std0", 0.0)
+    std1 = call.attr("std1", 0.0)
+    std2 = call.attr("std2", 0.0)
+    if patch <= 0 or temporal <= 0 or std0 == 0.0 or std1 == 0.0 or std2 == 0.0:
+        return None
+    in_width = 3 * patch * patch
+    y_width = temporal * in_width
+    rows = call.rows("x")
+    if rows <= 0 or call.cols("x") != in_width or call.cols("y") != y_width or call.rows("y") < rows:
+        return None
+    g, b = _cols_bounded(y_width, rows)
+    return launch(
+        source = "pixels.metal",
+        entry = "pixels_bfloat16",
+        grid = g,
+        block = b,
+        args = [
+            IN("x"),
+            OUT("y"),
+            i32_val(patch),
+            i32_val(y_width),
+            i32_val(order),
+            ATTR("mean0"),
+            ATTR("mean1"),
+            ATTR("mean2"),
+            ATTR("std0"),
+            ATTR("std1"),
+            ATTR("std2"),
+        ],
+    )
+
+kernel(
+    "gather.pixels",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["patch", "order", "temporal", "mean0", "mean1", "mean2", "std0", "std1", "std2"],
+    variants = [
+        variant(when = {"x.dtype": dtype.u8}, configure = _metal_pixels),
+    ],
+)
+
+# 9. gather.grid_taps
+def _metal_grid_taps(call, dev):
+    if call.dtype("positions") != dtype.i32 or call.dtype("grids") != dtype.i32 or call.dtype("segments") != dtype.i32:
+        return None
+    if call.dtype("ids") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    bilinear = call.attr("bilinear", True)
+    side = call.attr("side", 0)
+    taps = 4 if bilinear else 2
+    rows = call.rows("positions")
+    images = call.rows("segments") - 1
+    if rows <= 0 or images <= 0 or side <= 0:
+        return None
+    if call.cols("positions") != 3 or call.cols("grids") != 3:
+        return None
+    if call.cols("ids") != taps or call.cols("weights") != taps or call.rows("ids") < rows or call.rows("weights") < rows:
+        return None
+    g, b = _flat(rows)
+    return launch(
+        source = "grid_taps.metal",
+        entry = "grid_taps",
+        grid = g,
+        block = b,
+        args = [
+            IN("positions"),
+            IN("grids"),
+            IN("segments"),
+            OUT("ids"),
+            OUT("weights"),
+            i32_val(0 if bilinear else 1),
+            i32_val(side),
+            i32_val(images),
+        ],
+    )
+
+kernel(
+    "gather.grid_taps",
+    target = "metal",
+    stage = "pre",
+    ins = ["positions", "grids", "segments"],
+    outs = ["ids", "weights"],
+    attrs = ["bilinear", "side"],
+    variants = [
+        variant(when = {"positions.dtype": dtype.i32}, configure = _metal_grid_taps),
+    ],
+)

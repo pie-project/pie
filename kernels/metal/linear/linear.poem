@@ -73,3 +73,104 @@ kernel(
     variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _metal_matmul_softcap_bf16)],
 )
 
+# ---------------------------------------------------------------------------
+# Direct Primitive Ops (Step 7): linear.{rel_bias,moe_combine,group_routes}
+# ---------------------------------------------------------------------------
+
+# P1. linear.rel_bias
+def _metal_rel_bias(call, dev):
+    if call.dtype("x") != dtype.bf16 or call.dtype("w") != dtype.bf16 or call.dtype("y") != dtype.f32:
+        return None
+    heads = call.attr("heads", 0)
+    d_rel = call.attr("d_rel", 0)
+    extent = call.attr("extent", 0)
+    rows = call.rows("x")
+    if rows <= 0 or heads <= 0 or d_rel <= 0 or extent <= 0:
+        return None
+    if call.cols("x") != heads * d_rel or call.cols("y") != heads * extent or call.rows("y") != rows:
+        return None
+    tg = min(256, extent)
+    return launch(
+        source = "rel_bias.metal",
+        entry = "rel_bias_bfloat16",
+        grid = [(extent + tg - 1) // tg, heads, rows],
+        block = [tg, 1, 1],
+        args = [IN("x"), IN("w"), OUT("y"), heads, d_rel, extent],
+    )
+
+kernel(
+    "linear.rel_bias",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "w"],
+    outs = ["y"],
+    attrs = ["heads", "d_rel", "extent"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_rel_bias),
+    ],
+)
+
+# P2. linear.moe_combine
+def _metal_moe_combine(call, dev):
+    if call.has("shared"):
+        return None
+    if call.dtype("routed") != dtype.bf16 or call.dtype("y") != dtype.bf16 or call.dtype("weights") != dtype.f32:
+        return None
+    y_rows = call.rows("y")
+    routed_rows = call.rows("routed")
+    width = call.cols("y")
+    if y_rows <= 0 or width <= 0 or routed_rows <= 0 or routed_rows % y_rows != 0:
+        return None
+    top_k = routed_rows // y_rows
+    if call.cols("routed") != width or call.rows("weights") != y_rows or call.cols("weights") != top_k:
+        return None
+    tg = _div_tg(width)
+    return launch(
+        source = "moe/route.metal",
+        entry = "expert_combine",
+        grid = [width // tg, y_rows, 1],
+        block = [tg, 1, 1],
+        args = [IN("routed"), IN("weights"), OUT("y"), width, top_k],
+    )
+
+kernel(
+    "linear.moe_combine",
+    target = "metal",
+    stage = "pre",
+    ins = ["routed", "weights", "shared"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"routed.dtype": dtype.bf16}, configure = _metal_moe_combine),
+    ],
+)
+
+# P3. linear.group_routes
+def _metal_group_routes(call, dev):
+    if call.dtype("routes") != dtype.i32:
+        return None
+    groups = call.attr("groups", 0)
+    rows = call.rows("routes")
+    if groups <= 0 or rows <= 0 or call.cols("routes") != groups:
+        return None
+    tg = min(256, groups)
+    return launch(
+        source = "moe/route.metal",
+        entry = "group_routes",
+        grid = [(groups + tg - 1) // tg, rows, 1],
+        block = [tg, 1, 1],
+        args = [OUT("routes"), groups],
+    )
+
+kernel(
+    "linear.group_routes",
+    target = "metal",
+    stage = "pre",
+    ins = [],
+    outs = ["routes"],
+    attrs = ["groups"],
+    variants = [
+        variant(when = {"routes.dtype": dtype.i32}, configure = _metal_group_routes),
+    ],
+)
+

@@ -62,10 +62,9 @@ impl DispatchFused for Run<'_> {
         cover: &poem_ir::Cover,
         rows: u32,
     ) -> Result<bool, KernelError> {
-        static PACKS: std::sync::LazyLock<crate::plugins::LoadedMetalPacks> =
-            std::sync::LazyLock::new(crate::plugins::LoadedMetalPacks::builtin);
+        let packs = crate::plugins::builtin_packs();
         for cand in &cover.candidates {
-            if PACKS.try_dispatch(self, cand, rows)? {
+            if packs.try_dispatch(self, cand, rows)? {
                 return Ok(true);
             }
         }

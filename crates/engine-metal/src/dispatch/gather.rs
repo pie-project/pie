@@ -13,6 +13,32 @@ impl DispatchGather for Run<'_> {
 }
 
 impl Run<'_> {
+    fn try_gather_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<poem_ir::ValueId>>,
+        outs: Vec<Option<poem_ir::ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+    ) -> Result<bool, crate::kernels_metal::Error> {
+        let packs = crate::plugins::builtin_packs();
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs
+            .try_dispatch_primitive(self, &call, 0)
+            .map_err(|e| crate::kernels_metal::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            })
+    }
+
     fn gather(&mut self, op: &Gather) -> Result<(), crate::kernels_metal::Error> {
         match op {
             Gather::NgramIds {
@@ -176,6 +202,19 @@ impl Run<'_> {
                 left,
                 right,
             } => {
+                if self.try_gather_primitive(
+                    "gather.split_heads",
+                    vec![Some(*x)],
+                    vec![Some(*left), Some(*right)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*heads),
+                        poem_ir::BoundAttr::U32(*left_dim),
+                        poem_ir::BoundAttr::U32(*right_dim),
+                        poem_ir::BoundAttr::Bool(true),
+                    ],
+                )? {
+                    return Ok(());
+                }
                 if left_dim == right_dim {
                     gate::split_q_gate(
                         self.ctx(),
@@ -203,6 +242,30 @@ impl Run<'_> {
                 Ok(())
             }
             Gather::SplitCols { x, widths, outs } => {
+                match (widths.as_slice(), outs.as_slice()) {
+                    ([_, _], [left, right])
+                        if self.try_gather_primitive(
+                            "gather.split_cols",
+                            vec![Some(*x)],
+                            vec![Some(*left), Some(*right), None],
+                            vec![poem_ir::BoundAttr::Bool(true)],
+                        )? =>
+                    {
+                        return Ok(());
+                    }
+                    ([_, kv_width, kv_width2], [q, k, v])
+                        if kv_width == kv_width2
+                            && self.try_gather_primitive(
+                                "gather.split_cols",
+                                vec![Some(*x)],
+                                vec![Some(*q), Some(*k), Some(*v)],
+                                vec![poem_ir::BoundAttr::Bool(true)],
+                            )? =>
+                    {
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 let src = self.tensor(*x)?;
                 match (widths.as_slice(), outs.as_slice()) {
                     ([w0, _], [left, right]) => gather::split_rows(
@@ -236,9 +299,25 @@ impl Run<'_> {
                 }
             }
             Gather::PoolRows { x, side, y } => {
+                if self.try_gather_primitive(
+                    "gather.pool_rows",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::U32(*side)],
+                )? {
+                    return Ok(());
+                }
                 gather::pool_rows(self.ctx(), self.tensor(*x)?, *side, self.tensor(*y)?)
             }
             Gather::MergeRows { x, side, y } => {
+                if self.try_gather_primitive(
+                    "gather.merge_rows",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::U32(*side)],
+                )? {
+                    return Ok(());
+                }
                 gather::merge_rows(self.ctx(), self.tensor(*x)?, *side, self.tensor(*y)?)
             }
             Gather::Pixels {
@@ -249,16 +328,37 @@ impl Run<'_> {
                 order,
                 temporal,
                 y,
-            } => gather::pixels(
-                self.ctx(),
-                self.tensor(*x)?,
-                *patch,
-                *mean,
-                *std,
-                *order == poem_ir::PixelOrder::Chw,
-                *temporal,
-                self.tensor(*y)?,
-            ),
+            } => {
+                let order_u32 = u32::from(*order != poem_ir::PixelOrder::Chw);
+                if self.try_gather_primitive(
+                    "gather.pixels",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*patch),
+                        poem_ir::BoundAttr::U32(order_u32),
+                        poem_ir::BoundAttr::U32(*temporal),
+                        poem_ir::BoundAttr::F32(mean[0]),
+                        poem_ir::BoundAttr::F32(mean[1]),
+                        poem_ir::BoundAttr::F32(mean[2]),
+                        poem_ir::BoundAttr::F32(std[0]),
+                        poem_ir::BoundAttr::F32(std[1]),
+                        poem_ir::BoundAttr::F32(std[2]),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                gather::pixels(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    *patch,
+                    *mean,
+                    *std,
+                    *order == poem_ir::PixelOrder::Chw,
+                    *temporal,
+                    self.tensor(*y)?,
+                )
+            }
             Gather::GroupFirst {
                 x,
                 csr,
@@ -314,27 +414,50 @@ impl Run<'_> {
                 side,
                 ids,
                 weights,
-            } => gather::grid_taps(
-                self.ctx(),
-                self.tensor(*positions)?,
-                self.tensor(*grids)?,
-                self.tensor(*segments)?,
-                *kind == poem_ir::TapKind::Bilinear,
-                *side,
-                self.tensor(*ids)?,
-                self.tensor(*weights)?,
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.grid_taps",
+                    vec![Some(*positions), Some(*grids), Some(*segments)],
+                    vec![Some(*ids), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Bool(*kind == poem_ir::TapKind::Bilinear),
+                        poem_ir::BoundAttr::U32(*side),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                gather::grid_taps(
+                    self.ctx(),
+                    self.tensor(*positions)?,
+                    self.tensor(*grids)?,
+                    self.tensor(*segments)?,
+                    *kind == poem_ir::TapKind::Bilinear,
+                    *side,
+                    self.tensor(*ids)?,
+                    self.tensor(*weights)?,
+                )
+            }
             Gather::ScatterLiveRows {
                 src,
                 routes,
                 y,
                 y_out: _,
-            } => gather::scatter_live_rows(
-                self.ctx(),
-                self.tensor(*src)?,
-                self.tensor(*routes)?,
-                self.uncut(*y)?,
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.scatter_live_rows",
+                    vec![Some(*src), Some(*routes)],
+                    vec![Some(*y)],
+                    vec![],
+                )? {
+                    return Ok(());
+                }
+                gather::scatter_live_rows(
+                    self.ctx(),
+                    self.tensor(*src)?,
+                    self.tensor(*routes)?,
+                    self.uncut(*y)?,
+                )
+            }
             Gather::Embed {
                 ids,
                 weights: Some(weights),
@@ -366,24 +489,51 @@ impl Run<'_> {
                 self.tensor(*perm)?,
                 self.uncut(*y)?,
             ),
-            Gather::Rows { x, rows, y } => gather::gather_rows(
-                self.ctx(),
-                self.uncut(*x)?,
-                self.tensor(*rows)?,
-                self.tensor(*y)?,
-            ),
+            Gather::Rows { x, rows, y } => {
+                if self.try_gather_primitive(
+                    "gather.rows",
+                    vec![Some(*x), Some(*rows)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::Bool(true),
+                        poem_ir::BoundAttr::Bool(true),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                gather::gather_rows(
+                    self.ctx(),
+                    self.uncut(*x)?,
+                    self.tensor(*rows)?,
+                    self.tensor(*y)?,
+                )
+            }
             Gather::Slice {
                 x,
                 offset,
                 width,
                 y,
-            } => gather::slice(
-                self.ctx(),
-                self.tensor(*x)?,
-                *offset,
-                *width,
-                self.tensor(*y)?,
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.slice",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*offset),
+                        poem_ir::BoundAttr::U32(*width),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                gather::slice(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    *offset,
+                    *width,
+                    self.tensor(*y)?,
+                )
+            }
             Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }

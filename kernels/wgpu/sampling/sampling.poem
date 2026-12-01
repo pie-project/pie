@@ -1,0 +1,48 @@
+# WebGPU WGSL Sampling Kernel Manifest (`kernels/wgpu/sampling/sampling.poem`).
+# Direct Tier-1 primitive dispatch for `sampling.argmax`, enforcing WebGPU's
+# storage-buffer and workgroup-memory limits.
+
+WGPU_MAX_WORKGROUP_MEM = 16384
+
+def _wgpu_ok(dev, bufs, smem):
+    return dev.max_storage_buffers >= bufs and dev.max_smem >= smem and smem <= WGPU_MAX_WORKGROUP_MEM
+
+def _wgpu_argmax(call, dev):
+    if not _wgpu_ok(dev, 2, 2048):
+        return None
+    rows = call.rows("x")
+    width = call.cols("x")
+    depth = call.cols("y")
+    column = call.attr("column", 0)
+    if rows <= 0 or width <= 0 or depth <= 0 or column < 0 or column >= depth:
+        return None
+    if call.dtype("y") != dtype.i32 or call.rows("y") != rows:
+        return None
+    entry = "sampling_argmax_bf16" if call.dtype("x") == dtype.bf16 else "sampling_argmax_f32"
+    return launch(
+        source = "../../include/slang_common/sampling/argmax.slang",
+        entry = entry,
+        grid = [1, rows, 1],
+        block = [256, 1, 1],
+        smem = 2048,
+        args = [
+            IN("x"),
+            OUT("y"),
+            i32_val(width),
+            i32_val(depth),
+            i32_val(column),
+        ],
+    )
+
+kernel(
+    "sampling.argmax",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["column"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_argmax),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_argmax),
+    ],
+)

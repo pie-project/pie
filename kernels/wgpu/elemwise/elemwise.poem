@@ -296,3 +296,483 @@ kernel(
     unconditional = True,
     variants = [variant(when = {"y.dtype": dtype.bf16}, configure = _wgpu_glu_bf16)],
 )
+
+# ---------------------------------------------------------------------------
+# Direct Primitive Ops (Step 7): elemwise.{unary,binary,cast,rope,rope_axes}
+# ---------------------------------------------------------------------------
+
+def _wgpu_log2(x):
+    e = 0.0
+    v = x * 1.0
+    for _ in range(64):
+        if v >= 2.0:
+            v = v * 0.5
+            e = e + 1.0
+        elif v < 1.0:
+            v = v * 2.0
+            e = e - 1.0
+        else:
+            break
+    y = (v - 1.0) / (v + 1.0)
+    y2 = y * y
+    ln_v = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0)))))
+    return e + ln_v / 0.6931471805599453
+
+def _wgpu_flat_groups(n, allow_2d):
+    lanes = (n + 1) // 2
+    if lanes <= 65535 * 256:
+        return [(lanes + 255) // 256, 1, 1]
+    if not allow_2d:
+        return None
+    span = 32768 * 256
+    return [32768, (lanes + span - 1) // span, 1]
+
+# P1. elemwise.unary (in-place on y)
+def _wgpu_elemwise_unary(call, dev):
+    if not _wgpu_ok(dev, 1, 0):
+        return None
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        suf = "bf16"
+    elif dt == dtype.f32:
+        suf = "f32"
+    else:
+        return None
+    if call.dtype("y") != dt:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
+        return None
+    n = rows * width
+    op = call.attr("op", "")
+    if op == "silu":
+        g = _wgpu_flat_groups(n, True)
+        return launch(
+            source = "../../include/slang_common/elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_silu_scaled_{}".format(suf),
+            grid = g,
+            block = [256, 1, 1],
+            args = [OUT("y"), 1.0, n],
+        )
+    if op in ("tanh", "sqrt"):
+        g = _wgpu_flat_groups(n, True)
+        return launch(
+            source = "../../include/slang_common/elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_{}_{}".format(op, suf),
+            grid = g,
+            block = [256, 1, 1],
+            args = [OUT("y"), n],
+        )
+    if op in ("gelu", "gelu_tanh"):
+        g = _wgpu_flat_groups(n, False)
+        if g == None:
+            return None
+        return launch(
+            source = "../../include/slang_common/elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_{}_{}".format(op, suf),
+            grid = g,
+            block = [256, 1, 1],
+            args = [OUT("y"), n],
+        )
+    return None
+
+kernel(
+    "elemwise.unary",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["op", "fan"],
+    inplace = {"y": "x"},
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_elemwise_unary),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_elemwise_unary),
+    ],
+)
+
+# P2. elemwise.binary (handles x == y via NULL_PTR for WebGPU no-aliasing)
+def _wgpu_elemwise_binary(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    op = call.attr("op", "")
+    if op not in ("add", "mul", "div", "mod"):
+        return None
+    dt = call.dtype("z")
+    if dt == dtype.bf16:
+        suf = "bf16"
+    elif dt == dtype.f32:
+        suf = "f32"
+    else:
+        return None
+    if call.dtype("x") != dt or call.dtype("y") != dt:
+        return None
+    rows = call.rows("z")
+    width = call.cols("z")
+    if rows <= 0 or width <= 0:
+        return None
+    if call.rows("x") != rows or call.cols("x") != width or call.rows("y") != rows or call.cols("y") != width:
+        return None
+    n = rows * width
+    g = _wgpu_flat_groups(n, True)
+    same = call.attr("same", False)
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_{}_{}".format(op, suf),
+        grid = g,
+        block = [256, 1, 1],
+        args = [IN("x"), NULL_PTR if same else IN("y"), OUT("z"), n, 1 if same else 0],
+    )
+
+kernel(
+    "elemwise.binary",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "y"],
+    outs = ["z"],
+    attrs = ["op", "same"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_elemwise_binary),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_elemwise_binary),
+    ],
+)
+
+# P3. elemwise.cast
+def _wgpu_elemwise_cast(call, dev):
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    x_dt = call.dtype("x")
+    y_dt = call.dtype("y")
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
+        return None
+    if x_dt == y_dt:
+        if x_dt == dtype.bf16:
+            if width % 2 != 0:
+                return None
+            words = width // 2
+        elif x_dt == dtype.f32 or x_dt == dtype.i32:
+            words = width
+        else:
+            return None
+        return launch(
+            source = "../../include/slang_common/gather/rows.slang",
+            entry = "gather_rows_place_words",
+            grid = [(words + 255) // 256, rows, 1],
+            block = [256, 1, 1],
+            args = [IN("x"), OUT("y"), words, 0, words],
+        )
+    if x_dt == dtype.f32 and y_dt == dtype.bf16:
+        n = rows * width
+        g = _wgpu_flat_groups(n, True)
+        return launch(
+            source = "../../include/slang_common/elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_cast_f32_to_bf16",
+            grid = g,
+            block = [256, 1, 1],
+            args = [IN("x"), OUT("y"), n],
+        )
+    return None
+
+kernel(
+    "elemwise.cast",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_elemwise_cast),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_elemwise_cast),
+    ],
+)
+
+# P4. elemwise.rope
+def _wgpu_elemwise_rope(call, dev):
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    mode = call.attr("mode", "full")
+    head_dim = call.attr("head_dim", 0)
+    rotary_dim = call.attr("rotary_dim", head_dim)
+    span = call.attr("span", head_dim // 2)
+    theta = call.attr("theta", 10000.0)
+    interleaved = call.attr("interleaved", False)
+    inverse = call.attr("inverse", False)
+    s0 = call.attr("s0", 0)
+    s1 = call.attr("s1", 0)
+    s2 = call.attr("s2", 0)
+    factor = call.attr("factor", 1.0)
+    low_dim = call.attr("low_dim", 0.0)
+    high_dim = call.attr("high_dim", 0.0)
+    attn_factor = call.attr("attention_factor", 1.0)
+
+    if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
+        return None
+    if head_dim <= 0 or head_dim % 2 != 0 or theta <= 0.0:
+        return None
+    q_rows = call.rows("q")
+    q_width = call.cols("q")
+    if q_rows <= 0 or q_width <= 0 or q_width % head_dim != 0:
+        return None
+    if call.rows("positions") != q_rows:
+        return None
+    q_heads = q_width // head_dim
+    has_k = call.has("k")
+    k_heads = 0
+    if has_k:
+        if call.dtype("k") != dtype.bf16 or call.rows("k") != q_rows:
+            return None
+        k_width = call.cols("k")
+        if k_width <= 0 or k_width % head_dim != 0:
+            return None
+        k_heads = k_width // head_dim
+    base = _wgpu_log2(theta)
+
+    if mode == "full":
+        if interleaved or not has_k or head_dim % 4 != 0:
+            return None
+        pairs = head_dim // 2
+        lanes_x = pairs // 2
+        gx = (lanes_x + 63) // 64
+        return plan(passes = [
+            launch(
+                source = "../../include/slang_common/elemwise/rope.slang",
+                entry = "elemwise_rope_neox_bf16",
+                grid = [gx, q_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(pairs), i32_val(pairs), i32_val(q_heads), 0, 0],
+            ),
+            launch(
+                source = "../../include/slang_common/elemwise/rope.slang",
+                entry = "elemwise_rope_neox_bf16",
+                grid = [gx, k_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), i32_val(pairs), i32_val(pairs), i32_val(k_heads), 0, 0],
+            ),
+        ])
+
+    if mode == "partial":
+        if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 4 != 0 or head_dim % 4 != 0 or span <= 0 or span % 2 != 0:
+            return None
+        pairs = rotary_dim // 2
+        lanes_x = pairs // 2
+        gx = (lanes_x + 63) // 64
+        p_q = launch(
+            source = "../../include/slang_common/elemwise/rope.slang",
+            entry = "elemwise_rope_neox_bf16",
+            grid = [gx, q_heads, q_rows],
+            block = [64, 1, 1],
+            args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(span), i32_val(pairs), i32_val(q_heads), 0, 0],
+        )
+        if not has_k:
+            return p_q
+        return plan(passes = [
+            p_q,
+            launch(
+                source = "../../include/slang_common/elemwise/rope.slang",
+                entry = "elemwise_rope_neox_bf16",
+                grid = [gx, k_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), i32_val(span), i32_val(pairs), i32_val(k_heads), 0, 0],
+            ),
+        ])
+
+    if mode == "last":
+        if has_k or rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 4 != 0 or head_dim % 4 != 0:
+            return None
+        pairs = rotary_dim // 2
+        lanes_x = pairs // 2
+        gx = (lanes_x + 63) // 64
+        return launch(
+            source = "../../include/slang_common/elemwise/rope.slang",
+            entry = "elemwise_rope_tail_bf16",
+            grid = [gx, q_heads, q_rows],
+            block = [64, 1, 1],
+            args = [
+                OUT("q_out"),
+                IN("positions"),
+                base,
+                i32_val(head_dim),
+                i32_val(1 if interleaved else 0),
+                -1.0 if inverse else 1.0,
+                factor,
+                low_dim,
+                high_dim,
+                i32_val(pairs),
+                i32_val(q_heads),
+                0,
+                0,
+            ],
+        )
+
+    if mode == "yarn":
+        if not has_k or head_dim % 4 != 0:
+            return None
+        pairs = head_dim // 2
+        lanes_x = pairs // 2
+        gx = (lanes_x + 63) // 64
+        intl = i32_val(1 if interleaved else 0)
+        return plan(passes = [
+            launch(
+                source = "../../include/slang_common/elemwise/rope.slang",
+                entry = "elemwise_rope_yarn_bf16",
+                grid = [gx, q_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), factor, low_dim, high_dim, attn_factor, intl, i32_val(pairs), i32_val(q_heads), 0, 0],
+            ),
+            launch(
+                source = "../../include/slang_common/elemwise/rope.slang",
+                entry = "elemwise_rope_yarn_bf16",
+                grid = [gx, k_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), factor, low_dim, high_dim, attn_factor, intl, i32_val(pairs), i32_val(k_heads), 0, 0],
+            ),
+        ])
+
+    if mode in ("mrope_interleaved", "mrope_blocked", "mrope_split"):
+        if not has_k or call.cols("positions") != 3:
+            return None
+        if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
+            return None
+        total = s0 + s1 + s2
+        if total > head_dim // 2:
+            return None
+        if mode == "mrope_interleaved":
+            pairs = rotary_dim // 2
+            entry = "elemwise_rope_mrope_interleaved_bf16"
+        else:
+            if total <= 0:
+                return None
+            pairs = min(rotary_dim // 2, total)
+            entry = "elemwise_rope_mrope_blocked_bf16" if mode == "mrope_blocked" else "elemwise_rope_mrope_split_bf16"
+        if pairs <= 0:
+            return None
+        gx = (pairs + 63) // 64
+        return plan(passes = [
+            launch(
+                source = "../../include/slang_common/elemwise/rope.slang",
+                entry = entry,
+                grid = [gx, q_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("q_out"), IN("positions"), base, i32_val(head_dim), i32_val(s0), i32_val(s1), i32_val(s2), i32_val(q_heads), i32_val(pairs), 0, 0],
+            ),
+            launch(
+                source = "../../include/slang_common/elemwise/rope.slang",
+                entry = entry,
+                grid = [gx, k_heads, q_rows],
+                block = [64, 1, 1],
+                args = [OUT("k_out"), IN("positions"), base, i32_val(head_dim), i32_val(s0), i32_val(s1), i32_val(s2), i32_val(k_heads), i32_val(pairs), 0, 0],
+            ),
+        ])
+
+    return None
+
+kernel(
+    "elemwise.rope",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["q", "k", "positions"],
+    outs = ["q_out", "k_out"],
+    attrs = [
+        "mode", "head_dim", "rotary_dim", "span", "theta",
+        "interleaved", "inverse", "s0", "s1", "s2",
+        "factor", "low_dim", "high_dim", "attention_factor", "aligned16",
+    ],
+    inplace = {"q_out": "q", "k_out": "k"},
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _wgpu_elemwise_rope),
+    ],
+)
+
+# P5. elemwise.rope_axes
+def _wgpu_elemwise_rope_axes(call, dev):
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        entry = "elemwise_rope_axes_bf16"
+    elif dt == dtype.f32:
+        entry = "elemwise_rope_axes_f32"
+    else:
+        return None
+    if call.dtype("y") != dt or call.dtype("positions") != dtype.f32:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    head_dim = call.attr("head_dim", 0)
+    rotary_dim = call.attr("rotary_dim", 0)
+    form = call.attr("form", 0)
+    d0 = call.attr("d0", 0)
+    d1 = call.attr("d1", 0)
+    d2 = call.attr("d2", 0)
+    d3 = call.attr("d3", 0)
+    t0 = call.attr("t0", 10000.0)
+    t1 = call.attr("t1", 10000.0)
+    t2 = call.attr("t2", 10000.0)
+    t3 = call.attr("t3", 10000.0)
+    if rows <= 0 or head_dim <= 0 or width <= 0 or width % head_dim != 0:
+        return None
+    heads = width // head_dim
+    dims = [d0, d1, d2, d3]
+    axes = 0
+    span = 0
+    for d in dims:
+        if d == 0:
+            break
+        if d % 2 != 0:
+            return None
+        axes = axes + 1
+        span = span + d
+    if axes == 0:
+        return None
+    if form == 3:
+        if rotary_dim <= 0 or rotary_dim > head_dim or span > heads * rotary_dim or (heads * rotary_dim - span) % 2 != 0:
+            return None
+    else:
+        if span != rotary_dim or rotary_dim <= 0 or rotary_dim > head_dim:
+            return None
+    if call.rows("positions") < rows or call.cols("positions") < axes:
+        return None
+    lanes = heads * (rotary_dim // 2)
+    if lanes <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/rope.slang",
+        entry = entry,
+        grid = [(lanes + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            OUT("y"),
+            IN("positions"),
+            d0,
+            d1,
+            d2,
+            d3,
+            t0,
+            t1,
+            t2,
+            t3,
+            axes,
+            rotary_dim,
+            head_dim,
+            heads,
+            i32_val(form),
+            0,
+            0,
+        ],
+    )
+
+kernel(
+    "elemwise.rope_axes",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "positions"],
+    outs = ["y"],
+    attrs = ["d0", "d1", "d2", "d3", "t0", "t1", "t2", "t3", "form", "rotary_dim", "head_dim"],
+    inplace = {"y": "x"},
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_elemwise_rope_axes),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_elemwise_rope_axes),
+    ],
+)

@@ -1,0 +1,363 @@
+# WebGPU WGSL Gather Kernel Manifest (`kernels/wgpu/gather/gather.poem`).
+# Direct Tier-1 primitive dispatch for `gather.{rows,slice,split_heads,
+# pool_rows,merge_rows,scatter_live_rows,pixels,embed}`, enforcing WebGPU's
+# storage-buffer and workgroup-memory limits.
+
+WGPU_MAX_WORKGROUP_MEM = 16384
+
+def _wgpu_ok(dev, bufs, smem):
+    return dev.max_storage_buffers >= bufs and dev.max_smem >= smem and smem <= WGPU_MAX_WORKGROUP_MEM
+
+def _wgpu_words(dt, width):
+    if dt == dtype.bf16:
+        if width % 2 != 0:
+            return 0
+        return width // 2
+    if dt == dtype.f32 or dt == dtype.i32:
+        return width
+    return 0
+
+# 1. gather.rows
+def _wgpu_gather_rows(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    dt = call.dtype("y")
+    if call.dtype("x") != dt or call.dtype("rows") != dtype.i32:
+        return None
+    count = call.rows("y")
+    width = call.cols("y")
+    if count <= 0 or width <= 0 or call.cols("x") != width or call.rows("rows") != count:
+        return None
+    pitch = _wgpu_words(dt, width)
+    if pitch <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/gather/rows.slang",
+        entry = "gather_rows_words",
+        grid = [(pitch + 255) // 256, count, 1],
+        block = [256, 1, 1],
+        args = [IN_WIDE("x"), OUT("y"), IN("rows"), pitch, count],
+    )
+
+kernel(
+    "gather.rows",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "rows"],
+    outs = ["y"],
+    attrs = ["wide_x", "aligned16", "aligned4"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_gather_rows),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_gather_rows),
+        variant(when = {"x.dtype": dtype.i32}, configure = _wgpu_gather_rows),
+    ],
+)
+
+# 2. gather.slice
+def _wgpu_gather_slice(call, dev):
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    rows = call.rows("y")
+    width = call.attr("width", call.cols("y"))
+    offset = call.attr("offset", 0)
+    x_width = call.cols("x")
+    if rows <= 0 or width <= 0 or offset < 0 or call.cols("y") != width or offset + width > x_width:
+        return None
+    if x_width % 2 != 0 or offset % 2 != 0 or width % 2 != 0:
+        return None
+    stride_w = x_width // 2
+    start_w = offset // 2
+    slice_w = width // 2
+    return launch(
+        source = "../../include/slang_common/gather/rows.slang",
+        entry = "gather_rows_select_words",
+        grid = [(slice_w + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y"), stride_w, start_w, slice_w],
+    )
+
+kernel(
+    "gather.slice",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["offset", "width"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_gather_slice),
+    ],
+)
+
+# 3. gather.split_heads
+def _wgpu_split_heads(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("left") != dtype.bf16 or call.dtype("right") != dtype.bf16:
+        return None
+    heads = call.attr("heads", 0)
+    left_dim = call.attr("left_dim", 0)
+    right_dim = call.attr("right_dim", 0)
+    rows = call.rows("x")
+    x_width = call.cols("x")
+    left_width = call.cols("left")
+    right_width = call.cols("right")
+    if rows <= 0 or heads <= 0 or left_dim <= 0 or right_dim <= 0:
+        return None
+    if left_dim % 2 != 0 or right_dim % 2 != 0:
+        return None
+    if left_width != heads * left_dim or right_width != heads * right_dim or x_width != left_width + right_width:
+        return None
+    if left_dim == right_dim:
+        head_w = left_dim // 2
+        packed_w = x_width // 2
+        q_w = left_width // 2
+        return launch(
+            source = "../../include/slang_common/gather/rows.slang",
+            entry = "gather_rows_split_q_gate_words",
+            grid = [(head_w + 255) // 256, heads, rows],
+            block = [256, 1, 1],
+            args = [IN("x"), OUT("left"), OUT("right"), head_w, packed_w, q_w],
+        )
+    total = rows * heads * (left_dim + right_dim)
+    if total > 2147483647:
+        return None
+    lanes = (total + 1) // 2
+    return launch(
+        source = "../../include/slang_common/attn/mla.slang",
+        entry = "attn_mla_split_q_b_bf16",
+        grid = [(lanes + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("left"), OUT("right"), i32_val(total), i32_val(heads), i32_val(left_dim), i32_val(right_dim)],
+    )
+
+kernel(
+    "gather.split_heads",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["left", "right"],
+    attrs = ["heads", "left_dim", "right_dim", "aligned16"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_split_heads),
+    ],
+)
+
+# 4. gather.pool_rows
+def _wgpu_pool_rows(call, dev):
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    side = call.attr("side", 0)
+    x_rows = call.rows("x")
+    width = call.cols("x")
+    if side <= 0 or width <= 0 or width % 2 != 0:
+        return None
+    block = side * side
+    if x_rows < block:
+        return None
+    out_rows = x_rows // block
+    if call.cols("y") != width or call.rows("y") < out_rows:
+        return None
+    pitch = width // 2
+    return launch(
+        source = "../../include/slang_common/gather/rows.slang",
+        entry = "gather_rows_pool_bf16",
+        grid = [(pitch + 255) // 256, out_rows, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y"), pitch, block, out_rows],
+    )
+
+kernel(
+    "gather.pool_rows",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["side"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_pool_rows),
+    ],
+)
+
+# 5. gather.merge_rows
+def _wgpu_merge_rows(call, dev):
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    side = call.attr("side", 0)
+    x_rows = call.rows("x")
+    width = call.cols("x")
+    if side <= 0 or width <= 0:
+        return None
+    block = side * side
+    if x_rows < block:
+        return None
+    out_rows = x_rows // block
+    merged = block * width
+    if merged % 2 != 0 or call.cols("y") != merged or call.rows("y") < out_rows:
+        return None
+    total = (merged // 2) * out_rows
+    if total <= 0 or total > 2147483647:
+        return None
+    return launch(
+        source = "../../include/slang_common/gather/rows.slang",
+        entry = "gather_rows_copy_words",
+        grid = [(total + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y"), i32_val(total), 0, 0],
+    )
+
+kernel(
+    "gather.merge_rows",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["side"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_merge_rows),
+    ],
+)
+
+# 6. gather.scatter_live_rows
+def _wgpu_scatter_live_rows(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    dt = call.dtype("src")
+    if call.dtype("y") != dt or call.dtype("routes") != dtype.i32:
+        return None
+    count = call.rows("src")
+    width = call.cols("src")
+    if count <= 0 or width <= 0 or call.cols("y") != width or call.rows("routes") != count:
+        return None
+    pitch = _wgpu_words(dt, width)
+    if pitch <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/gather/rows.slang",
+        entry = "gather_rows_scatter_live_words",
+        grid = [(pitch + 255) // 256, count, 1],
+        block = [256, 1, 1],
+        args = [IN("src"), OUT_WIDE("y"), IN("routes"), pitch, count],
+    )
+
+kernel(
+    "gather.scatter_live_rows",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["src", "routes"],
+    outs = ["y"],
+    attrs = [],
+    variants = [
+        variant(when = {"src.dtype": dtype.bf16}, configure = _wgpu_scatter_live_rows),
+        variant(when = {"src.dtype": dtype.f32}, configure = _wgpu_scatter_live_rows),
+        variant(when = {"src.dtype": dtype.i32}, configure = _wgpu_scatter_live_rows),
+    ],
+)
+
+# 7. gather.pixels
+def _wgpu_pixels(call, dev):
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    if call.dtype("x") != dtype.u8 or call.dtype("y") != dtype.bf16:
+        return None
+    patch = call.attr("patch", 0)
+    order = call.attr("order", 0)
+    temporal = call.attr("temporal", 0)
+    std0 = call.attr("std0", 0.0)
+    std1 = call.attr("std1", 0.0)
+    std2 = call.attr("std2", 0.0)
+    if patch <= 0 or temporal <= 0 or std0 == 0.0 or std1 == 0.0 or std2 == 0.0:
+        return None
+    in_width = 3 * patch * patch
+    y_width = temporal * in_width
+    rows = call.rows("x")
+    if rows <= 0 or y_width <= 0 or y_width % 2 != 0:
+        return None
+    if call.cols("x") != in_width or call.cols("y") != y_width or call.rows("y") < rows:
+        return None
+    words = y_width // 2
+    return launch(
+        source = "../../include/slang_common/gather/pixels.slang",
+        entry = "gather_pixels_bf16",
+        grid = [(words + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            OUT("y"),
+            i32_val(patch),
+            i32_val(y_width),
+            i32_val(order),
+            ATTR("mean0"),
+            ATTR("mean1"),
+            ATTR("mean2"),
+            ATTR("std0"),
+            ATTR("std1"),
+            ATTR("std2"),
+            i32_val(rows),
+        ],
+    )
+
+kernel(
+    "gather.pixels",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["patch", "order", "temporal", "mean0", "mean1", "mean2", "std0", "std1", "std2"],
+    variants = [
+        variant(when = {"x.dtype": dtype.u8}, configure = _wgpu_pixels),
+    ],
+)
+
+# 8. gather.embed (dense bf16 & dense concat bf16)
+def _wgpu_embed(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    if call.attr("mode", 0) != 0:
+        return None
+    if call.dtype("ids") != dtype.i32 or call.dtype("table") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    vocab = call.attr("vocab", 0)
+    concat = call.attr("concat", False)
+    y_rows = call.rows("y")
+    y_width = call.cols("y")
+    if vocab <= 0 or y_rows <= 0 or y_width <= 0 or call.rows("ids") != y_rows:
+        return None
+    if concat:
+        heads = call.cols("ids")
+        if heads <= 0 or y_width % heads != 0:
+            return None
+        row_width = y_width // heads
+        slices = y_rows * heads
+        entry = "gather_embed_concat_bf16"
+    else:
+        row_width = y_width
+        slices = y_rows
+        entry = "gather_embed_bf16"
+    if row_width <= 0 or row_width % 2 != 0:
+        return None
+    words = row_width // 2
+    return launch(
+        source = "../../include/slang_common/gather/embed.slang",
+        entry = entry,
+        grid = [(words + 255) // 256, slices, 1],
+        block = [256, 1, 1],
+        args = [IN("ids"), IN("table", offset = False), OUT("y"), i32_val(row_width), i32_val(vocab)],
+    )
+
+kernel(
+    "gather.embed",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["ids", "table"],
+    outs = ["y"],
+    attrs = ["mode", "vocab", "concat", "aligned16", "vocab_offset", "band", "group", "code_bits", "codes_lo", "codes_hi"],
+    variants = [
+        variant(when = {"table.dtype": dtype.bf16}, configure = _wgpu_embed),
+    ],
+)

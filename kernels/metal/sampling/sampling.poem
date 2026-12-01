@@ -1,0 +1,86 @@
+# Metal Sampling Kernel Manifest (`kernels/metal/sampling/sampling.poem`).
+# Direct Tier-1 primitive dispatch for `sampling.argmax` and `sampling.top_k`,
+# aligned 1:1 with `[[host_name]]` entrypoints and `[[buffer(0..N-1)]]` layouts
+# in `kernels/metal/sampling/`.
+
+# 1. sampling.argmax
+def _metal_argmax(call, dev):
+    rows = call.rows("x")
+    width = call.cols("x")
+    depth = call.cols("y")
+    column = call.attr("column", 0)
+    if rows <= 0 or width <= 0 or depth <= 0 or column < 0 or column >= depth:
+        return None
+    if call.dtype("y") != dtype.i32 or call.rows("y") != rows:
+        return None
+    entry = "argmax_rows_bfloat16" if call.dtype("x") == dtype.bf16 else "argmax_rows_float32"
+    return launch(
+        source = "argmax_rows.metal",
+        entry = entry,
+        grid = [1, rows, 1],
+        block = [1024, 1, 1],
+        args = [
+            IN("x"),
+            OUT("y"),
+            i32_val(width),
+            i32_val(depth),
+            i32_val(column),
+        ],
+    )
+
+kernel(
+    "sampling.argmax",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["column"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_argmax),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_argmax),
+    ],
+)
+
+# 2. sampling.top_k
+def _metal_top_k(call, dev):
+    k = call.attr("k", 8)
+    if k != 8 and k != 16:
+        return None
+    rows = call.rows("x")
+    width = call.cols("x")
+    if rows <= 0 or width <= 0:
+        return None
+    if call.rows("values") != rows or call.cols("values") != k or call.dtype("values") != dtype.f32:
+        return None
+    if call.rows("indices") != rows or call.cols("indices") != k or call.dtype("indices") != dtype.i32:
+        return None
+    wide = width >= 16384
+    threads = 1024 if wide else 128
+    dt_name = "bfloat16" if call.dtype("x") == dtype.bf16 else "float32"
+    prefix = "topk_rows_wide_" if wide else "topk_rows_"
+    entry = "{}{}_k_{}".format(prefix, dt_name, k)
+    return launch(
+        source = "topk.metal",
+        entry = entry,
+        grid = [1, rows, 1],
+        block = [threads, 1, 1],
+        args = [
+            IN("x"),
+            OUT("values"),
+            OUT("indices"),
+            i32_val(width),
+        ],
+    )
+
+kernel(
+    "sampling.top_k",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["values", "indices"],
+    attrs = ["k"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_top_k),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_top_k),
+    ],
+)

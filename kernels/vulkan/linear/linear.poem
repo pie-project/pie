@@ -27,3 +27,70 @@ kernel(
     stage = "post_chain",
     variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _vk_matmul_bias_bf16)],
 )
+
+# ---------------------------------------------------------------------------
+# Direct Primitive Ops (Step 7): linear.{moe_combine,group_routes}
+# ---------------------------------------------------------------------------
+
+# P1. linear.moe_combine
+def _vk_moe_combine(call, dev):
+    if call.has("shared"):
+        return None
+    if call.dtype("routed") != dtype.bf16 or call.dtype("y") != dtype.bf16 or call.dtype("weights") != dtype.f32:
+        return None
+    y_rows = call.rows("y")
+    routed_rows = call.rows("routed")
+    width = call.cols("y")
+    if y_rows <= 0 or width <= 0 or routed_rows <= 0 or routed_rows % y_rows != 0:
+        return None
+    top_k = routed_rows // y_rows
+    if call.cols("routed") != width or call.rows("weights") != y_rows or call.cols("weights") != top_k:
+        return None
+    words = (width * y_rows + 1) // 2
+    return launch(
+        source = "../../include/slang_common/linear/moe/combine.slang",
+        entry = "linear_moe_combine_weighted_sum_bf16",
+        grid = [(words + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("routed"), IN("weights"), OUT("y"), i32_val(width), i32_val(y_rows), i32_val(top_k)],
+    )
+
+kernel(
+    "linear.moe_combine",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["routed", "weights", "shared"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"routed.dtype": dtype.bf16}, configure = _vk_moe_combine),
+    ],
+)
+
+# P2. linear.group_routes
+def _vk_group_routes(call, dev):
+    if call.dtype("routes") != dtype.i32:
+        return None
+    groups = call.attr("groups", 0)
+    rows = call.rows("routes")
+    if groups <= 0 or rows <= 0 or call.cols("routes") != groups:
+        return None
+    return launch(
+        source = "../../include/slang_common/linear/moe/route.slang",
+        entry = "linear_moe_route_group_routes",
+        grid = [(groups + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [OUT("routes"), groups],
+    )
+
+kernel(
+    "linear.group_routes",
+    target = "vulkan",
+    stage = "pre",
+    ins = [],
+    outs = ["routes"],
+    attrs = ["groups"],
+    variants = [
+        variant(when = {"routes.dtype": dtype.i32}, configure = _vk_group_routes),
+    ],
+)

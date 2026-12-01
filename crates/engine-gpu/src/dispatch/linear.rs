@@ -12,6 +12,33 @@ impl<B: GpuApi> DispatchLinear for Run<'_, B> {
 }
 
 impl<B: GpuApi> Run<'_, B> {
+    fn try_linear_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<ValueId>>,
+        outs: Vec<Option<ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+    ) -> Result<bool, crate::kernels_slang::Error> {
+        let is_vulkan = matches!(self.ctx.target(), crate::kernels_slang::encode::Target::Spirv);
+        let packs = crate::plugins::builtin_packs(is_vulkan);
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs
+            .try_dispatch_primitive(self, &call, 0)
+            .map_err(|e| crate::kernels_slang::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            })
+    }
+
     pub(super) fn glu_op(
         &mut self,
         op: &poem_ir::GluMatch,
@@ -501,6 +528,14 @@ impl<B: GpuApi> Run<'_, B> {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Linear::GroupRoutes { groups, routes } => {
+                if self.try_linear_primitive(
+                    "linear.group_routes",
+                    vec![],
+                    vec![Some(*routes)],
+                    vec![poem_ir::BoundAttr::U32(*groups)],
+                )? {
+                    return Ok(());
+                }
                 crate::kernels_slang::linear::moe::route::group_routes(
                     self.ctx,
                     *groups,
@@ -674,12 +709,22 @@ impl<B: GpuApi> Run<'_, B> {
                 y,
                 shared: None,
                 ..
-            } => crate::kernels_slang::linear::moe::combine::weighted_sum(
-                self.ctx,
-                self.tensor(*routed),
-                self.tensor(*weights),
-                self.tensor(*y),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_combine",
+                    vec![Some(*routed), Some(*weights), None],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::Bool(true)],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::linear::moe::combine::weighted_sum(
+                    self.ctx,
+                    self.tensor(*routed),
+                    self.tensor(*weights),
+                    self.tensor(*y),
+                )
+            }
 
             // The forms no builder makes.
             Linear::MoeCombine { .. } => {

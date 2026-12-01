@@ -12,6 +12,33 @@ impl<B: GpuApi> DispatchGather for Run<'_, B> {
 }
 
 impl<B: GpuApi> Run<'_, B> {
+    fn try_gather_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<poem_ir::ValueId>>,
+        outs: Vec<Option<poem_ir::ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+    ) -> Result<bool, crate::kernels_slang::Error> {
+        let is_vulkan = matches!(self.ctx.target(), crate::kernels_slang::encode::Target::Spirv);
+        let packs = crate::plugins::builtin_packs(is_vulkan);
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs
+            .try_dispatch_primitive(self, &call, 0)
+            .map_err(|e| crate::kernels_slang::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            })
+    }
+
     fn gather(&mut self, op: &Gather) -> Result<(), crate::kernels_slang::Error> {
         match op {
             Gather::NgramIds {
@@ -167,13 +194,34 @@ impl<B: GpuApi> Run<'_, B> {
                         self.tensor(*y),
                     )
                 }
-                None => crate::kernels_slang::gather::embed::embed(
-                    self.ctx,
-                    self.tensor(*ids),
-                    self.tensor(*table),
-                    *vocab,
-                    self.tensor(*y),
-                ),
+                None => {
+                    if self.try_gather_primitive(
+                        "gather.embed",
+                        vec![Some(*ids), Some(*table)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(*vocab),
+                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                    crate::kernels_slang::gather::embed::embed(
+                        self.ctx,
+                        self.tensor(*ids),
+                        self.tensor(*table),
+                        *vocab,
+                        self.tensor(*y),
+                    )
+                }
             },
 
             Gather::Embed {
@@ -210,6 +258,25 @@ impl<B: GpuApi> Run<'_, B> {
                 None => {
                     let plane = self.tensor(*table);
                     let guard = plane.rows.min(*vocab);
+                    if self.try_gather_primitive(
+                        "gather.embed",
+                        vec![Some(*ids), Some(*table)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(guard),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
                     crate::kernels_slang::gather::embed::embed_concat(
                         self.ctx,
                         self.tensor(*ids),
@@ -227,6 +294,19 @@ impl<B: GpuApi> Run<'_, B> {
                 left,
                 right,
             } => {
+                if self.try_gather_primitive(
+                    "gather.split_heads",
+                    vec![Some(*x)],
+                    vec![Some(*left), Some(*right)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*heads),
+                        poem_ir::BoundAttr::U32(*left_dim),
+                        poem_ir::BoundAttr::U32(*right_dim),
+                        poem_ir::BoundAttr::Bool(true),
+                    ],
+                )? {
+                    return Ok(());
+                }
                 if left_dim == right_dim {
                     crate::kernels_slang::gather::rows::split_q_gate(
                         self.ctx,
@@ -287,19 +367,39 @@ impl<B: GpuApi> Run<'_, B> {
                 }
             }
 
-            Gather::PoolRows { x, side, y } => crate::kernels_slang::gather::rows::pool_rows(
-                self.ctx,
-                self.tensor(*x),
-                *side,
-                self.tensor(*y),
-            ),
+            Gather::PoolRows { x, side, y } => {
+                if self.try_gather_primitive(
+                    "gather.pool_rows",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::U32(*side)],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::gather::rows::pool_rows(
+                    self.ctx,
+                    self.tensor(*x),
+                    *side,
+                    self.tensor(*y),
+                )
+            }
 
-            Gather::MergeRows { x, side, y } => crate::kernels_slang::gather::rows::merge_rows(
-                self.ctx,
-                self.tensor(*x),
-                *side,
-                self.tensor(*y),
-            ),
+            Gather::MergeRows { x, side, y } => {
+                if self.try_gather_primitive(
+                    "gather.merge_rows",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::U32(*side)],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::gather::rows::merge_rows(
+                    self.ctx,
+                    self.tensor(*x),
+                    *side,
+                    self.tensor(*y),
+                )
+            }
 
             Gather::Pixels {
                 x,
@@ -309,16 +409,37 @@ impl<B: GpuApi> Run<'_, B> {
                 order,
                 temporal,
                 y,
-            } => crate::kernels_slang::gather::pixels::pixels(
-                self.ctx,
-                self.tensor(*x),
-                *patch,
-                *mean,
-                *std,
-                *order == poem_ir::PixelOrder::Chw,
-                *temporal,
-                self.tensor(*y),
-            ),
+            } => {
+                let order_u32 = u32::from(*order != poem_ir::PixelOrder::Chw);
+                if self.try_gather_primitive(
+                    "gather.pixels",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*patch),
+                        poem_ir::BoundAttr::U32(order_u32),
+                        poem_ir::BoundAttr::U32(*temporal),
+                        poem_ir::BoundAttr::F32(mean[0]),
+                        poem_ir::BoundAttr::F32(mean[1]),
+                        poem_ir::BoundAttr::F32(mean[2]),
+                        poem_ir::BoundAttr::F32(std[0]),
+                        poem_ir::BoundAttr::F32(std[1]),
+                        poem_ir::BoundAttr::F32(std[2]),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::gather::pixels::pixels(
+                    self.ctx,
+                    self.tensor(*x),
+                    *patch,
+                    *mean,
+                    *std,
+                    *order == poem_ir::PixelOrder::Chw,
+                    *temporal,
+                    self.tensor(*y),
+                )
+            }
 
             Gather::GroupFirst {
                 x,
@@ -388,12 +509,22 @@ impl<B: GpuApi> Run<'_, B> {
                 routes,
                 y,
                 y_out: _,
-            } => crate::kernels_slang::gather::rows::scatter_live_rows(
-                self.ctx,
-                self.tensor(*src),
-                self.tensor(*routes),
-                self.uncut(*y),
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.scatter_live_rows",
+                    vec![Some(*src), Some(*routes)],
+                    vec![Some(*y)],
+                    vec![],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::gather::rows::scatter_live_rows(
+                    self.ctx,
+                    self.tensor(*src),
+                    self.tensor(*routes),
+                    self.uncut(*y),
+                )
+            }
 
             Gather::Embed {
                 ids,
@@ -428,24 +559,51 @@ impl<B: GpuApi> Run<'_, B> {
                 self.tensor(*perm),
                 self.uncut(*y),
             ),
-            Gather::Rows { x, rows, y } => crate::kernels_slang::gather::rows::gather_rows(
-                self.ctx,
-                self.uncut(*x),
-                self.tensor(*rows),
-                self.tensor(*y),
-            ),
+            Gather::Rows { x, rows, y } => {
+                if self.try_gather_primitive(
+                    "gather.rows",
+                    vec![Some(*x), Some(*rows)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::Bool(true),
+                        poem_ir::BoundAttr::Bool(true),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::gather::rows::gather_rows(
+                    self.ctx,
+                    self.uncut(*x),
+                    self.tensor(*rows),
+                    self.tensor(*y),
+                )
+            }
             Gather::Slice {
                 x,
                 offset,
                 width,
                 y,
-            } => crate::kernels_slang::gather::rows::slice(
-                self.ctx,
-                self.tensor(*x),
-                *offset,
-                *width,
-                self.tensor(*y),
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.slice",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*offset),
+                        poem_ir::BoundAttr::U32(*width),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::gather::rows::slice(
+                    self.ctx,
+                    self.tensor(*x),
+                    *offset,
+                    *width,
+                    self.tensor(*y),
+                )
+            }
             Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
