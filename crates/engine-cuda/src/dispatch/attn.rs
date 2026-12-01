@@ -390,7 +390,7 @@ impl Run<'_> {
                     {
                         let q_heads = q_t.width / *head_dim;
                         let span = self.window().span();
-                        let live_rows = if !self.lane_shaped(*q) && span.rows > 0 {
+                        let live_rows = if !self.attends_a_row_a_lane(*q) && span.rows > 0 {
                             span.rows
                         } else {
                             q_t.rows
