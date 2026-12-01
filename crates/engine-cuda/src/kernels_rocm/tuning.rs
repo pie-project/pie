@@ -530,6 +530,15 @@ impl core::fmt::Debug for Reads {
     }
 }
 
+impl Tuning {
+    /// `kernel.elemwise.rows_vec`, which CUDA's norm manifests read
+    /// (`dev.rows_vec`): ROCm's carry no row-vectorized norm, so it is off.
+    #[must_use]
+    pub const fn rows_vec(&self) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
