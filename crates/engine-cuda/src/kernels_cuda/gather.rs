@@ -1,6 +1,5 @@
 mod embed;
 mod ngram;
-mod pixels;
 mod rows;
 
 pub(crate) use embed::comm_rank;
@@ -9,7 +8,6 @@ pub use embed::{
     embed_mlx_affine, embed_tabled, embed_vocab_shard, embed_weighted,
 };
 pub use ngram::{ngram_ids, ngram_ids_chunked};
-pub use pixels::{grid_taps, pixels};
 #[cfg(feature = "cuda")]
 pub(crate) use rows::gather_width_concat;
 pub use rows::{

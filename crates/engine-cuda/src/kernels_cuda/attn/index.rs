@@ -2,7 +2,6 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::attn::kv;
-use crate::kernels_cuda::attn::mla;
 use crate::kernels_cuda::jit::{
     Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
 };
@@ -285,30 +284,6 @@ fn stage_fp4(ctx: &Ctx, op: &'static str, keys: &KvPool) -> Result<KvPool, Error
         ..*keys
     }
     .with_packed_stride())
-}
-
-pub fn kv_append(
-    ctx: &Ctx,
-    k: RaggedTensor,
-    keys: &KvPool,
-    write_page: Tensor,
-    write_offset: Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "attn.index_kv_append";
-    let _ = (write_page, write_offset);
-    dtype_dispatch!(OP, k.data.dtype, { Bf16 => () });
-    pool_pitch(OP, keys, stated(OP, k.data.width)?)?;
-    mla::prep::write_mla_to_pages(
-        ctx,
-        OP,
-        k.data,
-        ArgValue::ABSENT,
-        ArgValue::ABSENT,
-        k.indptr,
-        keys,
-        stated(OP, k.data.width)?,
-        0,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

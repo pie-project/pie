@@ -298,7 +298,9 @@ impl Run<'_> {
                 ..
             } => {
                 let k_out_id = k_out.unwrap_or(*k);
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
                 let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
                 if self.try_elemwise_rope(
                     *q_out,
@@ -321,15 +323,24 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                elemwise::rope::full(
-                    self.ctx(),
-                    &mut q_dst,
-                    &mut k_dst,
-                    self.tensor(*positions),
-                    *head_dim,
-                    *theta,
-                    *interleaved,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    elemwise::rope::full(
+                        self.ctx(),
+                        &mut q_dst,
+                        &mut k_dst,
+                        self.tensor(*positions),
+                        *head_dim,
+                        *theta,
+                        *interleaved,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "elemwise.rope",
+                    })
+                }
             }
             Elemwise::Rope {
                 q,
@@ -347,7 +358,9 @@ impl Run<'_> {
                 ..
             } => {
                 let k_out_id = k_out.unwrap_or(*k);
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
                 let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
                 if self.try_elemwise_rope(
                     *q_out,
@@ -370,16 +383,25 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                elemwise::rope::partial(
-                    self.ctx(),
-                    &mut q_dst,
-                    &mut k_dst,
-                    self.tensor(*positions),
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                    *span,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    elemwise::rope::partial(
+                        self.ctx(),
+                        &mut q_dst,
+                        &mut k_dst,
+                        self.tensor(*positions),
+                        *rotary_dim,
+                        *head_dim,
+                        *theta,
+                        *span,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "elemwise.rope",
+                    })
+                }
             }
             Elemwise::Rope {
                 q,
@@ -399,20 +421,22 @@ impl Run<'_> {
                     },
                 ..
             } => {
+                #[cfg(feature = "rocm")]
                 let f = match form {
                     MropeForm::Interleaved => elemwise::rope::interleaved,
                     MropeForm::Blocked => elemwise::rope::blocked,
-                    #[cfg(feature = "rocm")]
                     MropeForm::Split => elemwise::rope::split,
-                    #[cfg(not(feature = "rocm"))]
-                    MropeForm::Split => {
-                        return Err(crate::kernels_cuda::Error::Unsupported {
-                            op: "elemwise.rope",
-                        });
-                    }
                 };
+                #[cfg(not(feature = "rocm"))]
+                if matches!(form, MropeForm::Split) {
+                    return Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "elemwise.rope",
+                    });
+                }
                 let k_out_id = k_out.unwrap_or(*k);
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
                 let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
                 {
                     let mode = match form {
@@ -442,16 +466,25 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                f(
-                    self.ctx(),
-                    &mut q_dst,
-                    &mut k_dst,
-                    self.tensor(*positions),
-                    *sections,
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    f(
+                        self.ctx(),
+                        &mut q_dst,
+                        &mut k_dst,
+                        self.tensor(*positions),
+                        *sections,
+                        *rotary_dim,
+                        *head_dim,
+                        *theta,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "elemwise.rope",
+                    })
+                }
             }
             Elemwise::Rope {
                 q,
@@ -467,6 +500,7 @@ impl Run<'_> {
                     },
                 ..
             } => {
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
                 if self.try_elemwise_rope(
                     *q_out,
@@ -489,15 +523,24 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                elemwise::rope::partial_q(
-                    self.ctx(),
-                    &mut q_dst,
-                    self.tensor(*positions),
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                    *span,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    elemwise::rope::partial_q(
+                        self.ctx(),
+                        &mut q_dst,
+                        self.tensor(*positions),
+                        *rotary_dim,
+                        *head_dim,
+                        *theta,
+                        *span,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "elemwise.rope",
+                    })
+                }
             }
             Elemwise::Rope {
                 q,
@@ -516,6 +559,7 @@ impl Run<'_> {
                     },
                 ..
             } => {
+                #[cfg_attr(not(feature = "rocm"), allow(unused_mut))]
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
                 {
                     let yarn_params = match yarn {
@@ -560,22 +604,31 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                elemwise::rope::partial_last(
-                    self.ctx(),
-                    &mut q_dst,
-                    self.tensor(*positions),
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                    *interleaved,
-                    *inverse,
-                    yarn.map(|y| elemwise::rope::Yarn {
-                        factor: y.factor,
-                        beta_fast: y.beta_fast,
-                        beta_slow: y.beta_slow,
-                        original_max_position: y.original_max_position,
-                    }),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    elemwise::rope::partial_last(
+                        self.ctx(),
+                        &mut q_dst,
+                        self.tensor(*positions),
+                        *rotary_dim,
+                        *head_dim,
+                        *theta,
+                        *interleaved,
+                        *inverse,
+                        yarn.map(|y| elemwise::rope::Yarn {
+                            factor: y.factor,
+                            beta_fast: y.beta_fast,
+                            beta_slow: y.beta_slow,
+                            original_max_position: y.original_max_position,
+                        }),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "elemwise.rope",
+                    })
+                }
             }
             Elemwise::Rope {
                 q,
@@ -603,7 +656,9 @@ impl Run<'_> {
             } => {
                 use elemwise::rope;
                 let k_out_id = k_out.unwrap_or(*k);
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
                 let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
                 if *original_max_position > 0
                     && i32::try_from(*head_dim).is_ok()
@@ -638,20 +693,29 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                let r = rope::YarnRope {
-                    head_dim: *head_dim,
-                    theta: *theta,
-                    yarn: rope::Yarn {
-                        factor: *factor,
-                        beta_fast: *beta_fast,
-                        beta_slow: *beta_slow,
-                        original_max_position: *original_max_position,
-                    },
-                    attention_factor: *attention_factor,
-                    interleaved: *interleaved,
-                };
-                let positions = self.tensor(*positions);
-                rope::yarn(self.ctx(), &mut q_dst, &mut k_dst, positions, r)
+                #[cfg(feature = "rocm")]
+                {
+                    let r = rope::YarnRope {
+                        head_dim: *head_dim,
+                        theta: *theta,
+                        yarn: rope::Yarn {
+                            factor: *factor,
+                            beta_fast: *beta_fast,
+                            beta_slow: *beta_slow,
+                            original_max_position: *original_max_position,
+                        },
+                        attention_factor: *attention_factor,
+                        interleaved: *interleaved,
+                    };
+                    let positions = self.tensor(*positions);
+                    rope::yarn(self.ctx(), &mut q_dst, &mut k_dst, positions, r)
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "elemwise.rope",
+                    })
+                }
             }
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
@@ -693,15 +757,24 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                elemwise::posenc::relative_bucket_bias(
-                    self.ctx(),
-                    self.tensor(*embedding),
-                    *max_len,
-                    *num_buckets,
-                    *max_distance,
-                    *bidirectional,
-                    &mut self.tensor(*y),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    elemwise::posenc::relative_bucket_bias(
+                        self.ctx(),
+                        self.tensor(*embedding),
+                        *max_len,
+                        *num_buckets,
+                        *max_distance,
+                        *bidirectional,
+                        &mut self.tensor(*y),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "elemwise.relative_bucket_bias",
+                    })
+                }
             }
             Elemwise::Binary {
                 x,
@@ -711,6 +784,7 @@ impl Run<'_> {
             } => {
                 let xt = self.tensor(*x);
                 let yt = self.tensor(*y);
+                #[cfg_attr(not(feature = "rocm"), allow(unused_mut))]
                 let mut zt = self.tensor(*z);
                 let same_shape_dtype = xt.dtype == yt.dtype
                     && xt.dtype == zt.dtype
@@ -739,15 +813,19 @@ impl Run<'_> {
                     }
                 }
                 match binary {
+                    #[cfg(feature = "rocm")]
                     poem_ir::BinaryOp::Add if same_shape_dtype => {
                         elemwise::pointwise::add(self.ctx(), xt, yt, &mut zt)
                     }
+                    #[cfg(feature = "rocm")]
                     poem_ir::BinaryOp::Mul if same_shape_dtype => {
                         elemwise::pointwise::mul(self.ctx(), xt, yt, &mut zt)
                     }
+                    #[cfg(feature = "rocm")]
                     poem_ir::BinaryOp::Div if same_shape_dtype => {
                         elemwise::pointwise::div(self.ctx(), xt, yt, &mut zt)
                     }
+                    #[cfg(feature = "rocm")]
                     poem_ir::BinaryOp::Mod if same_shape_dtype => {
                         elemwise::pointwise::modulo(self.ctx(), xt, yt, &mut zt)
                     }
@@ -774,6 +852,7 @@ impl Run<'_> {
             }
             Elemwise::Cast { x, y } => {
                 let src = self.tensor(*x);
+                #[cfg_attr(not(feature = "rocm"), allow(unused_mut))]
                 let mut dst = self.tensor(*y);
                 {
                     let aligned16 = (src.ptr & 15) == 0 && (dst.ptr & 15) == 0;
@@ -787,18 +866,23 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
+                #[cfg(feature = "rocm")]
                 if src.dtype == dst.dtype {
-                    crate::kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
+                    return crate::kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst);
                 } else if src.dtype == poem_ir::Dtype::F32
                     && matches!(dst.dtype, poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16)
                 {
-                    crate::kernels_cuda::linear::cast::cast_fp32_to(self.ctx(), src, &mut dst)
-                } else {
-                    crate::floor::dispatch_cast(self.ctx(), src, dst)
+                    return crate::kernels_cuda::linear::cast::cast_fp32_to(
+                        self.ctx(),
+                        src,
+                        &mut dst,
+                    );
                 }
+                crate::floor::dispatch_cast(self.ctx(), src, dst)
             }
             Elemwise::Unary { x, op, y } => {
                 let xt = self.tensor(*x);
+                #[cfg_attr(not(feature = "rocm"), allow(unused_mut))]
                 let mut yt = self.tensor(*y);
                 let fast_dt = xt.dtype == yt.dtype
                     && matches!(
@@ -835,19 +919,24 @@ impl Run<'_> {
                     }
                 }
                 match op {
+                    #[cfg(feature = "rocm")]
                     poem_ir::UnaryOp::Silu if fast_dt => {
                         elemwise::pointwise::silu(self.ctx(), xt, &mut yt)
                     }
+                    #[cfg(feature = "rocm")]
                     poem_ir::UnaryOp::Gelu { tanh: true } if fast_dt => {
                         let fan = self.plane_fan(*y);
                         crate::kernels_cuda::linear::glu::gelu_tanh(self.ctx(), xt, fan, &mut yt)
                     }
+                    #[cfg(feature = "rocm")]
                     poem_ir::UnaryOp::Gelu { tanh: false } if fast_dt => {
                         elemwise::pointwise::gelu(self.ctx(), xt, &mut yt)
                     }
+                    #[cfg(feature = "rocm")]
                     poem_ir::UnaryOp::Tanh if fast_dt => {
                         elemwise::pointwise::tanh(self.ctx(), xt, &mut yt)
                     }
+                    #[cfg(feature = "rocm")]
                     poem_ir::UnaryOp::Sqrt if fast_dt => {
                         elemwise::pointwise::sqrt(self.ctx(), xt, &mut yt)
                     }
@@ -931,22 +1020,31 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                elemwise::rope::rope_axes(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*positions),
-                    *dims,
-                    *thetas,
-                    match form {
-                        RopeForm::Interleaved => elemwise::rope::RopeForm::Interleaved,
-                        RopeForm::Neox => elemwise::rope::RopeForm::Neox,
-                        RopeForm::Split => elemwise::rope::RopeForm::Split,
-                        RopeForm::SplitLadder => elemwise::rope::RopeForm::SplitLadder,
-                    },
-                    *rotary_dim,
-                    *head_dim,
-                    &mut self.tensor(*x_out),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    elemwise::rope::rope_axes(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*positions),
+                        *dims,
+                        *thetas,
+                        match form {
+                            RopeForm::Interleaved => elemwise::rope::RopeForm::Interleaved,
+                            RopeForm::Neox => elemwise::rope::RopeForm::Neox,
+                            RopeForm::Split => elemwise::rope::RopeForm::Split,
+                            RopeForm::SplitLadder => elemwise::rope::RopeForm::SplitLadder,
+                        },
+                        *rotary_dim,
+                        *head_dim,
+                        &mut self.tensor(*x_out),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "elemwise.rope_axes",
+                    })
+                }
             }
         }
     }

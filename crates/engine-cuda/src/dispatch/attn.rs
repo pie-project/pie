@@ -1,5 +1,7 @@
 use crate::kernels_cuda::attn::compressed::pool;
+#[cfg(feature = "rocm")]
 use crate::kernels_cuda::attn::dense;
+#[cfg(feature = "rocm")]
 use crate::kernels_cuda::attn::dense::voxel;
 #[cfg(not(feature = "rocm"))]
 use crate::kernels_cuda::attn::fa2;
@@ -7,11 +9,13 @@ use crate::kernels_cuda::attn::fa2;
 use crate::kernels_cuda::attn::paged;
 use crate::kernels_cuda::attn::{self, index, mla, plan, selected};
 use poem_exec::{DispatchAttn, KernelError};
+#[cfg(feature = "device")]
 use poem_ir::VoxelSegment;
 use poem_ir::{Attn, IndexScore, Operation, StructKind};
 
 use crate::run::{Run, StructSlot};
 
+#[cfg(feature = "rocm")]
 fn segment(segment: VoxelSegment) -> voxel::Segment {
     match segment {
         VoxelSegment::Clip => voxel::Segment::Lane,
@@ -161,17 +165,25 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                voxel::attention(
-                    self.ctx(),
-                    self.tensor(*q),
-                    self.tensor(*k),
-                    self.tensor(*v),
-                    self.tensor(*grid),
-                    segment(*how),
-                    *sm_scale,
-                    &mut self.tensor(*o),
-                    self.grid_base(*grid, *q),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    voxel::attention(
+                        self.ctx(),
+                        self.tensor(*q),
+                        self.tensor(*k),
+                        self.tensor(*v),
+                        self.tensor(*grid),
+                        segment(*how),
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                        self.grid_base(*grid, *q),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let _ = (q, k, v, grid, how, sm_scale, o);
+                    Err(crate::kernels_cuda::Error::Unsupported { op: "attn.voxel" })
+                }
             }
             Attn::Plan {
                 kv_indptr,
@@ -697,16 +709,24 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                dense::bidirectional(
-                    self.ctx(),
-                    self.tensor(*q),
-                    self.tensor(*k),
-                    self.tensor(*v),
-                    self.tensor(*segments),
-                    *head_dim,
-                    *sm_scale,
-                    &mut self.tensor(*o),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    dense::bidirectional(
+                        self.ctx(),
+                        self.tensor(*q),
+                        self.tensor(*k),
+                        self.tensor(*v),
+                        self.tensor(*segments),
+                        *head_dim,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let _ = (q, k, v, segments, head_dim, sm_scale, o);
+                    Err(crate::kernels_cuda::Error::Unsupported { op: "attn.dense" })
+                }
             }
             Attn::Paged {
                 q,
@@ -1128,22 +1148,32 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                match k_pe {
-                    Some(k_pe) => mla::kv_append(
-                        self.ctx(),
-                        self.ragged(*kv_c),
-                        self.tensor(*k_pe),
-                        &self.pool(*cache),
-                        self.tensor(*write_page),
-                        self.tensor(*write_offset),
-                    ),
-                    None => index::kv_append(
-                        self.ctx(),
-                        self.ragged(*kv_c),
-                        &self.pool(*cache),
-                        self.tensor(*write_page),
-                        self.tensor(*write_offset),
-                    ),
+                #[cfg(feature = "rocm")]
+                {
+                    match k_pe {
+                        Some(k_pe) => mla::kv_append(
+                            self.ctx(),
+                            self.ragged(*kv_c),
+                            self.tensor(*k_pe),
+                            &self.pool(*cache),
+                            self.tensor(*write_page),
+                            self.tensor(*write_offset),
+                        ),
+                        None => index::kv_append(
+                            self.ctx(),
+                            self.ragged(*kv_c),
+                            &self.pool(*cache),
+                            self.tensor(*write_page),
+                            self.tensor(*write_offset),
+                        ),
+                    }
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let _ = (kv_c, k_pe, cache, write_page, write_offset);
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "attn.mla_kv_append",
+                    })
                 }
             }
             Attn::MlaPaged {
@@ -1320,6 +1350,7 @@ impl Run<'_> {
                             ],
                             crate::plugins::PrimitiveMeta {
                                 state_cache: Some(*state),
+                                ragged_indptr_ptr: pos_rag.indptr.ptr,
                                 ..Default::default()
                             },
                         )?
@@ -1327,13 +1358,23 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                crate::kernels_cuda::attn::kv_window::floor(
-                    self.ctx(),
-                    self.ragged_lanes(*positions),
-                    &self.recurrent_absolute(*state),
-                    *mark,
-                    &mut self.tensor(*floor),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    crate::kernels_cuda::attn::kv_window::floor(
+                        self.ctx(),
+                        self.ragged_lanes(*positions),
+                        &self.recurrent_absolute(*state),
+                        *mark,
+                        &mut self.tensor(*floor),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let _ = (positions, state, mark, floor);
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "attn.replay_floor",
+                    })
+                }
             }
             Attn::KvEnds {
                 request_of_token,
@@ -1342,41 +1383,50 @@ impl Run<'_> {
             } => {
                 // Each row's request against the whole fire's tables, as
                 // the window that reads these ends does.
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables))]
                 let pool =
                     self.pool_whole(*cache)
                         .ok_or_else(|| crate::kernels_cuda::Error::Backend {
                             op: "attn.kv_ends",
                             detail: "a cache over gathered seats".to_string(),
                         })?;
+                let req_t = self.tensor(*request_of_token);
+                let ends_t = self.tensor(*ends);
+                let rows = ends_t.rows.min(req_t.rows);
+                if rows == 0 {
+                    return Ok(());
+                }
                 #[cfg(feature = "device")]
                 {
-                    let req_t = self.tensor(*request_of_token);
-                    let ends_t = self.tensor(*ends);
-                    let rows = ends_t.rows.min(req_t.rows);
-                    if rows > 0
-                        && self.try_attn_primitive(
-                            "attn.kv_ends",
-                            vec![Some(*request_of_token), Some(*cache)],
-                            vec![Some(*ends)],
-                            vec![poem_ir::BoundAttr::U32(rows)],
-                            crate::plugins::PrimitiveMeta {
-                                kv_cache: Some(*cache),
-                                kv_pool_mode: crate::plugins::KvPoolMode::Whole,
-                                unwindowed: true,
-                                live_rows: rows,
-                                ..Default::default()
-                            },
-                        )?
-                    {
+                    if self.try_attn_primitive(
+                        "attn.kv_ends",
+                        vec![Some(*request_of_token), Some(*cache)],
+                        vec![Some(*ends)],
+                        vec![poem_ir::BoundAttr::U32(rows)],
+                        crate::plugins::PrimitiveMeta {
+                            kv_cache: Some(*cache),
+                            kv_pool_mode: crate::plugins::KvPoolMode::Whole,
+                            unwindowed: true,
+                            live_rows: rows,
+                            ..Default::default()
+                        },
+                    )? {
                         return Ok(());
                     }
                 }
-                crate::kernels_cuda::attn::kv_window::kv_ends(
-                    self.ctx(),
-                    self.tensor(*request_of_token),
-                    &pool,
-                    &mut self.tensor(*ends),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    crate::kernels_cuda::attn::kv_window::kv_ends(
+                        self.ctx(),
+                        req_t,
+                        &pool,
+                        &mut self.tensor(*ends),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported { op: "attn.kv_ends" })
+                }
             }
             Attn::WindowSink {
                 q,
@@ -1911,19 +1961,40 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                pool::attention_lse(
-                    self.ctx(),
-                    self.tensor(*q),
-                    self.tensor(*positions),
-                    self.tensor(*request_of_token),
-                    &self.pool(*entries),
-                    *ratio,
-                    *heads,
-                    *head_dim,
-                    *sm_scale,
-                    &mut self.tensor(*o),
-                    &mut self.tensor(*lse),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    pool::attention_lse(
+                        self.ctx(),
+                        self.tensor(*q),
+                        self.tensor(*positions),
+                        self.tensor(*request_of_token),
+                        &self.pool(*entries),
+                        *ratio,
+                        *heads,
+                        *head_dim,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                        &mut self.tensor(*lse),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let _ = (
+                        q,
+                        positions,
+                        request_of_token,
+                        entries,
+                        ratio,
+                        heads,
+                        head_dim,
+                        sm_scale,
+                        o,
+                        lse,
+                    );
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "attn.pool_lse",
+                    })
+                }
             }
             Attn::PoolLse {
                 q,
@@ -1972,21 +2043,44 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                pool::attention_lse_selected(
-                    self.ctx(),
-                    self.tensor(*q),
-                    self.tensor(*positions),
-                    self.tensor(*request_of_token),
-                    self.tensor(*selection),
-                    &self.pool(*entries),
-                    *ratio,
-                    *top_k,
-                    *heads,
-                    *head_dim,
-                    *sm_scale,
-                    &mut self.tensor(*o),
-                    &mut self.tensor(*lse),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    pool::attention_lse_selected(
+                        self.ctx(),
+                        self.tensor(*q),
+                        self.tensor(*positions),
+                        self.tensor(*request_of_token),
+                        self.tensor(*selection),
+                        &self.pool(*entries),
+                        *ratio,
+                        *top_k,
+                        *heads,
+                        *head_dim,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                        &mut self.tensor(*lse),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let _ = (
+                        q,
+                        positions,
+                        request_of_token,
+                        selection,
+                        entries,
+                        ratio,
+                        top_k,
+                        heads,
+                        head_dim,
+                        sm_scale,
+                        o,
+                        lse,
+                    );
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "attn.pool_lse",
+                    })
+                }
             }
             Attn::Ragged {
                 q,

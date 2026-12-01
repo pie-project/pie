@@ -7,11 +7,10 @@
 use crate::kernels_cuda::error::Error;
 
 use super::rms;
-use crate::kernels_cuda::attn::kv::{lanes_of, page_elems};
 use crate::kernels_cuda::jit::{
     Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, flat_wide, kernel, refuse, stated,
 };
-use crate::kernels_cuda::tensor::{KvPool, Tensor};
+use crate::kernels_cuda::tensor::Tensor;
 
 const PREP: &str = "attn/mla/prep.cu";
 
@@ -117,92 +116,6 @@ pub fn split_q_b(
             heads.arg(),
             nope.arg(),
             rope.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-/// The latent rows `ckv` and their rotated dims `kpe` (64 a row) landed in
-/// `pool` as standard fp8 rows (`attn/mla.cuh`'s `mla_kv_append_fp8`).
-pub(crate) fn write_mla_fp8_rows(
-    ctx: &Ctx,
-    op: &'static str,
-    ckv: Tensor,
-    kpe: Tensor,
-    indptr: Tensor,
-    pool: &KvPool,
-) -> Result<(), Error> {
-    let rope = pool.keys.width.saturating_sub(512);
-    if ckv.width != 512 || (rope > 0 && (kpe.width != rope || kpe.rows != ckv.rows)) {
-        return Err(refuse(
-            op,
-            format!(
-                "fp8 latent rows hold 512 latent and {rope} rotated dims a position, and this \
-                 append brings {} x {} and {} x {}",
-                ckv.rows, ckv.width, kpe.rows, kpe.width
-            ),
-        ));
-    }
-    let num_requests = lanes_of(op, indptr)?;
-    ctx.fire(
-        op,
-        Fire::at(kernel(PREP, "::pie::attn::mla::mla_kv_append_fp8"))
-            .apply(Launch::per_row(ckv.rows, 160)),
-        &[
-            ckv.arg(),
-            kpe.arg(),
-            pool.keys.arg(),
-            indptr.arg(),
-            pool.page_indices.arg(),
-            pool.page_indptr.arg(),
-            pool.last_page_lens.arg(),
-            pool.row_valid.arg(),
-            num_requests.arg(),
-            pool.page_size.arg(),
-            i32::try_from(rope).unwrap_or(0).arg(),
-            page_elems(op, pool, 0)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_mla_to_pages(
-    ctx: &Ctx,
-    op: &'static str,
-    ckv: Tensor,
-    kpe: ArgValue,
-    kpe_pages: ArgValue,
-    indptr: Tensor,
-    pool: &KvPool,
-    kv_lora_rank: i32,
-    rope_dim: i32,
-) -> Result<(), Error> {
-    const MLA_WRITE_BLOCK: u32 = 256;
-
-    let num_requests = lanes_of(op, indptr)?;
-    ctx.fire(
-        op,
-        Fire::at(kernel(PREP, "::pie::attn::mla::mla_kv_append"))
-            .apply(Launch::per_row(ckv.rows, MLA_WRITE_BLOCK)),
-        &[
-            ckv.arg(),
-            kpe,
-            pool.keys.arg(),
-            kpe_pages,
-            indptr.arg(),
-            pool.page_indices.arg(),
-            pool.page_indptr.arg(),
-            pool.last_page_lens.arg(),
-            pool.row_valid.arg(),
-            num_requests.arg(),
-            pool.page_size.arg(),
-            kv_lora_rank.arg(),
-            rope_dim.arg(),
-            page_elems(op, pool, 0)?.arg(),
-            page_elems(op, pool, 1)?.arg(),
             ctx.stage(),
         ],
     )

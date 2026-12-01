@@ -411,14 +411,29 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     }
     profile.synth_regions = false;
     let specs = catalog.specs;
+    let mut pack_specs = specs.clone();
+    // Always keep built-in Tier-1 primitive `.poem` specs (non-`fused.*`)
+    // loaded in `LoadedPacks` — even under `--no-kernels`, `fuse_chains=off`,
+    // or stripped chip profiles — so direct primitive dispatch runs without
+    // legacy CUDA Rust fallback launchers while `specs` / `Binding::Pack`
+    // covers remain governed strictly by `catalog`.
+    for builtin in crate::specs() {
+        if !builtin.symbol.starts_with("fused.")
+            && matches!(builtin.impl_, poem_ir::KernelImpl::PoemConfigure(_))
+            && !pack_specs.iter().any(|s| s.symbol == builtin.symbol)
+        {
+            pack_specs.push(builtin.clone());
+        }
+    }
     let rates = chip.rates();
-    let packs = crate::plugins::LoadedPacks::load_with_rates(
+    let packs = crate::plugins::LoadedPacks::load_with_rates_and_overlays(
         &device,
         &boot.trace,
         &catalog.patterns,
-        &specs,
+        &pack_specs,
         rates.launch_ns.and_then(|ns| u32::try_from(ns).ok()),
         rates.cached_gbps,
+        !no_kernels,
     )?;
     // Zero-Cliff Weight Materialization Gate & O(1) CoverHint verification (Poem v3.5 §5.2).
     let zc = poem_compiler::zero_cliff::enforce_zero_cliff(

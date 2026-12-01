@@ -426,12 +426,9 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                linear::moe::sum_add(
-                    self.ctx(),
-                    self.tensor(*routed),
-                    self.tensor(*shared),
-                    &mut self.tensor(*y),
-                )
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.moe_combine",
+                })
             }
             Linear::MoeRoute {
                 logits,
@@ -460,14 +457,9 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                linear::moe::topk_softmax(
-                    self.ctx(),
-                    self.tensor(*logits),
-                    *experts,
-                    *top_k,
-                    &mut self.tensor(*routes),
-                    &mut self.tensor(*weights),
-                )
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.moe_route",
+                })
             }
             Linear::MoeRoute {
                 logits,
@@ -496,15 +488,9 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                linear::moe::topk_softmax_scaled(
-                    self.ctx(),
-                    self.tensor(*logits),
-                    self.tensor(*scale),
-                    *experts,
-                    *top_k,
-                    &mut self.tensor(*routes),
-                    &mut self.tensor(*weights),
-                )
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.moe_route",
+                })
             }
             Linear::MoeRoute {
                 logits,
@@ -539,17 +525,9 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                linear::moe::topk_sigmoid(
-                    self.ctx(),
-                    self.tensor(*logits),
-                    bias.map(|bias| self.tensor(bias)),
-                    *experts,
-                    *top_k,
-                    *renormalize,
-                    *scaling,
-                    &mut self.tensor(*routes),
-                    &mut self.tensor(*weights),
-                )
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.moe_route",
+                })
             }
             Linear::MoeRoute {
                 logits,
@@ -579,18 +557,9 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                linear::moe::topk_sigmoid_sink(
-                    self.ctx(),
-                    self.tensor(*logits),
-                    bias.map(|bias| self.tensor(bias)),
-                    scale.map(|scale| self.tensor(scale)),
-                    *experts,
-                    *top_k,
-                    *sink,
-                    *scaling,
-                    &mut self.tensor(*routes),
-                    &mut self.tensor(*weights),
-                )
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.moe_route",
+                })
             }
             Linear::RelBias {
                 x,
@@ -615,15 +584,9 @@ impl Run<'_> {
                 {
                     return Ok(());
                 }
-                crate::kernels_cuda::elemwise::posenc::rel_bias(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*w),
-                    *heads,
-                    *d_rel,
-                    *extent,
-                    &mut self.tensor(*y),
-                )
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.rel_bias",
+                })
             }
             Linear::BatchedMatmul {
                 act,
@@ -690,17 +653,9 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                linear::moe::topk_sqrt_softplus(
-                    self.ctx(),
-                    self.tensor(*logits),
-                    self.tensor(*bias),
-                    *experts,
-                    *top_k,
-                    false,
-                    1.0,
-                    &mut self.tensor(*routes),
-                    &mut self.tensor(*weights),
-                )
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.moe_route",
+                })
             }
             Linear::MoeRoute {
                 logits,
@@ -735,17 +690,9 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                linear::moe::topk_sqrt_softplus(
-                    self.ctx(),
-                    self.tensor(*logits),
-                    self.tensor(*bias),
-                    *experts,
-                    *top_k,
-                    *renormalize,
-                    *scaling,
-                    &mut self.tensor(*routes),
-                    &mut self.tensor(*weights),
-                )
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.moe_route",
+                })
             }
             Linear::MoeRoute {
                 ids: Some(ids),
@@ -781,18 +728,9 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                linear::moe::hash_route(
-                    self.ctx(),
-                    self.tensor(*ids),
-                    self.tensor(*tid2eid),
-                    self.tensor(*logits),
-                    *vocab,
-                    *top_k,
-                    *renormalize,
-                    *scaling,
-                    &mut self.tensor(*routes),
-                    &mut self.tensor(*weights),
-                )
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.moe_route",
+                })
             }
             // The forms no builder makes.
             Linear::MoeRoute { .. } => {
@@ -808,7 +746,9 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                linear::moe::group_routes(self.ctx(), *groups, &mut self.tensor(*routes))
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.group_routes",
+                })
             }
             Linear::MatmulGrouped {
                 x,
@@ -1267,12 +1207,9 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                linear::moe::weighted_sum(
-                    self.ctx(),
-                    routed_t,
-                    self.tensor(*weights),
-                    &mut self.tensor(*y),
-                )
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "linear.moe_combine",
+                })
             }
             // The forms no builder makes.
             Linear::MoeCombine { .. } => {

@@ -11,6 +11,7 @@ impl DispatchConv for Run<'_> {
     }
 }
 
+#[cfg(feature = "rocm")]
 fn rule(rule: GridRule) -> crate::kernels_cuda::elemwise::posenc::GridRule {
     match rule {
         GridRule::Conv {
@@ -116,12 +117,19 @@ impl Run<'_> {
                         }
                     }
                 }
-                crate::kernels_cuda::elemwise::posenc::derive_grid(
-                    self.ctx(),
-                    self.tensor(*grid),
-                    rule(*how),
-                    &mut self.tensor(*y),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    crate::kernels_cuda::elemwise::posenc::derive_grid(
+                        self.ctx(),
+                        self.tensor(*grid),
+                        rule(*how),
+                        &mut self.tensor(*y),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported { op: "conv.grid" })
+                }
             }
             Conv::Conv3d {
                 x,
@@ -340,18 +348,27 @@ impl Run<'_> {
                         }
                     }
                 }
-                crate::kernels_cuda::elemwise::norm::group_norm(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*grid),
-                    *groups,
-                    self.tensor(*weight),
-                    self.tensor(*bias),
-                    *eps,
-                    *silu,
-                    &mut self.tensor(*y),
-                    base,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    crate::kernels_cuda::elemwise::norm::group_norm(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*grid),
+                        *groups,
+                        self.tensor(*weight),
+                        self.tensor(*bias),
+                        *eps,
+                        *silu,
+                        &mut self.tensor(*y),
+                        base,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "conv.group_norm",
+                    })
+                }
             }
             Conv::Upsample {
                 x,
@@ -397,16 +414,25 @@ impl Run<'_> {
                         }
                     }
                 }
-                conv::upsample_nearest(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*grid),
-                    *factor,
-                    *keep_first_frame,
-                    &mut self.tensor(*y),
-                    self.tensor(*y_grid),
-                    bases,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    conv::upsample_nearest(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*grid),
+                        *factor,
+                        *keep_first_frame,
+                        &mut self.tensor(*y),
+                        self.tensor(*y_grid),
+                        bases,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "conv.upsample",
+                    })
+                }
             }
             Conv::PixelShuffle {
                 x,
@@ -452,16 +478,25 @@ impl Run<'_> {
                         }
                     }
                 }
-                conv::pixel_shuffle(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*grid),
-                    *r,
-                    *trim_t,
-                    &mut self.tensor(*y),
-                    self.tensor(*y_grid),
-                    bases,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    conv::pixel_shuffle(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*grid),
+                        *r,
+                        *trim_t,
+                        &mut self.tensor(*y),
+                        self.tensor(*y_grid),
+                        bases,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "conv.pixel_shuffle",
+                    })
+                }
             }
             Conv::PixelUnshuffle {
                 x,
@@ -505,15 +540,24 @@ impl Run<'_> {
                         }
                     }
                 }
-                conv::pixel_unshuffle(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*grid),
-                    *r,
-                    &mut self.tensor(*y),
-                    self.tensor(*y_grid),
-                    bases,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    conv::pixel_unshuffle(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*grid),
+                        *r,
+                        &mut self.tensor(*y),
+                        self.tensor(*y_grid),
+                        bases,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "conv.pixel_unshuffle",
+                    })
+                }
             }
             Conv::AvgDown {
                 x,
@@ -559,16 +603,25 @@ impl Run<'_> {
                         }
                     }
                 }
-                conv::avg_down(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*grid),
-                    *factor,
-                    *group,
-                    &mut self.tensor(*y),
-                    self.tensor(*y_grid),
-                    bases,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    conv::avg_down(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*grid),
+                        *factor,
+                        *group,
+                        &mut self.tensor(*y),
+                        self.tensor(*y_grid),
+                        bases,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "conv.avg_down",
+                    })
+                }
             }
             Conv::CacheStore {
                 x,
@@ -685,15 +738,24 @@ impl Run<'_> {
                         }
                     }
                 }
-                conv::patchify(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*grid),
-                    *p,
-                    &mut self.tensor(*y),
-                    self.tensor(*tgrid),
-                    bases,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    conv::patchify(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*grid),
+                        *p,
+                        &mut self.tensor(*y),
+                        self.tensor(*tgrid),
+                        bases,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "conv.patchify",
+                    })
+                }
             }
             Conv::Unpatchify {
                 x,
@@ -737,15 +799,24 @@ impl Run<'_> {
                         }
                     }
                 }
-                conv::unpatchify(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*tgrid),
-                    *p,
-                    &mut self.tensor(*y),
-                    self.tensor(*grid),
-                    bases,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    conv::unpatchify(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*tgrid),
+                        *p,
+                        &mut self.tensor(*y),
+                        self.tensor(*grid),
+                        bases,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "conv.unpatchify",
+                    })
+                }
             }
             Conv::Cells {
                 tgrid,
@@ -783,14 +854,21 @@ impl Run<'_> {
                         }
                     }
                 }
-                crate::kernels_cuda::elemwise::posenc::cells(
-                    self.ctx(),
-                    self.tensor(*tgrid),
-                    self.tensor(*positions),
-                    *axis,
-                    &mut self.tensor(*y),
-                    base,
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    crate::kernels_cuda::elemwise::posenc::cells(
+                        self.ctx(),
+                        self.tensor(*tgrid),
+                        self.tensor(*positions),
+                        *axis,
+                        &mut self.tensor(*y),
+                        base,
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported { op: "conv.cells" })
+                }
             }
         }
     }

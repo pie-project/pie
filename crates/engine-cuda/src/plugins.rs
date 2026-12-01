@@ -164,6 +164,7 @@ pub(crate) struct PrimitiveMeta {
     pub(crate) kv_pool_mode: KvPoolMode,
     pub(crate) state_cache: Option<poem_ir::ValueId>,
     pub(crate) ragged_slot: Option<poem_ir::ValueId>,
+    pub(crate) ragged_indptr_ptr: u64,
     pub(crate) expert_bank: Option<poem_ir::ValueId>,
     pub(crate) mask_bits_ptr: u64,
     pub(crate) grid_bases: [u32; 2],
@@ -358,6 +359,8 @@ pub struct LoadedPacks {
     step_plans: HashMap<String, StepPlanSlab>,
     /// Per-cover plan state returned by Layer-2 `plan()`, keyed by `CoverId.0`.
     plan_states: HashMap<u32, PlanState>,
+    #[cfg(feature = "device")]
+    allow_overlays: bool,
     device: DeviceMeta,
 }
 
@@ -407,6 +410,8 @@ impl Default for LoadedPacks {
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
             plan_states: HashMap::new(),
+            #[cfg(feature = "device")]
+            allow_overlays: true,
             device: DeviceMeta::default(),
         }
     }
@@ -444,6 +449,29 @@ impl LoadedPacks {
         launch_ns: Option<u32>,
         cached_gbps: Option<f64>,
     ) -> Result<Self> {
+        Self::load_with_rates_and_overlays(
+            device,
+            trace,
+            patterns,
+            specs,
+            launch_ns,
+            cached_gbps,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_with_rates_and_overlays(
+        device: &Context,
+        trace: &Trace,
+        patterns: &[PatternSpec],
+        specs: &[KernelSpec],
+        launch_ns: Option<u32>,
+        cached_gbps: Option<f64>,
+        allow_overlays: bool,
+    ) -> Result<Self> {
+        #[cfg(not(feature = "device"))]
+        let _ = allow_overlays;
         let (cc_major, cc_minor) = device.capability();
         let dev_props = device.device();
         let sm_major = u32::try_from(cc_major).unwrap_or(0);
@@ -497,6 +525,8 @@ impl LoadedPacks {
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
             plan_states: HashMap::new(),
+            #[cfg(feature = "device")]
+            allow_overlays,
             device: meta,
         };
         for p in patterns {
@@ -1854,7 +1884,7 @@ impl LoadedPacks {
         }
         let mut entry_names: Vec<String> = merged.keys().cloned().collect();
         entry_names.sort();
-        let source_text = resolve_cuda_source_text(rel_path)?;
+        let source_text = resolve_cuda_source_text(rel_path, self.allow_overlays)?;
         #[cfg(not(feature = "rocm"))]
         let (code_bytes, lowered_names): (Vec<u8>, HashMap<String, String>) = {
             let wanted_refs: Vec<&str> = entry_names.iter().map(String::as_str).collect();
@@ -1959,7 +1989,7 @@ impl LoadedPacks {
     ) -> Result<()> {
         use crate::device::dr;
         let mod_key = poem_module_key(rel_path, arch_accelerated);
-        let source_text = resolve_cuda_source_text(rel_path)?;
+        let source_text = resolve_cuda_source_text(rel_path, self.allow_overlays)?;
         let entry_names = [entry.to_owned()];
         #[cfg(not(feature = "rocm"))]
         let (code_bytes, lowered_names): (Vec<u8>, HashMap<String, String>) = {
@@ -4519,8 +4549,10 @@ fn poem_module_key(rel_path: &str, arch_accelerated: bool) -> String {
 }
 
 #[cfg(feature = "device")]
-fn resolve_cuda_source_text(rel_path: &str) -> Result<String> {
-    if let Some(overlay_src) = poem_compiler::kernels::read_user_kernel_source(rel_path) {
+fn resolve_cuda_source_text(rel_path: &str, allow_overlays: bool) -> Result<String> {
+    if allow_overlays
+        && let Some(overlay_src) = poem_compiler::kernels::read_user_kernel_source(rel_path)
+    {
         return Ok(overlay_src);
     }
     if let Some(embedded) = poem_compiler::kernels::builtin_kernel_source(rel_path) {
@@ -5100,9 +5132,13 @@ fn eval_launch_arg(
             Ok(PatchParam::Fixed8(0u64.to_le_bytes()))
         }
         LaunchArg::RaggedIndptr { slot } => {
-            let ptr = find_in_slot(call, slots, slot)
-                .or(meta.ragged_slot)
-                .map_or_else(|| run.qo_indptr().ptr, |vid| run.ragged_q(vid).indptr.ptr);
+            let ptr = if meta.ragged_indptr_ptr != 0 {
+                meta.ragged_indptr_ptr
+            } else {
+                find_in_slot(call, slots, slot)
+                    .or(meta.ragged_slot)
+                    .map_or_else(|| run.qo_indptr().ptr, |vid| run.ragged_q(vid).indptr.ptr)
+            };
             pack.push_u64(ptr);
             Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
         }

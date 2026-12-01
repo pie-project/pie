@@ -2241,25 +2241,55 @@ impl<'c> Run<'c> {
             Some(Def::Op(_) | Def::Merge(_)) => {
                 self.arena.slots.get(at).copied().flatten().is_some()
             }
-            Some(Def::Weight(w)) => matches!(
+            Some(Def::Weight(w) | Def::Bank(w)) => matches!(
                 self.weights.0.get(*w as usize).copied().flatten(),
                 Some(WeightRow::Dense(_) | WeightRow::Ordered(_))
             ),
             Some(Def::Input(input)) => match input {
-                poem_ir::RuntimeInput::Tokens | poem_ir::RuntimeInput::Positions => true,
-                poem_ir::RuntimeInput::Guest {
+                RuntimeInput::Tokens | RuntimeInput::ReadoutRows | RuntimeInput::Positions => true,
+                RuntimeInput::Mask => self.fire.geometry.first().and_then(|s| s.mask).is_some(),
+                RuntimeInput::AdapterRoutes => self.fire.adapter_routes.is_some(),
+                RuntimeInput::Patches => self.fire.patches.is_some(),
+                RuntimeInput::PatchSegments => self.fire.patch_segments.is_some(),
+                RuntimeInput::PatchRoutes => self.fire.patch_routes.is_some(),
+                RuntimeInput::ImageGrids => self.fire.patch_grids.is_some(),
+                RuntimeInput::PatchPositions => self.fire.patch_positions.is_some(),
+                RuntimeInput::MropePositions => self.fire.mrope_positions.is_some(),
+                RuntimeInput::Grid => self.fire.grid.is_some(),
+                RuntimeInput::TokenGrid { .. } => self.fire.token_grid.is_some(),
+                RuntimeInput::Guest {
                     axis: poem_ir::InputAxis::Voxel,
                     ..
                 } => self.fire.voxels.is_some(),
-                poem_ir::RuntimeInput::Guest { id, .. } => {
-                    self.fire.inputs.iter().any(|b| b.id == *id)
+                RuntimeInput::RowPermutation { select } => {
+                    self.fire.packings.iter().any(|(have, _)| *have == *select)
                 }
-                poem_ir::RuntimeInput::Geometry { kind } => match kind {
-                    poem_ir::GeomKind::RequestOfToken => true,
-                    poem_ir::GeomKind::GroupOfLane => self.fire.group_of_lane.is_some(),
-                    _ => false,
+                RuntimeInput::Guest { id, .. } => self.fire.inputs.iter().any(|b| b.id == *id),
+                RuntimeInput::Geometry { kind } => match kind {
+                    GeomKind::RequestOfToken => true,
+                    GeomKind::GroupOfLane => self.fire.group_of_lane.is_some(),
+                    GeomKind::GroupIndptr { select } | GeomKind::LaneIndptr { select } => {
+                        self.fire.packings.iter().any(|(have, _)| *have == *select)
+                    }
+                    _ => self
+                        .fire
+                        .geometry
+                        .get(self.table_of(*kind))
+                        .is_some_and(|seat| match kind {
+                            GeomKind::Indptr => seat.indptr.is_some(),
+                            GeomKind::Indices => seat.indices.is_some(),
+                            GeomKind::SeqLens => seat.seq_lens.is_some(),
+                            GeomKind::LastPageLen => seat.last_page_len.is_some(),
+                            GeomKind::KvLen => seat.kv_len.is_some(),
+                            GeomKind::RowValid => seat.row_valid.is_some(),
+                            GeomKind::WritePage { .. } => seat.write_page.is_some(),
+                            GeomKind::WriteOffset { .. } => seat.write_offset.is_some(),
+                            GeomKind::RequestOfToken
+                            | GeomKind::GroupOfLane
+                            | GeomKind::GroupIndptr { .. }
+                            | GeomKind::LaneIndptr { .. } => true,
+                        }),
                 },
-                _ => false,
             },
             _ => false,
         }

@@ -390,50 +390,6 @@ unsafe fn absorb(
     }
 }
 
-pub fn kv_append(
-    ctx: &Ctx,
-    kv_c: RaggedTensor,
-    k_pe: Tensor,
-    pool: &KvPool,
-    write_page: Tensor,
-    write_offset: Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "attn.mla_kv_append";
-    let _ = (write_page, write_offset);
-    dtype_dispatch!(OP, kv_c.data.dtype, { Bf16 => () });
-    #[cfg(feature = "cuda")]
-    if sparse::fp8_rows(pool) {
-        return prep::write_mla_fp8_rows(ctx, OP, kv_c.data, k_pe, kv_c.indptr, pool);
-    }
-    // The latent rows land and are read as bf16 (or as standard fp8 rows,
-    // above): a pool laid out at another width would take them past its end.
-    if pool.values.dtype != Dtype::Bf16 {
-        return Err(refuse(
-            OP,
-            format!(
-                "the latent pool holds {:?} rows, and MLA appends and reads bf16 ones; \
-                 serve this deployment with bf16 kv",
-                pool.values.dtype
-            ),
-        ));
-    }
-    debug_assert_eq!(
-        k_pe.rows, kv_c.data.rows,
-        "the rope plane is appended beside the latent plane, one row each"
-    );
-    prep::write_mla_to_pages(
-        ctx,
-        OP,
-        kv_c.data,
-        k_pe.arg(),
-        pool.values.arg(),
-        kv_c.indptr,
-        pool,
-        stated(OP, kv_c.data.width)?,
-        stated(OP, k_pe.width)?,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn dispatch_dense(
     ctx: &Ctx,

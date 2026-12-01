@@ -166,11 +166,20 @@ impl Shell {
         //    Graph bodies and swap every field while retaining the previous
         //    state so any re-arm failure rolls back cleanly to 100% pre-reload.
         let (launch_ns, cached_gbps) = self.packs.device_rates();
+        let mut pack_specs = proposed_specs.clone();
+        for builtin in crate::specs() {
+            if !builtin.symbol.starts_with("fused.")
+                && matches!(builtin.impl_, poem_ir::KernelImpl::PoemConfigure(_))
+                && !pack_specs.iter().any(|s| s.symbol == builtin.symbol)
+            {
+                pack_specs.push(builtin.clone());
+            }
+        }
         let next_packs = crate::plugins::LoadedPacks::load_with_rates(
             &self.device,
             &proposed_trace,
             poem_compiler::kernels::builtin_patterns(),
-            &proposed_specs,
+            &pack_specs,
             launch_ns,
             cached_gbps,
         )?;

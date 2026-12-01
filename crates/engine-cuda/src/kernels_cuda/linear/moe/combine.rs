@@ -4,7 +4,7 @@
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
@@ -16,92 +16,6 @@ pub(super) fn elementwise_rows(op: &'static str, rows: u32, width: u32) -> Resul
         [rows, width.div_ceil(BLOCK), 1],
         [BLOCK, 1, 1],
     ))
-}
-
-pub fn weighted_sum(
-    ctx: &Ctx,
-    routed: Tensor,
-    weights: Tensor,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "linear.moe_combine";
-    let t = dtype_dispatch!(OP, routed.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    debug_assert_eq!(weights.dtype, Dtype::F32, "`{OP}` reads f32 route weights");
-    nonzero(OP, "the token rows this fold lands on", y.rows)?;
-    if !routed.rows.is_multiple_of(y.rows) {
-        return Err(refuse(
-            OP,
-            format!(
-                "the routed rectangle's {} rows do not fold into the {} token rows",
-                routed.rows, y.rows
-            ),
-        ));
-    }
-    let top_k = routed.rows / y.rows;
-    debug_assert_eq!(
-        routed.width, y.width,
-        "the routed row's width, which the fold does not change"
-    );
-    debug_assert!(
-        weights.rows == y.rows && weights.width == top_k,
-        "the weight plane is one weight per route"
-    );
-    // Eight columns a thread where the rows and both planes take whole
-    // 16-byte runs: the same sums, element for element.
-    let vec8 =
-        y.width.is_multiple_of(8) && routed.ptr.is_multiple_of(16) && y.ptr.is_multiple_of(16);
-    let (entry, threads) = if vec8 {
-        ("moe_weighted_sum_vec8", y.width / 8)
-    } else {
-        ("moe_weighted_sum", y.width)
-    };
-    ctx.fire(
-        OP,
-        Fire::at(kernel(COMBINE, &format!("::pie::linear::{entry}<{t}>")))
-            .apply(elementwise_rows(OP, y.rows, threads)?.programmatic(ctx.tuning().pdl() && vec8)),
-        &[
-            y.arg(),
-            routed.arg(),
-            weights.arg(),
-            stated(OP, top_k)?.arg(),
-            stated(OP, y.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-/// Each token's weighted routed rows summed in f32, plus its `shared` row,
-/// rounded once.
-pub fn sum_add(ctx: &Ctx, routed: Tensor, shared: Tensor, y: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "linear.moe_combine";
-    let t = dtype_dispatch!(OP, routed.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    nonzero(OP, "the token rows this fold lands on", y.rows)?;
-    if !routed.rows.is_multiple_of(y.rows)
-        || (shared.rows, shared.width) != (y.rows, y.width)
-        || routed.width != y.width
-    {
-        return Err(refuse(
-            OP,
-            format!(
-                "{} x {} routed rows and {} x {} shared ones do not fold into {} x {}",
-                routed.rows, routed.width, shared.rows, shared.width, y.rows, y.width
-            ),
-        ));
-    }
-    let top_k = routed.rows / y.rows;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(COMBINE, &format!("::pie::linear::moe_sum_add<{t}>")))
-            .apply(elementwise_rows(OP, y.rows, y.width)?),
-        &[
-            y.arg(),
-            routed.arg(),
-            shared.arg(),
-            stated(OP, top_k)?.arg(),
-            stated(OP, y.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
 }
 
 pub fn bias_sum(

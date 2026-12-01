@@ -9,7 +9,6 @@ use crate::kernels_cuda::tensor::{RaggedTensor, RecurrentPool, StateRows, Tensor
 const GDN_PREP: &str = "ssm/gdn_prep.cu";
 
 mod conv1d;
-mod dyn_conv;
 mod gdn_chunk;
 mod gdn_prep;
 mod gdn_recurrent;
@@ -22,7 +21,6 @@ pub use conv1d::{
     causal_conv1d, causal_conv1d_carried, causal_conv1d_chunked, short_conv, short_conv_chunked,
     short_conv_own, short_conv_own_chunked,
 };
-pub use dyn_conv::dyn_conv;
 
 /// The kernel of a beam group's fold by the step it folds
 /// for: launched eagerly ahead of a fire's body, so no arming fire reaches

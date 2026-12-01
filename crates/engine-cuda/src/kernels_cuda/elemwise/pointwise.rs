@@ -71,18 +71,6 @@ pub fn silu(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
     fire_unary(ctx, "elemwise.unary", "0", x, o)
 }
 
-pub fn tanh(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.unary", "1", x, o)
-}
-
-pub fn sqrt(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.unary", "2", x, o)
-}
-
-pub fn gelu_tanh(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    crate::kernels_cuda::linear::glu::gelu_tanh(ctx, x, 1, o)
-}
-
 /// GELU through erf.
 pub fn gelu(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
     fire_unary(ctx, "elemwise.unary", "3", x, o)
@@ -151,66 +139,6 @@ fn fire_unary(
         .apply(flat_wide(op, n, BLOCK)?),
         &[
             x.arg(),
-            o.arg(),
-            (n as i64).arg(),
-            stated(op, o.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn add(ctx: &Ctx, x: Tensor, y: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_binary(ctx, "elemwise.binary", "0", x, y, o)
-}
-
-pub fn mul(ctx: &Ctx, x: Tensor, y: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_binary(ctx, "elemwise.binary", "1", x, y, o)
-}
-
-pub fn div(ctx: &Ctx, x: Tensor, y: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_binary(ctx, "elemwise.binary", "2", x, y, o)
-}
-
-/// `x - y·floor(x / y)`: floored, as Python's `%`.
-pub fn modulo(ctx: &Ctx, x: Tensor, y: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_binary(ctx, "elemwise.binary", "3", x, y, o)
-}
-
-fn fire_binary(
-    ctx: &Ctx,
-    op: &'static str,
-    stamp: &str,
-    x: Tensor,
-    y: Tensor,
-    o: &mut Tensor,
-) -> Result<(), Error> {
-    let t = dtype_dispatch!(op, o.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    for (what, plane) in [("left", x), ("right", y)] {
-        if plane.dtype != o.dtype || plane.rows < o.rows || plane.width != o.width {
-            return Err(refuse(
-                op,
-                format!(
-                    "the {what} operand is {} x {} {:?} and the answer is {} x {} {:?}; \
-                     this op does not broadcast",
-                    plane.rows, plane.width, plane.dtype, o.rows, o.width, o.dtype
-                ),
-            ));
-        }
-    }
-    let n = o.elements();
-    if n == 0 {
-        return Err(refuse(op, "the element count is 0"));
-    }
-    ctx.fire(
-        op,
-        Fire::at(kernel(
-            POINTWISE,
-            &format!("::pie::elemwise::binary<{t}, {stamp}>"),
-        ))
-        .apply(flat_wide(op, n, BLOCK)?),
-        &[
-            x.arg(),
-            y.arg(),
             o.arg(),
             (n as i64).arg(),
             stated(op, o.width)?.arg(),

@@ -874,9 +874,7 @@ impl Run<'_> {
             } => {
                 {
                     let r_win = self.ragged(*x);
-                    let r_q = self.ragged_q(*x);
-                    if r_win.indptr.ptr == r_q.indptr.ptr
-                        && r_win.indptr.dtype == dtype::Dtype::I32
+                    if r_win.indptr.dtype == dtype::Dtype::I32
                         && let Some(lanes) = r_win.indptr.rows.checked_sub(1)
                         && lanes > 0
                         && self.try_ssm_primitive(
@@ -891,6 +889,7 @@ impl Run<'_> {
                             ],
                             crate::plugins::PrimitiveMeta {
                                 ragged_slot: Some(*x),
+                                ragged_indptr_ptr: r_win.indptr.ptr,
                                 ..Default::default()
                             },
                         )?
@@ -898,16 +897,23 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                crate::kernels_cuda::ssm::dyn_conv(
-                    self.ctx(),
-                    self.ragged(*x),
-                    self.tensor(*coeff),
-                    self.tensor(*base),
-                    *side,
-                    *taps,
-                    *group,
-                    &mut self.tensor(*y),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    crate::kernels_cuda::ssm::dyn_conv(
+                        self.ctx(),
+                        self.ragged(*x),
+                        self.tensor(*coeff),
+                        self.tensor(*base),
+                        *side,
+                        *taps,
+                        *group,
+                        &mut self.tensor(*y),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported { op: "ssm.dyn_conv" })
+                }
             }
         }
     }

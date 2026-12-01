@@ -47,5 +47,3 @@ const SELECT_FP8_SM120: &str = "linear/moe/select_fp8_sm120.cu";
 const BLOCK: u32 = 256;
 
 const WARP: u32 = 32;
-
-const MAX_EXPERTS: u32 = 512;

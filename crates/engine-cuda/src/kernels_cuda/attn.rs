@@ -1,5 +1,4 @@
 pub mod compressed;
-pub mod dense;
 
 pub mod fa2;
 
@@ -9,7 +8,6 @@ pub mod kv;
 pub mod kv_append;
 pub mod kv_dequant;
 pub mod kv_envelope;
-pub mod kv_window;
 
 pub mod merge;
 pub mod mla;

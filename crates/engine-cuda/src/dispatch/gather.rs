@@ -936,16 +936,28 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_cuda::gather::pixels(
-                    self.ctx(),
-                    self.tensor(*x),
-                    *patch,
-                    *mean,
-                    *std,
-                    *order == poem_ir::PixelOrder::Chw,
-                    *temporal,
-                    &mut self.tensor(*y),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    crate::kernels_cuda::gather::pixels(
+                        self.ctx(),
+                        self.tensor(*x),
+                        *patch,
+                        *mean,
+                        *std,
+                        *order == poem_ir::PixelOrder::Chw,
+                        *temporal,
+                        &mut self.tensor(*y),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    if self.tensor(*x).rows == 0 || self.tensor(*y).width == 0 {
+                        return Ok(());
+                    }
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "gather.pixels",
+                    })
+                }
             }
             Gather::GroupRows {
                 csr,
@@ -965,13 +977,22 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_cuda::elemwise::posenc::group_rows(
-                    self.ctx(),
-                    self.tensor(*csr),
-                    self.tensor(*groups),
-                    self.tensor(*lanes),
-                    &mut self.tensor(*y),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    crate::kernels_cuda::elemwise::posenc::group_rows(
+                        self.ctx(),
+                        self.tensor(*csr),
+                        self.tensor(*groups),
+                        self.tensor(*lanes),
+                        &mut self.tensor(*y),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "gather.group_rows",
+                    })
+                }
             }
             Gather::GroupFirst {
                 x,
@@ -992,14 +1013,23 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_cuda::elemwise::posenc::group_first(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*csr),
-                    self.tensor(*groups),
-                    self.tensor(*lanes),
-                    &mut self.tensor(*y),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    crate::kernels_cuda::elemwise::posenc::group_first(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*csr),
+                        self.tensor(*groups),
+                        self.tensor(*lanes),
+                        &mut self.tensor(*y),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "gather.group_first",
+                    })
+                }
             }
             Gather::ConcatCols { xs, y } => {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
@@ -1108,16 +1138,30 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                crate::kernels_cuda::gather::grid_taps(
-                    self.ctx(),
-                    self.tensor(*positions),
-                    self.tensor(*grids),
-                    self.tensor(*segments),
-                    *kind == poem_ir::TapKind::Bilinear,
-                    *side,
-                    &mut self.tensor(*ids),
-                    &mut self.tensor(*weights),
-                )
+                #[cfg(feature = "rocm")]
+                {
+                    crate::kernels_cuda::gather::grid_taps(
+                        self.ctx(),
+                        self.tensor(*positions),
+                        self.tensor(*grids),
+                        self.tensor(*segments),
+                        *kind == poem_ir::TapKind::Bilinear,
+                        *side,
+                        &mut self.tensor(*ids),
+                        &mut self.tensor(*weights),
+                    )
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    if self.tensor(*segments).rows.saturating_sub(1) == 0
+                        || self.tensor(*positions).rows == 0
+                    {
+                        return Ok(());
+                    }
+                    Err(crate::kernels_cuda::Error::Unsupported {
+                        op: "gather.grid_taps",
+                    })
+                }
             }
             Gather::ScatterLiveRows {
                 src,
