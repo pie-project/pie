@@ -170,6 +170,12 @@ pub struct LoadedPacks {
     /// of retrying or failing the model load.
     #[cfg(feature = "device")]
     failed_dynamic_entries: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// Every entry each `.poem` source unit's load-time covers ask for (by
+    /// module key, with its dynamic shared memory), gathered before they
+    /// load, so a unit compiles once with all of them rather than once more
+    /// as each cover adds one.
+    #[cfg(feature = "device")]
+    unit_entries: HashMap<String, HashMap<String, u32>>,
     /// Materialized `configure(call, dev)` plans cached by `(cover_id, bucket_rows, fan)`.
     #[cfg(feature = "device")]
     configured_plans: std::sync::Mutex<HashMap<(u32, u32, u32), Option<ConcreteLaunchPlan>>>,
@@ -230,6 +236,8 @@ impl Default for LoadedPacks {
             dynamic_modules: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "device")]
+            unit_entries: HashMap::new(),
             #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -315,6 +323,8 @@ impl LoadedPacks {
             #[cfg(feature = "device")]
             failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "device")]
+            unit_entries: HashMap::new(),
+            #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             prepared_step_keys: std::sync::Mutex::new(HashMap::new()),
@@ -388,6 +398,11 @@ impl LoadedPacks {
                 continue;
             };
             packs.prepare_impl_at_load(spec_idx, spec, &spec.impl_)?;
+        }
+
+        #[cfg(feature = "device")]
+        {
+            packs.unit_entries = packs.poem_unit_entries(trace, specs);
         }
 
         // Phase-1 `plan()` + Capture-Policing Gate for Layer-2 `.so` plugins,
@@ -1352,6 +1367,50 @@ impl LoadedPacks {
         }
     }
 
+    /// The entries the load below asks each `.poem` source unit for: every
+    /// cover's configure probes (the rungs [`Self::preload_poem_configure_cover`]
+    /// walks), by module key, each with the most dynamic shared memory asked.
+    #[cfg(feature = "device")]
+    fn poem_unit_entries(&self, trace: &Trace, specs: &[KernelSpec]) -> HashMap<String, HashMap<String, u32>> {
+        let dev_snap = dev_snapshot(&self.device);
+        let mut units: HashMap<String, HashMap<String, u32>> = HashMap::new();
+        for cover in &trace.covers {
+            for cand in &cover.candidates {
+                let (Binding::Pack(bid), Some(call)) = (cand.binding, cand.call.as_ref()) else {
+                    continue;
+                };
+                let Some(KernelImpl::PoemConfigure(cfg)) = specs.get(bid.0 as usize).map(|s| &s.impl_) else {
+                    continue;
+                };
+                let slots = self.slots.get(&call.symbol).cloned();
+                for &probe_rows in &[1u32, 16, 64, 256, 1024] {
+                    let call_snap = build_call_snapshot_from_trace(trace, call, slots.as_ref(), probe_rows);
+                    let Ok(Some(plan)) = poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
+                    else {
+                        continue;
+                    };
+                    let prep = plan.step_prepare.as_ref().map(|p| &p.pass);
+                    let launches = plan.passes.iter().filter_map(|op| match op {
+                        PassOp::Launch(pass) => Some(pass),
+                        _ => None,
+                    });
+                    for pass in prep.into_iter().chain(launches) {
+                        let slot = units
+                            .entry(poem_module_key(
+                                &join_kernel_source(&cfg.base_dir, &pass.source),
+                                pass.arch_accelerated,
+                            ))
+                            .or_default()
+                            .entry(pass.entry.clone())
+                            .or_insert(0);
+                        *slot = (*slot).max(pass.max_dynamic_smem.max(pass.shared_mem_bytes));
+                    }
+                }
+            }
+        }
+        units
+    }
+
     #[cfg(feature = "device")]
     fn preload_poem_configure_cover(
         &mut self,
@@ -1471,6 +1530,14 @@ impl LoadedPacks {
         for (e, smem) in entries {
             let slot = merged.entry(e.clone()).or_insert(0);
             *slot = (*slot).max(*smem);
+        }
+        // The unit compiles with every entry the load will ask it for, so a
+        // later cover's entry finds it loaded instead of recompiling the unit.
+        if let Some(all) = self.unit_entries.get(&mod_key) {
+            for (e, smem) in all {
+                let slot = merged.entry(e.clone()).or_insert(0);
+                *slot = (*slot).max(*smem);
+            }
         }
         let mut entry_names: Vec<String> = merged.keys().cloned().collect();
         entry_names.sort();
