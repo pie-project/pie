@@ -23,6 +23,56 @@ def _rmsnorm_bf16(call, dev):
     weight_is_f32 = 1 if (has_weight and call.dtype("weight") == dtype.f32) else 0
     eps = call.attr("eps", 1e-5)
 
+    # Where the device profile asks for row-vectorized norms
+    # (`kernel.elemwise.rows_vec`), the same kernels and reduction order the
+    # crate path used there: a whole row a block in 16-byte runs, or a
+    # 128/256-wide head a warp. Tensor-parallel ranks then sum as before.
+    if dev.rows_vec and has_weight and not weight_is_f32:
+        if heads == 1:
+            runs = (width + 2047) // 2048
+            if width > 256 and width % 8 == 0 and runs <= 4:
+                runs = 1 if runs == 1 else (2 if runs == 2 else 4)
+                return launch(
+                    source = "norm.cu",
+                    entry = "::pie::elemwise::rmsnorm_runs<::pie::bf16, {}, {}>".format(
+                        runs,
+                        "true" if plus_one else "false",
+                    ),
+                    grid = [call.bucket_rows, 1, 1],
+                    block = [256, 1, 1],
+                    programmatic = True,
+                    args = [
+                        IN("x"),
+                        IN("weight", offset = False),
+                        OUT("y"),
+                        width,
+                        width,
+                        width,
+                        eps,
+                        WINDOW,
+                    ],
+                )
+        elif (head_dim == 128 or head_dim == 256) and weight_width == head_dim:
+            units = call.bucket_rows * heads
+            return launch(
+                source = "norm.cu",
+                entry = "::pie::elemwise::rmsnorm_in_warp<::pie::bf16, {}, {}>".format(
+                    head_dim // 32,
+                    "true" if plus_one else "false",
+                ),
+                grid = [(units + 7) // 8, 1, 1],
+                block = [256, 1, 1],
+                args = [
+                    IN("x"),
+                    IN("weight", offset = False),
+                    OUT("y"),
+                    units,
+                    eps,
+                    heads,
+                    WINDOW,
+                ],
+            )
+
     vecs = (head_dim + 7) // 8
     block_x = 32 if vecs <= 32 else (64 if vecs <= 64 else (128 if vecs <= 128 else 256))
     if has_weight and not weight_is_f32 and (head_dim % 8 == 0) and head_dim <= 2048:
@@ -143,6 +193,29 @@ def _residual_add_rmsnorm_bf16(call, dev):
     plus_one = 1 if call.attr("plus_one", False) else 0
     eps = call.attr("eps", 1e-5)
     weight_is_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
+    runs = (w + 2047) // 2048
+    if dev.rows_vec and call.has("weight") and not weight_is_f32 and w > 256 and w % 8 == 0 and runs <= 4:
+        # The crate path's row-vectorized residual norm (see `_rmsnorm_bf16`).
+        runs = 1 if runs == 1 else (2 if runs == 2 else 4)
+        return launch(
+            source = "norm.cu",
+            entry = "::pie::elemwise::residual_rmsnorm_runs<{}, {}>".format(
+                runs,
+                "true" if plus_one else "false",
+            ),
+            grid = [call.bucket_rows, 1, 1],
+            block = [256, 1, 1],
+            programmatic = True,
+            args = [
+                OUT("y_out"),
+                IN("x"),
+                IN("weight", offset = False),
+                OUT("out"),
+                w,
+                eps,
+                WINDOW,
+            ],
+        )
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_residual_add_rmsnorm_bf16",

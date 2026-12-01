@@ -371,6 +371,9 @@ pub struct DevSnapshot {
     /// The rate the last-level caches serve reads at, in GB/s (`[rates]
     /// cached_gbps`); `None` where unmeasured.
     pub cached_gbps: Option<f64>,
+    /// The device profile's `kernel.elemwise.rows_vec`: row-vectorized norm
+    /// kernels (and their reduction order) where the profile asks for them.
+    pub rows_vec: bool,
 }
 
 impl Default for DevSnapshot {
@@ -386,6 +389,7 @@ impl Default for DevSnapshot {
             max_storage_buffers: 8,
             launch_ns: None,
             cached_gbps: None,
+            rows_vec: false,
         }
     }
 }
@@ -519,6 +523,7 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
                 Some(gbps) => heap.alloc(gbps),
                 None => Star::new_none(),
             }),
+            "rows_vec" => Some(Star::new_bool(self.0.rows_vec)),
             _ => None,
         }
     }
@@ -536,6 +541,7 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
                 | "max_storage_buffers"
                 | "launch_ns"
                 | "cached_gbps"
+                | "rows_vec"
         )
     }
 }
@@ -2230,6 +2236,7 @@ mod tests {
             max_storage_buffers: 16,
             launch_ns: Some(1536),
             cached_gbps: None,
+            rows_vec: false,
         };
         let mut compared = 0;
         for spec in &before {
@@ -2319,6 +2326,7 @@ mod tests {
             max_storage_buffers: 16,
             launch_ns: None,
             cached_gbps: None,
+            rows_vec: false,
         };
         let cfg = specs
             .iter()
@@ -2342,7 +2350,11 @@ mod tests {
         let plan = eval_configure_variants(cfg, &call, &dev)
             .expect("configure evaluates")
             .expect("configure matches");
-        assert!(plan.scratch_bytes > u64::from(u32::MAX >> 1), "{}", plan.scratch_bytes);
+        assert!(
+            plan.scratch_bytes > u64::from(u32::MAX >> 1),
+            "{}",
+            plan.scratch_bytes
+        );
     }
 
     #[test]

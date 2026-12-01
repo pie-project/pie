@@ -140,6 +140,7 @@ mod tests {
             max_storage_buffers: 16,
             launch_ns: None,
             cached_gbps: None,
+            rows_vec: false,
         };
 
         for spec in packs.specs() {

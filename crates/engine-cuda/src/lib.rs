@@ -413,6 +413,7 @@ mod tests {
             max_storage_buffers: 16,
             launch_ns: None,
             cached_gbps: None,
+            rows_vec: false,
         };
         let deployments = [
             "qwen3-0.6b-bf16-kv-bf16",
