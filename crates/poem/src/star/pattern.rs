@@ -1123,10 +1123,10 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] threadgroup_mem: NoneOr<
             UnpackList<i32>,
         >,
-        #[starlark(require = named, default = 0)] scratch_bytes: i32,
-        #[starlark(require = named, default = 0)] zeroed_bytes: i32,
+        #[starlark(require = named, default = 0)] scratch_bytes: i64,
+        #[starlark(require = named, default = 0)] zeroed_bytes: i64,
         #[starlark(require = named, default = NoneOr::None)] key: NoneOr<String>,
-        #[starlark(require = named, default = 0)] plan_bytes: i32,
+        #[starlark(require = named, default = 0)] plan_bytes: i64,
     ) -> anyhow::Result<LaunchPassValue> {
         let smem_u32 = u32::try_from(if smem > 0 { smem } else { shared_mem_bytes }).unwrap_or(0);
         let tg_mem = match threadgroup_mem {
@@ -1183,8 +1183,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
     fn plan<'v>(
         passes: UnpackList<Star<'v>>,
         #[starlark(default = NoneOr::None)] step_prepare: NoneOr<Star<'v>>,
-        #[starlark(default = 0)] scratch_bytes: i32,
-        #[starlark(default = 0)] zeroed_bytes: i32,
+        #[starlark(default = 0)] scratch_bytes: i64,
+        #[starlark(default = 0)] zeroed_bytes: i64,
     ) -> anyhow::Result<ConcretePlanValue> {
         let mut out_passes = Vec::with_capacity(passes.items.len());
         let mut total_scratch = u64::try_from(scratch_bytes).unwrap_or(0);
@@ -2300,6 +2300,49 @@ mod tests {
             format!("{after:?}"),
             "the spec table must not move"
         );
+    }
+
+    #[test]
+    fn a_plan_states_a_scratch_past_two_gib() {
+        // A unified-memory device's top rung runs tens of thousands of rows:
+        // the paged attention's split-KV scratch then passes i32.
+        let src = include_str!("../../../../kernels/cuda/attn/attn.poem");
+        let specs = eval_manifest_source("cuda/attn/attn.poem", src, &[]).expect("eval manifest");
+        let dev = DevSnapshot {
+            target: "cuda".to_owned(),
+            sm_major: 12,
+            sm_minor: 1,
+            sm_count: 48,
+            max_smem: 101376,
+            max_smem_optin: 101376,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
+        };
+        let cfg = specs
+            .iter()
+            .find_map(|s| match &s.impl_ {
+                KernelImpl::PoemConfigure(cfg) if s.symbol == "attn.paged" => Some(cfg),
+                _ => None,
+            })
+            .expect("attn.paged configure");
+        let mut call = CallSnapshot {
+            symbol: "attn.paged".to_owned(),
+            bucket_rows: 32768,
+            ..Default::default()
+        };
+        for slot in ["q", "kv", "out"] {
+            call.dtypes.insert(slot.into(), poem_ir::Dtype::Bf16);
+            call.cols.insert(slot.into(), 2048);
+        }
+        for (k, v) in [("head_dim", 128u32), ("q_heads", 16), ("kv_heads", 8)] {
+            call.attrs.insert(k.into(), poem_ir::BoundAttr::U32(v));
+        }
+        let plan = eval_configure_variants(cfg, &call, &dev)
+            .expect("configure evaluates")
+            .expect("configure matches");
+        assert!(plan.scratch_bytes > u64::from(u32::MAX >> 1), "{}", plan.scratch_bytes);
     }
 
     #[test]
