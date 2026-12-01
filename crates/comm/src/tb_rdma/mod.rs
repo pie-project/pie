@@ -1409,8 +1409,11 @@ impl Drop for TbRdmaChannel {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
         self.cv.notify_all();
+        // The control thread holds a temporary strong ref while it handles a
+        // frame, so the last drop can run on that thread: never join oneself.
         if let Ok(mut guard) = self.ctrl_thread.lock()
             && let Some(handle) = guard.take()
+            && handle.thread().id() != std::thread::current().id()
         {
             let _ = handle.join();
         }
@@ -1625,6 +1628,18 @@ pub fn connect_trunks_over_tcp(
         }
         Ok(out)
     })?;
+    for c in &channels {
+        // comm has no logger; one stderr line per link makes the transport visible in pie logs.
+        eprintln!(
+            "comm::tb_rdma: link to peer {peer_rank} up on {} (qpn {} -> {}): {} x {} KiB UC SEND slots, weight {}",
+            c.local_info().rdma_device,
+            c.local_info().qpn,
+            c.remote_entry().remote_qpn,
+            c.num_slots(),
+            c.slot_bytes() / 1024,
+            c.weight,
+        );
+    }
     Ok(Arc::new(TbRdmaTrunkLink::new(channels)?))
 }
 

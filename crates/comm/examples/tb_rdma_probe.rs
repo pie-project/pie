@@ -139,6 +139,8 @@ fn main() {
         }
         if let Some(ext) = mtl.then(|| opts_ext(&_bufs)).flatten() {
             // Every echo landed in the recv MTLBuffer: find a slot header there.
+            // SAFETY: `ext` is the contents of a live 2 MiB shared MTLBuffer held in
+            // `_bufs`; the channel only writes it on landing, and we only read.
             let recv = unsafe { std::slice::from_raw_parts(ext as *const u8, 2 << 20) };
             let slot = ch.slot_bytes();
             let landed = (0..recv.len() / slot)
