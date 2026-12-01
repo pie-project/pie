@@ -71,10 +71,18 @@ pub struct Staged {
 
 impl Staged {
     /// The runs of `stream`'s lane; `None` for a stream the load laid none
-    /// for.
+    /// for. The main stream (0) runs a select no region of it holds only in
+    /// a fire that runs in order (`record::forks`: one past
+    /// `dag_streams_until`, or with an island in a fork group, as a staged
+    /// select is), where no side stream runs beside it: it takes the first
+    /// lane.
     #[must_use]
     pub fn lane(&self, stream: u32) -> Option<[(u64, u64); 4]> {
-        let lane = self.streams.iter().position(|&at| at == stream)? as u64;
+        let lane = match self.streams.iter().position(|&at| at == stream) {
+            Some(lane) => lane as u64,
+            None if stream == 0 && !self.streams.is_empty() => 0,
+            None => return None,
+        };
         Some(
             self.runs
                 .map(|(at, bytes)| (at + lane * self.stride, bytes)),
@@ -290,5 +298,31 @@ impl Staging {
             .map(|bank| format!("`{bank}`"))
             .collect::<Vec<String>>()
             .join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Staged;
+
+    /// A fire that runs in order runs every select on the main stream: one
+    /// whose selects all sit on side streams' regions stages it in the first
+    /// lane; a side stream the load laid none for has none.
+    #[test]
+    fn the_main_stream_stages_in_the_first_lane_where_it_has_none() {
+        let staged = Staged {
+            runs: [(0x1000, 16), (0x2000, 16), (0x3000, 0), (0x4000, 8)],
+            stride: 0x10000,
+            streams: vec![1, 2].into(),
+            rows: 4,
+        };
+        assert_eq!(staged.lane(0), staged.lane(1));
+        assert_eq!(staged.lane(2).map(|lane| lane[0].0), Some(0x11000));
+        assert_eq!(staged.lane(3), None);
+        let laid = Staged {
+            streams: vec![0, 1].into(),
+            ..staged
+        };
+        assert_eq!(laid.lane(1).map(|lane| lane[0].0), Some(0x11000));
     }
 }
