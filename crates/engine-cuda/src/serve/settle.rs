@@ -229,16 +229,19 @@ impl Shell {
         let event = event.landing();
         let told = done.clone();
         let gpu_comm = self.gpu_comm.clone();
+        let ordinal = self.device.ordinal();
         let posted = self.device.host_fn(Box::new(move || {
-            if let Some(reason) = gpu_comm.as_deref().and_then(comm::GpuComm::abort_reason) {
+            let faulted = crate::device::health::faulted(ordinal).map(|code| {
+                format!("device {ordinal} faulted (error {code}) before the step landed")
+            });
+            if let Some(reason) = faulted.or_else(|| {
+                gpu_comm
+                    .as_deref()
+                    .and_then(comm::GpuComm::abort_reason)
+                    .map(|reason| format!("gpu collective peer faulted: {reason}"))
+            }) {
                 if let Some(done) = done {
-                    (done.sink)(
-                        done.at,
-                        engine::StepOutcome::lost(
-                            lanes,
-                            format!("gpu collective peer faulted: {reason}"),
-                        ),
-                    );
+                    (done.sink)(done.at, engine::StepOutcome::lost(lanes, reason));
                 }
                 drop(event);
                 drop(slot);

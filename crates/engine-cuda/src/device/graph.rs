@@ -552,6 +552,14 @@ impl Event {
                     unsafe {
                         rt::cudaGetLastError();
                     }
+                    // A faulted device's pending event never settles (HIP
+                    // answers not ready for good): it answers the fault.
+                    if let Some(code) = crate::device::health::bound_faulted() {
+                        return Err(Fault::Device {
+                            call: "cudaEventQuery",
+                            code,
+                        });
+                    }
                     Ok(false)
                 }
                 code => Err(Fault::Device {
@@ -570,6 +578,13 @@ impl Event {
         #[cfg(feature = "device")]
         {
             use crate::device::rt;
+            // No wait on a faulted device: it would never return.
+            if let Some(code) = crate::device::health::bound_faulted() {
+                return Err(Fault::Device {
+                    call: "cudaEventSynchronize",
+                    code,
+                });
+            }
             // SAFETY: the handle is live and this crate created it.
             let status = unsafe { rt::cudaEventSynchronize(self.raw.cast()) };
             if status != rt::cudaError::cudaSuccess {
