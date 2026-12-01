@@ -252,8 +252,11 @@ fn run_rank(
             node_id: "coord".into(),
             address: wire_addr.to_string(),
             device_ordinal: None,
+            trunks: Vec::new(),
         }],
         auth: CommAuth::None,
+        topology: comm::CommTopology::Star,
+        listen_addr: None,
     };
     let (wires, _wire_guard) =
         wire_ipc_bootstrap(&wire_cfg, None, 0, shape.widest).expect("wire_ipc_bootstrap");
@@ -270,8 +273,11 @@ fn run_rank(
             node_id: "coord".into(),
             address: rebal_addr.to_string(),
             device_ordinal: None,
+            trunks: Vec::new(),
         }],
         auth: CommAuth::None,
+        topology: comm::CommTopology::Star,
+        listen_addr: None,
     });
     let gpu_comm =
         Arc::new(GpuComm::open(&rebal_comm_cfg, None, 0).expect("open CudaIpc rebalance comm"));

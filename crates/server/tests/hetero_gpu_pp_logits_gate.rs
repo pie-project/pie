@@ -115,10 +115,13 @@ fn hetero_gpu_pp2_teacher_forced_logits_rel_rmse_gate() {
                     node_id: "coord".into(),
                     address: edge_addr.to_string(),
                     device_ordinal: None,
+                    trunks: Vec::new(),
                 }],
                 auth: CommAuth::SharedSecret {
                     token_id: "shard-auth".into(),
                 },
+                topology: comm::CommTopology::Star,
+                listen_addr: None,
             }],
         },
         global_analysis: None,

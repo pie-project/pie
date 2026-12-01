@@ -1916,6 +1916,8 @@ DONE:
                 local_rank: 0,
                 peers: Vec::new(),
                 auth: CommAuth::None,
+                topology: crate::CommTopology::Star,
+                listen_addr: None,
             }
         }
 

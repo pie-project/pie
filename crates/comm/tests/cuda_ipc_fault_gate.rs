@@ -44,8 +44,11 @@ fn run_rank1_child(addr: &str) {
             node_id: "local".into(),
             device_ordinal: Some(0),
             address: addr.to_string(),
+            trunks: Vec::new(),
         }],
         auth: CommAuth::None,
+        topology: comm::CommTopology::Star,
+        listen_addr: None,
     };
     let gpu =
         GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0).expect("rank 1 open GpuComm");
@@ -135,8 +138,11 @@ fn verify_mid_collective_peer_death(coord: HostCoordinator, label: &str) {
             node_id: "local".into(),
             device_ordinal: Some(0),
             address: addr.clone(),
+            trunks: Vec::new(),
         }],
         auth: CommAuth::None,
+        topology: comm::CommTopology::Star,
+        listen_addr: None,
     };
     let gpu =
         GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0).expect("rank 0 open GpuComm");
@@ -283,8 +289,11 @@ fn cuda_ipc_peer_exit_unblocks_captured_graph_with_queued_next_graph_launch() {
             node_id: "local".into(),
             device_ordinal: Some(0),
             address: addr.clone(),
+            trunks: Vec::new(),
         }],
         auth: CommAuth::None,
+        topology: comm::CommTopology::Star,
+        listen_addr: None,
     };
     let gpu =
         GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0).expect("rank 0 open GpuComm");

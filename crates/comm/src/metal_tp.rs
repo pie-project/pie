@@ -173,10 +173,13 @@ mod tests {
                 node_id: "local".into(),
                 address: addr.into(),
                 device_ordinal: None,
+                trunks: Vec::new(),
             }],
             auth: CommAuth::SharedSecret {
                 token_id: "shard-auth".into(),
             },
+            topology: crate::CommTopology::Star,
+            listen_addr: None,
         }
     }
 

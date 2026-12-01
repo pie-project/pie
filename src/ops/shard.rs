@@ -36,6 +36,16 @@ pub struct ShardArgs {
     /// Teardown grace (`ABORT_GRACE`) in milliseconds before POSIX `_exit(2)` on fatal peer loss.
     #[arg(long, default_value_t = 2000, value_name = "MS")]
     pub abort_grace_ms: u64,
+
+    /// Optional base TCP data port advertised to peer shards for direct P2P /
+    /// stage-local communicators under `--pp-topology full-mesh|ring` or `--topology`.
+    #[arg(long, value_name = "PORT")]
+    pub comm_port: Option<u16>,
+
+    /// Optional interface IP(s) advertised to peers (repeatable for multi-subnet
+    /// point-to-point TB5 links, e.g. `--comm-advertise 10.0.1.2 --comm-advertise 10.0.2.2`).
+    #[arg(long = "comm-advertise", value_name = "IP")]
+    pub comm_advertise: Vec<String>,
 }
 
 pub async fn run_shard(global: crate::args::GlobalArgs, args: ShardArgs) -> Result<ExitCode> {
@@ -54,6 +64,8 @@ pub async fn run_shard(global: crate::args::GlobalArgs, args: ShardArgs) -> Resu
         abort_grace: Duration::from_millis(args.abort_grace_ms),
         exit_on_fatal_disconnect: true,
         home: crate::paths::pie_home(),
+        data_port: args.comm_port,
+        comm_advertise: args.comm_advertise,
     };
 
     let server = server::shard_host::start(cfg)?;
