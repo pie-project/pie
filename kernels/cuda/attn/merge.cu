@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include "prim/device.cuh"
 #include "attn/fa2/cascade.cuh"
+#include "attn/fa2/plan_abi.cuh"
 
 namespace pie::attn {
 
@@ -24,23 +25,19 @@ using IdType = std::int32_t;
 // by 1 / (1 + exp(sink - lse)), from the f32 sum before it rounds. Rows lie
 // HEAD_DIM apart; LIVE of their columns are folded (the rest no one's).
 template <int HEAD_DIM, class S = float, int LIVE = HEAD_DIM>
-__global__ void __launch_bounds__(256) merge_partials_warp(
+__device__ __forceinline__ void merge_partials_warp_body(
     const merge_lse::DTypeIn* __restrict__ v,
     const float* __restrict__ s,
     const merge_lse::IdType* __restrict__ indptr,
     merge_lse::DTypeO* __restrict__ v_merged,
     float* __restrict__ s_merged,
-    u32 max_seq_len,
-    const u32* __restrict__ seq_len_ptr,
+    u32 rows,
+    u32 row_base,
     u32 num_heads,
-    const S* __restrict__ sinks,
-    const u32* __restrict__ win)
+    const S* __restrict__ sinks)
 {
     static_assert(LIVE % 64 == 0 && LIVE <= HEAD_DIM, "two columns a lane at least");
     constexpr int PER = LIVE / 32;
-    const u32 staged = seq_len_ptr != nullptr ? *seq_len_ptr : max_seq_len;
-    const u32 rows = (win != nullptr && win[0] < staged) ? win[0] : staged;
-    const u32 row_base = win != nullptr ? win[1] : 0;
     const u32 lane = threadIdx.x & 31;
     const u32 warps = (gridDim.x * blockDim.x) >> 5;
     const u32 col = lane * PER;
@@ -91,6 +88,128 @@ __global__ void __launch_bounds__(256) merge_partials_warp(
         if (s_merged != nullptr && lane == 0) {
             s_merged[out] = d > 0.f ? m + log2f(d) : -::pie::attn::fa2::math::inf;
         }
+    }
+}
+
+template <int HEAD_DIM, class S = float, int LIVE = HEAD_DIM>
+__global__ void __launch_bounds__(256) merge_partials_warp(
+    const merge_lse::DTypeIn* __restrict__ v,
+    const float* __restrict__ s,
+    const merge_lse::IdType* __restrict__ indptr,
+    merge_lse::DTypeO* __restrict__ v_merged,
+    float* __restrict__ s_merged,
+    u32 max_seq_len,
+    const u32* __restrict__ seq_len_ptr,
+    u32 num_heads,
+    const S* __restrict__ sinks,
+    const u32* __restrict__ win)
+{
+    const u32 staged = seq_len_ptr != nullptr ? *seq_len_ptr : max_seq_len;
+    const u32 rows = (win != nullptr && win[0] < staged) ? win[0] : staged;
+    const u32 row_base = win != nullptr ? win[1] : 0;
+    merge_partials_warp_body<HEAD_DIM, S, LIVE>(
+        v, s, indptr, v_merged, s_merged, rows, row_base, num_heads, sinks);
+}
+
+// Thin Tier-1 `.poem` split-KV merge adapters reading `STEP_PLAN` + `SCRATCH`.
+// Fast-returns when `!hdr->partition_kv` (worker landed directly to `out`).
+template <int HEAD_DIM, class S = float, int LIVE = HEAD_DIM, bool IS_PREFILL = false>
+__global__ void __launch_bounds__(256) pie_fa2_merge_warp(
+    const void* __restrict__ step_plan_slab,
+    const void* __restrict__ scratch,
+    merge_lse::DTypeO* __restrict__ v_merged,
+    float* __restrict__ s_merged,
+    const S* __restrict__ sinks,
+    u32 padded_batch_size,
+    u32 max_lanes,
+    u32 max_rows,
+    u32 partial_rows_cap,
+    u32 num_heads)
+{
+    (void)max_rows;
+    if constexpr (IS_PREFILL) {
+        const auto* hdr = reinterpret_cast<const fa2::PieFa2PrefillPlan*>(step_plan_slab);
+        if (hdr->partition_kv == 0u) return;
+        const auto* indptr =
+            fa2::pie_fa2_prefill_merge_indptr(step_plan_slab, padded_batch_size, max_lanes);
+        const auto* v = reinterpret_cast<const merge_lse::DTypeIn*>(scratch);
+        const auto* s = reinterpret_cast<const float*>(
+            reinterpret_cast<const uint8_t*>(scratch) +
+            fa2::pie_fa2_tmp_s_offset(partial_rows_cap, num_heads, HEAD_DIM));
+        merge_partials_warp_body<HEAD_DIM, S, LIVE>(
+            v, s, indptr, v_merged, s_merged, hdr->total_num_rows, hdr->row_offset, num_heads,
+            sinks);
+    } else {
+        (void)max_lanes;
+        (void)partial_rows_cap;
+        const auto* hdr = reinterpret_cast<const fa2::PieFa2DecodePlan*>(step_plan_slab);
+        if (hdr->partition_kv == 0u) return;
+        const auto* indptr = fa2::pie_fa2_decode_o_indptr(step_plan_slab, padded_batch_size);
+        const auto* v = reinterpret_cast<const merge_lse::DTypeIn*>(scratch);
+        const auto* s = reinterpret_cast<const float*>(
+            reinterpret_cast<const uint8_t*>(scratch) +
+            fa2::pie_fa2_tmp_s_offset(padded_batch_size, num_heads, HEAD_DIM));
+        merge_partials_warp_body<HEAD_DIM, S, LIVE>(
+            v, s, indptr, v_merged, s_merged, hdr->num_seqs, hdr->row_offset, num_heads, sinks);
+    }
+}
+
+template <uint32_t vec_size, uint32_t bdx, uint32_t bdy, uint32_t num_smem_stages,
+          bool IS_PREFILL = false>
+__global__ void pie_fa2_merge_persistent(
+    const void* __restrict__ step_plan_slab,
+    void* __restrict__ scratch,
+    merge_lse::DTypeO* __restrict__ v_merged,
+    float* __restrict__ s_merged,
+    u32 padded_batch_size,
+    u32 max_lanes,
+    u32 max_rows,
+    u32 partial_rows_cap,
+    u32 num_heads)
+{
+    (void)max_rows;
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+    constexpr uint32_t head_dim = vec_size * bdx;
+    if constexpr (IS_PREFILL) {
+        const auto* hdr = reinterpret_cast<const fa2::PieFa2PrefillPlan*>(step_plan_slab);
+        if (hdr->partition_kv == 0u) {
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+            asm volatile("griddepcontrol.launch_dependents;");
+#endif
+            return;
+        }
+        auto* indptr = const_cast<merge_lse::IdType*>(
+            fa2::pie_fa2_prefill_merge_indptr(step_plan_slab, padded_batch_size, max_lanes));
+        auto* v = reinterpret_cast<merge_lse::DTypeIn*>(scratch);
+        auto* s = reinterpret_cast<float*>(
+            reinterpret_cast<uint8_t*>(scratch) +
+            fa2::pie_fa2_tmp_s_offset(partial_rows_cap, num_heads, head_dim));
+        fa2::PersistentVariableLengthMergeStatesDevice<vec_size, bdx, bdy, num_smem_stages,
+                                                       merge_lse::DTypeIn, merge_lse::DTypeO,
+                                                       merge_lse::IdType>(
+            v, s, indptr, v_merged, s_merged, hdr->total_num_rows, hdr->row_offset, num_heads);
+    } else {
+        (void)max_lanes;
+        (void)partial_rows_cap;
+        const auto* hdr = reinterpret_cast<const fa2::PieFa2DecodePlan*>(step_plan_slab);
+        if (hdr->partition_kv == 0u) {
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+            asm volatile("griddepcontrol.launch_dependents;");
+#endif
+            return;
+        }
+        auto* indptr = const_cast<merge_lse::IdType*>(
+            fa2::pie_fa2_decode_o_indptr(step_plan_slab, padded_batch_size));
+        auto* v = reinterpret_cast<merge_lse::DTypeIn*>(scratch);
+        auto* s = reinterpret_cast<float*>(
+            reinterpret_cast<uint8_t*>(scratch) +
+            fa2::pie_fa2_tmp_s_offset(padded_batch_size, num_heads, head_dim));
+        fa2::PersistentVariableLengthMergeStatesDevice<vec_size, bdx, bdy, num_smem_stages,
+                                                       merge_lse::DTypeIn, merge_lse::DTypeO,
+                                                       merge_lse::IdType>(
+            v, s, indptr, v_merged, s_merged, hdr->num_seqs, hdr->row_offset, num_heads);
     }
 }
 

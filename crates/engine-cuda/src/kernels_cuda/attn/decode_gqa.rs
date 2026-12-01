@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/attn/decode_gqa_sm80.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+//!
 //! The tensor-core paged decode (`attn/decode_gqa_sm80.cu`): a whole GQA group's rows
 //! as one MMA column tile, read off the FA2 decode plan and landing what the
 //! FA2 decode kernel lands, so the same fold follows it. Taken where the

@@ -1,5 +1,7 @@
+#include "pie_layout.cuh"
 #include "prim/device.cuh"
 #include "prim/mma.cuh"
+#include "attn/fa2/plan_abi.cuh"
 
 // A paged decode on tensor cores, a whole GQA group a tile: one block reads
 // one (request, kv head, kv chunk) of the decode plan the FA2 decode kernel
@@ -634,6 +636,113 @@ __global__ void __launch_bounds__(32 * WARPS, MIN_CTAS) decode_deep(
         stride_h, q_indptr, q_stride_n, request_indices, kv_tile_indices, kv_chunk_size_ptr,
         block_valid_mask, partition_kv, num_qo_heads, group, window_left, sm_scale, o, lse, sinks,
         mask, mask_indptr, mask_origin, ranks);
+}
+
+template <int HEAD_DIM, int MT, int WARPS, int STAGES, class S, class KV, bool SWZ>
+__device__ __forceinline__ void pie_decode_gqa_dispatch(
+    const bf16* __restrict__ q,
+    const KV* __restrict__ k_data,
+    const KV* __restrict__ v_data,
+    const ::pie::PieSeqKvMeta* __restrict__ meta,
+    const void* __restrict__ step_plan_slab,
+    void* __restrict__ scratch,
+    bf16* __restrict__ out,
+    float* __restrict__ lse,
+    const S* __restrict__ sinks,
+    u32 padded_batch_size,
+    u32 num_qo_heads,
+    u32 num_kv_heads,
+    u32 kv_stride_page,
+    i32 window_left,
+    float sm_scale,
+    u32 ranks,
+    u32 has_mask)
+{
+    const auto* hdr = reinterpret_cast<const fa2::PieFa2DecodePlan*>(step_plan_slab);
+    const bool split = (ranks <= 1u) && (hdr->partition_kv != 0u);
+    const u32 page_size = meta->page_size > 0u ? meta->page_size : 16u;
+    const bool hnd = (meta->flags & 1u) != 0u;
+    const u32 stride_page =
+        kv_stride_page > 0u ? kv_stride_page : (page_size * num_kv_heads * HEAD_DIM);
+    const u32 stride_n = hnd ? static_cast<u32>(HEAD_DIM) : (num_kv_heads * HEAD_DIM);
+    const u32 stride_h = hnd ? (page_size * HEAD_DIM) : static_cast<u32>(HEAD_DIM);
+    const u32 group = num_qo_heads / num_kv_heads;
+    const float eff_scale = (sm_scale > 0.0f) ? sm_scale : rsqrtf(static_cast<float>(HEAD_DIM));
+    const i32* req_idx = fa2::pie_fa2_decode_request_indices(step_plan_slab);
+    const i32* kvt_idx = fa2::pie_fa2_decode_kv_tile_indices(step_plan_slab, padded_batch_size);
+    const bool* bvm =
+        fa2::pie_fa2_decode_block_valid_mask(step_plan_slab, padded_batch_size, hdr->max_lanes);
+    bf16* o_ptr = split ? reinterpret_cast<bf16*>(scratch) : out;
+    float* lse_ptr = split
+        ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch) +
+                                   fa2::pie_fa2_tmp_s_offset(padded_batch_size, num_qo_heads,
+                                                             HEAD_DIM))
+        : lse;
+    const S* sink_ptr = split ? nullptr : sinks;
+    const unsigned char* mask_ptr =
+        has_mask != 0u ? reinterpret_cast<const unsigned char*>(meta->mask_bits) : nullptr;
+    const long long* mask_indptr =
+        has_mask != 0u ? reinterpret_cast<const long long*>(meta->mask_indptr) : nullptr;
+    const u32* mask_origin =
+        has_mask != 0u ? reinterpret_cast<const u32*>(meta->mask_origin) : nullptr;
+
+    decode_body<HEAD_DIM, MT, WARPS, STAGES, S, KV, SWZ>(
+        q, k_data, v_data, reinterpret_cast<const i32*>(meta->kv_page_indices),
+        reinterpret_cast<const i32*>(meta->kv_page_indptr),
+        reinterpret_cast<const i32*>(meta->kv_last_page_lens), page_size, stride_page, stride_n,
+        stride_h, reinterpret_cast<const i32*>(meta->qo_indptr), num_qo_heads * HEAD_DIM, req_idx,
+        kvt_idx, &hdr->kv_chunk_size_tokens, bvm, split, num_qo_heads, group, window_left,
+        eff_scale, o_ptr, lse_ptr, sink_ptr, mask_ptr, mask_indptr, mask_origin, ranks);
+}
+
+template <int HEAD_DIM, int MT, int WARPS, int STAGES, class S, class KV = bf16>
+__global__ void __launch_bounds__(32 * WARPS) pie_decode_gqa_paged(
+    const bf16* __restrict__ q,
+    const KV* __restrict__ k_data,
+    const KV* __restrict__ v_data,
+    const ::pie::PieSeqKvMeta* __restrict__ meta,
+    const void* __restrict__ step_plan_slab,
+    void* __restrict__ scratch,
+    bf16* __restrict__ out,
+    float* __restrict__ lse,
+    const S* __restrict__ sinks,
+    u32 padded_batch_size,
+    u32 num_qo_heads,
+    u32 num_kv_heads,
+    u32 kv_stride_page,
+    i32 window_left,
+    float sm_scale,
+    u32 ranks,
+    u32 has_mask)
+{
+    pie_decode_gqa_dispatch<HEAD_DIM, MT, WARPS, STAGES, S, KV, false>(
+        q, k_data, v_data, meta, step_plan_slab, scratch, out, lse, sinks, padded_batch_size,
+        num_qo_heads, num_kv_heads, kv_stride_page, window_left, sm_scale, ranks, has_mask);
+}
+
+template <int HEAD_DIM, int MT, int WARPS, int STAGES, int MIN_CTAS, class S>
+__global__ void __launch_bounds__(32 * WARPS, MIN_CTAS) pie_decode_gqa_deep_paged(
+    const bf16* __restrict__ q,
+    const bf16* __restrict__ k_data,
+    const bf16* __restrict__ v_data,
+    const ::pie::PieSeqKvMeta* __restrict__ meta,
+    const void* __restrict__ step_plan_slab,
+    void* __restrict__ scratch,
+    bf16* __restrict__ out,
+    float* __restrict__ lse,
+    const S* __restrict__ sinks,
+    u32 padded_batch_size,
+    u32 num_qo_heads,
+    u32 num_kv_heads,
+    u32 kv_stride_page,
+    i32 window_left,
+    float sm_scale,
+    u32 ranks,
+    u32 has_mask)
+{
+    pie_decode_gqa_dispatch<HEAD_DIM, MT, WARPS, STAGES, S, bf16, true>(
+        q, k_data, v_data, meta, step_plan_slab, scratch, out, lse, sinks, padded_batch_size,
+        num_qo_heads, num_kv_heads, kv_stride_page, window_left, sm_scale, ranks, has_mask);
 }
 
 }

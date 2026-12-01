@@ -1,20 +1,753 @@
 # CUDA Attention Kernel Manifest (`kernels/cuda/attn/attn.poem`).
-# Phase K1: `attn.paged` (Decode, Ragged Prefill, Sliding Window) with
-# step-shared bounded 1-CTA binary-search `step_prepare` planner (`v6 §2.3`).
+# Full Tensor Core FA2 (with 1-CTA GPU `step_prepare`), `decode_gqa_sm80`
+# (with cluster + PDL), `prefill_sm100` (SM100a tcgen05 + TMA), and `merge.cu`
+# split-KV folding for `attn.paged` and `fused.lse_sink`, plus MLA (`mla_k3.cu`).
 
-def _cuda_paged_attn(call, dev):
-    hd = call.attr("head_dim", 128)
-    qh = call.attr("q_heads", 32)
-    kvh = call.attr("kv_heads", 8)
-    if hd <= 0 or hd > 128 or qh % kvh != 0:
+def _align16(n):
+    return ((n + 15) // 16) * 16
+
+def _cdiv(a, b):
+    return (a + b - 1) // b
+
+def _fa2_decode_plan_bytes(padded_batch, max_lanes):
+    off = 32
+    off = _align16(off + padded_batch * 4)
+    off = _align16(off + padded_batch * 4)
+    off = _align16(off + (max_lanes + 1) * 4)
+    return _align16(off + padded_batch)
+
+def _fa2_prefill_plan_bytes(padded_batch, max_lanes, max_rows):
+    off = 32
+    off = _align16(off + padded_batch * 4)
+    off = _align16(off + padded_batch * 4)
+    off = _align16(off + padded_batch * 4)
+    off = _align16(off + (max_lanes + 1) * 4)
+    off = _align16(off + (max_rows + 1) * 4)
+    return _align16(off + padded_batch)
+
+def _fa2_scratch_bytes(partial_rows_cap, qh, hd):
+    tmp_v = _align16(partial_rows_cap * qh * hd * 2)
+    tmp_s = partial_rows_cap * qh * 4
+    return tmp_v + tmp_s
+
+def _fa2_prefill_shared_storage(cta_tile_q, cta_tile_kv, dqk, dvo, num_warps_kv, kv_bytes):
+    q_width = 2
+    kv_share_shape = (dvo // 16 > 16) and ((dvo // 16) % num_warps_kv == 0)
+    vo_split = kv_share_shape
+    v_share_active = kv_share_shape and (dqk == dvo) and (kv_bytes == 2 or cta_tile_q > 16)
+
+    a = _align16(0) + cta_tile_q * dqk * q_width
+    a = _align16(a) + cta_tile_kv * dqk * kv_bytes
+    a = _align16(a) + (kv_bytes if v_share_active else cta_tile_kv * dvo * kv_bytes)
+    a = _align16(a)
+
+    sync_o_elems = 1 if (num_warps_kv == 1 or vo_split) else (num_warps_kv * cta_tile_q * (256 if dvo > 256 else dvo))
+    sync_md_elems = 1 if num_warps_kv == 1 else (num_warps_kv * cta_tile_q)
+    b = _align16(0) + sync_o_elems * 4
+    b = _align16(b) + sync_md_elems * 8
+    b = _align16(b)
+
+    c = _align16(cta_tile_q * dvo * q_width)
+    off = a if a > b else b
+    if c > off:
+        off = c
+
+    off = _align16(off) + 1
+    off = _align16(off) + 1
+    repack = (kv_bytes == 1) and (dvo != 64) and (dvo <= 256) and (cta_tile_q > 16)
+    off = _align16(off) + ((cta_tile_kv * (dqk if dqk > dvo else dvo) * q_width) if repack else q_width)
+    off = _align16(off) + ((cta_tile_q * cta_tile_kv * q_width) if vo_split else q_width)
+    off = _align16(off) + ((num_warps_kv * cta_tile_q * 8) if vo_split else 8)
+    return _align16(off)
+
+def _fa2_prefill_geometry(hd, dqk, dvo, cta_tile_q, kv_bytes, dev):
+    if cta_tile_q not in [16, 32, 64, 128]:
         return None
+    q_width = 2
+    vo_split_layout = (kv_bytes == 2) and (hd >= 512) and (cta_tile_q == 32)
+    if vo_split_layout:
+        num_mma_q = 1
+        num_warps_q = 2
+        num_warps_kv = 2
+    else:
+        num_mma_q = 2 if (cta_tile_q == 32 or cta_tile_q > 64) else 1
+        num_warps_q = 1 if (cta_tile_q == 32 or cta_tile_q <= 16) else 4
+        num_warps_kv = 4 // num_warps_q
+
+    num_mma_d_qk = dqk // 16
+    num_mma_d_vo = dvo // 16
+    use_repack = (kv_bytes == 1) and (dvo != 64) and (dvo <= 256) and (cta_tile_q > 16)
+    kv_shared = (num_mma_d_vo > 16) and (num_mma_d_vo % num_warps_kv == 0) and (dqk == dvo) and (kv_bytes == 2 or cta_tile_q > 16)
+    vo_split_dispatch = (num_mma_d_vo > 16) and (num_mma_d_vo % num_warps_kv == 0)
+
+    per_mma_kv = (
+        (dqk * 16 * num_warps_kv * kv_bytes if kv_shared else (dqk + dvo) * 16 * num_warps_kv * kv_bytes)
+        + ((dqk if dqk > dvo else dvo) * 16 * num_warps_kv * q_width if use_repack else 0)
+        + (cta_tile_q * num_warps_kv * 16 * q_width if vo_split_dispatch else 0)
+    )
+    vo_split_fixed = (num_warps_kv * cta_tile_q * 8 + 2048) if vo_split_dispatch else 0
+    fixed_smem = cta_tile_q * dqk * q_width + vo_split_fixed
+
+    min_valid_mma_kv = (num_warps_q // 2) if (kv_bytes == 1 and num_warps_q > 2) else 1
+    ctas_per_sm = 2 if (dev.max_smem >= 2 * (fixed_smem + min_valid_mma_kv * per_mma_kv)) else 1
+    per_block_sm = dev.max_smem // ctas_per_sm
+    per_block = per_block_sm if per_block_sm < dev.max_smem_optin else dev.max_smem_optin
+    if per_block <= fixed_smem or (per_block - fixed_smem) < per_mma_kv:
+        return None
+    max_mma_kv_smem = (per_block - fixed_smem) // per_mma_kv
+    max_mma_kv_reg = 8 // num_mma_q
+    budget = max_mma_kv_smem if max_mma_kv_smem < max_mma_kv_reg else max_mma_kv_reg
+    if budget >= 8:
+        num_mma_kv = 8
+    elif budget >= 4:
+        num_mma_kv = 4
+    elif budget >= 2:
+        num_mma_kv = 2
+    else:
+        num_mma_kv = 1
+
+    num_mma_d_vo_tile = 16 if num_mma_d_vo > 16 else num_mma_d_vo
+    reg_frags = (num_mma_d_vo // num_warps_kv) if vo_split_dispatch else num_mma_d_vo_tile
+    invalid = (
+        (cta_tile_q > 32 if dqk >= 512 else cta_tile_q == 32)
+        or (num_mma_d_vo < 4)
+        or (num_mma_d_vo == 4 and num_mma_kv % 2 == 1)
+        or (num_mma_q * (8 * reg_frags + 2 * 4 * num_mma_kv) >= 256)
+    )
+    if invalid:
+        return None
+
+    cta_tile_kv = num_mma_kv * num_warps_kv * 16
+    smem_bytes = _fa2_prefill_shared_storage(cta_tile_q, cta_tile_kv, dqk, dvo, num_warps_kv, kv_bytes)
+    if smem_bytes > dev.max_smem_optin:
+        return None
+    return [num_mma_q, num_mma_kv, num_mma_d_qk, num_mma_d_vo, num_warps_q, num_warps_kv, smem_bytes]
+
+def _build_merge_pass(call, dev, out_slot, lse_slot, sink_slot, hd, qh, padded_batch, max_lanes, max_rows, partial_rows_cap, live_v, is_prefill):
+    sm_count = max(dev.sm_count, 1)
+    pdl = call.tuning("pdl", False)
+    merge_warp_on = call.tuning("merge_warp", False)
+    has_sinks = (sink_slot != "") and call.has(sink_slot)
+    sink_is_f32 = has_sinks and (call.dtype(sink_slot) == dtype.f32)
+    sink_ty = "float" if sink_is_f32 else "::pie::bf16"
+    out_arg = OUT(out_slot, offset = False)
+    lse_arg = OUT(lse_slot, offset = False) if (lse_slot != "" and call.has(lse_slot)) else NULL_PTR
+    sink_arg = IN(sink_slot, offset = False) if has_sinks else NULL_PTR
+    pre_str = "true" if is_prefill else "false"
+
+    rows_est = max_rows if is_prefill else max(call.bucket_rows, 1)
+    pairs = rows_est * qh
+    if has_sinks or (merge_warp_on and hd % 64 == 0 and pairs >= sm_count * 8):
+        warps = 8
+        blocks = max(1, min(_cdiv(pairs, warps), sm_count * 8))
+        live_col = live_v if (live_v > 0 and live_v < hd and live_v % 64 == 0) else hd
+        return launch(
+            source = "merge.cu",
+            entry = "::pie::attn::pie_fa2_merge_warp<{}, {}, {}, {}>".format(hd, sink_ty, live_col, pre_str),
+            grid = [blocks, 1, 1],
+            block = [32 * warps, 1, 1],
+            args = [
+                STEP_PLAN,
+                SCRATCH,
+                out_arg,
+                lse_arg,
+                sink_arg,
+                u32_val(padded_batch),
+                u32_val(max_lanes),
+                u32_val(max_rows),
+                u32_val(partial_rows_cap),
+                u32_val(qh),
+            ],
+        )
+
+    vec_m = 16 if hd == 512 else 8
+    bdx_m = hd // vec_m
+    bdy_m = 128 // bdx_m
+    smem_m = 4 * bdy_m * hd * 2 + 128 * 4
+    work_bound = max(1, _cdiv(pairs, sm_count))
+    per_sm_m = min(2, work_bound)
+    blocks_m = max(sm_count, per_sm_m * sm_count)
+    return launch(
+        source = "merge.cu",
+        entry = "::pie::attn::pie_fa2_merge_persistent<{}, {}, {}, 4, {}>".format(vec_m, bdx_m, bdy_m, pre_str),
+        grid = [blocks_m, 1, 1],
+        block = [bdx_m, bdy_m, 1],
+        smem = smem_m,
+        programmatic = pdl,
+        args = [
+            STEP_PLAN,
+            SCRATCH,
+            out_arg,
+            lse_arg,
+            u32_val(padded_batch),
+            u32_val(max_lanes),
+            u32_val(max_rows),
+            u32_val(partial_rows_cap),
+            u32_val(qh),
+        ],
+    )
+
+def _try_prefill_sm100(call, dev, kv_slot, out_slot, sink_slot, lse_slot, hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes):
+    if dev.sm_major < 10 or not call.tuning("prefill_tc5", False):
+        return None
+    if hd not in [64, 128, 256, 512]:
+        return None
+    if softcap != 0.0 or call.attr("has_mask", False):
+        return None
+    kv_bf16 = call.attr("kv_bf16", True)
+    kv_fp8 = call.attr("kv_fp8", False)
+    if not kv_bf16 or kv_fp8:
+        return None
+    if not call.attr("kv_packed", True) or call.attr("hnd_layout", False):
+        return None
+    page_size = call.attr("kv_page_size", 16)
+    if page_size < 16 or page_size % 16 != 0:
+        return None
+    kv_head_stride = call.attr("kv_head_stride", hd)
+    kv_cells = call.attr("kv_cells", 0)
+    kv_seq_stride = call.attr("kv_seq_stride", kvh * hd)
+    if kv_head_stride != hd or kv_cells <= 0 or kv_seq_stride <= 0:
+        return None
+    has_sinks = (sink_slot != "") and call.has(sink_slot)
+    if has_sinks and call.dtype(sink_slot) != dtype.bf16:
+        return None
+
+    eff_reqs = max(1, min(max_lanes, call.bucket_rows))
+    if call.bucket_rows * group < 64 * eff_reqs:
+        return None
+
+    sms = max(dev.sm_count, 1)
+    lk = call.attr("kv_live_k", 0)
+    lv = call.attr("kv_live_v", 0)
+    live_ok = (
+        ((lk == 192 and lv == 128) or (lk == 256 and lv == 256) or (lk == 128 and lv == 128) or (lk == 64 and lv == 64))
+        and lk <= hd
+        and lv <= hd
+        and not (lk == hd and lv == hd)
+    )
+    dqk = lk if live_ok else hd
+    dv = lv if live_ok else hd
+    sliding_wide = (window_left < 0) or (call.tuning("prefill_wide_sliding", False) and window_left >= 256)
+    pair = (hd == 64) and not (0 <= window_left and window_left < 256) and (_cdiv(call.bucket_rows * group, 256) * kvh >= 4 * sms)
+
+    use_wide = False
+    w_d = hd
+    w_bkv = 128
+    w_qt = 0
+    w_atoms = 2
+    w_slots = 3
+    if not live_ok and hd == 512:
+        use_wide = True
+        w_d = 512
+        w_bkv = 128
+        w_qt = 0
+        w_atoms = 2
+        w_slots = 3
+    elif not live_ok and hd == 256 and sliding_wide:
+        use_wide = True
+        w_d = 256
+        w_bkv = 128
+        w_qt = 0
+        w_atoms = 2
+        w_slots = 5
+
+    if pair:
+        bkv = 64
+        stages = 4
+    elif live_ok and (0 <= window_left and window_left < 256):
+        bkv = 64
+        stages = 3
+    elif live_ok:
+        if dqk == 256 and dv == 256:
+            bkv = 64
+            stages = 3
+        elif dqk == 192 and dv == 128:
+            bkv = 128
+            stages = 2
+        else:
+            bkv = 128
+            stages = 3
+    elif use_wide:
+        bkv = w_bkv
+        stages = w_slots
+    else:
+        bkv = 64 if hd == 256 else 128
+        stages = 3
+
+    if bkv % page_size != 0:
+        return None
+
+    q_stride = qh * hd
+    o_stride = qh * hd
+    head_arg = hd if live_ok else 0
+    causal_i = 1 if causal_bool else 0
+    bound = _cdiv(call.bucket_rows * group, 256 if pair else 128) + eff_reqs
+    lse_arg = OUT(lse_slot, offset = False) if (lse_slot != "" and call.has(lse_slot)) else NULL_PTR
+    sink_arg = IN(sink_slot, offset = False) if has_sinks else NULL_PTR
+
+    map_k = TMA_MAP(kv_slot, 0, [dqk, kvh, kv_cells], [64, 1, 16], [hd * 2, kv_seq_stride * 2], dtype.bf16, 128)
+    map_v = TMA_MAP(kv_slot, 1, [dv, kvh, kv_cells], [64, 1, 16], [hd * 2, kv_seq_stride * 2], dtype.bf16, 128)
+    map_k_run = TMA_MAP(kv_slot, 0, [dqk, kvh, kv_cells], [64, 1, bkv], [hd * 2, kv_seq_stride * 2], dtype.bf16, 128)
+    map_v_run = TMA_MAP(kv_slot, 1, [dv, kvh, kv_cells], [64, 1, bkv], [hd * 2, kv_seq_stride * 2], dtype.bf16, 128)
+
+    common_tail = [
+        map_k,
+        map_v,
+        map_k_run,
+        map_v_run,
+        IN("q", offset = False),
+        OUT(out_slot, offset = False),
+        SEQ_KV_META,
+        WINDOW,
+        lse_arg,
+        sink_arg,
+        i32_val(q_stride),
+        i32_val(o_stride),
+        i32_val(kvh),
+        i32_val(group),
+        i32_val(page_size),
+        sm_scale,
+        i32_val(causal_i),
+        i32_val(window_left),
+        i32_val(head_arg),
+        i32_val(bound),
+    ]
+
+    if use_wide:
+        smem = ((w_d - w_qt) // 64) * 128 * 128 + w_slots * w_atoms * w_bkv * 128 + 512 + 1024
+        if smem > dev.max_smem_optin:
+            return None
+        whole_toks = (128 % group == 0)
+        q_box = [64, group, 128 // group] if whole_toks else [64, 1, 1]
+        map_q = TMA_MAP("q", 0, [hd, qh, max(call.bucket_rows, 1)], q_box, [hd * 2, q_stride * 2], dtype.bf16, 128)
+        return launch(
+            source = "prefill_sm100.cu",
+            entry = "::pie::attn::fmha::pie_tc5_fmha_prefill_wide<{}, {}, {}, {}, {}>".format(
+                w_d, w_bkv, w_qt, w_atoms, w_slots
+            ),
+            grid = [bound, kvh * (w_d // 256), 1],
+            block = [192, 1, 1],
+            smem = smem,
+            arch_accelerated = True,
+            args = [map_q] + common_tail,
+        )
+
+    smem = stages * (dqk // 64 + dv // 64) * bkv * 128 + 1024 + 1024
+    if smem > dev.max_smem_optin:
+        return None
+    io = (0 <= window_left and window_left < 256) and (bound * kvh >= 4 * sms) and (not pair)
+    io_str = "true" if io else "false"
+    pair_str = "true" if pair else "false"
+    grid_x = sms if io else max(1, min(sms, bound * kvh))
+    threads = 320 if (io or pair) else 192
+    return launch(
+        source = "prefill_sm100.cu",
+        entry = "::pie::attn::fmha::pie_tc5_fmha_prefill<{}, {}, {}, {}, {}, {}>".format(
+            dqk, bkv, stages, dv, io_str, pair_str
+        ),
+        grid = [grid_x, 1, 1],
+        block = [threads, 1, 1],
+        smem = smem,
+        arch_accelerated = True,
+        args = common_tail,
+    )
+
+def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
+    hd = call.attr("head_dim", 128)
+    kvh = call.attr("kv_heads", 8)
+    qh = call.attr("q_heads", 0)
+    if qh <= 0 and hd > 0:
+        q_cols = call.cols("q")
+        if q_cols > 0 and q_cols % hd == 0:
+            qh = q_cols // hd
+    if qh <= 0:
+        qh = 32
+    if hd <= 0 or hd > 512 or kvh <= 0 or qh % kvh != 0:
+        return None
+
     window_len = call.attr("window", 0)
-    causal = 1 if call.attr("causal", True) else 0
-    sm_scale = call.attr("sm_scale", 0.08838835)
+    window_left = (window_len - 1) if window_len > 0 else -1
+    causal_bool = call.attr("causal", True)
+    causal = 1 if causal_bool else 0
+    sm_scale = call.attr("sm_scale", 0.0)
     softcap = call.attr("softcap", 0.0)
-    max_lanes = call.attr("max_lanes", 256)
+    max_lanes = max(call.attr("max_lanes", max(call.bucket_rows, 256)), 1)
+    is_decode = call.attr("is_decode", call.bucket_rows == 1)
+    hnd_layout = call.attr("hnd_layout", call.attr("kv_layout_hnd", False))
+    has_mask = call.attr("has_mask", False)
+    kv_fp8 = call.attr("kv_fp8", False)
+    kv_bf16 = call.attr("kv_bf16", not kv_fp8)
+    kv_bytes = 1 if kv_fp8 else 2
+    k_stride = call.attr("k_page_stride_elems", call.attr("kv_page_stride_k_elems", call.attr("kv_page_stride_elems", 0)))
+    v_stride = call.attr("v_page_stride_elems", call.attr("kv_page_stride_v_elems", k_stride))
+    group = qh // kvh
+    sm_count = max(dev.sm_count, 1)
+    pdl = call.tuning("pdl", False)
+
+    has_sinks = (sink_slot != "") and call.has(sink_slot)
+    sink_is_f32 = has_sinks and (call.dtype(sink_slot) == dtype.f32)
+    has_lse = (lse_slot != "") and call.has(lse_slot)
+    out_arg = OUT(out_slot, offset = False)
+    lse_arg = OUT(lse_slot, offset = False) if has_lse else NULL_PTR
+    sink_arg = IN(sink_slot, offset = False) if has_sinks else NULL_PTR
+
+    fa2_hd_ok = (hd in [64, 128, 256, 512]) and (kv_bf16 or kv_fp8) and (k_stride == v_stride)
+
+    # -----------------------------------------------------------------------
+    # 1. DECODE PATH: `decode_gqa_sm80` (with cluster + PDL), then FA2 decode
+    # -----------------------------------------------------------------------
+    if is_decode and fa2_hd_ok:
+        # 1a. Tensor-core GQA decode (`decode_gqa_sm80.cu`) when enabled by profile.
+        gqa_on = call.tuning("decode_gqa", False)
+        gqa_min_group = max(call.tuning("decode_gqa_min_group", 1), 1)
+        gqa_from_64 = call.tuning("decode_gqa_from_64", 0)
+        gqa_whole_win = call.tuning("decode_gqa_whole_window", 0)
+        gqa_cluster = call.tuning("decode_gqa_cluster", 0)
+        gqa_deep_64 = call.tuning("decode_gqa_deep_64", False)
+        stamps = gqa_on and (gqa_min_group <= group and group <= 8) and (hd in [64, 128, 256])
+        whole = (window_left >= 0) and (window_left < gqa_whole_win) and stamps
+        takes_batch = stamps and (hd != 64 or call.bucket_rows >= gqa_from_64)
+
+        if (whole or takes_batch) and (not hnd_layout) and (softcap == 0.0):
+            swizzle = gqa_deep_64 and (hd == 64) and (not kv_fp8)
+            mt = 1
+            warps = 3 if hd == 256 else 4
+            stages = 3 if swizzle else ((3 if hd > 128 else 4) if kv_fp8 else 2)
+            ld = hd + 8
+            kv_ld = hd if swizzle else ld
+            tile = 16 * mt
+            staged_b = (warps * stages * 2 * tile * hd) if kv_fp8 else (warps * stages * 2 * tile * kv_ld * 2)
+            fold_b = warps * (8 * hd + 16) * 4
+            region_b = staged_b if staged_b > fold_b else fold_b
+            gqa_smem = region_b + (8 * ld + warps * tile * 8) * 2
+
+            if dev.max_smem_optin >= gqa_smem:
+                per_sm_gqa = max(1, dev.max_smem // (gqa_smem + 1024))
+                gqa_grid = sm_count * per_sm_gqa
+                windowed = (window_left >= 0) and (hd != 64 or whole)
+                ranks = 0
+                if dev.sm_major >= 9 and gqa_cluster > 0 and not windowed and stamps:
+                    pairs_g = max(call.bucket_rows * kvh, 1)
+                    ranks = min(gqa_cluster, 8)
+                    for _ in range(4):
+                        if ranks > 4 and pairs_g * ranks > 64:
+                            ranks = ranks // 2
+                    for _ in range(4):
+                        if ranks > 1 and pairs_g * ranks > gqa_grid:
+                            ranks = ranks // 2
+                    ranks = max(ranks, 1)
+                eff_ranks = max(ranks, 1)
+                work_smem = gqa_smem + (8 * hd + 8) * 4 if eff_ranks > 1 else gqa_smem
+                if work_smem > dev.max_smem_optin:
+                    eff_ranks = 1
+                    work_smem = gqa_smem
+                use_whole = whole or (eff_ranks > 1)
+                padded_batch = max(call.bucket_rows, 1) if use_whole else max(call.bucket_rows, gqa_grid // kvh)
+                whole_mode = 1 if use_whole else 0
+                plan_bytes = _fa2_decode_plan_bytes(padded_batch, max_lanes)
+                sink_ty = "float" if sink_is_f32 else "::pie::bf16"
+                pages_arg = ", ::pie::u8" if kv_fp8 else ""
+                entry = (
+                    "::pie::attn::pie_decode_gqa_deep_paged<{}, {}, {}, {}, 4, {}>".format(hd, mt, warps, stages, sink_ty)
+                    if swizzle
+                    else "::pie::attn::pie_decode_gqa_paged<{}, {}, {}, {}, {}{}>".format(hd, mt, warps, stages, sink_ty, pages_arg)
+                )
+                prep = launch(
+                    key = "fa2_dec_w{}_pb{}_ml{}_wh{}_fs0".format(window_left, padded_batch, max_lanes, whole_mode),
+                    source = "fa2.cu",
+                    entry = "pie_fa2_decode_prepare",
+                    grid = [1, 1, 1],
+                    block = [256, 1, 1],
+                    plan_bytes = plan_bytes,
+                    args = [
+                        SEQ_KV_META,
+                        STEP_PLAN,
+                        WINDOW,
+                        u32_val(padded_batch),
+                        u32_val(max_lanes),
+                        i32_val(window_left),
+                        u32_val(whole_mode),
+                        u32_val(0),
+                        NULL_PTR,
+                    ],
+                )
+                work = launch(
+                    source = "decode_gqa_sm80.cu",
+                    entry = entry,
+                    grid = [kvh * eff_ranks, padded_batch, 1],
+                    block = [32 * warps, 1, 1],
+                    smem = work_smem,
+                    cluster = eff_ranks if eff_ranks > 1 else 0,
+                    programmatic = pdl,
+                    args = [
+                        IN("q", offset = False),
+                        KV_K(kv_slot),
+                        KV_V(kv_slot),
+                        SEQ_KV_META,
+                        STEP_PLAN,
+                        SCRATCH if not use_whole else NULL_PTR,
+                        out_arg,
+                        lse_arg,
+                        sink_arg,
+                        u32_val(padded_batch),
+                        u32_val(qh),
+                        u32_val(kvh),
+                        u32_val(k_stride),
+                        i32_val(window_left),
+                        sm_scale,
+                        u32_val(eff_ranks),
+                        u32_val(1 if has_mask else 0),
+                    ],
+                )
+                if use_whole:
+                    return plan(step_prepare = prep, passes = [work], scratch_bytes = 0)
+                merge = _build_merge_pass(
+                    call, dev, out_slot, lse_slot, sink_slot, hd, qh, padded_batch, max_lanes, call.bucket_rows, padded_batch, hd, False
+                )
+                return plan(
+                    step_prepare = prep,
+                    passes = [work, merge],
+                    scratch_bytes = _fa2_scratch_bytes(padded_batch, qh, hd),
+                )
+
+        # 1b. FA2 Tensor Core decode (`fa2.cu` + `merge.cu`).
+        if group in [1, 2, 3, 4, 5, 6, 8, 12, 16]:
+            a = 16 // kv_bytes
+            b = hd // 32
+            vec_size = a if a > b else b
+            bdx = hd // vec_size
+            bdy = group
+            lanes_d = bdx * bdy
+            num_threads = lanes_d if lanes_d > 128 else 128
+            bdz = num_threads // lanes_d
+            tile_size_per_bdx = (2 if kv_bytes == 1 else 4) if group == 1 else 1
+            num_stages_smem = 2
+            staged_d = 2 * num_stages_smem * tile_size_per_bdx * bdy * bdz * hd * kv_bytes
+            offsets_d = tile_size_per_bdx * num_threads * 8
+            exchange_d = 2 * bdy * bdz * 4
+            tail_d = offsets_d if offsets_d > exchange_d else exchange_d
+            dec_smem = staged_d + tail_d
+
+            if bdx <= 32 and dec_smem <= dev.max_smem_optin:
+                per_sm_d = max(1, min(4, dev.max_smem // max(dec_smem + 1024, 1)))
+                max_grid = sm_count * per_sm_d
+                padded_batch = max(call.bucket_rows, max_grid // kvh)
+                force_split = 1 if has_sinks else 0
+                plan_bytes = _fa2_decode_plan_bytes(padded_batch, max_lanes)
+                if has_mask:
+                    arm_var = "MaskedWindowSoftcap" if softcap > 0.0 else ("MaskedWindow" if window_left >= 0 else "MaskedFull")
+                else:
+                    arm_var = "VariantWindowSoftcap" if softcap > 0.0 else ("VariantWindow" if window_left >= 0 else "VariantFull")
+                params_ty = "DecodeParams8" if kv_fp8 else "DecodeParams"
+                prep = launch(
+                    key = "fa2_dec_w{}_pb{}_ml{}_wh0_fs{}".format(window_left, padded_batch, max_lanes, force_split),
+                    source = "fa2.cu",
+                    entry = "pie_fa2_decode_prepare",
+                    grid = [1, 1, 1],
+                    block = [256, 1, 1],
+                    plan_bytes = plan_bytes,
+                    args = [
+                        SEQ_KV_META,
+                        STEP_PLAN,
+                        WINDOW,
+                        u32_val(padded_batch),
+                        u32_val(max_lanes),
+                        i32_val(window_left),
+                        u32_val(0),
+                        u32_val(force_split),
+                        NULL_PTR,
+                    ],
+                )
+                work = launch(
+                    source = "fa2.cu",
+                    entry = "::pie::attn::fa2::pie_fa2_decode_paged<::pie::attn::fa2::PosEncodingMode::kNone, {}, {}, {}, {}, {}, {}, ::pie::attn::fa2::{}, ::pie::attn::fa2::{}>".format(
+                        num_stages_smem, tile_size_per_bdx, vec_size, bdx, bdy, bdz, arm_var, params_ty
+                    ),
+                    grid = [padded_batch, kvh, 1],
+                    block = [bdx, bdy, bdz],
+                    smem = dec_smem,
+                    programmatic = pdl,
+                    args = [
+                        IN("q", offset = False),
+                        KV_K(kv_slot),
+                        KV_V(kv_slot),
+                        SEQ_KV_META,
+                        STEP_PLAN,
+                        SCRATCH,
+                        out_arg,
+                        lse_arg,
+                        u32_val(padded_batch),
+                        u32_val(max_lanes),
+                        u32_val(qh),
+                        u32_val(kvh),
+                        u32_val(hd),
+                        u32_val(k_stride),
+                        i32_val(window_left),
+                        sm_scale,
+                        softcap,
+                        u32_val(1 if has_mask else 0),
+                    ],
+                )
+                merge = _build_merge_pass(
+                    call, dev, out_slot, lse_slot, sink_slot, hd, qh, padded_batch, max_lanes, call.bucket_rows, padded_batch, hd, False
+                )
+                return plan(
+                    step_prepare = prep,
+                    passes = [work, merge],
+                    scratch_bytes = _fa2_scratch_bytes(padded_batch, qh, hd),
+                )
+
+    # -----------------------------------------------------------------------
+    # 2. PREFILL PATH (and wide-group decode > 16): SM100a tcgen05, then FA2
+    # -----------------------------------------------------------------------
+    if fa2_hd_ok:
+        if not is_decode:
+            tc5_pass = _try_prefill_sm100(
+                call, dev, kv_slot, out_slot, sink_slot, lse_slot,
+                hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes,
+            )
+            if tc5_pass != None:
+                return tc5_pass
+
+        lk = call.attr("kv_live_k", 0)
+        lv = call.attr("kv_live_v", 0)
+        use_live = (
+            call.tuning("fa2_live", False)
+            and not kv_fp8
+            and lk > 0
+            and lv > 0
+            and not (lk == hd and lv == hd)
+            and lk <= hd
+            and lv >= 64
+            and lv <= hd
+            and lk % 16 == 0
+            and lv % 16 == 0
+        )
+        dqk = lk if use_live else hd
+        dvo = lv if use_live else hd
+
+        eff_batch = max(1, min(max_lanes, call.bucket_rows))
+        max_seq_len = max(1, call.bucket_rows - (eff_batch - 1)) if eff_batch > 1 else call.bucket_rows
+        avg_packed = max_seq_len * group
+        if dqk >= 512:
+            cta_tile_q = 16 if avg_packed <= 32 else 32
+        elif avg_packed > 64 and dqk < 256:
+            cta_tile_q = 128
+        elif avg_packed > 16:
+            cta_tile_q = 64
+        else:
+            cta_tile_q = 16
+
+        geom = _fa2_prefill_geometry(hd, dqk, dvo, cta_tile_q, kv_bytes, dev)
+        if geom == None and cta_tile_q != 16:
+            cta_tile_q = 16
+            geom = _fa2_prefill_geometry(hd, dqk, dvo, cta_tile_q, kv_bytes, dev)
+
+        if geom != None:
+            num_mma_q = geom[0]
+            num_mma_kv = geom[1]
+            num_mma_d_qk = geom[2]
+            num_mma_d_vo = geom[3]
+            num_warps_q = geom[4]
+            num_warps_kv = geom[5]
+            pre_smem = geom[6]
+
+            ctas_per_sm = max(call.tuning("prefill_ctas_per_sm", 2), 1)
+            max_batch_if_split = max(1, (ctas_per_sm * sm_count) // kvh)
+            total_tiles_q = _cdiv(call.bucket_rows * group, cta_tile_q) + eff_batch - 1
+            split_worthwhile = _cdiv(call.bucket_rows * group, cta_tile_q) * 2 <= max_batch_if_split
+            need_f32_sink_merge = has_sinks and sink_is_f32
+            allow_split = 1 if (split_worthwhile or need_f32_sink_merge) else 0
+            force_split = 1 if need_f32_sink_merge else 0
+            padded_batch = max(max_batch_if_split, total_tiles_q) if split_worthwhile else total_tiles_q
+            partial_rows_cap = padded_batch * _cdiv(cta_tile_q, group) if allow_split != 0 else 0
+            max_rows = max(call.bucket_rows, 1)
+            plan_bytes = _fa2_prefill_plan_bytes(padded_batch, max_lanes, max_rows)
+
+            if has_mask:
+                mask_mode = "kCustom"
+                arm_var = "VariantCustomSoftcap" if softcap > 0.0 else "VariantCustom"
+            elif window_left >= 0:
+                mask_mode = "kCausal" if causal_bool else "kNone"
+                arm_var = "VariantWindowSoftcap" if softcap > 0.0 else "VariantWindow"
+            else:
+                mask_mode = "kCausal" if causal_bool else "kNone"
+                arm_var = "VariantFullSoftcap" if softcap > 0.0 else "VariantFull"
+            params_ty = "PrefillParams8" if kv_fp8 else "PrefillParams"
+            pages_suffix = (", ::pie::attn::fa2::" + params_ty + ", __nv_fp8_e4m3") if kv_fp8 else ""
+
+            prep = launch(
+                key = "fa2_pre_w{}_pb{}_ml{}_mr{}_ctq{}_g{}_as{}_fs{}".format(
+                    window_left, padded_batch, max_lanes, max_rows, cta_tile_q, group, allow_split, force_split
+                ),
+                source = "fa2.cu",
+                entry = "pie_fa2_prefill_prepare",
+                grid = [1, 1, 1],
+                block = [256, 1, 1],
+                plan_bytes = plan_bytes,
+                args = [
+                    SEQ_KV_META,
+                    STEP_PLAN,
+                    WINDOW,
+                    u32_val(padded_batch),
+                    u32_val(max_lanes),
+                    u32_val(max_rows),
+                    u32_val(cta_tile_q),
+                    u32_val(group),
+                    i32_val(window_left),
+                    u32_val(allow_split),
+                    u32_val(force_split),
+                    NULL_PTR,
+                ],
+            )
+            work = launch(
+                source = "fa2.cu",
+                entry = "::pie::attn::fa2::pie_fa2_prefill_paged<::pie::attn::fa2::PagedTraits<::pie::attn::fa2::MaskMode::{}, {}, {}, {}, {}, {}, {}, {}, ::pie::attn::fa2::{}{}>, ::pie::attn::fa2::{}>".format(
+                    mask_mode, cta_tile_q, num_mma_q, num_mma_kv, num_mma_d_qk, num_mma_d_vo, num_warps_q, num_warps_kv, arm_var, pages_suffix, params_ty
+                ),
+                grid = [padded_batch, 1, kvh],
+                block = [32, num_warps_q, num_warps_kv],
+                smem = pre_smem,
+                args = [
+                    IN("q", offset = False),
+                    KV_K(kv_slot),
+                    KV_V(kv_slot),
+                    SEQ_KV_META,
+                    STEP_PLAN,
+                    SCRATCH if allow_split != 0 else NULL_PTR,
+                    out_arg,
+                    lse_arg,
+                    sink_arg if (has_sinks and not sink_is_f32) else NULL_PTR,
+                    u32_val(padded_batch),
+                    u32_val(max_lanes),
+                    u32_val(max_rows),
+                    u32_val(partial_rows_cap),
+                    u32_val(qh),
+                    u32_val(kvh),
+                    u32_val(hd),
+                    u32_val(k_stride),
+                    i32_val(window_left),
+                    sm_scale,
+                    softcap,
+                ],
+            )
+            if allow_split == 0:
+                return plan(step_prepare = prep, passes = [work], scratch_bytes = 0)
+            merge = _build_merge_pass(
+                call, dev, out_slot, lse_slot, sink_slot, hd, qh, padded_batch, max_lanes, max_rows, partial_rows_cap, dvo, True
+            )
+            return plan(
+                step_prepare = prep,
+                passes = [work, merge],
+                scratch_bytes = _fa2_scratch_bytes(partial_rows_cap, qh, hd),
+            )
+
+    # -----------------------------------------------------------------------
+    # 3. FALLBACK PATH (`paged.cu`) for non-FA2 head dims (e.g. hd=96)
+    # -----------------------------------------------------------------------
+    if hd > 128 or kv_fp8 or has_lse or (has_sinks and not sink_is_f32):
+        return None
     max_splits = 16
-    eff_lanes = min(max_lanes, call.bucket_rows)
     if call.bucket_rows == 1:
         max_work_items = 16
     elif call.bucket_rows <= 16:
@@ -22,17 +755,14 @@ def _cuda_paged_attn(call, dev):
     else:
         max_work_items = call.bucket_rows
     plan_bytes = 16 + max_work_items * 32
-    group = qh // kvh
     use_gqa = (hd == 64 or hd == 128) and (group == 1 or group == 2 or group == 4 or group == 8)
     use_warp = (hd == 64 or hd == 128) and not use_gqa
     work_entry = "pie_paged_attn_bf16_gqa_d{}_g{}".format(hd, group) if use_gqa else ("pie_paged_attn_bf16_warp" if use_warp else "pie_paged_attn_bf16")
     work_grid_y = kvh if use_gqa else qh
     work_block = (256 if hd == 128 else 128) if use_gqa else (32 if use_warp else (64 if hd <= 64 else 128))
-    # Fixed 65536-word (256 KiB) zero-initialized prefix at offset 0 of `SCRATCH`
-    # for `use_gqa` atomic split-KV counters so `partial_o` from a larger bucket
-    # never overlaps `split_counters` of a smaller bucket (`paged.cu`).
     split_counter_floats = 65536 if use_gqa else 0
     scratch_bytes = (split_counter_floats + call.bucket_rows * qh * max_splits * (hd + 1)) * 4
+    eff_scale = sm_scale if sm_scale > 0.0 else 0.08838835
 
     prep = launch(
         key = "paged_attn_plan_w{}_c{}".format(window_len, causal),
@@ -43,53 +773,48 @@ def _cuda_paged_attn(call, dev):
         plan_bytes = plan_bytes,
         args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, max_splits, NULL_PTR],
     )
-    k_stride = call.attr("k_page_stride_elems", 0)
-    v_stride = call.attr("v_page_stride_elems", 0)
     work = launch(
         source = "paged.cu",
         entry = work_entry,
         grid = [max_work_items, work_grid_y, 1],
         block = [work_block, 1, 1],
-        # Only the GQA work kernels wait on their producer (`pdl_wait`).
         programmatic = use_gqa,
         args = [
             IN("q", offset = False),
-            KV_K("kv"),
-            KV_V("kv"),
+            KV_K(kv_slot),
+            KV_V(kv_slot),
             SEQ_KV_META,
             STEP_PLAN,
-            IN("sinks", offset = False) if call.has("sinks") else NULL_PTR,
+            sink_arg,
             SCRATCH,
-            OUT("out", offset = False),
+            out_arg,
             call.bucket_rows,
             qh,
             kvh,
             hd,
             u64_val(k_stride),
             u64_val(v_stride),
-            sm_scale,
+            eff_scale,
             softcap,
             max_splits,
         ],
     )
     if use_gqa:
-        return plan(
-            step_prepare = prep,
-            passes = [work],
-            scratch_bytes = scratch_bytes,
-        )
+        return plan(step_prepare = prep, passes = [work], scratch_bytes = scratch_bytes)
     merge = launch(
         source = "paged.cu",
         entry = "pie_paged_merge_bf16",
         grid = [call.bucket_rows, qh, 1],
         block = [64 if hd <= 64 else 128, 1, 1],
-        args = [STEP_PLAN, SCRATCH, OUT("out", offset = False), call.bucket_rows, qh, hd, max_splits],
+        args = [STEP_PLAN, SCRATCH, out_arg, call.bucket_rows, qh, hd, max_splits],
     )
-    return plan(
-        step_prepare = prep,
-        passes = [work, merge],
-        scratch_bytes = scratch_bytes,
-    )
+    return plan(step_prepare = prep, passes = [work, merge], scratch_bytes = scratch_bytes)
+
+def _cuda_paged_attn(call, dev):
+    return _cuda_paged_attn_common(call, dev, "kv", "out", "sinks", "lse")
+
+def _cuda_lse_sink(call, dev):
+    return _cuda_paged_attn_common(call, dev, "cache", "o_out", "sink", "")
 
 kernel(
     "attn.paged",
@@ -97,6 +822,16 @@ kernel(
     stage = "pre",
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _cuda_paged_attn),
+    ],
+)
+
+kernel(
+    "fused.lse_sink",
+    target = "cuda",
+    stage = "pre",
+    forbids_aliasing = True,
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _cuda_lse_sink),
     ],
 )
 

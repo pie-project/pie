@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/attn/prefill_sm100.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+//!
 //! The tcgen05 prefill over a paged bf16 KV cache (`attn/tc5_fmha.cuh`), for
 //! the shapes it serves: a causal or full prefill, sliding or not, without a
 //! mask, a relative bias or a log-sum-exp, at a 64-, 128-, 256- or 512-wide

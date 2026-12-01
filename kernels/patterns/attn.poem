@@ -525,8 +525,9 @@ def _pat_lse_sink(masked):
 pattern_def(
     symbol = "fused.lse_sink",
     patterns = [_pat_lse_sink(False), _pat_lse_sink(True)],
-    ins = ["q", "plan", "cache", "mask", "sink"],
+    ins = ["q", "plan", "cache", "sink", "mask"],
     outs = ["o_out"],
+    attrs = ["head_dim", "kv_heads", "sm_scale", "window"],
     priority = 10,
 )
 

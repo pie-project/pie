@@ -358,18 +358,23 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
             } => {
-                // Tier-1 `.poem` `attn.paged` dispatch (`kernels/{cuda,rocm}/attn/attn.poem`)
-                // for native BF16 paged KV pools across decode (`is_decode_plan`) and
-                // short ragged prefill (`<= 16` rows), including sliding window, causal &
-                // non-causal, and fire-staged custom/tree/wide masks. Long compute-bound
-                // prefill (`> 16` rows) stays on built-in Tensor Core `fa2::prefill` until
-                // P2 migrates Tensor Core MMA prefill into `kernels/cuda/attn/`.
+                // Tier-1 `.poem` `attn.paged` dispatch (`kernels/{cuda,rocm}/attn/attn.poem`):
+                // - CUDA: dispatches BOTH decode (`decode_gqa_sm80` / FA2 Tensor Core) and
+                //   prefill (SM100a tcgen05 / FA2 Tensor Core) across ALL prompt lengths
+                //   (`span_rows`), BF16 & E4M3 KV pools, padded live widths, sliding window,
+                //   causal & non-causal, and fire-staged custom/tree/wide masks.
+                // - ROCm: unchanged (`is_decode_plan || span_rows <= 16` over BF16 pools).
                 let mask_supported = match *mask {
                     None => true,
                     Some(m) => self.is_port_value(m),
                 };
-                let span_rows = self.window().span().rows;
-                let use_poem_paged = self.is_decode_plan(*plan) || (span_rows > 0 && span_rows <= 16);
+                #[cfg(feature = "rocm")]
+                let use_poem_paged = {
+                    let span_rows = self.window().span().rows;
+                    self.is_decode_plan(*plan) || (span_rows > 0 && span_rows <= 16)
+                };
+                #[cfg(not(feature = "rocm"))]
+                let use_poem_paged = true;
                 if mask_supported
                     && use_poem_paged
                     && let Some(packs) = self.loaded_packs()
@@ -377,15 +382,21 @@ impl Run<'_> {
                 {
                     let pool = self.pool_absolute(*cache);
                     let q_t = self.tensor(*q);
-                    if pool.keys.dtype == dtype::Dtype::Bf16
+                    #[cfg(feature = "rocm")]
+                    let pool_ok = pool.keys.dtype == dtype::Dtype::Bf16
                         && pool.values.dtype == dtype::Dtype::Bf16
+                        && pool.live == [0, 0];
+                    #[cfg(not(feature = "rocm"))]
+                    let pool_ok = attn::kv::native_bf16(&pool) || attn::kv::native_e4m3(&pool);
+                    let k_bpe = pool.keys.dtype.bits().div_ceil(8).max(1);
+                    let v_bpe = pool.values.dtype.bits().div_ceil(8).max(1);
+                    if pool_ok
                         && q_t.dtype == dtype::Dtype::Bf16
-                        && pool.live == [0, 0]
                         && *head_dim > 0
                         && q_t.width.is_multiple_of(*head_dim)
                         && let (Ok(k_stride), Ok(v_stride)) = (
-                            u32::try_from(pool.page_stride[0] / 2),
-                            u32::try_from(pool.page_stride[1] / 2),
+                            u32::try_from(pool.page_stride[0] / k_bpe),
+                            u32::try_from(pool.page_stride[1] / v_bpe),
                         )
                     {
                         let q_heads = q_t.width / *head_dim;
@@ -415,7 +426,7 @@ impl Run<'_> {
                                 symbol: "attn.paged".to_owned(),
                                 alt: 0,
                                 ins: vec![Some(*q), Some(*cache), None].into(),
-                                outs: vec![Some(*o)].into(),
+                                outs: vec![Some(*o), None].into(),
                                 attrs: vec![
                                     poem_ir::BoundAttr::U32(*head_dim),
                                     poem_ir::BoundAttr::U32(q_heads),
@@ -540,6 +551,96 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
             } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let mask_supported = match *mask {
+                        None => true,
+                        Some(m) => self.is_port_value(m),
+                    };
+                    let floor_ok =
+                        floor.is_none() || !self.ctx().tuning().compressed_replay();
+                    if mask_supported
+                        && floor_ok
+                        && let Some(packs) = self.loaded_packs()
+                        && packs.has_attn_paged()
+                    {
+                        let pool = self.pool_absolute(*cache);
+                        let q_t = self.tensor(*q);
+                        let pool_ok =
+                            attn::kv::native_bf16(&pool) || attn::kv::native_e4m3(&pool);
+                        let k_bpe = pool.keys.dtype.bits().div_ceil(8).max(1);
+                        let v_bpe = pool.values.dtype.bits().div_ceil(8).max(1);
+                        if pool_ok
+                            && q_t.dtype == dtype::Dtype::Bf16
+                            && *head_dim > 0
+                            && q_t.width.is_multiple_of(*head_dim)
+                            && let (Ok(k_stride), Ok(v_stride)) = (
+                                u32::try_from(pool.page_stride[0] / k_bpe),
+                                u32::try_from(pool.page_stride[1] / v_bpe),
+                            )
+                        {
+                            let q_heads = q_t.width / *head_dim;
+                            let span = self.window().span();
+                            let live_rows = if span.rows > 0 { span.rows } else { q_t.rows };
+                            let max_lanes = self
+                                .fire_lanes()
+                                .max(span.lanes)
+                                .max(self.window_bucket_rows(live_rows))
+                                .max(1);
+                            let mask_bits_ptr = self
+                                .applied_masks(*mask)
+                                .or_else(|| (!*causal).then(|| self.maybe_mask_bits()).flatten())
+                                .map_or(0, |t| t.ptr);
+                            let is_decode = self.is_decode_plan(*plan);
+                            let hnd_layout = pool.layout != 0;
+                            let mask_ready = mask_bits_ptr == 0
+                                || (self.mask_indptr().is_some()
+                                    && (!is_decode || self.mask_origin().is_some()));
+                            let has_mask = mask_bits_ptr != 0 && mask_ready;
+                            if mask_ready {
+                                let call = poem_ir::BoundCall {
+                                    symbol: "attn.paged".to_owned(),
+                                    alt: 0,
+                                    ins: vec![Some(*q), Some(*cache), None].into(),
+                                    outs: vec![Some(*o), Some(*lse)].into(),
+                                    attrs: vec![
+                                        poem_ir::BoundAttr::U32(*head_dim),
+                                        poem_ir::BoundAttr::U32(q_heads),
+                                        poem_ir::BoundAttr::U32(*kv_heads),
+                                        poem_ir::BoundAttr::U32(window.unwrap_or(0)),
+                                        poem_ir::BoundAttr::Bool(*causal),
+                                        poem_ir::BoundAttr::F32(*sm_scale),
+                                        poem_ir::BoundAttr::F32(0.0),
+                                        poem_ir::BoundAttr::U32(max_lanes),
+                                        poem_ir::BoundAttr::U32(k_stride),
+                                        poem_ir::BoundAttr::U32(v_stride),
+                                        poem_ir::BoundAttr::Bool(is_decode),
+                                        poem_ir::BoundAttr::Bool(hnd_layout),
+                                        poem_ir::BoundAttr::Bool(has_mask),
+                                        poem_ir::BoundAttr::U32(0),
+                                    ]
+                                    .into(),
+                                };
+                                match packs.try_dispatch_attn_paged(
+                                    self,
+                                    &call,
+                                    *cache,
+                                    live_rows,
+                                    mask_bits_ptr,
+                                ) {
+                                    Ok(true) => return Ok(()),
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        return Err(crate::kernels_cuda::Error::Backend {
+                                            op: "attn.paged",
+                                            detail: format!("{e}"),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if self.is_decode_plan(*plan) {
                     return attn::decode_lse(
                         self.ctx(),

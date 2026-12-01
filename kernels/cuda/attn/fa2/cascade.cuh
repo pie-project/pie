@@ -48,23 +48,13 @@ __device__ __forceinline__ void threadblock_sync_state(state_t<vec_size>& st, DT
 
 template <uint32_t vec_size, uint32_t bdx, uint32_t bdy, uint32_t num_smem_stages, typename DTypeIn,
           typename DTypeO, typename IdType>
-__global__ void PersistentVariableLengthMergeStatesKernel(
+__device__ __forceinline__ void PersistentVariableLengthMergeStatesDevice(
     DTypeIn* __restrict__ V, float* __restrict__ S, IdType* indptr, DTypeO* __restrict__ v_merged,
-    float* __restrict__ s_merged, uint32_t max_seq_len, uint32_t* __restrict__ seq_len_ptr,
-    uint32_t num_heads, const uint32_t* __restrict__ win) {
+    float* __restrict__ s_merged, uint32_t seq_len, uint32_t row_base, uint32_t num_heads) {
   uint32_t tx = threadIdx.x, ty = threadIdx.y;
   uint32_t cta_id = blockIdx.x;
   uint32_t num_ctas = gridDim.x;
 
-  // pie: the staged lengths are read only once the producer is done
-  // (`kernel.pdl`).
-#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-  const uint32_t staged = seq_len_ptr ? *seq_len_ptr : max_seq_len;
-  const uint32_t seq_len = (win != nullptr && win[0] < staged) ? win[0] : staged;
-  const uint32_t row_base = win != nullptr ? win[1] : 0;
-  uint32_t num_iters = ceil_div(seq_len * num_heads, num_ctas);
   constexpr uint32_t vec_bits = sizeof(DTypeIn) * vec_size * 8;
   constexpr uint32_t head_dim = vec_size * bdx;
   extern __shared__ uint8_t smem[];
@@ -156,6 +146,25 @@ __global__ void PersistentVariableLengthMergeStatesKernel(
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.launch_dependents;");
 #endif
+}
+
+template <uint32_t vec_size, uint32_t bdx, uint32_t bdy, uint32_t num_smem_stages, typename DTypeIn,
+          typename DTypeO, typename IdType>
+__global__ void PersistentVariableLengthMergeStatesKernel(
+    DTypeIn* __restrict__ V, float* __restrict__ S, IdType* indptr, DTypeO* __restrict__ v_merged,
+    float* __restrict__ s_merged, uint32_t max_seq_len, uint32_t* __restrict__ seq_len_ptr,
+    uint32_t num_heads, const uint32_t* __restrict__ win) {
+  // pie: the staged lengths are read only once the producer is done
+  // (`kernel.pdl`).
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+  const uint32_t staged = seq_len_ptr ? *seq_len_ptr : max_seq_len;
+  const uint32_t seq_len = (win != nullptr && win[0] < staged) ? win[0] : staged;
+  const uint32_t row_base = win != nullptr ? win[1] : 0;
+  PersistentVariableLengthMergeStatesDevice<vec_size, bdx, bdy, num_smem_stages, DTypeIn, DTypeO,
+                                            IdType>(V, S, indptr, v_merged, s_merged, seq_len,
+                                                    row_base, num_heads);
 }
 
 }

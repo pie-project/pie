@@ -478,51 +478,56 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         panic!("attn.paged must be KernelImpl::PoemConfigure");
     };
 
-    let paged_src = poem_compiler::kernels::builtin_kernel_source("cuda/attn/paged.cu")
-        .expect("cuda/attn/paged.cu must be embedded");
     let target_arch = engine_cuda::jit::gpu_arch_flag(cc_major as u32, cc_minor as u32, false);
-    let compiled = engine_cuda::jit::compile_nvrtc(
-        "cuda/attn/paged.cu",
-        paged_src,
-        &target_arch,
-        &[],
-        &[],
-        &[
-            "pie_paged_step_prepare",
-            "pie_paged_attn_bf16",
-            "pie_paged_attn_bf16_warp",
-            "pie_paged_attn_bf16_gqa_d128_g4",
-            "pie_paged_attn_bf16_gqa_d64_g4",
-            "pie_paged_merge_bf16",
-        ],
-    )
-    .expect("NVRTC compile of kernels/cuda/attn/paged.cu");
-
-    let mut module: dr::CUmodule = core::ptr::null_mut();
-    #[allow(unsafe_code)]
-    let (fn_prep, fn_work_scalar, fn_work_warp, fn_work_gqa_d128_g4, fn_work_gqa_d64_g4, fn_merge) = unsafe {
-        assert_eq!(
-            dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
-            dr::CUresult::CUDA_SUCCESS
-        );
-        let get_fn = |name: &str| -> dr::CUfunction {
-            let lowered = compiled.lowered_names.get(name).map_or(name, String::as_str);
-            let cname = CString::new(lowered).unwrap();
-            let mut f: dr::CUfunction = core::ptr::null_mut();
+    let mut loaded_mods: std::collections::HashMap<(String, String), (dr::CUmodule, dr::CUfunction)> =
+        std::collections::HashMap::new();
+    let mut resolve_fn = |source: &str, entry: &str, smem: u32| -> dr::CUfunction {
+        let key = (source.to_owned(), entry.to_owned());
+        if let Some(&(_, f)) = loaded_mods.get(&key) {
+            return f;
+        }
+        let rel = format!("cuda/attn/{source}");
+        let src = poem_compiler::kernels::builtin_kernel_source(&rel)
+            .unwrap_or_else(|| panic!("embedded `{rel}` missing"));
+        let compiled = engine_cuda::jit::compile_nvrtc(
+            &rel,
+            src,
+            &target_arch,
+            &[],
+            &[],
+            &[entry],
+        )
+        .unwrap_or_else(|e| panic!("NVRTC compile of `{rel}` (`{entry}`): {e}"));
+        let mut module: dr::CUmodule = core::ptr::null_mut();
+        let mut func: dr::CUfunction = core::ptr::null_mut();
+        #[allow(unsafe_code)]
+        unsafe {
             assert_eq!(
-                dr::cuModuleGetFunction(&raw mut f, module, cname.as_ptr()),
+                dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
                 dr::CUresult::CUDA_SUCCESS
             );
-            f
-        };
-        (
-            get_fn("pie_paged_step_prepare"),
-            get_fn("pie_paged_attn_bf16"),
-            get_fn("pie_paged_attn_bf16_warp"),
-            get_fn("pie_paged_attn_bf16_gqa_d128_g4"),
-            get_fn("pie_paged_attn_bf16_gqa_d64_g4"),
-            get_fn("pie_paged_merge_bf16"),
-        )
+            let lowered = compiled
+                .lowered_names
+                .get(entry)
+                .map_or(entry, String::as_str);
+            let cname = CString::new(lowered).unwrap();
+            assert_eq!(
+                dr::cuModuleGetFunction(&raw mut func, module, cname.as_ptr()),
+                dr::CUresult::CUDA_SUCCESS
+            );
+            if smem > 48 * 1024 {
+                assert_eq!(
+                    dr::cuFuncSetAttribute(
+                        func,
+                        dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        smem as i32,
+                    ),
+                    dr::CUresult::CUDA_SUCCESS
+                );
+            }
+        }
+        loaded_mods.insert(key, (module, func));
+        func
     };
 
     let q_heads = 8u32;
@@ -606,6 +611,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             bucket_rows: total_q,
             ..Default::default()
         };
+        let is_decode = case.q_lens.iter().all(|&ql| ql == 1);
         call_snap.dtypes.insert("q".into(), Dtype::Bf16);
         call_snap.cols.insert("q".into(), q_heads * head_dim);
         call_snap.attrs.insert("head_dim".into(), BoundAttr::U32(head_dim));
@@ -615,6 +621,11 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         call_snap.attrs.insert("causal".into(), BoundAttr::Bool(case.causal));
         call_snap.attrs.insert("sm_scale".into(), BoundAttr::F32(sm_scale));
         call_snap.attrs.insert("max_lanes".into(), BoundAttr::U32(16));
+        call_snap.attrs.insert("is_decode".into(), BoundAttr::Bool(is_decode));
+        call_snap.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
+        call_snap.attrs.insert("kv_fp8".into(), BoundAttr::Bool(false));
+        call_snap.attrs.insert("hnd_layout".into(), BoundAttr::Bool(false));
+        call_snap.attrs.insert("has_mask".into(), BoundAttr::Bool(false));
 
         let plan = poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
             .expect("eval attn.poem configure")
@@ -723,161 +734,118 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         };
         d_meta.write(0, meta_bytes).expect("upload meta");
 
-        let d_step_plan = Buffer::zeroed(prep.plan_bytes as usize).expect("d_step_plan");
-        let d_scratch = Buffer::zeroed(plan.scratch_bytes as usize).expect("d_scratch");
+        let d_step_plan = Buffer::zeroed(prep.plan_bytes.max(64) as usize).expect("d_step_plan");
+        let d_scratch = Buffer::zeroed(plan.scratch_bytes.max(64) as usize).expect("d_scratch");
         let d_out = Buffer::zeroed(q_h.len() * 2).expect("d_out");
         let d_counter = Buffer::zeroed(4).expect("d_counter");
 
-        let fn_work = if work_pass.entry == "pie_paged_attn_bf16_gqa_d128_g4" {
-            fn_work_gqa_d128_g4
-        } else if work_pass.entry == "pie_paged_attn_bf16_gqa_d64_g4" {
-            fn_work_gqa_d64_g4
-        } else if work_pass.entry == "pie_paged_attn_bf16_warp" {
-            fn_work_warp
-        } else {
-            fn_work_scalar
-        };
-        let max_work_items = work_pass.grid[0];
-        let max_splits = 16u32;
+        let prep_smem = prep.pass.max_dynamic_smem.max(prep.pass.shared_mem_bytes);
+        let fn_prep = resolve_fn(&prep.pass.source, &prep.pass.entry, prep_smem);
+        let work_smem = work_pass.max_dynamic_smem.max(work_pass.shared_mem_bytes);
+        let fn_work = resolve_fn(&work_pass.source, &work_pass.entry, work_smem);
+        let fn_merge = merge_pass.map(|mp| {
+            let smem = mp.max_dynamic_smem.max(mp.shared_mem_bytes);
+            (resolve_fn(&mp.source, &mp.entry, smem), mp, smem)
+        });
 
-        let launch_step_4_layers = || {
-            let mut p_meta = d_meta.ptr();
-            let mut p_plan = d_step_plan.ptr();
-            let mut p_win = 0u64;
-            let mut p_max_wi = max_work_items;
-            let mut p_wlen = case.window_len;
-            let mut p_causal = u32::from(case.causal);
-            let mut p_max_sp = max_splits;
-            let mut p_counter = d_counter.ptr();
-            let mut prep_args: [*mut c_void; 8] = [
-                (&raw mut p_meta).cast(),
-                (&raw mut p_plan).cast(),
-                (&raw mut p_win).cast(),
-                (&raw mut p_max_wi).cast(),
-                (&raw mut p_wlen).cast(),
-                (&raw mut p_causal).cast(),
-                (&raw mut p_max_sp).cast(),
-                (&raw mut p_counter).cast(),
-            ];
-            let prep_cfg = dr::CUlaunchConfig {
-                gridDimX: prep.pass.grid[0],
-                gridDimY: prep.pass.grid[1],
-                gridDimZ: prep.pass.grid[2],
-                blockDimX: prep.pass.block[0],
-                blockDimY: prep.pass.block[1],
-                blockDimZ: prep.pass.block[2],
-                sharedMemBytes: 0,
+        let launch_pass = |func: dr::CUfunction,
+                           pass: &poem_ir::LaunchPass,
+                           smem: u32,
+                           counter_on_last_null: bool| {
+            let n = pass.args.len();
+            let mut storage: Vec<[u8; 8]> = Vec::with_capacity(n);
+            for (idx, arg) in pass.args.iter().enumerate() {
+                let mut slot = [0u8; 8];
+                match arg {
+                    poem_ir::LaunchArg::InPtr { slot: s, .. } => {
+                        let ptr = if s == "q" { d_q.ptr() } else { 0u64 };
+                        slot.copy_from_slice(&ptr.to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::OutPtr { slot: s, .. } => {
+                        let ptr = if s == "out" { d_out.ptr() } else { 0u64 };
+                        slot.copy_from_slice(&ptr.to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::KvPages { plane, .. } => {
+                        let ptr = match plane {
+                            0 => d_k.ptr(),
+                            1 => d_v.ptr(),
+                            _ => 0u64,
+                        };
+                        slot.copy_from_slice(&ptr.to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::SeqKvMeta => {
+                        slot.copy_from_slice(&d_meta.ptr().to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::StepPlan => {
+                        slot.copy_from_slice(&d_step_plan.ptr().to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::ScratchPtr => {
+                        slot.copy_from_slice(&d_scratch.ptr().to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::DeviceWindowPtr => {
+                        slot.copy_from_slice(&0u64.to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::NullPtr => {
+                        let ptr = if counter_on_last_null && idx + 1 == n {
+                            d_counter.ptr()
+                        } else {
+                            0u64
+                        };
+                        slot.copy_from_slice(&ptr.to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::ConstU32(v) => {
+                        slot[..4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::ConstI32(v) => {
+                        slot[..4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::ConstF32(v) => {
+                        slot[..4].copy_from_slice(&v.to_bits().to_le_bytes());
+                    }
+                    poem_ir::LaunchArg::ConstU64(v) => {
+                        slot.copy_from_slice(&v.to_le_bytes());
+                    }
+                    other => panic!("unexpected LaunchArg in paged attn Gate A test: {other:?}"),
+                }
+                storage.push(slot);
+            }
+            let mut ptrs: Vec<*mut c_void> = storage
+                .iter_mut()
+                .map(|b| b.as_mut_ptr().cast::<c_void>())
+                .collect();
+            let cfg = dr::CUlaunchConfig {
+                gridDimX: pass.grid[0],
+                gridDimY: pass.grid[1],
+                gridDimZ: pass.grid[2],
+                blockDimX: pass.block[0],
+                blockDimY: pass.block[1],
+                blockDimZ: pass.block[2],
+                sharedMemBytes: smem,
                 hStream: stream.cast(),
                 attrs: core::ptr::null_mut(),
                 numAttrs: 0,
             };
-            // Launch `pie_paged_step_prepare` STRICTLY ONCE for all 4 layers!
             #[allow(unsafe_code)]
             unsafe {
                 assert_eq!(
-                    dr::cuLaunchKernelEx(
-                        &raw const prep_cfg,
-                        fn_prep,
-                        prep_args.as_mut_ptr(),
-                        core::ptr::null_mut(),
-                    ),
-                    dr::CUresult::CUDA_SUCCESS
+                    dr::cuLaunchKernelEx(&raw const cfg, func, ptrs.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::CUresult::CUDA_SUCCESS,
+                    "cuLaunchKernelEx failed for `{}` in `{}`",
+                    pass.entry,
+                    pass.source
                 );
             }
+        };
+
+        let launch_step_4_layers = || {
+            // Launch `step_prepare` STRICTLY ONCE for all 4 layers!
+            launch_pass(fn_prep, &prep.pass, prep_smem, true);
 
             // Simulate 4 transformer layers sharing the same `STEP_PLAN` slab.
             for _layer in 0..4 {
-                let mut p_q = d_q.ptr();
-                let mut p_k = d_k.ptr();
-                let mut p_v = d_v.ptr();
-                let mut p_sinks = 0u64;
-                let mut p_scratch = d_scratch.ptr();
-                let mut p_out = d_out.ptr();
-                let mut p_bucket = total_q;
-                let mut p_qh = q_heads;
-                let mut p_kvh = kv_heads;
-                let mut p_hd = head_dim;
-                let mut p_kstride = 0u64;
-                let mut p_vstride = 0u64;
-                let mut p_scale = sm_scale;
-                let mut p_softcap = 0.0f32;
-                let mut work_args: [*mut c_void; 17] = [
-                    (&raw mut p_q).cast(),
-                    (&raw mut p_k).cast(),
-                    (&raw mut p_v).cast(),
-                    (&raw mut p_meta).cast(),
-                    (&raw mut p_plan).cast(),
-                    (&raw mut p_sinks).cast(),
-                    (&raw mut p_scratch).cast(),
-                    (&raw mut p_out).cast(),
-                    (&raw mut p_bucket).cast(),
-                    (&raw mut p_qh).cast(),
-                    (&raw mut p_kvh).cast(),
-                    (&raw mut p_hd).cast(),
-                    (&raw mut p_kstride).cast(),
-                    (&raw mut p_vstride).cast(),
-                    (&raw mut p_scale).cast(),
-                    (&raw mut p_softcap).cast(),
-                    (&raw mut p_max_sp).cast(),
-                ];
-                let work_cfg = dr::CUlaunchConfig {
-                    gridDimX: work_pass.grid[0],
-                    gridDimY: work_pass.grid[1],
-                    gridDimZ: work_pass.grid[2],
-                    blockDimX: work_pass.block[0],
-                    blockDimY: work_pass.block[1],
-                    blockDimZ: work_pass.block[2],
-                    sharedMemBytes: 0,
-                    hStream: stream.cast(),
-                    attrs: core::ptr::null_mut(),
-                    numAttrs: 0,
-                };
-                #[allow(unsafe_code)]
-                unsafe {
-                    assert_eq!(
-                        dr::cuLaunchKernelEx(
-                            &raw const work_cfg,
-                            fn_work,
-                            work_args.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        dr::CUresult::CUDA_SUCCESS
-                    );
-                }
-                if let Some(merge_pass) = merge_pass {
-                    let mut merge_args: [*mut c_void; 7] = [
-                        (&raw mut p_plan).cast(),
-                        (&raw mut p_scratch).cast(),
-                        (&raw mut p_out).cast(),
-                        (&raw mut p_bucket).cast(),
-                        (&raw mut p_qh).cast(),
-                        (&raw mut p_hd).cast(),
-                        (&raw mut p_max_sp).cast(),
-                    ];
-                    let merge_cfg = dr::CUlaunchConfig {
-                        gridDimX: merge_pass.grid[0],
-                        gridDimY: merge_pass.grid[1],
-                        gridDimZ: merge_pass.grid[2],
-                        blockDimX: merge_pass.block[0],
-                        blockDimY: merge_pass.block[1],
-                        blockDimZ: merge_pass.block[2],
-                        sharedMemBytes: 0,
-                        hStream: stream.cast(),
-                        attrs: core::ptr::null_mut(),
-                        numAttrs: 0,
-                    };
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        assert_eq!(
-                            dr::cuLaunchKernelEx(
-                                &raw const merge_cfg,
-                                fn_merge,
-                                merge_args.as_mut_ptr(),
-                                core::ptr::null_mut(),
-                            ),
-                            dr::CUresult::CUDA_SUCCESS
-                        );
-                    }
+                launch_pass(fn_work, work_pass, work_smem, false);
+                if let Some((fm, mp, m_smem)) = fn_merge {
+                    launch_pass(fm, mp, m_smem, false);
                 }
             }
         };
@@ -976,7 +944,9 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
 
     #[allow(unsafe_code)]
     unsafe {
-        let _ = dr::cuModuleUnload(module);
+        for (_, (module, _)) in loaded_mods {
+            let _ = dr::cuModuleUnload(module);
+        }
     }
 }
 

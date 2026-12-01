@@ -1,3 +1,6 @@
+//! Host-only: fallback ABI structs and helpers for `kernels/cuda/attn/fa2.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+
 use crate::kernels_cuda::attn::plan::{DecodePlan, PrefillPlan};
 
 pub type DevicePtr = u64;

@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/attn/merge.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+//!
 //! Partial attention states folded into one (`attn/merge.cu`): the split-KV
 //! fold, the LSE merge, the sink rescale and the logit softcap.
 #![allow(unsafe_code)]

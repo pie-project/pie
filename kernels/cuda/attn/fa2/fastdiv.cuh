@@ -23,6 +23,9 @@ namespace pie::attn::fa2 {
 struct uint_fastdiv {
   __host__ __device__ uint_fastdiv() : impl_(1), d_(0) {}
 
+  __host__ __device__ __forceinline__ explicit uint_fastdiv(uint32_t d)
+      : impl_(d == 0u ? 1u : d), d_(d == 0u ? 1u : d) {}
+
 
   __host__ __device__ __forceinline__ operator unsigned int() const { return d_; }
 

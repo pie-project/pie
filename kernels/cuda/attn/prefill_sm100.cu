@@ -1,3 +1,4 @@
+#include "pie_layout.cuh"
 #include "attn/fmha_sm100.cuh"
 
 // A causal (or full, or sliding) prefill over a paged bf16 KV cache on
@@ -133,10 +134,10 @@ __device__ __forceinline__ bool work_of(const Params& p, int bound, int block, W
 // several items (the host's grid an SM a block), each softmax warpgroup
 // taking its tile's Q in and O out.
 template <int D, int BKV, int ST, int DV = D, bool IO = false, bool PAIR = false>
-__global__ __launch_bounds__(IO || PAIR ? 320 : 192, 1) void tc5_fmha_prefill(
-    const __grid_constant__ tc5::TmaMap map_k, const __grid_constant__ tc5::TmaMap map_v,
-    const __grid_constant__ tc5::TmaMap map_k_run, const __grid_constant__ tc5::TmaMap map_v_run,
-    const Params p, const int bound) {
+__device__ __forceinline__ void tc5_fmha_prefill_body(
+    const tc5::TmaMap& map_k, const tc5::TmaMap& map_v,
+    const tc5::TmaMap& map_k_run, const tc5::TmaMap& map_v_run,
+    const Params& p, const int bound) {
     using namespace tc5;
     static_assert(D == 64 || D == 128 || D == 192 || D == 256, "a head of 64, 128, 192 or 256");
     static_assert(DV == 64 || DV == 128 || DV == 256, "a value head of 64, 128 or 256");
@@ -774,14 +775,59 @@ __global__ __launch_bounds__(IO || PAIR ? 320 : 192, 1) void tc5_fmha_prefill(
     }
 }
 
-// namespace wide
-
-template <int D, int BKV, int QT, int SA, int SLOTS>
-__global__ __launch_bounds__(192, 1) void tc5_fmha_prefill_wide(
-    const __grid_constant__ tc5::TmaMap map_q,
+template <int D, int BKV, int ST, int DV = D, bool IO = false, bool PAIR = false>
+__global__ __launch_bounds__(IO || PAIR ? 320 : 192, 1) void tc5_fmha_prefill(
     const __grid_constant__ tc5::TmaMap map_k, const __grid_constant__ tc5::TmaMap map_v,
     const __grid_constant__ tc5::TmaMap map_k_run, const __grid_constant__ tc5::TmaMap map_v_run,
     const Params p, const int bound) {
+    tc5_fmha_prefill_body<D, BKV, ST, DV, IO, PAIR>(map_k, map_v, map_k_run, map_v_run, p, bound);
+}
+
+template <int D, int BKV, int ST, int DV = D, bool IO = false, bool PAIR = false>
+__global__ __launch_bounds__(IO || PAIR ? 320 : 192, 1) void pie_tc5_fmha_prefill(
+    const __grid_constant__ tc5::TmaMap map_k, const __grid_constant__ tc5::TmaMap map_v,
+    const __grid_constant__ tc5::TmaMap map_k_run, const __grid_constant__ tc5::TmaMap map_v_run,
+    const u16* __restrict__ q, u16* __restrict__ o,
+    const ::pie::PieSeqKvMeta* __restrict__ meta,
+    const ::pie::PieWindow* __restrict__ win,
+    float* __restrict__ lse, const u16* __restrict__ sinks,
+    int q_stride, int o_stride, int kv_heads, int group, int page,
+    float sm_scale, int causal, int window_left, int head, int bound) {
+    int live_buf[2];
+    live_buf[0] = win != nullptr ? static_cast<int>(win->lane_offset) : 0;
+    live_buf[1] = win != nullptr ? static_cast<int>(win->lanes) : static_cast<int>(meta->num_seqs);
+    const float eff_scale =
+        (sm_scale > 0.f) ? sm_scale : rsqrtf(static_cast<float>(head > 0 ? head : D));
+    Params p;
+    p.q = q;
+    p.o = o;
+    p.qo_indptr = reinterpret_cast<const int*>(meta->qo_indptr);
+    p.kv_indptr = reinterpret_cast<const int*>(meta->kv_page_indptr);
+    p.kv_indices = reinterpret_cast<const int*>(meta->kv_page_indices);
+    p.last_page_len = reinterpret_cast<const int*>(meta->kv_last_page_lens);
+    p.live = live_buf;
+    p.q_stride = q_stride;
+    p.o_stride = o_stride;
+    p.kv_heads = kv_heads;
+    p.group = group;
+    p.page = page;
+    p.scale_log2 = eff_scale * 1.4426950408889634f;
+    p.causal = causal;
+    p.window_left = window_left;
+    p.lse = lse;
+    p.sinks = sinks;
+    p.head = head;
+    tc5_fmha_prefill_body<D, BKV, ST, DV, IO, PAIR>(map_k, map_v, map_k_run, map_v_run, p, bound);
+}
+
+// namespace wide
+
+template <int D, int BKV, int QT, int SA, int SLOTS>
+__device__ __forceinline__ void tc5_fmha_prefill_wide_body(
+    const tc5::TmaMap& map_q,
+    const tc5::TmaMap& map_k, const tc5::TmaMap& map_v,
+    const tc5::TmaMap& map_k_run, const tc5::TmaMap& map_v_run,
+    const Params& p, const int bound) {
     using namespace tc5;
     using namespace wide;
     static_assert(D == 256 || D == 512, "a head of 256 or 512");
@@ -1249,6 +1295,55 @@ __global__ __launch_bounds__(192, 1) void tc5_fmha_prefill_wide(
         tc_fence_after();
         tmem_dealloc(tmem, kCols);
     }
+}
+
+template <int D, int BKV, int QT, int SA, int SLOTS>
+__global__ __launch_bounds__(192, 1) void tc5_fmha_prefill_wide(
+    const __grid_constant__ tc5::TmaMap map_q,
+    const __grid_constant__ tc5::TmaMap map_k, const __grid_constant__ tc5::TmaMap map_v,
+    const __grid_constant__ tc5::TmaMap map_k_run, const __grid_constant__ tc5::TmaMap map_v_run,
+    const Params p, const int bound) {
+    tc5_fmha_prefill_wide_body<D, BKV, QT, SA, SLOTS>(
+        map_q, map_k, map_v, map_k_run, map_v_run, p, bound);
+}
+
+template <int D, int BKV, int QT, int SA, int SLOTS>
+__global__ __launch_bounds__(192, 1) void pie_tc5_fmha_prefill_wide(
+    const __grid_constant__ tc5::TmaMap map_q,
+    const __grid_constant__ tc5::TmaMap map_k, const __grid_constant__ tc5::TmaMap map_v,
+    const __grid_constant__ tc5::TmaMap map_k_run, const __grid_constant__ tc5::TmaMap map_v_run,
+    const u16* __restrict__ q, u16* __restrict__ o,
+    const ::pie::PieSeqKvMeta* __restrict__ meta,
+    const ::pie::PieWindow* __restrict__ win,
+    float* __restrict__ lse, const u16* __restrict__ sinks,
+    int q_stride, int o_stride, int kv_heads, int group, int page,
+    float sm_scale, int causal, int window_left, int head, int bound) {
+    int live_buf[2];
+    live_buf[0] = win != nullptr ? static_cast<int>(win->lane_offset) : 0;
+    live_buf[1] = win != nullptr ? static_cast<int>(win->lanes) : static_cast<int>(meta->num_seqs);
+    const float eff_scale =
+        (sm_scale > 0.f) ? sm_scale : rsqrtf(static_cast<float>(head > 0 ? head : D));
+    Params p;
+    p.q = q;
+    p.o = o;
+    p.qo_indptr = reinterpret_cast<const int*>(meta->qo_indptr);
+    p.kv_indptr = reinterpret_cast<const int*>(meta->kv_page_indptr);
+    p.kv_indices = reinterpret_cast<const int*>(meta->kv_page_indices);
+    p.last_page_len = reinterpret_cast<const int*>(meta->kv_last_page_lens);
+    p.live = live_buf;
+    p.q_stride = q_stride;
+    p.o_stride = o_stride;
+    p.kv_heads = kv_heads;
+    p.group = group;
+    p.page = page;
+    p.scale_log2 = eff_scale * 1.4426950408889634f;
+    p.causal = causal;
+    p.window_left = window_left;
+    p.lse = lse;
+    p.sinks = sinks;
+    p.head = head;
+    tc5_fmha_prefill_wide_body<D, BKV, QT, SA, SLOTS>(
+        map_q, map_k, map_v, map_k_run, map_v_run, p, bound);
 }
 
 }
