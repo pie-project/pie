@@ -24,7 +24,7 @@
 use core::ffi::{c_char, c_int, c_uint, c_void};
 
 use super::sys;
-pub use super::sys::{Function, HipError, Module, Stream};
+pub use super::sys::{Function, HipError, IpcMemHandle, Module, Stream};
 
 pub type Event = *mut c_void;
 pub type Graph = *mut c_void;
@@ -172,6 +172,34 @@ pub unsafe fn hipDeviceCanAccessPeer(can: *mut c_int, device: c_int, peer: c_int
     match sys::api() {
         // SAFETY: forwarded unchanged; the caller holds HIP's contract.
         Ok(api) => unsafe { (api.hip.hipDeviceCanAccessPeer)(can, device, peer) },
+        Err(_) => hipErrorNotInitialized,
+    }
+}
+
+pub unsafe fn hipIpcGetMemHandle(handle: *mut IpcMemHandle, ptr: *mut c_void) -> HipError {
+    match sys::api() {
+        // SAFETY: forwarded unchanged; the caller holds HIP's contract.
+        Ok(api) => unsafe { (api.hip.hipIpcGetMemHandle)(handle, ptr) },
+        Err(_) => hipErrorNotInitialized,
+    }
+}
+
+pub unsafe fn hipIpcOpenMemHandle(
+    ptr: *mut *mut c_void,
+    handle: IpcMemHandle,
+    flags: c_uint,
+) -> HipError {
+    match sys::api() {
+        // SAFETY: forwarded unchanged; the caller holds HIP's contract.
+        Ok(api) => unsafe { (api.hip.hipIpcOpenMemHandle)(ptr, handle, flags) },
+        Err(_) => hipErrorNotInitialized,
+    }
+}
+
+pub unsafe fn hipIpcCloseMemHandle(ptr: *mut c_void) -> HipError {
+    match sys::api() {
+        // SAFETY: forwarded unchanged; the caller holds HIP's contract.
+        Ok(api) => unsafe { (api.hip.hipIpcCloseMemHandle)(ptr) },
         Err(_) => hipErrorNotInitialized,
     }
 }
