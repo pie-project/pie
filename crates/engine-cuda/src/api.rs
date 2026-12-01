@@ -55,6 +55,12 @@ pub(crate) struct PendingStep {
 pub struct Cuda {
     boot: DeviceBoot,
     contract_for: ContractFor,
+    /// The loaded device's health watch (`device::health`). Declared before
+    /// `shell`, so it stops before the shell's context goes: a teardown is
+    /// never reported as a fault.
+    health: Option<crate::device::health::Watch>,
+    /// Where a sticky fault of the device is reported.
+    fault_sink: Option<engine::DeviceFaultSink>,
     shell: Option<Shell>,
     caps: Option<Capabilities>,
     next_fire: u64,
@@ -99,6 +105,8 @@ impl Cuda {
         Cuda {
             boot,
             contract_for,
+            health: None,
+            fault_sink: None,
             shell: None,
             caps: None,
             next_fire: 1,
@@ -118,6 +126,26 @@ impl Cuda {
             gpu_comm: None,
             overlay_root: 0,
             torn: false,
+        }
+    }
+
+    /// Starts the device's health watch once there is both a loaded device
+    /// and somewhere to report its fault.
+    fn watch_health(&mut self) {
+        if self.health.is_some() {
+            return;
+        }
+        let (Some(shell), Some(sink)) = (self.shell.as_ref(), self.fault_sink.clone()) else {
+            return;
+        };
+        let ordinal = shell.ordinal();
+        self.health =
+            crate::device::health::Watch::start(ordinal, crate::device::health::PERIOD, sink);
+        if self.health.is_none() {
+            tracing::warn!(
+                device = ordinal,
+                "no device health watch: a sticky device fault would not end the process"
+            );
         }
     }
 
@@ -973,7 +1001,10 @@ impl Engine for Cuda {
         if let Some(sink) = &self.tap_sink {
             shell.on_tapped(sink.clone());
         }
+        // A reload's old watch stops before its shell goes.
+        self.health = None;
         self.shell = Some(shell);
+        self.watch_health();
         self.caps = Some(caps.clone());
         Ok(Loaded {
             facts: LoadFacts {
@@ -1087,6 +1118,12 @@ impl Completion for Cuda {
 
     fn on_complete(&mut self, sink: engine::CompletionSink) {
         self.sink = Some(sink);
+    }
+
+    fn on_device_fault(&mut self, sink: engine::DeviceFaultSink) {
+        self.fault_sink = Some(sink);
+        self.health = None;
+        self.watch_health();
     }
 
     fn publish_landed(&mut self) -> EngineResult<()> {
@@ -1888,7 +1925,43 @@ impl Cuda {
             settled.push(step_settled);
         }
         self.pending = Some((id, settled));
+        #[cfg(all(feature = "fault-injection", feature = "cuda", not(feature = "rocm")))]
+        self.inject_fault_if_armed();
         Ok(FrameTicket::of(id, steps, refused))
+    }
+
+    /// The `fault-injection` test seam in a served process: with
+    /// `PIE_TEST_DEVICE_FAULT_AT=N`, the Nth frame enqueued is followed by
+    /// a kernel that faults the device ([`crate::device::health::inject_illegal_address`]),
+    /// so the frame in flight never settles, as under a real out-of-bounds
+    /// write. Compiled only under the feature, which no served build turns on.
+    #[cfg(all(feature = "fault-injection", feature = "cuda", not(feature = "rocm")))]
+    fn inject_fault_if_armed(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static ENQUEUED: AtomicU64 = AtomicU64::new(0);
+        let Some(at) = std::env::var("PIE_TEST_DEVICE_FAULT_AT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        else {
+            return;
+        };
+        if ENQUEUED.fetch_add(1, Ordering::Relaxed) + 1 != at {
+            return;
+        }
+        let Some(ordinal) = self.shell.as_ref().map(Shell::ordinal) else {
+            return;
+        };
+        match crate::device::health::inject_illegal_address(ordinal) {
+            Ok(()) => tracing::warn!(
+                device = ordinal,
+                frame = at,
+                "test seam: device fault injected"
+            ),
+            Err(why) => tracing::error!(
+                device = ordinal,
+                "test seam: the fault did not launch: {why}"
+            ),
+        }
     }
 
     /// `submission` fired; its completion told the sink where `announce`.

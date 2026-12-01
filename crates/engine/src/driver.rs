@@ -101,6 +101,9 @@ pub trait DeviceDriver: Send {
 
     fn on_complete(&mut self, _sink: CompletionSink) {}
 
+    /// Where a fault of the device itself goes ([`crate::DeviceFaultSink`]).
+    fn on_device_fault(&mut self, _sink: crate::DeviceFaultSink) {}
+
     fn expect_fire(&mut self, _step: &Step) {}
 
     /// Submits a frame stamped with the shard's `frame_id`. Any completion
@@ -279,6 +282,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn on_complete(&mut self, sink: CompletionSink) {
         (**self).on_complete(sink)
+    }
+    fn on_device_fault(&mut self, sink: crate::DeviceFaultSink) {
+        (**self).on_device_fault(sink)
     }
     fn expect_fire(&mut self, step: &Step) {
         (**self).expect_fire(step)
@@ -497,6 +503,11 @@ macro_rules! impl_device_driver_for_engine {
             fn on_complete(&mut self, sink: $crate::CompletionSink) {
                 if let Some(c) = $crate::Engine::completion(self) {
                     c.on_complete(sink);
+                }
+            }
+            fn on_device_fault(&mut self, sink: $crate::DeviceFaultSink) {
+                if let Some(c) = $crate::Engine::completion(self) {
+                    c.on_device_fault(sink);
                 }
             }
             fn expect_fire(&mut self, step: &$crate::fire::Step) {
