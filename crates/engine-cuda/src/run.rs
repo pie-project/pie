@@ -2168,6 +2168,26 @@ impl<'c> Run<'c> {
         )
     }
 
+    /// Whether attention over query `id` attends one row a lane, as a decode
+    /// does: a `Dim::Lanes` query, or a `Dim::Readouts` one in a fire that
+    /// reads out at most one row a lane (Gemma 4's shared-KV tail). A lane
+    /// reading out several rows (an MTP head over its draft window) has a
+    /// query row a token, which attends causally as a prefill.
+    pub(crate) fn attends_a_row_a_lane(&self, id: ValueId) -> bool {
+        match &self.values[id.0 as usize].ty {
+            Ty::Tensor { shape, .. } => match shape.first() {
+                Some(Dim::Lanes) => true,
+                Some(Dim::Readouts) => self
+                    .fire
+                    .readout_indptr
+                    .windows(2)
+                    .all(|w| w[1].saturating_sub(w[0]) <= 1),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether `id` lives inside an EP expert region whose rows span every
     /// rank's received tokens (`world * bucket`) rather than this rank's
     /// local token window (`win->live_rows`).
@@ -3304,12 +3324,7 @@ impl<'c> Run<'c> {
                         return false;
                     }
                     any_reader = true;
-                    let q_is_lanes = matches!(
-                        self.values.get(q.0 as usize).map(|v| &v.ty),
-                        Some(Ty::Tensor { shape, .. })
-                            if matches!(shape.first(), Some(Dim::Lanes | Dim::Readouts))
-                    );
-                    all_readout_rows &= q_is_lanes;
+                    all_readout_rows &= self.attends_a_row_a_lane(*q);
                     if selection.is_some() || bias.is_some() {
                         plain_for_grouped = false;
                     }

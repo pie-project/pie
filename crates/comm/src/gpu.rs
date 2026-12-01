@@ -29,6 +29,11 @@ enum GpuChannel {
     HipIpc(rocm_impl::HipIpcTransport),
     #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
     Rccl(rocm_impl::RcclTransport),
+    /// Passive non-zero TP rank on a sending PP stage: rank 0 already sends
+    /// the replicated boundary activation to Stage `s + 1`, so this rank is a
+    /// zero-work, zero-host-sync no-op on `send_pp`.
+    #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
+    Passive,
 }
 
 #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
@@ -43,6 +48,9 @@ macro_rules! dispatch_channel {
             GpuChannel::HipIpc($t) => $body,
             #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
             GpuChannel::Rccl($t) => $body,
+            GpuChannel::Passive => Err(CommError::InvalidConfig(
+                "collective operation called on passive PpEdge sender channel".into(),
+            )),
         }
     };
 }
@@ -99,6 +107,12 @@ impl GpuComm {
         {
             let mut channels = BTreeMap::new();
             for ch in gpu_channels {
+                if matches!(ch.kind, crate::CommGroupKind::PpEdge { .. })
+                    && (ch.world_size == 0 || ch.peers.is_empty())
+                {
+                    channels.insert(ch.id, (ch.clone(), GpuChannel::Passive));
+                    continue;
+                }
                 let chan = match ch.transport {
                     #[cfg(feature = "cuda")]
                     CommTransportKind::CudaIpc => {
@@ -374,7 +388,24 @@ impl GpuComm {
         bytes: usize,
         stream: StreamHandle,
     ) -> CommResult<()> {
-        let dst_rank = Self::peer_rank_for(self.get(comm)?.0, 1)?;
+        let (cfg, ch) = self.get(comm)?;
+        if matches!(cfg.kind, crate::CommGroupKind::PpEdge { .. })
+            && (cfg.world_size == 0 || cfg.peers.is_empty())
+        {
+            return Ok(());
+        }
+        if cfg.world_size > 2 {
+            #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
+            {
+                return dispatch_channel!(ch, t => t.broadcast_stage(0, ptr, bytes, stream));
+            }
+            #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
+            {
+                let _ = (tag, ptr, bytes, stream);
+                match *ch {}
+            }
+        }
+        let dst_rank = Self::peer_rank_for(cfg, 1)?;
         self.send(comm, dst_rank, tag, ptr, bytes, stream)
     }
 
@@ -386,7 +417,19 @@ impl GpuComm {
         bytes: usize,
         stream: StreamHandle,
     ) -> CommResult<()> {
-        let src_rank = Self::peer_rank_for(self.get(comm)?.0, 0)?;
+        let (cfg, ch) = self.get(comm)?;
+        if cfg.world_size > 2 {
+            #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
+            {
+                return dispatch_channel!(ch, t => t.broadcast_stage(0, ptr, bytes, stream));
+            }
+            #[cfg(not(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32"))))]
+            {
+                let _ = (tag, ptr, bytes, stream);
+                match *ch {}
+            }
+        }
+        let src_rank = Self::peer_rank_for(cfg, 0)?;
         self.recv(comm, src_rank, tag, ptr, bytes, stream)
     }
 
@@ -1456,6 +1499,63 @@ DONE:
             Ok(())
         }
 
+        /// Broadcasts `bytes` from `root` to all peers using the 16 MiB
+        /// `STAGE_BYTES` slab (for 1-to-N `PpEdge` activation fan-out, zero
+        /// host sync, CUDA Graph capturable).
+        pub(super) fn broadcast_stage(
+            &self,
+            root: u32,
+            ptr: DevicePtr,
+            bytes: usize,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
+            self.check_aborted()?;
+            if root >= self.world {
+                return Err(CommError::RankOutOfRange {
+                    rank: root,
+                    world: self.world,
+                });
+            }
+            if self.world <= 1 || bytes == 0 {
+                return Ok(());
+            }
+            let mut off = 0usize;
+            while off < bytes {
+                let chunk = (bytes - off).min(STAGE_BYTES);
+                if self.rank == root {
+                    memcpy_d2d_async(
+                        self.peer_ptrs[root as usize],
+                        ptr + off as u64,
+                        chunk,
+                        stream,
+                    )?;
+                    for p in 0..self.world {
+                        if p != root {
+                            stream_write_u32(stream, self.flag_addr(p, OFF_READY, root), 1)?;
+                        }
+                    }
+                    for p in 0..self.world {
+                        if p != root {
+                            let done = self.flag_addr(root, OFF_DONE, p);
+                            self.launch_wait_and_clear(done, stream)?;
+                        }
+                    }
+                } else {
+                    let ready = self.flag_addr(self.rank, OFF_READY, root);
+                    self.launch_wait_and_clear(ready, stream)?;
+                    memcpy_d2d_async(
+                        ptr + off as u64,
+                        self.peer_ptrs[root as usize],
+                        chunk,
+                        stream,
+                    )?;
+                    stream_write_u32(stream, self.flag_addr(root, OFF_DONE, self.rank), 1)?;
+                }
+                off += chunk;
+            }
+            Ok(())
+        }
+
         pub(super) fn send(
             &self,
             dst_rank: u32,
@@ -1792,6 +1892,16 @@ DONE:
             })
         }
 
+        pub(super) fn broadcast_stage(
+            &self,
+            root: u32,
+            ptr: DevicePtr,
+            bytes: usize,
+            stream: StreamHandle,
+        ) -> CommResult<()> {
+            self.broadcast(root, ptr, bytes, stream)
+        }
+
         pub(super) fn send(
             &self,
             dst_rank: u32,
@@ -1926,6 +2036,7 @@ DONE:
             let comm = GpuComm::open(
                 &crate::CommConfig {
                     channels: vec![world1_cfg(CommTransportKind::Nccl)],
+                    overlay_root: None,
                 },
                 None,
                 0,

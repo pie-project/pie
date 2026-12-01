@@ -749,7 +749,9 @@ impl Engine for Metal {
         comm_cfg: &comm::CommConfig,
         auth_token: Option<&str>,
     ) -> EngineResult<()> {
-        let overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
+        let overlay_root = comm_cfg
+            .overlay_root
+            .unwrap_or_else(|| coord.pp_size.saturating_sub(1) * coord.tp_size.max(1));
         self.overlay_root = overlay_root;
         self.reads_out = coord.pp_stage + 1 >= coord.pp_size.max(1) && coord.tp_rank == 0;
         self.tp = (coord.tp_rank, coord.tp_size.max(1));

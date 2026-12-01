@@ -19,6 +19,8 @@ pub mod p2p;
 pub mod rebalance;
 pub mod rendezvous;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod tb_rdma;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod watchdog;
 
 use std::collections::HashSet;
@@ -41,6 +43,10 @@ pub use rebalance::{
     ExpertExchanger, ExpertMove, ExpertPlane, GpuExpertExchanger, RebalancePlan, SPARE_SLOT,
 };
 pub use rendezvous::{EpRendezvousClient, EpRendezvousConfig, RendezvousDecision, StageRendezvous};
+#[cfg(not(target_arch = "wasm32"))]
+pub use tb_rdma::{
+    DeviceBudgetRegistry, ExternalStaging, TbRdmaChannel, TbRdmaOptions, TbRdmaTrunkLink,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use watchdog::{AbortWatchdog, hard_exit};
 
@@ -183,9 +189,6 @@ pub struct TbRdmaPeerEntry {
     pub remote_lid: u16,
     pub remote_qpn: u32,
     pub remote_psn: u32,
-    pub remote_rkey: u32,
-    pub remote_landing_addr: u64,
-    pub remote_landing_len: u64,
 }
 
 /// Optional authentication parameters for cross-node communicators.
@@ -316,6 +319,11 @@ impl CommChannelConfig {
 pub struct CommConfig {
     #[serde(default)]
     pub channels: Vec<CommChannelConfig>,
+    /// Optional explicit root rank for the [`CommGroupKind::OverlayFeedback`]
+    /// channel (required for non-uniform per-stage `TP x PP` where the Eta
+    /// owner's global rank differs from `pp_size.saturating_sub(1) * tp_size`).
+    #[serde(default)]
+    pub overlay_root: Option<u32>,
 }
 
 impl CommConfig {
@@ -446,6 +454,7 @@ mod tests {
                     listen_addr: None,
                 },
             ],
+            overlay_root: None,
         };
         cfg.validate().expect("valid comm config");
         assert!(cfg.channel(CommId(1)).is_some());
@@ -470,6 +479,7 @@ mod tests {
                 topology: crate::CommTopology::Star,
                 listen_addr: None,
             }],
+            overlay_root: None,
         };
         assert!(matches!(
             bad_rank.validate(),
@@ -501,6 +511,7 @@ mod tests {
                     listen_addr: None,
                 },
             ],
+            overlay_root: None,
         };
         assert!(matches!(
             dup_id.validate(),

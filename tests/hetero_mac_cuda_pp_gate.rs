@@ -174,6 +174,7 @@ fn hetero_mac_metal_cuda_pp2_logits_and_serve_gate() {
                     &adv_addr,
                     true,
                 )],
+                overlay_root: None,
             },
             global_analysis: None,
         };

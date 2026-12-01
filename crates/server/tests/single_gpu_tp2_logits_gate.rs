@@ -149,6 +149,7 @@ fn run_tp2_logits_gate(label: &str, toml_override: Option<&str>) {
                         topology: comm::CommTopology::Star,
                         listen_addr: None,
                     }],
+                    overlay_root: None,
                 },
                 global_analysis: None,
             },

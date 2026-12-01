@@ -13,7 +13,11 @@ def _cuda_paged_attn(call, dev):
     sm_scale = call.attr("sm_scale", 0.08838835)
     softcap = call.attr("softcap", 0.0)
     max_lanes = call.attr("max_lanes", 256)
-    max_splits = 16
+    # Split-KV partials lie (row, head, split) over the bucket's rows, so a
+    # large bucket's slab is rows * heads * splits wide. Past 16 rows the
+    # planner keeps one split a row (`step_prepare`), so a large bucket
+    # states one split and lays no 16x slab it never fills.
+    max_splits = 16 if call.bucket_rows <= 16 else 1
     eff_lanes = min(max_lanes, call.bucket_rows)
     if call.bucket_rows == 1:
         max_work_items = 16

@@ -446,6 +446,19 @@ impl Run<'_> {
                             self.ctx().stream() as usize as u64,
                         )
                         .map_err(|e| backend("collective.recv", e))?;
+                        // On a multi-rank TP receiving stage (`local_rank > 1`), only
+                        // TP rank 0 (`local_rank == 1`) seeds the received prior-stage
+                        // score sum; non-zero TP ranks zero their local capture buffer
+                        // asynchronously so downstream `AllReduce(Sum)` never multiplies
+                        // prior stages.
+                        if gc.channel(*comm).is_some_and(|ch| ch.local_rank > 1) {
+                            crate::device::alloc::zero_span_on(
+                                self.ctx().stream(),
+                                stage_ptr,
+                                nbytes,
+                            )
+                            .map_err(|e| backend("collective.recv", e))?;
+                        }
                     }
                     // Run scatter even on CaptureOnly warmup (keys_at is 0 -> no-op) so
                     // the CUfunction is pre-loaded before CUDA Graph capture begins.
