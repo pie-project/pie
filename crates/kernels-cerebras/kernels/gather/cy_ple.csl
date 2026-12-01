@@ -50,8 +50,8 @@ fn post() void {
 fn take(s: u32, n: u32) void { //+seats
   const w = plv + 1; //+seats
   const pd = @set_dsd_length(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{PN} -> pl[i] }), w); //+seats
-  if (s == 0 and n > SEATS) { //+seats
-    @fmovs(fq, fab.fin(pe.q_sm, (@as(u16, n) - SEATS) * w), .{ .async = true, .ut_id = pe.ut_p }); //+seats
+  if (s == 0) { //+seats
+    @fmovs(fq, fab.fin(pe.q_sm, @as(u16, n) * w), .{ .async = true, .ut_id = pe.ut_p }); //+seats
   } //+seats
   if (s < SEATS) { //+seats
     @fmovs(pd, @increment_dsd_offset(@set_dsd_length(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NW} -> pls[i] }), w), @as(i16, @as(u16, s) * w), f32)); //+seats
@@ -60,6 +60,16 @@ fn take(s: u32, n: u32) void { //+seats
     // idle between the reductions) //+seats
     @fmovs(fab.fout(pe.q_lo, w), fq, .{ .async = true, .ut_id = ut_f }); //+seats
     @fmovs(pd, fab.fin(pe.q_lb, w)); //+seats
+  } //+seats
+} //+seats
+// (seats) after a launch's n passes, the last laps' words (the bus carries them too) into pls: the //+seats
+// next launch's first lap's wherever the host writes none //+seats
+fn keep(n: u32) void { //+seats
+  const w = plv + 1; //+seats
+  var k: u16 = 0; //+seats
+  while (k < SEATS and @as(u32, k) < n) : (k += 1) { //+seats
+    @fmovs(fab.fout(pe.q_lo, w), fq, .{ .async = true, .ut_id = ut_f }); //+seats
+    @fmovs(@increment_dsd_offset(@set_dsd_length(@get_dsd(mem1d_dsd, .{ .tensor_access = |i|{NW} -> pls[i] }), w), @as(i16, k * w), f32), fab.fin(pe.q_lb, w)); //+seats
   } //+seats
 } //+seats
 fn log(s: u32) void {

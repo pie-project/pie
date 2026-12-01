@@ -1492,6 +1492,7 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
             error.to_string().contains("this process alone holds"),
             "{error}"
         );
+        assert_eq!(error.code(), Some(super::STARVED));
     });
     assert_eq!(
         planner.stats.starvation_restarts.load(Ordering::Relaxed),

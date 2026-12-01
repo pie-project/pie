@@ -36,6 +36,7 @@ param XHI: u16;
 param PLOG: u16;
 param DIAG: u16;
 param SEATS: u16 = 1; //+seats
+param KRING: u16 = 1;   // (seats, SH 1) 1: the KVS words into a ring of a seat's passes; 0: one receive, posted at a pass's end //+seats
 
 fn mx(a: u16, b: u16) u16 { return if (a > b) a else b; }
 fn isg(l: u16) bool { return ((KM >> l) & 1) == 1; }
@@ -275,7 +276,7 @@ fn kv_post() void { //-seats
 // ahead of it while it runs one (the units it feeds run other seats); the queue empty at the end //+seats
 const q_k0 = @get_input_queue(0); //+seats
 const ut_k0 = @get_ut_id(0); //+seats
-const NKR: u16 = if (SH == 1) SEATS else 1; //+seats
+const NKR: u16 = if (SH == 1 and KRING == 1) SEATS else 1; //+seats
 var kvr = @zeros([17 * NKR]f32); //+seats
 const kvr_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{17} -> kvr[i] }); //+seats
 const kvr1 = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> kvr[@as(i16, 16) + i] }); //+seats
@@ -326,14 +327,14 @@ fn kv_next() void { //+seats
   kv_at += 1; //+seats
   kv_sa += 1; //+seats
   if (kv_sa == NKR) { kv_sa = 0; } //+seats
-  kv_post(); //+seats
+  if (KRING == 1) { kv_post(); } //+seats
 } //+seats
 var chk = @zeros([1]f32);
 const chk_d = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> chk[i] }); //+seats
 fn kv_take(pos: u32, s: u32) void {
   posq(pos); //-seats
   const want = q_pf; //-seats
-  kv_post(); //+seats
+  if (KRING == 1) { kv_post(); } //+seats
   const cd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> chk[i] });
   const sd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> kvb[@as(i16, 16) + i] }); //-seats
   @fmovs(cd, sd); //-seats
@@ -369,7 +370,7 @@ fn kv_take(pos: u32, s: u32) void {
 // a pass's start and end (a KVS consumer)
 fn pass_start(pos: u32, s: u32) void { if (SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0) { kv_take(pos, s); } }
 fn pass_end() void { if (SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0) { kv_post(); } } //-seats
-fn pass_end() void {} //+seats
+fn pass_end() void { if (KRING == 0 and SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0) { kv_post(); } } //+seats
 fn launch(n: u32) void { if (SH == 1 and (pe.word & 2) != 0 and (DIAG & 64) == 0) { kv_launch(n); } } //+seats
 
 // ---------------------------------------------------------------- attention

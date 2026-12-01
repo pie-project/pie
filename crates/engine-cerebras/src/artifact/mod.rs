@@ -94,6 +94,12 @@ pub struct ArtifactModel {
     wins: Vec<(usize, usize)>,
     /// The wafer holds `wins`' first positions (`sbase`).
     wins_put: bool,
+    /// A ring's `spos` as the wafer holds it after the last launch (none: not known).
+    spos: Option<Vec<u32>>,
+    /// A ring's first-lap tokens whose x and per-layer inputs the wafer holds (`xs`, `pls`), and
+    /// its `force` words (none: not known).
+    kept: Option<Vec<u32>>,
+    force: Option<Vec<u32>>,
     /// A ring's per-layer-input files by storage column (`pt<store>_<n>`).
     ple: Vec<Vec<Rows>>,
 }
@@ -232,6 +238,9 @@ impl ArtifactModel {
             lgt_scale: model.logit_scale,
             wins: even_windows(&hl),
             wins_put: false,
+            spos: None,
+            kept: None,
+            force: None,
             ple,
             hl,
             dev,
@@ -358,8 +367,38 @@ impl ArtifactModel {
         Ok(())
     }
 
+    /// Each seat's first-lap x (`xs`, a seat's after another in each row).
+    fn put_xs(&mut self, first: &[u32]) -> R<()> {
+        let m = first.len();
+        let t0 = Instant::now();
+        let total = *self.x_off.last().unwrap();
+        let mut es = Vec::with_capacity(m);
+        for &t in first {
+            let mut e: Vec<u32> = self.embedding(t)?.into_iter().map(|b| b << 16).collect();
+            e.resize(total.max(e.len()), 0);
+            es.push(e);
+        }
+        self.host_ns[0] += ns(t0);
+        let t0 = Instant::now();
+        let cx = self.hl.first_cx;
+        for &(r0, r1, dims, ly) in &self.hl.x_runs {
+            let mut w = Vec::with_capacity((r1 - r0) as usize * m * dims as usize);
+            for r in r0 as usize..r1 as usize {
+                for e in &es {
+                    w.extend_from_slice(&e[self.x_off[r]..self.x_off[r + 1]]);
+                }
+            }
+            let r = floor::Rect::new(cx.x, cx.y + ly, 1, r1 - r0);
+            self.dev.put("xs", rect(&r), m * dims as usize, &w)?;
+        }
+        self.host_ns[1] += ns(t0);
+        Ok(())
+    }
+
     fn launch(&mut self, steps: usize, pos: usize) -> R<()> {
         let t0 = Instant::now();
+        self.spos = None;
+        self.kept = None;
         self.dev
             .call("compute", &[steps as u32, pos as u32])
             .map_err(|e| format!("compute({steps}, {pos}): {e}"))?;
@@ -486,49 +525,92 @@ impl ArtifactModel {
         self.hl.seats.as_ref().map_or(1, |s| s.m as usize)
     }
 
-    /// One launch of `n` passes round the seats (pass `s` seat `s % seats`'s): seat `j` starts at
-    /// position `pos[j]` with token `first[j]`, its first laps taking `force[j]` as their next
-    /// token (then its own argmax). Every pass's winner.
+    /// One launch of `n` passes round the seats in [`seat_rows`]' order: seat `j` starts at
+    /// position `pos[j]` with token `first[j]`, its next rows taking `force[j]` (then its own
+    /// argmax, a lap after the seat's row before). Every pass's winner.
     pub fn ring_launch(
         &mut self,
         first: &[u32],
         pos: &[usize],
         force: &[Vec<u32>],
         n: usize,
+        stream: &[usize],
     ) -> R<Vec<u32>> {
         let m = self.seats();
-        if first.len() != m || pos.len() != m || force.len() != m {
+        if first.len() != m || pos.len() != m || force.len() != m || stream.len() > m {
             return Err(format!(
                 "artifact: a ring launch of {} seats, the program's {m}",
                 first.len()
             ));
         }
-        if n == 0 || n > self.cap {
+        if n == 0 || n > self.cap || stream.iter().sum::<usize>() > n {
             return Err(format!("artifact: {n} passes past the ring's {}", self.cap));
         }
-        let laps = n.div_ceil(m);
+        let order = seat_rows(m, stream, n);
+        let mut rows = vec![0usize; m];
+        for &(j, _) in &order {
+            rows[j] += 1;
+        }
         // (a seat of no window runs from 0, its KV unwritten)
         let idle = |j: usize| self.wins.get(j).is_some_and(|w| w.1 == 0) && pos[j] == 0;
-        if let Some(j) = (0..m).find(|&j| !idle(j) && pos[j] + laps > self.room(j)) {
+        if let Some(j) = (0..m).find(|&j| !idle(j) && pos[j] + rows[j] > self.room(j)) {
             return Err(format!(
-                "artifact: {laps} laps from {} past seat {j}'s {} positions",
+                "artifact: {} rows from {} past seat {j}'s {} positions",
+                rows[j],
                 pos[j],
                 self.room(j)
             ));
         }
-        let mut fw = vec![0u32; laps * m];
-        let mut nf = vec![0u32; m];
-        for (j, f) in force.iter().enumerate() {
-            let k = f.len().min(laps);
-            nf[j] = k as u32;
-            for (lap, &t) in f[..k].iter().enumerate() {
-                fw[lap * m + j] = t;
-            }
-        }
+        // a row's token: the seat's first, its forced, else the argmax of its row before
+        let token = |(j, k): (usize, usize)| match k {
+            0 => Some(first[j]),
+            _ => force[j].get(k - 1).copied(),
+        };
         let root = rect(&floor::Rect::new(self.hl.root.x, self.hl.root.y, 1, 1));
         let t0 = Instant::now();
-        self.dev.put("force", root, n, &fw[..n])?;
-        self.dev.put("nforce", root, m, &nf)?;
+        let firsts: Vec<u32> = match self.hl.seats {
+            None => {
+                let laps = n.div_ceil(m);
+                let mut fw = vec![0u32; laps * m];
+                let mut nf = vec![0u32; m];
+                for (j, f) in force.iter().enumerate() {
+                    let k = f.len().min(laps);
+                    nf[j] = k as u32;
+                    for (lap, &t) in f[..k].iter().enumerate() {
+                        fw[lap * m + j] = t;
+                    }
+                }
+                self.dev.put("force", root, n, &fw[..n])?;
+                self.dev.put("nforce", root, m, &nf)?;
+                first.to_vec()
+            }
+            Some(_) => {
+                // pass s's word is pass s + m's token: the host's, or none (the loop's argmax)
+                let mut fw = vec![NOF; n];
+                for s in 0..n.saturating_sub(m) {
+                    let (j, k) = order[s + m];
+                    match token((j, k)) {
+                        Some(t) => fw[s] = t,
+                        None if order[s] == (j, k - 1) => {}
+                        None => {
+                            return Err(format!(
+                                "artifact: seat {j}'s row {k} takes the argmax of a row not a lap before it"
+                            ));
+                        }
+                    }
+                }
+                if self.force.as_ref().and_then(|h| h.get(..n)) != Some(&fw[..]) {
+                    self.dev.put("force", root, n, &fw)?;
+                    let h = self.force.get_or_insert_with(Vec::new);
+                    h.resize(h.len().max(n), NOF);
+                    h[..n].copy_from_slice(&fw);
+                }
+                (0..m)
+                    .map(|s| order.get(s).map_or(Some(0), |&r| token(r)))
+                    .collect::<Option<Vec<u32>>>()
+                    .ok_or("artifact: a first lap's row takes an argmax")?
+            }
+        };
         self.host_ns[1] += ns(t0);
         match self.hl.seats.clone() {
             None => {
@@ -537,38 +619,38 @@ impl ArtifactModel {
                 self.launch(n, pos[0])?;
             }
             Some(s) => {
-                self.put_ple(&s, first)?;
-                let t0 = Instant::now();
-                let total = *self.x_off.last().unwrap();
-                let mut es = Vec::with_capacity(m);
-                for &t in first {
-                    let mut e: Vec<u32> = self.embedding(t)?.into_iter().map(|b| b << 16).collect();
-                    e.resize(total.max(e.len()), 0);
-                    es.push(e);
+                let first = &firsts;
+                // (the wafer holds the launch before's last laps' x; a seat of no window takes any)
+                let kept = self.kept.take().is_some_and(|kp| {
+                    (0..m).all(|k| {
+                        kp[k] == first[k]
+                            || order.get(k).is_none_or(|&(j, _)| {
+                                self.wins.get(j).is_some_and(|w| w.1 == 0) && pos[j] == 0
+                            })
+                    })
+                });
+                if !kept {
+                    self.put_ple(&s, first)?;
+                    self.put_xs(first)?;
                 }
-                self.host_ns[0] += ns(t0);
                 let t0 = Instant::now();
-                let cx = self.hl.first_cx;
-                for &(r0, r1, dims, ly) in &self.hl.x_runs {
-                    let mut w = Vec::with_capacity((r1 - r0) as usize * m * dims as usize);
-                    for r in r0 as usize..r1 as usize {
-                        for e in &es {
-                            w.extend_from_slice(&e[self.x_off[r]..self.x_off[r + 1]]);
-                        }
-                    }
-                    let r = floor::Rect::new(cx.x, cx.y + ly, 1, r1 - r0);
-                    self.dev.put("xs", rect(&r), m * dims as usize, &w)?;
-                }
-                let sp: Vec<u32> = pos.iter().map(|&p| p as u32).collect();
+                // (a seat's streamed rows above its position: CY's word holds a position in 16 bits)
+                let sp: Vec<u32> = (0..m)
+                    .map(|j| pos[j] as u32 | (stream.get(j).map_or(0, |&k| k as u32) << 16))
+                    .collect();
                 // (bit 23: a seat with no window, as CY's word to the attention carries it)
                 let sb: Vec<u32> = self
                     .wins
                     .iter()
                     .map(|w| w.0 as u32 | if w.1 == 0 { 1 << 23 } else { 0 })
                     .collect();
+                let held = self.spos.take().is_some_and(|h| h == sp);
                 for r in &s.cy {
-                    let words: Vec<u32> = (0..r.w * r.h).flat_map(|_| sp.iter().copied()).collect();
-                    self.dev.put("spos", rect(r), m, &words)?;
+                    if !held {
+                        let words: Vec<u32> =
+                            (0..r.w * r.h).flat_map(|_| sp.iter().copied()).collect();
+                        self.dev.put("spos", rect(r), m, &words)?;
+                    }
                     if !sb.is_empty() && !self.wins_put {
                         let words: Vec<u32> =
                             (0..r.w * r.h).flat_map(|_| sb.iter().copied()).collect();
@@ -578,11 +660,30 @@ impl ArtifactModel {
                 self.wins_put = true;
                 self.host_ns[1] += ns(t0);
                 self.launch(n, 0)?;
+                // (the launch leaves each windowed seat's spos at its next row: CY's `end`)
+                self.spos = Some(
+                    (0..m)
+                        .map(|j| match self.wins.get(j) {
+                            Some(w) if w.1 == 0 => sp[j] & 0xffff,
+                            _ => (pos[j] + rows[j]) as u32,
+                        })
+                        .collect(),
+                );
             }
         }
         // (the one-sequence history no longer stands)
         self.fed.clear();
-        self.ring(n)
+        let r = self.ring(n)?;
+        // (the head sends every pass's token on: CX keeps the last laps' x, a slot each)
+        if self.hl.seats.is_some() {
+            let c = n.min(m);
+            self.kept = Some(
+                (0..m)
+                    .map(|k| if k < c { r[n - c + k] } else { firsts[k] })
+                    .collect(),
+            );
+        }
+        Ok(r)
     }
 
     /// The head's logits of the last pass as read (`lgt`, f32 bits, the final norm's 1/rms left
@@ -642,6 +743,27 @@ impl ArtifactModel {
         }
         Ok(l)
     }
+}
+
+/// The head's word for a pass whose next token is its seat's argmax (`head_ctl.csl`).
+const NOF: u32 = u32::MAX;
+
+/// A ring launch's `n` passes in order, each (seat, its row of the launch): seat `j`'s first
+/// `stream[j]` rows a pass after another, a seat after another, then laps of the `m` seats.
+#[must_use]
+pub fn seat_rows(m: usize, stream: &[usize], n: usize) -> Vec<(usize, usize)> {
+    let mut order: Vec<(usize, usize)> = (0..m)
+        .flat_map(|j| (0..stream.get(j).copied().unwrap_or(0)).map(move |k| (j, k)))
+        .take(n)
+        .collect();
+    let mut lap = 0;
+    while order.len() < n {
+        for j in (0..m).take(n - order.len()) {
+            order.push((j, stream.get(j).copied().unwrap_or(0) + lap));
+        }
+        lap += 1;
+    }
+    order
 }
 
 /// `x` as bf16 bits, rounded to nearest even (the token loop's rounding of its f16 tile).
