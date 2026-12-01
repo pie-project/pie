@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/linear/glu.cu`
+//! (referenced on CUDA by `kernels/cuda/elemwise/elemwise.poem`).
+
 use crate::kernels_cuda::error::Error;
 
 use crate::kernels_cuda::jit::{

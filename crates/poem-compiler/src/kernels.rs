@@ -1153,6 +1153,69 @@ mod tests {
                         call.attrs.insert("lanes".into(), BoundAttr::U32(0));
                         call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
                     }
+                    "elemwise.rope" => {
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "k", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "positions", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "q_out", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "k_out", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("mode".into(), BoundAttr::Str("full".into()));
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("span".into(), BoundAttr::U32(32));
+                        call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+                        call.attrs.insert("interleaved".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("inverse".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("s0".into(), BoundAttr::U32(0));
+                        call.attrs.insert("s1".into(), BoundAttr::U32(0));
+                        call.attrs.insert("s2".into(), BoundAttr::U32(0));
+                        call.attrs.insert("factor".into(), BoundAttr::F32(1.0));
+                        call.attrs.insert("low_dim".into(), BoundAttr::F32(0.0));
+                        call.attrs.insert("high_dim".into(), BoundAttr::F32(0.0));
+                        call.attrs.insert("attention_factor".into(), BoundAttr::F32(1.0));
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                    }
+                    "elemwise.rope_axes" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "positions", Dtype::F32, 16, 2);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("d0".into(), BoundAttr::U32(32));
+                        call.attrs.insert("d1".into(), BoundAttr::U32(32));
+                        call.attrs.insert("d2".into(), BoundAttr::U32(0));
+                        call.attrs.insert("d3".into(), BoundAttr::U32(0));
+                        call.attrs.insert("t0".into(), BoundAttr::F32(10000.0));
+                        call.attrs.insert("t1".into(), BoundAttr::F32(10000.0));
+                        call.attrs.insert("t2".into(), BoundAttr::F32(10000.0));
+                        call.attrs.insert("t3".into(), BoundAttr::F32(10000.0));
+                        call.attrs.insert("form".into(), BoundAttr::U32(0));
+                        call.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                    }
+                    "elemwise.relative_bucket_bias" => {
+                        set_slot(&mut call, "embedding", Dtype::Bf16, 32, 8);
+                        set_slot(&mut call, "y", Dtype::F32, 8, 31);
+                        call.attrs.insert("max_len".into(), BoundAttr::U32(16));
+                        call.attrs.insert("num_buckets".into(), BoundAttr::U32(32));
+                        call.attrs.insert("bidirectional".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("log_ratio".into(), BoundAttr::F32(2.7725887));
+                    }
+                    "elemwise.unary" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("op".into(), BoundAttr::Str("silu".into()));
+                        call.attrs.insert("fan".into(), BoundAttr::U32(1));
+                    }
+                    "elemwise.binary" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "z", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("op".into(), BoundAttr::Str("add".into()));
+                    }
+                    "elemwise.cast" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                    }
                     _ => {}
                 }
 
@@ -2471,5 +2534,297 @@ kernel(
             }
         }
         assert!(total_checked > 50, "expected >50 catalog bound calls checked, got {total_checked}");
+    }
+
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    #[test]
+    fn cuda_elemwise_primitives_cover_all_modes_and_match_cuda_abi() {
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        use poem_ir::{BoundAttr, Dtype, KernelImpl, PassOp};
+
+        let specs = builtin_specs("cuda");
+        let dev = DevSnapshot {
+            target: "cuda".into(),
+            sm_major: 9,
+            sm_minor: 0,
+            sm_count: 132,
+            max_smem: 49152,
+            max_smem_optin: 232448,
+            ipc_p2p: true,
+            max_storage_buffers: 16,
+        };
+        let get_cfg = |sym: &str| {
+            let s = specs.iter().find(|s| s.symbol == sym).expect(sym);
+            let KernelImpl::PoemConfigure(cfg) = &s.impl_ else {
+                panic!("{sym} must be PoemConfigure");
+            };
+            cfg
+        };
+        let set_slot = |c: &mut CallSnapshot, name: &str, dt: Dtype, rows: u32, cols: u32| {
+            c.dtypes.insert(name.into(), dt);
+            c.rows.insert(name.into(), rows);
+            c.cols.insert(name.into(), cols);
+        };
+        let assert_entry = |sym: &str, call: &CallSnapshot, expected_entry: &str| {
+            let cfg = get_cfg(sym);
+            let plan = eval_configure_variants(cfg, call, &dev)
+                .unwrap_or_else(|e| panic!("{sym} errored: {e}"))
+                .unwrap_or_else(|| panic!("{sym} unexpectedly declined for `{expected_entry}`"));
+            assert_eq!(plan.passes.len(), 1);
+            let PassOp::Launch(pass) = &plan.passes[0] else {
+                panic!("{sym} expected LaunchPass");
+            };
+            assert_eq!(pass.entry, expected_entry);
+            let src = builtin_kernel_source(&pass.source)
+                .unwrap_or_else(|| panic!("{sym} missing embedded source `{}`", pass.source));
+            let base = pass
+                .entry
+                .split('<')
+                .next()
+                .unwrap_or(&pass.entry)
+                .rsplit("::")
+                .next()
+                .unwrap_or(&pass.entry);
+            let param_cnt = abi_check::cuda_or_hip_param_count(src, base)
+                .unwrap_or_else(|| panic!("could not find `{base}` in `{}`", pass.source));
+            assert_eq!(
+                pass.args.len(),
+                param_cnt,
+                "{sym} `{}` passes {} args, shader takes {param_cnt}",
+                pass.entry,
+                pass.args.len()
+            );
+        };
+
+        // 1. elemwise.rope — all 9 kernel branches
+        let rope_base = |mode: &str, with_k: bool| {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.rope".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "q", Dtype::Bf16, 16, 256);
+            set_slot(&mut c, "q_out", Dtype::Bf16, 16, 256);
+            if with_k {
+                set_slot(&mut c, "k", Dtype::Bf16, 16, 128);
+                set_slot(&mut c, "k_out", Dtype::Bf16, 16, 128);
+            }
+            set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+            c.attrs.insert("mode".into(), BoundAttr::Str(mode.into()));
+            c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+            c.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+            c.attrs.insert("span".into(), BoundAttr::U32(32));
+            c.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+            c.attrs.insert("interleaved".into(), BoundAttr::Bool(false));
+            c.attrs.insert("inverse".into(), BoundAttr::Bool(false));
+            c.attrs.insert("s0".into(), BoundAttr::U32(8));
+            c.attrs.insert("s1".into(), BoundAttr::U32(12));
+            c.attrs.insert("s2".into(), BoundAttr::U32(12));
+            c.attrs.insert("factor".into(), BoundAttr::F32(2.0));
+            c.attrs.insert("low_dim".into(), BoundAttr::F32(4.0));
+            c.attrs.insert("high_dim".into(), BoundAttr::F32(24.0));
+            c.attrs.insert("attention_factor".into(), BoundAttr::F32(1.07));
+            c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+            c
+        };
+        assert_entry(
+            "elemwise.rope",
+            &rope_base("full", true),
+            "::pie::elemwise::rope_full<::pie::false_type::value, false>",
+        );
+        assert_entry(
+            "elemwise.rope",
+            &rope_base("partial", true),
+            "::pie::elemwise::rope_partial<::pie::bf16>",
+        );
+        assert_entry(
+            "elemwise.rope",
+            &rope_base("partial", false),
+            "::pie::elemwise::rope_partial<::pie::bf16>",
+        );
+        let mut mrope_i = rope_base("mrope_interleaved", true);
+        set_slot(&mut mrope_i, "positions", Dtype::I32, 16, 3);
+        assert_entry(
+            "elemwise.rope",
+            &mrope_i,
+            "::pie::elemwise::rope_mrope<::pie::bf16>",
+        );
+        let mut mrope_b = rope_base("mrope_blocked", true);
+        set_slot(&mut mrope_b, "positions", Dtype::I32, 16, 3);
+        assert_entry(
+            "elemwise.rope",
+            &mrope_b,
+            "::pie::elemwise::rope_mrope_blocked<::pie::bf16>",
+        );
+        assert_entry(
+            "elemwise.rope",
+            &rope_base("last", false),
+            "::pie::elemwise::rope_partial_last_vec",
+        );
+        let mut last_spread = rope_base("last", false);
+        last_spread.attrs.insert("aligned16".into(), BoundAttr::Bool(false));
+        assert_entry(
+            "elemwise.rope",
+            &last_spread,
+            "::pie::elemwise::rope_partial_last_spread",
+        );
+        let mut last_generic = rope_base("last", false);
+        set_slot(&mut last_generic, "q", Dtype::Bf16, 16, 600);
+        set_slot(&mut last_generic, "q_out", Dtype::Bf16, 16, 600);
+        last_generic.attrs.insert("head_dim".into(), BoundAttr::U32(600));
+        last_generic.attrs.insert("rotary_dim".into(), BoundAttr::U32(600));
+        assert_entry(
+            "elemwise.rope",
+            &last_generic,
+            "::pie::elemwise::rope_partial_last",
+        );
+        assert_entry(
+            "elemwise.rope",
+            &rope_base("yarn", true),
+            "::pie::elemwise::rope_yarn",
+        );
+
+        // 2. elemwise.rope_axes — forms 0..=3 across bf16 & f16
+        for (dt, dt_cpp) in [(Dtype::Bf16, "::pie::bf16"), (Dtype::F16, "::pie::f16")] {
+            for form in 0u32..=3 {
+                let mut c = CallSnapshot {
+                    symbol: "elemwise.rope_axes".into(),
+                    bucket_rows: 16,
+                    ..Default::default()
+                };
+                set_slot(&mut c, "x", dt, 16, 128);
+                set_slot(&mut c, "positions", Dtype::F32, 16, 2);
+                set_slot(&mut c, "y", dt, 16, 128);
+                c.attrs.insert("d0".into(), BoundAttr::U32(32));
+                c.attrs.insert("d1".into(), BoundAttr::U32(32));
+                c.attrs.insert("d2".into(), BoundAttr::U32(0));
+                c.attrs.insert("d3".into(), BoundAttr::U32(0));
+                c.attrs.insert("t0".into(), BoundAttr::F32(10000.0));
+                c.attrs.insert("t1".into(), BoundAttr::F32(10000.0));
+                c.attrs.insert("t2".into(), BoundAttr::F32(10000.0));
+                c.attrs.insert("t3".into(), BoundAttr::F32(10000.0));
+                c.attrs.insert("form".into(), BoundAttr::U32(form));
+                c.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+                c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                assert_entry(
+                    "elemwise.rope_axes",
+                    &c,
+                    &format!("::pie::elemwise::rope_axes<{dt_cpp}, {form}>"),
+                );
+            }
+        }
+
+        // 3. elemwise.relative_bucket_bias
+        for (dt, dt_cpp) in [(Dtype::Bf16, "::pie::bf16"), (Dtype::F32, "float")] {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.relative_bucket_bias".into(),
+                bucket_rows: 8,
+                ..Default::default()
+            };
+            set_slot(&mut c, "embedding", dt, 32, 8);
+            set_slot(&mut c, "y", Dtype::F32, 8, 31);
+            c.attrs.insert("max_len".into(), BoundAttr::U32(16));
+            c.attrs.insert("num_buckets".into(), BoundAttr::U32(32));
+            c.attrs.insert("bidirectional".into(), BoundAttr::Bool(true));
+            c.attrs.insert("log_ratio".into(), BoundAttr::F32(2.7725887));
+            assert_entry(
+                "elemwise.relative_bucket_bias",
+                &c,
+                &format!("::pie::elemwise::relative_bucket_bias<{dt_cpp}>"),
+            );
+        }
+
+        // 4. elemwise.unary — silu, tanh, sqrt, gelu_erf, gelu_tanh
+        for (op, expected) in [
+            ("silu", "::pie::elemwise::activation<::pie::bf16, 0>"),
+            ("tanh", "::pie::elemwise::activation<::pie::bf16, 1>"),
+            ("sqrt", "::pie::elemwise::activation<::pie::bf16, 2>"),
+            ("gelu_erf", "::pie::elemwise::activation<::pie::bf16, 3>"),
+            ("gelu_tanh", "::pie::linear::act<::pie::bf16, false>"),
+        ] {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.unary".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+            set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+            c.attrs.insert("op".into(), BoundAttr::Str(op.into()));
+            c.attrs.insert("fan".into(), BoundAttr::U32(2));
+            assert_entry("elemwise.unary", &c, expected);
+        }
+
+        // 5. elemwise.binary — add/mul/div/mod + broadcast decline
+        for (op, id) in [("add", 0), ("mul", 1), ("div", 2), ("mod", 3)] {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.binary".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+            set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+            set_slot(&mut c, "z", Dtype::Bf16, 16, 128);
+            c.attrs.insert("op".into(), BoundAttr::Str(op.into()));
+            assert_entry(
+                "elemwise.binary",
+                &c,
+                &format!("::pie::elemwise::binary<::pie::bf16, {id}>"),
+            );
+        }
+        let mut bcast = CallSnapshot {
+            symbol: "elemwise.binary".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut bcast, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut bcast, "y", Dtype::Bf16, 1, 128);
+        set_slot(&mut bcast, "z", Dtype::Bf16, 16, 128);
+        bcast.attrs.insert("op".into(), BoundAttr::Str("add".into()));
+        assert!(
+            eval_configure_variants(get_cfg("elemwise.binary"), &bcast, &dev)
+                .unwrap()
+                .is_none(),
+            "elemwise.binary must decline broadcast shapes"
+        );
+
+        // 6. elemwise.cast — same-dtype, f32->bf16, f32->f16, unsupported decline
+        let mut cast_same = CallSnapshot {
+            symbol: "elemwise.cast".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut cast_same, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut cast_same, "y", Dtype::Bf16, 16, 128);
+        cast_same.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        assert_entry("elemwise.cast", &cast_same, "::pie::gather::concat_cols");
+
+        for (dst_dt, dt_cpp) in [(Dtype::Bf16, "::pie::bf16"), (Dtype::F16, "::pie::f16")] {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.cast".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "x", Dtype::F32, 16, 128);
+            set_slot(&mut c, "y", dst_dt, 16, 128);
+            c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+            assert_entry(
+                "elemwise.cast",
+                &c,
+                &format!("::pie::linear::cast_f32_to<{dt_cpp}>"),
+            );
+        }
+        let mut cast_decl = CallSnapshot {
+            symbol: "elemwise.cast".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut cast_decl, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut cast_decl, "y", Dtype::F32, 16, 128);
+        assert!(
+            eval_configure_variants(get_cfg("elemwise.cast"), &cast_decl, &dev)
+                .unwrap()
+                .is_none(),
+            "elemwise.cast must decline bf16->f32 so floor::dispatch_cast runs"
+        );
     }
 }

@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/linear/cast.cu`
+//! (referenced on CUDA by `kernels/cuda/elemwise/elemwise.poem`).
+//!
 //! Dtype casts a weight lands through (`linear/cast.cu`): f32 planes to the
 //! engine's dtype, and a scale over rows.
 

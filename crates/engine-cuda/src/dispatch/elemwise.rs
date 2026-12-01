@@ -9,16 +9,108 @@ impl DispatchElemwise for Run<'_> {
         let mut outputs = Vec::new();
         op.outputs(&mut outputs);
         let lanes = outputs.first().is_some_and(|out| self.lane_shaped(*out));
-        if lanes {
-            self.unseated(|| self.elemwise(op))
+        let res = if lanes {
+            let held = match self.ctx().stage() {
+                crate::kernels_cuda::ArgValue::Ptr(at) => at,
+                _ => 0,
+            };
+            self.ctx().disarm_stage();
+            let out = self.elemwise(op, true);
+            if held != 0 {
+                self.ctx().arm_stage(held);
+            }
+            out
         } else {
-            self.elemwise(op)
-        }
-        .map_err(crate::error::kernel)
+            self.elemwise(op, false)
+        };
+        res.map_err(crate::error::kernel)
     }
 }
 
 impl Run<'_> {
+    #[cfg(not(feature = "rocm"))]
+    fn try_elemwise_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<poem_ir::ValueId>>,
+        outs: Vec<Option<poem_ir::ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+        unwindowed: bool,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let Some(packs) = self.loaded_packs() else {
+            return Ok(false);
+        };
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs
+            .try_dispatch_primitive(
+                self,
+                &call,
+                crate::plugins::PrimitiveMeta {
+                    unwindowed,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| crate::kernels_cuda::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            })
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    #[allow(clippy::too_many_arguments)]
+    fn try_elemwise_rope(
+        &mut self,
+        q_out: poem_ir::ValueId,
+        k_out: Option<poem_ir::ValueId>,
+        positions: poem_ir::ValueId,
+        mode: &'static str,
+        head_dim: u32,
+        rotary_dim: u32,
+        span: u32,
+        theta: f32,
+        interleaved: bool,
+        inverse: bool,
+        sections: [u32; 3],
+        factor: f32,
+        low_dim: f32,
+        high_dim: f32,
+        attention_factor: f32,
+        aligned16: bool,
+        unwindowed: bool,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        self.try_elemwise_primitive(
+            "elemwise.rope",
+            vec![Some(q_out), k_out, Some(positions)],
+            vec![Some(q_out), k_out],
+            vec![
+                poem_ir::BoundAttr::Str(mode.to_owned()),
+                poem_ir::BoundAttr::U32(head_dim),
+                poem_ir::BoundAttr::U32(rotary_dim),
+                poem_ir::BoundAttr::U32(span),
+                poem_ir::BoundAttr::F32(theta),
+                poem_ir::BoundAttr::Bool(interleaved),
+                poem_ir::BoundAttr::Bool(inverse),
+                poem_ir::BoundAttr::U32(sections[0]),
+                poem_ir::BoundAttr::U32(sections[1]),
+                poem_ir::BoundAttr::U32(sections[2]),
+                poem_ir::BoundAttr::F32(factor),
+                poem_ir::BoundAttr::F32(low_dim),
+                poem_ir::BoundAttr::F32(high_dim),
+                poem_ir::BoundAttr::F32(attention_factor),
+                poem_ir::BoundAttr::Bool(aligned16),
+            ],
+            unwindowed,
+        )
+    }
     /// Resolves the target tensor for an in-place primitive op (`src -> dst`).
     ///
     /// When the arena aliased `dst` onto `src` (`src.ptr == dst.ptr`), returns
@@ -104,7 +196,13 @@ impl Run<'_> {
         Err(crate::kernels_cuda::Error::Unsupported { op })
     }
 
-    pub(super) fn elemwise(&self, op: &Elemwise) -> Result<(), crate::kernels_cuda::Error> {
+    pub(super) fn elemwise(
+        &mut self,
+        op: &Elemwise,
+        unwindowed: bool,
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        #[cfg(feature = "rocm")]
+        let _ = unwindowed;
         match op {
             Elemwise::Rope {
                 q,
@@ -203,9 +301,31 @@ impl Run<'_> {
                 turn: poem_ir::Turn::Full { interleaved, .. },
                 ..
             } => {
+                let k_out_id = k_out.unwrap_or(*k);
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
-                let mut k_dst =
-                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
+                #[cfg(not(feature = "rocm"))]
+                if self.try_elemwise_rope(
+                    *q_out,
+                    Some(k_out_id),
+                    *positions,
+                    "full",
+                    *head_dim,
+                    0,
+                    0,
+                    *theta,
+                    *interleaved,
+                    false,
+                    [0, 0, 0],
+                    1.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    false,
+                    unwindowed,
+                )? {
+                    return Ok(());
+                }
                 elemwise::rope::full(
                     self.ctx(),
                     &mut q_dst,
@@ -231,9 +351,31 @@ impl Run<'_> {
                     },
                 ..
             } => {
+                let k_out_id = k_out.unwrap_or(*k);
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
-                let mut k_dst =
-                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
+                #[cfg(not(feature = "rocm"))]
+                if self.try_elemwise_rope(
+                    *q_out,
+                    Some(k_out_id),
+                    *positions,
+                    "partial",
+                    *head_dim,
+                    *rotary_dim,
+                    *span,
+                    *theta,
+                    false,
+                    false,
+                    [0, 0, 0],
+                    1.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    false,
+                    unwindowed,
+                )? {
+                    return Ok(());
+                }
                 elemwise::rope::partial(
                     self.ctx(),
                     &mut q_dst,
@@ -275,9 +417,38 @@ impl Run<'_> {
                         });
                     }
                 };
+                let k_out_id = k_out.unwrap_or(*k);
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
-                let mut k_dst =
-                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
+                let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let mode = match form {
+                        MropeForm::Interleaved => "mrope_interleaved",
+                        MropeForm::Blocked => "mrope_blocked",
+                        MropeForm::Split => unreachable!(),
+                    };
+                    if self.try_elemwise_rope(
+                        *q_out,
+                        Some(k_out_id),
+                        *positions,
+                        mode,
+                        *head_dim,
+                        *rotary_dim,
+                        0,
+                        *theta,
+                        false,
+                        false,
+                        *sections,
+                        1.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        false,
+                        unwindowed,
+                    )? {
+                        return Ok(());
+                    }
+                }
                 f(
                     self.ctx(),
                     &mut q_dst,
@@ -304,6 +475,28 @@ impl Run<'_> {
                 ..
             } => {
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                #[cfg(not(feature = "rocm"))]
+                if self.try_elemwise_rope(
+                    *q_out,
+                    None,
+                    *positions,
+                    "partial",
+                    *head_dim,
+                    *rotary_dim,
+                    *span,
+                    *theta,
+                    false,
+                    false,
+                    [0, 0, 0],
+                    1.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    false,
+                    unwindowed,
+                )? {
+                    return Ok(());
+                }
                 elemwise::rope::partial_q(
                     self.ctx(),
                     &mut q_dst,
@@ -332,6 +525,50 @@ impl Run<'_> {
                 ..
             } => {
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let yarn_params = match yarn {
+                        Some(y)
+                            if y.original_max_position > 0
+                                && i32::try_from(*rotary_dim).is_ok()
+                                && i32::try_from(y.original_max_position).is_ok() =>
+                        {
+                            let (low_dim, high_dim) = elemwise::rope::ramp_bounds(
+                                *rotary_dim as i32,
+                                *theta,
+                                y.beta_fast,
+                                y.beta_slow,
+                                y.original_max_position as i32,
+                            );
+                            Some((y.factor, low_dim, high_dim))
+                        }
+                        Some(_) => None,
+                        None => Some((1.0_f32, 0.0_f32, 0.0_f32)),
+                    };
+                    if let Some((factor, low_dim, high_dim)) = yarn_params
+                        && self.try_elemwise_rope(
+                            *q_out,
+                            None,
+                            *positions,
+                            "last",
+                            *head_dim,
+                            *rotary_dim,
+                            0,
+                            *theta,
+                            *interleaved,
+                            *inverse,
+                            [0, 0, 0],
+                            factor,
+                            low_dim,
+                            high_dim,
+                            1.0,
+                            (q_dst.ptr & 15) == 0,
+                            unwindowed,
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 elemwise::rope::partial_last(
                     self.ctx(),
                     &mut q_dst,
@@ -374,6 +611,43 @@ impl Run<'_> {
                 ..
             } => {
                 use elemwise::rope;
+                let k_out_id = k_out.unwrap_or(*k);
+                let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
+                let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
+                #[cfg(not(feature = "rocm"))]
+                if *original_max_position > 0
+                    && i32::try_from(*head_dim).is_ok()
+                    && i32::try_from(*original_max_position).is_ok()
+                {
+                    let (low_dim, high_dim) = rope::ramp_bounds(
+                        *head_dim as i32,
+                        *theta,
+                        *beta_fast,
+                        *beta_slow,
+                        *original_max_position as i32,
+                    );
+                    if self.try_elemwise_rope(
+                        *q_out,
+                        Some(k_out_id),
+                        *positions,
+                        "yarn",
+                        *head_dim,
+                        0,
+                        0,
+                        *theta,
+                        *interleaved,
+                        false,
+                        [0, 0, 0],
+                        *factor,
+                        low_dim,
+                        high_dim,
+                        *attention_factor,
+                        false,
+                        unwindowed,
+                    )? {
+                        return Ok(());
+                    }
+                }
                 let r = rope::YarnRope {
                     head_dim: *head_dim,
                     theta: *theta,
@@ -387,9 +661,6 @@ impl Run<'_> {
                     interleaved: *interleaved,
                 };
                 let positions = self.tensor(*positions);
-                let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
-                let mut k_dst =
-                    self.inplace_target("elemwise.rope", *k, k_out.unwrap_or(*k))?;
                 rope::yarn(self.ctx(), &mut q_dst, &mut k_dst, positions, r)
             }
             // The pairs no builder makes.
@@ -401,15 +672,48 @@ impl Run<'_> {
                 max_distance,
                 bidirectional,
                 y,
-            } => elemwise::posenc::relative_bucket_bias(
-                self.ctx(),
-                self.tensor(*embedding),
-                *max_len,
-                *num_buckets,
-                *max_distance,
-                *bidirectional,
-                &mut self.tensor(*y),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let directional_buckets = if *bidirectional {
+                        *num_buckets / 2
+                    } else {
+                        *num_buckets
+                    };
+                    let max_exact = directional_buckets / 2;
+                    let ratio = if max_exact > 0 {
+                        f64::from(*max_distance) / f64::from(max_exact)
+                    } else {
+                        f64::NAN
+                    };
+                    if ratio.is_finite()
+                        && ratio > 1.0
+                        && self.try_elemwise_primitive(
+                            "elemwise.relative_bucket_bias",
+                            vec![Some(*embedding)],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*max_len),
+                                poem_ir::BoundAttr::U32(*num_buckets),
+                                poem_ir::BoundAttr::Bool(*bidirectional),
+                                poem_ir::BoundAttr::F32(ratio.ln() as f32),
+                            ],
+                            unwindowed,
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                elemwise::posenc::relative_bucket_bias(
+                    self.ctx(),
+                    self.tensor(*embedding),
+                    *max_len,
+                    *num_buckets,
+                    *max_distance,
+                    *bidirectional,
+                    &mut self.tensor(*y),
+                )
+            }
             Elemwise::Binary {
                 x,
                 y,
@@ -425,6 +729,27 @@ impl Run<'_> {
                     && xt.width == zt.width
                     && yt.rows == zt.rows
                     && yt.width == zt.width;
+                #[cfg(not(feature = "rocm"))]
+                if same_shape_dtype {
+                    let op_name = match binary {
+                        poem_ir::BinaryOp::Add => Some("add"),
+                        poem_ir::BinaryOp::Mul => Some("mul"),
+                        poem_ir::BinaryOp::Div => Some("div"),
+                        poem_ir::BinaryOp::Mod => Some("mod"),
+                        _ => None,
+                    };
+                    if let Some(op_name) = op_name
+                        && self.try_elemwise_primitive(
+                            "elemwise.binary",
+                            vec![Some(*x), Some(*y)],
+                            vec![Some(*z)],
+                            vec![poem_ir::BoundAttr::Str(op_name.to_owned())],
+                            unwindowed,
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 match binary {
                     poem_ir::BinaryOp::Add if same_shape_dtype => {
                         elemwise::pointwise::add(self.ctx(), xt, yt, &mut zt)
@@ -462,6 +787,19 @@ impl Run<'_> {
             Elemwise::Cast { x, y } => {
                 let src = self.tensor(*x);
                 let mut dst = self.tensor(*y);
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let aligned16 = (src.ptr & 15) == 0 && (dst.ptr & 15) == 0;
+                    if self.try_elemwise_primitive(
+                        "elemwise.cast",
+                        vec![Some(*x)],
+                        vec![Some(*y)],
+                        vec![poem_ir::BoundAttr::Bool(aligned16)],
+                        unwindowed,
+                    )? {
+                        return Ok(());
+                    }
+                }
                 if src.dtype == dst.dtype {
                     crate::kernels_cuda::gather::concat_cols(self.ctx(), &[src], &mut dst)
                 } else if src.dtype == poem_ir::Dtype::F32
@@ -480,6 +818,36 @@ impl Run<'_> {
                         xt.dtype,
                         poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16 | poem_ir::Dtype::F32
                     );
+                #[cfg(not(feature = "rocm"))]
+                if fast_dt {
+                    let op_name = match op {
+                        poem_ir::UnaryOp::Silu => Some("silu"),
+                        poem_ir::UnaryOp::Gelu { tanh: true } => Some("gelu_tanh"),
+                        poem_ir::UnaryOp::Gelu { tanh: false } => Some("gelu_erf"),
+                        poem_ir::UnaryOp::Tanh => Some("tanh"),
+                        poem_ir::UnaryOp::Sqrt => Some("sqrt"),
+                        _ => None,
+                    };
+                    if let Some(op_name) = op_name {
+                        let fan = if matches!(op, poem_ir::UnaryOp::Gelu { tanh: true }) {
+                            self.plane_fan(*y)
+                        } else {
+                            1
+                        };
+                        if self.try_elemwise_primitive(
+                            "elemwise.unary",
+                            vec![Some(*x)],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::Str(op_name.to_owned()),
+                                poem_ir::BoundAttr::U32(fan),
+                            ],
+                            unwindowed,
+                        )? {
+                            return Ok(());
+                        }
+                    }
+                }
                 match op {
                     poem_ir::UnaryOp::Silu if fast_dt => {
                         elemwise::pointwise::silu(self.ctx(), xt, &mut yt)
@@ -545,22 +913,54 @@ impl Run<'_> {
                 rotary_dim,
                 head_dim,
                 x_out,
-            } => elemwise::rope::rope_axes(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*positions),
-                *dims,
-                *thetas,
-                match form {
-                    RopeForm::Interleaved => elemwise::rope::RopeForm::Interleaved,
-                    RopeForm::Neox => elemwise::rope::RopeForm::Neox,
-                    RopeForm::Split => elemwise::rope::RopeForm::Split,
-                    RopeForm::SplitLadder => elemwise::rope::RopeForm::SplitLadder,
-                },
-                *rotary_dim,
-                *head_dim,
-                &mut self.tensor(*x_out),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let form_id = match form {
+                        RopeForm::Interleaved => 0u32,
+                        RopeForm::Neox => 1u32,
+                        RopeForm::Split => 2u32,
+                        RopeForm::SplitLadder => 3u32,
+                    };
+                    if self.try_elemwise_primitive(
+                        "elemwise.rope_axes",
+                        vec![Some(*x), Some(*positions)],
+                        vec![Some(*x_out)],
+                        vec![
+                            poem_ir::BoundAttr::U32(dims[0]),
+                            poem_ir::BoundAttr::U32(dims[1]),
+                            poem_ir::BoundAttr::U32(dims[2]),
+                            poem_ir::BoundAttr::U32(dims[3]),
+                            poem_ir::BoundAttr::F32(thetas[0]),
+                            poem_ir::BoundAttr::F32(thetas[1]),
+                            poem_ir::BoundAttr::F32(thetas[2]),
+                            poem_ir::BoundAttr::F32(thetas[3]),
+                            poem_ir::BoundAttr::U32(form_id),
+                            poem_ir::BoundAttr::U32(*rotary_dim),
+                            poem_ir::BoundAttr::U32(*head_dim),
+                        ],
+                        unwindowed,
+                    )? {
+                        return Ok(());
+                    }
+                }
+                elemwise::rope::rope_axes(
+                    self.ctx(),
+                    self.tensor(*x),
+                    self.tensor(*positions),
+                    *dims,
+                    *thetas,
+                    match form {
+                        RopeForm::Interleaved => elemwise::rope::RopeForm::Interleaved,
+                        RopeForm::Neox => elemwise::rope::RopeForm::Neox,
+                        RopeForm::Split => elemwise::rope::RopeForm::Split,
+                        RopeForm::SplitLadder => elemwise::rope::RopeForm::SplitLadder,
+                    },
+                    *rotary_dim,
+                    *head_dim,
+                    &mut self.tensor(*x_out),
+                )
+            }
         }
     }
 

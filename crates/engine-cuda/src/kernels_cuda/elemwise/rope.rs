@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/elemwise/rope.cu`
+//! (owned on CUDA by `kernels/cuda/elemwise/elemwise.poem`).
+
 #![allow(clippy::too_many_arguments)]
 
 use super::*;
