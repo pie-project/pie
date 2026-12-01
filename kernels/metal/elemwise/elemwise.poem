@@ -84,11 +84,14 @@ def _metal_residual_add_bf16(call, dev):
                 1 if has_lanes else 0,
             ],
         )
+    # One thread an element over the flat rows (`thread_position_in_grid`
+    # indexes the whole operand): exactly `rows * w` lanes.
+    n = call.bucket_rows * w
     return launch(
         source = "pointwise.metal",
         entry = "residual_add_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(w), 1, 1],
+        grid = [n // _div_tg(n), 1, 1],
+        block = [_div_tg(n), 1, 1],
         args = [IN("x"), IN("y"), OUT("y_out")],
     )
 
@@ -179,16 +182,16 @@ def _metal_clamp_bf16(call, dev):
         return launch(
             source = "pointwise.metal",
             entry = "clamp_bounds_bfloat16",
-            grid = [call.bucket_rows, 1, 1],
-            block = [_tg(w), 1, 1],
+            grid = [call.bucket_rows * w // _div_tg(call.bucket_rows * w), 1, 1],
+            block = [_div_tg(call.bucket_rows * w), 1, 1],
             args = [OUT("y"), lo_attr, hi_attr],
         )
     if call.has("lo") and call.has("hi"):
         return launch(
             source = "pointwise.metal",
             entry = "clamp_learned_bfloat16",
-            grid = [call.bucket_rows, 1, 1],
-            block = [_tg(w), 1, 1],
+            grid = [call.bucket_rows * w // _div_tg(call.bucket_rows * w), 1, 1],
+            block = [_div_tg(call.bucket_rows * w), 1, 1],
             args = [OUT("y"), IN("lo", offset = False), IN("hi", offset = False)],
         )
     return None
@@ -210,8 +213,8 @@ def _metal_add_bias_bf16(call, dev):
     return launch(
         source = "pointwise.metal",
         entry = "add_bias_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(w), 1, 1],
+        grid = [w // _div_tg(w), call.bucket_rows, 1],
+        block = [_div_tg(w), 1, 1],
         args = [OUT("y_out"), IN("bias", offset = False), w],
     )
 
