@@ -80,7 +80,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "trace",
     "metrics",
 ] }
-wasmtime = { version = "49.0.2", default-features = false, features = [
+wasmtime = { version = "51.0.0", default-features = false, features = [
     "runtime",
     "std",
     "anyhow",
@@ -95,8 +95,8 @@ wasmtime = { version = "49.0.2", default-features = false, features = [
     "addr2line",
     "demangle",
 ] }
-wasmtime-wasi = { version = "49.0.2", default-features = false, features = ["p2", "p3"] }
-wasmtime-wasi-http = { version = "49.0.2", default-features = false, features = [
+wasmtime-wasi = { version = "51.0.0", default-features = false, features = ["p2", "p3"] }
+wasmtime-wasi-http = { version = "50.0.3", default-features = false, features = [
     "p2",
     "p3",
     "default-send-request",
@@ -110,7 +110,7 @@ winapi-util = "0.1.11"
 tokio = { version = "1.53", default-features = false, features = ["sync", "macros"] }
 web-std = { path = "../web-std" }
 wasmtime-web = { path = "../wasmtime-web" }
-wasmtime = { version = "49.0.2", default-features = false, features = [
+wasmtime = { version = "51.0.0", default-features = false, features = [
     "runtime",
     "std",
     "anyhow",
@@ -134,7 +134,7 @@ getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 # iOS, iPadOS, visionOS, tvOS and watchOS give an app no executable memory.
 [target.'cfg(all(target_vendor = "apple", not(target_os = "macos")))'.dependencies]
-wasmtime = { version = "49.0.2", default-features = false, features = ["pulley"] }
+wasmtime = { version = "51.0.0", default-features = false, features = ["pulley"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 engine-metal = { path = "../engine-metal", optional = true }
@@ -157,7 +157,7 @@ test-slot-fill = ["engine-cuda?/test-slot-fill", "engine-metal?/test-slot-fill"]
 [dev-dependencies]
 tempfile = "3"
 builtins = { path = "../builtins", features = ["test-policies"] }
-wasmtime = { version = "49", default-features = false, features = ["wat"] }
+wasmtime = { version = "51", default-features = false, features = ["wat"] }
 
 [lints]
 workspace = true
