@@ -383,6 +383,7 @@ impl Run<'_> {
             op,
             detail: e.to_string(),
         };
+        self.note_host_bridged();
         if self.handles().is_private(t.buf) {
             let staged = crate::kernels_metal::Tensor::new(
                 self.host_staged(nbytes as u64)?,

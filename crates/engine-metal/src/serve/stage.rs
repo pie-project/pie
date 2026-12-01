@@ -2746,6 +2746,7 @@ impl Shell {
                 .dry(dry)
                 .with_tp(self.tp.as_ref().filter(|_| !dry))
                 .flushing_after(if dry { 0 } else { HEAD_LAUNCHES });
+            let host_ran = std::cell::Cell::new(0u64);
             let run = Run::new(
                 &sink,
                 &self.handles,
@@ -2765,6 +2766,7 @@ impl Shell {
             .with_host_staging(self.host_comm.as_ref().map(|_| crate::run::HostStaging {
                 device: &self.device,
                 slot: &self.comm_coll_staging,
+                ran: &host_ran,
             }));
             #[cfg(target_vendor = "apple")]
             let run = run.with_tp(self.tp.as_ref().filter(|_| !dry));
@@ -2778,6 +2780,11 @@ impl Shell {
                 &mut Cursor::new(&place),
                 Filter::default(),
             )?;
+            let ran = host_ran.get();
+            if ran > 0 && !dry {
+                let (syncs, fires) = self.host_bridged.get();
+                self.host_bridged.set((syncs + ran, fires + 1));
+            }
         }
 
         let launches = (0..self.compiled.template().len() as u32)

@@ -124,6 +124,14 @@ impl Metal {
             if missed > 0 {
                 self.live.tally(engine::live::Tally::BuiltInFire, missed);
             }
+            // A host-bridged collective (cross-host TP over `comm`) is a host
+            // round trip in the fire: each counts as a host sync, and a fire
+            // that ran one is eager, not a device-ordered recorded walk.
+            let (syncs, fires) = shell.take_host_bridged();
+            if syncs > 0 {
+                self.live.tally(engine::live::Tally::HostSync, syncs);
+                self.live.tally(engine::live::Tally::Eager, fires);
+            }
         }
     }
 
