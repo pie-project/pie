@@ -5,16 +5,63 @@
 //!
 //! The client ping-pongs payloads of several sizes (byte-exact echo, RTT),
 //! then streams `stream_mib` MiB one way in 4 MiB frames (bandwidth).
+//!
+//! `TB_MTL=1` registers two shared `MTLBuffer`s as the channel's send / recv
+//! staging (`ExternalStaging`), so SENDs land directly in GPU-visible memory;
+//! the server then checks a landed slot inside the MTLBuffer itself.
+#![allow(unsafe_code)]
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Instant;
 
-use comm::tb_rdma::{DeviceBudgetRegistry, TbRdmaChannel, TbRdmaOptions, platform_driver};
+use comm::tb_rdma::{
+    DeviceBudgetRegistry, ExternalStaging, TbRdmaChannel, TbRdmaOptions, platform_driver,
+};
+
+/// Shared MTLBuffers kept alive for the channel's lifetime.
+#[cfg(target_os = "macos")]
+type MtlBuf = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>;
+#[cfg(not(target_os = "macos"))]
+type MtlBuf = ();
+
+#[cfg(target_os = "macos")]
+fn mtl_staging(bytes: usize) -> (Vec<MtlBuf>, ExternalStaging) {
+    use objc2_metal::{MTLBuffer, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions};
+    let dev = MTLCreateSystemDefaultDevice().expect("Metal device");
+    let mk = || {
+        dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+            .expect("MTLBuffer")
+    };
+    let (send, recv) = (mk(), mk());
+    let ext = ExternalStaging {
+        send_ptr: send.contents().as_ptr() as usize,
+        send_len: bytes,
+        recv_ptr: recv.contents().as_ptr() as usize,
+        recv_len: bytes,
+    };
+    (vec![send, recv], ext)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mtl_staging(_bytes: usize) -> (Vec<MtlBuf>, ExternalStaging) {
+    unimplemented!("TB_MTL needs macOS")
+}
 
 fn pattern(len: usize, seed: u32) -> Vec<u8> {
     (0..len)
         .map(|i| ((i as u32).wrapping_mul(2654435761).wrapping_add(seed) >> 13) as u8)
         .collect()
+}
+
+/// Recv MTLBuffer base address, when `TB_MTL=1` staged the channel there.
+#[cfg(target_os = "macos")]
+fn opts_ext(bufs: &[MtlBuf]) -> Option<usize> {
+    use objc2_metal::MTLBuffer;
+    bufs.get(1).map(|b| b.contents().as_ptr() as usize)
+}
+#[cfg(not(target_os = "macos"))]
+fn opts_ext(_bufs: &[MtlBuf]) -> Option<usize> {
+    None
 }
 
 /// `TB_SLOT_KIB` / `TB_SLOTS` override the receive-slot geometry.
@@ -43,6 +90,19 @@ fn main() {
         "serve" => TcpListener::bind(addr).unwrap().accept().unwrap().0,
         _ => TcpStream::connect(addr).unwrap(),
     };
+    let mut opts = opts_from_env();
+    let mtl = std::env::var("TB_MTL").is_ok_and(|v| v == "1");
+    let _bufs: Vec<MtlBuf> = if mtl {
+        let (bufs, ext) = mtl_staging(2 << 20);
+        eprintln!(
+            "[{mode}] MTLBuffer staging send={:#x} recv={:#x}",
+            ext.send_ptr, ext.recv_ptr
+        );
+        opts.external_staging = Some(ext);
+        bufs
+    } else {
+        Vec::new()
+    };
     let driver = platform_driver();
     let budget = Arc::clone(DeviceBudgetRegistry::global());
     let t0 = Instant::now();
@@ -53,7 +113,7 @@ fn main() {
         dev,
         1,
         stream,
-        opts_from_env(),
+        opts,
     )
     .expect("tb_rdma bootstrap");
     eprintln!(
@@ -76,6 +136,15 @@ fn main() {
                 break;
             }
             ch.send_payload(2, &msg).expect("echo");
+        }
+        if let Some(ext) = mtl.then(|| opts_ext(&_bufs)).flatten() {
+            // Every echo landed in the recv MTLBuffer: find a slot header there.
+            let recv = unsafe { std::slice::from_raw_parts(ext as *const u8, 2 << 20) };
+            let slot = ch.slot_bytes();
+            let landed = (0..recv.len() / slot)
+                .filter(|i| recv[i * slot..i * slot + 4] == 0x5049_5253u32.to_le_bytes())
+                .count();
+            eprintln!("[serve] MTLBuffer recv staging holds {landed} landed message slots");
         }
         let mut got = 0usize;
         let t = Instant::now();
