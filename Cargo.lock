@@ -761,6 +761,7 @@ dependencies = [
 name = "comm"
 version = "0.6.0"
 dependencies = [
+ "cc",
  "cudarc",
  "libc",
  "libloading 0.9.0",

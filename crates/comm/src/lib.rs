@@ -19,6 +19,8 @@ pub mod p2p;
 pub mod rebalance;
 pub mod rendezvous;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod tb_rdma;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod watchdog;
 
 use std::collections::HashSet;
@@ -41,6 +43,10 @@ pub use rebalance::{
     ExpertExchanger, ExpertMove, ExpertPlane, GpuExpertExchanger, RebalancePlan, SPARE_SLOT,
 };
 pub use rendezvous::{EpRendezvousClient, EpRendezvousConfig, RendezvousDecision, StageRendezvous};
+#[cfg(not(target_arch = "wasm32"))]
+pub use tb_rdma::{
+    DeviceBudgetRegistry, ExternalStaging, TbRdmaChannel, TbRdmaOptions, TbRdmaTrunkLink,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use watchdog::{AbortWatchdog, hard_exit};
 
