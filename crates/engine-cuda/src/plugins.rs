@@ -183,12 +183,19 @@ pub struct LoadedPacks {
     /// written into each `prep.key` slab during the current step (cleared at `prepare_step`).
     #[cfg(feature = "device")]
     prepared_step_keys: std::sync::Mutex<HashMap<String, PreparedStepWriter>>,
-    /// Dynamically grown per-step device plan slabs for direct `attn.paged` dispatch.
+    /// Dynamically grown per-step device plan slabs for direct `attn.paged`
+    /// dispatch, one per `(prep.key, stream)`: a body forked across streams
+    /// runs attention regions concurrently, and a shared slab let one
+    /// stream's `step_prepare` rewrite the plan another stream's worker was
+    /// reading (rows and splits of the wrong window: an illegal address).
     #[cfg(feature = "device")]
-    dynamic_step_plans: std::sync::Mutex<HashMap<String, Buffer>>,
-    /// Dynamically grown ephemeral scratch slab for direct `attn.paged` dispatch.
+    dynamic_step_plans: std::sync::Mutex<HashMap<(String, u64), Buffer>>,
+    /// Dynamically grown ephemeral scratch slab for direct `attn.paged`
+    /// dispatch, one per stream, for the same reason: split-KV counters and
+    /// partials are window-relative rows, so two streams sharing one slab
+    /// collide.
     #[cfg(feature = "device")]
-    dynamic_scratch: std::sync::Mutex<Option<Buffer>>,
+    dynamic_scratch: std::sync::Mutex<HashMap<u64, Buffer>>,
     /// Replaced dynamic plan/scratch buffers retained until `LoadedPacks::drop`
     /// so earlier captured CUDA/HIP Graphs that baked their device addresses
     /// never suffer a use-after-free when a larger bucket grows the active slab.
@@ -245,7 +252,7 @@ impl Default for LoadedPacks {
             #[cfg(feature = "device")]
             dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
-            dynamic_scratch: std::sync::Mutex::new(None),
+            dynamic_scratch: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             retired_slabs: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
@@ -331,7 +338,7 @@ impl LoadedPacks {
             #[cfg(feature = "device")]
             dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
-            dynamic_scratch: std::sync::Mutex::new(None),
+            dynamic_scratch: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             retired_slabs: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
@@ -1116,8 +1123,14 @@ impl LoadedPacks {
             let capturing = crate::device::alloc::is_capturing(stream);
             let serving = crate::device::alloc::is_serving();
 
-            let Some(scratch_override_ptr) =
-                self.ensure_plan_resources(&cfg.base_dir, &plan, "attn.paged", capturing, serving)?
+            let Some(scratch_override_ptr) = self.ensure_plan_resources(
+                &cfg.base_dir,
+                &plan,
+                "attn.paged",
+                stream,
+                capturing,
+                serving,
+            )?
             else {
                 return Ok(false);
             };
@@ -1773,6 +1786,7 @@ impl LoadedPacks {
         base_dir: &str,
         plan: &ConcreteLaunchPlan,
         op: &'static str,
+        stream: *mut c_void,
         capturing: bool,
         serving: bool,
     ) -> std::result::Result<Option<u64>, KernelError> {
@@ -1857,7 +1871,8 @@ impl LoadedPacks {
                     op,
                     detail: "dynamic_step_plans mutex poisoned".into(),
                 })?;
-            let needs_alloc = map.get(&prep.key).is_none_or(|b| b.bytes() < need);
+            let slab = (prep.key.clone(), stream as u64);
+            let needs_alloc = map.get(&slab).is_none_or(|b| b.bytes() < need);
             if needs_alloc {
                 if capturing || serving {
                     return Ok(None);
@@ -1866,7 +1881,7 @@ impl LoadedPacks {
                     op,
                     detail: format!("alloc step_plan failed: {e}"),
                 })?;
-                if let Some(old) = map.insert(prep.key.clone(), buf)
+                if let Some(old) = map.insert(slab, buf)
                     && let Ok(mut retired) = self.retired_slabs.lock()
                 {
                     retired.push(old);
@@ -1883,7 +1898,8 @@ impl LoadedPacks {
                     op,
                     detail: "dynamic_scratch mutex poisoned".into(),
                 })?;
-            let needs_alloc = guard.as_ref().is_none_or(|b| b.bytes() < need);
+            let at = stream as u64;
+            let needs_alloc = guard.get(&at).is_none_or(|b| b.bytes() < need);
             if needs_alloc {
                 if capturing || serving {
                     return Ok(None);
@@ -1892,13 +1908,13 @@ impl LoadedPacks {
                     op,
                     detail: format!("alloc scratch failed: {e}"),
                 })?;
-                if let Some(old) = guard.replace(buf)
+                if let Some(old) = guard.insert(at, buf)
                     && let Ok(mut retired) = self.retired_slabs.lock()
                 {
                     retired.push(old);
                 }
             }
-            guard.as_ref().map_or(0, Buffer::ptr)
+            guard.get(&at).map_or(0, Buffer::ptr)
         } else {
             0
         };
@@ -1991,6 +2007,7 @@ impl LoadedPacks {
                 &cfg.base_dir,
                 &plan,
                 "poem_configure",
+                stream,
                 capturing,
                 serving,
             )?
@@ -2078,7 +2095,10 @@ impl LoadedPacks {
                     .dynamic_step_plans
                     .lock()
                     .ok()
-                    .and_then(|m| m.get(&prep.key).map(Buffer::ptr))
+                    .and_then(|m| {
+                        m.get(&(prep.key.clone(), run.ctx().stream() as u64))
+                            .map(Buffer::ptr)
+                    })
                     .or_else(|| {
                         self.step_plans
                             .get(&prep.key)
