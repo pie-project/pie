@@ -38,6 +38,7 @@ impl Run<'_> {
             .map_or(poem_ir::CoverId(0), |i| poem_ir::CoverId(i as u32));
         // Mirror `Run::enter` so EP received-row state is accurate for the cover.
         self.enter(&nodes[0]);
+        let mut missing_region = None;
         let capturing = crate::device::alloc::is_capturing(self.ctx().stream());
 
         for cand in &cover.candidates {
@@ -62,6 +63,7 @@ impl Run<'_> {
                         .region_kernel(key, width, &forms, &cover.outs)
                         .is_none()
                     {
+                        missing_region.get_or_insert(key);
                         continue;
                     }
                     let ran = if cover.outs.first().is_some_and(|out| self.lane_shaped(*out)) {
@@ -104,6 +106,26 @@ impl Run<'_> {
                     }
                 }
                 _ => {}
+            }
+        }
+        // A region the compiler took whole cut its interior values' arena
+        // slots, so the laminar walk below would read a value with no slot:
+        // refuse the cover by name instead of descending into it.
+        if let Some(key) = missing_region {
+            let span = cover.span.start..cover.span.end;
+            let cut = trace.values.iter().enumerate().any(|(v, decl)| {
+                matches!(decl.def, poem_ir::Def::Op(n) if span.contains(&n))
+                    && !cover.outs.contains(&poem_ir::ValueId(v as u32))
+                    && !self.resolvable(poem_ir::ValueId(v as u32))
+            });
+            if cut {
+                return Err(KernelError::Backend {
+                    op: "synth.region",
+                    detail: format!(
+                        "synthesized region {key:#x} is not loaded and the plan cut \
+                         its interior values' slots, so its ops cannot run in its place"
+                    ),
+                });
             }
         }
         Ok(false)
