@@ -810,7 +810,7 @@ __device__ __forceinline__ void welford_merge(
 }
 
 template <int BLOCK>
-__global__ __launch_bounds__(BLOCK) void group_norm_stats(
+__device__ __forceinline__ void group_norm_stats_impl(
     const bf16* __restrict__ x,
     const int* __restrict__ grid,
     float4* __restrict__ partials,
@@ -864,7 +864,20 @@ __global__ __launch_bounds__(BLOCK) void group_norm_stats(
     }
 }
 
-__global__ __launch_bounds__(32) void group_norm_finalize(
+template <int BLOCK>
+__global__ __launch_bounds__(BLOCK) void group_norm_stats(
+    const bf16* __restrict__ x,
+    const int* __restrict__ grid,
+    float4* __restrict__ partials,
+    int c,
+    int groups,
+    int splits,
+    int base)
+{
+    group_norm_stats_impl<BLOCK>(x, grid, partials, c, groups, splits, base);
+}
+
+__device__ __forceinline__ void group_norm_finalize_impl(
     const float4* __restrict__ partials,
     float2* __restrict__ stats,
     int groups,
@@ -894,8 +907,18 @@ __global__ __launch_bounds__(32) void group_norm_finalize(
     }
 }
 
+__global__ __launch_bounds__(32) void group_norm_finalize(
+    const float4* __restrict__ partials,
+    float2* __restrict__ stats,
+    int groups,
+    int splits,
+    float eps)
+{
+    group_norm_finalize_impl(partials, stats, groups, splits, eps);
+}
+
 template <bool SILU>
-__global__ __launch_bounds__(256) void group_norm_apply(
+__device__ __forceinline__ void group_norm_apply_impl(
     const bf16* __restrict__ x,
     const int* __restrict__ grid,
     const float2* __restrict__ stats,
@@ -926,4 +949,75 @@ __global__ __launch_bounds__(256) void group_norm_apply(
     y[e] = f32_to_bf16(v);
 }
 
+template <bool SILU>
+__global__ __launch_bounds__(256) void group_norm_apply(
+    const bf16* __restrict__ x,
+    const int* __restrict__ grid,
+    const float2* __restrict__ stats,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    bf16* __restrict__ y,
+    int c,
+    int groups,
+    int lanes,
+    int base,
+    long long total)
+{
+    group_norm_apply_impl<SILU>(x, grid, stats, weight, bias, y, c, groups, lanes, base, total);
+}
+
+}
+
+extern "C" __global__ __launch_bounds__(1024) void pie_group_norm_stats(
+    const ::pie::bf16* __restrict__ x,
+    const int* __restrict__ grid,
+    void* __restrict__ scratch,
+    int c,
+    int groups,
+    int splits,
+    int base)
+{
+    ::pie::elemwise::group_norm_stats_impl<1024>(
+        x, grid, reinterpret_cast<float4*>(scratch), c, groups, splits, base);
+}
+
+extern "C" __global__ __launch_bounds__(32) void pie_group_norm_finalize(
+    void* __restrict__ scratch,
+    int lanes,
+    int groups,
+    int splits,
+    float eps)
+{
+    auto* bytes = static_cast<unsigned char*>(scratch);
+    const auto* partials = reinterpret_cast<const float4*>(bytes);
+    auto* stats = reinterpret_cast<float2*>(
+        bytes + static_cast<size_t>(lanes) * static_cast<size_t>(splits) * static_cast<size_t>(groups) * sizeof(float4));
+    ::pie::elemwise::group_norm_finalize_impl(partials, stats, groups, splits, eps);
+}
+
+extern "C" __global__ __launch_bounds__(256) void pie_group_norm_apply(
+    const ::pie::bf16* __restrict__ x,
+    const int* __restrict__ grid,
+    const void* __restrict__ scratch,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    ::pie::bf16* __restrict__ y,
+    int c,
+    int groups,
+    int lanes,
+    int splits,
+    int base,
+    int silu,
+    long long total)
+{
+    const auto* bytes = static_cast<const unsigned char*>(scratch);
+    const auto* stats = reinterpret_cast<const float2*>(
+        bytes + static_cast<size_t>(lanes) * static_cast<size_t>(splits) * static_cast<size_t>(groups) * sizeof(float4));
+    if (silu) {
+        ::pie::elemwise::group_norm_apply_impl<true>(
+            x, grid, stats, weight, bias, y, c, groups, lanes, base, total);
+    } else {
+        ::pie::elemwise::group_norm_apply_impl<false>(
+            x, grid, stats, weight, bias, y, c, groups, lanes, base, total);
+    }
 }

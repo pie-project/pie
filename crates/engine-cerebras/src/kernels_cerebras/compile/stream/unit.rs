@@ -466,15 +466,17 @@ impl Reader<'_> {
             }
         };
         match &self.trace.nodes[*n as usize].op {
-            Operation::Gather(Gather::SplitRows {
-                x, width: w, right, ..
-            }) => up(*x, if *right == v { *w } else { 0 }),
             // (a q | k | v whose q is cut into its heads' halves: each part its own matvec's,
             // the packed product never made)
-            Operation::Gather(Gather::SplitQkv { q, .. })
-                if self.trace.nodes.iter().any(|n| {
-                    matches!(&n.op, Operation::Gather(Gather::SplitQGate { packed, .. }) if packed == q)
-                }) =>
+            Operation::Gather(Gather::SplitCols { outs, .. })
+                if outs.len() == 3
+                    && self.trace.nodes.iter().any(|n| {
+                        matches!(
+                            &n.op,
+                            Operation::Gather(Gather::SplitHeads { x, left_dim, right_dim, .. })
+                                if *x == outs[0] && left_dim == right_dim
+                        )
+                    }) =>
             {
                 Cols {
                     base: v,
@@ -482,22 +484,15 @@ impl Reader<'_> {
                     width,
                 }
             }
-            Operation::Gather(Gather::SplitQkv {
-                packed,
-                q_width,
-                kv_width,
-                k,
-                v: vv,
-                ..
-            }) => {
-                let off = if *k == v {
-                    *q_width
-                } else if *vv == v {
-                    q_width + kv_width
-                } else {
-                    0
-                };
-                up(*packed, off)
+            Operation::Gather(Gather::SplitCols { x, widths, outs }) => {
+                let mut off = 0u32;
+                for (&o, &w) in outs.iter().zip(widths) {
+                    if o == v {
+                        return up(*x, off);
+                    }
+                    off += w;
+                }
+                up(*x, 0)
             }
             Operation::Gather(
                 Gather::PackRows { x, .. } | Gather::UnpackRows { x, .. } | Gather::Rows { x, .. },
@@ -550,8 +545,7 @@ fn alias(op: &Operation) -> bool {
     matches!(
         op,
         Operation::Gather(
-            Gather::SplitRows { .. }
-                | Gather::SplitQkv { .. }
+            Gather::SplitCols { .. }
                 | Gather::PackRows { .. }
                 | Gather::UnpackRows { .. }
                 | Gather::Rows { .. }
@@ -839,24 +833,32 @@ pub fn lower_through(
                         .copied()
                         .find(|&n| pick(&trace.nodes[n as usize].op))
                 };
-                let qkv = find(
-                    &|op| matches!(op, Operation::Gather(Gather::SplitQkv { packed, .. }) if packed == y),
-                );
+                let qkv = find(&|op| {
+                    matches!(
+                        op,
+                        Operation::Gather(Gather::SplitCols { x, widths, outs })
+                            if x == y && outs.len() == 3 && widths.len() == 3 && widths[1] == widths[2]
+                    )
+                });
                 let qsrc = match qkv {
                     Some(n) => match &trace.nodes[n as usize].op {
-                        Operation::Gather(Gather::SplitQkv { q, .. }) => *q,
+                        Operation::Gather(Gather::SplitCols { outs, .. }) => outs[0],
                         _ => unreachable!(),
                     },
                     None => *y,
                 };
-                let halves = find(
-                    &|op| matches!(op, Operation::Gather(Gather::SplitQGate { packed, .. }) if *packed == qsrc),
-                );
+                let halves = find(&|op| {
+                    matches!(
+                        op,
+                        Operation::Gather(Gather::SplitHeads { x, left_dim, right_dim, .. })
+                            if *x == qsrc && left_dim == right_dim
+                    )
+                });
                 if let Some(hn) = halves {
-                    let Operation::Gather(Gather::SplitQGate {
-                        head_dim: d,
-                        q,
-                        gate,
+                    let Operation::Gather(Gather::SplitHeads {
+                        left_dim: d,
+                        left: q,
+                        right: gate,
                         ..
                     }) = &trace.nodes[hn as usize].op
                     else {
@@ -882,23 +884,20 @@ pub fn lower_through(
                     ];
                     skip.insert(hn);
                     if let Some(n) = qkv {
-                        let Operation::Gather(Gather::SplitQkv {
-                            q_width,
-                            kv_width,
-                            k,
-                            v,
-                            ..
-                        }) = &trace.nodes[n as usize].op
+                        let Operation::Gather(Gather::SplitCols { widths, outs, .. }) =
+                            &trace.nodes[n as usize].op
                         else {
                             unreachable!()
                         };
+                        let (q_width, kv_width) = (widths[0], widths[1]);
+                        let (k, v) = (outs[1], outs[2]);
                         skip.insert(n);
-                        for (out, off) in [(*k, *q_width), (*v, q_width + kv_width)] {
+                        for (out, off) in [(k, q_width), (v, q_width + kv_width)] {
                             parts.push((
                                 out,
                                 View::Rows {
-                                    block: *kv_width,
-                                    stride: *kv_width,
+                                    block: kv_width,
+                                    stride: kv_width,
                                     off,
                                 },
                             ));

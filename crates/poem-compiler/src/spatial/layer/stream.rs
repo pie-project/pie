@@ -694,7 +694,7 @@ mod tests {
             hosts,
             [
                 ("conv.cells", HostKind::Table),
-                ("gather.split_rows", HostKind::Table),
+                ("gather.split_cols", HostKind::Table),
                 ("conv.patchify", HostKind::Rows),
                 ("conv.unpatchify", HostKind::Rows),
             ]

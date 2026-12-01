@@ -219,46 +219,73 @@ impl<B: Backend> Run<'_, B> {
                     )
                 }
             },
-            Gather::SplitQkv {
-                packed,
-                q_width,
-                kv_width,
-                q,
-                k,
-                v,
-            } => crate::kernels_slang::gather::rows::split_qkv(
-                self.ctx,
-                self.tensor(*packed),
-                *q_width,
-                *kv_width,
-                self.tensor(*q),
-                self.tensor(*k),
-                self.tensor(*v),
-            ),
-            Gather::SplitQGate {
-                packed,
-                head_dim,
-                q,
-                gate,
-            } => crate::kernels_slang::gather::rows::split_q_gate(
-                self.ctx,
-                self.tensor(*packed),
-                *head_dim,
-                self.tensor(*q),
-                self.tensor(*gate),
-            ),
-            Gather::SplitRows {
+            Gather::SplitHeads {
                 x,
-                width,
+                heads,
+                left_dim,
+                right_dim,
                 left,
                 right,
-            } => crate::kernels_slang::gather::rows::split_rows(
-                self.ctx,
-                self.tensor(*x),
-                *width,
-                self.tensor(*left),
-                self.tensor(*right),
-            ),
+            } => {
+                if left_dim == right_dim {
+                    crate::kernels_slang::gather::rows::split_q_gate(
+                        self.ctx,
+                        self.tensor(*x),
+                        *left_dim,
+                        self.tensor(*left),
+                        self.tensor(*right),
+                    )
+                } else {
+                    crate::kernels_slang::attn::mla::split_q_b(
+                        self.ctx,
+                        self.tensor(*x),
+                        *heads,
+                        *left_dim,
+                        *right_dim,
+                        self.tensor(*left),
+                        self.tensor(*right),
+                    )
+                }
+            }
+            Gather::SplitCols { x, widths, outs } => {
+                let src = self.tensor(*x);
+                match (widths.as_slice(), outs.as_slice()) {
+                    ([w0, _], [left, right]) => crate::kernels_slang::gather::rows::split_rows(
+                        self.ctx,
+                        src,
+                        *w0,
+                        self.tensor(*left),
+                        self.tensor(*right),
+                    ),
+                    ([q_width, kv_width, kv_width2], [q, k, v])
+                        if kv_width == kv_width2 && src.dtype == poem_ir::Dtype::Bf16 =>
+                    {
+                        crate::kernels_slang::gather::rows::split_qkv(
+                            self.ctx,
+                            src,
+                            *q_width,
+                            *kv_width,
+                            self.tensor(*q),
+                            self.tensor(*k),
+                            self.tensor(*v),
+                        )
+                    }
+                    _ => {
+                        let mut offset = 0u32;
+                        for (&w, &out) in widths.iter().zip(outs.iter()) {
+                            crate::kernels_slang::gather::rows::slice(
+                                self.ctx,
+                                src,
+                                offset,
+                                w,
+                                self.tensor(out),
+                            )?;
+                            offset += w;
+                        }
+                        Ok(())
+                    }
+                }
+            }
 
             Gather::PoolRows { x, side, y } => crate::kernels_slang::gather::rows::pool_rows(
                 self.ctx,

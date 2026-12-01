@@ -35,7 +35,38 @@ impl Run<'_> {
                 "the ranks' score rows lie in each capturing lane's reader, not in the arena, \
                  and this backend has no sum through the row tables yet",
             )),
-            Collective::AllReduce { buf, buf_out: _ } => {
+            Collective::AllReduce { buf, buf_out } => {
+                #[cfg(feature = "rocm")]
+                let _ = buf_out;
+                #[cfg(not(feature = "rocm"))]
+                if let Some(peers) = self.ctx().peers()
+                    && peers.world >= 2
+                    && let Some(packs) = self.loaded_packs()
+                    && packs.has_primitive("collective.all_reduce")
+                {
+                    let call = poem_ir::BoundCall {
+                        symbol: "collective.all_reduce".to_owned(),
+                        alt: 0,
+                        ins: vec![Some(*buf), None, None, None].into(),
+                        outs: vec![Some(*buf_out)].into(),
+                        attrs: vec![
+                            poem_ir::BoundAttr::U32(peers.world),
+                            poem_ir::BoundAttr::Bool(true),
+                        ]
+                        .into(),
+                    };
+                    match packs.try_dispatch_primitive(
+                        self,
+                        &call,
+                        crate::plugins::PrimitiveMeta::default(),
+                    ) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(e) => {
+                            return Err(backend("collective.all_reduce", e));
+                        }
+                    }
+                }
                 collective::all_reduce(self.ctx(), &mut self.tensor(*buf))
             }
             Collective::AllGather { x, y } => {

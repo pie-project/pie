@@ -49,11 +49,7 @@ const PLANES: [&str; 4] = [
 
 /// Ops that unpack one packed share into the pieces their outputs are, in
 /// order.
-const UNPACKS: [&str; 3] = [
-    "gather.split_qkv",
-    "gather.split_qkv_padded",
-    "gather.split_rows",
-];
+const UNPACKS: [&str; 2] = ["gather.split_cols", "gather.split_qkv_padded"];
 
 /// Per-head ops affine in what they follow, which a partial sum reaches
 /// as it does a sum: reduced first, no pair recut for it.
@@ -1047,6 +1043,7 @@ impl<'r, 't> Walk<'r, 't> {
             ("ssm.mamba2", "z" | "dt") => {
                 vec![(width, int("heads"))]
             }
+            ("gather.split_heads", "x") => vec![(width, int("heads"))],
             ("gather.split_qkv_padded", "packed") => padded_qkv(t)
                 .map_or_else(Vec::new, |pieces| {
                     pieces.into_iter().map(|(w, h)| (w, Some(h))).collect()

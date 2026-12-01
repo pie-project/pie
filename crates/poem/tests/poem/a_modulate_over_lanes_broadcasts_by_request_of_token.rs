@@ -101,7 +101,7 @@ fn a_lane_vector_is_embedded_per_lane_and_broadcast_per_row() {
                 },
                 poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
                 poem_ir::Node {
-                    op: Operation::Gather(poem_ir::Gather::SplitRows { x: sp, .. }),
+                    op: Operation::Gather(poem_ir::Gather::SplitCols { x: sp, .. }),
                     ..
                 },
                 _,
@@ -172,7 +172,7 @@ fn a_per_token_vector_names_no_lane_map() {
             [
                 poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
                 poem_ir::Node {
-                    op: Operation::Gather(poem_ir::Gather::SplitRows { x: m, .. }),
+                    op: Operation::Gather(poem_ir::Gather::SplitCols { x: m, .. }),
                     ..
                 },
                 _,

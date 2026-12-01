@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/elemwise/norm.cu`
+//! (referenced on CUDA by `kernels/cuda/conv/conv.poem`).
+
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{

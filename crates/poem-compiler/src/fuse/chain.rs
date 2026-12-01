@@ -514,17 +514,19 @@ pub(super) fn reads_of(op: &Operation, _width: u32) -> Vec<Read> {
 /// two halves.
 fn reads_with(op: &Operation, width: u32, explicit: bool) -> Vec<Read> {
     match op {
-        Operation::Gather(Gather::SplitRows {
-            x, width: split_w, ..
-        }) if explicit => [0, *split_w]
-            .map(|from| Read {
-                value: *x,
-                by: None,
-                from,
-                half: true,
-                elem: false,
-            })
-            .to_vec(),
+        Operation::Gather(Gather::SplitCols { x, widths, outs })
+            if explicit && outs.len() == 2 && widths.len() == 2 =>
+        {
+            [0, widths[0]]
+                .map(|from| Read {
+                    value: *x,
+                    by: None,
+                    from,
+                    half: true,
+                    elem: false,
+                })
+                .to_vec()
+        }
         _ => reads_of(op, width),
     }
 }
@@ -745,8 +747,8 @@ fn lowers_explicitly(op: &Operation) -> bool {
         }) | Operation::Elemwise(Elemwise::Rope {
             turn: Turn::Full { .. } | Turn::Partial { .. } | Turn::Last { .. } | Turn::Yarn { .. },
             ..
-        }) | Operation::Gather(Gather::SplitRows { .. })
-    )
+        })
+    ) || matches!(op, Operation::Gather(Gather::SplitCols { outs, .. }) if outs.len() == 2)
 }
 
 /// The rotation `turn` states of `head_dim`-wide heads of a row of `width`
@@ -1357,16 +1359,13 @@ impl Builder {
                 self.set(*y, row);
                 Some(())
             }
-            Operation::Gather(Gather::SplitRows {
-                x,
-                width,
-                left,
-                right,
-            }) if *width == self.width => {
+            Operation::Gather(Gather::SplitCols { x, widths, outs })
+                if outs.len() == 2 && widths.len() == 2 && widths[0] == self.width =>
+            {
                 let l = self.part(*x, 0)?;
                 let r = self.part(*x, self.width)?;
-                self.set(*left, l);
-                self.set(*right, r);
+                self.set(outs[0], l);
+                self.set(outs[1], r);
                 Some(())
             }
             _ => None,

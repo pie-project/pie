@@ -166,6 +166,7 @@ pattern_def(
 def _pat_modulate(form, slices, by_lane):
     def trace(p):
         p.free("width")
+        p.free("widths")
         x = p.rows("x", W)
         m_width = slices * W
         if by_lane:

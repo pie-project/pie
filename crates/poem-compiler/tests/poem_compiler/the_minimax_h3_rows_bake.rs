@@ -461,7 +461,7 @@ fn the_modulation_is_a_lane_vector_and_every_gated_fold_folds_its_residual() {
                 },
                 poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { y: xf, .. }), .. },
                 poem_ir::Node {
-                    op: Operation::Gather(poem_ir::Gather::SplitRows { x: sp, .. }),
+                    op: Operation::Gather(poem_ir::Gather::SplitCols { x: sp, .. }),
                     ..
                 },
                 _,

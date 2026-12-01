@@ -132,7 +132,7 @@ __device__ __forceinline__ void gather8(const bf16* __restrict__ row, int c, int
 }
 
 template <bool VEC>
-__global__ __launch_bounds__(kDirectThreads) void conv3d_direct(
+__device__ __forceinline__ void conv3d_direct_impl(
     const bf16* __restrict__ x,
     const int* __restrict__ grid,
     const bf16* __restrict__ w,
@@ -237,6 +237,20 @@ __global__ __launch_bounds__(kDirectThreads) void conv3d_direct(
     }
 }
 
+template <bool VEC>
+__global__ __launch_bounds__(kDirectThreads) void conv3d_direct(
+    const bf16* __restrict__ x,
+    const int* __restrict__ grid,
+    const bf16* __restrict__ w,
+    const float* __restrict__ bias,
+    const bf16* __restrict__ cache,
+    bf16* __restrict__ o,
+    const int* __restrict__ o_grid,
+    ConvGeom g)
+{
+    conv3d_direct_impl<VEC>(x, grid, w, bias, cache, o, o_grid, g);
+}
+
 constexpr int kMmaTM = 128;
 constexpr int kMmaTN = 128;
 constexpr int kMmaBK = 32;
@@ -256,7 +270,7 @@ __device__ __forceinline__ void conv_cp_async16(void* dst, const void* src, int 
 }
 
 template <int kStages>
-__global__ __launch_bounds__(kMmaThreads) void conv3d_mma(
+__device__ __forceinline__ void conv3d_mma_impl(
     const bf16* __restrict__ x,
     const int* __restrict__ grid,
     const bf16* __restrict__ w,
@@ -264,10 +278,10 @@ __global__ __launch_bounds__(kMmaThreads) void conv3d_mma(
     const bf16* __restrict__ cache,
     bf16* __restrict__ o,
     const int* __restrict__ o_grid,
-    ConvGeom g)
+    ConvGeom g,
+    unsigned char* conv_smem)
 {
     static_assert(kStages >= 2, "one stage in flight while one is multiplied, at least");
-    extern __shared__ __align__(16) unsigned char conv_smem[];
     bf16* ring = reinterpret_cast<bf16*>(conv_smem);
 
     const int tid = threadIdx.x;
@@ -437,9 +451,24 @@ __global__ __launch_bounds__(kMmaThreads) void conv3d_mma(
     }
 }
 
+template <int kStages>
+__global__ __launch_bounds__(kMmaThreads) void conv3d_mma(
+    const bf16* __restrict__ x,
+    const int* __restrict__ grid,
+    const bf16* __restrict__ w,
+    const float* __restrict__ bias,
+    const bf16* __restrict__ cache,
+    bf16* __restrict__ o,
+    const int* __restrict__ o_grid,
+    ConvGeom g)
+{
+    extern __shared__ __align__(16) unsigned char conv_smem[];
+    conv3d_mma_impl<kStages>(x, grid, w, bias, cache, o, o_grid, g, conv_smem);
+}
+
 // Each channel convolved alone, an output element a thread: the weight is
 // `[C, taps]`, and a row no lane holds lands zero.
-__global__ void conv3d_depthwise(
+__device__ __forceinline__ void conv3d_depthwise_impl(
     const bf16* __restrict__ x,
     const int* __restrict__ grid,
     const bf16* __restrict__ w,
@@ -471,6 +500,19 @@ __global__ void conv3d_depthwise(
     o[e] = f32_to_bf16(acc);
 }
 
+__global__ void conv3d_depthwise(
+    const bf16* __restrict__ x,
+    const int* __restrict__ grid,
+    const bf16* __restrict__ w,
+    const float* __restrict__ bias,
+    const bf16* __restrict__ cache,
+    bf16* __restrict__ o,
+    const int* __restrict__ o_grid,
+    ConvGeom g)
+{
+    conv3d_depthwise_impl(x, grid, w, bias, cache, o, o_grid, g);
+}
+
 __global__ void conv_weight_taps_major(
     const bf16* __restrict__ src,
     bf16* __restrict__ dst,
@@ -489,4 +531,113 @@ __global__ void conv_weight_taps_major(
     dst[e] = src[n * pitch + static_cast<long long>(c) * taps + tap];
 }
 
+}
+
+extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_conv3d_direct(
+    const ::pie::bf16* __restrict__ x,
+    const int* __restrict__ grid,
+    const ::pie::bf16* __restrict__ w,
+    const float* __restrict__ bias,
+    const ::pie::bf16* __restrict__ cache,
+    ::pie::bf16* __restrict__ o,
+    const int* __restrict__ o_grid,
+    int c_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int st,
+    int sh,
+    int sw,
+    int pt,
+    int ph,
+    int pw,
+    int causal,
+    int replicate,
+    int lanes,
+    int rows_out,
+    int x_base,
+    int o_base,
+    int dt,
+    int dh,
+    int dw)
+{
+    const ::pie::conv::ConvGeom g{
+        c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw,
+        causal, replicate, lanes, rows_out, x_base, o_base, dt, dh, dw,
+    };
+    ::pie::conv::conv3d_direct_impl<false>(x, grid, w, bias, cache, o, o_grid, g);
+}
+
+extern "C" __global__ __launch_bounds__(::pie::conv::kMmaThreads) void pie_conv3d_mma(
+    const ::pie::bf16* __restrict__ x,
+    const int* __restrict__ grid,
+    const ::pie::bf16* __restrict__ w,
+    const float* __restrict__ bias,
+    const ::pie::bf16* __restrict__ cache,
+    ::pie::bf16* __restrict__ o,
+    const int* __restrict__ o_grid,
+    int c_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int st,
+    int sh,
+    int sw,
+    int pt,
+    int ph,
+    int pw,
+    int causal,
+    int replicate,
+    int lanes,
+    int rows_out,
+    int x_base,
+    int o_base,
+    int dt,
+    int dh,
+    int dw)
+{
+    extern __shared__ __align__(16) unsigned char conv_smem[];
+    const ::pie::conv::ConvGeom g{
+        c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw,
+        causal, replicate, lanes, rows_out, x_base, o_base, dt, dh, dw,
+    };
+    ::pie::conv::conv3d_mma_impl<3>(x, grid, w, bias, cache, o, o_grid, g, conv_smem);
+}
+
+extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_conv3d_depthwise(
+    const ::pie::bf16* __restrict__ x,
+    const int* __restrict__ grid,
+    const ::pie::bf16* __restrict__ w,
+    const float* __restrict__ bias,
+    const ::pie::bf16* __restrict__ cache,
+    ::pie::bf16* __restrict__ o,
+    const int* __restrict__ o_grid,
+    int c_in,
+    int c_out,
+    int kt,
+    int kh,
+    int kw,
+    int st,
+    int sh,
+    int sw,
+    int pt,
+    int ph,
+    int pw,
+    int causal,
+    int replicate,
+    int lanes,
+    int rows_out,
+    int x_base,
+    int o_base,
+    int dt,
+    int dh,
+    int dw)
+{
+    const ::pie::conv::ConvGeom g{
+        c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw,
+        causal, replicate, lanes, rows_out, x_base, o_base, dt, dh, dw,
+    };
+    ::pie::conv::conv3d_depthwise_impl(x, grid, w, bias, cache, o, o_grid, g);
 }

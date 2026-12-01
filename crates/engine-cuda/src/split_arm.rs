@@ -1,4 +1,4 @@
-//! A gated-delta mixer cuts its packed projection (`gather.split_rows`)
+//! A gated-delta mixer cuts its packed projection (`gather.split_cols`)
 //! before the switch between its one-token step and its chunked walk, so
 //! the split runs under no guard while the step's ops run under the arm's,
 //! and `attention.ssm_gdn_step` (whose ops share one guard) never forms.
@@ -46,14 +46,13 @@ fn redirect(op: &mut Operation, from: ValueId, to: ValueId) -> bool {
 /// Splits node `at` into its arms when it is an unguarded split whose rows
 /// a guarded one-token conv reads; the index to resume from.
 fn split_one(trace: &mut Trace, at: usize) -> Option<usize> {
-    let Operation::Gather(Gather::SplitRows {
-        x,
-        width,
-        left,
-        right,
-    }) = trace.nodes[at].op
-    else {
-        return None;
+    let (x, widths, left, right) = match &trace.nodes[at].op {
+        Operation::Gather(Gather::SplitCols { x, widths, outs })
+            if outs.len() == 2 && widths.len() == 2 =>
+        {
+            (*x, widths.clone(), outs[0], outs[1])
+        }
+        _ => return None,
     };
     if trace.nodes[at].guard != Guard::Always {
         return None;
@@ -122,11 +121,10 @@ fn split_one(trace: &mut Trace, at: usize) -> Option<usize> {
     trace.nodes.insert(
         born,
         Node {
-            op: Operation::Gather(Gather::SplitRows {
+            op: Operation::Gather(Gather::SplitCols {
                 x,
-                width,
-                left: l2,
-                right: r2,
+                widths,
+                outs: vec![l2, r2],
             }),
             guard: arm,
         },

@@ -67,22 +67,28 @@ pub fn embed_weighted(ids: &Value, weights: &Value, table: &Weight, vocab: u32) 
     y
 }
 
-pub fn split_qkv(packed: &Value, q_width: u32, kv_width: u32) -> (Value, Value, Value) {
-    let r = packed.rec();
-    let q = r.fresh(tensor(packed.rows(), q_width, packed.dtype()));
-    let k = r.fresh(tensor(packed.rows(), kv_width, packed.dtype()));
-    let v = r.fresh(tensor(packed.rows(), kv_width, packed.dtype()));
+pub fn split_cols(x: &Value, widths: &[u32]) -> Vec<Value> {
+    let r = x.rec();
+    let outs: Vec<Value> = widths
+        .iter()
+        .map(|&w| r.fresh(tensor(x.rows(), w, x.dtype())))
+        .collect();
     r.push(
-        Gather::SplitQkv {
-            packed: packed.id(),
-            q_width,
-            kv_width,
-            q: q.id(),
-            k: k.id(),
-            v: v.id(),
+        Gather::SplitCols {
+            x: x.id(),
+            widths: widths.to_vec(),
+            outs: outs.iter().map(Value::id).collect(),
         },
-        &[packed],
+        &[x],
     );
+    outs
+}
+
+pub fn split_qkv(packed: &Value, q_width: u32, kv_width: u32) -> (Value, Value, Value) {
+    let mut outs = split_cols(packed, &[q_width, kv_width, kv_width]);
+    let v = outs.pop().unwrap();
+    let k = outs.pop().unwrap();
+    let q = outs.pop().unwrap();
     (q, k, v)
 }
 
@@ -119,43 +125,78 @@ pub fn split_qkv_padded(
     (q, k, v)
 }
 
+pub fn split_heads(x: &Value, heads: u32, left_dim: u32, right_dim: u32) -> (Value, Value) {
+    let r = x.rec();
+    let (left_w, right_w) = if r.is_pattern()
+        && (crate::pattern::Attr::is_u32_sentinel(heads)
+            || crate::pattern::Attr::is_u32_sentinel(left_dim)
+            || crate::pattern::Attr::is_u32_sentinel(right_dim))
+    {
+        (x.width() / 2, x.width() / 2)
+    } else {
+        let heads64 = u64::from(heads);
+        (
+            heads64.saturating_mul(u64::from(left_dim)),
+            heads64.saturating_mul(u64::from(right_dim)),
+        )
+    };
+    let left = r.fresh(tensor(x.rows(), left_w, x.dtype()));
+    let right = r.fresh(tensor(x.rows(), right_w, x.dtype()));
+    r.push(
+        Gather::SplitHeads {
+            x: x.id(),
+            heads,
+            left_dim,
+            right_dim,
+            left: left.id(),
+            right: right.id(),
+        },
+        &[x],
+    );
+    (left, right)
+}
+
 pub fn split_q_gate(packed: &Value, head_dim: u32) -> (Value, Value) {
     let r = packed.rec();
-    let head_dim64 = u64::from(head_dim);
-    let half = packed.width() / (2 * head_dim64) * head_dim64;
-    let q = r.fresh(tensor(packed.rows(), half, packed.dtype()));
-    let gate = r.fresh(tensor(packed.rows(), half, packed.dtype()));
-    r.push(
-        Gather::SplitQGate {
-            packed: packed.id(),
-            head_dim,
-            q: q.id(),
-            gate: gate.id(),
-        },
-        &[packed],
-    );
-    (q, gate)
+    let heads = if r.is_pattern() {
+        crate::pattern::Attr::ANY_U32
+    } else {
+        let head_dim64 = u64::from(head_dim);
+        (packed.width() / (2 * head_dim64)) as u32
+    };
+    split_heads(packed, heads, head_dim, head_dim)
 }
 
 pub fn split_rows(x: &Value, width: u32) -> (Value, Value) {
     let r = x.rec();
+    if r.is_pattern() {
+        let rest = x.width().saturating_sub(u64::from(width));
+        let left = r.fresh(tensor(x.rows(), width, x.dtype()));
+        let right = r.fresh(tensor(x.rows(), rest, x.dtype()));
+        let widths = if crate::pattern::Attr::is_u32_sentinel(width) {
+            vec![width, crate::pattern::Attr::ANY_U32]
+        } else {
+            vec![crate::pattern::Attr::ANY_U32, crate::pattern::Attr::ANY_U32]
+        };
+        r.push(
+            Gather::SplitCols {
+                x: x.id(),
+                widths,
+                outs: vec![left.id(), right.id()],
+            },
+            &[x],
+        );
+        return (left, right);
+    }
     let rest = x.width().checked_sub(u64::from(width)).unwrap_or_else(|| {
         panic!(
             "split_rows at {width} of a {}-wide row: the split is past the row",
             x.width()
         )
     });
-    let left = r.fresh(tensor(x.rows(), width, x.dtype()));
-    let right = r.fresh(tensor(x.rows(), rest, x.dtype()));
-    r.push(
-        Gather::SplitRows {
-            x: x.id(),
-            width,
-            left: left.id(),
-            right: right.id(),
-        },
-        &[x],
-    );
+    let mut outs = split_cols(x, &[width, rest as u32]);
+    let right = outs.pop().unwrap();
+    let left = outs.pop().unwrap();
     (left, right)
 }
 

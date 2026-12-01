@@ -221,67 +221,91 @@ impl Run<'_> {
                     })
                 }
             },
-            Gather::SplitQkv {
-                packed,
-                q_width,
-                kv_width,
-                q,
-                k,
-                v,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let packed_v = l.read(self.tensor(*packed))?;
-                let o_q = self.tensor(*q);
-                let o_k = self.tensor(*k);
-                let o_v = self.tensor(*v);
-                let (v0, v1, v2) = gather::split_qkv(
-                    l.f(),
-                    packed_v,
-                    *q_width,
-                    *kv_width,
-                    o_q.landing(),
-                    o_k.landing(),
-                    o_v.landing(),
-                )?;
-                l.land(o_q, v0)?;
-                l.land(o_k, v1)?;
-                l.land(o_v, v2)?;
-                Ok(())
-            }),
-            Gather::SplitQGate {
-                packed,
-                head_dim,
-                q,
-                gate,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let packed_v = l.read(self.tensor(*packed))?;
-                let o_q = self.tensor(*q);
-                let o_gate = self.tensor(*gate);
-                let (v0, v1) = gather::split_q_gate(
-                    l.f(),
-                    packed_v,
-                    *head_dim,
-                    o_q.landing(),
-                    o_gate.landing(),
-                )?;
-                l.land(o_q, v0)?;
-                l.land(o_gate, v1)?;
-                Ok(())
-            }),
-            Gather::SplitRows {
+            Gather::SplitHeads {
                 x,
-                width,
+                heads,
+                left_dim,
+                right_dim,
                 left,
                 right,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let o_left = self.tensor(*left);
-                let o_right = self.tensor(*right);
-                let (v0, v1) =
-                    gather::split_rows(l.f(), x_v, *width, o_left.landing(), o_right.landing())?;
-                l.land(o_left, v0)?;
-                l.land(o_right, v1)?;
-                Ok(())
-            }),
+            } => {
+                if left_dim == right_dim {
+                    crate::lower::lower(self.ctx(), |l| {
+                        let x_v = l.read(self.tensor(*x))?;
+                        let o_left = self.tensor(*left);
+                        let o_right = self.tensor(*right);
+                        let (v0, v1) = gather::split_q_gate(
+                            l.f(),
+                            x_v,
+                            *left_dim,
+                            o_left.landing(),
+                            o_right.landing(),
+                        )?;
+                        l.land(o_left, v0)?;
+                        l.land(o_right, v1)?;
+                        Ok(())
+                    })
+                } else {
+                    crate::lower::attn::mla::split_q_b(
+                        self.ctx(),
+                        self.tensor(*x),
+                        *heads,
+                        *left_dim,
+                        *right_dim,
+                        self.tensor(*left),
+                        self.tensor(*right),
+                    )
+                }
+            }
+            Gather::SplitCols { x, widths, outs } => match (widths.as_slice(), outs.as_slice()) {
+                ([w0, _], [left, right]) => crate::lower::lower(self.ctx(), |l| {
+                    let x_v = l.read(self.tensor(*x))?;
+                    let o_left = self.tensor(*left);
+                    let o_right = self.tensor(*right);
+                    let (v0, v1) = gather::split_rows(
+                        l.f(),
+                        x_v,
+                        *w0,
+                        o_left.landing(),
+                        o_right.landing(),
+                    )?;
+                    l.land(o_left, v0)?;
+                    l.land(o_right, v1)?;
+                    Ok(())
+                }),
+                ([q_width, kv_width, kv_width2], [q, k, v]) if kv_width == kv_width2 => {
+                    crate::lower::lower(self.ctx(), |l| {
+                        let packed_v = l.read(self.tensor(*x))?;
+                        let o_q = self.tensor(*q);
+                        let o_k = self.tensor(*k);
+                        let o_v = self.tensor(*v);
+                        let (v0, v1, v2) = gather::split_qkv(
+                            l.f(),
+                            packed_v,
+                            *q_width,
+                            *kv_width,
+                            o_q.landing(),
+                            o_k.landing(),
+                            o_v.landing(),
+                        )?;
+                        l.land(o_q, v0)?;
+                        l.land(o_k, v1)?;
+                        l.land(o_v, v2)?;
+                        Ok(())
+                    })
+                }
+                _ => crate::lower::lower(self.ctx(), |l| {
+                    let x_v = l.read(self.tensor(*x))?;
+                    let mut offset = 0u32;
+                    for (&w, &out) in widths.iter().zip(outs.iter()) {
+                        let o_y = self.tensor(out);
+                        let v = gather::slice(l.f(), x_v, offset, w, o_y.landing())?;
+                        l.land(o_y, v)?;
+                        offset += w;
+                    }
+                    Ok(())
+                }),
+            },
 
             Gather::PoolRows { x, side, y } => crate::lower::lower(self.ctx(), |l| {
                 let x_v = l.read(self.tensor(*x))?;

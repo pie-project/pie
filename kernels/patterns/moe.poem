@@ -48,6 +48,7 @@ def _moe_glu(packed, glu_kind):
 def _pat_moe_mega(w4a8, first, clamped, gated):
     def trace(p):
         p.free("width")
+        p.free("widths")
         p.free("value")
         p.free("top_k")
         x = p.rows("x", W)
@@ -102,6 +103,7 @@ pattern_def(
 def _pat_moe_experts(sel_kind, down_kind, glu_kind, gated, normed):
     def trace(p):
         p.free("width")
+        p.free("widths")
         p.free("value")
         p.free("top_k")
         x = p.rows("x", W)
@@ -128,6 +130,7 @@ def _pat_moe_experts(sel_kind, down_kind, glu_kind, gated, normed):
 
 def _pat_moe_experts_dsv4(p):
     p.free("width")
+    p.free("widths")
     p.free("value")
     p.free("top_k")
     x = p.rows("x", W)
@@ -163,6 +166,7 @@ pattern_def(
 def _pat_moe_select_glu(sel_kind, glu_kind):
     def trace(p):
         p.free("width")
+        p.free("widths")
         p.free("value")
         p.free("top_k")
         x = p.rows("x", W)

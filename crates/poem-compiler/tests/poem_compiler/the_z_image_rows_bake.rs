@@ -476,7 +476,7 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
                 [
                     poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
                     poem_ir::Node {
-                        op: Operation::Gather(poem_ir::Gather::SplitRows { x: m, .. }),
+                        op: Operation::Gather(poem_ir::Gather::SplitCols { x: m, .. }),
                         ..
                     },
                     _,

@@ -106,13 +106,6 @@ impl Heads {
     }
 }
 
-/// Unpacks whose widths name, in order, the blocks of the packed share
-/// they take apart.
-const UNPACK_WIDTHS: [(&str, &[&str]); 2] = [
-    ("gather.split_qkv", &["q_width", "kv_width"]),
-    ("gather.split_rows", &["width"]),
-];
-
 /// The head count of kv a group of ranks may share.
 pub(super) const KV_HEADS: &str = "kv_heads";
 
@@ -127,11 +120,10 @@ fn heads(name: &str) -> Option<Heads> {
         | "gather.unpack_rows" => Heads::of(&["x"], &[]),
         // q, and k where the rotation turns one.
         "elemwise.rope" => Heads::of(&["q", "k"], &[]),
-        "gather.split_qkv" => Heads::of(&["packed"], &["q_width", "kv_width"]),
+        "gather.split_cols" => Heads::of(&["x"], &["widths"]),
         // Its heads are q's and kv's, each rank's share of each.
         "gather.split_qkv_padded" => Heads::of(&["packed"], &[HEAD_PAIR]),
-        "gather.split_q_gate" => Heads::of(&["packed"], &[]),
-        "gather.split_rows" => Heads::of(&["x"], &["width"]),
+        "gather.split_heads" => Heads::of(&["x"], &["heads"]),
         // Its pieces side by side, each rank's share of each.
         "gather.concat_cols" => Heads::of(&["xs"], &[]),
         "linear.matmul_grouped" => Heads::of(&["x", "routes"], &["groups"]),
@@ -145,7 +137,6 @@ fn heads(name: &str) -> Option<Heads> {
         "attn.kv_append" => Heads::of(&["k", "v"], &[])
             .cache(Cache::Split)
             .kv(&["k", "v"]),
-        "attn.mla_split_q_b" => Heads::of(&["q_b"], &["heads"]),
         "attn.mla_absorb_q" => Heads::of(&["q_nope"], &["heads"]),
         "attn.mla_absorb_out" => Heads::of(&["latent"], &["heads"]),
         "attn.mla_decode" | "attn.mla_prefill" => Heads::of(&["q", "q_pe"], &["heads"]),
@@ -675,12 +666,14 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
                     .filter(|d| matches!(d, Dist::Split(_)))
                     .cloned()
                     .collect();
-                let pieces = at.pieces(&split_held);
-                at.scale(pass, heads.scale, !whole_kv)?;
-                at.unpack(&pieces);
+                if at.name == "gather.split_cols" {
+                    at.scale_split_cols(pass, &split_held)?;
+                } else {
+                    at.scale(pass, heads.scale, !whole_kv)?;
+                }
                 outs.iter()
                     .enumerate()
-                    .map(|(i, o)| held_like(pass, *o, i, &split_followed, &split_held, outs.len()))
+                    .map(|(i, o)| held_like(pass, *o, i, &outs, &split_followed, &split_held))
                     .collect::<Result<_, String>>()?
             } else {
                 vec![Dist::Whole; outs.len()]
@@ -815,43 +808,49 @@ impl At {
         Ok(())
     }
 
-    /// The widths an unpack names of the blocks of the one packed share it
-    /// takes apart, each with a rank's share of it: a block of kv heads a
-    /// group of ranks holds alike is cut fewer ways than the ranks.
-    fn pieces(&self, held: &[Dist]) -> Vec<(&'static str, i128, i128)> {
-        let Some((_, fields)) = UNPACK_WIDTHS.iter().find(|(op, _)| *op == self.name) else {
-            return Vec::new();
+    /// Scales `gather.split_cols`'s `widths` according to how `x` is split across ranks.
+    fn scale_split_cols(&mut self, pass: &Pass, held: &[Dist]) -> Result<(), String> {
+        let world = i128::from(pass.world);
+        let op = self.name;
+        let Some((_, Tree::Seq(items))) = tree::fields_mut(&mut self.tree)
+            .iter_mut()
+            .find(|(f, _)| *f == "widths")
+        else {
+            return Err(format!("`{op}`.widths is missing"));
         };
-        let [Dist::Split(blocks)] = held else {
-            return Vec::new();
-        };
-        if blocks.len() < 2 {
-            return Vec::new();
-        }
-        fields
+        let widths: Vec<i128> = items
             .iter()
-            .zip(blocks)
-            .filter_map(|(field, b)| {
-                let parts = b.parts.max(1);
-                match tree::field(&self.tree, field) {
-                    Some(Tree::Int(n)) if *n == i128::from(b.width) => {
-                        Some((*field, *n, i128::from(b.width / parts)))
-                    }
-                    _ => None,
-                }
+            .map(|t| match t {
+                Tree::Int(n) => Ok(*n),
+                _ => Err(format!("`{op}`.widths holds a non-integer")),
             })
-            .collect()
-    }
-
-    /// Each width `pieces` names set to a rank's share of its block.
-    fn unpack(&mut self, pieces: &[(&'static str, i128, i128)]) {
-        for (field, value) in tree::fields_mut(&mut self.tree) {
-            if let Some((_, _, share)) = pieces.iter().find(|(f, _, _)| f == field)
-                && let Tree::Int(n) = value
-            {
-                *n = *share;
+            .collect::<Result<_, _>>()?;
+        if let [Dist::Split(blocks)] = held {
+            if blocks.len() == 1 {
+                let parts = i128::from(blocks[0].parts.max(1));
+                for (item, &w) in items.iter_mut().zip(&widths) {
+                    if w % parts != 0 {
+                        return Err(format!("`{op}`.widths element {w} does not split {parts} ways"));
+                    }
+                    *item = Tree::Int(w / parts);
+                }
+                return Ok(());
+            }
+            if let Some(groups) = partition_blocks(blocks, &widths) {
+                for (item, group) in items.iter_mut().zip(groups) {
+                    let share: u64 = group.iter().map(|b| b.width / b.parts.max(1)).sum();
+                    *item = Tree::Int(i128::from(share));
+                }
+                return Ok(());
             }
         }
+        for (item, &w) in items.iter_mut().zip(&widths) {
+            if w % world != 0 {
+                return Err(format!("`{op}`.widths element {w} does not split {world} ways"));
+            }
+            *item = Tree::Int(w / world);
+        }
+        Ok(())
     }
 
     /// The `kv` an op appends to a cache, or attends to without one, is cut
@@ -893,18 +892,39 @@ impl At {
     }
 }
 
-/// How the ranks hold output `out`, the `index`-th of `count`, of an op
+fn partition_blocks<'a>(blocks: &'a [Block], widths: &[i128]) -> Option<Vec<&'a [Block]>> {
+    let mut groups = Vec::with_capacity(widths.len());
+    let mut start = 0;
+    for &w in widths {
+        let want = u64::try_from(w).ok()?;
+        let mut acc = 0u64;
+        let mut end = start;
+        while end < blocks.len() && acc < want {
+            acc += blocks[end].width;
+            end += 1;
+        }
+        if acc != want || end == start {
+            return None;
+        }
+        groups.push(&blocks[start..end]);
+        start = end;
+    }
+    (start == blocks.len()).then_some(groups)
+}
+
+/// How the ranks hold output `out`, the `index`-th of `outs`, of an op
 /// whose `followed` inputs they hold as `held`: as the input in its place
-/// or the first one as wide, else as the block of a lone packed input it
+/// or the first one as wide, else as the block(s) of a lone packed input it
 /// unpacks, else cut once per rank.
 fn held_like(
     pass: &Pass,
     out: ValueId,
     index: usize,
+    outs: &[ValueId],
     followed: &[ValueId],
     held: &[Dist],
-    count: usize,
 ) -> Result<Dist, String> {
+    let count = outs.len();
     let Some(width) = pass.width(out) else {
         return Ok(Dist::Whole);
     };
@@ -930,15 +950,23 @@ fn held_like(
     {
         return Ok(Dist::Split(blocks.concat()));
     }
-    if let [Dist::Split(blocks)] = held
-        && blocks.len() == count
-    {
-        // A lone packed input unpacked a block an output, the output cut as
-        // its block is however wide the op lays it (padding each head).
-        return Ok(Dist::Split(vec![Block {
-            width,
-            parts: blocks[index].parts,
-        }]));
+    if let [Dist::Split(blocks)] = held {
+        if blocks.len() == count {
+            // A lone packed input unpacked a block an output, the output cut as
+            // its block is however wide the op lays it (padding each head).
+            return Ok(Dist::Split(vec![Block {
+                width,
+                parts: blocks[index].parts,
+            }]));
+        }
+        if let Some(out_widths) = outs
+            .iter()
+            .map(|o| pass.width(*o).map(i128::from))
+            .collect::<Option<Vec<_>>>()
+            && let Some(groups) = partition_blocks(blocks, &out_widths)
+        {
+            return Ok(Dist::Split(groups[index].to_vec()));
+        }
     }
     if held.iter().all(|d| d.is_even(pass.world)) {
         return Ok(Dist::even(width, pass.world));

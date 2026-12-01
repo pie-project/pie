@@ -28,6 +28,10 @@ impl Attr {
     pub const ANY_F32: u32 = 0x7fc0_5fff;
     /// Anonymous wildcard `u32` (matches any `u32` without binding or unifying).
     pub const ANY_U32: u32 = 0x7a5a_ffff;
+
+    pub(crate) fn is_u32_sentinel(v: u32) -> bool {
+        (Self::U32_BASE..=Self::ANY_U32).contains(&v)
+    }
 }
 
 #[derive(Clone, Debug)]

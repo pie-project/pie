@@ -10,6 +10,8 @@ def _p2p_all_reduce_bf16(call, dev):
     world_size = call.attr("world_size", 2)
     if w <= 0 or world_size < 2 or world_size > 4:
         return None
+    if call.attr("require_peers", False) and not call.has("peer0"):
+        return None
     block_x = 64 if w <= 64 else (128 if w <= 128 else 256)
     return launch(
         source = "all_reduce_k3.cu",
@@ -33,6 +35,9 @@ kernel(
     "collective.all_reduce",
     target = "cuda",
     stage = "pre",
+    ins = ["x", "peer0", "peer1", "peer2"],
+    outs = ["y"],
+    attrs = ["world_size", "require_peers"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16, "ipc_p2p": True}, configure = _p2p_all_reduce_bf16),
     ],

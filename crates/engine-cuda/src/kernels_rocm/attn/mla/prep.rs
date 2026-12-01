@@ -14,7 +14,7 @@ pub fn split_q_b(
     q_nope: &mut Tensor,
     q_pe: &mut Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "attn.mla_split_q_b";
+    const OP: &str = "gather.split_heads";
     let t = dtype_dispatch!(OP, q_b.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
     let heads = count(OP, "the head count this cut states", heads)?;
     let nope = stated(OP, nope_dim)?;

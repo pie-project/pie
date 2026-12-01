@@ -231,14 +231,17 @@ fn a_packed_split_names_the_kv_head_a_group_of_ranks_holds() {
         .trace(Platform::Cuda);
     let mut splits = 0;
     for node in &trace.nodes {
-        if let poem_ir::Operation::Gather(poem_ir::Gather::SplitQkv {
-            packed,
-            q_width,
-            kv_width,
-            ..
+        if let poem_ir::Operation::Gather(poem_ir::Gather::SplitCols {
+            x: packed,
+            widths,
+            outs,
         }) = &node.op
+            && outs.len() == 3
+            && widths.len() == 3
+            && widths[1] == widths[2]
         {
             splits += 1;
+            let (q_width, kv_width) = (widths[0], widths[1]);
             let width = match &trace.values[packed.0 as usize].ty {
                 poem_ir::Ty::Tensor { shape, .. } => match shape.last() {
                     Some(poem_ir::Dim::Const(w)) => *w,
@@ -246,7 +249,7 @@ fn a_packed_split_names_the_kv_head_a_group_of_ranks_holds() {
                 },
                 poem_ir::Ty::Struct(_) => 0,
             };
-            assert_eq!((*q_width, *kv_width), (2 * 2 * 256, 256), "a rank's widths");
+            assert_eq!((q_width, kv_width), (2 * 2 * 256, 256), "a rank's widths");
             assert_eq!(
                 u64::from(q_width + 2 * kv_width),
                 width,

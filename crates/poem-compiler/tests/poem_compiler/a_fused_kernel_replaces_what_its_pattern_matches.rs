@@ -193,7 +193,7 @@ fn a_dense_mlp_whose_intermediate_is_read_elsewhere_stays_apart() {
         ops(&fused),
         [
             "linear.matmul",
-            "gather.split_rows",
+            "gather.split_cols",
             "elemwise.cast",
             "elemwise.cast",
             "elemwise.unary",
@@ -246,8 +246,9 @@ fn the_qkv_write_folds_when_its_norms_share_an_epsilon() {
     );
     let slice = fused.first_cover_nodes();
     assert!(matches!(
-        slice[0].op,
-        poem_ir::Operation::Gather(poem_ir::Gather::SplitQkv { kv_width: 128, .. })
+        &slice[0].op,
+        poem_ir::Operation::Gather(poem_ir::Gather::SplitCols { widths, .. })
+            if widths.as_slice() == [256, 128, 128]
     ));
 }
 
@@ -1162,7 +1163,7 @@ fn a_gated_delta_step_whose_conv_is_read_elsewhere_stays_apart() {
     assert_eq!(
         ops(&fused),
         [
-            "gather.split_rows",
+            "gather.split_cols",
             "ssm.causal_conv1d",
             "fused.gdn_gates",
             "ssm.gated_delta",

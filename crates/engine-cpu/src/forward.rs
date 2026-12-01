@@ -1202,6 +1202,63 @@ impl Run<'_> {
                 let rows = idx.rows;
                 return self.put(*y, rows, out);
             }
+            Gather::SplitCols { x, widths, outs } => {
+                let p = self.floats(*x)?;
+                let sum: usize = widths.iter().map(|&w| w as usize).sum();
+                if p.width != sum || widths.len() != outs.len() {
+                    return Err(format!(
+                        "a {} wide row cannot split into {:?}",
+                        p.width, widths
+                    ));
+                }
+                let rows = p.rows;
+                let mut parts: Vec<Vec<f32>> = widths
+                    .iter()
+                    .map(|&w| Vec::with_capacity(rows * w as usize))
+                    .collect();
+                for t in 0..rows {
+                    let row = p.row(t);
+                    let mut off = 0usize;
+                    for (i, &w) in widths.iter().enumerate() {
+                        let w = w as usize;
+                        parts[i].extend_from_slice(&row[off..off + w]);
+                        off += w;
+                    }
+                }
+                for (&out, data) in outs.iter().zip(parts) {
+                    self.put(out, rows, data)?;
+                }
+                return Ok(());
+            }
+            Gather::SplitHeads {
+                x,
+                heads,
+                left_dim,
+                right_dim,
+                left,
+                right,
+            } => {
+                let p = self.floats(*x)?;
+                let (h, ld, rd) = (*heads as usize, *left_dim as usize, *right_dim as usize);
+                let stride = ld + rd;
+                if p.width != h * stride {
+                    return Err(format!(
+                        "a {} wide row cannot split into {h} heads of ({ld}, {rd})",
+                        p.width
+                    ));
+                }
+                let (mut ls, mut rs) = (
+                    Vec::with_capacity(p.rows * h * ld),
+                    Vec::with_capacity(p.rows * h * rd),
+                );
+                for unit in p.v.chunks(stride) {
+                    ls.extend_from_slice(&unit[..ld]);
+                    rs.extend_from_slice(&unit[ld..]);
+                }
+                let rows = p.rows;
+                self.put(*left, rows, ls)?;
+                return self.put(*right, rows, rs);
+            }
             _ => {}
         }
         match *op {
@@ -1237,48 +1294,6 @@ impl Run<'_> {
                 }
                 let rows = ids.rows;
                 self.put(y, rows, out)
-            }
-            Gather::SplitQkv {
-                packed,
-                q_width,
-                kv_width,
-                q,
-                k,
-                v,
-            } => {
-                let p = self.floats(packed)?;
-                let (qw, kw) = (q_width as usize, kv_width as usize);
-                if p.width != qw + 2 * kw {
-                    return Err(format!("a {} wide q, k and v of {qw} and {kw}", p.width));
-                }
-                let (mut qs, mut ks, mut vs) = (Vec::new(), Vec::new(), Vec::new());
-                for t in 0..p.rows {
-                    let row = p.row(t);
-                    qs.extend_from_slice(&row[..qw]);
-                    ks.extend_from_slice(&row[qw..qw + kw]);
-                    vs.extend_from_slice(&row[qw + kw..]);
-                }
-                let rows = p.rows;
-                self.put(q, rows, qs)?;
-                self.put(k, rows, ks)?;
-                self.put(v, rows, vs)
-            }
-            Gather::SplitQGate {
-                packed,
-                head_dim,
-                q,
-                gate,
-            } => {
-                let p = self.floats(packed)?;
-                let hd = head_dim as usize;
-                let (mut qs, mut gs) = (Vec::new(), Vec::new());
-                for unit in p.v.chunks(2 * hd) {
-                    qs.extend_from_slice(&unit[..hd]);
-                    gs.extend_from_slice(&unit[hd..]);
-                }
-                let rows = p.rows;
-                self.put(q, rows, qs)?;
-                self.put(gate, rows, gs)
             }
             Gather::Rows { x, rows, y } => {
                 let (xs, picks) = (self.floats(x)?, self.ints(rows)?);

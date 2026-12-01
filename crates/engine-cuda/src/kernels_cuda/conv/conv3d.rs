@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/conv/conv3d.cu`
+//! (owned on CUDA by `kernels/cuda/conv/conv.poem`).
+
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
     Arg, ArgValue, Ctx, Fire, Launch, aligned16, count, dtype_dispatch, kernel, refuse, stated,

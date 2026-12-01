@@ -198,22 +198,6 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 ),
             },
-            Gather::SplitQkv {
-                packed,
-                q_width,
-                kv_width,
-                q,
-                k,
-                v,
-            } => gather::split_qkv(
-                self.ctx(),
-                self.tensor(*packed),
-                *q_width,
-                *kv_width,
-                &mut self.tensor(*q),
-                &mut self.tensor(*k),
-                &mut self.tensor(*v),
-            ),
             Gather::SplitQkvPadded {
                 packed,
                 heads,
@@ -232,30 +216,68 @@ impl Run<'_> {
                 &mut self.tensor(*k),
                 &mut self.tensor(*v),
             ),
-            Gather::SplitQGate {
-                packed,
-                head_dim,
-                q,
-                gate,
-            } => gather::split_q_gate(
-                self.ctx(),
-                self.tensor(*packed),
-                *head_dim,
-                &mut self.tensor(*q),
-                &mut self.tensor(*gate),
-            ),
-            Gather::SplitRows {
+            Gather::SplitHeads {
                 x,
-                width,
+                heads,
+                left_dim,
+                right_dim,
                 left,
                 right,
-            } => gather::split_rows(
-                self.ctx(),
-                self.tensor(*x),
-                *width,
-                &mut self.tensor(*left),
-                &mut self.tensor(*right),
-            ),
+            } => {
+                let src = self.tensor(*x);
+                if left_dim == right_dim && src.dtype == poem_ir::Dtype::Bf16 {
+                    gather::split_q_gate(
+                        self.ctx(),
+                        src,
+                        *left_dim,
+                        &mut self.tensor(*left),
+                        &mut self.tensor(*right),
+                    )
+                } else {
+                    crate::kernels_cuda::attn::mla::prep::split_q_b(
+                        self.ctx(),
+                        src,
+                        *heads,
+                        *left_dim,
+                        *right_dim,
+                        &mut self.tensor(*left),
+                        &mut self.tensor(*right),
+                    )
+                }
+            }
+            Gather::SplitCols { x, widths, outs } => {
+                let src = self.tensor(*x);
+                match (widths.as_slice(), outs.as_slice()) {
+                    ([w0, _], [left, right]) => gather::split_rows(
+                        self.ctx(),
+                        src,
+                        *w0,
+                        &mut self.tensor(*left),
+                        &mut self.tensor(*right),
+                    ),
+                    ([q_width, kv_width, kv_width2], [q, k, v])
+                        if kv_width == kv_width2 && src.dtype == poem_ir::Dtype::Bf16 =>
+                    {
+                        gather::split_qkv(
+                            self.ctx(),
+                            src,
+                            *q_width,
+                            *kv_width,
+                            &mut self.tensor(*q),
+                            &mut self.tensor(*k),
+                            &mut self.tensor(*v),
+                        )
+                    }
+                    _ => {
+                        let mut offset = 0u32;
+                        for (&w, &out) in widths.iter().zip(outs.iter()) {
+                            gather::slice(self.ctx(), src, offset, w, &mut self.tensor(out))?;
+                            offset += w;
+                        }
+                        Ok(())
+                    }
+                }
+            }
             Gather::Embed {
                 ids,
                 weights: Some(weights),

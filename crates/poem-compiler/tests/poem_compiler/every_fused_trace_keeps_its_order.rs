@@ -62,6 +62,19 @@ fn catalog_models_fold_their_patterns_on_every_layer() {
             }
             return n;
         }
+        if op == "gather.split_qkv" {
+            return t
+                .nodes
+                .iter()
+                .filter(|node| {
+                    matches!(
+                        &node.op,
+                        poem_ir::Operation::Gather(poem_ir::Gather::SplitCols { outs, .. })
+                            if outs.len() == 3
+                    )
+                })
+                .count();
+        }
         t.nodes
             .iter()
             .filter(|node| poem_ir::Operands::name(&node.op) == op)

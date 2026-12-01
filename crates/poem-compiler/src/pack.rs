@@ -1020,19 +1020,15 @@ fn split(
 ) {
     let width = |w: u64| u32::try_from(w).unwrap_or(u32::MAX);
     let op = match (widths, ys) {
-        ([q, kv, _], [a, b, c]) if widths[1] == widths[2] => Gather::SplitQkv {
-            packed: y,
-            q_width: width(*q),
-            kv_width: width(*kv),
-            q: *a,
-            k: *b,
-            v: *c,
-        },
-        ([left, _], [a, b]) => Gather::SplitRows {
+        ([q, kv, _], [a, b, c]) if widths[1] == widths[2] => Gather::SplitCols {
             x: y,
-            width: width(*left),
-            left: *a,
-            right: *b,
+            widths: vec![width(*q), width(*kv), width(*kv)],
+            outs: vec![*a, *b, *c],
+        },
+        ([left, right], [a, b]) => Gather::SplitCols {
+            x: y,
+            widths: vec![width(*left), width(*right)],
+            outs: vec![*a, *b],
         },
         _ => {
             let n = widths.len() - 1;
@@ -1056,11 +1052,10 @@ fn split(
                 ty,
             });
             extra.push(Node {
-                op: Operation::Gather(Gather::SplitRows {
+                op: Operation::Gather(Gather::SplitCols {
                     x: y,
-                    width: width(rest_width),
-                    left: rest,
-                    right: ys[n],
+                    widths: vec![width(rest_width), width(widths[n])],
+                    outs: vec![rest, ys[n]],
                 }),
                 guard: guard.clone(),
             });

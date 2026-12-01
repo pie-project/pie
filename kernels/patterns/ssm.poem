@@ -9,6 +9,7 @@ W = 64
 # ---------------------------------------------------------------------------
 def _pat_gdn_gates(p):
     p.free("width")
+    p.free("widths")
     gates = gdn_gates(
         p.rows("ba", 2 * W), p.weight("dt_bias", [W]), p.weight("a_log", [W])
     )
@@ -27,6 +28,7 @@ pattern_def(
 # ---------------------------------------------------------------------------
 def _pat_gdn_step(p):
     p.free("width")
+    p.free("widths")
     qkvz = p.rows("qkvz", 4 * W)
     qkv, z = ops.gather.split_rows(qkvz, W)
     p.export("qkv", qkv)

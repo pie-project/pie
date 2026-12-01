@@ -727,22 +727,6 @@ impl Run<'_> {
                 self.put(*plan, StructSlot::Mla(built));
                 Ok(())
             }
-            Attn::MlaSplitQB {
-                q_b,
-                heads,
-                nope_dim,
-                rope_dim,
-                q_nope,
-                q_pe,
-            } => crate::lower::attn::mla::split_q_b(
-                self.ctx(),
-                self.tensor(*q_b),
-                *heads,
-                *nope_dim,
-                *rope_dim,
-                self.tensor(*q_nope),
-                self.tensor(*q_pe),
-            ),
             Attn::MlaAbsorbQ {
                 q_nope,
                 kv_b,

@@ -313,6 +313,7 @@ def _pat_residual_add_rmsnorm_mlp(plus_one):
     def trace(p):
         p.free("value")
         p.free("width")
+        p.free("widths")
         y_out = residual_add(p.rows("x", W), p.rows("y", W))
         p.export("y_out", y_out)
         out = _norm(p, y_out, "weight", plus_one)

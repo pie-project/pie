@@ -137,7 +137,7 @@ pub struct GdnGatesMatch {
 fn decode_gdn_gates(nodes: &[crate::Node]) -> Option<GdnGatesMatch> {
     use crate::{BinaryOp, Elemwise, Gather, Node, Operation, UnaryOp};
     let [
-        Node { op: Operation::Gather(Gather::SplitRows { x: ba, left: b, right: a, .. }), .. },
+        Node { op: Operation::Gather(Gather::SplitCols { x: ba, outs, .. }), .. },
         Node { op: Operation::Elemwise(Elemwise::Cast { x: b_in, y: bf }), .. },
         Node { op: Operation::Elemwise(Elemwise::Cast { x: a_in, y: af }), .. },
         Node { op: Operation::Elemwise(Elemwise::Binary { x: z0, y: dt_bias, op: BinaryOp::Add, z }), .. },
@@ -158,6 +158,9 @@ fn decode_gdn_gates(nodes: &[crate::Node]) -> Option<GdnGatesMatch> {
         Node { op: Operation::Gather(Gather::ConcatCols { xs, y: gates }), .. },
     ] = nodes
     else {
+        return None;
+    };
+    let [b, a] = outs.as_slice() else {
         return None;
     };
     if b_in == b
@@ -319,16 +322,11 @@ pub fn gdn_gates_of_slices(
     };
 
     let split_idx = def_node(*b_id)?;
-    let Operation::Gather(Gather::SplitRows {
-        x: ba,
-        left,
-        right,
-        ..
-    }) = &nodes.get(split_idx)?.op
+    let Operation::Gather(Gather::SplitCols { x: ba, outs, .. }) = &nodes.get(split_idx)?.op
     else {
         return None;
     };
-    if *left != *b_id || *right != *a_id {
+    if outs.as_slice() != [*b_id, *a_id] {
         return None;
     }
 

@@ -199,17 +199,6 @@ pub enum Attn {
         #[output]
         plan: ValueId,
     },
-    MlaSplitQB {
-        #[input]
-        q_b: ValueId,
-        heads: u32,
-        nope_dim: u32,
-        rope_dim: u32,
-        #[output]
-        q_nope: ValueId,
-        #[output]
-        q_pe: ValueId,
-    },
     MlaAbsorbQ {
         #[input]
         q_nope: ValueId,

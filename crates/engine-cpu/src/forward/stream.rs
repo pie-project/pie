@@ -983,23 +983,6 @@ impl Run<'_> {
                 let rows = p.rows;
                 self.put(*y, rows, out)
             }
-            Gather::SplitRows {
-                x,
-                width,
-                left,
-                right,
-            } => {
-                let xs = self.floats(*x)?;
-                let w = *width as usize;
-                let (mut l, mut r) = (Vec::new(), Vec::new());
-                for t in 0..xs.rows {
-                    l.extend_from_slice(&xs.row(t)[..w]);
-                    r.extend_from_slice(&xs.row(t)[w..]);
-                }
-                let rows = xs.rows;
-                self.put(*left, rows, l)?;
-                self.put(*right, rows, r)
-            }
             Gather::ConcatCols { xs, y } => {
                 let parts = xs
                     .iter()

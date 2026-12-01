@@ -27,26 +27,18 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
-    SplitQkv {
+    /// Interleaved per-head split of `x` (`[rows, heads * (left_dim + right_dim)]`)
+    /// into `left` (`[rows, heads * left_dim]`) and `right` (`[rows, heads * right_dim]`).
+    SplitHeads {
         #[input]
-        packed: ValueId,
-        q_width: u32,
-        kv_width: u32,
+        x: ValueId,
+        heads: u32,
+        left_dim: u32,
+        right_dim: u32,
         #[output]
-        q: ValueId,
+        left: ValueId,
         #[output]
-        k: ValueId,
-        #[output]
-        v: ValueId,
-    },
-    SplitQGate {
-        #[input]
-        packed: ValueId,
-        head_dim: u32,
-        #[output]
-        q: ValueId,
-        #[output]
-        gate: ValueId,
+        right: ValueId,
     },
     /// A packed row of `heads[0]` query heads and `heads[1]` key and value
     /// heads, queries and keys `widths[0]` wide and values `widths[1]`, cut
@@ -64,14 +56,13 @@ pub enum Gather {
         #[output]
         v: ValueId,
     },
-    SplitRows {
+    /// Contiguous N-way column split of `x` into `outs` of widths `widths`.
+    SplitCols {
         #[input]
         x: ValueId,
-        width: u32,
+        widths: Vec<u32>,
         #[output]
-        left: ValueId,
-        #[output]
-        right: ValueId,
+        outs: Vec<ValueId>,
     },
     /// `[rows, 1]` f32: `csr[g + 1] - csr[g]` for `g = groups[lanes[row]]`.
     GroupRows {

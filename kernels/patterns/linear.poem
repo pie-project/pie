@@ -10,6 +10,7 @@ W = 64
 # ---------------------------------------------------------------------------
 def _pat_matmul_swiglu_matmul(p):
     p.free("width")
+    p.free("widths")
     packed = ops.linear.matmul(p.rows("act", W), p.weight("gate_up", [2 * W, W]))
     p.name("packed", packed)
     h = glu(packed, gating.swiglu(), W, None, None, None)
@@ -32,6 +33,7 @@ pattern_def(
 def _pat_matmul_glu(act):
     def trace(p):
         p.free("width")
+        p.free("widths")
         p.free("value")
         packed = ops.linear.matmul(p.rows("act", W), p.weight("w", [2 * W, W]))
         p.name("packed", packed)
@@ -62,6 +64,7 @@ pattern_def(
 def _pat_glu(act, act_kind, packed, weighted, limit):
     def trace(p):
         p.free("width")
+        p.free("widths")
         p.free("value")
         if packed:
             if weighted:
@@ -185,7 +188,7 @@ def _pat_matmul_split_rows(p):
     y = ops.linear.matmul(p.rows("act", W), p.weight("w", [2 * W, W]))
     p.name("y", y)
     left, right = ops.gather.split_rows(y, W // 2)
-    p.free("width")
+    p.free("widths")
     p.export("left", left)
     p.export("right", right)
 

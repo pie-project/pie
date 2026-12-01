@@ -9,6 +9,7 @@
 //! `elemwise::reduce_sum`
 //! `elemwise::reduce_max`
 //! `elemwise::reduce_min`
+//! `gather::split_cols`
 //! `linear::try_einsum`
 
 use crate::ops;
@@ -1770,6 +1771,23 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("gather.split_qkv", || {
                     ops::gather::split_qkv(&packed, q_width, kv_width)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "gather",
+        name: "split_heads",
+        params: &["x", "heads", "left_dim", "right_dim"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let heads: u32 = a.next()?;
+            let left_dim: u32 = a.next()?;
+            let right_dim: u32 = a.next()?;
+            result(
+                heap,
+                dsl("gather.split_heads", || {
+                    ops::gather::split_heads(&x, heads, left_dim, right_dim)
                 })?,
             )
         },

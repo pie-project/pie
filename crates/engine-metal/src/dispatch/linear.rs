@@ -593,13 +593,13 @@ impl Run<'_> {
                 last = at;
             } else {
                 match op(at) {
-                    Some(Operation::Gather(poem_ir::Gather::SplitQGate {
-                        packed,
-                        q,
-                        gate,
+                    Some(Operation::Gather(poem_ir::Gather::SplitHeads {
+                        x,
+                        left,
+                        right,
                         ..
-                    })) if between.is_empty() && members.iter().any(|m| m.1 == *packed) => {
-                        between.extend([*q, *gate]);
+                    })) if between.is_empty() && members.iter().any(|m| m.1 == *x) => {
+                        between.extend([*left, *right]);
                     }
                     _ => break,
                 }
@@ -654,19 +654,17 @@ impl Run<'_> {
                 .iter()
                 .copied()
                 .find_map(|at| match op(at) {
-                    Some(Operation::Gather(poem_ir::Gather::SplitRows {
-                        x,
-                        width,
-                        left,
-                        right,
-                    })) if *x == y
-                        && self.readers_of(y).len() == 1
-                        && nodes.contains(&at)
-                        && at > last
-                        && width % 64 == 0
-                        && *width < out.width =>
+                    Some(Operation::Gather(poem_ir::Gather::SplitCols { x, widths, outs }))
+                        if *x == y
+                            && widths.len() == 2
+                            && outs.len() == 2
+                            && self.readers_of(y).len() == 1
+                            && nodes.contains(&at)
+                            && at > last
+                            && widths[0] % 64 == 0
+                            && widths[0] < out.width =>
                     {
-                        Some((*width, *left, *right))
+                        Some((widths[0], outs[0], outs[1]))
                     }
                     _ => None,
                 });

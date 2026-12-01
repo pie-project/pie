@@ -272,30 +272,7 @@ pub fn mla_plan(inputs: &Input, heads: u32, kv_lora_rank: u32) -> Value {
 }
 
 pub fn mla_split_q_b(q_b: &Value, heads: u32, nope_dim: u32, rope_dim: u32) -> (Value, Value) {
-    let r = q_b.rec();
-    let heads64 = u64::from(heads);
-    let q_nope = r.fresh(tensor(
-        q_b.rows(),
-        heads64 * u64::from(nope_dim),
-        q_b.dtype(),
-    ));
-    let q_pe = r.fresh(tensor(
-        q_b.rows(),
-        heads64 * u64::from(rope_dim),
-        q_b.dtype(),
-    ));
-    r.push(
-        Attn::MlaSplitQB {
-            q_b: q_b.id(),
-            heads,
-            nope_dim,
-            rope_dim,
-            q_nope: q_nope.id(),
-            q_pe: q_pe.id(),
-        },
-        &[q_b],
-    );
-    (q_nope, q_pe)
+    super::gather::split_heads(q_b, heads, nope_dim, rope_dim)
 }
 
 pub fn mla_absorb_q(

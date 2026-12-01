@@ -188,7 +188,7 @@ impl Pass {
                     let between = matches!(
                         node.op,
                         Operation::Elemwise(_)
-                            | Operation::Gather(poem_ir::Gather::SplitRows { .. })
+                            | Operation::Gather(poem_ir::Gather::SplitCols { .. })
                     );
                     if !(rowwise && between) {
                         continue;

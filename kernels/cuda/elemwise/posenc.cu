@@ -119,7 +119,8 @@ __device__ __forceinline__ int conv_axis(int n, int k, int s, int front, int bac
     return span / (s > 0 ? s : 1) + 1;
 }
 
-__global__ void grid_rule(const int* __restrict__ grid, int* __restrict__ out, RuleGeom g)
+__device__ __forceinline__ void grid_rule_impl(
+    const int* __restrict__ grid, int* __restrict__ out, RuleGeom g)
 {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
     long long off = 0;
@@ -166,6 +167,11 @@ __global__ void grid_rule(const int* __restrict__ grid, int* __restrict__ out, R
         out[4 * l + 3] = static_cast<int>(off);
         off += static_cast<long long>(ot) * oh * ow;
     }
+}
+
+__global__ void grid_rule(const int* __restrict__ grid, int* __restrict__ out, RuleGeom g)
+{
+    grid_rule_impl(grid, out, g);
 }
 
 __global__ __launch_bounds__(256) void cells(
@@ -237,4 +243,29 @@ __global__ __launch_bounds__(256) void group_rows(
     y[row] = (g >= 0 && g < group_count) ? static_cast<float>(csr[g + 1] - csr[g]) : 0.0f;
 }
 
+}
+
+extern "C" __global__ void pie_grid_rule(
+    const int* __restrict__ grid,
+    int* __restrict__ out,
+    int kind,
+    int a0,
+    int a1,
+    int a2,
+    int b0,
+    int b1,
+    int b2,
+    int c0,
+    int c1,
+    int c2,
+    int d0,
+    int d1,
+    int d2,
+    int flag,
+    int lanes)
+{
+    const ::pie::elemwise::RuleGeom g{
+        kind, a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2, flag, lanes,
+    };
+    ::pie::elemwise::grid_rule_impl(grid, out, g);
 }

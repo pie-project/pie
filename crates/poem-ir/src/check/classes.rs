@@ -488,7 +488,6 @@ fn writes_cache(op: &Operation) -> bool {
             | Attn::ScorePages { .. }
             | Attn::Sink { .. }
             | Attn::MlaPlan { .. }
-            | Attn::MlaSplitQB { .. }
             | Attn::MlaAbsorbQ { .. }
             | Attn::MlaAbsorbOut { .. }
             | Attn::MlaDecode {

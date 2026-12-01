@@ -68,7 +68,7 @@ __global__ __launch_bounds__(256) void cache_gather(
 }
 
 template <class T>
-__global__ __launch_bounds__(256) void cache_store(
+__device__ __forceinline__ void cache_store_impl(
     const T* __restrict__ x,
     const T* __restrict__ cache,
     StateRows rows,
@@ -109,4 +109,46 @@ __global__ __launch_bounds__(256) void cache_store(
     *cache_cell<T>(rows, clip_lanes[l] - lane_base, local_row, c, col) = value;
 }
 
+template <class T>
+__global__ __launch_bounds__(256) void cache_store(
+    const T* __restrict__ x,
+    const T* __restrict__ cache,
+    StateRows rows,
+    const int* __restrict__ grid,
+    const int* __restrict__ clip_lanes,
+    int lane_base,
+    int lanes,
+    int frames,
+    int c,
+    long long row_elems,
+    int x_base,
+    long long total)
+{
+    cache_store_impl<T>(
+        x, cache, rows, grid, clip_lanes, lane_base, lanes, frames, c, row_elems, x_base, total);
+}
+
+}
+
+extern "C" __global__ __launch_bounds__(256) void pie_cache_store(
+    const ::pie::bf16* __restrict__ x,
+    const ::pie::bf16* __restrict__ cache,
+    ::pie::StateRows rows,
+    const int* __restrict__ grid,
+    unsigned int clip_lanes_lo,
+    unsigned int clip_lanes_hi,
+    int lane_base,
+    int lanes,
+    int frames,
+    int c,
+    long long row_elems,
+    int x_base,
+    long long total)
+{
+    const unsigned long long addr =
+        (static_cast<unsigned long long>(clip_lanes_hi) << 32)
+        | static_cast<unsigned long long>(clip_lanes_lo);
+    const int* clip_lanes = reinterpret_cast<const int*>(addr);
+    ::pie::conv::cache_store_impl<::pie::bf16>(
+        x, cache, rows, grid, clip_lanes, lane_base, lanes, frames, c, row_elems, x_base, total);
 }

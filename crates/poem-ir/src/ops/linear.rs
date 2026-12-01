@@ -215,7 +215,7 @@ pub enum Linear {
 }
 
 /// Decoded operands of the pure-math `glu` expansion (packed via
-/// `Gather::SplitRows` or separate `(gate, up)` planes, optional `limit` clamp,
+/// `Gather::SplitCols` or separate `(gate, up)` planes, optional `limit` clamp,
 /// any [`GluAct`], optional per-row f32 `weights`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GluMatch {
@@ -396,14 +396,11 @@ pub fn decode_glu_prefix(
     use crate::{BinaryOp, Dim, Elemwise, Gather, Operation, Ty};
     let mut i = 0usize;
     let (packed, known_gate, known_up, known_w) = match &nodes.get(i)?.op {
-        Operation::Gather(Gather::SplitRows {
-            x,
-            width,
-            left,
-            right,
-        }) => {
+        Operation::Gather(Gather::SplitCols { x, widths, outs })
+            if widths.len() == 2 && outs.len() == 2 =>
+        {
             i += 1;
-            (Some(*x), Some(*left), Some(*right), Some(*width))
+            (Some(*x), Some(outs[0]), Some(outs[1]), Some(widths[0]))
         }
         _ => (None, None, None, None),
     };

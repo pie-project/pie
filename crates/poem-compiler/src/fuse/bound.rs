@@ -989,7 +989,11 @@ fn try_bind_builtin(
         "fused.matmul_split_rows" => {
             let (in_s, sc, quant) = matmul_opt_scales(m.op("y"));
             let width = match m.op("left") {
-                Operation::Gather(Gather::SplitRows { width, .. }) => *width,
+                Operation::Gather(Gather::SplitCols { widths, outs, .. })
+                    if outs.len() == 2 && widths.len() == 2 =>
+                {
+                    widths[0]
+                }
                 _ => return None,
             };
             build(
@@ -1130,9 +1134,9 @@ fn try_bind_builtin(
         // -----------------------------------------------------------------
         "fused.moe_select_glu" => {
             let (bias, in_scales, quantized, quant) = select_info(m.op("packed"));
-            let is_relu2 = !nodes
-                .iter()
-                .any(|n| matches!(n.op, Operation::Gather(Gather::SplitRows { .. })));
+            let is_relu2 = !nodes.iter().any(|n| {
+                matches!(n.op, Operation::Gather(Gather::SplitCols { ref outs, .. }) if outs.len() == 2)
+            });
             let mut attrs = vec![BoundAttr::Bool(quantized), quant_str(quant)];
             if is_relu2 {
                 attrs.extend([
@@ -1164,7 +1168,7 @@ fn try_bind_builtin(
             let (bias, bank_in_s, bank_q, bank_qt) = select_info(m.op("packed"));
             let (down_bias, down_in_s, down_q, down_qt) = select_info(m.op("routed"));
             let has_relu2 = !nodes.iter().any(|n| {
-                matches!(n.op, Operation::Gather(Gather::SplitRows { .. }))
+                matches!(n.op, Operation::Gather(Gather::SplitCols { ref outs, .. }) if outs.len() == 2)
             });
             let (glu_a, weights_first) = if has_relu2 {
                 (
@@ -1320,7 +1324,11 @@ fn try_bind_builtin(
         }
         "fused.mla_latents" => {
             let kv_lora_rank = match &nodes.first()?.op {
-                Operation::Gather(Gather::SplitRows { width, .. }) => *width,
+                Operation::Gather(Gather::SplitCols { widths, outs, .. })
+                    if outs.len() == 2 && widths.len() == 2 =>
+                {
+                    widths[0]
+                }
                 _ => return None,
             };
             let rm = find_rmsnorm(nodes.get(1..)?, values)?;
@@ -1334,7 +1342,11 @@ fn try_bind_builtin(
         }
         "fused.mla_latents_rope" => {
             let kv_lora_rank = match &nodes.first()?.op {
-                Operation::Gather(Gather::SplitRows { width, .. }) => *width,
+                Operation::Gather(Gather::SplitCols { widths, outs, .. })
+                    if outs.len() == 2 && widths.len() == 2 =>
+                {
+                    widths[0]
+                }
                 _ => return None,
             };
             let rm = find_rmsnorm(nodes.get(1..)?, values)?;
@@ -1753,7 +1765,11 @@ fn try_bind_builtin(
         // -----------------------------------------------------------------
         "fused.gdn_step" => {
             let qkv_width = match m.op("qkv") {
-                Operation::Gather(Gather::SplitRows { width, .. }) => *width,
+                Operation::Gather(Gather::SplitCols { widths, outs, .. })
+                    if outs.len() == 2 && widths.len() == 2 =>
+                {
+                    widths[0]
+                }
                 _ => return None,
             };
             let (conv_width, dilation) = match m.op("conv") {

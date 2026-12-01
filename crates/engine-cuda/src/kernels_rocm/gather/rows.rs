@@ -326,7 +326,7 @@ pub fn split_qkv(
     k: &mut Tensor,
     v: &mut Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "gather.split_qkv";
+    const OP: &str = "gather.split_cols";
     dtype_dispatch!(OP, packed.dtype, { Bf16 => () });
     debug_assert_eq!(q.width, q_width, "the q half is the width this cut states");
     debug_assert_eq!(
@@ -415,7 +415,7 @@ pub fn split_q_gate(
     q: &mut Tensor,
     gate: &mut Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "gather.split_q_gate";
+    const OP: &str = "gather.split_heads";
     dtype_dispatch!(OP, packed.dtype, { Bf16 => () });
     nonzero(OP, "the head width this cut walks", head_dim)?;
     if q.width == 0 || !q.width.is_multiple_of(head_dim) {
@@ -452,7 +452,7 @@ pub fn split_rows(
     left: &mut Tensor,
     right: &mut Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "gather.split_rows";
+    const OP: &str = "gather.split_cols";
     let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
     debug_assert_eq!(
         left.width, width,

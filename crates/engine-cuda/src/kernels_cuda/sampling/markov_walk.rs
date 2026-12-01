@@ -1,5 +1,6 @@
-//! DSpark's Markov head over a drafted block's readouts
-//! (`sampling.markov_walk`, DeepSeek-V4.1).
+//! Host-only: DSpark's Markov head over a drafted block's readouts
+//! (`sampling.markov_walk`, DeepSeek-V4.1); fallback launcher and tests for
+//! `kernels/cuda/sampling/markov_walk.cu` (owned on CUDA by `sampling.poem`).
 
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;

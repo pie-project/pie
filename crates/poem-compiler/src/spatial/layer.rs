@@ -573,9 +573,7 @@ impl Body<'_, '_> {
         let op = self.op(name, &ins, &outs);
         let acts = self.acts(&ins);
         match &node.op {
-            Operation::Gather(
-                Gather::SplitQkv { .. } | Gather::SplitQGate { .. } | Gather::SplitRows { .. },
-            ) => {
+            Operation::Gather(Gather::SplitCols { .. } | Gather::SplitHeads { .. }) => {
                 let a = acts.first().map_or(At::Any, |&v| self.at(v));
                 let m = acts.first().and_then(|v| self.made.get(v).copied());
                 for &o in &outs {

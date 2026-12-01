@@ -265,15 +265,16 @@ fn product_of(trace: &Trace, at: u32) -> Option<Product> {
 /// quantized one's), or the left half `matmul_split_rows` lands (Muse
 /// Spark's `qkv` of its `qkv | gate`).
 fn landed_of(trace: &Trace, at: u32) -> Option<Product> {
-    let (act, w, y) = match trace.nodes[at as usize].op {
+    let (act, w, y) = match &trace.nodes[at as usize].op {
         Operation::Linear(Linear::Matmul {
             act,
             w,
             y,
             logits: false,
             ..
-        }) => (act, w, y),
-        Operation::Gather(Gather::SplitRows { x, left, .. }) => {
+        }) => (*act, *w, *y),
+        Operation::Gather(Gather::SplitCols { x, outs, .. }) if outs.len() == 2 => {
+            let left = outs[0];
             let Def::Op(def_node) = trace.values.get(x.0 as usize)?.def else {
                 return None;
             };
@@ -336,9 +337,8 @@ fn layout_of(trace: &Trace, run: &[u32], product: &Product) -> (u32, Layout) {
 
 /// The pieces `node` cuts a value of `windows` (the product itself, its
 /// whole tile, where `windows` holds nothing) into, where it is a split:
-/// a packed qkv row's q, k and v ([`Gather::SplitQkv`]), or a row's two
-/// halves ([`Gather::SplitRows`], Muse Spark's `qkv | gate`), each a
-/// window of the product's tile.
+/// contiguous column splits ([`Gather::SplitCols`]) or per-head interleaved
+/// splits ([`Gather::SplitHeads`]), each a window of the product's tile.
 fn split_of(
     trace: &Trace,
     node: u32,
@@ -353,58 +353,52 @@ fn split_of(
             windows.get(&v).copied()
         }
     };
-    match trace.nodes[node as usize].op {
-        Operation::Gather(Gather::SplitQkv {
-            packed,
-            q_width,
-            kv_width,
-            q,
-            k,
-            v,
-        }) => {
-            let at = whole(packed)?;
-            if !at.whole() || q_width.checked_add(kv_width.checked_mul(2)?)? != at.width {
+    match &trace.nodes[node as usize].op {
+        Operation::Gather(Gather::SplitCols { x, widths, outs }) => {
+            let at = whole(*x)?;
+            if !at.whole() || widths.len() != outs.len() || widths.contains(&0) {
                 return None;
             }
-            let piece = |from: u32, width: u32| Window::of(at.from + from, width);
-            Some(vec![
-                (q, piece(0, q_width)),
-                (k, piece(q_width, kv_width)),
-                (v, piece(q_width + kv_width, kv_width)),
-            ])
-        }
-        // q and its gate interleaved a head (Qwen 3.5's): each a head of every
-        // two, head-major windows of the piece
-        Operation::Gather(Gather::SplitQGate {
-            packed,
-            head_dim,
-            q,
-            gate,
-        }) => {
-            let at = whole(packed)?;
-            let d = head_dim;
-            if !at.whole() || d == 0 || !at.width.is_multiple_of(2 * d) {
+            let total: u32 = widths.iter().try_fold(0u32, |acc, &w| acc.checked_add(w))?;
+            if total != at.width {
                 return None;
             }
-            let width = at.width / 2;
-            Some(vec![
-                (q, Window::strided(at.from, width, d, 2 * d)),
-                (gate, Window::strided(at.from + d, width, d, 2 * d)),
-            ])
+            let mut from = 0u32;
+            let mut pieces = Vec::with_capacity(outs.len());
+            for (&o, &w) in outs.iter().zip(widths) {
+                pieces.push((o, Window::of(at.from + from, w)));
+                from += w;
+            }
+            Some(pieces)
         }
-        Operation::Gather(Gather::SplitRows {
+        // Per-head interleaved split (e.g. q and its gate, or MLA q_nope and q_pe).
+        Operation::Gather(Gather::SplitHeads {
             x,
-            width,
+            heads,
+            left_dim,
+            right_dim,
             left,
             right,
         }) => {
-            let at = whole(x)?;
-            if !at.whole() || width == 0 || width >= at.width {
+            let at = whole(*x)?;
+            let stride = left_dim.checked_add(*right_dim)?;
+            if !at.whole()
+                || *heads == 0
+                || *left_dim == 0
+                || *right_dim == 0
+                || heads.checked_mul(stride) != Some(at.width)
+            {
                 return None;
             }
             Some(vec![
-                (left, Window::of(at.from, width)),
-                (right, Window::of(at.from + width, at.width - width)),
+                (
+                    *left,
+                    Window::strided(at.from, heads * left_dim, *left_dim, stride),
+                ),
+                (
+                    *right,
+                    Window::strided(at.from + left_dim, heads * right_dim, *right_dim, stride),
+                ),
             ])
         }
         _ => None,
@@ -741,32 +735,22 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
     }
     for &node in epilogue {
         let op = &trace.nodes[node as usize].op;
-        match *op {
-            // Each piece is what it is cut from, over the whole tile.
-            Operation::Gather(Gather::SplitQkv {
-                packed, q, k, v, ..
-            }) => {
-                let whole = b.get(packed)?;
-                for piece in [q, k, v] {
-                    b.of.insert(piece, whole);
-                }
-            }
-            Operation::Gather(Gather::SplitRows { x, left, right, .. }) => {
-                if parts == 2 && x == product.y {
-                    b.of.insert(left, b.part(x, 0)?);
-                    b.of.insert(right, b.part(x, width)?);
+        match op {
+            // Each piece is what it is cut from, over the whole tile (or a packed GLU's two halves).
+            Operation::Gather(Gather::SplitCols { x, outs, .. }) => {
+                if outs.len() == 2 && parts == 2 && *x == product.y {
+                    b.of.insert(outs[0], b.part(*x, 0)?);
+                    b.of.insert(outs[1], b.part(*x, width)?);
                 } else {
-                    let whole = b.get(x)?;
-                    for piece in [left, right] {
+                    let whole = b.get(*x)?;
+                    for &piece in outs {
                         b.of.insert(piece, whole);
                     }
                 }
             }
-            Operation::Gather(Gather::SplitQGate {
-                packed, q, gate, ..
-            }) => {
-                let whole = b.get(packed)?;
-                for piece in [q, gate] {
+            Operation::Gather(Gather::SplitHeads { x, left, right, .. }) => {
+                let whole = b.get(*x)?;
+                for piece in [*left, *right] {
                     b.of.insert(piece, whole);
                 }
             }
@@ -778,12 +762,12 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
                 positions,
                 head_dim,
                 theta,
-                ref turn,
-                ref freqs,
+                turn,
+                freqs,
                 q_out,
                 k_out: Some(k_out),
             }) => {
-                let mut turn_loop = chain::rotation(width, head_dim, theta, turn)?;
+                let mut turn_loop = chain::rotation(width, *head_dim, *theta, turn)?;
                 // frequencies stated outright: each pair's, cos and sin
                 // carrying their scale
                 if !table_fits(&turn_loop, freqs.as_ref()) {
@@ -795,12 +779,12 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
                 {
                     turn_loop.mscale = Some(turn_loop.mscale.unwrap_or(1.0) * f.mscale);
                 }
-                let (xq, xk) = (b.get(q)?, b.get(k)?);
+                let (xq, xk) = (b.get(*q)?, b.get(*k)?);
                 let x = if xq == xk {
                     xq
                 } else {
                     let col = b.b.push(Op::Column);
-                    let edge = b.b.u32(windows.get(&k)?.from);
+                    let edge = b.b.u32(windows.get(k)?.from);
                     let in_q = b.b.push(Op::Binary(Binary::Lt, col, edge));
                     b.b.push(Op::Select(in_q, xq, xk))
                 };
@@ -812,18 +796,18 @@ fn lower(trace: &Trace, run: &[u32], product: &Product, escapes: &Escapes) -> Op
                     } => b.b.rotate_mrope_interleaved(
                         x,
                         [
-                            b.part(positions, 0)?,
-                            b.part(positions, 1)?,
-                            b.part(positions, 2)?,
+                            b.part(*positions, 0)?,
+                            b.part(*positions, 1)?,
+                            b.part(*positions, 2)?,
                         ],
                         sections,
                         &turn_loop,
                         table,
                     ),
-                    _ => b.b.rotate_with(x, b.get(positions)?, &turn_loop, table),
+                    _ => b.b.rotate_with(x, b.get(*positions)?, &turn_loop, table),
                 };
-                b.of.insert(q_out, turned);
-                b.of.insert(k_out, turned);
+                b.of.insert(*q_out, turned);
+                b.of.insert(*k_out, turned);
             }
             // its k and v land as paged results, below
             Operation::Attn(Attn::KvAppend { .. }) if append.is_some() => {}

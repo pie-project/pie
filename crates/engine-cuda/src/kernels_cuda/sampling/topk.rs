@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/sampling/topk.cu`
+//! (owned on CUDA by `kernels/cuda/sampling/sampling.poem`).
+
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 

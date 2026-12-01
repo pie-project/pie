@@ -42,10 +42,11 @@ __device__ __forceinline__ int pick_of(unsigned long long key) {
 // token), and one outside its block not at all. One block: depths first,
 // then the lists (a list's order is free: each readout reads the key of the
 // readout before it, settled a step earlier).
-__global__ void plan(const int* __restrict__ positions, const int* __restrict__ ends,
-                            int readouts, int steps, int* __restrict__ lists,
-                            int* __restrict__ counts, int* __restrict__ depth,
-                            unsigned long long* __restrict__ keys) {
+__device__ __forceinline__ void plan_impl(
+    const int* __restrict__ positions, const int* __restrict__ ends,
+    int readouts, int steps, int* __restrict__ lists,
+    int* __restrict__ counts, int* __restrict__ depth,
+    unsigned long long* __restrict__ keys) {
     for (int s = static_cast<int>(threadIdx.x); s < steps; s += static_cast<int>(blockDim.x)) {
         counts[s] = 0;
     }
@@ -68,6 +69,13 @@ __global__ void plan(const int* __restrict__ positions, const int* __restrict__ 
         const int d = depth[r];
         if (d > 0 && (r == 0 || depth[r - 1] != d - 1 || ends[r - 1] != ends[r])) depth[r] = 0;
     }
+}
+
+__global__ void plan(const int* __restrict__ positions, const int* __restrict__ ends,
+                            int readouts, int steps, int* __restrict__ lists,
+                            int* __restrict__ counts, int* __restrict__ depth,
+                            unsigned long long* __restrict__ keys) {
+    plan_impl(positions, ends, readouts, steps, lists, counts, depth, keys);
 }
 
 template <typename T>
@@ -125,11 +133,12 @@ __device__ __forceinline__ void store_quad(T* p, const float (&in)[4]) {
 // Depth `s`'s embeddings, its list's order: each readout's previous pick
 // (its own token at depth 0), gathered once for every tile's CTA to read
 // contiguously. A warp a readout, 16 bytes a lane.
-__global__ void gather(const int* __restrict__ tokens, const __nv_bfloat16* __restrict__ embed,
-                              const int* __restrict__ lists, const int* __restrict__ counts,
-                              const int* __restrict__ depth,
-                              const unsigned long long* __restrict__ keys,
-                              __nv_bfloat16* __restrict__ gathered, int readouts, int s) {
+__device__ __forceinline__ void gather_impl(
+    const int* __restrict__ tokens, const __nv_bfloat16* __restrict__ embed,
+    const int* __restrict__ lists, const int* __restrict__ counts,
+    const int* __restrict__ depth,
+    const unsigned long long* __restrict__ keys,
+    __nv_bfloat16* __restrict__ gathered, int readouts, int s) {
     const int i = static_cast<int>(blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
     const int lane = static_cast<int>(threadIdx.x % 32);
     if (i >= counts[s]) return;
@@ -137,6 +146,14 @@ __global__ void gather(const int* __restrict__ tokens, const __nv_bfloat16* __re
     const int tok = depth[r] == 0 ? tokens[r] : pick_of(keys[r - 1]);
     reinterpret_cast<uint4*>(gathered + static_cast<long long>(i) * kRank)[lane] =
         __ldg(reinterpret_cast<const uint4*>(embed + static_cast<long long>(tok) * kRank) + lane);
+}
+
+__global__ void gather(const int* __restrict__ tokens, const __nv_bfloat16* __restrict__ embed,
+                              const int* __restrict__ lists, const int* __restrict__ counts,
+                              const int* __restrict__ depth,
+                              const unsigned long long* __restrict__ keys,
+                              __nv_bfloat16* __restrict__ gathered, int readouts, int s) {
+    gather_impl(tokens, embed, lists, counts, depth, keys, gathered, readouts, s);
 }
 
 // A shared row of the head's tile or a chunk's embeddings, padded 16 bytes
@@ -151,15 +168,15 @@ constexpr int kLd = kRank + 8;
 // warp then walks whole readout rows of the tile (128 contiguous logits),
 // adding, landing and folding the argmax in f32 before it lands at `T`.
 template <typename T>
-__global__ void __launch_bounds__(kThreads, 2) step(
+__device__ __forceinline__ void step_impl(
     const T* __restrict__ logits,
     const __nv_bfloat16* __restrict__ gathered, const __nv_bfloat16* __restrict__ head,
     T* __restrict__ biased, const int* __restrict__ lists, const int* __restrict__ counts,
-    unsigned long long* __restrict__ keys, int readouts, int vocab, int s) {
+    unsigned long long* __restrict__ keys, int readouts, int vocab, int s,
+    unsigned char* smem) {
     const int n = counts[s];
     if (n == 0) return;
     const int* list = lists + s * readouts;
-    extern __shared__ __align__(128) unsigned char smem[];
     auto* hs = reinterpret_cast<__nv_bfloat16 (*)[kLd]>(smem);
     auto* emb = reinterpret_cast<__nv_bfloat16 (*)[kLd]>(smem + kTileV * kLd * 2);
     auto* prod = reinterpret_cast<float (*)[kTileV + 4]>(smem + (kTileV + kChunk) * kLd * 2);
@@ -286,11 +303,116 @@ __global__ void __launch_bounds__(kThreads, 2) step(
     }
 }
 
+template <typename T>
+__global__ void __launch_bounds__(kThreads, 2) step(
+    const T* __restrict__ logits,
+    const __nv_bfloat16* __restrict__ gathered, const __nv_bfloat16* __restrict__ head,
+    T* __restrict__ biased, const int* __restrict__ lists, const int* __restrict__ counts,
+    unsigned long long* __restrict__ keys, int readouts, int vocab, int s) {
+    extern __shared__ __align__(128) unsigned char smem[];
+    step_impl<T>(logits, gathered, head, biased, lists, counts, keys, readouts, vocab, s, smem);
+}
+
 // Each readout's pick, out of its key.
+__device__ __forceinline__ void picks_impl(
+    const unsigned long long* __restrict__ keys, int* __restrict__ out_picks, int readouts) {
+    const int r = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r < readouts) out_picks[r] = pick_of(keys[r]);
+}
+
 __global__ void picks(const unsigned long long* __restrict__ keys, int* __restrict__ picks,
                              int readouts) {
-    const int r = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (r < readouts) picks[r] = pick_of(keys[r]);
+    picks_impl(keys, picks, readouts);
+}
+
+struct MarkovScratch {
+    __nv_bfloat16* gathered;
+    unsigned long long* keys;
+    int* lists;
+    int* depth;
+    int* counts;
+};
+
+__device__ __forceinline__ size_t markov_align16(size_t n) {
+    return (n + 15u) & ~static_cast<size_t>(15u);
+}
+
+__device__ __forceinline__ MarkovScratch markov_scratch(void* scratch, int readouts, int steps) {
+    auto* base = static_cast<uint8_t*>(scratch);
+    const size_t r = static_cast<size_t>(readouts);
+    const size_t st = static_cast<size_t>(steps);
+    const size_t off_gathered = 0u;
+    const size_t off_keys = markov_align16(off_gathered + r * kRank * sizeof(__nv_bfloat16));
+    const size_t off_lists = markov_align16(off_keys + r * sizeof(unsigned long long));
+    const size_t off_depth = markov_align16(off_lists + r * st * sizeof(int));
+    const size_t off_counts = markov_align16(off_depth + r * sizeof(int));
+    return MarkovScratch{
+        reinterpret_cast<__nv_bfloat16*>(base + off_gathered),
+        reinterpret_cast<unsigned long long*>(base + off_keys),
+        reinterpret_cast<int*>(base + off_lists),
+        reinterpret_cast<int*>(base + off_depth),
+        reinterpret_cast<int*>(base + off_counts),
+    };
 }
 
 }  // namespace pie::sampling
+
+extern "C" __global__ void pie_markov_plan(
+    const int* __restrict__ positions,
+    const int* __restrict__ ends,
+    int readouts,
+    int steps,
+    void* __restrict__ scratch) {
+    const auto sc = ::pie::sampling::markov_scratch(scratch, readouts, steps);
+    ::pie::sampling::plan_impl(positions, ends, readouts, steps, sc.lists, sc.counts, sc.depth, sc.keys);
+}
+
+extern "C" __global__ void pie_markov_gather(
+    const int* __restrict__ tokens,
+    const __nv_bfloat16* __restrict__ embed,
+    void* __restrict__ scratch,
+    int readouts,
+    int steps,
+    int s) {
+    const auto sc = ::pie::sampling::markov_scratch(scratch, readouts, steps);
+    ::pie::sampling::gather_impl(tokens, embed, sc.lists, sc.counts, sc.depth, sc.keys, sc.gathered, readouts, s);
+}
+
+extern "C" __global__ __launch_bounds__(::pie::sampling::kThreads, 2) void pie_markov_step_bf16(
+    const __nv_bfloat16* __restrict__ logits,
+    const __nv_bfloat16* __restrict__ head,
+    __nv_bfloat16* __restrict__ biased,
+    void* __restrict__ scratch,
+    int readouts,
+    int vocab,
+    int steps,
+    int s) {
+    extern __shared__ __align__(128) unsigned char smem[];
+    const auto sc = ::pie::sampling::markov_scratch(scratch, readouts, steps);
+    ::pie::sampling::step_impl<__nv_bfloat16>(
+        logits, sc.gathered, head, biased, sc.lists, sc.counts, sc.keys, readouts, vocab, s, smem);
+}
+
+extern "C" __global__ __launch_bounds__(::pie::sampling::kThreads, 2) void pie_markov_step_f32(
+    const float* __restrict__ logits,
+    const __nv_bfloat16* __restrict__ head,
+    float* __restrict__ biased,
+    void* __restrict__ scratch,
+    int readouts,
+    int vocab,
+    int steps,
+    int s) {
+    extern __shared__ __align__(128) unsigned char smem[];
+    const auto sc = ::pie::sampling::markov_scratch(scratch, readouts, steps);
+    ::pie::sampling::step_impl<float>(
+        logits, sc.gathered, head, biased, sc.lists, sc.counts, sc.keys, readouts, vocab, s, smem);
+}
+
+extern "C" __global__ void pie_markov_picks(
+    void* __restrict__ scratch,
+    int* __restrict__ out_picks,
+    int readouts,
+    int steps) {
+    const auto sc = ::pie::sampling::markov_scratch(scratch, readouts, steps);
+    ::pie::sampling::picks_impl(sc.keys, out_picks, readouts);
+}

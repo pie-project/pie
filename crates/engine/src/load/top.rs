@@ -328,8 +328,8 @@ fn elementwise_bytes(trace: &Trace) -> Vec<u64> {
         let times = match &node.op {
             Operation::Elemwise(_) => 1,
             Operation::Gather(
-                poem_ir::Gather::SplitQkv { .. }
-                | poem_ir::Gather::SplitQGate { .. }
+                poem_ir::Gather::SplitCols { .. }
+                | poem_ir::Gather::SplitHeads { .. }
                 | poem_ir::Gather::SplitQkvPadded { .. },
             ) => 1,
             Operation::Attn(

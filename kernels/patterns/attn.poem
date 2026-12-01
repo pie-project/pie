@@ -595,6 +595,7 @@ pattern_def(
 # ---------------------------------------------------------------------------
 def _pat_mla_latents(p):
     p.free("width")
+    p.free("widths")
     p.free("value")
     kv_c_raw, k_pe = ops.gather.split_rows(p.rows("kv_a", 2 * W), W)
     p.name("kv_c_raw", kv_c_raw)
@@ -616,6 +617,7 @@ pattern_def(
 # ---------------------------------------------------------------------------
 def _pat_mla_latents_rope(p):
     p.free("width")
+    p.free("widths")
     p.free("value")
     p.free("span")
     kv_c_raw, k_pe_raw = ops.gather.split_rows(p.rows("kv_a", 2 * W), W)
