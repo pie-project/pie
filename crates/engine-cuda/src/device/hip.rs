@@ -329,6 +329,32 @@ pub mod rt {
             }
         }
     }
+    /// `cudaIpcMemHandle_t`: HIP's handle, the same 64 opaque bytes.
+    pub type cudaIpcMemHandle_t = hip::IpcMemHandle;
+    /// `cudaIpcMemLazyEnablePeerAccess`, HIP's `hipIpcMemLazyEnablePeerAccess`.
+    pub const cudaIpcMemLazyEnablePeerAccess: c_uint = 1;
+    pub unsafe fn cudaIpcGetMemHandle(
+        handle: *mut cudaIpcMemHandle_t,
+        ptr: *mut c_void,
+    ) -> cudaError {
+        // SAFETY: `hipIpcGetMemHandle` takes the same arguments with the same
+        // contract, which the caller of this fn upholds.
+        cudaError::of(unsafe { hip::hipIpcGetMemHandle(handle, ptr) })
+    }
+    pub unsafe fn cudaIpcOpenMemHandle(
+        ptr: *mut *mut c_void,
+        handle: cudaIpcMemHandle_t,
+        flags: c_uint,
+    ) -> cudaError {
+        // SAFETY: `hipIpcOpenMemHandle` takes the same arguments with the same
+        // contract, which the caller of this fn upholds.
+        cudaError::of(unsafe { hip::hipIpcOpenMemHandle(ptr, handle, flags) })
+    }
+    pub unsafe fn cudaIpcCloseMemHandle(ptr: *mut c_void) -> cudaError {
+        // SAFETY: `hipIpcCloseMemHandle` takes the same arguments with the
+        // same contract, which the caller of this fn upholds.
+        cudaError::of(unsafe { hip::hipIpcCloseMemHandle(ptr) })
+    }
     pub unsafe fn cudaMalloc(ptr: *mut *mut c_void, bytes: usize) -> cudaError {
         // SAFETY: `hipMalloc` takes the same arguments with the same contract,
         // which the caller of this fn upholds.

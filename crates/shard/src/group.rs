@@ -400,8 +400,27 @@ impl ShardGroup {
 
     pub fn open(
         plan: &ShardGroupPlan,
+        shard_plans: BTreeMap<u32, ShardLoadPlan>,
+        shards: BTreeMap<u32, Shard>,
+    ) -> Result<Self> {
+        Self::open_with_coordinators(
+            plan,
+            shard_plans,
+            shards,
+            #[cfg(not(target_arch = "wasm32"))]
+            Vec::new(),
+        )
+    }
+
+    /// [`ShardGroup::open`] holding the group's comm coordinators from the
+    /// start: a shard whose open fails aborts them, so a peer waiting in a
+    /// GPU transport's rendezvous for it (a HIP or CUDA IPC handle exchange)
+    /// is answered with the failure instead of waiting on it forever.
+    pub fn open_with_coordinators(
+        plan: &ShardGroupPlan,
         mut shard_plans: BTreeMap<u32, ShardLoadPlan>,
         mut shards: BTreeMap<u32, Shard>,
+        #[cfg(not(target_arch = "wasm32"))] coords: Vec<comm::HostCoordinator>,
     ) -> Result<Self> {
         let spec = ShardGroupSpec::from_plan(plan)?;
         if shards.len() != spec.member_count() {
@@ -428,7 +447,7 @@ impl ShardGroup {
         let events = GroupEvents::new(spec.clone());
         #[cfg(not(target_arch = "wasm32"))]
         let comm_coordinators: Arc<Mutex<Vec<comm::HostCoordinator>>> =
-            Arc::new(Mutex::new(Vec::new()));
+            Arc::new(Mutex::new(coords));
 
         for member in spec.stages.iter().flat_map(|s| &s.members) {
             let shard = shards
@@ -529,10 +548,27 @@ impl ShardGroup {
 
         #[cfg(not(target_arch = "wasm32"))]
         if open_pairs.len() > 1 {
+            // The shard whose open failed first: the others' failures may be
+            // only the abort it sent them, so its error is the one reported.
+            let first_failed: Mutex<Option<u32>> = Mutex::new(None);
             let results: Vec<_> = std::thread::scope(|s| {
                 open_pairs
                     .into_iter()
-                    .map(|(id, sh, lp)| s.spawn(move || (id, sh.open(lp))))
+                    .map(|(id, sh, lp)| {
+                        let coords = Arc::clone(&comm_coordinators);
+                        let first_failed = &first_failed;
+                        s.spawn(move || {
+                            let res = sh.open(lp);
+                            if let Err(err) = &res {
+                                first_failed.lock().unwrap().get_or_insert(id);
+                                let reason = format!("shard {id} open failed: {err}");
+                                for c in coords.lock().unwrap().iter() {
+                                    c.abort(&reason);
+                                }
+                            }
+                            (id, res)
+                        })
+                    })
                     .collect::<Vec<_>>()
                     .into_iter()
                     .map(|h| {
@@ -542,6 +578,15 @@ impl ShardGroup {
                     })
                     .collect()
             });
+            let first_failed = first_failed.into_inner().unwrap();
+            let mut results = results;
+            if let Some(first) = first_failed
+                && let Some(at) = results
+                    .iter()
+                    .position(|(id, r)| *id == first && r.is_err())
+            {
+                results.rotate_left(at);
+            }
             for (id, res) in results {
                 facts.insert(id, res?);
             }

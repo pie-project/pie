@@ -637,14 +637,20 @@ impl Run<'_> {
                 self.put(y, rows, out)
             }
             Elemwise::Binary { x, y, op, z } => {
-                let x_is_w = matches!(
-                    self.trace.values[self.resolve(x)?.0 as usize].def,
-                    Def::Weight(_)
-                );
-                let y_is_w = matches!(
-                    self.trace.values[self.resolve(y)?.0 as usize].def,
-                    Def::Weight(_)
-                );
+                let is_const_row = |id: ValueId| -> Result<bool, String> {
+                    let decl = &self.trace.values[self.resolve(id)?.0 as usize];
+                    Ok(matches!(decl.def, Def::Weight(_))
+                        || matches!(
+                            &decl.ty,
+                            Ty::Tensor { shape, .. }
+                                if matches!(
+                                    shape.as_slice(),
+                                    [Dim::Const(_)] | [Dim::Const(1), Dim::Const(_)]
+                                )
+                        ))
+                };
+                let x_is_w = is_const_row(x)?;
+                let y_is_w = is_const_row(y)?;
                 let (xs, ys) = (self.floats(x)?, self.floats(y)?);
                 let (xr, xw) = if x_is_w {
                     (1, xs.v.len())

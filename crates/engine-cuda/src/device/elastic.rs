@@ -1023,6 +1023,23 @@ impl Range {
         self.committed
     }
 
+    /// The bytes of `[from, from + len)` that lie in no backed unit: what
+    /// backing the span whole still takes. A held span is backed in whole
+    /// map units, so a span starting off a unit's edge backs more than its
+    /// own bytes, and what it backs past them is no longer to back.
+    #[must_use]
+    pub fn unbacked_in(&self, from: u64, len: u64) -> u64 {
+        let unit = self.arena.map_unit;
+        if unit == 0 || len == 0 {
+            return len;
+        }
+        let end = from.saturating_add(len);
+        (from / unit..end.div_ceil(unit))
+            .filter(|&u| usize::try_from(u).is_ok_and(|u| self.arena.unbacked(u)))
+            .map(|u| end.min((u + 1) * unit) - from.max(u * unit))
+            .sum()
+    }
+
     /// The bytes held backed from `from`, apart from the segments.
     #[must_use]
     pub fn held(&self, from: u64) -> u64 {
@@ -1389,6 +1406,25 @@ mod tests {
         a_promise_charges_the_budget_before_it_is_a_mapping();
         a_pledge_outlives_what_the_device_reports_free();
         a_partial_page_is_a_whole_page();
+        a_span_held_off_a_units_edge_backs_the_rest_of_its_units();
+    }
+
+    /// What backing a span still takes counts the units backed, not the
+    /// held span's own bytes: a span held across a unit's edge backs both
+    /// units whole, and the rest of them is not to back again.
+    fn a_span_held_off_a_units_edge_backs_the_rest_of_its_units() {
+        const UNIT: u64 = 32 << 20;
+        let mut range = reserved(16 * UNIT, 4 * UNIT, UNIT);
+        let (base, span) = (3 * UNIT + (13 << 20), 8 * UNIT);
+        assert_eq!(range.unbacked_in(base, span), span, "nothing backed");
+        // A 25 MiB hold from the span's base crosses into the next unit.
+        range.arena.units[3] = Some(0);
+        range.arena.units[4] = Some(0);
+        assert_eq!(
+            range.unbacked_in(base, span),
+            span - (UNIT - (13 << 20)) - UNIT,
+            "both units it touches are backed, each counted where it lies in the span"
+        );
     }
 
     fn a_pledge_outlives_what_the_device_reports_free() {

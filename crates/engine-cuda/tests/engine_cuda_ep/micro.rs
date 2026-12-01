@@ -36,7 +36,11 @@ pub fn ordinals(ranks: u32) -> Vec<i32> {
 /// What a load may take of its device past what this process's context
 /// and modules charge it (`[engine.memory] budget_device`): small and
 /// fixed, so the ranks sharing a device fit beside each other.
-const ROOM: u64 = 1 << 30;
+const ROOM: u64 = if cfg!(feature = "rocm") {
+    4 << 30
+} else {
+    1 << 30
+};
 
 /// What a load may take of its device: [`ROOM`] past the charge the engine
 /// states for this process's context and modules ([`charged`]), so the
@@ -260,7 +264,12 @@ pub fn boot(ordinal: i32) -> engine_cuda::DeviceBoot {
 
 /// The work queues this binary's constructor started CUDA with.
 pub fn work_queues() -> u32 {
-    std::env::var("CUDA_DEVICE_MAX_CONNECTIONS")
+    let var = if cfg!(feature = "rocm") {
+        "GPU_MAX_HW_QUEUES"
+    } else {
+        "CUDA_DEVICE_MAX_CONNECTIONS"
+    };
+    std::env::var(var)
         .ok()
         .and_then(|word| word.trim().parse().ok())
         .unwrap_or(engine_cuda::ep::DEFAULT_WORK_QUEUES)

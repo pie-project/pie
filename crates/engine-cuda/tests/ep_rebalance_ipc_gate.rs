@@ -1,5 +1,6 @@
 //! Hardware Gate (Item 3): 1-GPU 2-process `EP=2` MoE live GPU expert slot
-//! rebalance via `comm::GpuExpertExchanger` (`CudaIpc` P2P send/recv).
+//! rebalance via `comm::GpuExpertExchanger` (`CudaIpc` P2P send/recv; on
+//! ROCm `HipIpc`, the wire's mapping through `hipIpcOpenMemHandle`).
 //!
 //! Spawns a second OS process sharing `cuda:0` so `cudaIpcOpenMemHandle` runs
 //! across two genuine OS processes. On `qwen3-a3b-micro` (2-rank MoE):
@@ -13,7 +14,7 @@
 //! 4. Runs 2-process `EP=2` forward AFTER rebalance (`logits_after`) and
 //!    asserts `rel_rmse(logits_before, logits_after) < 1e-4` and oracle match.
 
-#![cfg(all(feature = "cuda", unix))]
+#![cfg(all(any(feature = "cuda", feature = "rocm"), unix))]
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -40,6 +41,12 @@ const PAGE: u32 = 16;
 const KV_BYTES: u64 = 64 << 20;
 const REBAL_COMM: CommId = CommId(300);
 const WIRE_COMM: CommId = CommId(301);
+
+/// The same-node IPC transport of this build's backend.
+#[cfg(feature = "rocm")]
+const IPC: CommTransportKind = CommTransportKind::HipIpc;
+#[cfg(not(feature = "rocm"))]
+const IPC: CommTransportKind = CommTransportKind::CudaIpc;
 
 fn rel_rmse(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
@@ -135,8 +142,14 @@ fn stage_micro(
         context: CEILING,
         slots: 2,
         kv_budget: Some(engine_cuda::store::KvSize::Bytes(KV_BYTES)),
+        // Each process's share of the one device. ROCm's context, modules
+        // and hipBLASLt workspace charge more of a budget than CUDA's.
         allowance: engine::Allowance {
-            budget: Some(2u64 << 30),
+            budget: Some(if cfg!(feature = "rocm") {
+                6u64 << 30
+            } else {
+                2u64 << 30
+            }),
         },
         context_declared: false,
         ordinal: 0,
@@ -265,7 +278,7 @@ fn run_rank(
     rebal_comm_cfg.channels.push(CommChannelConfig {
         id: REBAL_COMM,
         kind: CommGroupKind::Ep { stage: 0 },
-        transport: CommTransportKind::CudaIpc,
+        transport: IPC,
         world_size: 2,
         local_rank: rank,
         peers: vec![PeerEndpoint {
@@ -280,7 +293,7 @@ fn run_rank(
         listen_addr: None,
     });
     let gpu_comm =
-        Arc::new(GpuComm::open(&rebal_comm_cfg, None, 0).expect("open CudaIpc rebalance comm"));
+        Arc::new(GpuComm::open(&rebal_comm_cfg, None, 0).expect("open the IPC rebalance comm"));
 
     let ep = EpRank::new(wires, rank, &shape.layers).expect("EpRank::new");
     staged.shell.join_ep(ep).expect("join_ep");
@@ -453,7 +466,7 @@ fn single_gpu_two_process_ep2_moe_cuda_ipc_rebalance_logits_gate() {
     let rmse_after_oracle = rel_rmse(&want_logits, &after);
     let rmse_before_after = rel_rmse(&before, &after);
     eprintln!(
-        "2-proc 1-GPU EP=2 MoE (qwen3-a3b-micro) CudaIpc rebalance: \
+        "2-proc 1-GPU EP=2 MoE (qwen3-a3b-micro) {IPC:?} rebalance: \
          before_vs_oracle={rmse_before_oracle:.6}, after_vs_oracle={rmse_after_oracle:.6}, \
          before_vs_after={rmse_before_after:.6}, rebal_host_syncs={host_syncs}"
     );

@@ -14,6 +14,13 @@ use super::rt::{
 };
 
 pub type HipError = c_int;
+
+/// `hipIpcMemHandle_t`: 64 opaque bytes, passed by value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IpcMemHandle {
+    pub reserved: [c_char; 64],
+}
 pub type HiprtcResult = c_int;
 
 pub type Stream = *mut c_void;
@@ -112,6 +119,9 @@ table!(Hip from "libamdhip64.so" {
     ) -> HipError;
     fn hipDeviceSynchronize() -> HipError;
     fn hipDeviceCanAccessPeer(can: *mut c_int, device: c_int, peer: c_int) -> HipError;
+    fn hipIpcGetMemHandle(handle: *mut IpcMemHandle, ptr: *mut c_void) -> HipError;
+    fn hipIpcOpenMemHandle(ptr: *mut *mut c_void, handle: IpcMemHandle, flags: c_uint) -> HipError;
+    fn hipIpcCloseMemHandle(ptr: *mut c_void) -> HipError;
     fn hipDeviceGetP2PAttribute(value: *mut c_int, attr: c_int, src: c_int, dst: c_int) -> HipError;
     fn hipMemset(dst: *mut c_void, value: c_int, bytes: usize) -> HipError;
     fn hipMemsetAsync(dst: *mut c_void, value: c_int, bytes: usize, stream: Stream) -> HipError;

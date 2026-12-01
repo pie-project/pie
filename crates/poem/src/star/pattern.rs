@@ -365,6 +365,12 @@ pub struct DevSnapshot {
     pub max_smem_optin: u32,
     pub ipc_p2p: bool,
     pub max_storage_buffers: u32,
+    /// What a dispatch adds inside a recorded body, in ns (the device
+    /// profile's `[rates] launch_ns`); `None` where unmeasured.
+    pub launch_ns: Option<u32>,
+    /// The rate the last-level caches serve reads at, in GB/s (`[rates]
+    /// cached_gbps`); `None` where unmeasured.
+    pub cached_gbps: Option<f64>,
 }
 
 impl Default for DevSnapshot {
@@ -378,6 +384,8 @@ impl Default for DevSnapshot {
             max_smem_optin: 101376,
             ipc_p2p: false,
             max_storage_buffers: 8,
+            launch_ns: None,
+            cached_gbps: None,
         }
     }
 }
@@ -503,6 +511,14 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
             "max_smem_optin" => Some(heap.alloc(self.0.max_smem_optin as i32)),
             "ipc_p2p" => Some(Star::new_bool(self.0.ipc_p2p)),
             "max_storage_buffers" => Some(heap.alloc(self.0.max_storage_buffers as i32)),
+            "launch_ns" => Some(match self.0.launch_ns {
+                Some(ns) => heap.alloc(i32::try_from(ns).unwrap_or(i32::MAX)),
+                None => Star::new_none(),
+            }),
+            "cached_gbps" => Some(match self.0.cached_gbps {
+                Some(gbps) => heap.alloc(gbps),
+                None => Star::new_none(),
+            }),
             _ => None,
         }
     }
@@ -518,6 +534,8 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
                 | "max_smem_optin"
                 | "ipc_p2p"
                 | "max_storage_buffers"
+                | "launch_ns"
+                | "cached_gbps"
         )
     }
 }
@@ -2006,6 +2024,120 @@ pub fn when_matches(when: &[(String, WhenValue)], call: &CallSnapshot, dev: &Dev
 /// model `load()` time, returning `Ok(Some(plan))` for the first matching
 /// variant that returns a concrete `launch(...)` or `plan(...)`, or `Ok(None)`
 /// if all matching variants decline cleanly.
+/// The manifests `configure(call, dev)` is evaluated against, each evaluated
+/// and frozen once a process (by path and source text) rather than parsed
+/// and run again on every call. The `kernel(...)` registrations a manifest
+/// makes at its top level land in no spec table here, as they never did on
+/// this path.
+static CONFIGURE_MODULES: LazyLock<std::sync::Mutex<HashMap<(String, u64), FrozenModule>>> =
+    LazyLock::new(Default::default);
+
+fn configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenModule> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    spec.manifest_source.hash(&mut hasher);
+    let key = (spec.manifest_path.clone(), hasher.finish());
+    if let Some(frozen) = CONFIGURE_MODULES
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).cloned())
+    {
+        return Ok(frozen);
+    }
+    let ast = AstModule::parse(
+        &spec.manifest_path,
+        spec.manifest_source.clone(),
+        &star_dialect(),
+    )
+    .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
+    let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
+        {
+            let mut eval = Evaluator::new(&module);
+            eval.eval_module(ast, pattern_eval_globals())
+                .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
+        }
+        module
+            .freeze()
+            .map_err(|e| anyhow::anyhow!("{}: {e:?}", spec.manifest_path))
+    });
+    COLLECTED_SPECS.with(|c| *c.borrow_mut() = prev);
+    let frozen = frozen?;
+    if let Ok(mut m) = CONFIGURE_MODULES.lock() {
+        m.insert(key, frozen.clone());
+    }
+    Ok(frozen)
+}
+
+/// [`eval_configure_variants`] as it ran before the frozen-module cache:
+/// the manifest parsed and evaluated afresh, the configure fn invoked by
+/// source. Kept for the test that the cached path answers alike.
+#[cfg(test)]
+fn eval_configure_variants_uncached(
+    spec: &PoemConfigureSpec,
+    call: &CallSnapshot,
+    dev: &DevSnapshot,
+) -> anyhow::Result<Option<ConcreteLaunchPlan>> {
+    let matching: Vec<&ConfigureVariant> = spec
+        .variants
+        .iter()
+        .filter(|v| when_matches(&v.when, call, dev))
+        .collect();
+    if matching.is_empty() {
+        return Ok(None);
+    }
+    let globals = pattern_eval_globals();
+    let ast = AstModule::parse(
+        &spec.manifest_path,
+        spec.manifest_source.clone(),
+        &star_dialect(),
+    )
+    .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
+    let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let result = Module::with_temp_heap(|module| -> anyhow::Result<Option<ConcreteLaunchPlan>> {
+        let mut eval = Evaluator::new(&module);
+        eval.eval_module(ast, globals)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
+        let call_val = eval.heap().alloc(CallInfoValue(call.clone()));
+        let dev_val = eval.heap().alloc(DevInfoValue(dev.clone()));
+        module.set("__pie_call", call_val);
+        module.set("__pie_dev", dev_val);
+        for var in matching {
+            let invoke_ast = AstModule::parse(
+                &spec.manifest_path,
+                format!("{}(__pie_call, __pie_dev)", var.configure_fn),
+                &star_dialect(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let out = eval.eval_module(invoke_ast, globals).map_err(|e| {
+                anyhow::anyhow!(
+                    "{}: `{}()` failed: {e}",
+                    spec.manifest_path,
+                    var.configure_fn
+                )
+            })?;
+            if out.is_none() {
+                continue;
+            }
+            if let Some(lp) = out.downcast_ref::<LaunchPassValue>() {
+                return Ok(Some(ConcreteLaunchPlan {
+                    step_prepare: None,
+                    passes: vec![PassOp::Launch(lp.pass.clone())],
+                    scratch_bytes: lp.scratch_bytes,
+                    zeroed_bytes: lp.zeroed_bytes,
+                }));
+            }
+            if let Some(cp) = out.downcast_ref::<ConcretePlanValue>() {
+                return Ok(Some(cp.0.clone()));
+            }
+            anyhow::bail!("unexpected configure result {}", out.get_type());
+        }
+        Ok(None)
+    });
+    COLLECTED_SPECS.with(|c| *c.borrow_mut() = prev);
+    result
+}
+
 pub fn eval_configure_variants(
     spec: &PoemConfigureSpec,
     call: &CallSnapshot,
@@ -2020,42 +2152,37 @@ pub fn eval_configure_variants(
         return Ok(None);
     }
 
-    let globals = pattern_eval_globals();
-    let ast = AstModule::parse(
-        &spec.manifest_path,
-        spec.manifest_source.clone(),
-        &star_dialect(),
-    )
-    .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
-
+    let frozen = configure_module(spec)?;
     let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let result = Module::with_temp_heap(|module| -> anyhow::Result<Option<ConcreteLaunchPlan>> {
         let mut eval = Evaluator::new(&module);
-        eval.eval_module(ast, globals)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
-
         let call_val = eval.heap().alloc(CallInfoValue(call.clone()));
         let dev_val = eval.heap().alloc(DevInfoValue(dev.clone()));
-        module.set("__pie_call", call_val);
-        module.set("__pie_dev", dev_val);
 
         for var in matching {
-            let invoke_src = format!("{}(__pie_call, __pie_dev)", var.configure_fn);
-            let invoke_ast = AstModule::parse(&spec.manifest_path, invoke_src, &star_dialect())
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "{}: invalid configure fn `{}`: {e}",
-                        spec.manifest_path,
-                        var.configure_fn
-                    )
-                })?;
-            let out = eval.eval_module(invoke_ast, globals).map_err(|e| {
+            // Configure fns are module-private (`_name`), so not `get`.
+            let (configure, _) = frozen.get_any_visibility(&var.configure_fn).map_err(|e| {
                 anyhow::anyhow!(
                     "{}: `{}()` failed: {e}",
                     spec.manifest_path,
                     var.configure_fn
                 )
             })?;
+            // SAFETY: `owned_frozen_value` adds a reference from this
+            // module's frozen heap to the cached manifest's, which keeps the
+            // function alive for as long as this module (and its values) are.
+            #[allow(unsafe_code)]
+            let configure =
+                unsafe { configure.owned_frozen_value(module.frozen_heap()) }.to_value();
+            let out = eval
+                .eval_function(configure, &[call_val, dev_val], &[])
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}: `{}()` failed: {e}",
+                        spec.manifest_path,
+                        var.configure_fn
+                    )
+                })?;
             if out.is_none() {
                 continue;
             }
@@ -2086,6 +2213,94 @@ pub fn eval_configure_variants(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configure_through_the_frozen_cache_answers_as_the_uncached_eval() {
+        let src = include_str!("../../../../kernels/rocm/linear/linear.poem");
+        let before =
+            eval_manifest_source("rocm/linear/linear.poem", src, &[]).expect("eval manifest");
+        let dev = DevSnapshot {
+            target: "rocm".to_owned(),
+            sm_major: 9,
+            sm_minor: 4,
+            sm_count: 304,
+            max_smem: 65536,
+            max_smem_optin: 65536,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+            launch_ns: Some(1536),
+            cached_gbps: None,
+        };
+        let mut compared = 0;
+        for spec in &before {
+            let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+                continue;
+            };
+            for m in [1u32, 2, 3, 4, 5, 8, 16, 32] {
+                let mut call = CallSnapshot {
+                    symbol: spec.symbol.clone(),
+                    bucket_rows: m,
+                    ..Default::default()
+                };
+                for (slot, cols) in [
+                    ("x", 1024u32),
+                    ("y", 1024),
+                    ("weight", 1024),
+                    ("w", 1024),
+                    ("act", 1024),
+                    ("gate_up", 1024),
+                    ("down", 3072),
+                    ("y_out", 1024),
+                    ("out", 1024),
+                    ("z", 4096),
+                ] {
+                    call.dtypes.insert(slot.into(), poem_ir::Dtype::Bf16);
+                    call.cols.insert(slot.into(), cols);
+                }
+                call.attrs
+                    .insert("eps".into(), poem_ir::BoundAttr::F32(1e-6));
+                call.attrs
+                    .insert("intermediate".into(), poem_ir::BoundAttr::U32(3072));
+                let show = |r: anyhow::Result<Option<ConcreteLaunchPlan>>| match r {
+                    Ok(plan) => format!("{plan:?}"),
+                    Err(e) => format!("error: {e}"),
+                };
+                let uncached = show(eval_configure_variants_uncached(cfg, &call, &dev));
+                assert_eq!(
+                    show(eval_configure_variants(cfg, &call, &dev)),
+                    uncached,
+                    "{} m={m}",
+                    spec.symbol
+                );
+                assert_eq!(
+                    show(eval_configure_variants(cfg, &call, &dev)),
+                    uncached,
+                    "{} m={m}",
+                    spec.symbol
+                );
+                compared += 1;
+            }
+            let mut missing = cfg.clone();
+            for v in &mut missing.variants {
+                v.configure_fn = "no_such_configure".to_owned();
+            }
+            let call = CallSnapshot {
+                symbol: spec.symbol.clone(),
+                ..Default::default()
+            };
+            if let Err(e) = eval_configure_variants(&missing, &call, &dev) {
+                assert!(e.to_string().contains("no_such_configure"), "{e}");
+            }
+        }
+        assert!(compared > 0, "linear.poem must hold configure specs");
+        let after =
+            eval_manifest_source("rocm/linear/linear.poem", src, &[]).expect("eval manifest");
+        assert_eq!(
+            format!("{before:?}"),
+            format!("{after:?}"),
+            "the spec table must not move"
+        );
+    }
 
     #[test]
     fn poem_pattern_traces_real_poem_norm_lib_and_captures_consts() {

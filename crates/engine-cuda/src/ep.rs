@@ -416,7 +416,7 @@ const PARTS: usize = 7;
 
 /// One mapping on `device` that `readers` reach, cut into `parts` 256-byte
 /// aligned, the first (the signal block) zeroed.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 fn carve(device: i32, readers: &[i32], parts: &[u64; PARTS]) -> Result<[u64; PARTS]> {
     use crate::device::ctx::check;
     use crate::device::rt;
@@ -437,7 +437,7 @@ fn carve(device: i32, readers: &[i32], parts: &[u64; PARTS]) -> Result<[u64; PAR
     Ok(cut)
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "rocm")))]
 fn carve(_: i32, _: &[i32], _: &[u64; PARTS]) -> Result<[u64; PARTS]> {
     Err(Fault::Runtimeless)
 }
@@ -446,20 +446,20 @@ fn carve(_: i32, _: &[i32], _: &[u64; PARTS]) -> Result<[u64; PARTS]> {
 /// closing peer IPC handles and freeing the local allocation on drop.
 #[derive(Debug)]
 pub struct IpcWireGuard {
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     own_ptr: *mut core::ffi::c_void,
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     peer_ptrs: Vec<*mut core::ffi::c_void>,
 }
 
 // SAFETY: CUDA device pointers and IPC handles may be closed/freed from the
 // thread that owns the guard after binding the device context.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 unsafe impl Send for IpcWireGuard {}
 
 impl Drop for IpcWireGuard {
     fn drop(&mut self) {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         {
             use crate::device::rt;
             for &peer in &self.peer_ptrs {
@@ -483,7 +483,7 @@ impl Drop for IpcWireGuard {
 /// Wires a multi-process expert-parallel group across OS processes (including
 /// multiple OS processes sharing a single GPU) using `cudaIpcGetMemHandle` /
 /// `cudaIpcOpenMemHandle` exchanged once over `bootstrap_cfg`.
-#[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+#[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
 pub fn wire_ipc_bootstrap(
     bootstrap_cfg: &comm::CommChannelConfig,
     auth_token: Option<&str>,

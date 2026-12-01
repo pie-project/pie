@@ -797,7 +797,7 @@ fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
-#[cfg(any(feature = "net", test))]
+#[cfg(feature = "net")]
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -994,7 +994,7 @@ fn cap_loopback_vram(
 /// CUDA ranks share a discrete card, so each keeps the fixed 8 GiB. Metal
 /// ranks share one unified pool, so each takes its share of the capacity the
 /// device states.
-#[cfg(any(feature = "net", test))]
+#[cfg(feature = "net")]
 fn loopback_rank_default_budget(
     platform: poem_ir::Platform,
     local_ranks: u32,
@@ -1011,7 +1011,7 @@ fn loopback_rank_default_budget(
 
 /// The unified memory the GPU states it can hold: the operator's wired
 /// limit if set, else Metal's recommended working set. `None` off Metal.
-#[cfg(any(feature = "net", test))]
+#[cfg(feature = "net")]
 fn unified_device_capacity(platform: poem_ir::Platform) -> Option<u64> {
     if platform != poem_ir::Platform::Metal {
         return None;
@@ -1099,6 +1099,28 @@ fn to_compiler_stage_cut(cut: &crate::config::PpStageCut) -> poem_compiler::proj
         crate::config::PpStageCut::Explicit(c) => {
             poem_compiler::project::StageCut::Explicit(c.clone())
         }
+    }
+}
+
+#[cfg(feature = "net")]
+/// The coordinator address a stage at `endpoint` dials: `addr` (the one
+/// address the coordinator advertises) with its host replaced by this host's
+/// address on the route to that stage, where the address was derived rather
+/// than set (`auto`). Hosts joined by point-to-point links (a Thunderbolt
+/// ring: one subnet a cable) reach the coordinator only at the address on
+/// their own link, so one advertised address cannot serve every stage; the
+/// coordinator binds the unspecified address and each stage is handed the
+/// address it routes to.
+fn stage_view_of(addr: &str, endpoint: &str, auto: bool) -> String {
+    if !auto || endpoint == "local" || is_loopback_endpoint(endpoint) {
+        return addr.to_string();
+    }
+    let Ok(sa) = addr.parse::<std::net::SocketAddr>() else {
+        return addr.to_string();
+    };
+    match derive_outbound_ip_for(endpoint) {
+        Ok(ip) => std::net::SocketAddr::new(ip, sa.port()).to_string(),
+        Err(_) => addr.to_string(),
     }
 }
 
@@ -1364,6 +1386,15 @@ fn same_node_metal_shm(
 }
 
 #[cfg(feature = "net")]
+/// The same-node GPU IPC transport of this build: HIP's under ROCm (whose
+/// `comm` carries no CUDA IPC), CUDA's otherwise. A `cuda` shard is the
+/// `cuda` engine over either runtime, and its peers on one node map one
+/// another's memory through the runtime the build links.
+#[cfg(all(feature = "rocm", not(feature = "cuda")))]
+const GPU_IPC: comm::CommTransportKind = comm::CommTransportKind::HipIpc;
+#[cfg(not(all(feature = "rocm", not(feature = "cuda"))))]
+const GPU_IPC: comm::CommTransportKind = comm::CommTransportKind::CudaIpc;
+
 fn same_node_cuda_ipc(endpoints: &[String], all_loopback: bool, kinds: &[String]) -> bool {
     let distinct_procs = endpoints.iter().filter(|s| *s == "local").count() <= 1;
     all_loopback && distinct_procs && kinds.iter().all(|k| k == "cuda")
@@ -1397,11 +1428,21 @@ fn open_group_engine(
         wave_depth: pp,
         comm: Default::default(),
     };
-    let mut group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
-        .map_err(|e| anyhow!("ShardGroup::open({label}): {e}"))?;
-    if !coords.is_empty() {
-        group.attach_comm_coordinators(coords);
-    }
+    // The coordinators go in before the shards open: one whose load fails
+    // aborts them, answering a peer waiting in its transport's rendezvous.
+    #[cfg(not(target_arch = "wasm32"))]
+    let group =
+        shard::group::ShardGroup::open_with_coordinators(&plan, shard_plans, shards, coords)
+            .map_err(|e| anyhow!("ShardGroup::open({label}): {e}"))?;
+    #[cfg(target_arch = "wasm32")]
+    let group = {
+        let mut group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
+            .map_err(|e| anyhow!("ShardGroup::open({label}): {e}"))?;
+        if !coords.is_empty() {
+            group.attach_comm_coordinators(coords);
+        }
+        group
+    };
     let mut loaded = group
         .loaded()
         .ok_or_else(|| anyhow!("ShardGroup::open({label}) produced no Loaded facts"))?;
@@ -2015,6 +2056,14 @@ pub(crate) fn create_gpu_pp_shard_group(
     let mut edge_coords = Vec::new();
     let mut edge_addrs = Vec::new();
     let mut port_offset = 0u16;
+    // The advertised host was derived (no advertise or bind address set):
+    // each remote stage is handed this host's address on its own route.
+    let per_stage_advertise = !use_p2p
+        && !all_loopback
+        && env_socket_addr("PIE_PP_COMM_ADVERTISE").is_none()
+        && env_nonempty("PIE_COMM_ADVERTISE_HOST").is_none()
+        && env_socket_addr("PIE_PP_COMM_BIND")
+            .is_none_or(|sa| sa.ip().is_unspecified() || sa.ip().is_loopback());
     let (pp_bind, pp_adv) = if use_p2p {
         (None, None)
     } else {
@@ -2136,10 +2185,10 @@ pub(crate) fn create_gpu_pp_shard_group(
                         CommId::DEFAULT_TP,
                         tp_s,
                         auth_token.as_ref(),
-                        "GPU PP stage TP (CudaIpc)",
+                        "GPU PP stage TP (GPU IPC)",
                     )?;
                     port_offset += 1;
-                    (coord, CommTransportKind::CudaIpc, addr)
+                    (coord, GPU_IPC, addr)
                 } else if tp_uses_uds_shm(s_loopback) {
                     #[cfg(unix)]
                     {
@@ -2199,11 +2248,11 @@ pub(crate) fn create_gpu_pp_shard_group(
 
     let pp_transport =
         if !use_p2p && all_tp1 && same_node_cuda_ipc(&flat_endpoints, all_loopback, &flat_kinds) {
-            CommTransportKind::CudaIpc
+            GPU_IPC
         } else {
             CommTransportKind::Tcp
         };
-    let overlay_addr = if !use_p2p && all_tp1 && pp_transport == CommTransportKind::CudaIpc {
+    let overlay_addr = if !use_p2p && all_tp1 && pp_transport == GPU_IPC {
         let (ov_coord, addr) = bind_tcp_coord(
             None,
             None,
@@ -2339,6 +2388,8 @@ pub(crate) fn create_gpu_pp_shard_group(
                     ));
                 }
             } else {
+                let endpoint = &stage_endpoints[s as usize][t as usize];
+                let view = |addr: &str| stage_view_of(addr, endpoint, per_stage_advertise);
                 if let Some((tp_transport, tp_addr)) = &stage_tp_comms[s as usize] {
                     comm_cfg.channels.push(CommChannelConfig {
                         id: CommId::DEFAULT_TP,
@@ -2346,19 +2397,20 @@ pub(crate) fn create_gpu_pp_shard_group(
                         transport: *tp_transport,
                         world_size: tp_s,
                         local_rank: t,
-                        peers: all_other_peers(tp_s, t, tp_addr),
+                        peers: all_other_peers(tp_s, t, &view(tp_addr)),
                         auth: auth.clone(),
                         topology: comm::CommTopology::Star,
                         listen_addr: None,
                     });
                 }
+                let stage_edge_addrs: Vec<String> = edge_addrs.iter().map(|a| view(a)).collect();
                 push_pp_edge_channels(
                     &mut comm_cfg.channels,
                     s,
                     pp,
                     t,
                     &tp_per_stage,
-                    &edge_addrs,
+                    &stage_edge_addrs,
                     pp_transport,
                     &auth,
                 );
@@ -2367,8 +2419,8 @@ pub(crate) fn create_gpu_pp_shard_group(
                         &mut comm_cfg.channels,
                         pp,
                         s,
-                        all_other_peers(pp, s, ov_addr),
-                        CommTransportKind::CudaIpc,
+                        all_other_peers(pp, s, &view(ov_addr)),
+                        GPU_IPC,
                         &auth,
                     );
                 }
@@ -2586,7 +2638,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     let effective_tp_transport = if use_p2p {
         CommTransportKind::Tcp
     } else if same_node_cuda_ipc(tp_shards, all_loopback, &rank_kinds) {
-        CommTransportKind::CudaIpc
+        GPU_IPC
     } else if same_node_metal_shm(tp_shards, tp_transport, &rank_kinds) {
         CommTransportKind::MetalShm
     } else {
@@ -2595,7 +2647,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     // A GPU collective takes the TP channel; host overlay feedback rides its
     // own channel: CUDA IPC's in its slab, Metal's over the host bridge.
     let overlay_transport = match effective_tp_transport {
-        CommTransportKind::CudaIpc => Some(CommTransportKind::CudaIpc),
+        GPU_IPC => Some(GPU_IPC),
         CommTransportKind::MetalShm => Some(CommTransportKind::Tcp),
         _ => None,
     };
@@ -2986,6 +3038,7 @@ mod topology_tests {
     /// Metal loopback ranks with no stated budget split the device's unified
     /// capacity; CUDA ranks keep the 8 GiB share of a discrete card. An 8B
     /// Metal rank's 8.9 GB of weights fits the share on a 48 GiB device.
+    #[cfg(feature = "net")]
     #[test]
     fn metal_loopback_ranks_split_the_unified_capacity_cuda_keeps_8_gib() {
         use poem_ir::Platform::{Cuda, Metal};
@@ -3024,6 +3077,7 @@ mod topology_tests {
         assert_eq!(unstated.device.budget, Some(24 * gib));
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn cap_loopback_vram_partitions_shared_gpu_kv_without_starving_siblings() {
         let mut unbudgeted = engine::Residency::default();

@@ -197,6 +197,10 @@ impl Cut {
 
 const SLACK: u64 = 8 << 20;
 
+/// What a load may leave unread of an artifact and still read it through
+/// one whole window (its header, padding, a plane no trace binds).
+const WHOLE_SLACK: u64 = 1 << 30;
+
 #[must_use]
 pub fn ceiling(device: u64) -> u64 {
     crate::diag::on()
@@ -229,7 +233,14 @@ pub fn cut(
     }
     let span = map.span();
     let len = map.len();
-    if span <= ceiling && apart.is_empty() {
+    // The whole mapping is one window only where this load reads (nearly)
+    // all of it. A pipeline stage binds its own layers' planes, a fraction
+    // of the artifact: a whole-file window would make the device hold every
+    // stage's weights resident (the IOGPU mapping thread wiring tens of GiB
+    // of file pages mid-serve), so it is cut around its planes instead.
+    let bound_bytes: u64 = bound.iter().map(|&(_, _, length)| length).sum();
+    let reads_whole = bound_bytes.saturating_add(WHOLE_SLACK) >= len;
+    if span <= ceiling && apart.is_empty() && reads_whole {
         // A mapping that fits whole is read ahead as a cut one is.
         if crate::diag::on().prefault {
             let mut planes: Vec<(&str, u64, u64)> = bound.to_vec();
