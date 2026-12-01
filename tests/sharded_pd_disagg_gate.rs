@@ -328,6 +328,7 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
                 &w("conv_w", WIDTH, u64::from(CONV_W)),
                 inputs.state("conv_state"),
                 CONV_W,
+                None,
             );
             let logits = ops::linear::lm_head(&ops::elemwise::residual_add(&x, &c_out), &table);
             poem::output("logits", &logits, None);

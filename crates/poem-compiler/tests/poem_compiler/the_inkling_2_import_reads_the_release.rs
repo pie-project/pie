@@ -149,7 +149,11 @@ impl CheckpointTypes for Types<'_> {
     }
 }
 
-fn type_checks(deployment: &str, contract: &ModelContract, src: &ztensor::Source) {
+fn type_checks(
+    deployment: &str,
+    contract: &ModelContract,
+    src: &ztensor::Source,
+) -> checkpoint::plan::LoadPlan {
     let types = Types(src);
     let mut resolver = Resolver::new(&types, Partition::WHOLE);
     for tensor in &contract.tensors {
@@ -167,19 +171,52 @@ fn type_checks(deployment: &str, contract: &ModelContract, src: &ztensor::Source
     let plan = checkpoint::plan::compile(&metadata, contract, StorageTarget::default())
         .unwrap_or_else(|why| panic!("{deployment}: the contract does not lower to a load plan: {why}"));
     assert!(!plan.instrs.is_empty());
+    plan
+}
+
+/// The release's bytes: (its routed experts', the rest's).
+fn source_bytes(tensors: &[Named]) -> (u64, u64) {
+    let mut experts = 0;
+    let mut rest = 0;
+    for (name, shape, leaf) in tensors {
+        let bytes = shape.iter().product::<u64>() * bytes_of(*leaf);
+        if name.contains(".mlp.experts.") {
+            experts += bytes;
+        } else {
+            rest += bytes;
+        }
+    }
+    (experts, rest)
 }
 
 #[test]
 fn the_inkling_2_import_reads_the_release() {
     let dir = scratch();
-    let src = synthetic(&dir, &release());
+    let tensors = release();
+    let src = synthetic(&dir, &tensors);
+    let (expert_source, rest_source) = source_bytes(&tensors);
     for deployment in [FULL, MINI, MINI_WHOLE] {
         let row = poem_compiler::catalog::deployment(deployment)
             .unwrap_or_else(|| panic!("the catalog ships `{deployment}`"));
         let contract = row
             .contract(&src, Platform::Metal)
             .unwrap_or_else(|why| panic!("`{deployment}` does not read the release: {why}"));
-        type_checks(deployment, &contract, &src);
+        let plan = type_checks(deployment, &contract, &src);
+        if deployment == FULL {
+            // What an import lands (and a dry run states): every expert
+            // widened to bf16, not the NVFP4 and MXFP8 bytes it reads.
+            let experts = LAYERS * EXPERTS * (2 * INTER * HIDDEN + HIDDEN * INTER) * 2;
+            let published = plan.published_bytes();
+            assert!(
+                published >= experts && published <= experts + 2 * rest_source,
+                "{deployment} publishes {published} bytes: its widened experts ({experts}) \
+                 and at most twice the rest of the release ({rest_source})"
+            );
+            assert!(
+                published > 2 * expert_source,
+                "the widened experts outweigh their stored codes ({expert_source}) by far"
+            );
+        }
         let widened_mx = contract.tensors.iter().any(|t| t.name.ends_with(".exps_f32"));
         assert_eq!(
             widened_mx,

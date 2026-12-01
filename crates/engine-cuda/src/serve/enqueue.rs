@@ -849,30 +849,38 @@ impl FireCtx<'_> {
         let runs = p.windows.max_runs();
         let facts = self.facts;
         let inputs = &*self.inputs;
-        let schedules: Vec<Option<ScheduleSeat>> = (0..runs)
+        let plan_values = facts.plans.len();
+        let schedules: Vec<(usize, ScheduleSeat)> = (0..runs)
             .flat_map(|run| {
-                facts.plans.iter().enumerate().map(move |(at, seat)| {
-                    let seat = (*seat)?;
-                    Some(ScheduleSeat {
-                        shape: Shape {
-                            num_requests: lane_count,
-                            lane_offset: 0,
-                            num_q_heads: seat.reading.q_heads,
-                            num_kv_heads: seat.reading.kv_heads,
-                            head_dim: seat.reading.head_dim,
-                            page_size: paging.page_size,
-                            hnd_layout: false,
-                        },
-                        window: seat.reading.window,
-                        workspace: inputs.grant(at as u32, run).unwrap_or_else(|| {
-                            panic!(
-                                "plan value {at} carries a reading but no grant for \
+                facts
+                    .plans
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(at, seat)| {
+                        let seat = (*seat)?;
+                        Some((
+                            run as usize * plan_values + at,
+                            ScheduleSeat {
+                                shape: Shape {
+                                    num_requests: lane_count,
+                                    lane_offset: 0,
+                                    num_q_heads: seat.reading.q_heads,
+                                    num_kv_heads: seat.reading.kv_heads,
+                                    head_dim: seat.reading.head_dim,
+                                    page_size: paging.page_size,
+                                    hnd_layout: false,
+                                },
+                                window: seat.reading.window,
+                                workspace: inputs.grant(at as u32, run).unwrap_or_else(|| {
+                                    panic!(
+                                        "plan value {at} carries a reading but no grant for \
                                  run {run}; `Inputs::reserve` carves one per probed \
                                  plan per run the artifact can split into"
-                            )
-                        }),
+                                    )
+                                }),
+                            },
+                        ))
                     })
-                })
             })
             .collect();
 
@@ -907,7 +915,7 @@ impl FireCtx<'_> {
             geometry,
             window_tables: self.pools.window_tables(),
             schedules,
-            plan_values: facts.plans.len(),
+            plan_values,
             tables: FireTables {
                 mask_indptr: handles.mask_indptr,
                 mask_origin: handles.mask_origin,
