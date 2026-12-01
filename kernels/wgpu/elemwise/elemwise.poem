@@ -10,7 +10,8 @@ def _wgpu_ok(dev, bufs, smem):
 def _wgpu_rmsnorm_bf16(call, dev):
     w = call.cols("x")
     axis_kind = call.attr("axis", "row")
-    gd = call.attr("group_dim")
+    # `per_head` and `grouped` norm each `head_dim`-wide run of the row.
+    gd = call.attr("head_dim", call.attr("group_dim"))
     axis_size = w if (axis_kind == "row" or gd == None) else gd
     if axis_size <= 0 or w % axis_size != 0 or axis_size % 2 != 0:
         return None

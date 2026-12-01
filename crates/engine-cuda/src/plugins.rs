@@ -3782,7 +3782,7 @@ mod rocm_attn_manifest_tests {
 
         // 3. When `hipcc` is installed (e.g. on ROCm hosts), compile every collected
         //    instantiation for `gfx942` with `-Rpass-analysis=kernel-resource-usage` and
-        //    assert `ScratchSize: 0` across every kernel.
+        //    assert `ScratchSize [bytes/lane]: 0` across every kernel.
         let Ok(ver) = Command::new("hipcc").arg("--version").output() else {
             return;
         };
@@ -3822,6 +3822,10 @@ mod rocm_attn_manifest_tests {
                 "--offload-arch=gfx942",
                 "-O3",
                 "-Rpass-analysis=kernel-resource-usage",
+                // The runtime JIT supplies the HIP runtime header
+                // (prim/device.hip); an offline probe must include it.
+                "-include",
+                "hip/hip_runtime.h",
             ])
             .arg("-I")
             .arg(&rocm_inc)
@@ -3840,7 +3844,12 @@ mod rocm_attn_manifest_tests {
         let mut saw_scratch_report = false;
         let mut spills: Vec<String> = Vec::new();
         for line in stderr.lines() {
-            if let Some(rest) = line.split("ScratchSize:").nth(1) {
+            // hipcc prints "ScratchSize [bytes/lane]: 0".
+            if let Some(rest) = line
+                .split_once("ScratchSize")
+                .and_then(|(_, tail)| tail.split_once(':'))
+                .map(|(_, rest)| rest)
+            {
                 saw_scratch_report = true;
                 let bytes: u64 = rest
                     .split_whitespace()
