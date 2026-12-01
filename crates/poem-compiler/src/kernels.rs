@@ -2210,7 +2210,7 @@ mod tests {
                 if next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
                     continue;
                 }
-                if clean[after..].trim_start().chars().next() != Some('(') {
+                if !clean[after..].trim_start().starts_with('(') {
                     continue;
                 }
                 // Confirm `__global__` and `void` precede this `<entry>(` within the signature header

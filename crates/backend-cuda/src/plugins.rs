@@ -6114,7 +6114,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "x", Dtype::Bf16, 16, 32768);
         set_slot(&mut c, "y", Dtype::I32, 16, 4);
         c.attrs.insert("column".into(), BoundAttr::U32(0));
-        eval_and_verify(&specs, &dev, "sampling.argmax", &c, true);
+        eval_and_verify(specs, &dev, "sampling.argmax", &c, true);
 
         // sampling.top_k
         let mut c = CallSnapshot {
@@ -6126,7 +6126,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "values", Dtype::F32, 16, 8);
         set_slot(&mut c, "indices", Dtype::I32, 16, 8);
         c.attrs.insert("k".into(), BoundAttr::U32(8));
-        eval_and_verify(&specs, &dev, "sampling.top_k", &c, true);
+        eval_and_verify(specs, &dev, "sampling.top_k", &c, true);
 
         // sampling.selector_walk
         let mut c = CallSnapshot {
@@ -6143,7 +6143,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "picks", Dtype::I32, 16, 1);
         c.attrs.insert("first".into(), BoundAttr::U32(1));
         c.attrs.insert("lanes".into(), BoundAttr::U32(4));
-        eval_and_verify(&specs, &dev, "sampling.selector_walk", &c, true);
+        eval_and_verify(specs, &dev, "sampling.selector_walk", &c, true);
 
         // elemwise.unary
         let mut c = CallSnapshot {
@@ -6155,7 +6155,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "y", Dtype::Bf16, 16, 1024);
         c.attrs.insert("op".into(), BoundAttr::Str("silu".into()));
         c.attrs.insert("fan".into(), BoundAttr::U32(1));
-        eval_and_verify(&specs, &dev, "elemwise.unary", &c, true);
+        eval_and_verify(specs, &dev, "elemwise.unary", &c, true);
 
         // elemwise.binary
         let mut c = CallSnapshot {
@@ -6167,7 +6167,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "y", Dtype::Bf16, 16, 1024);
         set_slot(&mut c, "z", Dtype::Bf16, 16, 1024);
         c.attrs.insert("op".into(), BoundAttr::Str("add".into()));
-        eval_and_verify(&specs, &dev, "elemwise.binary", &c, true);
+        eval_and_verify(specs, &dev, "elemwise.binary", &c, true);
 
         // elemwise.cast (bf16->bf16, f32->bf16, bf16->f32)
         for (src_dt, dst_dt) in [
@@ -6183,7 +6183,7 @@ mod rocm_primitive_manifest_tests {
             set_slot(&mut c, "x", src_dt, 16, 128);
             set_slot(&mut c, "y", dst_dt, 16, 128);
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-            eval_and_verify(&specs, &dev, "elemwise.cast", &c, true);
+            eval_and_verify(specs, &dev, "elemwise.cast", &c, true);
         }
 
         // elemwise.rope across all modes
@@ -6225,7 +6225,7 @@ mod rocm_primitive_manifest_tests {
             c.attrs
                 .insert("attention_factor".into(), BoundAttr::F32(1.0));
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-            eval_and_verify(&specs, &dev, "elemwise.rope", &c, true);
+            eval_and_verify(specs, &dev, "elemwise.rope", &c, true);
         }
 
         // elemwise.rope_axes
@@ -6248,7 +6248,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("form".into(), BoundAttr::U32(0));
         c.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
         c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
-        eval_and_verify(&specs, &dev, "elemwise.rope_axes", &c, true);
+        eval_and_verify(specs, &dev, "elemwise.rope_axes", &c, true);
 
         // elemwise.relative_bucket_bias
         let mut c = CallSnapshot {
@@ -6264,7 +6264,7 @@ mod rocm_primitive_manifest_tests {
             .insert("bidirectional".into(), BoundAttr::Bool(true));
         c.attrs
             .insert("log_ratio".into(), BoundAttr::F32(2.7725887));
-        eval_and_verify(&specs, &dev, "elemwise.relative_bucket_bias", &c, true);
+        eval_and_verify(specs, &dev, "elemwise.relative_bucket_bias", &c, true);
     }
 
     #[test]
@@ -6286,7 +6286,7 @@ mod rocm_primitive_manifest_tests {
             c.attrs.insert("left_dim".into(), BoundAttr::U32(l_w));
             c.attrs.insert("right_dim".into(), BoundAttr::U32(r_w));
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-            eval_and_verify(&specs, &dev, "gather.split_heads", &c, true);
+            eval_and_verify(specs, &dev, "gather.split_heads", &c, true);
         }
 
         // gather.split_cols
@@ -6300,7 +6300,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "o1", Dtype::Bf16, 16, 128);
         set_slot(&mut c, "o2", Dtype::Bf16, 16, 128);
         c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-        eval_and_verify(&specs, &dev, "gather.split_cols", &c, true);
+        eval_and_verify(specs, &dev, "gather.split_cols", &c, true);
 
         // gather.split_qkv_padded
         let mut c = CallSnapshot {
@@ -6318,7 +6318,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("v_width".into(), BoundAttr::U32(64));
         c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
         c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-        eval_and_verify(&specs, &dev, "gather.split_qkv_padded", &c, true);
+        eval_and_verify(specs, &dev, "gather.split_qkv_padded", &c, true);
 
         // gather.concat_cols
         let mut c = CallSnapshot {
@@ -6332,7 +6332,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("repeat".into(), BoundAttr::U32(0));
         c.attrs.insert("base_byte_off".into(), BoundAttr::U32(0));
         c.attrs.insert("align_mask".into(), BoundAttr::U32(3));
-        eval_and_verify(&specs, &dev, "gather.concat_cols", &c, true);
+        eval_and_verify(specs, &dev, "gather.concat_cols", &c, true);
 
         // gather.rows / slice / transpose / scatter_live_rows / pack / unpack
         let mut c = CallSnapshot {
@@ -6346,7 +6346,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("wide_x".into(), BoundAttr::Bool(false));
         c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
         c.attrs.insert("aligned4".into(), BoundAttr::Bool(true));
-        eval_and_verify(&specs, &dev, "gather.rows", &c, true);
+        eval_and_verify(specs, &dev, "gather.rows", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.slice".into(),
@@ -6357,7 +6357,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
         c.attrs.insert("offset".into(), BoundAttr::U32(0));
         c.attrs.insert("width".into(), BoundAttr::U32(64));
-        eval_and_verify(&specs, &dev, "gather.slice", &c, true);
+        eval_and_verify(specs, &dev, "gather.slice", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.transpose".into(),
@@ -6378,7 +6378,7 @@ mod rocm_primitive_manifest_tests {
         ] {
             c.attrs.insert(k.into(), BoundAttr::I32(v));
         }
-        eval_and_verify(&specs, &dev, "gather.transpose", &c, true);
+        eval_and_verify(specs, &dev, "gather.transpose", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.scatter_live_rows".into(),
@@ -6388,7 +6388,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "src", Dtype::Bf16, 16, 128);
         set_slot(&mut c, "routes", Dtype::I32, 16, 1);
         set_slot(&mut c, "y", Dtype::Bf16, 32, 128);
-        eval_and_verify(&specs, &dev, "gather.scatter_live_rows", &c, true);
+        eval_and_verify(specs, &dev, "gather.scatter_live_rows", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.pack_rows".into(),
@@ -6400,7 +6400,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
         c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
         c.attrs.insert("aligned4".into(), BoundAttr::Bool(true));
-        eval_and_verify(&specs, &dev, "gather.pack_rows", &c, true);
+        eval_and_verify(specs, &dev, "gather.pack_rows", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.unpack_rows".into(),
@@ -6412,7 +6412,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "y", Dtype::Bf16, 32, 128);
         c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
         c.attrs.insert("aligned4".into(), BoundAttr::Bool(true));
-        eval_and_verify(&specs, &dev, "gather.unpack_rows", &c, true);
+        eval_and_verify(specs, &dev, "gather.unpack_rows", &c, true);
 
         // gather.group_rows / group_first / pool_rows / merge_rows / pixels / grid_taps / embed / ngram_ids
         let mut c = CallSnapshot {
@@ -6424,7 +6424,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "groups", Dtype::I32, 4, 1);
         set_slot(&mut c, "lanes", Dtype::I32, 16, 1);
         set_slot(&mut c, "y", Dtype::F32, 16, 1);
-        eval_and_verify(&specs, &dev, "gather.group_rows", &c, true);
+        eval_and_verify(specs, &dev, "gather.group_rows", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.group_first".into(),
@@ -6436,7 +6436,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "groups", Dtype::I32, 4, 1);
         set_slot(&mut c, "lanes", Dtype::I32, 16, 1);
         set_slot(&mut c, "y", Dtype::F32, 16, 4);
-        eval_and_verify(&specs, &dev, "gather.group_first", &c, true);
+        eval_and_verify(specs, &dev, "gather.group_first", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.pool_rows".into(),
@@ -6446,7 +6446,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
         set_slot(&mut c, "y", Dtype::Bf16, 4, 128);
         c.attrs.insert("side".into(), BoundAttr::U32(2));
-        eval_and_verify(&specs, &dev, "gather.pool_rows", &c, true);
+        eval_and_verify(specs, &dev, "gather.pool_rows", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.merge_rows".into(),
@@ -6456,7 +6456,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
         set_slot(&mut c, "y", Dtype::Bf16, 4, 512);
         c.attrs.insert("side".into(), BoundAttr::U32(2));
-        eval_and_verify(&specs, &dev, "gather.merge_rows", &c, true);
+        eval_and_verify(specs, &dev, "gather.merge_rows", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.pixels".into(),
@@ -6474,7 +6474,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("std0".into(), BoundAttr::F32(0.5));
         c.attrs.insert("std1".into(), BoundAttr::F32(0.5));
         c.attrs.insert("std2".into(), BoundAttr::F32(0.5));
-        eval_and_verify(&specs, &dev, "gather.pixels", &c, true);
+        eval_and_verify(specs, &dev, "gather.pixels", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.grid_taps".into(),
@@ -6488,7 +6488,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "weights", Dtype::F32, 16, 4);
         c.attrs.insert("bilinear".into(), BoundAttr::Bool(true));
         c.attrs.insert("side".into(), BoundAttr::U32(16));
-        eval_and_verify(&specs, &dev, "gather.grid_taps", &c, true);
+        eval_and_verify(specs, &dev, "gather.grid_taps", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.embed".into(),
@@ -6508,7 +6508,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("code_bits".into(), BoundAttr::U32(0));
         c.attrs.insert("codes_lo".into(), BoundAttr::U32(0));
         c.attrs.insert("codes_hi".into(), BoundAttr::U32(0));
-        eval_and_verify(&specs, &dev, "gather.embed", &c, true);
+        eval_and_verify(specs, &dev, "gather.embed", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "gather.ngram_ids".into(),
@@ -6526,7 +6526,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("eos".into(), BoundAttr::U32(0));
         c.attrs.insert("atoms".into(), BoundAttr::U32(1));
         c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
-        eval_and_verify(&specs, &dev, "gather.ngram_ids", &c, true);
+        eval_and_verify(specs, &dev, "gather.ngram_ids", &c, true);
 
         // conv.upsample
         let mut c = CallSnapshot {
@@ -6542,7 +6542,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("fh".into(), BoundAttr::U32(2));
         c.attrs.insert("fw".into(), BoundAttr::U32(2));
         c.attrs.insert("keep_first".into(), BoundAttr::Bool(false));
-        eval_and_verify(&specs, &dev, "conv.upsample", &c, true);
+        eval_and_verify(specs, &dev, "conv.upsample", &c, true);
 
         // conv.pixel_shuffle / unpatchify
         for sym in ["conv.pixel_shuffle", "conv.unpatchify"] {
@@ -6559,7 +6559,7 @@ mod rocm_primitive_manifest_tests {
             c.attrs.insert("r2".into(), BoundAttr::U32(2));
             c.attrs.insert("r3".into(), BoundAttr::U32(2));
             c.attrs.insert("trim_t".into(), BoundAttr::U32(0));
-            eval_and_verify(&specs, &dev, sym, &c, true);
+            eval_and_verify(specs, &dev, sym, &c, true);
         }
 
         // conv.pixel_unshuffle / patchify
@@ -6576,7 +6576,7 @@ mod rocm_primitive_manifest_tests {
             c.attrs.insert("r1".into(), BoundAttr::U32(2));
             c.attrs.insert("r2".into(), BoundAttr::U32(2));
             c.attrs.insert("r3".into(), BoundAttr::U32(2));
-            eval_and_verify(&specs, &dev, sym, &c, true);
+            eval_and_verify(specs, &dev, sym, &c, true);
         }
 
         // conv.avg_down
@@ -6593,7 +6593,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("r2".into(), BoundAttr::U32(2));
         c.attrs.insert("r3".into(), BoundAttr::U32(2));
         c.attrs.insert("group".into(), BoundAttr::U32(4));
-        eval_and_verify(&specs, &dev, "conv.avg_down", &c, true);
+        eval_and_verify(specs, &dev, "conv.avg_down", &c, true);
 
         // conv.cache_store
         let mut c = CallSnapshot {
@@ -6612,7 +6612,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("clip_lanes_lo".into(), BoundAttr::U32(0));
         c.attrs.insert("clip_lanes_hi".into(), BoundAttr::U32(0));
         c.attrs.insert("lane_base".into(), BoundAttr::U32(0));
-        eval_and_verify(&specs, &dev, "conv.cache_store", &c, true);
+        eval_and_verify(specs, &dev, "conv.cache_store", &c, true);
 
         // conv.conv3d
         let mut c = CallSnapshot {
@@ -6642,7 +6642,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("dw".into(), BoundAttr::U32(1));
         c.attrs.insert("depthwise".into(), BoundAttr::Bool(false));
         c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-        eval_and_verify(&specs, &dev, "conv.conv3d", &c, true);
+        eval_and_verify(specs, &dev, "conv.conv3d", &c, true);
 
         // conv.grid & conv.cells
         let mut c = CallSnapshot {
@@ -6670,7 +6670,7 @@ mod rocm_primitive_manifest_tests {
         ] {
             c.attrs.insert(k.into(), BoundAttr::U32(v));
         }
-        eval_and_verify(&specs, &dev, "conv.grid", &c, true);
+        eval_and_verify(specs, &dev, "conv.grid", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "conv.cells".into(),
@@ -6681,7 +6681,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "positions", Dtype::I32, 16, 1);
         set_slot(&mut c, "y", Dtype::F32, 16, 6);
         c.attrs.insert("axis".into(), BoundAttr::U32(0));
-        eval_and_verify(&specs, &dev, "conv.cells", &c, true);
+        eval_and_verify(specs, &dev, "conv.cells", &c, true);
     }
 
     #[test]
@@ -6705,7 +6705,7 @@ mod rocm_primitive_manifest_tests {
             set_slot(&mut c, "w", w_dt, 128, 256);
             set_slot(&mut c, "y", y_dt, 16, 128);
             c.attrs.insert("logits".into(), BoundAttr::Bool(logits));
-            let plan = eval_and_verify(&specs, &dev, "linear.matmul", &c, true);
+            let plan = eval_and_verify(specs, &dev, "linear.matmul", &c, true);
             assert_eq!(
                 matches!(plan.passes[0], PassOp::BlasGemm(_)),
                 expect_blas,
@@ -6725,7 +6725,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("heads".into(), BoundAttr::U32(8));
         c.attrs.insert("d_rel".into(), BoundAttr::U32(32));
         c.attrs.insert("extent".into(), BoundAttr::U32(64));
-        eval_and_verify(&specs, &dev, "linear.rel_bias", &c, true);
+        eval_and_verify(specs, &dev, "linear.rel_bias", &c, true);
 
         // linear.group_routes
         let mut c = CallSnapshot {
@@ -6735,7 +6735,7 @@ mod rocm_primitive_manifest_tests {
         };
         set_slot(&mut c, "routes", Dtype::I32, 16, 4);
         c.attrs.insert("groups".into(), BoundAttr::U32(4));
-        eval_and_verify(&specs, &dev, "linear.group_routes", &c, true);
+        eval_and_verify(specs, &dev, "linear.group_routes", &c, true);
 
         // linear.moe_route
         let mut c = CallSnapshot {
@@ -6750,7 +6750,7 @@ mod rocm_primitive_manifest_tests {
             .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
         c.attrs.insert("experts".into(), BoundAttr::U32(64));
         c.attrs.insert("top_k".into(), BoundAttr::U32(4));
-        eval_and_verify(&specs, &dev, "linear.moe_route", &c, true);
+        eval_and_verify(specs, &dev, "linear.moe_route", &c, true);
 
         // linear.moe_combine (weighted_sum & sum_add)
         for sum_add in [false, true] {
@@ -6767,7 +6767,7 @@ mod rocm_primitive_manifest_tests {
             }
             set_slot(&mut c, "y", Dtype::Bf16, 16, 256);
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-            eval_and_verify(&specs, &dev, "linear.moe_combine", &c, true);
+            eval_and_verify(specs, &dev, "linear.moe_combine", &c, true);
         }
 
         // ssm.dyn_conv
@@ -6784,7 +6784,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("taps".into(), BoundAttr::U32(4));
         c.attrs.insert("group".into(), BoundAttr::U32(8));
         c.attrs.insert("lanes".into(), BoundAttr::U32(2));
-        eval_and_verify(&specs, &dev, "ssm.dyn_conv", &c, true);
+        eval_and_verify(specs, &dev, "ssm.dyn_conv", &c, true);
 
         // ssm.causal_conv1d (decode + chunked)
         for chunked in [false, true] {
@@ -6807,7 +6807,7 @@ mod rocm_primitive_manifest_tests {
             c.attrs.insert("atoms".into(), BoundAttr::U32(128));
             c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
             c.attrs.insert("vec8_ok".into(), BoundAttr::Bool(true));
-            eval_and_verify(&specs, &dev, "ssm.causal_conv1d", &c, true);
+            eval_and_verify(specs, &dev, "ssm.causal_conv1d", &c, true);
         }
 
         // ssm.gated_delta (decode + chunked)
@@ -6833,7 +6833,7 @@ mod rocm_primitive_manifest_tests {
             c.attrs.insert("fused_decay".into(), BoundAttr::Bool(false));
             c.attrs.insert("fused_ok".into(), BoundAttr::Bool(true));
             c.attrs.insert("fla_aligned".into(), BoundAttr::Bool(true));
-            eval_and_verify(&specs, &dev, "ssm.gated_delta", &c, !chunked);
+            eval_and_verify(specs, &dev, "ssm.gated_delta", &c, !chunked);
         }
 
         // ssm.kda (decode + chunked)
@@ -6858,7 +6858,7 @@ mod rocm_primitive_manifest_tests {
             c.attrs
                 .insert("lanes".into(), BoundAttr::U32(if chunked { 2 } else { 0 }));
             c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
-            eval_and_verify(&specs, &dev, "ssm.kda", &c, !chunked);
+            eval_and_verify(specs, &dev, "ssm.kda", &c, !chunked);
         }
 
         // ssm.mamba2 (decode + chunked)
@@ -6885,7 +6885,7 @@ mod rocm_primitive_manifest_tests {
             c.attrs
                 .insert("lanes".into(), BoundAttr::U32(if chunked { 2 } else { 0 }));
             c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
-            eval_and_verify(&specs, &dev, "ssm.mamba2", &c, true);
+            eval_and_verify(specs, &dev, "ssm.mamba2", &c, true);
         }
 
         // attn.kv_append
@@ -6913,7 +6913,7 @@ mod rocm_primitive_manifest_tests {
             .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 1024));
         c.attrs
             .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 1024));
-        eval_and_verify(&specs, &dev, "attn.kv_append", &c, true);
+        eval_and_verify(specs, &dev, "attn.kv_append", &c, true);
 
         // attn.dense
         let mut c = CallSnapshot {
@@ -6931,7 +6931,7 @@ mod rocm_primitive_manifest_tests {
             .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
         c.attrs.insert("q_rows".into(), BoundAttr::U32(16));
         c.attrs.insert("num_segments".into(), BoundAttr::U32(2));
-        eval_and_verify(&specs, &dev, "attn.dense", &c, true);
+        eval_and_verify(specs, &dev, "attn.dense", &c, true);
 
         // attn.voxel
         let mut c = CallSnapshot {
@@ -6949,7 +6949,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("q_rows".into(), BoundAttr::U32(16));
         c.attrs.insert("lanes".into(), BoundAttr::U32(2));
         c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-        eval_and_verify(&specs, &dev, "attn.voxel", &c, true);
+        eval_and_verify(specs, &dev, "attn.voxel", &c, true);
 
         // attn.replay_floor & attn.kv_ends
         let mut c = CallSnapshot {
@@ -6963,7 +6963,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("lanes".into(), BoundAttr::U32(4));
         c.attrs.insert("atoms".into(), BoundAttr::U32(1));
         c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
-        eval_and_verify(&specs, &dev, "attn.replay_floor", &c, true);
+        eval_and_verify(specs, &dev, "attn.replay_floor", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "attn.kv_ends".into(),
@@ -6974,7 +6974,7 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "ends", Dtype::I32, 16, 1);
         c.attrs.insert("rows".into(), BoundAttr::U32(16));
         c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        eval_and_verify(&specs, &dev, "attn.kv_ends", &c, true);
+        eval_and_verify(specs, &dev, "attn.kv_ends", &c, true);
 
         // attn.mla_kv_append (with and without k_pe) & attn.index_block_mean
         let mut c = CallSnapshot {
@@ -6996,7 +6996,7 @@ mod rocm_primitive_manifest_tests {
             .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
         c.attrs
             .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
-        eval_and_verify(&specs, &dev, "attn.mla_kv_append", &c, true);
+        eval_and_verify(specs, &dev, "attn.mla_kv_append", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "attn.mla_kv_append".into(),
@@ -7015,7 +7015,7 @@ mod rocm_primitive_manifest_tests {
             .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
         c.attrs
             .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 128));
-        eval_and_verify(&specs, &dev, "attn.mla_kv_append", &c, true);
+        eval_and_verify(specs, &dev, "attn.mla_kv_append", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "attn.index_block_mean".into(),
@@ -7035,7 +7035,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
         c.attrs
             .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
-        eval_and_verify(&specs, &dev, "attn.index_block_mean", &c, true);
+        eval_and_verify(specs, &dev, "attn.index_block_mean", &c, true);
 
         // attn.pool_boundary & attn.pool_kv_append & attn.pool_lse & attn.selected
         let mut c = CallSnapshot {
@@ -7052,7 +7052,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("rows".into(), BoundAttr::U32(16));
         c.attrs.insert("is_step".into(), BoundAttr::Bool(true));
         c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
-        eval_and_verify(&specs, &dev, "attn.pool_boundary", &c, true);
+        eval_and_verify(specs, &dev, "attn.pool_boundary", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "attn.pool_kv_append".into(),
@@ -7068,7 +7068,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
         c.attrs
             .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
-        eval_and_verify(&specs, &dev, "attn.pool_kv_append", &c, true);
+        eval_and_verify(specs, &dev, "attn.pool_kv_append", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "attn.pool_lse".into(),
@@ -7093,7 +7093,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
         c.attrs
             .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 32));
-        eval_and_verify(&specs, &dev, "attn.pool_lse", &c, true);
+        eval_and_verify(specs, &dev, "attn.pool_lse", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "attn.selected".into(),
@@ -7122,6 +7122,6 @@ mod rocm_primitive_manifest_tests {
             "kv_page_stride_v_elems".into(),
             BoundAttr::U32(16 * 4 * 128),
         );
-        eval_and_verify(&specs, &dev, "attn.selected", &c, false);
+        eval_and_verify(specs, &dev, "attn.selected", &c, false);
     }
 }
