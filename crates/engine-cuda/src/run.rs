@@ -2158,7 +2158,7 @@ impl<'c> Run<'c> {
     pub(crate) fn lane_shaped(&self, id: ValueId) -> bool {
         matches!(
             &self.values[id.0 as usize].ty,
-            Ty::Tensor { shape, .. } if matches!(shape.first(), Some(Dim::Lanes))
+            Ty::Tensor { shape, .. } if matches!(shape.first(), Some(Dim::Lanes | Dim::Readouts))
         )
     }
 
@@ -3300,7 +3300,8 @@ impl<'c> Run<'c> {
                     any_reader = true;
                     let q_is_lanes = matches!(
                         self.values.get(q.0 as usize).map(|v| &v.ty),
-                        Some(Ty::Tensor { shape, .. }) if shape.first() == Some(&Dim::Lanes)
+                        Some(Ty::Tensor { shape, .. })
+                            if matches!(shape.first(), Some(Dim::Lanes | Dim::Readouts))
                     );
                     all_readout_rows &= q_is_lanes;
                     if selection.is_some() || bias.is_some() {

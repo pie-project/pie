@@ -274,4 +274,48 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn gemma4_e2b_metal_readout_tail_compiles_with_unsplit_readout_plans() {
+        let catalog = super::catalog();
+        let row = poem_compiler::catalog::deployment("gemma4-e2b-bf16-kv-bf16")
+            .expect("gemma4-e2b-bf16-kv-bf16 in catalog");
+        let mut trace = row.trace(poem_ir::Platform::Metal);
+        poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
+            .expect("gemma4-e2b regime desugar");
+        let covered = poem_compiler::fuse::select::annotate_specs(
+            trace,
+            &catalog,
+            &std::collections::BTreeMap::new(),
+        );
+        let budget = poem_compiler::Budget {
+            max_tokens: 256,
+            max_lanes: 4,
+            ..poem_compiler::Budget::default()
+        };
+        let profile = poem_compiler::DeviceProfile::default();
+        let compiled = poem_compiler::compile(&covered, &budget, &profile)
+            .expect("gemma4-e2b-bf16-kv-bf16 compiles on Metal");
+        assert!(compiled.arena.bytes > 0);
+        // Every readout-tail `fused.rmsnorm` / `fused.softcap` / `fused.residual_add*`
+        // cover has a leading `Dim::Readouts` output whose tensor row count is
+        // independent of the fire's token count.
+        let readout_covers = covered
+            .covers
+            .iter()
+            .filter(|c| {
+                c.outs.iter().any(|v| {
+                    matches!(
+                        &covered.values[v.0 as usize].ty,
+                        poem_ir::Ty::Tensor { shape, .. }
+                            if shape.first() == Some(&poem_ir::Dim::Readouts)
+                    )
+                })
+            })
+            .count();
+        assert!(
+            readout_covers > 100,
+            "expected >100 readout-row covers on gemma4-e2b Metal trace, got {readout_covers}"
+        );
+    }
 }
