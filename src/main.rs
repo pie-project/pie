@@ -54,6 +54,21 @@ enum Command {
     Pool(ops::node::PoolArgs),
 
     /// Serve a headless remote Shard over authenticated TLS 1.3 (`--listen --auth-token-file`).
+    ///
+    /// macOS: Local Network privacy refuses TCP to other hosts' subnets (a
+    /// Thunderbolt point-to-point link, for one) from a process that is not
+    /// attached to a live login or ssh session and has no Local Network
+    /// permission: `connect` fails with "No route to host (os error 65)"
+    /// though `ping` and `ssh` reach the host. Keep `pie shard` and the
+    /// `pie serve` that drives it in the foreground of a session (not
+    /// detached with `nohup ... &` from an ssh command that then exits), or
+    /// grant the terminal Local Network access in System Settings.
+    ///
+    /// Hosts joined in a ring of point-to-point links (one subnet a link)
+    /// reach the coordinator only at the address on their own link; set
+    /// `PIE_COMM_ADVERTISE_HOST` to an address every stage routes to (a
+    /// loopback alias with a host route on each peer) when stages sit on
+    /// different links.
     Shard(ops::shard::ShardArgs),
 
     Run(ops::run::RunArgs),

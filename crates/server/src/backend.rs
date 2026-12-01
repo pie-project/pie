@@ -101,10 +101,20 @@ fn ceiling_budgets(
             engine.kind()
         )
     })?;
+    Ok(budgets_of_ceiling(ceiling, max_context))
+}
+
+/// [`ceiling_budgets`] over a stated ceiling: a local engine's, or the one a
+/// remote shard's facts carry.
+#[cfg_attr(not(feature = "net"), allow(dead_code))]
+fn budgets_of_ceiling(
+    ceiling: engine::load::FireCeiling,
+    max_context: Option<u32>,
+) -> engine::Budgets {
     let defaults = engine::Budgets::default();
     let page_size = ceiling.page_size.unwrap_or(defaults.page_size);
     let stated = max_context.filter(|&len| len > 0);
-    Ok(engine::Budgets {
+    engine::Budgets {
         max_lanes: ceiling.lanes,
         max_tokens: ceiling.tokens,
         buckets: Vec::new(),
@@ -117,7 +127,7 @@ fn ceiling_budgets(
         max_images: None,
         max_voxels: None,
         max_clips: None,
-    })
+    }
 }
 
 #[cfg(any(feature = "engine-cuda", test))]
@@ -1272,9 +1282,13 @@ fn open_gpu_endpoints(
             let shard = shard::Shard::connect(endpoint, RemoteConnectConfig::new(tok.clone()))
                 .map_err(|e| anyhow!("Shard::connect({endpoint}) for {flag} index {idx}: {e}"))?;
             let kind = shard.kind().to_string();
-            let b = match kind.as_str() {
+            // A remote stage loads at the ceiling its own engine states (a
+            // metal shard's page and fire top), as a local stage of that
+            // engine does: the stage trace is lowered with those budgets.
+            let b = match (kind.as_str(), shard.fire_ceiling()) {
                 #[cfg(feature = "engine-cuda")]
-                "cuda" => cuda_budgets(max_context, declared_context(snapshot_dir, overrides)),
+                ("cuda", _) => cuda_budgets(max_context, declared_context(snapshot_dir, overrides)),
+                (_, Some(ceiling)) => budgets_of_ceiling(ceiling, max_context),
                 _ => remote_fallback_budgets(),
             };
             shards.insert(shard_id, shard);
@@ -2125,8 +2139,12 @@ pub(crate) fn create_gpu_pp_shard_group(
                     &auth,
                 );
             }
+            // A stage loads at the budgets its platform's base trace was
+            // lowered with (the first stage of that platform's), not its
+            // endpoint's own: a remote shard states no ceiling before it
+            // opens, so its endpoint budgets are a fallback that would not
+            // match the trace (page size, fire top).
             let mut req = base_req.clone();
-            req.budgets = flat_budgets[sid as usize].clone();
             req.residency = stage_res.clone();
             req.trace = ps.trace.clone();
             maybe_wrap_remote_checkpoint(
