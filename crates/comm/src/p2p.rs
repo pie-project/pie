@@ -1479,4 +1479,102 @@ mod tests {
         assert_eq!(r0, r1);
         assert!(r0.iter().all(|&v| (v - 3.75).abs() < 1e-6));
     }
+
+    #[test]
+    fn concurrent_bidirectional_large_payload_never_deadlocks_on_mesh_and_ring() {
+        // 4 MiB exceeds typical Linux/macOS TCP socket send+recv buffers, so any
+        // shared read/write mutex on a bidirectional link deadlocks immediately.
+        const PAYLOAD_BYTES: usize = 4 * 1024 * 1024 + 13;
+
+        // 1. Same-peer full-duplex on 1-trunk and 2-trunk FullMesh: both ranks
+        //    start blocking recv threads BEFORE sending 4 MiB concurrently.
+        for trunks in [1usize, 2] {
+            let comm = CommId(120 + trunks as u32);
+            let cfgs = build_mesh_cfgs(comm, 2, CommTopology::FullMesh, trunks, CommAuth::None);
+            let meshes: Vec<P2pMesh> = std::thread::scope(|s| {
+                let hs: Vec<_> = cfgs
+                    .iter()
+                    .map(|c| s.spawn(move || P2pMesh::connect(c, None).unwrap()))
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let p0: Vec<u8> = (0..PAYLOAD_BYTES)
+                .map(|i| ((i * 17 + 3) % 251) as u8)
+                .collect();
+            let p1: Vec<u8> = (0..PAYLOAD_BYTES)
+                .map(|i| ((i * 29 + 7) % 251) as u8)
+                .collect();
+            let (got0, got1) = std::thread::scope(|s| {
+                let m0 = &meshes[0];
+                let m1 = &meshes[1];
+                let r0 = s.spawn(move || m0.recv_bytes_vec(comm, 1, 902).unwrap());
+                let r1 = s.spawn(move || m1.recv_bytes_vec(comm, 0, 901).unwrap());
+                // Ensure both recv threads are already blocked on `reader.lock()`.
+                std::thread::sleep(Duration::from_millis(20));
+                let s0 = s.spawn(|| m0.send_bytes(comm, 1, 901, &p0).unwrap());
+                let s1 = s.spawn(|| m1.send_bytes(comm, 0, 902, &p1).unwrap());
+                s0.join().unwrap();
+                s1.join().unwrap();
+                (r0.join().unwrap(), r1.join().unwrap())
+            });
+            assert_eq!(got0, p1);
+            assert_eq!(got1, p0);
+        }
+
+        // 2. 3-node multi-trunk Ring: every rank simultaneously sends & receives
+        //    4 MiB in BOTH clockwise and counter-clockwise directions on one channel.
+        let comm = CommId(130);
+        let cfgs = build_mesh_cfgs(
+            comm,
+            3,
+            CommTopology::Ring { order: Vec::new() },
+            2,
+            CommAuth::None,
+        );
+        let meshes: Vec<P2pMesh> = std::thread::scope(|s| {
+            let hs: Vec<_> = cfgs
+                .iter()
+                .map(|c| s.spawn(move || P2pMesh::connect(c, None).unwrap()))
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let payloads: Vec<Vec<u8>> = (0..3u8)
+            .map(|r| {
+                (0..PAYLOAD_BYTES)
+                    .map(|i| ((i * 13 + usize::from(r) * 41) % 251) as u8)
+                    .collect()
+            })
+            .collect();
+
+        std::thread::scope(|s| {
+            let mut recv_handles = Vec::new();
+            for (r, m) in meshes.iter().enumerate() {
+                let prev = ((r + 2) % 3) as u32;
+                let next = ((r + 1) % 3) as u32;
+                recv_handles.push((
+                    prev as usize,
+                    s.spawn(move || m.recv_bytes_vec(comm, prev, 1001).unwrap()),
+                ));
+                recv_handles.push((
+                    next as usize,
+                    s.spawn(move || m.recv_bytes_vec(comm, next, 1002).unwrap()),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let mut send_handles = Vec::new();
+            for (r, (m, pay)) in meshes.iter().zip(payloads.iter()).enumerate() {
+                let prev = ((r + 2) % 3) as u32;
+                let next = ((r + 1) % 3) as u32;
+                send_handles.push(s.spawn(move || m.send_bytes(comm, next, 1001, pay).unwrap()));
+                send_handles.push(s.spawn(move || m.send_bytes(comm, prev, 1002, pay).unwrap()));
+            }
+            for h in send_handles {
+                h.join().unwrap();
+            }
+            for (src_idx, h) in recv_handles {
+                let got = h.join().unwrap();
+                assert_eq!(got, payloads[src_idx]);
+            }
+        });
+    }
 }
