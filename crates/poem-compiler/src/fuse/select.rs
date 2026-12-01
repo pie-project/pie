@@ -17,10 +17,10 @@ use poem_ir::{
     Operands, PatternSpec, Realization, RealizeGuard, TensorReq, Trace, ValueId,
 };
 
-use super::Match;
 use super::bound;
 use super::cover::cluster_and_attach_in_place;
 use super::search::{self, OpTag, Shape, Uses};
+use super::Match;
 use crate::tree::Tree;
 use crate::view_layout::ViewLayout;
 
@@ -147,7 +147,10 @@ pub(super) fn check_tensor_reqs(
             let Some(attr_val) = m.get_u32(attr_name) else {
                 return false;
             };
-            if attr_val == 0 || m.width(slot).is_none_or(|w| w % u64::from(attr_val) != 0) {
+            if attr_val == 0
+                || m.width(slot)
+                    .is_none_or(|w| w % u64::from(attr_val) != 0)
+            {
                 return false;
             }
         }
@@ -418,7 +421,8 @@ pub fn annotate_specs_where(
         // Do not nest over or inside an already-chosen `Unconditional` cover
         // (an unconditional cover never dynamically declines at runtime).
         let conflicts_unconditional = chosen.iter().any(|c| {
-            !c.matched.is_disjoint(&cand.matched) && catalog.specs[c.spec_idx].unconditional
+            !c.matched.is_disjoint(&cand.matched)
+                && catalog.specs[c.spec_idx].unconditional
         });
         if conflicts_unconditional {
             continue;
@@ -451,6 +455,7 @@ pub fn annotate_specs_where(
             for extra in iter {
                 trace.covers[cid.0 as usize].candidates.push(extra);
             }
+            unify_cover_guard(&mut trace, cid);
             if let Some(new_pos) = maybe_pos {
                 for p in &mut cur_pos {
                     *p = new_pos[*p] as usize;
@@ -462,11 +467,46 @@ pub fn annotate_specs_where(
     trace
 }
 
+/// The guard a cover runs under: the one guard but `Always` its nodes hold,
+/// or `Always` (a match joins `Always` nodes with nodes of one guard alone).
+#[must_use]
+pub fn cover_guard(trace: &Trace, cover: &poem_ir::Cover) -> poem_ir::Guard {
+    search::fused_guard(
+        trace,
+        (cover.span.start..cover.span.end).map(|n| n as usize),
+    )
+    .clone()
+}
+
+/// Puts every node of cover `cid` under [`cover_guard`]: a match that mixed
+/// `Always` nodes with nodes of a guard `G` runs as one cover under `G`, its
+/// `Always` nodes' outputs read inside it alone (the match refuses
+/// otherwise), so everything downstream (regions, class masks, regime
+/// splits, steps) reads the cover's guard off any of its nodes. A cover all
+/// `Always` or all `G` is left as it is.
+fn unify_cover_guard(trace: &mut Trace, cid: poem_ir::CoverId) {
+    let cover = &trace.covers[cid.0 as usize];
+    let span = cover.span.start as usize..cover.span.end as usize;
+    let guard = cover_guard(trace, cover);
+    if guard == poem_ir::Guard::Always {
+        return;
+    }
+    for node in &mut trace.nodes[span] {
+        if node.guard == poem_ir::Guard::Always {
+            node.guard = guard.clone();
+        }
+    }
+}
+
 /// Converts a backend [`KernelSpec`] into one or more [`Realization`]s (expanding
 /// `KernelImpl::ByBucketRows` into per-arm `RealizeGuard::BucketRange` candidates
 /// so Dual-Arena carving excludes inactive arms and `is_class_total` recognizes
 /// exhaustive bucket tables).
-fn build_spec_realizations(spec: &KernelSpec, spec_idx: u32, cand: &Candidate) -> Vec<Realization> {
+fn build_spec_realizations(
+    spec: &KernelSpec,
+    spec_idx: u32,
+    cand: &Candidate,
+) -> Vec<Realization> {
     let mode = spec.abi.infer_capability();
     if let poem_ir::KernelImpl::ByBucketRows(arms) = &spec.impl_
         && !arms.is_empty()
@@ -550,8 +590,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn star_pattern_to_bound_call_end_to_end_with_bottom_up_clustering() {
+    /// [`ResidualNormModel`], its residual sum an output too.
+    struct ResidualNormSumModel;
+
+    impl ForwardHybrid for ResidualNormSumModel {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let x = inputs.input("x", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
+            let y_in = inputs.input("y", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
+            let y = ops::elemwise::copy(&y_in);
+            let w = Weight::sym("w", [64], Dtype::Bf16);
+            let sum = ops::elemwise::residual_add(&x, &y);
+            let out = ops::elemwise::rmsnorm(&sum, &w, 1e-6);
+            poem::output("sum", &sum, None);
+            poem::output("out", &out, None);
+        }
+    }
+
+    fn residual_norm_catalog() -> CompiledCatalog {
         let elemwise_lib = include_str!("../../../../models/lib/elemwise.poem");
         let norm_lib = include_str!("../../../../models/lib/norm.poem");
         let pat_src = r#"
@@ -617,9 +676,128 @@ optim(
             ],
         )
         .expect("eval patterns");
-        let specs =
-            poem::star::pattern::eval_optim_source("optim.poem", optim_src).expect("eval optim");
-        let catalog = CompiledCatalog::compile(patterns, specs);
+        let specs = poem::star::pattern::eval_optim_source("optim.poem", optim_src)
+            .expect("eval optim");
+        CompiledCatalog::compile(patterns, specs)
+    }
+
+    /// The trace of [`ResidualNormModel`], each node reading input `x` (or
+    /// what it made) under `x`, every other under `rest`: how the recorder
+    /// guards a block whose `x` comes from a split arm and whose `y` does not
+    /// (an `hc_fold`'s streams, say).
+    fn residual_norm_guarded(x: &poem_ir::Guard, rest: &poem_ir::Guard) -> Trace {
+        let mut trace = trace_hybrid("star_e2e", &ResidualNormModel, Platform::Cuda);
+        // Value 0 is input `x`, the first the model declares.
+        assert!(matches!(trace.values[0].def, poem_ir::Def::Input(_)));
+        let mut tainted = vec![false; trace.values.len()];
+        tainted[0] = true;
+        let (mut ins, mut outs) = (Vec::new(), Vec::new());
+        for node in &mut trace.nodes {
+            ins.clear();
+            outs.clear();
+            node.op.inputs(&mut ins);
+            node.op.outputs(&mut outs);
+            let reads_x = ins.iter().any(|v| tainted[v.0 as usize]);
+            node.guard = if reads_x { x.clone() } else { rest.clone() };
+            for v in &outs {
+                tainted[v.0 as usize] |= reads_x;
+            }
+        }
+        trace
+    }
+
+    #[test]
+    fn a_match_mixing_always_nodes_with_one_guard_fuses_under_that_guard() {
+        let g = !poem_ir::Guard::Fact(0);
+        let trace = residual_norm_guarded(&g, &poem_ir::Guard::Always);
+        let always: Vec<usize> = (1..16)
+            .filter(|&n| trace.nodes[n].guard == poem_ir::Guard::Always)
+            .collect();
+        assert!(
+            !always.is_empty(),
+            "the nodes reading `y` alone stay Always"
+        );
+        let fused = annotate_specs(trace, &residual_norm_catalog(), &BTreeMap::new());
+        let parent = fused
+            .covers
+            .iter()
+            .find(|c| c.span == (1..16))
+            .expect("the mixed match forms one cover 1..16");
+        assert_eq!(cover_guard(&fused, parent), g);
+        // Every node of the cover runs under G, so where G does not hold
+        // (Fact 0 set) the cover is skipped whole.
+        for (n, node) in fused.nodes.iter().enumerate().take(16).skip(1) {
+            assert_eq!(node.guard, g, "node {n}");
+        }
+        assert!(!g.holds(1) && g.holds(0));
+    }
+
+    #[test]
+    fn a_match_over_two_guards_does_not_fuse() {
+        let trace = residual_norm_guarded(&poem_ir::Guard::Fact(0), &poem_ir::Guard::Fact(1));
+        let fused = annotate_specs(trace, &residual_norm_catalog(), &BTreeMap::new());
+        assert!(
+            !fused.covers.iter().any(|c| c.span == (1..16)),
+            "two guards never join one cover"
+        );
+        assert!(fused.covers.iter().all(|c| {
+            let g = &fused.nodes[c.span.start as usize].guard;
+            (c.span.start..c.span.end).all(|n| fused.nodes[n as usize].guard == *g)
+        }));
+    }
+
+    #[test]
+    fn an_always_node_read_outside_refuses_the_mixed_match() {
+        let g = poem_ir::Guard::Fact(0);
+        // The residual sum (an output of the trace) is Always; only the
+        // norm's tail is under G.
+        let mut trace = trace_hybrid("star_e2e", &ResidualNormSumModel, Platform::Cuda);
+        for node in &mut trace.nodes[5..16] {
+            node.guard = g.clone();
+        }
+        let catalog = residual_norm_catalog();
+        let ca = catalog
+            .alts
+            .iter()
+            .find(|ca| catalog.specs[ca.spec_idx].symbol == "fused.residual_add_rmsnorm")
+            .expect("the norm's alt");
+        let all_always = {
+            let mut t = trace.clone();
+            t.nodes
+                .iter_mut()
+                .for_each(|n| n.guard = poem_ir::Guard::Always);
+            t
+        };
+        let anchors = |t: &Trace| {
+            let uses = Uses::of(t);
+            (0..t.nodes.len())
+                .filter(|&at| search::matched_with(t, &uses, &ca.shape, at, |_| true).is_some())
+                .count()
+        };
+        assert_eq!(anchors(&all_always), 1, "unguarded, the norm matches");
+        assert_eq!(anchors(&trace), 0, "the mixed match is refused");
+        let uses = Uses::of(&all_always);
+        let at = (0..all_always.nodes.len())
+            .find(|&at| search::matched_with(&all_always, &uses, &ca.shape, at, |_| true).is_some())
+            .expect("the norm's anchor");
+        let binding = search::matched_with(&all_always, &uses, &ca.shape, at, |_| true)
+            .expect("the norm's binding");
+        let uses = Uses::of(&trace);
+        assert!(matches!(
+            search::mixed_guard_refusal(&trace, &uses, &binding),
+            Some(search::MixedGuardRefusal::AlwaysOutputEscapes { .. })
+        ));
+        let fused = annotate_specs(trace, &catalog, &BTreeMap::new());
+        assert!(!fused.covers.iter().any(|c| c.span == (1..16)));
+        assert!(
+            fused.covers.iter().any(|c| c.span == (1..5)),
+            "the all-Always add still fuses"
+        );
+    }
+
+    #[test]
+    fn star_pattern_to_bound_call_end_to_end_with_bottom_up_clustering() {
+        let catalog = residual_norm_catalog();
 
         let trace = trace_hybrid("star_e2e", &ResidualNormModel, Platform::Cuda);
         let fused = annotate_specs(trace, &catalog, &BTreeMap::new());
@@ -678,11 +856,7 @@ optim(
             }
         }
 
-        let trace = trace_hybrid(
-            "moe_interleaved_glu",
-            &InterleavedMoEGluModel,
-            Platform::Cuda,
-        );
+        let trace = trace_hybrid("moe_interleaved_glu", &InterleavedMoEGluModel, Platform::Cuda);
         assert_eq!(trace.nodes.len(), 5);
         let catalog = CompiledCatalog::compile(
             crate::kernels::builtin_patterns().to_vec(),

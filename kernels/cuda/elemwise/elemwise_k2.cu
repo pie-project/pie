@@ -1115,9 +1115,9 @@ extern "C" __global__ void pie_glu_bf16(
                     act = 0.5f * g * (1.0f + tanhf(inner)) * u;
                 } else {
                     if (up_cap > 0.0f) {
-                        u = fminf(fmaxf(u, -up_cap), up_cap);
+                        u = up_cap * tanhf(u / up_cap);
                     }
-                    act = (g / (1.0f + expf(-param * g))) * u;
+                    act = (param * tanhf(g / param) / (1.0f + expf(-g))) * u;
                 }
                 o8[e] = pie::f32_to_bf16(act * row_w);
             }
@@ -1144,11 +1144,11 @@ extern "C" __global__ void pie_glu_bf16(
                 const float inner = kSqrt2OverPi * (g + 0.044715f * g * g * g);
                 act = 0.5f * g * (1.0f + tanhf(inner)) * u;
             } else {
-                // situ: (g / (1 + exp(-beta * g))) * clamp_up(u)
+                // situ: beta * tanh(g / beta) * sigmoid(g) * cap * tanh(u / cap)
                 if (up_cap > 0.0f) {
-                    u = fminf(fmaxf(u, -up_cap), up_cap);
+                    u = up_cap * tanhf(u / up_cap);
                 }
-                act = (g / (1.0f + expf(-param * g))) * u;
+                act = (param * tanhf(g / param) / (1.0f + expf(-g))) * u;
             }
             orow[c] = pie::f32_to_bf16(act * row_w);
         }

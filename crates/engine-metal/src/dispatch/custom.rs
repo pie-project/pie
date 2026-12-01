@@ -3,10 +3,18 @@ use poem_exec::{DispatchFused, KernelError};
 use crate::run::Run;
 
 /// The cover symbols this backend's dispatch turns away: every one but the
-/// ones it fires.
+/// ones a built-in `kernels/metal` manifest launches or an arm below fires.
 #[allow(dead_code)]
 pub(crate) fn refuses_symbol(symbol: &str) -> bool {
-    !matches!(
+    let manifest = crate::specs().iter().any(|spec| {
+        spec.symbol == symbol && matches!(spec.impl_, poem_ir::KernelImpl::PoemConfigure(_))
+    });
+    !manifest && !fires_symbol(symbol)
+}
+
+/// The cover symbols an arm of [`DispatchFused::cover`] fires.
+pub(crate) fn fires_symbol(symbol: &str) -> bool {
+    matches!(
         symbol,
         "fused.matmul_swiglu_matmul"
             | "fused.residual_add_rmsnorm"

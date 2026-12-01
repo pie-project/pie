@@ -195,24 +195,28 @@ fn word(query_len: u32) -> u64 {
 }
 
 fn hadamards(trace: &poem_ir::Trace) -> usize {
+    // A Hadamard lowers to an iota (the lane index) and one butterfly stage
+    // per bit of the head: lane-bit fills and binaries, a select, and a peer
+    // exchange. Count the iotas followed by 6..=10 stages' peers before the
+    // first op no stage holds (how many ops a stage takes is the lowering's).
     let mut count = 0usize;
-    let n = trace.nodes.len();
     let mut i = 0;
-    while i < n {
+    while i < trace.nodes.len() {
         if matches!(
             trace.nodes[i].op,
             Operation::Elemwise(Elemwise::Iota { .. })
         ) {
             let mut cur = i + 1;
             let mut stages = 0u32;
-            while cur + 11 <= n
-                && matches!(
-                    trace.nodes[cur + 7].op,
-                    Operation::Elemwise(Elemwise::Peer { .. })
-                )
-            {
-                stages += 1;
-                cur += 11;
+            while let Some(node) = trace.nodes.get(cur) {
+                match node.op {
+                    Operation::Elemwise(Elemwise::Peer { .. }) => stages += 1,
+                    Operation::Elemwise(
+                        Elemwise::Fill { .. } | Elemwise::Binary { .. } | Elemwise::Select { .. },
+                    ) => {}
+                    _ => break,
+                }
+                cur += 1;
             }
             if (6..=10).contains(&stages) {
                 count += 1;

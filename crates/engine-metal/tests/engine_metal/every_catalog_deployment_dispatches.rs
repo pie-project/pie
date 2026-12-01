@@ -18,19 +18,19 @@ const REFUSED: &[Refusal] = &[
     Refusal {
         op: "collective.all_reduce",
         why: "one device; engine-vulkan refuses it too, kernels-cuda answers it through NCCL",
-        file: "../kernels-metal/src/collective.rs",
+        file: "src/kernels_metal/collective.rs",
         needle: "op: \"collective.all_reduce\"",
     },
     Refusal {
         op: "collective.all_gather",
         why: "one device; engine-vulkan refuses it too, kernels-cuda answers it through NCCL",
-        file: "../kernels-metal/src/collective.rs",
+        file: "src/kernels_metal/collective.rs",
         needle: "op: \"collective.all_gather\"",
     },
     Refusal {
         op: "collective.reduce_scatter",
         why: "one device; engine-vulkan refuses it too, kernels-cuda answers it through NCCL",
-        file: "../kernels-metal/src/collective.rs",
+        file: "src/kernels_metal/collective.rs",
         needle: "op: \"collective.reduce_scatter\"",
     },
 ];

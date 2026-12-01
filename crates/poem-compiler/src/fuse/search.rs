@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use poem::pattern::{Attr, Template};
-use poem_ir::{Def, Operands, Operation, Trace, ValueId};
+use poem_ir::{Def, Guard, Operands, Operation, Trace, ValueId};
 
 use super::Match;
 use crate::tree::{self, Tree};
@@ -332,6 +332,7 @@ pub(super) fn matched_with(
     extend(trace, uses, shape, 0, at, start, &mut |binding| {
         let ok = escapes_nothing(uses, shape, binding)
             && keeps_order(trace, binding)
+            && mixed_guard_refusal(trace, uses, binding).is_none()
             && admits(&Match {
                 trace,
                 shape,
@@ -365,9 +366,7 @@ fn try_candidate(
     if node.op.name() != pattern.op.name() || op_tag(&node.op) != shape.tags[p] {
         return false;
     }
-    if let Some(first) = binding.nodes.iter().flatten().next()
-        && trace.nodes[*first].guard != node.guard
-    {
+    if !joins_guard(trace, &binding, &node.guard) {
         return false;
     }
     binding.nodes[p] = Some(t);
@@ -408,7 +407,6 @@ fn extend(
             }
             let pattern_name = shape.template.trace.nodes[p].op.name();
             let pattern_tag = shape.tags[p];
-            let first_bound = binding.nodes.iter().flatten().next().copied();
             let mut last: Option<usize> = None;
             for &r in readers {
                 let t = r as usize;
@@ -416,9 +414,7 @@ fn extend(
                 if node.op.name() != pattern_name || op_tag(&node.op) != pattern_tag {
                     continue;
                 }
-                if let Some(f) = first_bound
-                    && trace.nodes[f].guard != node.guard
-                {
+                if !joins_guard(trace, &binding, &node.guard) {
                     continue;
                 }
                 if binding.nodes.contains(&Some(t)) {
@@ -494,6 +490,80 @@ fn unify(trace: &Trace, shape: &Shape, p: &Tree, t: &Tree, b: &mut Binding) -> b
         (Tree::Variant(pn, p), Tree::Variant(tn, t)) => pn == tn && unify(trace, shape, p, t, b),
         (p, t) => p == t,
     }
+}
+
+/// Whether a node under `guard` may join `binding`'s nodes: together they hold
+/// at most one guard but `Always` (a match may mix `Always` nodes with nodes
+/// of one guard `G`, and the cover is then `G`'s; two guards never join).
+fn joins_guard(trace: &Trace, binding: &Binding, guard: &Guard) -> bool {
+    let mut held = (*guard != Guard::Always).then_some(guard);
+    for &n in binding.nodes.iter().flatten() {
+        let g = &trace.nodes[n].guard;
+        if *g == Guard::Always {
+            continue;
+        }
+        match held {
+            Some(h) if h != g => return false,
+            _ => held = Some(g),
+        }
+    }
+    true
+}
+
+/// The guard a set of nodes runs under once fused: the one guard but `Always`
+/// among them, or `Always` (the nodes join by [`joins_guard`]).
+pub(crate) fn fused_guard(trace: &Trace, nodes: impl IntoIterator<Item = usize>) -> &Guard {
+    nodes
+        .into_iter()
+        .map(|n| &trace.nodes[n].guard)
+        .find(|g| **g != Guard::Always)
+        .unwrap_or(&Guard::Always)
+}
+
+/// Why a match mixing `Always` nodes with nodes of a guard `G` is refused.
+/// Fused, its `Always` nodes run only where `G` holds (the clustered span,
+/// exactly the matched nodes, runs under `G` whole), so nothing outside the
+/// match may read what they make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MixedGuardRefusal {
+    /// An `Always` node's output is read outside the match, or held.
+    AlwaysOutputEscapes { node: usize, value: ValueId },
+}
+
+pub(super) fn mixed_guard_refusal(
+    trace: &Trace,
+    uses: &Uses,
+    binding: &Binding,
+) -> Option<MixedGuardRefusal> {
+    let matched: BTreeSet<usize> = binding.nodes.iter().flatten().copied().collect();
+    let guarded = matched
+        .iter()
+        .any(|&n| trace.nodes[n].guard != Guard::Always);
+    let open = matched
+        .iter()
+        .any(|&n| trace.nodes[n].guard == Guard::Always);
+    if !(guarded && open) {
+        return None;
+    }
+    let mut outs = Vec::new();
+    for &n in &matched {
+        if trace.nodes[n].guard != Guard::Always {
+            continue;
+        }
+        outs.clear();
+        trace.nodes[n].op.outputs(&mut outs);
+        for &value in &outs {
+            let v = value.0 as usize;
+            if uses.held[v]
+                || uses.readers[v]
+                    .iter()
+                    .any(|r| !matched.contains(&(*r as usize)))
+            {
+                return Some(MixedGuardRefusal::AlwaysOutputEscapes { node: n, value });
+            }
+        }
+    }
+    None
 }
 
 /// A value the pattern computes but does not export is gone once fused, so

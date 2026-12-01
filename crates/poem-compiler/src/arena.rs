@@ -862,6 +862,11 @@ fn rectangles(
 }
 
 fn rect(shape: &[Dim]) -> Result<(RowExpr, u64), Unrectangled> {
+    // A vector of no runtime axis (a weight cast to f32, a per-head table)
+    // is one row of its width, so it broadcasts over rows as a weight does.
+    if let [Dim::Const(n)] = shape {
+        return Ok((RowExpr::Const(1), *n));
+    }
     let rows = shape
         .first()
         .copied()
