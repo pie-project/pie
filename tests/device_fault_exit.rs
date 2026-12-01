@@ -10,7 +10,7 @@
 //!
 //! Run with `--features cuda,fault-injection` and `PIE_TEST_CUDA_ZT` pointing
 //! at a CUDA artifact (Qwen3-0.6B is enough).
-#![cfg(all(feature = "cuda", feature = "fault-injection"))]
+#![cfg(all(any(feature = "cuda", feature = "rocm"), feature = "fault-injection"))]
 
 mod common;
 

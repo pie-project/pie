@@ -1925,7 +1925,7 @@ impl Cuda {
             settled.push(step_settled);
         }
         self.pending = Some((id, settled));
-        #[cfg(all(feature = "fault-injection", feature = "cuda", not(feature = "rocm")))]
+        #[cfg(all(feature = "fault-injection", any(feature = "cuda", feature = "rocm")))]
         self.inject_fault_if_armed();
         Ok(FrameTicket::of(id, steps, refused))
     }
@@ -1935,7 +1935,7 @@ impl Cuda {
     /// a kernel that faults the device ([`crate::device::health::inject_illegal_address`]),
     /// so the frame in flight never settles, as under a real out-of-bounds
     /// write. Compiled only under the feature, which no served build turns on.
-    #[cfg(all(feature = "fault-injection", feature = "cuda", not(feature = "rocm")))]
+    #[cfg(all(feature = "fault-injection", any(feature = "cuda", feature = "rocm")))]
     fn inject_fault_if_armed(&mut self) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static ENQUEUED: AtomicU64 = AtomicU64::new(0);
