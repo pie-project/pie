@@ -157,6 +157,12 @@ pub struct KvWrites {
 
 pub type CompletionSink = std::sync::Arc<dyn Fn(StepDone, StepOutcome) + Send + Sync>;
 
+/// Where an engine reports a fault of its device that no step will ever
+/// settle past (a CUDA context killed by an illegal address): once, with what
+/// the device said. The shard turns it into its fatal fault, which fails the
+/// steps in flight and ends the process in the structured fatal exit.
+pub type DeviceFaultSink = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+
 /// How a copy the engine answered as still landing
 /// ([`Tiers::copy_landing`]) ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,6 +502,10 @@ pub trait Completion: Engine {
     /// [`Engine::submit`] tells here, before `submit` returns, each step
     /// whose lanes wrote or faulted; a step it does not tell committed.
     fn on_complete(&mut self, sink: CompletionSink);
+
+    /// Where a fault of the device itself goes ([`DeviceFaultSink`]). An
+    /// engine whose device cannot die under it (the host's) needs nothing.
+    fn on_device_fault(&mut self, _sink: DeviceFaultSink) {}
 
     /// Whether a step lands after [`Engine::submit`] returns, told through
     /// [`Self::on_complete`] (`true`), or settles inside `submit`, which

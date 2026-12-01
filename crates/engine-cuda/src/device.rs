@@ -5,6 +5,7 @@ pub mod ctx;
 pub mod elastic;
 pub mod graph;
 pub mod guard;
+pub mod health;
 #[cfg(feature = "device")]
 pub mod held;
 /// Without a device runtime nothing is kept: no shape pools.
