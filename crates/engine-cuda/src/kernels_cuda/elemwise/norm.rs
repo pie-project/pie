@@ -1,3 +1,5 @@
+//! Host-only: host dispatch for poem-owned normalization units (`elemwise/norm.cu`).
+
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{

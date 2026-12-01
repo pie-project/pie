@@ -427,4 +427,3 @@ fn join(dir: &str, target: &str) -> String {
     }
     parts.join("/")
 }
-

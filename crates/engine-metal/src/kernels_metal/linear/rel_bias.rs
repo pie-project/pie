@@ -19,7 +19,10 @@ pub fn rel_bias(
     const OP: &str = "linear.rel_bias";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "rel_bias_bfloat16" });
     if w.dtype != x.dtype {
-        return Err(Error::DtypeUnsupported { op: OP, dtype: w.dtype });
+        return Err(Error::DtypeUnsupported {
+            op: OP,
+            dtype: w.dtype,
+        });
     }
     let rows = nonzero(OP, "rows", x.rows)?;
     nonzero(OP, "the bank's extent", extent)?;

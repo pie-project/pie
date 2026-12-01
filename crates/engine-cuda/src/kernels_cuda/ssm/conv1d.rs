@@ -136,8 +136,14 @@ pub fn short_conv_own(
     let rows = state.rows(OP, state.conv_slab, state.conv_stride, channels)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(CONV1D, "::pie::ssm::short_conv_own_update<::pie::bf16>"))
-            .apply(Launch::grid([channels.div_ceil(BLOCK), n, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(
+            CONV1D,
+            "::pie::ssm::short_conv_own_update<::pie::bf16>",
+        ))
+        .apply(Launch::grid(
+            [channels.div_ceil(BLOCK), n, 1],
+            [BLOCK, 1, 1],
+        )),
         &[
             x.arg(),
             weight.arg(),
@@ -177,12 +183,18 @@ pub fn short_conv_own_chunked(
     let rows = state.rows(OP, state.conv_slab, state.conv_stride, channels)?;
     ctx.fire(
         OP,
-        Fire::at(kernel(CONV1D, "::pie::ssm::short_conv_own_row_tile<::pie::bf16>")).apply(
-            Launch::grid(
-                [channels.div_ceil(TILE_BLOCK), x.data.rows.div_ceil(CONV_TT).max(1), 1],
-                [TILE_BLOCK, 1, 1],
-            ),
-        ),
+        Fire::at(kernel(
+            CONV1D,
+            "::pie::ssm::short_conv_own_row_tile<::pie::bf16>",
+        ))
+        .apply(Launch::grid(
+            [
+                channels.div_ceil(TILE_BLOCK),
+                x.data.rows.div_ceil(CONV_TT).max(1),
+                1,
+            ],
+            [TILE_BLOCK, 1, 1],
+        )),
         &[
             x.data.arg(),
             weight.arg(),
@@ -205,9 +217,14 @@ pub fn short_conv_own_chunked(
     let [snap, snap_rows, snap_slots] = state.snapshots.args();
     ctx.fire(
         OP,
-        Fire::at(kernel(CONV1D, "::pie::ssm::conv1d_state_commit<::pie::bf16>")).apply(
-            Launch::grid([channels.div_ceil(TILE_BLOCK), lanes, 1], [TILE_BLOCK, 1, 1]),
-        ),
+        Fire::at(kernel(
+            CONV1D,
+            "::pie::ssm::conv1d_state_commit<::pie::bf16>",
+        ))
+        .apply(Launch::grid(
+            [channels.div_ceil(TILE_BLOCK), lanes, 1],
+            [TILE_BLOCK, 1, 1],
+        )),
         &[
             x.data.arg(),
             rows.arg(),

@@ -930,6 +930,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             // This rank leaves the step here; ranks mid-collective with it
             // would otherwise wait on a healthy link for bytes it never sends.
             // Fail its communicators on both ends so they error out at once.
+            #[cfg(not(target_arch = "wasm32"))]
             tracing::error!(error = %e, "shard fire failed; aborting its cross-rank comm");
             self.driver
                 .abort_comm(&format!("peer shard fire failed: {e}"));
@@ -949,6 +950,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         if let Err(e) = &res
             && self.multi_shard
         {
+            #[cfg(not(target_arch = "wasm32"))]
             tracing::error!(error = %e, "shard fire failed; aborting its cross-rank comm");
             self.driver
                 .abort_comm(&format!("peer shard fire failed: {e}"));

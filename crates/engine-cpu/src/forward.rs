@@ -1224,7 +1224,11 @@ impl Run<'_> {
                     Some(coeff) => {
                         let k = self.floats(coeff)?;
                         let groups = k.width / taps;
-                        if k.rows != xs.rows || groups == 0 || !k.width.is_multiple_of(taps) || !ch.is_multiple_of(groups) {
+                        if k.rows != xs.rows
+                            || groups == 0
+                            || !k.width.is_multiple_of(taps)
+                            || !ch.is_multiple_of(groups)
+                        {
                             return Err(format!(
                                 "a short conv's own taps: {} wide for {ch} channels of {taps} taps",
                                 k.width
@@ -1420,7 +1424,11 @@ impl Run<'_> {
                 let tau = match &reach.rel {
                     Some((_, rel)) if rel.log_alpha != 0.0 && rel.log_floor != 0 => {
                         let ratio = (p + 1) as f32 / rel.log_floor as f32;
-                        if ratio > 1.0 { 1.0 + rel.log_alpha * ratio.ln() } else { 1.0 }
+                        if ratio > 1.0 {
+                            1.0 + rel.log_alpha * ratio.ln()
+                        } else {
+                            1.0
+                        }
                     }
                     _ => 1.0,
                 };
@@ -2338,7 +2346,11 @@ mod tests {
         let o: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, -3.0];
         let lse: Vec<f32> = vec![0.25, 1.5, -0.5, 2.0];
         for per_row in [false, true] {
-            let sink: Vec<f32> = if per_row { vec![0.0, 1.0, -2.0, 3.0] } else { vec![0.5, -1.0] };
+            let sink: Vec<f32> = if per_row {
+                vec![0.0, 1.0, -2.0, 3.0]
+            } else {
+                vec![0.5, -1.0]
+            };
             let mut trace = Trace {
                 name: "cpu_sink_test".into(),
                 platform: poem_ir::Platform::Cuda,
@@ -2358,7 +2370,15 @@ mod tests {
             let shapes: [(&str, Vec<u64>, Dtype); 3] = [
                 ("o", vec![rows as u64, (heads * hd) as u64], Dtype::Bf16),
                 ("lse", vec![rows as u64, heads as u64], Dtype::F32),
-                ("sink", if per_row { vec![rows as u64, heads as u64] } else { vec![heads as u64] }, Dtype::F32),
+                (
+                    "sink",
+                    if per_row {
+                        vec![rows as u64, heads as u64]
+                    } else {
+                        vec![heads as u64]
+                    },
+                    Dtype::F32,
+                ),
             ];
             for (name, shape, dtype) in &shapes {
                 trace.params.push(Param {
@@ -2420,7 +2440,11 @@ mod tests {
             };
             for t in 0..rows {
                 for h in 0..heads {
-                    let s = if per_row { sink[t * heads + h] } else { sink[h] };
+                    let s = if per_row {
+                        sink[t * heads + h]
+                    } else {
+                        sink[h]
+                    };
                     let keep = 1.0 / (1.0 + (s - lse[t * heads + h]).exp());
                     for d in 0..hd {
                         let i = t * heads * hd + h * hd + d;

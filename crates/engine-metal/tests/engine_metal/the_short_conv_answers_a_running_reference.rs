@@ -28,7 +28,9 @@ fn bf(v: f32) -> f32 {
 }
 
 fn bf_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|f| ((f.to_bits() >> 16) as u16).to_le_bytes()).collect()
+    v.iter()
+        .flat_map(|f| ((f.to_bits() >> 16) as u16).to_le_bytes())
+        .collect()
 }
 
 /// Each lane's rows from its carried state, the taps a row's own added per
@@ -92,10 +94,18 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
     ] {
         let rows: usize = spans.iter().sum();
         let lanes = spans.len();
-        let x: Vec<f32> = (0..rows * channels).map(|at| bf(unit(at as u64) * 2.0)).collect();
-        let weight: Vec<f32> = (0..channels * WIDTH).map(|at| bf(unit(at as u64 ^ 0x77) * 0.6)).collect();
-        let own: Vec<f32> = (0..rows * groups.max(1) * WIDTH).map(|at| bf(unit(at as u64 ^ 0x99) * 0.4)).collect();
-        let state: Vec<f32> = (0..lanes * WIDTH * channels).map(|at| unit(at as u64 ^ 0x5151)).collect();
+        let x: Vec<f32> = (0..rows * channels)
+            .map(|at| bf(unit(at as u64) * 2.0))
+            .collect();
+        let weight: Vec<f32> = (0..channels * WIDTH)
+            .map(|at| bf(unit(at as u64 ^ 0x77) * 0.6))
+            .collect();
+        let own: Vec<f32> = (0..rows * groups.max(1) * WIDTH)
+            .map(|at| bf(unit(at as u64 ^ 0x99) * 0.4))
+            .collect();
+        let state: Vec<f32> = (0..lanes * WIDTH * channels)
+            .map(|at| unit(at as u64 ^ 0x5151))
+            .collect();
         let coeff = (groups > 0).then_some((own.as_slice(), groups));
         let (want_y, want_state) = reference(&x, &weight, coeff, &state, &spans, channels);
 
@@ -108,13 +118,33 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
         let x_b = upload(&bf_bytes(&x));
         let w_b = upload(&bf_bytes(&weight));
         let k_b = upload(&bf_bytes(&own));
-        let s_b = upload(&state.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
-        let i_b = upload(&indptr.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
-        let slot_b = upload(&slots.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
+        let s_b = upload(
+            &state
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let i_b = upload(
+            &indptr
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let slot_b = upload(
+            &slots
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
         let y_bytes = (rows * channels * 2) as u64;
         let y_b = upload(&vec![0xa5; y_bytes as usize + 64]);
         let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).expect("bind");
-        let bank = Tensor::new(bind(&s_b), lanes as u32, (WIDTH * channels) as u32, Dtype::F32);
+        let bank = Tensor::new(
+            bind(&s_b),
+            lanes as u32,
+            (WIDTH * channels) as u32,
+            Dtype::F32,
+        );
         let map = StateMap::whole((WIDTH * channels) as u64);
         let map_b = upload(&map.bytes());
         let pool = RecurrentPool {
@@ -127,7 +157,14 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
         let yh = bind(&y_b);
         let x_t = Tensor::new(bind(&x_b), rows as u32, channels as u32, Dtype::Bf16);
         let w_t = Tensor::new(bind(&w_b), channels as u32, WIDTH as u32, Dtype::Bf16);
-        let k_t = (groups > 0).then(|| Tensor::new(bind(&k_b), rows as u32, (groups * WIDTH) as u32, Dtype::Bf16));
+        let k_t = (groups > 0).then(|| {
+            Tensor::new(
+                bind(&k_b),
+                rows as u32,
+                (groups * WIDTH) as u32,
+                Dtype::Bf16,
+            )
+        });
         let y_t = Tensor::new(yh, rows as u32, channels as u32, Dtype::Bf16);
         let frame = device.frame().expect("frame");
         let sink = Sink::new(&device, &frame, &pipelines, &handles);
@@ -136,7 +173,10 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
         } else {
             ssm::short_conv_chunked(
                 &sink,
-                RaggedTensor { data: x_t, indptr: Tensor::new(bind(&i_b), lanes as u32 + 1, 1, Dtype::I32) },
+                RaggedTensor {
+                    data: x_t,
+                    indptr: Tensor::new(bind(&i_b), lanes as u32 + 1, 1, Dtype::I32),
+                },
                 w_t,
                 k_t,
                 &pool,
@@ -148,9 +188,13 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
         }
         frame.commit().expect("commit");
         let got = handles.read(yh, y_bytes + 64).expect("read");
-        assert!(got[y_bytes as usize..].iter().all(|&b| b == 0xa5), "write beyond the output");
+        assert!(
+            got[y_bytes as usize..].iter().all(|&b| b == 0xa5),
+            "write beyond the output"
+        );
         for (at, want) in want_y.iter().enumerate() {
-            let actual = f32::from_bits(u32::from(u16::from_le_bytes([got[2 * at], got[2 * at + 1]])) << 16);
+            let actual =
+                f32::from_bits(u32::from(u16::from_le_bytes([got[2 * at], got[2 * at + 1]])) << 16);
             assert!(
                 (actual - want).abs() <= 0.008 * want.abs() + 1e-3,
                 "{channels} channels, {spans:?}, groups {groups}, step {step}: row {} channel {}: {actual} vs {want}",
@@ -158,10 +202,15 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
                 at % channels
             );
         }
-        let carried = handles.read(bank.buf, (lanes * WIDTH * channels * 4) as u64).expect("state");
+        let carried = handles
+            .read(bank.buf, (lanes * WIDTH * channels * 4) as u64)
+            .expect("state");
         for (at, want) in want_state.iter().enumerate() {
             let actual = f32::from_le_bytes(carried[4 * at..4 * at + 4].try_into().unwrap());
-            assert_eq!(actual, *want, "{spans:?} step {step}: carried state at {at}");
+            assert_eq!(
+                actual, *want,
+                "{spans:?} step {step}: carried state at {at}"
+            );
         }
     }
 }

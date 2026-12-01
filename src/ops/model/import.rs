@@ -429,7 +429,9 @@ pub fn run(
         }
         // The artifact (and the spool) hold the decode's outputs, which a
         // dequantize or a widening lands larger than the source it reads.
-        let decoded = plan.as_ref().map_or(0, checkpoint::plan::LoadPlan::published_bytes);
+        let decoded = plan
+            .as_ref()
+            .map_or(0, checkpoint::plan::LoadPlan::published_bytes);
         println!(
             "dry run: would decode {} (reading {}) and copy {} through",
             crate::ui::bytes(decoded),
@@ -704,7 +706,10 @@ fn overlay_onto_artifact(
     if args.dry_run {
         return Ok(crate::ui::Answer::noop(format!(
             "dry run: would append {} decoded and {} copied through to {} and restamp it `{deployment}`",
-            crate::ui::bytes(plan.as_ref().map_or(0, checkpoint::plan::LoadPlan::published_bytes)),
+            crate::ui::bytes(
+                plan.as_ref()
+                    .map_or(0, checkpoint::plan::LoadPlan::published_bytes)
+            ),
             crate::ui::bytes(copy_bytes),
             crate::ui::short_path(&base_file)
         )));

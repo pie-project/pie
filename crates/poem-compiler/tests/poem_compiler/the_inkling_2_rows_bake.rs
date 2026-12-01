@@ -27,7 +27,10 @@ fn census(t: &Trace) -> (usize, usize, usize, usize) {
                 own += usize::from(coeff.is_some());
             }
             Operation::Attn(Attn::Sink { sink, .. }) => {
-                sinks += usize::from(!matches!(t.values[sink.0 as usize].def, poem::Def::Weight(_)));
+                sinks += usize::from(!matches!(
+                    t.values[sink.0 as usize].def,
+                    poem::Def::Weight(_)
+                ));
             }
             _ => {}
         }
@@ -51,4 +54,3 @@ fn the_inkling_2_rows_trace_their_passes() {
         }
     }
 }
-

@@ -22,7 +22,9 @@ fn the_relative_attention_answers_its_host_reference() {
     // (head dim, rows, query heads, kv heads, requests, pages a request, first
     // position, tokens a page, extent).
     for (d, m, qh, kh, requests, np, base, page, extent) in [
-        (128usize, 9usize, 6usize, 2usize, 3usize, 3usize, 65usize, 32usize, 40usize),
+        (
+            128usize, 9usize, 6usize, 2usize, 3usize, 3usize, 65usize, 32usize, 40usize,
+        ),
         (128, 5, 24, 8, 1, 2, 0, 16, 1024),
         (128, 1, 24, 8, 1, 2, 4, 16, 1024),
     ] {
@@ -57,7 +59,12 @@ fn the_relative_attention_answers_its_host_reference() {
         let kp = upload(&bytes(&k));
         let vp = upload(&bytes(&v));
         let qb = upload(&bytes(&q));
-        let bb = upload(&bias.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+        let bb = upload(
+            &bias
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
         let pb = upload(&u32s(&pages));
         let ip = upload(&u32s(&ptr));
         let po = upload(&u32s(&pos));
@@ -89,9 +96,30 @@ fn the_relative_attention_answers_its_host_reference() {
             mask_stride: (np * page) as u32,
         };
         for (window, rel) in [
-            (Some(19u32), Relative { extent: extent as u32, log_floor: 0, log_alpha: 0.0 }),
-            (Some(1024u32), Relative { extent: extent as u32, log_floor: 0, log_alpha: 0.0 }),
-            (None, Relative { extent: extent as u32, log_floor: 8, log_alpha: 0.1 }),
+            (
+                Some(19u32),
+                Relative {
+                    extent: extent as u32,
+                    log_floor: 0,
+                    log_alpha: 0.0,
+                },
+            ),
+            (
+                Some(1024u32),
+                Relative {
+                    extent: extent as u32,
+                    log_floor: 0,
+                    log_alpha: 0.0,
+                },
+            ),
+            (
+                None,
+                Relative {
+                    extent: extent as u32,
+                    log_floor: 8,
+                    log_alpha: 0.1,
+                },
+            ),
         ] {
             let scale = 1. / (d as f32).sqrt();
             let mut reference = vec![0f64; q.len()];
@@ -164,12 +192,22 @@ fn the_relative_attention_answers_its_host_reference() {
                 );
             }
             let raw = handles.read(bind(&y), y.bytes()).unwrap();
-            assert!(raw[q.len() * 2..].iter().all(|x| *x == 0xa5), "the kernel wrote past its rows");
+            assert!(
+                raw[q.len() * 2..].iter().all(|x| *x == 0xa5),
+                "the kernel wrote past its rows"
+            );
             let got = f32s(&raw[..q.len() * 2]);
-            let rms = (got.iter().zip(&reference).map(|(a, b)| (*a as f64 - b).powi(2)).sum::<f64>()
+            let rms = (got
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (*a as f64 - b).powi(2))
+                .sum::<f64>()
                 / reference.iter().map(|b| b * b).sum::<f64>().max(1e-30))
             .sqrt();
-            assert!(rms < 0.008, "d={d} rows={m} window={window:?} {rel:?}: relative rms {rms}");
+            assert!(
+                rms < 0.008,
+                "d={d} rows={m} window={window:?} {rel:?}: relative rms {rms}"
+            );
         }
     }
 }

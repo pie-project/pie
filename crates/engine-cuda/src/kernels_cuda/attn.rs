@@ -879,7 +879,18 @@ pub fn decode_rel_lse(
     const OP: &str = "attn.decode";
     plan.accepts(OP, head_dim, window)?;
     fa2_decode(
-        ctx, OP, q, plan, pool, window, head_dim, sm_scale, o, Some(lse), Some(rel), None,
+        ctx,
+        OP,
+        q,
+        plan,
+        pool,
+        window,
+        head_dim,
+        sm_scale,
+        o,
+        Some(lse),
+        Some(rel),
+        None,
     )
 }
 
@@ -901,7 +912,18 @@ pub fn prefill_rel_lse(
     const OP: &str = "attn.prefill";
     plan.accepts(OP, head_dim, Some(kv_heads), window)?;
     fa2_prefill(
-        ctx, OP, q, plan, pool, window, head_dim, sm_scale, o, Some(lse), None, Some(rel),
+        ctx,
+        OP,
+        q,
+        plan,
+        pool,
+        window,
+        head_dim,
+        sm_scale,
+        o,
+        Some(lse),
+        None,
+        Some(rel),
     )
 }
 

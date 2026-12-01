@@ -371,7 +371,11 @@ pub fn short_conv(
 ) -> Result<(), Error> {
     const OP: &str = "ssm.short_conv";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "short_conv_bfloat16" });
-    let entry = if coeff.is_some_and(|k| k.dtype == Dtype::F32) { "short_conv_bfloat16_f32" } else { entry };
+    let entry = if coeff.is_some_and(|k| k.dtype == Dtype::F32) {
+        "short_conv_bfloat16_f32"
+    } else {
+        entry
+    };
     let channels = nonzero(OP, "the conv's channel count", x.width)?;
     let rows = nonzero(OP, "rows", x.rows)?;
     let taps = nonzero(OP, "the conv width this statement states", conv_width)?;

@@ -525,7 +525,10 @@ pub fn relative_lse(
     let shape = Paged::of(OP, q, pool, window, true, head_dim)?;
     let entry = SDPA_DECODE_REL[head_point(OP, head_dim, &SDPA_WIDTHS)?];
     if entry.is_empty() {
-        return Err(refuse(OP, format!("no relative-bias decode is stamped at head width {head_dim}")));
+        return Err(refuse(
+            OP,
+            format!("no relative-bias decode is stamped at head width {head_dim}"),
+        ));
     }
     debug_assert!(
         bias.dtype == Dtype::F32
