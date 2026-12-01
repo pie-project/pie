@@ -1,7 +1,8 @@
-//! A short causal conv (`ssm.short_conv`: LFM2's, Inkling's on its keys and values) at a unit's
-//! roots (`ops/sconv.csl`): each root its chunk's channels, their taps and the history of their
-//! last rows (a lane slot's each in a decode step), no activation. It runs where its input is
-//! (a root kernel: a region step's interface, its own module).
+//! A short causal conv (`ssm.short_conv`: Inkling's on its keys, values and residual branches)
+//! at a unit's roots (`ops/sconv.csl`): each root its chunk's channels, their taps and the
+//! history of their last rows (a lane slot's each in a decode step), no activation, the row's
+//! own input added back (`conv(x) + x`, as every engine's). It runs where its input is (a root
+//! kernel: a region step's interface, its own module).
 
 use std::fmt::Write as _;
 

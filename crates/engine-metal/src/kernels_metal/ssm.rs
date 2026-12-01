@@ -345,8 +345,8 @@ fn conv_coeff(
             let groups = k.width / taps;
             if !matches!(k.dtype, Dtype::F32 | Dtype::Bf16)
                 || groups == 0
-                || k.width % taps != 0
-                || channels % groups != 0
+                || !k.width.is_multiple_of(taps)
+                || !channels.is_multiple_of(groups)
             {
                 return Err(Error::Unsupported { op });
             }

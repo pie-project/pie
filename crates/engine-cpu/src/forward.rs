@@ -864,7 +864,7 @@ impl Run<'_> {
                     Some(coeff) => {
                         let k = self.floats(coeff)?;
                         let groups = k.width / taps;
-                        if k.rows != xs.rows || groups == 0 || k.width % taps != 0 || ch % groups != 0 {
+                        if k.rows != xs.rows || groups == 0 || !k.width.is_multiple_of(taps) || !ch.is_multiple_of(groups) {
                             return Err(format!(
                                 "a short conv's own taps: {} wide for {ch} channels of {taps} taps",
                                 k.width

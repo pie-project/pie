@@ -100,8 +100,8 @@ fn own_taps(op: &'static str, coeff: Tensor, x: Tensor, conv_width: u32) -> Resu
     let groups = coeff.width / conv_width.max(1);
     if coeff.dtype != x.dtype
         || groups == 0
-        || coeff.width % conv_width != 0
-        || x.width % groups != 0
+        || !coeff.width.is_multiple_of(conv_width)
+        || !x.width.is_multiple_of(groups)
         || conv_width > CONV_K_MAX
     {
         return Err(refuse(

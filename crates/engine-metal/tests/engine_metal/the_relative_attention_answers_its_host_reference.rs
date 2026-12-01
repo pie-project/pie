@@ -32,7 +32,7 @@ fn the_relative_attention_answers_its_host_reference() {
         // unwritten slots may: a read past the row's own keys poisons it.
         let mut v = vals(k.len(), 19);
         {
-            let last = (base + (m - 1) / requests) as usize;
+            let last = base + (m - 1) / requests;
             let pages_of: Vec<u32> = (0..(np * requests) as u32).rev().collect();
             for r in 0..requests {
                 for t in last + 1..np * page {

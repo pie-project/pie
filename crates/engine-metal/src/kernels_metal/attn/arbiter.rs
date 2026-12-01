@@ -504,6 +504,38 @@ pub fn masked_with_scratch(
     )
 }
 
+/// [`super::relative_lse`] over a prompt's rows or a decode's.
+#[allow(clippy::too_many_arguments)]
+pub fn relative_prefill_lse(
+    ctx: &Ctx<'_>,
+    q: RaggedTensor,
+    plan: &PrefillPlan,
+    pool: &KvPool,
+    window: Option<u32>,
+    head_dim: u32,
+    kv_heads: u32,
+    sm_scale: f32,
+    bias: Tensor,
+    rel: poem_ir::Relative,
+    o: Tensor,
+    lse: Tensor,
+) -> Result<(), Error> {
+    kv_heads_agree("attn.paged", pool, head_dim, kv_heads)?;
+    super::relative_lse(
+        ctx,
+        q.data,
+        pool,
+        &as_decode(plan, plan.mask),
+        window,
+        head_dim,
+        sm_scale,
+        bias,
+        rel,
+        o,
+        lse,
+    )
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -536,34 +568,3 @@ mod tests {
     }
 }
 
-/// [`super::relative_lse`] over a prompt's rows or a decode's.
-#[allow(clippy::too_many_arguments)]
-pub fn relative_prefill_lse(
-    ctx: &Ctx<'_>,
-    q: RaggedTensor,
-    plan: &PrefillPlan,
-    pool: &KvPool,
-    window: Option<u32>,
-    head_dim: u32,
-    kv_heads: u32,
-    sm_scale: f32,
-    bias: Tensor,
-    rel: poem_ir::Relative,
-    o: Tensor,
-    lse: Tensor,
-) -> Result<(), Error> {
-    kv_heads_agree("attn.paged", pool, head_dim, kv_heads)?;
-    super::relative_lse(
-        ctx,
-        q.data,
-        pool,
-        &as_decode(plan, plan.mask),
-        window,
-        head_dim,
-        sm_scale,
-        bias,
-        rel,
-        o,
-        lse,
-    )
-}
