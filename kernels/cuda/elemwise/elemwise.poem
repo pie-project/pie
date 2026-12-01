@@ -31,6 +31,7 @@ def _rmsnorm_bf16(call, dev):
             entry = "pie_rmsnorm_fast_bf16",
             grid = [call.bucket_rows, heads, 1],
             block = [block_x, 1, 1],
+            programmatic = True,
             args = [
                 IN("x"),
                 IN("weight", offset = False),

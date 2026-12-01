@@ -2287,6 +2287,17 @@ impl LoadedPacks {
         let block = pass.block;
         #[cfg(not(feature = "rocm"))]
         let code = {
+            // A kernel that waits on its producer (`pdl_wait`) launches as a
+            // programmatic dependent where the device allows it (`kernel.pdl`),
+            // so it overlaps the producer's tail as the built-in arms do.
+            // SAFETY: an all-zero `CUlaunchAttribute` is a valid plain-data value.
+            let mut attr: dr::CUlaunchAttribute = unsafe { core::mem::zeroed() };
+            let programmatic = pass.programmatic && run.ctx().tuning().pdl();
+            if programmatic {
+                attr.id =
+                    dr::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+                attr.value.programmaticStreamSerializationAllowed = 1;
+            }
             let config = dr::CUlaunchConfig {
                 gridDimX: grid[0].max(1),
                 gridDimY: grid[1].max(1),
@@ -2296,8 +2307,12 @@ impl LoadedPacks {
                 blockDimZ: block[2].max(1),
                 sharedMemBytes: pass.shared_mem_bytes,
                 hStream: stream.cast(),
-                attrs: core::ptr::null_mut(),
-                numAttrs: 0,
+                attrs: if programmatic {
+                    &raw mut attr
+                } else {
+                    core::ptr::null_mut()
+                },
+                numAttrs: u32::from(programmatic),
             };
             // SAFETY: `func` is owned by `self.modules` for the Shell lifetime;
             // `arg_words` and `ptrs` outlive `cuLaunchKernelEx`.
@@ -3782,7 +3797,7 @@ mod rocm_attn_manifest_tests {
 
         // 3. When `hipcc` is installed (e.g. on ROCm hosts), compile every collected
         //    instantiation for `gfx942` with `-Rpass-analysis=kernel-resource-usage` and
-        //    assert `ScratchSize: 0` across every kernel.
+        //    assert `ScratchSize [bytes/lane]: 0` across every kernel.
         let Ok(ver) = Command::new("hipcc").arg("--version").output() else {
             return;
         };
@@ -3822,6 +3837,10 @@ mod rocm_attn_manifest_tests {
                 "--offload-arch=gfx942",
                 "-O3",
                 "-Rpass-analysis=kernel-resource-usage",
+                // The runtime JIT supplies the HIP runtime header
+                // (prim/device.hip); an offline probe must include it.
+                "-include",
+                "hip/hip_runtime.h",
             ])
             .arg("-I")
             .arg(&rocm_inc)
@@ -3840,7 +3859,12 @@ mod rocm_attn_manifest_tests {
         let mut saw_scratch_report = false;
         let mut spills: Vec<String> = Vec::new();
         for line in stderr.lines() {
-            if let Some(rest) = line.split("ScratchSize:").nth(1) {
+            // hipcc prints "ScratchSize [bytes/lane]: 0".
+            if let Some(rest) = line
+                .split_once("ScratchSize")
+                .and_then(|(_, tail)| tail.split_once(':'))
+                .map(|(_, rest)| rest)
+            {
                 saw_scratch_report = true;
                 let bytes: u64 = rest
                     .split_whitespace()

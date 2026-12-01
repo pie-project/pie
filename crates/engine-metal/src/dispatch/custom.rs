@@ -53,15 +53,8 @@ impl DispatchFused for Run<'_> {
     ) -> Result<bool, KernelError> {
         static PACKS: std::sync::LazyLock<crate::plugins::LoadedMetalPacks> =
             std::sync::LazyLock::new(crate::plugins::LoadedMetalPacks::builtin);
-        // A symbol this dispatch encodes itself takes its own encode; the
-        // manifest's launch answers the ones it does not (their configure
-        // grids are the manifests', not this crate's shaders').
         for cand in &cover.candidates {
-            let own = cand
-                .call
-                .as_ref()
-                .is_some_and(|call| !refuses_symbol(&call.symbol));
-            if !own && PACKS.try_dispatch(self, cand, rows)? {
+            if PACKS.try_dispatch(self, cand, rows)? {
                 return Ok(true);
             }
         }
