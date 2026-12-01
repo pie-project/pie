@@ -1325,18 +1325,20 @@ impl Bodies {
                 steps.push(Step::Island(cut));
                 continue;
             }
-            // What the instantiation holds on the device is what it took of
-            // the card's free bytes, landed: weighed as it is made, whatever
-            // the graph (one with conditional nodes holds one instantiation
-            // at a time, so no copies of it can be weighed apart).
-            let before = crate::device::free_bytes();
+            // What the instantiation holds on the device is what the card's
+            // bytes in use grew by, landed, less what its other processes put
+            // down meanwhile (a peer rank capturing its own bodies at the same
+            // moment): weighed as it is made, whatever the graph (one with
+            // conditional nodes holds one instantiation at a time, so no
+            // copies of it can be weighed apart).
+            let before = crate::device::own::used_now();
             let graph_edges = graph.edges().unwrap_or(0);
             let exec = graph.instantiate(at.stream)?;
             crate::device::ctx::sync(at.stream)?;
             let took = exec.nodes();
-            bytes = match (bytes, before, crate::device::free_bytes()) {
+            bytes = match (bytes, before, crate::device::own::used_now()) {
                 (Some(held), Some(before), Some(after)) => {
-                    Some(held + usize::try_from(before.saturating_sub(after)).unwrap_or(0))
+                    Some(held + usize::try_from(after.saturating_sub(before)).unwrap_or(0))
                 }
                 _ => None,
             };
