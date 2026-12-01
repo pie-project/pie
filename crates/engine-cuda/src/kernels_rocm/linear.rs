@@ -12,7 +12,7 @@ pub mod lane_gemm;
 pub mod routes;
 
 #[cfg(feature = "rocm")]
-mod gemv;
+pub(crate) mod gemv;
 /// The rates step's cached-read probe (`[rates] cached_gbps`).
 #[cfg(feature = "rocm")]
 pub use gemv::cached_read_probe;

@@ -151,8 +151,25 @@ pub(crate) fn skinny_norm_bf16(
         return Ok(false);
     };
     norm_aligned(OP, weight, &norm)?;
-    skinny_launch(ctx, weight, 0, out, m, n, k, epilogue, plan, Some(norm))?;
-    Ok(true)
+    match skinny_launch(ctx, weight, 0, out, m, n, k, epilogue, plan, Some(norm)) {
+        Ok(()) => Ok(true),
+        Err(err) if is_scratch_refusal(&err) => {
+            tracing::warn!(
+                "linear.skinny norm fold declined on HIP scratch ({err}); falling back to unfused"
+            );
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether `err` is a ROCm code-object late-buffer / scratch-spill refusal.
+pub(crate) fn is_scratch_refusal(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Backend { detail, .. }
+            if detail.contains("scratch") || detail.contains("asks the HIP runtime")
+    )
 }
 
 /// The skinny kernel's walk of a normed product, where it stages the rows
@@ -549,31 +566,56 @@ fn skinny_launch(
     norm: Option<SkinnyNorm>,
 ) -> Result<(), Error> {
     const OP: &str = "linear.skinny";
-    let (kernel, block_waves, smem) = skinny_kernel(m, k, epilogue, plan, norm.is_some())?;
-    let SkinnyPlan { waves, grid, .. } = plan;
-    let cap = match epilogue {
-        SkinnyEpilogue::Softcap(cap) => cap,
-        _ => 0.0,
-    };
-    let norm = norm.unwrap_or_default();
-    let mut args = vec![
-        ArgValue::Ptr(weight),
-        ArgValue::Ptr(act),
-        ArgValue::Ptr(out),
-        ArgValue::I32(n),
-        ArgValue::I32(k),
-        ArgValue::I32(waves.min(block_waves) as i32),
-        ArgValue::F32(cap),
-    ];
-    // The whole-product kernel takes no norm.
-    if !plan.quad {
-        args.push(ArgValue::of(&norm));
+    let norm_val = norm.unwrap_or_default();
+    let mut cur = plan;
+    loop {
+        let (kernel, block_waves, smem) = skinny_kernel(m, k, epilogue, cur, norm.is_some())?;
+        let SkinnyPlan { waves, grid, .. } = cur;
+        let cap = match epilogue {
+            SkinnyEpilogue::Softcap(cap) => cap,
+            _ => 0.0,
+        };
+        let mut args = vec![
+            ArgValue::Ptr(weight),
+            ArgValue::Ptr(act),
+            ArgValue::Ptr(out),
+            ArgValue::I32(n),
+            ArgValue::I32(k),
+            ArgValue::I32(waves.min(block_waves) as i32),
+            ArgValue::F32(cap),
+        ];
+        // The whole-product kernel takes no norm.
+        if !cur.quad {
+            args.push(ArgValue::of(&norm_val));
+        }
+        match ctx.fire(
+            OP,
+            Fire::at(kernel).apply(Launch::grid([grid, 1, 1], [64, block_waves, 1]).smem(smem)),
+            &args,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_scratch_refusal(&err) && !cur.quad && (cur.unrl > 1 || cur.yt > 1) => {
+                // Step down unroll/row-tile to a lower-VGPR non-spilling instantiation.
+                if cur.unrl > 1 {
+                    cur.unrl = 1;
+                } else {
+                    cur.yt = (cur.yt / 2).max(1);
+                }
+                let cus = cur.grid.max(1);
+                let rounds = |w: u32| n.unsigned_abs().div_ceil(cus * w * cur.yt);
+                let target = rounds(cur.block_waves);
+                cur.waves = (1..=cur.block_waves)
+                    .find(|&w| rounds(w) == target)
+                    .unwrap_or(cur.block_waves);
+                tracing::warn!(
+                    "linear.skinny hit HIP scratch ({err}); retrying with yt={}, unrl={}",
+                    cur.yt,
+                    cur.unrl
+                );
+            }
+            Err(err) => return Err(err),
+        }
     }
-    ctx.fire(
-        OP,
-        Fire::at(kernel).apply(Launch::grid([grid, 1, 1], [64, block_waves, 1]).smem(smem)),
-        &args,
-    )
 }
 
 /// The skinny kernel `plan` walks `m` rows of K `k` on with `epilogue`, its
@@ -724,8 +766,14 @@ pub(crate) fn skinnyt_norm(
         return Ok(false);
     }
     norm_aligned(OP, weight, &norm)?;
-    turn_launch(ctx, weight, 0, out, m, n, k, epilogue, Some(norm))?;
-    Ok(true)
+    match turn_launch(ctx, weight, 0, out, m, n, k, epilogue, Some(norm)) {
+        Ok(()) => Ok(true),
+        Err(err) if is_scratch_refusal(&err) => {
+            tracing::warn!("linear.skinnyt_norm declined on HIP scratch ({err}); falling back");
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Whether the turned kernel stages a normed product's rows (they and their
