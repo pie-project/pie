@@ -657,8 +657,7 @@ fn free_port_block() -> u16 {
     loop {
         let k = NEXT.fetch_add(1, Ordering::Relaxed);
         let base = 20_000 + ((seed + k * 7) % 1_200) * 16;
-        let free = (base..base + 16)
-            .all(|p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok());
+        let free = (base..base + 16).all(|p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok());
         if free {
             return base;
         }
@@ -791,9 +790,12 @@ fn tp_x_pp_shard_sigkill_mid_decode_answers_with_an_error() {
         BACKEND.label
     );
     match status {
+        // Exited, not killed: a signal (a write to the dead rank's socket
+        // under SIGPIPE's default) skips the error frames' flush.
         Some(status) => assert!(
-            !status.success(),
-            "pie serve exited 0 after a fatal shard fault\n{}",
+            status.code().is_some_and(|code| code != 0),
+            "pie serve did not exit non-zero by itself after a fatal shard fault \
+             ({status:?})\n{}",
             mesh.serve.logs_raw()
         ),
         None => panic!(
