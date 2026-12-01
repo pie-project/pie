@@ -2191,12 +2191,14 @@ impl<'c> Run<'c> {
     /// Whether `id` lives inside an EP expert region whose rows span every
     /// rank's received tokens (`world * bucket`) rather than this rank's
     /// local token window (`win->live_rows`).
+    #[cfg(feature = "device")]
     pub(crate) fn expert_shaped(&self, id: ValueId) -> bool {
         self.expert.get(id.0 as usize).copied().unwrap_or(false)
     }
 
     /// Declared IR `(dtype, last_const_dim)` for values without a single flat
     /// device `Tensor` (e.g. quantized multi-plane weights or KV pools).
+    #[cfg(feature = "device")]
     pub(crate) fn value_dtype_and_cols(&self, id: ValueId) -> Option<(poem_ir::Dtype, u32)> {
         let Ty::Tensor { dtype, shape } = &self.values.get(id.0 as usize)?.ty else {
             return None;
@@ -2885,7 +2887,6 @@ impl<'c> Run<'c> {
     /// (or `live_rows` in eager execution). Moving-window bodies (`plane == true`,
     /// `whole == false`) carry `ctx.pad().bucket == 0`, so their true row ceiling
     /// comes from `Standing::rows(span)` / `standing.pad.bucket`.
-    #[cfg(feature = "device")]
     pub(crate) fn window_bucket_rows(&self, live_rows: u32) -> u32 {
         let standing = self.standing();
         let span = self.window().span();
