@@ -17,7 +17,7 @@ poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 checkpoint = { path = "../checkpoint" }
 ztensor = { workspace = true }
 starlark = "0.14.2"
-allocative = "0.3.6"
+allocative = "0.4.0"
 starlark_derive = "0.14.2"
 anyhow = "1"
 blake3 = "1.8"

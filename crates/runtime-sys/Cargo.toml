@@ -14,7 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = "1.0"
-wasmtime = { version = "49.0.2", default-features = false, features = ["runtime", "component-model"] }
+wasmtime = { version = "51.0.0", default-features = false, features = ["runtime", "component-model"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
