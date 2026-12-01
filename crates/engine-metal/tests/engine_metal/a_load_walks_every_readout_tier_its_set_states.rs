@@ -9,7 +9,9 @@
 use engine_metal::serve::Seated;
 use engine_metal::{Lane, Shell};
 
-use super::a_scattered_pool_serves_the_same_logits::{fixture_of, load_with, word};
+use super::a_scattered_pool_serves_the_same_logits::{
+    Load, deployed_fixture, fixture_of, load_with, word,
+};
 
 #[test]
 fn a_load_walks_every_readout_tier_its_set_states() {
@@ -56,4 +58,40 @@ fn a_load_walks_every_readout_tier_its_set_states() {
             "a prompt of {rows} rows reading out each met a pipeline the walk did not build"
         );
     }
+}
+
+#[test]
+fn a_load_walks_the_quantized_mpp_row_band() {
+    let _device = crate::device_alone();
+    let Ok(device) = engine_metal::device::Context::bind() else {
+        return;
+    };
+    if !kernels_metal::tuning::apple10(device.family()) {
+        return;
+    }
+    let fixture = deployed_fixture("qwen35-tiny-u4g64-kv-bf16");
+    let mut shell = Load {
+        measure: engine::rates::Measuring::Skip,
+        ..Load::default()
+    }
+    .boot(&fixture)
+    .and_then(|mut shell| shell.raise_whole().map(|()| shell))
+    .expect("the quantized shell loads");
+    shell.warm_pipelines().expect("the walk runs");
+    shell.seal_pipelines().expect("the pipelines seal");
+    shell.open(0).expect("a slot opens");
+
+    let tokens = [11; 20];
+    let logits = shell
+        .fire_seated(&[Seated {
+            held: Some(0),
+            ..Seated::of(Lane {
+                slot: 0,
+                word: word(&fixture.trace, 20),
+                tokens: &tokens,
+            })
+        }])
+        .expect("a 20-row quantized prompt is served after sealing");
+    assert!(logits[0].iter().all(|value| value.is_finite()));
+    assert_eq!(shell.take_unbuilt_pipelines(), 0);
 }
