@@ -493,11 +493,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_catalog_loads_all_61_symbols_and_all_backends_with_zero_star_files() {
+    fn builtin_catalog_loads_all_63_symbols_and_all_backends_with_zero_star_files() {
         let pats = builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 61, "expected 61 unique symbols");
+        assert_eq!(unique_syms.len(), 63, "expected 63 unique symbols");
         assert!(builtin_specs("cuda").len() >= 25);
         assert!(builtin_specs("rocm").len() >= 4);
         assert!(builtin_specs("metal").len() >= 5);
@@ -788,6 +788,24 @@ mod tests {
                 call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
                 if spec.symbol == "fused.gate_sigmoid_mul" {
                     call.attrs.insert("per_head".into(), BoundAttr::Bool(false));
+                }
+                call.attrs.insert("threshold".into(), BoundAttr::F32(8.0));
+                if spec.symbol == "fused.res_blend" {
+                    for slot in ["prefix", "norm", "proj", "b0"] {
+                        call.dtypes.insert(slot.into(), Dtype::Bf16);
+                        call.cols.insert(slot.into(), 128);
+                    }
+                }
+                if spec.symbol == "fused.message_mix" {
+                    for (slot, dtype) in [
+                        ("h", Dtype::Bf16),
+                        ("m", Dtype::Bf16),
+                        ("forget", Dtype::Bf16),
+                        ("gain", Dtype::Bf16),
+                    ] {
+                        call.dtypes.insert(slot.into(), dtype);
+                        call.cols.insert(slot.into(), 128);
+                    }
                 }
 
                 let dev_sm100 = DevSnapshot {

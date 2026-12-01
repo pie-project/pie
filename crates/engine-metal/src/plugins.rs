@@ -661,7 +661,6 @@ mod tests {
                 "fused.moe_bias_sum",
                 "fused.moe_sigmoid_gate_add",
                 "fused.norm_gate",
-                "fused.res_blend",
             ]
         );
         // Each is one an arm fires.

@@ -113,3 +113,14 @@ def norm_gate(x, scale, res, gate, eps, temperature, next = None, next_plus_one 
         z = rmsnorm_plus_one(y, nw, next_eps) if next_plus_one else rmsnorm(y, nw, next_eps)
         return (y, z)
     return y
+
+def l2_clip(x, head_dim, threshold, scale = None):
+    """Each head's vector (times the per-channel `scale`, where given) scaled
+    down to L2 norm `threshold` where longer: `x · min(1, t / (‖x‖ + 1e-6))`,
+    in F32 (Inkling 2's query, key and relative-feature clips)."""
+    xf = x.cast(dtype.f32)
+    if scale != None:
+        xf = xf * x.weight(scale)
+    n = (xf * xf).sum_head(head_dim).sqrt()
+    f = ((n + 1e-6).recip() * threshold).min(1.0)
+    return (xf * f).cast(x.dtype())

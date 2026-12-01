@@ -1831,7 +1831,9 @@ dependencies = [
  "pie-poem-compiler",
  "pie-poem-ir",
  "poem-loop",
+ "serde_json",
  "state",
+ "ztensor",
 ]
 
 [[package]]

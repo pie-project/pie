@@ -331,6 +331,131 @@ pub fn causal_conv1d(
     )
 }
 
+/// Each row's own taps of a short conv (`[rows, groups * taps]` f32) and
+/// their group count, or none.
+fn conv_coeff(
+    ctx: &Ctx<'_>,
+    op: &'static str,
+    coeff: Option<Tensor>,
+    channels: u32,
+    taps: u32,
+) -> Result<[crate::kernels_metal::encode::ArgValue; 2], Error> {
+    Ok(match coeff {
+        Some(k) => {
+            let groups = k.width / taps;
+            if !matches!(k.dtype, Dtype::F32 | Dtype::Bf16)
+                || groups == 0
+                || !k.width.is_multiple_of(taps)
+                || !channels.is_multiple_of(groups)
+            {
+                return Err(Error::Unsupported { op });
+            }
+            [k.arg(), stated(op, groups)?.arg()]
+        }
+        None => [ctx.absent()?, 0i32.arg()],
+    })
+}
+
+/// A short causal conv with no activation (`ssm.short_conv`), one row a
+/// lane: each channel over the lane's last `conv_width - 1` rows and its
+/// own, the taps each row's own added where `coeff` states them.
+#[allow(clippy::too_many_arguments)]
+pub fn short_conv(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    weight: Tensor,
+    coeff: Option<Tensor>,
+    state: &RecurrentPool,
+    conv_width: u32,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.short_conv";
+    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "short_conv_bfloat16" });
+    let entry = if coeff.is_some_and(|k| k.dtype == Dtype::F32) { "short_conv_bfloat16_f32" } else { entry };
+    let channels = nonzero(OP, "the conv's channel count", x.width)?;
+    let rows = nonzero(OP, "rows", x.rows)?;
+    let taps = nonzero(OP, "the conv width this statement states", conv_width)?;
+    debug_assert_eq!(
+        u64::from(state.conv_state.width),
+        u64::from(taps) * u64::from(channels),
+        "a short conv's state bank is `conv_width` rows of channels"
+    );
+    let [k, groups] = conv_coeff(ctx, OP, coeff, channels, taps)?;
+    ctx.fire(
+        Fire::at("ssm/short_conv.metal", entry).apply(conv_grid(channels, rows)),
+        &[
+            x.arg(),
+            weight.arg(),
+            state.conv_state.arg(),
+            state.new_conv_state.arg_mut(),
+            state.slots.arg(),
+            y.arg_mut(),
+            stated(OP, channels)?.arg(),
+            stated(OP, taps)?.arg(),
+            k,
+            groups,
+            state.segments.arg(),
+        ],
+    )
+}
+
+/// [`short_conv`] over each lane's run of rows, landing the window as of
+/// each of `snapshots`' rows in its slot too.
+#[allow(clippy::too_many_arguments)]
+pub fn short_conv_chunked(
+    ctx: &Ctx<'_>,
+    x: RaggedTensor,
+    weight: Tensor,
+    coeff: Option<Tensor>,
+    state: &RecurrentPool,
+    conv_width: u32,
+    y: Tensor,
+    snapshots: Option<Snapshots>,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.short_conv";
+    let entry = dtype_dispatch!(OP, x.data.dtype, { Bf16 => "short_conv_chunked_bfloat16" });
+    let entry = if coeff.is_some_and(|k| k.dtype == Dtype::F32) {
+        "short_conv_chunked_bfloat16_f32"
+    } else {
+        entry
+    };
+    let channels = nonzero(OP, "the conv's channel count", x.data.width)?;
+    nonzero(OP, "rows", x.data.rows)?;
+    let taps = nonzero(OP, "the conv width this statement states", conv_width)?;
+    debug_assert_eq!(
+        u64::from(state.conv_state.width),
+        u64::from(taps) * u64::from(channels),
+        "a short conv's state bank is `conv_width` rows of channels"
+    );
+    let lanes = requests(OP, x)?;
+    let [snaps, lane0] = snapshot_args(ctx, OP, snapshots)?;
+    let [k, groups] = conv_coeff(ctx, OP, coeff, channels, taps)?;
+    let runs = x.data.rows.div_ceil(CONV_RUN_ROWS);
+    ctx.fire(
+        Fire::at("ssm/short_conv.metal", entry).apply(Grid::of(
+            [channels, lanes, runs],
+            [channels.min(CONV_GROUP), 1, 1],
+        )),
+        &[
+            x.data.arg(),
+            x.indptr.arg(),
+            weight.arg(),
+            state.conv_state.arg(),
+            state.new_conv_state.arg_mut(),
+            state.slots.arg(),
+            y.arg_mut(),
+            stated(OP, channels)?.arg(),
+            stated(OP, taps)?.arg(),
+            stated(OP, CONV_RUN_ROWS)?.arg(),
+            snaps,
+            lane0,
+            k,
+            groups,
+            state.segments.arg(),
+        ],
+    )
+}
+
 /// A conv's per-channel bias (Mamba-2's), added before the activation.
 fn conv_bias(
     ctx: &Ctx<'_>,

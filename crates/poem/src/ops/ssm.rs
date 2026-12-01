@@ -36,18 +36,39 @@ pub fn causal_conv1d_dilated(
     y
 }
 
-pub fn short_conv(x: &Value, weight: &Weight, state: ValueId, conv_width: u32) -> Value {
+pub fn short_conv(
+    x: &Value,
+    weight: &Weight,
+    state: ValueId,
+    conv_width: u32,
+    coeff: Option<&Value>,
+) -> Value {
+    if let Some(coeff) = coeff {
+        let taps = u64::from(conv_width);
+        assert!(
+            (coeff.dtype() == Dtype::F32 || coeff.dtype() == x.dtype())
+                && coeff.width().is_multiple_of(taps)
+                && x.width().is_multiple_of(coeff.width() / taps),
+            "a short conv's own taps are f32 or its rows' dtype, a run of {conv_width} for each \
+             of an equal split of its {} channels (got {} wide)",
+            x.width(),
+            coeff.width()
+        );
+    }
     let r = x.rec();
     let y = r.fresh(x.ty().clone());
+    let mut ins = vec![x];
+    ins.extend(coeff);
     r.push(
         Ssm::ShortConv {
             x: x.id(),
             weight: r.weight(weight),
             state,
+            coeff: coeff.map(Value::id),
             conv_width,
             y: y.id(),
         },
-        &[x],
+        &ins,
     );
     y
 }

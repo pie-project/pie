@@ -76,7 +76,8 @@ template <
     bool FAST_FULL,
     int BN,
     bool SELECTED = false,
-    bool PACKED = false>
+    bool PACKED = false,
+    bool REL = false>
 inline void sdpa_paged_decode_body(
     const device T* queries,
     const device T* k_pages,
@@ -108,7 +109,15 @@ inline void sdpa_paged_decode_body(
     uint3 tid,
     uint3 tpg,
     uint simd_gid,
-    uint simd_lid) {
+    uint simd_lid,
+    // With `REL` (Inkling's): each row's relative bias, `extent` a head
+    // (`[rows, heads * extent]` f32), added to a score at its key's distance
+    // below `extent`; the biased score times `1 + log_alpha · ln(n /
+    // log_floor)` past `log_floor` keys (`n` the row's position + 1).
+    const device float* rel_bias = nullptr,
+    const int rel_extent = 0,
+    const float log_floor = 0.0f,
+    const float log_alpha = 0.0f) {
   static_assert(
       !(WITH_SINK && WITH_LSE),
       "a folded sink and a published lse are two readings of one denominator");
@@ -163,12 +172,22 @@ inline void sdpa_paged_decode_body(
   for (int i = 0; i < qk_per_thread; i++) q[i] = static_cast<U>(scale) * queries[i];
   for (int i = 0; i < v_per_thread; i++) o[i] = 0;
 
+  U rel_tau = 1;
+  const device float* rel_row = rel_bias;
+  if constexpr (REL) {
+    const float ratio = float(q_pos + 1) / log_floor;
+    if (log_alpha != 0.0f && log_floor > 0.0f && ratio > 1.0f) {
+      rel_tau = 1.0f + log_alpha * metal::precise::log(ratio);
+    }
+    rel_row = rel_bias + (size_t(row) * size_t(n_q_heads) + size_t(q_batch_head_idx)) * size_t(rel_extent);
+  }
+
   U max_score = NEG_INF;
   U sum_exp_score = 0;
 
   const bool masked = mask_word != 0;
 
-  auto absorb = [&](uint page, uint off) {
+  auto absorb = [&](uint page, uint off, int kp) {
     const size_t kcell = pie_page_at(page, k_page, kv_unit) + (off * k_row);
     const size_t vcell = pie_page_at(page, v_page, kv_unit) + (off * v_row);
     if constexpr (PACKED) {
@@ -200,6 +219,11 @@ inline void sdpa_paged_decode_body(
     U score = 0;
     for (int j = 0; j < qk_per_thread; j++) score += q[j] * k[j];
     score = simd_sum(score);
+    if constexpr (REL) {
+      const int d = q_pos - kp;
+      if (d >= 0 && d < rel_extent) score += rel_row[d];
+      score *= rel_tau;
+    }
     U factor, exp_score;
     sdpa_online_update(score, max_score, sum_exp_score, factor, exp_score);
     for (int j = 0; j < v_per_thread; j++) o[j] = o[j] * factor + exp_score * v[j];
@@ -238,11 +262,11 @@ inline void sdpa_paged_decode_body(
       const int c = srow[n / ratio];
       if (c < 0 || c >= nblocks) continue;
       const int kp = c * ratio + (n % ratio);
-      if (attends(kp)) absorb(kv_page_indices[page_base + kp / stride], uint(kp % stride));
+      if (attends(kp)) absorb(kv_page_indices[page_base + kp / stride], uint(kp % stride), kp);
     }
     // The open block the selection cannot name: its cells are never complete.
     for (int kp = nblocks * ratio + int(simd_gid); kp < j_end; kp += BN) {
-      if (attends(kp)) absorb(kv_page_indices[page_base + kp / stride], uint(kp % stride));
+      if (attends(kp)) absorb(kv_page_indices[page_base + kp / stride], uint(kp % stride), kp);
     }
   } else if (last_page - first_page + 1 >= BN) {
     for (int pix = first_page + simd_gid; pix <= last_page; pix += BN) {
@@ -250,7 +274,7 @@ inline void sdpa_paged_decode_body(
       const int lo = max(kv_start, pix * stride);
       const int hi = min(last_kp, pix * stride + stride - 1);
       for (int kp = lo; kp <= hi; ++kp) {
-        if (attends(kp)) absorb(page, uint(kp - pix * stride));
+        if (attends(kp)) absorb(page, uint(kp - pix * stride), kp);
       }
     }
   } else {
@@ -273,7 +297,7 @@ inline void sdpa_paged_decode_body(
         page = kv_page_indices[page_base + page_ix];
         off = uint(page_off);
       }
-      if (attends(kp)) absorb(page, off);
+      if (attends(kp)) absorb(page, off, kp);
     }
   }
 
@@ -539,6 +563,54 @@ template <typename T, int D, int V = D>
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
       sinks, lse, outputs, max_scores, sum_exp_scores, factors, final_sum,
       nullptr, 0, 1, tid, tpg, simd_gid, simd_lid);
+}
+
+// `sdpa_paged_decode_lse` with Inkling's relative bias and log scale
+// (`sdpa_paged_decode_body`'s `REL`).
+template <typename T, int D, int V = D>
+[[kernel]] [[max_total_threads_per_threadgroup(1024)]] void sdpa_paged_decode_rel(
+    const device T* queries     [[buffer(0)]],
+    const device T* k_pages     [[buffer(1)]],
+    const device T* v_pages     [[buffer(2)]],
+    device T* out               [[buffer(3)]],
+    const constant int& gqa_factor          [[buffer(4)]],
+    const device int* position_ids          [[buffer(5)]],
+    const device int* req_of_token          [[buffer(6)]],
+    const device uint* kv_page_indices      [[buffer(7)]],
+    const device uint* kv_page_indptr       [[buffer(8)]],
+    const constant int& page_size           [[buffer(9)]],
+    const constant int& n_kv_heads          [[buffer(10)]],
+    const constant float& scale             [[buffer(11)]],
+    const device uchar* attention_mask      [[buffer(12)]],
+    const device uint& attention_mask_stride[[buffer(13)]],
+    const device uint* attention_mask_enabled [[buffer(14)]],
+    const constant int& window                 [[buffer(15)]],
+    const device T* sinks                      [[buffer(16)]],
+    device float* lse                          [[buffer(17)]],
+    const constant ulong& k_page_stride [[buffer(18)]],
+    const constant ulong& v_page_stride [[buffer(19)]],
+    const constant ulong& k_offset [[buffer(20)]],
+    const constant ulong& v_offset [[buffer(21)]],
+    const device float* rel_bias  [[buffer(22)]],
+    const constant int& rel_extent [[buffer(23)]],
+    const constant float& log_floor [[buffer(24)]],
+    const constant float& log_alpha [[buffer(25)]],
+    uint3 tid       [[threadgroup_position_in_grid]],
+    uint3 tpg       [[threadgroups_per_grid]],
+    uint simd_gid   [[simdgroup_index_in_threadgroup]],
+    uint simd_lid   [[thread_index_in_simdgroup]]) {
+  constexpr int BN = 32;
+  threadgroup float outputs[sdpa_decode_outputs<BN>()];
+  threadgroup float max_scores[BN];
+  threadgroup float sum_exp_scores[BN];
+  threadgroup float factors[BN];
+  threadgroup float final_sum[1];
+  sdpa_paged_decode_body<T, D, V, false, true, 0, false, BN, false, false, true>(
+      queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
+      kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
+      attention_mask, attention_mask_stride, attention_mask_enabled, window,
+      sinks, lse, outputs, max_scores, sum_exp_scores, factors, final_sum,
+      nullptr, 0, 1, tid, tpg, simd_gid, simd_lid, rel_bias, rel_extent, log_floor, log_alpha);
 }
 
 constant constexpr int kSdpaQT = 32;
@@ -1147,3 +1219,19 @@ instantiate_sdpa_paged_lse(bfloat16, bfloat, 128, 128)
 instantiate_sdpa_paged_lse(bfloat16, bfloat, 256, 256)
 instantiate_sdpa_paged_lse(bfloat16, bfloat, 512, 512)
 
+
+#define instantiate_sdpa_paged_rel(name, itype, d, v)                      \
+  template [[host_name("sdpa_paged_decode_rel_" #name "_d_" #d)]]          \
+  [[kernel]] void sdpa_paged_decode_rel<itype, d, v>(                      \
+      const device itype*, const device itype*, const device itype*,       \
+      device itype*, const constant int&, const device int*,               \
+      const device int*, const device uint*, const device uint*,           \
+      const constant int&, const constant int&, const constant float&,     \
+      const device uchar*, const device uint&, const device uint*,        \
+      const constant int&, const device itype*, device float*,             \
+      PIE_KV_LAYOUT_TYPES const device float*, const constant int&,        \
+      const constant float&, const constant float&, uint3, uint3, uint, uint);
+
+instantiate_sdpa_paged_rel(bfloat16, bfloat, 64, 64)
+instantiate_sdpa_paged_rel(bfloat16, bfloat, 128, 128)
+instantiate_sdpa_paged_rel(bfloat16, bfloat, 256, 256)

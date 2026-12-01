@@ -86,8 +86,8 @@ fn effective_op_count(trace: &Trace) -> usize {
 #[test]
 fn every_models_lib_composite_helper_is_anchored_by_its_cover() {
     let snippet = r#"
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_plus_one", "rmsnorm_per_head", "rmsnorm_per_head_plus_one", "rmsnorm_no_scale", "rmsnorm_grouped_plus_one", "rmsnorm_gated", "layernorm", "layernorm_no_scale", "standardize", "norm_gate")
-load("//lib/elemwise.poem", "residual_add", "gated_residual_add", "add_bias", "clamp", "clamp_learned", "snake", "gate_sigmoid_mul", "gate_sigmoid_mul_heads", "ple_gate", "modulate", "hadamard_plain", "hadamard_signed")
+load("//lib/norm.poem", "l2_clip", "rmsnorm", "rmsnorm_plus_one", "rmsnorm_per_head", "rmsnorm_per_head_plus_one", "rmsnorm_no_scale", "rmsnorm_grouped_plus_one", "rmsnorm_gated", "layernorm", "layernorm_no_scale", "standardize", "norm_gate")
+load("//lib/elemwise.poem", "message_mix", "residual_add", "gated_residual_add", "add_bias", "clamp", "clamp_learned", "snake", "gate_sigmoid_mul", "gate_sigmoid_mul_heads", "ple_gate", "modulate", "hadamard_plain", "hadamard_signed")
 load("//lib/mlp.poem", "glu", "gating", "relu2", "moe_bias_sum", "moe_sigmoid_gate_add")
 load("//lib/ssm.poem", "gdn_gates")
 load("//lib/attn.poem", "logit_softcap", "merge_lse", "mla_latents", "mla_latents_rope", "index_rope", "index_layernorm_rope")
@@ -116,6 +116,9 @@ _case("layernorm_no_scale", "fused.layernorm", lambda p: p.export("out", layerno
 _case("standardize", "fused.standardize", lambda p: p.export("out", standardize(p.rows("x", 128), p.weight("b", [128]), p.weight("s", [128]))))
 _case("norm_gate", "fused.norm_gate", lambda p: p.export("out", norm_gate(p.rows("x", 128), p.weight("s", [128]), p.rows("r", 128), p.weight("g", [128]), 1e-6, 1.0)))
 
+_case("l2_clip_scaled", "fused.l2_clip", lambda p: p.export("out", l2_clip(p.rows("x", 256), 64, 22.6, scale = p.weight("s", [256]))))
+_case("l2_clip", "fused.l2_clip", lambda p: p.export("out", l2_clip(p.rows("x", 256), 16, 8.0)))
+_case("message_mix", "fused.message_mix", lambda p: p.export("out", message_mix(p.rows("h", 128), p.rows("m", 128), p.rows("f", 128), p.rows("g", 128))))
 _case("residual_add", "fused.residual_add", lambda p: p.export("out", residual_add(p.rows("x", 128), p.rows("y", 128))))
 _case("gated_residual_add", "fused.residual_add", lambda p: p.export("out", gated_residual_add(p.rows("x", 128), p.rows("g", 128), p.rows("y", 128), p.indices("lane"))))
 _case("add_bias", "fused.add_bias", lambda p: p.export("out", add_bias(p.weight("b", [128]), p.rows("x", 128))))

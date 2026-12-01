@@ -104,6 +104,7 @@ def _metal_residual_add_bf16(call, dev):
                 1 if has_lanes else 0,
             ],
         )
+    # A thread an element over every row, unbounded: exactly `rows * w` lanes.
     return launch(
         source = "pointwise.metal",
         entry = "residual_add_bfloat16",
@@ -585,4 +586,88 @@ kernel(
     stage = "pre",
     unconditional = True,
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_modulate_bf16)],
+)
+
+# fused.l2_clip (Inkling 2's query, key and relative-feature clips)
+def _metal_l2_clip_bf16(call, dev):
+    w = call.cols("x")
+    hd = call.attr("head_dim")
+    threshold = call.attr("threshold")
+    if hd == None or threshold == None or hd <= 0 or w % hd != 0:
+        return None
+    scaled = call.has("scale")
+    if scaled and call.dtype("scale") != dtype.bf16:
+        return None
+    heads = w // hd
+    return launch(
+        source = "inkling.metal",
+        entry = "l2_clip_bfloat16",
+        grid = [call.bucket_rows * heads, 1, 1],
+        block = [32, 1, 1],
+        args = [IN("x"), IN("scale", offset = False) if scaled else IN("x"), OUT("y"), threshold, hd, heads, 1 if scaled else 0],
+    )
+
+kernel(
+    "fused.l2_clip",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_l2_clip_bf16)],
+)
+
+# fused.message_mix (Inkling 2's loop message gate)
+def _metal_message_mix(call, dev):
+    w = call.cols("h")
+    if w <= 0 or call.dtype("forget") != dtype.bf16 or call.dtype("gain") != dtype.bf16:
+        return None
+    return launch(
+        source = "inkling.metal",
+        entry = "message_mix",
+        grid = [(w + 255) // 256, call.bucket_rows, 1],
+        block = [256, 1, 1],
+        args = [IN("h"), IN("m"), IN("forget"), IN("gain"), OUT("y"), w],
+    )
+
+kernel(
+    "fused.message_mix",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"h.dtype": dtype.bf16}, configure = _metal_message_mix)],
+)
+
+# fused.res_blend: an attention residual's softmax blend (Kimi K3's, Inkling
+# 2's) over its candidate blocks where they lie, each bound on its own.
+def _metal_res_blend(call, dev):
+    w = call.cols("prefix")
+    if w <= 0:
+        return None
+    k = 0
+    for i in range(12):
+        if call.has("b{}".format(i)):
+            k = i + 1
+    if k == 0:
+        return None
+    dt = call.dtype("prefix")
+    if call.dtype("norm") != dt or call.dtype("proj") != dt:
+        return None
+    entry = "res_blend_blocks_bfloat16" if dt == dtype.bf16 else "res_blend_blocks_float32"
+    blocks = [IN("b{}".format(i) if i < k else "b0") for i in range(12)]
+    return launch(
+        source = "inkling.metal",
+        entry = entry,
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("prefix"), IN("norm", offset = False), IN("proj", offset = False), OUT("y"), k, w, call.attr("eps", 1e-6)] + blocks,
+    )
+
+kernel(
+    "fused.res_blend",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"prefix.dtype": dtype.bf16}, configure = _metal_res_blend),
+        variant(when = {"prefix.dtype": dtype.f32}, configure = _metal_res_blend),
+    ],
 )

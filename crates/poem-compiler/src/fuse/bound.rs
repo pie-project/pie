@@ -598,6 +598,29 @@ fn try_bind_builtin(
             vec![Some(m.value("y"))],
             vec![],
         ),
+        "fused.l2_clip" => build(
+            sym,
+            alt,
+            vec![Some(m.value("x")), m.get("scale")],
+            vec![Some(m.value("y"))],
+            vec![
+                BoundAttr::F32(m.f32("threshold")),
+                BoundAttr::Str("per_head".into()),
+                BoundAttr::U32(m.u32("d")),
+            ],
+        ),
+        "fused.message_mix" => build(
+            sym,
+            alt,
+            vec![
+                Some(m.value("h")),
+                Some(m.value("m")),
+                Some(m.value("forget")),
+                Some(m.value("gain")),
+            ],
+            vec![Some(m.value("y"))],
+            vec![],
+        ),
         "fused.snake" => build(
             sym,
             alt,

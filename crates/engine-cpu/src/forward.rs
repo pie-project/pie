@@ -66,6 +66,14 @@ struct Rows<'a> {
     v: &'a [f32],
 }
 
+/// What a row of paged attention reads beyond its causal keys: the last
+/// `window` keys alone, and a relative bias table (`[rows, heads * extent]`)
+/// with its extent and log scale.
+struct Reach {
+    window: Option<usize>,
+    rel: Option<(Vec<f32>, poem_ir::Relative)>,
+}
+
 impl Rows<'_> {
     fn row(&self, r: usize) -> &[f32] {
         &self.v[r * self.width..(r + 1) * self.width]
@@ -1187,13 +1195,15 @@ impl Run<'_> {
     }
 
     /// A recurrent mixer: a short causal conv (`ssm.short_conv`), each channel over its last
-    /// `conv_width` rows, no activation; a row at position 0 starts from a cleared state.
+    /// `conv_width` rows, no activation, its input added back (`conv(x) + x`, as every
+    /// engine's); a row at position 0 starts from a cleared state.
     fn ssm(&mut self, op: &Ssm) -> Result<(), String> {
         match *op {
             Ssm::ShortConv {
                 x,
                 weight,
                 state,
+                coeff,
                 conv_width,
                 y,
             } => {
@@ -1208,6 +1218,22 @@ impl Run<'_> {
                         w.v.len()
                     ));
                 }
+                // A row's own taps, a run of `taps` for each equal run of
+                // channels, added to the weight's.
+                let own = match coeff {
+                    Some(coeff) => {
+                        let k = self.floats(coeff)?;
+                        let groups = k.width / taps;
+                        if k.rows != xs.rows || groups == 0 || !k.width.is_multiple_of(taps) || !ch.is_multiple_of(groups) {
+                            return Err(format!(
+                                "a short conv's own taps: {} wide for {ch} channels of {taps} taps",
+                                k.width
+                            ));
+                        }
+                        Some((k.v.to_vec(), groups))
+                    }
+                    None => None,
+                };
                 let (rows, xv, wv) = (xs.rows, xs.v.to_vec(), w.v.to_vec());
                 let lane = &mut self.lanes[c as usize];
                 let held = (taps - 1) * ch;
@@ -1218,11 +1244,18 @@ impl Run<'_> {
                     }
                     let xr = &xv[r * ch..(r + 1) * ch];
                     for i in 0..ch {
-                        let mut acc = wv[i * taps + taps - 1] * xr[i];
+                        let tap = |j: usize| match &own {
+                            Some((k, groups)) => {
+                                let g = i / (ch / groups);
+                                wv[i * taps + j] + k[(r * groups + g) * taps + j]
+                            }
+                            None => wv[i * taps + j],
+                        };
+                        let mut acc = tap(taps - 1) * xr[i];
                         for j in 0..taps - 1 {
-                            acc += wv[i * taps + j] * lane.hist[j * ch + i];
+                            acc += tap(j) * lane.hist[j * ch + i];
                         }
-                        out.push(acc);
+                        out.push(acc + xr[i]);
                     }
                     lane.hist.drain(..ch.min(held));
                     lane.hist.extend_from_slice(&xr[..ch.min(held)]);
@@ -1271,18 +1304,60 @@ impl Run<'_> {
                 cache,
                 mask: _,
                 selection: None,
-                bias: None,
+                bias,
                 floor: None,
-                window: None,
+                window,
                 head_dim,
                 causal: true,
                 sm_scale,
                 selected: None,
-                rel: None,
+                rel,
                 o,
                 lse,
                 ..
-            } => self.attend(q, cache, head_dim as usize, sm_scale, o, lse),
+            } => {
+                let reach = Reach {
+                    window: window.map(|w| w as usize),
+                    rel: match (bias, rel) {
+                        (Some(b), Some(rel)) => Some((self.floats(b)?.v.to_vec(), rel)),
+                        (None, None) => None,
+                        _ => return Err("a relative bias without its extent".into()),
+                    },
+                };
+                self.attend(q, cache, head_dim as usize, sm_scale, &reach, o, lse)
+            }
+            // `o` rescaled by each head's share beside its sink logit:
+            // `o · 1 / (1 + exp(sink − lse))`, the sink one a head every row
+            // shares (`[heads]`) or each row's own (`[rows, heads]`).
+            Attn::Sink {
+                o,
+                lse,
+                sink,
+                head_dim,
+                o_out,
+            } => {
+                let (os, ls, ss) = (self.floats(o)?, self.floats(lse)?, self.floats(sink)?);
+                let (rows, width, hd) = (os.rows, os.width, head_dim as usize);
+                let heads = width / hd;
+                let per_row = ss.v.len() == rows * heads && rows > 1;
+                if !per_row && ss.v.len() != heads {
+                    return Err(format!(
+                        "a sink of {} logits for {rows} rows of {heads} heads",
+                        ss.v.len()
+                    ));
+                }
+                let mut out = os.v.to_vec();
+                for t in 0..rows {
+                    for h in 0..heads {
+                        let sk = ss.v[if per_row { t * heads + h } else { h }];
+                        let keep = 1.0 / (1.0 + (sk - ls.v[t * heads + h]).exp());
+                        for x in &mut out[t * width + h * hd..][..hd] {
+                            *x *= keep;
+                        }
+                    }
+                }
+                self.put(o_out, rows, out)
+            }
             Attn::ScoreCapture {
                 q,
                 cache,
@@ -1311,13 +1386,18 @@ impl Run<'_> {
         }
     }
 
-    /// Each row's query against its lane's keys up to its position.
+    /// Each row's query against its lane's keys up to its position (the last
+    /// `window` of them, itself included, where stated), each score plus its
+    /// row's relative bias at the key's distance below `extent` and the sum
+    /// times the log scale `1 + alpha · ln(n / floor)` past `floor` keys.
+    #[allow(clippy::too_many_arguments)]
     fn attend(
         &mut self,
         q: ValueId,
         cache: ValueId,
         hd: usize,
         scale: f32,
+        reach: &Reach,
         o: ValueId,
         lse: Option<ValueId>,
     ) -> Result<(), String> {
@@ -1336,16 +1416,32 @@ impl Run<'_> {
             for h in 0..heads {
                 let qh = &q.row(t)[h * hd..(h + 1) * hd];
                 let kh = h / group;
-                let mut scores = Vec::with_capacity(p + 1);
-                for at in 0..=p {
+                let first = reach.window.map_or(0, |w| (p + 1).saturating_sub(w));
+                let tau = match &reach.rel {
+                    Some((_, rel)) if rel.log_alpha != 0.0 && rel.log_floor != 0 => {
+                        let ratio = (p + 1) as f32 / rel.log_floor as f32;
+                        if ratio > 1.0 { 1.0 + rel.log_alpha * ratio.ln() } else { 1.0 }
+                    }
+                    _ => 1.0,
+                };
+                let mut scores = Vec::with_capacity(p + 1 - first);
+                for at in first..=p {
                     let k = lane.k.get(at).and_then(Option::as_ref);
                     let k = k.ok_or_else(|| format!("no key at position {at}"))?;
-                    scores.push(dot(qh, &k[kh * hd..(kh + 1) * hd]) * scale);
+                    let mut sc = dot(qh, &k[kh * hd..(kh + 1) * hd]) * scale;
+                    if let Some((table, rel)) = &reach.rel {
+                        let (d, extent) = (p - at, rel.extent as usize);
+                        if d < extent {
+                            sc += table[(t * heads + h) * extent + d];
+                        }
+                    }
+                    scores.push(sc * tau);
                 }
                 let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let sum: f32 = scores.iter().map(|s| (s - max).exp()).sum();
                 let row = &mut out[t * q.width + h * hd..][..hd];
-                for (at, s) in scores.iter().enumerate() {
+                for (i, s) in scores.iter().enumerate() {
+                    let at = first + i;
                     let w = (s - max).exp() / sum;
                     let v = lane.v[at].as_ref().ok_or("a key without its value")?;
                     for (o, v) in row.iter_mut().zip(&v[kh * hd..(kh + 1) * hd]) {
@@ -1701,6 +1797,39 @@ impl Run<'_> {
                     }
                     self.put(y, rows, out)
                 }
+            }
+            // bias[row, h, d] = Σ_j r[row, h, j] · proj[j, d], f32.
+            Linear::RelBias {
+                x,
+                w,
+                heads,
+                d_rel,
+                extent,
+                y,
+            } => {
+                let (r, w) = (self.floats(x)?, self.floats(w)?);
+                let (heads, d_rel, extent) = (heads as usize, d_rel as usize, extent as usize);
+                if r.width != heads * d_rel || w.v.len() != d_rel * extent {
+                    return Err(format!(
+                        "a relative bias of {} features a row over {} profile values",
+                        r.width,
+                        w.v.len()
+                    ));
+                }
+                let mut out = vec![0.0f32; r.rows * heads * extent];
+                for t in 0..r.rows {
+                    for h in 0..heads {
+                        let rr = &r.row(t)[h * d_rel..(h + 1) * d_rel];
+                        let dst = &mut out[(t * heads + h) * extent..][..extent];
+                        for (j, &rj) in rr.iter().enumerate() {
+                            for (o, &pj) in dst.iter_mut().zip(&w.v[j * extent..(j + 1) * extent]) {
+                                *o += rj * pj;
+                            }
+                        }
+                    }
+                }
+                let rows = r.rows;
+                self.put(y, rows, out)
             }
             Linear::BatchedMatmul {
                 act,
@@ -2199,6 +2328,113 @@ impl Run<'_> {
 mod tests {
     use super::*;
     use poem_ir::{ActFn, Output as IrOutput, Param, ParamLayout, ParamPlacement};
+
+    /// `attn.sink` rescales each head of each row by its share beside its
+    /// sink logit, `1 / (1 + exp(sink - lse))`: a sink a head every row
+    /// shares (`[heads]`) and each row's own (`[rows, heads]`, Inkling 2's).
+    #[test]
+    fn a_sink_of_a_head_or_of_a_row_rescales_by_its_share() {
+        let (rows, heads, hd) = (2usize, 2usize, 2usize);
+        let o: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.0, -3.0];
+        let lse: Vec<f32> = vec![0.25, 1.5, -0.5, 2.0];
+        for per_row in [false, true] {
+            let sink: Vec<f32> = if per_row { vec![0.0, 1.0, -2.0, 3.0] } else { vec![0.5, -1.0] };
+            let mut trace = Trace {
+                name: "cpu_sink_test".into(),
+                platform: poem_ir::Platform::Cuda,
+                params: Vec::new(),
+                caches: Vec::new(),
+                values: Vec::new(),
+                nodes: Vec::new(),
+                outputs: Vec::new(),
+                drafter: None,
+                facts: poem_ir::Facts::default(),
+                inputs: Vec::new(),
+                covers: Vec::new(),
+                cover_hints: Vec::new(),
+                banks: Vec::new(),
+                ragged_axes: Vec::new(),
+            };
+            let shapes: [(&str, Vec<u64>, Dtype); 3] = [
+                ("o", vec![rows as u64, (heads * hd) as u64], Dtype::Bf16),
+                ("lse", vec![rows as u64, heads as u64], Dtype::F32),
+                ("sink", if per_row { vec![rows as u64, heads as u64] } else { vec![heads as u64] }, Dtype::F32),
+            ];
+            for (name, shape, dtype) in &shapes {
+                trace.params.push(Param {
+                    name: (*name).into(),
+                    shape: shape.clone(),
+                    dtype: *dtype,
+                    source: ParamSource::Checkpoint,
+                    shard: Split::Replicated,
+                    layout: ParamLayout::Natural,
+                    placement: ParamPlacement::Device,
+                    experts: None,
+                });
+                trace.values.push(poem_ir::ValueDecl {
+                    def: Def::Weight(trace.params.len() as u32 - 1),
+                    ty: Ty::Tensor {
+                        shape: shape.iter().map(|&d| Dim::Const(d)).collect(),
+                        dtype: *dtype,
+                    },
+                });
+            }
+            let out = ValueId(trace.values.len() as u32);
+            trace.values.push(poem_ir::ValueDecl {
+                def: Def::Op(0),
+                ty: Ty::Tensor {
+                    shape: vec![Dim::Const(rows as u64), Dim::Const((heads * hd) as u64)],
+                    dtype: Dtype::Bf16,
+                },
+            });
+            trace.nodes.push(poem_ir::Node {
+                op: Operation::Attn(Attn::Sink {
+                    o: ValueId(0),
+                    lse: ValueId(1),
+                    sink: ValueId(2),
+                    head_dim: hd as u32,
+                    o_out: out,
+                }),
+                guard: Guard::Always,
+            });
+            trace.outputs.push(IrOutput {
+                name: "out".into(),
+                value: out,
+                grid: None,
+                planes: Vec::new(),
+            });
+            let (o2, lse2, sink2) = (o.clone(), lse.clone(), sink.clone());
+            let weights = move |name: &str, _n: usize| -> Vec<f32> {
+                match name {
+                    "o" => o2.clone(),
+                    "lse" => lse2.clone(),
+                    _ => sink2.clone(),
+                }
+            };
+            let got = Forward::new(trace, None, &weights)
+                .expect("forward")
+                .step(&[0, 0], 0, 0)
+                .expect("step");
+            let Values::F32(got) = &got[0].values else {
+                panic!("f32 rows")
+            };
+            for t in 0..rows {
+                for h in 0..heads {
+                    let s = if per_row { sink[t * heads + h] } else { sink[h] };
+                    let keep = 1.0 / (1.0 + (s - lse[t * heads + h]).exp());
+                    for d in 0..hd {
+                        let i = t * heads * hd + h * hd + d;
+                        assert!(
+                            (got[i] - o[i] * keep).abs() <= 1e-2 * o[i].abs().max(1.0),
+                            "per_row {per_row}: row {t} head {h}: {} for {}",
+                            got[i],
+                            o[i] * keep
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn fused_region_runs_through_poem_loop_interpreter() {

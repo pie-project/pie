@@ -55,6 +55,7 @@ def _metal_matmul_softcap_bf16(call, dev):
     cap = call.attr("cap", 30.0)
     return plan(passes = [
         blas_gemm("act", "w", "y_out", m, n, k),
+        # A thread a logit, unbounded: exactly `m * n` lanes.
         launch(
             source = "../attn/logit_softcap.metal",
             entry = "logit_softcap_bfloat16",

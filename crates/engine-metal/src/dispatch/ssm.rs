@@ -321,8 +321,38 @@ impl Run<'_> {
                     )
                 }
             }
-            Ssm::ShortConv { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            Ssm::ShortConv {
+                x,
+                weight,
+                state,
+                coeff,
+                conv_width,
+                y,
+            } => {
+                let snaps = self.rs_snapshots(*state)?;
+                let coeff = coeff.map(|k| self.tensor(k)).transpose()?;
+                if self.is_step_window() && snaps.is_none() {
+                    ssm::short_conv(
+                        self.ctx(),
+                        self.tensor(*x)?,
+                        self.tensor(*weight)?,
+                        coeff,
+                        &self.recurrent(*state)?,
+                        *conv_width,
+                        self.tensor(*y)?,
+                    )
+                } else {
+                    ssm::short_conv_chunked(
+                        self.ctx(),
+                        self.ragged(*x)?,
+                        self.tensor(*weight)?,
+                        coeff,
+                        &self.recurrent(*state)?,
+                        *conv_width,
+                        self.tensor(*y)?,
+                        snaps,
+                    )
+                }
             }
             Ssm::DynConv {
                 x,

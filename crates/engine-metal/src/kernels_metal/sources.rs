@@ -109,6 +109,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/elemwise/modulate.metal")),
     ),
     (
+        "elemwise/inkling.metal",
+        include_str!(concat!(source_root!(), "/elemwise/inkling.metal")),
+    ),
+    (
         "elemwise/norm.metal",
         include_str!(concat!(source_root!(), "/elemwise/norm.metal")),
     ),
@@ -175,6 +179,10 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "gather/split_qkv.metal",
         include_str!(concat!(source_root!(), "/gather/split_qkv.metal")),
+    ),
+    (
+        "linear/rel_bias.metal",
+        include_str!(concat!(source_root!(), "/linear/rel_bias.metal")),
     ),
     (
         "linear/ane.metal",
@@ -325,6 +333,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/ssm/conv1d.metal")),
     ),
     (
+        "ssm/short_conv.metal",
+        include_str!(concat!(source_root!(), "/ssm/short_conv.metal")),
+    ),
+    (
         "ssm/dyn_conv.metal",
         include_str!(concat!(source_root!(), "/ssm/dyn_conv.metal")),
     ),
@@ -415,3 +427,4 @@ fn join(dir: &str, target: &str) -> String {
     }
     parts.join("/")
 }
+

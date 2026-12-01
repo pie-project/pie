@@ -27,7 +27,6 @@ for sym in [
     "fused.moe_bias_sum",
     "fused.moe_sigmoid_gate_add",
     "fused.norm_gate",
-    "fused.res_blend",
 ]:
     kernel(
         sym,

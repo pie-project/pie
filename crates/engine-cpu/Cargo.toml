@@ -20,6 +20,8 @@ comm = { path = "../comm" }
 [dev-dependencies]
 poem = { package = "pie-poem", path = "../poem" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
+serde_json = "1"
+ztensor = { path = "../ztensor" }
 
 [lints]
 workspace = true

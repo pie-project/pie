@@ -504,6 +504,9 @@ mod tests {
         );
         assert_eq!(&image[256..264], &biases[..]);
 
+        // The fill holds no view of the artifact. Windows refuses to rewrite
+        // a file while a view of it is mapped, so the artifact closes first.
+        drop(serving);
         let mut raw = std::fs::read(&path).unwrap();
         let at = raw
             .windows(8)

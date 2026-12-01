@@ -6,6 +6,7 @@ load("//lib/elemwise.poem", "gated_residual_add", "res_blend", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
 load(
     "//lib/norm.poem",
+    "l2_clip",
     "layernorm",
     "layernorm_no_scale",
     "norm_gate",
@@ -182,7 +183,7 @@ def _pat_res_blend(k, with_norm):
 pattern_def(
     symbol = "fused.res_blend_rmsnorm",
     patterns = [_pat_res_blend(k, True) for k in range(len(_BLOCK_NAMES) + 1)],
-    ins = ["prefix", "norm", "proj", "weight"],
+    ins = ["prefix", "norm", "proj", "weight"] + _BLOCK_NAMES,
     outs = ["y"],
     priority = 40,
 )
@@ -190,7 +191,8 @@ pattern_def(
 pattern_def(
     symbol = "fused.res_blend",
     patterns = [_pat_res_blend(k, False) for k in range(len(_BLOCK_NAMES) + 1)],
-    ins = ["prefix", "norm", "proj"],
+    ins = ["prefix", "norm", "proj"] + _BLOCK_NAMES,
+    attrs = ["eps", "blocks"],
     outs = ["y"],
     priority = 30,
 )
@@ -332,4 +334,25 @@ pattern_def(
     outs = ["y_out", "out", "z"],
     attrs = ["plus_one", "eps", "intermediate", "gu_quant", "dn_quant"],
     priority = 610,
+)
+
+# ---------------------------------------------------------------------------
+# 11. fused.l2_clip (scaled, bare): each head's vector, times its per-channel
+#     scale where given, scaled down to L2 norm `threshold` where longer.
+# ---------------------------------------------------------------------------
+def _pat_l2_clip(scaled):
+    def trace(p):
+        x = p.rows("x", W)
+        scale = p.weight("scale", [W]) if scaled else None
+        y = l2_clip(x, p.u32("d"), p.f32("threshold"), scale = scale)
+        p.export("y", y)
+    return trace
+
+pattern_def(
+    symbol = "fused.l2_clip",
+    patterns = [_pat_l2_clip(True), _pat_l2_clip(False)],
+    ins = ["x", "scale"],
+    outs = ["y"],
+    attrs = ["threshold", "axis", "head_dim"],
+    priority = 25,
 )

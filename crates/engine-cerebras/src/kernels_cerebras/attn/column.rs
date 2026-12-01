@@ -162,6 +162,11 @@ impl UnitKernel for Attention {
                         else {
                             unreachable!()
                         };
+                        // A row's own sinks (an op's rows, not a weight): the
+                        // column folds in only a weight's one a head.
+                        if !matches!(trace.values[sink.0 as usize].def, poem_ir::Def::Weight(_)) {
+                            return Err(refuse(at, "attn.sink with a row's own sinks".into()));
+                        }
                         skip.insert(sn);
                         Some(*sink)
                     }

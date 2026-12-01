@@ -304,7 +304,7 @@ impl Run<'_> {
                         log_floor,
                         log_alpha,
                     }),
-                lse: None,
+                lse,
             } => {
                 let rel = attn::RelBias {
                     bias: self.tensor(*bias),
@@ -312,6 +312,38 @@ impl Run<'_> {
                     log_floor: *log_floor,
                     log_alpha: *log_alpha,
                 };
+                if let Some(lse) = lse {
+                    // Each row's log-sum-exp beside it, for its sinks.
+                    let mut lse = self.tensor(*lse);
+                    return if self.is_decode_plan(*plan) {
+                        attn::decode_rel_lse(
+                            self.ctx(),
+                            self.ragged_q(*q),
+                            self.decode_plan(*plan),
+                            &self.pool_absolute(*cache),
+                            rel,
+                            *window,
+                            *head_dim,
+                            *sm_scale,
+                            &mut self.tensor(*o),
+                            &mut lse,
+                        )
+                    } else {
+                        attn::prefill_rel_lse(
+                            self.ctx(),
+                            self.ragged_q(*q),
+                            self.prefill_plan(*plan),
+                            &self.pool_absolute(*cache),
+                            rel,
+                            *window,
+                            *head_dim,
+                            *kv_heads,
+                            *sm_scale,
+                            &mut self.tensor(*o),
+                            &mut lse,
+                        )
+                    };
+                }
                 if self.is_decode_plan(*plan) {
                     attn::decode_rel(
                         self.ctx(),

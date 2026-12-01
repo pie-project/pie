@@ -174,6 +174,29 @@ pub fn sink(o: &Value, lse: &Value, sink: &Weight, head_dim: u32) -> Value {
     o_out
 }
 
+/// [`sink`] with each row's own sink logits, one a head (`[rows, heads]`)
+/// in place of a weight's one a head every row shares.
+pub fn sink_rows(o: &Value, lse: &Value, sink: &Value, head_dim: u32) -> Value {
+    let heads = o.width() / u64::from(head_dim);
+    assert!(
+        sink.width() == heads && sink.rows() == o.rows(),
+        "a row's sinks are one a head ({heads}) for each of its rows"
+    );
+    let r = o.rec();
+    let o_out = r.fresh(o.ty().clone());
+    r.push(
+        Attn::Sink {
+            o: o.id(),
+            lse: lse.id(),
+            sink: sink.id(),
+            head_dim,
+            o_out: o_out.id(),
+        },
+        &[o, lse, sink],
+    );
+    o_out
+}
+
 /// Each row's key and value written to `pages` at its page and offset;
 /// without `v`, `k` is one plane the pool reads as both.
 pub fn kv_append(
