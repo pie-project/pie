@@ -333,7 +333,10 @@ pub mod rt {
     pub type cudaIpcMemHandle_t = hip::IpcMemHandle;
     /// `cudaIpcMemLazyEnablePeerAccess`, HIP's `hipIpcMemLazyEnablePeerAccess`.
     pub const cudaIpcMemLazyEnablePeerAccess: c_uint = 1;
-    pub unsafe fn cudaIpcGetMemHandle(handle: *mut cudaIpcMemHandle_t, ptr: *mut c_void) -> cudaError {
+    pub unsafe fn cudaIpcGetMemHandle(
+        handle: *mut cudaIpcMemHandle_t,
+        ptr: *mut c_void,
+    ) -> cudaError {
         // SAFETY: `hipIpcGetMemHandle` takes the same arguments with the same
         // contract, which the caller of this fn upholds.
         cudaError::of(unsafe { hip::hipIpcGetMemHandle(handle, ptr) })

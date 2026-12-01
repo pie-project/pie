@@ -18,7 +18,6 @@ const fn grid(grid: [u32; 3], block: [u32; 3]) -> Launch {
     }
 }
 
-
 const DISPATCH: &str = "collective/dispatch.hip";
 
 pub(super) const DISPATCH_KERNELS: [(&str, &str); 3] = [
@@ -285,8 +284,6 @@ pub fn dispatch(
         &[ArgValue::of(&params)],
     )
 }
-
-
 
 const COMBINE: &str = "collective/combine.hip";
 
