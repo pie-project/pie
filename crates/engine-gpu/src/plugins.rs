@@ -595,6 +595,7 @@ mod tests {
                 max_dynamic_smem: 0,
                 shared_mem_bytes: 0,
                 arch_accelerated: false,
+                programmatic: false,
                 constants: Vec::new(),
                 threadgroup_mem: Vec::new(),
                 args,
