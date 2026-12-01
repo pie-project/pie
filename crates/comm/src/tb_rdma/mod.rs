@@ -60,7 +60,7 @@ const MSG_MAGIC: u32 = 0x5049_5253; // "PIRS"
 const MSG_HEADER_BYTES: usize = 48;
 const RECV_WR_TAG: u64 = 1 << 63;
 const MAX_TB_RDMA_FRAME_BYTES: usize = 256 * 1024 * 1024;
-const DEFAULT_SOFT_LOSS_TIMEOUT: Duration = Duration::from_millis(50);
+const DEFAULT_SOFT_LOSS_TIMEOUT: Duration = Duration::from_millis(5);
 const CTRL_IO_TIMEOUT: Duration = Duration::from_millis(200);
 const STARVE_REQUEST_AFTER: Duration = Duration::from_millis(2);
 const SPIN_FOR: Duration = Duration::from_micros(200);
@@ -121,6 +121,9 @@ pub struct TbRdmaOptions {
     pub abort_on_loss: bool,
     /// Optional zero-copy external shared staging buffer (e.g., Metal `MTLBuffer`).
     pub external_staging: Option<ExternalStaging>,
+    /// Fault injection: skip posting every Nth outgoing UC `SEND` (0 = off), exactly
+    /// as if the wire dropped it. Defaults from `PIE_TB_RDMA_INJECT_DROP`.
+    pub inject_drop_every: u64,
 }
 
 impl Default for TbRdmaOptions {
@@ -131,6 +134,10 @@ impl Default for TbRdmaOptions {
             soft_loss_timeout: DEFAULT_SOFT_LOSS_TIMEOUT,
             abort_on_loss: false,
             external_staging: None,
+            inject_drop_every: std::env::var("PIE_TB_RDMA_INJECT_DROP")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         }
     }
 }
@@ -1237,6 +1244,9 @@ impl TbRdmaChannel {
         }
         let wr_id = st.tx_next_wr;
         st.tx_next_wr += 1;
+        if self.opts.inject_drop_every > 0 && seq.is_multiple_of(self.opts.inject_drop_every) {
+            return Ok(()); // injected UC drop: seq and credit consumed, nothing on the wire
+        }
         // Pad to the full slot: the peer's receive SGE is `slot_bytes` and a
         // shorter multi-packet SEND would complete there with LOC_LEN_ERR.
         self.endpoint.post_send(wr_id, off, self.slot_bytes)?;
@@ -2104,6 +2114,7 @@ mod tests {
             soft_loss_timeout: Duration::from_millis(20),
             abort_on_loss: false,
             external_staging: None,
+            inject_drop_every: 0,
         };
         let (a, b) = connect_mock_pair(&fabric, &budget, "rdma_en1", "rdma_en2", opts);
 
@@ -2148,6 +2159,7 @@ mod tests {
             soft_loss_timeout: Duration::from_millis(20),
             abort_on_loss: true,
             external_staging: None,
+            inject_drop_every: 0,
         };
         let (c, d) = connect_mock_pair(&fabric, &budget, "rdma_en6", "rdma_en6_b", abort_opts);
         fabric.drop_next_sends(c.local_info().qpn, 1);
@@ -2160,6 +2172,36 @@ mod tests {
             c.send_payload(9, b"after").is_err(),
             "sender must be aborted after UC loss"
         );
+    }
+
+    #[test]
+    fn injected_drops_every_third_send_recover_byte_exact_both_ways() {
+        let fabric = MockUcFabric::new();
+        let budget = Arc::new(DeviceBudgetRegistry::default());
+        let opts = TbRdmaOptions {
+            slot_bytes: 64 * 1024,
+            num_slots: 4,
+            soft_loss_timeout: Duration::from_millis(5),
+            inject_drop_every: 3,
+            ..Default::default()
+        };
+        let (a, b) = connect_mock_pair(&fabric, &budget, "inj_a", "inj_b", opts);
+        for round in 0..12usize {
+            let len = [0usize, 5, 70_000, 300_001][round % 4];
+            let p: Vec<u8> = (0..len).map(|i| ((i * 7 + round) % 251) as u8).collect();
+            let q: Vec<u8> = p.iter().rev().copied().collect();
+            let (got_b, got_a) = std::thread::scope(|s| {
+                let ha = s.spawn(|| {
+                    a.send_payload(round as u32, &p).unwrap();
+                    a.recv_payload(round as u32).unwrap()
+                });
+                let got_b = b.recv_payload(round as u32).unwrap();
+                b.send_payload(round as u32, &q).unwrap();
+                (got_b, ha.join().unwrap())
+            });
+            assert_eq!(got_b, p, "a->b round {round}");
+            assert_eq!(got_a, q, "b->a round {round}");
+        }
     }
 
     #[test]
@@ -2208,6 +2250,7 @@ mod tests {
             soft_loss_timeout: Duration::from_millis(15),
             abort_on_loss: false,
             external_staging: None,
+            inject_drop_every: 0,
         };
         let (a, b) = connect_mock_pair(&fabric, &budget, "slow_a", "slow_b", opts);
         let p1: Vec<u8> = (0..150_000).map(|i| ((i * 11 + 3) % 251) as u8).collect();
