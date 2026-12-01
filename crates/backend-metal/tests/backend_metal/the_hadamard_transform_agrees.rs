@@ -19,10 +19,10 @@
 //! that is not a multiple of `block` and a non-power-of-two block at
 //! validation, not at runtime.
 
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::Tensor;
-use engine_metal::kernels_metal::elemwise::pointwise;
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::kernels_metal::elemwise::pointwise;
 use poem_ir::Dtype;
 
 fn noise(at: u64) -> u32 {

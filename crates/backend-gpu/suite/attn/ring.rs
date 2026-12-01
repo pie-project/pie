@@ -10,8 +10,8 @@
 //! the fire it does not fold in its buffer slots, every other ring row left
 //! as it was; and a lane that folds nothing leaves its ring untouched.
 
-use engine_gpu::kernels_slang::attn::{ring, sdpa};
-use engine_gpu::kernels_slang::{KvPool, Ring, Segments, Tensor};
+use backend_gpu::kernels_slang::attn::{ring, sdpa};
+use backend_gpu::kernels_slang::{KvPool, Ring, Segments, Tensor};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, close, noise};
@@ -361,9 +361,9 @@ fn high(pool: &KvPool) -> KvPool {
     let mut moved = *pool;
     moved.pool = Segments {
         bufs: [
-            engine_gpu::kernels_slang::ABSENT,
-            engine_gpu::kernels_slang::ABSENT,
-            engine_gpu::kernels_slang::ABSENT,
+            backend_gpu::kernels_slang::ABSENT,
+            backend_gpu::kernels_slang::ABSENT,
+            backend_gpu::kernels_slang::ABSENT,
             pool.pool.bufs[0],
         ],
         words: SEG,
@@ -510,9 +510,9 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                 }
                 let tactic = sdpa::Tactic {
                     tier: if subgroup {
-                        engine_gpu::kernels_slang::Tier::Subgroup
+                        backend_gpu::kernels_slang::Tier::Subgroup
                     } else {
-                        engine_gpu::kernels_slang::Tier::Baseline
+                        backend_gpu::kernels_slang::Tier::Baseline
                     },
                     narrow,
                     decode_threads: 256,
@@ -898,9 +898,9 @@ fn beam_siblings_read_their_window_along_their_own_lineage() {
         }
         let tactic = sdpa::Tactic {
             tier: if subgroup {
-                engine_gpu::kernels_slang::Tier::Subgroup
+                backend_gpu::kernels_slang::Tier::Subgroup
             } else {
-                engine_gpu::kernels_slang::Tier::Baseline
+                backend_gpu::kernels_slang::Tier::Baseline
             },
             narrow: gpu.subgroup() < 32,
             decode_threads: threads,

@@ -7,7 +7,7 @@
 //! every curve stored or committed: a clean home's boot under a committed
 //! profile) is admitted every time.
 
-use engine_metal::Shell;
+use backend_metal::Shell;
 
 use super::a_scattered_pool_serves_the_same_logits::{Fixture, Load, fixture_of};
 
@@ -25,7 +25,7 @@ fn load(fixture: &Fixture) -> Result<Shell, String> {
 #[test]
 fn a_load_measuring_nothing_admits_its_own_pool() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }

@@ -4,7 +4,7 @@
 //! gate.
 
 use crate::gpu::{Gpu, landed, noise};
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 const N: usize = 3;
@@ -44,7 +44,7 @@ fn the_hyper_connections_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::elemwise::hc::expand(
+                backend_gpu::kernels_slang::elemwise::hc::expand(
                     c,
                     b(x, H),
                     M as u32,
@@ -69,7 +69,7 @@ fn the_hyper_connections_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::elemwise::hc::rmsnorm_f32(
+                backend_gpu::kernels_slang::elemwise::hc::rmsnorm_f32(
                     c,
                     b(streams, wide),
                     eps,
@@ -154,7 +154,7 @@ fn the_hyper_connections_answer_the_reference() {
         &[layer_w, post_w.clone(), comb_w.clone()],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::elemwise::hc::gates(
+                backend_gpu::kernels_slang::elemwise::hc::gates(
                     c,
                     f(mixes, N, mix_hc),
                     b(streams, wide),
@@ -192,7 +192,7 @@ fn the_hyper_connections_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::elemwise::hc::fold(
+                backend_gpu::kernels_slang::elemwise::hc::fold(
                     c,
                     b(x, H),
                     b(streams, wide),
@@ -227,7 +227,7 @@ fn the_hyper_connections_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::elemwise::hc::collapse(
+                backend_gpu::kernels_slang::elemwise::hc::collapse(
                     c,
                     f(cmix, N, M),
                     b(streams, wide),
@@ -260,7 +260,7 @@ fn the_hyper_connections_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::elemwise::hc::mix(
+                backend_gpu::kernels_slang::elemwise::hc::mix(
                     c,
                     b(gates, wide),
                     b(streams, wide),
@@ -289,7 +289,7 @@ fn the_hyper_connections_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::elemwise::hc::inject(
+                backend_gpu::kernels_slang::elemwise::hc::inject(
                     c,
                     b(x, H),
                     Tensor::new(sg, N as u32, M as u32, Dtype::Bf16),
@@ -327,7 +327,7 @@ fn the_hyper_connections_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::elemwise::hc::ple_gate(
+                backend_gpu::kernels_slang::elemwise::hc::ple_gate(
                     c,
                     b(key, wide),
                     b(query, wide),

@@ -1,33 +1,33 @@
-//! The shared GPU suite (`crates/engine-gpu/suite`) on the first Vulkan
+//! The shared GPU suite (`crates/backend-gpu/suite`) on the first Vulkan
 //! device (a software one such as lavapipe will do).
 
 #![cfg(feature = "vulkan")]
 
 /// What the suite takes from this backend.
 mod backend {
-    pub use engine_gpu::serve::{Clips, Lane};
-    pub use engine_vulkan::api::DeviceBoot;
-    pub use engine_vulkan::device::{Api, Buffer, Context, Pipelines};
-    pub use engine_vulkan::encode::Sink;
+    pub use backend_gpu::serve::{Clips, Lane};
+    pub use backend_vulkan::api::DeviceBoot;
+    pub use backend_vulkan::device::{Api, Buffer, Context, Pipelines};
+    pub use backend_vulkan::encode::Sink;
 
-    pub type Handles = engine_gpu::Handles<Api>;
-    pub type Shell = engine_gpu::serve::Shell<Api>;
-    pub type Boot<'a> = engine_gpu::serve::Boot<'a, Api>;
-    pub type Seated<'a> = engine_gpu::serve::Seated<'a, Api>;
+    pub type Handles = backend_gpu::Handles<Api>;
+    pub type Shell = backend_gpu::serve::Shell<Api>;
+    pub type Boot<'a> = backend_gpu::serve::Boot<'a, Api>;
+    pub type Seated<'a> = backend_gpu::serve::Seated<'a, Api>;
     /// The backend's engine.
-    pub type Engine = engine_gpu::api::Gpu<Api>;
+    pub type Engine = backend_gpu::api::Gpu<Api>;
 
     /// Every frame this thread waits on from here timed by the device's
     /// timestamps (`on`), or no longer.
     pub fn watch_frames(on: bool) {
-        engine_vulkan::encode::profile_kernels(on);
-        let _ = engine_vulkan::encode::take_longest_frame_span_ns();
+        backend_vulkan::encode::profile_kernels(on);
+        let _ = backend_vulkan::encode::take_longest_frame_span_ns();
     }
 
     /// The longest device span of a frame this thread waited on since
     /// [`watch_frames`]; `None` where the backend times none.
     pub fn longest_frame_ns() -> Option<u64> {
-        Some(engine_vulkan::encode::take_longest_frame_span_ns())
+        Some(backend_vulkan::encode::take_longest_frame_span_ns())
     }
 
     pub const NAME: &str = "vulkan";
@@ -57,10 +57,10 @@ mod backend {
     /// The device profile's moe tile rows and sorted rows for `pairs` routes
     /// over `experts`, and its sort's lanes.
     pub fn moe_rows(device: &Context, pairs: u32, experts: u32) -> (u32, u32, u32) {
-        use engine_gpu::backend::Tactics as _;
-        let (profile, _) = engine_vulkan::chip::resolve(&device.chip(), None);
+        use backend_gpu::backend::Tactics as _;
+        let (profile, _) = backend_vulkan::chip::resolve(&device.chip(), None);
         let tuning =
-            engine_vulkan::tuning::Tuning::new(profile, engine_vulkan::tuning::Limits::ASSUMED);
+            backend_vulkan::tuning::Tuning::new(profile, backend_vulkan::tuning::Limits::ASSUMED);
         (
             tuning.moe_tile_rows(pairs, experts),
             tuning.moe_sorted_rows(pairs, experts),
@@ -76,28 +76,28 @@ macro_rules! spirv_only {
     };
 }
 
-#[path = "../../../engine-gpu/suite/attn/mod.rs"]
+#[path = "../../../backend-gpu/suite/attn/mod.rs"]
 mod attn;
-#[path = "../../../engine-gpu/suite/collective/mod.rs"]
+#[path = "../../../backend-gpu/suite/collective/mod.rs"]
 mod collective;
-#[path = "../../../engine-gpu/suite/conv/mod.rs"]
+#[path = "../../../backend-gpu/suite/conv/mod.rs"]
 mod conv;
-#[path = "../../../engine-gpu/suite/elemwise/mod.rs"]
+#[path = "../../../backend-gpu/suite/elemwise/mod.rs"]
 mod elemwise;
 mod fills_verified;
-#[path = "../../../engine-gpu/suite/gather/mod.rs"]
+#[path = "../../../backend-gpu/suite/gather/mod.rs"]
 mod gather;
-#[path = "../../../engine-gpu/suite/gpu.rs"]
+#[path = "../../../backend-gpu/suite/gpu.rs"]
 mod gpu;
-#[path = "../../../engine-gpu/suite/linear/mod.rs"]
+#[path = "../../../backend-gpu/suite/linear/mod.rs"]
 mod linear;
-#[path = "../../../engine-gpu/suite/model_logits.rs"]
+#[path = "../../../backend-gpu/suite/model_logits.rs"]
 mod model_logits;
 mod rates_bound;
 mod replay;
-#[path = "../../../engine-gpu/suite/runtime/mod.rs"]
+#[path = "../../../backend-gpu/suite/runtime/mod.rs"]
 mod runtime;
-#[path = "../../../engine-gpu/suite/sampling/mod.rs"]
+#[path = "../../../backend-gpu/suite/sampling/mod.rs"]
 mod sampling;
-#[path = "../../../engine-gpu/suite/ssm/mod.rs"]
+#[path = "../../../backend-gpu/suite/ssm/mod.rs"]
 mod ssm;

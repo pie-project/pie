@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::fnv;
-use engine_cuda::{Lane, Shell};
+use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{
@@ -78,12 +78,12 @@ fn fire_logits(trace: &Trace, container: &Path, prompt: &[u32]) -> Vec<f32> {
     let contract =
         poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda).expect("contract");
     drop(source);
-    let knobs = engine_cuda::Knobs {
-        chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
-        pin: Some((engine_cuda::Graphs::Off, None)),
-        ..engine_cuda::Knobs::default()
+    let knobs = backend_cuda::Knobs {
+        chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
+        pin: Some((backend_cuda::Graphs::Off, None)),
+        ..backend_cuda::Knobs::default()
     };
-    let staged = Shell::stage(engine_cuda::Boot {
+    let staged = Shell::stage(backend_cuda::Boot {
         knobs,
         ..crate::common::boot(
             trace.clone(),
@@ -110,7 +110,7 @@ fn fire_logits(trace: &Trace, container: &Path, prompt: &[u32]) -> Vec<f32> {
 
 #[test]
 fn a_declined_unaliased_cover_writes_its_residual_output() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }

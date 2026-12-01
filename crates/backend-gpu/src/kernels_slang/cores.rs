@@ -1,6 +1,6 @@
 //! The core count a Vulkan device reports through a vendor extension, a fact
-//! the engines' profiles read (`cores`). Shared by engine-vulkan and
-//! engine-wgpu's Vulkan adapter.
+//! the engines' profiles read (`cores`). Shared by backend-vulkan and
+//! backend-wgpu's Vulkan adapter.
 
 use ash::vk;
 

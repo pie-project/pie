@@ -28,12 +28,12 @@ use pie_kernel_abi::{
     PiePrepareCtx, PieStatus, PieTensorView,
 };
 use poem_exec::KernelError;
+#[cfg(feature = "device")]
+use poem_ir::kernel::BlasGemmKind;
 use poem_ir::{
     Binding, BoundAttr, BoundCall, ConcreteLaunchPlan, CoverId, Dtype, ExecCapability,
     GenericLaunchSpec, KernelImpl, KernelSpec, PatternSpec, PoemConfigureSpec, Realization, Trace,
 };
-#[cfg(feature = "device")]
-use poem_ir::kernel::BlasGemmKind;
 #[cfg(feature = "device")]
 use poem_ir::{LaunchArg, LaunchPass, PassOp, ValueId};
 
@@ -1429,16 +1429,11 @@ impl LoadedPacks {
                     }
                     let dev_snap = dev_snapshot(&self.device);
                     let computed = match poem::star::pattern::eval_configure_variants(
-                        cfg,
-                        &call_snap,
-                        &dev_snap,
+                        cfg, &call_snap, &dev_snap,
                     ) {
                         Ok(plan) => plan,
                         Err(e) => {
-                            tracing::warn!(
-                                "{} configure() declined cleanly: {e}",
-                                call.symbol
-                            );
+                            tracing::warn!("{} configure() declined cleanly: {e}", call.symbol);
                             None
                         }
                     };
@@ -1474,17 +1469,16 @@ impl LoadedPacks {
                 return Ok(false);
             };
 
-            let plan_uses_seq_kv_meta = plan
-                .step_prepare
-                .as_ref()
-                .is_some_and(|sp| sp.pass.args.iter().any(|a| matches!(a, LaunchArg::SeqKvMeta)))
-                || plan.passes.iter().any(|op| match op {
-                    PassOp::Launch(p) => p.args.iter().any(|a| matches!(a, LaunchArg::SeqKvMeta)),
-                    PassOp::BlasGemm(_) => false,
-                });
-            let seq_kv_meta_ptr = if plan_uses_seq_kv_meta
-                && let Some((table, pool)) = kv_info
-            {
+            let plan_uses_seq_kv_meta = plan.step_prepare.as_ref().is_some_and(|sp| {
+                sp.pass
+                    .args
+                    .iter()
+                    .any(|a| matches!(a, LaunchArg::SeqKvMeta))
+            }) || plan.passes.iter().any(|op| match op {
+                PassOp::Launch(p) => p.args.iter().any(|a| matches!(a, LaunchArg::SeqKvMeta)),
+                PassOp::BlasGemm(_) => false,
+            });
+            let seq_kv_meta_ptr = if plan_uses_seq_kv_meta && let Some((table, pool)) = kv_info {
                 let Some(ptr) = self.resolve_seq_kv_meta_ptr(
                     run,
                     table,
@@ -1610,7 +1604,7 @@ impl LoadedPacks {
                 // Route symbols shipped in the consolidated `pie-kernels-cuda`
                 // pack through `PieKernelVtable` + borrowed `PieBackendHandles`!
                 // If the pack declines (e.g. out-of-place alias or lane-shaped
-                // readout), return `Ok(None)` so `engine-cuda` falls back cleanly.
+                // readout), return `Ok(None)` so `backend-cuda` falls back cleanly.
                 if self.registry.get(call.symbol.as_str()).is_some()
                     && !call.outs.iter().flatten().any(|&v| run.lane_shaped(v))
                 {
@@ -2415,7 +2409,8 @@ impl LoadedPacks {
                             .entry("hnd_layout".into())
                             .or_insert(BoundAttr::Bool(pool.layout != 0));
                         if !call_snap.attrs.contains_key("q_heads")
-                            && let Some(BoundAttr::U32(hd)) = call_snap.attrs.get("head_dim").cloned()
+                            && let Some(BoundAttr::U32(hd)) =
+                                call_snap.attrs.get("head_dim").cloned()
                             && hd > 0
                             && let Some(&q_cols) = call_snap.cols.get("q")
                             && q_cols.is_multiple_of(hd)
@@ -2781,9 +2776,7 @@ impl LoadedPacks {
                                     })
                                     .map(|s| s.ptr)
                                     .or_else(|| {
-                                        b_vid
-                                            .map(|v| run.weight_aux_ptr(v, 0))
-                                            .filter(|&p| p != 0)
+                                        b_vid.map(|v| run.weight_aux_ptr(v, 0)).filter(|&p| p != 0)
                                     });
                                 let Some(p) = ptr else {
                                     return Ok(false);
@@ -2876,9 +2869,7 @@ impl LoadedPacks {
                                         && a_t.width == batch.saturating_mul(bg.k)
                                         && out_t.width == batch.saturating_mul(bg.n)
                                         && u64::from(b_t.rows) * u64::from(b_t.width)
-                                            == u64::from(batch)
-                                                * u64::from(bg.n)
-                                                * u64::from(bg.k)
+                                            == u64::from(batch) * u64::from(bg.n) * u64::from(bg.k)
                                     {
                                         Some(
                                             crate::kernels_cuda::linear::moe::matmul_grouped_strided(
@@ -3162,7 +3153,9 @@ impl LoadedPacks {
             if programmatic {
                 attrs[num_attrs].id =
                     dr::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
-                attrs[num_attrs].value.programmaticStreamSerializationAllowed = 1;
+                attrs[num_attrs]
+                    .value
+                    .programmaticStreamSerializationAllowed = 1;
                 num_attrs += 1;
             }
             let config = dr::CUlaunchConfig {
@@ -3883,8 +3876,7 @@ pub(crate) fn build_call_snapshot_from_trace(
                 snap.attrs.insert("kv_block_size".into(), BoundAttr::I32(0));
                 snap.attrs
                     .insert("kv_max_pages_per_request".into(), BoundAttr::U32(0));
-                snap.attrs
-                    .insert("kv_keys_width".into(), BoundAttr::U32(0));
+                snap.attrs.insert("kv_keys_width".into(), BoundAttr::U32(0));
                 snap.attrs.insert(
                     "kv_values_dtype".into(),
                     BoundAttr::Str(format!("{dtype:?}").to_lowercase()),
@@ -4106,7 +4098,7 @@ fn build_call_snapshot_from_run(
             .unwrap_or_else(|| idx.to_string());
         if run.resolvable(*vid) {
             let t = run.tensor(*vid);
-            // 1D checkpoint weights (`weight([D])`) are represented by `engine-cuda`
+            // 1D checkpoint weights (`weight([D])`) are represented by `backend-cuda`
             // as `Tensor { rows: D, width: 1 }` (whereas row-major activations have
             // `width = cols`). Normalize 1D weights so `call.cols("weight")` returns `D`.
             let (rows, cols) = if run.is_weight(*vid) && t.width == 1 && t.rows > 1 {
@@ -5165,15 +5157,8 @@ fn eval_launch_arg(
         } => {
             #[cfg(all(feature = "cuda", not(feature = "rocm")))]
             {
-                let ptr = resolve_tma_base_ptr(
-                    run,
-                    call,
-                    slots,
-                    slot,
-                    *plane,
-                    scratch_ptr,
-                    zeroed_ptr,
-                );
+                let ptr =
+                    resolve_tma_base_ptr(run, call, slots, slot, *plane, scratch_ptr, zeroed_ptr);
                 let raw = encode_tma_map(ptr, *dims, *box_dims, *strides, *dtype, *swizzle)?;
                 pack.push_tma_map(&raw);
                 Ok(PatchParam::Fixed8(0u64.to_le_bytes()))
@@ -6096,7 +6081,10 @@ mod rocm_primitive_manifest_tests {
                 }
                 for op in &plan.passes {
                     if let PassOp::Launch(p) = op {
-                        assert!(p.grid[0] > 0 && p.block[0] > 0, "`{symbol}` zero grid/block");
+                        assert!(
+                            p.grid[0] > 0 && p.block[0] > 0,
+                            "`{symbol}` zero grid/block"
+                        );
                         let rel = join_kernel_source(&cfg.base_dir, &p.source);
                         let stripped = rel.strip_prefix("rocm/").unwrap_or(&rel);
                         assert!(
@@ -6234,7 +6222,8 @@ mod rocm_primitive_manifest_tests {
             c.attrs.insert("factor".into(), BoundAttr::F32(2.0));
             c.attrs.insert("low_dim".into(), BoundAttr::F32(4.0));
             c.attrs.insert("high_dim".into(), BoundAttr::F32(16.0));
-            c.attrs.insert("attention_factor".into(), BoundAttr::F32(1.0));
+            c.attrs
+                .insert("attention_factor".into(), BoundAttr::F32(1.0));
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
             eval_and_verify(&specs, &dev, "elemwise.rope", &c, true);
         }
@@ -6271,8 +6260,10 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "y", Dtype::F32, 8, 31);
         c.attrs.insert("max_len".into(), BoundAttr::U32(16));
         c.attrs.insert("num_buckets".into(), BoundAttr::U32(32));
-        c.attrs.insert("bidirectional".into(), BoundAttr::Bool(true));
-        c.attrs.insert("log_ratio".into(), BoundAttr::F32(2.7725887));
+        c.attrs
+            .insert("bidirectional".into(), BoundAttr::Bool(true));
+        c.attrs
+            .insert("log_ratio".into(), BoundAttr::F32(2.7725887));
         eval_and_verify(&specs, &dev, "elemwise.relative_bucket_bias", &c, true);
     }
 
@@ -6911,7 +6902,8 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
         c.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
         c.attrs.insert("kv_fp8".into(), BoundAttr::Bool(false));
-        c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        c.attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
         c.attrs
             .insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
         c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
@@ -6935,7 +6927,8 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "segments", Dtype::I32, 3, 1);
         set_slot(&mut c, "o", Dtype::Bf16, 16, 1024);
         c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
-        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+        c.attrs
+            .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
         c.attrs.insert("q_rows".into(), BoundAttr::U32(16));
         c.attrs.insert("num_segments".into(), BoundAttr::U32(2));
         eval_and_verify(&specs, &dev, "attn.dense", &c, true);
@@ -7014,7 +7007,8 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("ckv_rows".into(), BoundAttr::U32(16));
         c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
         c.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-        c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        c.attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
         c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
         c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
         c.attrs
@@ -7035,7 +7029,8 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("ratio".into(), BoundAttr::U32(4));
         c.attrs.insert("rows".into(), BoundAttr::U32(16));
         c.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-        c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        c.attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
         c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
         c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
         c.attrs
@@ -7089,9 +7084,11 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("top_k".into(), BoundAttr::U32(0));
         c.attrs.insert("heads".into(), BoundAttr::U32(16));
         c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
-        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+        c.attrs
+            .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
         c.attrs.insert("o_rows".into(), BoundAttr::U32(16));
-        c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        c.attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
         c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(32));
         c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
         c.attrs
@@ -7108,7 +7105,8 @@ mod rocm_primitive_manifest_tests {
         set_slot(&mut c, "o", Dtype::Bf16, 16, 32 * 128);
         c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
         c.attrs.insert("kv_heads".into(), BoundAttr::U32(4));
-        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+        c.attrs
+            .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
         c.attrs.insert("ratio".into(), BoundAttr::U32(16));
         c.attrs.insert("per_head".into(), BoundAttr::Bool(false));
         c.attrs.insert("o_rows".into(), BoundAttr::U32(16));

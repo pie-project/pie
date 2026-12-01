@@ -1,12 +1,12 @@
 //! The shared engine's traits over this crate's device (or its refusing
 //! twin, where the `vulkan` feature is off).
 
-use engine_gpu::backend::OnDone;
+use backend_gpu::backend::OnDone;
 
 use super::{Api, Buffer, Context, Frame, Pending};
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
-impl engine_gpu::GpuApi for Api {
+impl backend_gpu::GpuApi for Api {
     const NAME: &'static str = "Vulkan";
 
     const MAPS_HOST: bool = true;
@@ -61,7 +61,7 @@ impl engine_gpu::GpuApi for Api {
     }
 }
 
-impl engine_gpu::backend::Context<Api> for Context {
+impl backend_gpu::backend::Context<Api> for Context {
     fn frame(&self) -> Result<Frame> {
         Context::frame(self)
     }
@@ -119,7 +119,7 @@ impl engine_gpu::backend::Context<Api> for Context {
         Context::left(self)
     }
 
-    fn books(&self) -> &engine_gpu::Books {
+    fn books(&self) -> &backend_gpu::Books {
         Context::books(self)
     }
 
@@ -128,7 +128,7 @@ impl engine_gpu::backend::Context<Api> for Context {
     }
 }
 
-impl engine_gpu::backend::Frame<Api> for Frame {
+impl backend_gpu::backend::Frame<Api> for Frame {
     fn copy(
         &mut self,
         source: &Buffer,
@@ -192,7 +192,7 @@ impl engine_gpu::backend::Frame<Api> for Frame {
     }
 }
 
-impl engine_gpu::backend::Pending for Pending {
+impl backend_gpu::backend::Pending for Pending {
     fn wait(&self) -> Result<()> {
         Pending::wait(self)
     }

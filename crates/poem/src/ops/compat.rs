@@ -428,13 +428,7 @@ pub(crate) mod elemwise {
         hadamard(x, block, Some(&sv))
     }
 
-    pub fn sinusoid(
-        t: &Value,
-        dim: u32,
-        max_period: f32,
-        flip_sin_cos: bool,
-        scale: f32,
-    ) -> Value {
+    pub fn sinusoid(t: &Value, dim: u32, max_period: f32, flip_sin_cos: bool, scale: f32) -> Value {
         assert_eq!(t.width(), 1, "a timestep is one scalar per row");
         assert_eq!(t.dtype(), Dtype::F32, "timesteps are fp32");
         assert!(

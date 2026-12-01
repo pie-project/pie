@@ -25,9 +25,9 @@
 //! device (host work, kept out of the GPU's lock), then `golden_logits`:
 //!
 //! ```text
-//! cargo test -p engine-cuda --features cuda --test golden \
+//! cargo test -p backend-cuda --features cuda --test golden \
 //!     golden_fixtures -- --ignored --nocapture
-//! flock /tmp/pie-gpu.lock cargo test -p engine-cuda --features cuda \
+//! flock /tmp/pie-gpu.lock cargo test -p backend-cuda --features cuda \
 //!     --test golden golden_logits -- --ignored --nocapture --test-threads=1
 //! ```
 //!
@@ -48,8 +48,8 @@
 
 use std::path::{Path, PathBuf};
 
+use backend_cuda::{Boot, Lane, Seated, Shell};
 use checkpoint::contract::ModelContract;
-use engine_cuda::{Boot, Lane, Seated, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{ParamSource, Trace};
@@ -661,7 +661,7 @@ fn load(fixture: &Fixture, cache: &Path) -> Shell {
 /// ([`golden_held_small`]).
 static SMALL_POOL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn load_with(fixture: &Fixture, cache: &Path, knobs: engine_cuda::Knobs) -> Shell {
+fn load_with(fixture: &Fixture, cache: &Path, knobs: backend_cuda::Knobs) -> Shell {
     let shell = load_under(fixture, cache, knobs, engine::Allowance::WHOLE)
         .unwrap_or_else(|why| panic!("{} loads: {why}", fixture.model));
     let (_, outside) = shell.held_and_outside();
@@ -678,7 +678,7 @@ fn load_with(fixture: &Fixture, cache: &Path, knobs: engine_cuda::Knobs) -> Shel
 pub(super) fn load_under(
     fixture: &Fixture,
     cache: &Path,
-    knobs: engine_cuda::Knobs,
+    knobs: backend_cuda::Knobs,
     allowance: engine::Allowance,
 ) -> Result<Shell, String> {
     Shell::load(Boot {
@@ -706,16 +706,16 @@ pub(super) fn load_under(
                 .map(|mib| mib << 20),
             mib => Some(mib << 20),
         }
-        .map(engine_cuda::store::KvSize::Bytes),
+        .map(backend_cuda::store::KvSize::Bytes),
         allowance,
         context_declared: false,
         ordinal: 0,
         knobs,
         cache_dir: Some(cache),
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_cuda::experts::Plan::default(),
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        residency: backend_cuda::experts::Plan::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })
@@ -758,7 +758,7 @@ fn load_declared(
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn a_declared_context_is_cut_to_the_room_past_the_modules() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -827,10 +827,10 @@ fn a_declared_context_is_cut_to_the_room_past_the_modules() {
 /// The load's knobs: `PIE_GOLDEN_CHUNK` (bytes) sets the chunk size the
 /// state pool aims near, so a miniature's records are cut into pieces as a
 /// full model's are. The logits are the same either way.
-pub(super) fn knobs() -> engine_cuda::Knobs {
-    let mut knobs = engine_cuda::Knobs {
+pub(super) fn knobs() -> backend_cuda::Knobs {
+    let mut knobs = backend_cuda::Knobs {
         profiles: Some(cache_dir().join("profiles")),
-        ..engine_cuda::Knobs::default()
+        ..backend_cuda::Knobs::default()
     };
     if let Ok(bytes) = std::env::var("PIE_GOLDEN_CHUNK") {
         knobs.diagnostics.chunk_bytes = Some(bytes.parse().expect("PIE_GOLDEN_CHUNK is bytes"));
@@ -838,7 +838,10 @@ pub(super) fn knobs() -> engine_cuda::Knobs {
     // `PIE_GOLDEN_EAGER`: no graph captured and no body recorded; every
     // fire walks its plan. The logits are a recorded body's.
     if std::env::var_os("PIE_GOLDEN_EAGER").is_some() {
-        knobs.pin = Some((engine_cuda::Graphs::Off, Some(engine_cuda::Recording::Off)));
+        knobs.pin = Some((
+            backend_cuda::Graphs::Off,
+            Some(backend_cuda::Recording::Off),
+        ));
     }
     knobs.diagnostics.arm_trace = std::env::var_os("PIE_GOLDEN_ARM_TRACE").is_some();
     // `PIE_GOLDEN_TIER_INLINE`: tier copies ride the compute stream.
@@ -846,7 +849,7 @@ pub(super) fn knobs() -> engine_cuda::Knobs {
     // No weight shape stated: the tables and routed banks dense on the
     // device, as the base engine seats them. The weight cache's own probes
     // load with its shapes ([`load_cached`]).
-    knobs.weights = engine_cuda::WeightPin::Dense;
+    knobs.weights = backend_cuda::WeightPin::Dense;
     knobs.chip = picked(&cache_dir(), knobs.profiles.as_deref());
     knobs
 }
@@ -917,8 +920,8 @@ fn picked(cache: &Path, profiles: Option<&Path>) -> Option<profile::Profile> {
     if picks.is_empty() {
         return None;
     }
-    let (name, facts) = engine_cuda::chip::probe(0)?;
-    let (profile, _) = engine_cuda::chip::resolve(&name, &facts, profiles);
+    let (name, facts) = backend_cuda::chip::probe(0)?;
+    let (profile, _) = backend_cuda::chip::resolve(&name, &facts, profiles);
     let mut tuned = profile::rates::Tuned::default();
     tuned.rates.product_ns = Some(picks);
     Some(profile.with_tuned(tuned))
@@ -929,9 +932,12 @@ fn picked(cache: &Path, profiles: Option<&Path>) -> Option<profile::Profile> {
 /// fires replay bodies. `PIE_GOLDEN_RS_EAGER` runs them with no body at all
 /// (as `PIE_GOLDEN_EAGER`): the eager walk, the reference a body's logits
 /// match bit for bit.
-fn buffering(mut knobs: engine_cuda::Knobs) -> engine_cuda::Knobs {
+fn buffering(mut knobs: backend_cuda::Knobs) -> backend_cuda::Knobs {
     if std::env::var_os("PIE_GOLDEN_RS_EAGER").is_some() {
-        knobs.pin = Some((engine_cuda::Graphs::Off, Some(engine_cuda::Recording::Off)));
+        knobs.pin = Some((
+            backend_cuda::Graphs::Off,
+            Some(backend_cuda::Recording::Off),
+        ));
     }
     knobs
 }
@@ -1170,10 +1176,10 @@ fn served_by_refs(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
         }
         let tables = (&pages[..], window, record);
         let seated = |word, tokens, held| seat(tables, word, tokens, held);
-        // A long prompt of a load that replays (`engine_cuda::replay`) fires
+        // A long prompt of a load that replays (`backend_cuda::replay`) fires
         // as the runtime's step and `Shell::fire` split it: its leading rows
         // encoder-only, then its last window.
-        let replay = engine_cuda::replay::Replay::of(&shell)
+        let replay = backend_cuda::replay::Replay::of(&shell)
             .filter(|replay| tokens.len() > replay.window as usize);
         let tail = match replay {
             Some(replay) => {
@@ -1307,11 +1313,11 @@ fn park(
     shell: &mut Shell,
     refs: &mut Refs,
     parked: &mut TierRefs,
-    tier: engine_cuda::store::Tier,
+    tier: backend_cuda::store::Tier,
     shape: usize,
     slots: &[u32],
 ) -> Vec<u32> {
-    use engine_cuda::store::Tier;
+    use backend_cuda::store::Tier;
     let id = refs.facts.shapes[shape].id;
     let facts = refs.facts.clone();
     let out: Vec<(u32, u32)> = slots
@@ -1343,8 +1349,8 @@ fn park(
 /// chunks: the host tier the first time, the disk tier the second. The logits are the never-offloaded serving's, bit for
 /// bit.
 fn served_offloaded(fixture: &Fixture, cache: &Path, offload: bool) -> Vec<(u64, u32)> {
+    use backend_cuda::store::Tier;
     use engine::chunk::SlotKind;
-    use engine_cuda::store::Tier;
     let mut shell = load(fixture, cache);
     // `PIE_GOLDEN_HOST_MIB`: the host tier's budget (1 GiB otherwise), and
     // the process's resident and locked memory printed before it is seated
@@ -1372,12 +1378,12 @@ fn served_offloaded(fixture: &Fixture, cache: &Path, offload: bool) -> Vec<(u64,
         resident("before it is seated");
     }
     let host = Some(stated.map_or(1 << 30, |mib| mib << 20));
-    let ring = engine_cuda::store::staging_ring_for(
+    let ring = backend_cuda::store::staging_ring_for(
         host,
         1,
         engine::runahead::Runahead::DEFAULT_FRAMES_IN_FLIGHT,
     )
-    .and_then(|bytes| bytes.map(engine_cuda::store::Ring::pin).transpose())
+    .and_then(|bytes| bytes.map(backend_cuda::store::Ring::pin).transpose())
     .expect("the staging ring pins");
     shell
         .seat_host_kv(host, 1, CONTEXT, 1, ring)
@@ -1394,7 +1400,7 @@ fn served_offloaded(fixture: &Fixture, cache: &Path, offload: bool) -> Vec<(u64,
             false,
             1,
             1,
-            engine_cuda::World::default(),
+            backend_cuda::World::default(),
         )
         .expect("the disk tier seats");
     let facts = shell.chunk_facts().expect("the pool states its chunks");
@@ -1529,7 +1535,7 @@ fn served_offloaded(fixture: &Fixture, cache: &Path, offload: bool) -> Vec<(u64,
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_offload() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -1588,16 +1594,16 @@ fn tier_check(what: &str, got: &[u8], want: &[u8]) {
 /// ([`a_tier_round_trip_is_bit_exact_for_every_parked_shape`]): each shape
 /// it moved, named by what it holds, and its slot's bytes.
 fn tier_round_trip(model: &str, cache: &Path) -> Vec<(String, u64)> {
-    use engine_cuda::store::Tier;
+    use backend_cuda::store::Tier;
     let fixture = fixture(model, cache);
     let mut shell = load(&fixture, cache);
     let host = Some(256 << 20);
-    let ring = engine_cuda::store::staging_ring_for(
+    let ring = backend_cuda::store::staging_ring_for(
         host,
         1,
         engine::runahead::Runahead::DEFAULT_FRAMES_IN_FLIGHT,
     )
-    .and_then(|bytes| bytes.map(engine_cuda::store::Ring::pin).transpose())
+    .and_then(|bytes| bytes.map(backend_cuda::store::Ring::pin).transpose())
     .expect("the staging ring pins");
     shell
         .seat_host_kv(host, 1, CONTEXT, 1, ring)
@@ -1614,7 +1620,7 @@ fn tier_round_trip(model: &str, cache: &Path) -> Vec<(String, u64)> {
             false,
             1,
             1,
-            engine_cuda::World::default(),
+            backend_cuda::World::default(),
         )
         .expect("the disk tier seats");
     shell.take_refs();
@@ -1656,13 +1662,13 @@ fn tier_round_trip(model: &str, cache: &Path) -> Vec<(String, u64)> {
     let stream = shell.stream();
     let write = |shell: &mut Shell, id, slot: u32, bytes: &[u8]| {
         let at = shell.slot_span(id, slot).expect("a slot's place");
-        engine_cuda::device::alloc::stage_raw(stream, at, bytes).expect("the slot is written");
+        backend_cuda::device::alloc::stage_raw(stream, at, bytes).expect("the slot is written");
     };
     let read = |shell: &mut Shell, id, slot: u32, len: u64| -> Vec<u8> {
         shell.settle_moves().expect("every move lands");
         let at = shell.slot_span(id, slot).expect("a slot's place");
         let mut out = vec![0u8; len as usize];
-        engine_cuda::device::alloc::copy_d2h_on(stream, at, &mut out).expect("the slot reads");
+        backend_cuda::device::alloc::copy_d2h_on(stream, at, &mut out).expect("the slot reads");
         out
     };
     let zip = |a: &[u32], b: &[u32]| -> Vec<(u32, u32)> {
@@ -1824,7 +1830,7 @@ fn tier_round_trip(model: &str, cache: &Path) -> Vec<(String, u64)> {
 /// a restore from a disk slot never parked to, that reads as none of them.
 #[test]
 fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -1853,7 +1859,7 @@ fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
 }
 
 fn probe(served: fn(&Fixture, &Path) -> Vec<(u64, u32)>) {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -2112,9 +2118,9 @@ fn served_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
             u32::try_from(tokens.len()).expect("a count"),
             false,
         ));
-        let seated = engine_cuda::Seated {
+        let seated = backend_cuda::Seated {
             rs,
-            ..engine_cuda::Seated::of(Lane {
+            ..backend_cuda::Seated::of(Lane {
                 slot: 0,
                 word,
                 tokens,
@@ -2146,7 +2152,7 @@ fn served_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
                 .map(|at| [at % 64, at % 64 + 64])
                 .collect();
             shell
-                .copy_whole_slots(engine_cuda::store::layout::RS, &pairs)
+                .copy_whole_slots(backend_cuda::store::layout::RS, &pairs)
                 .expect("the buffer's pages copy");
         }
         let shift = if at >= 20 { 64 } else { 0 };
@@ -2189,7 +2195,7 @@ fn served_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_buffered() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -2263,9 +2269,9 @@ fn served_carrying(fixture: &Fixture, cache: &Path, buffer: bool) -> (Vec<Vec<f3
             u32::try_from(tokens.len()).expect("a count"),
             false,
         ));
-        let seated = engine_cuda::Seated {
+        let seated = backend_cuda::Seated {
             rs,
-            ..engine_cuda::Seated::of(Lane {
+            ..backend_cuda::Seated::of(Lane {
                 slot: 0,
                 word,
                 tokens,
@@ -2311,7 +2317,7 @@ fn served_carrying(fixture: &Fixture, cache: &Path, buffer: bool) -> (Vec<Vec<f3
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_buffered_carrying() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -2400,9 +2406,9 @@ fn served_lagged_over(
             u32::try_from(tokens.len()).expect("a count"),
             false,
         ));
-        let seated = engine_cuda::Seated {
+        let seated = backend_cuda::Seated {
             rs,
-            ..engine_cuda::Seated::of(Lane {
+            ..backend_cuda::Seated::of(Lane {
                 slot: 0,
                 word,
                 tokens,
@@ -2475,7 +2481,7 @@ fn served_lagged_over(
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_lagged() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -2549,7 +2555,7 @@ fn golden_lagged() {
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_lagged_past_the_fire() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -2598,7 +2604,7 @@ fn served_pair_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
     use engine::fire::{FoldLen, RsVerb};
     let mut shell = Shell::load(Boot {
         kv_budget: None,
-        knobs: buffering(engine_cuda::Knobs::default()),
+        knobs: buffering(backend_cuda::Knobs::default()),
         cache_dir: Some(cache),
         ..crate::common::boot(
             fixture.trace.clone(),
@@ -2651,10 +2657,10 @@ fn served_pair_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
                 )
             })
             .collect();
-        let seated: Vec<engine_cuda::Seated<'_>> = (0..2usize)
-            .map(|lane| engine_cuda::Seated {
+        let seated: Vec<backend_cuda::Seated<'_>> = (0..2usize)
+            .map(|lane| backend_cuda::Seated {
                 rs: verbs[lane].0.clone(),
-                ..engine_cuda::Seated::of(Lane {
+                ..backend_cuda::Seated::of(Lane {
                     slot: lane as u32,
                     word,
                     tokens: &tokens[lane],
@@ -2680,7 +2686,7 @@ fn served_pair_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_pair_buffered() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -2710,7 +2716,7 @@ fn golden_pair_buffered() {
 #[test]
 fn every_lane_of_a_wide_replaying_fire_replays_its_own_rows() {
     use engine::fire::{FoldLen, RsVerb};
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -2738,15 +2744,18 @@ fn every_lane_of_a_wide_replaying_fire_replays_its_own_rows() {
         // Walked eagerly, as a fire no body carries is (a masked class's,
         // a beam's): its lane table is staged at its own lanes, not a
         // body's carve.
-        knobs: engine_cuda::Knobs {
-            pin: Some((engine_cuda::Graphs::Off, Some(engine_cuda::Recording::Off))),
-            ..engine_cuda::Knobs::default()
+        knobs: backend_cuda::Knobs {
+            pin: Some((
+                backend_cuda::Graphs::Off,
+                Some(backend_cuda::Recording::Off),
+            )),
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: Some(&cache),
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_cuda::experts::Plan::default(),
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        residency: backend_cuda::experts::Plan::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })
@@ -2767,11 +2776,11 @@ fn every_lane_of_a_wide_replaying_fire_replays_its_own_rows() {
         lineage: engine::fire::Lineage::Set,
     };
     let fire = |shell: &mut Shell, lanes: &[(u32, Vec<u32>, RsVerb)]| -> Vec<Vec<f32>> {
-        let seated: Vec<engine_cuda::Seated<'_>> = lanes
+        let seated: Vec<backend_cuda::Seated<'_>> = lanes
             .iter()
-            .map(|(slot, tokens, rs)| engine_cuda::Seated {
+            .map(|(slot, tokens, rs)| backend_cuda::Seated {
                 rs: rs.clone(),
-                ..engine_cuda::Seated::of(Lane {
+                ..backend_cuda::Seated::of(Lane {
                     slot: *slot,
                     word: fixture.trace.facts.word(&Request::new(
                         u32::try_from(tokens.len()).expect("a count"),
@@ -2853,12 +2862,12 @@ fn submitted_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
     use engine::chunk::{SlotKind, SlotRole};
     use engine::fire::{FoldLen, FrameSubmission, KvDelta, RsVerb, Step};
     use engine::{Engine, Pool, load};
-    let boot = engine_cuda::DeviceBoot {
+    let boot = backend_cuda::DeviceBoot {
         cache_dir: Some(cache.to_path_buf()),
-        knobs: buffering(engine_cuda::Knobs::default()),
-        ..engine_cuda::DeviceBoot::default()
+        knobs: buffering(backend_cuda::Knobs::default()),
+        ..backend_cuda::DeviceBoot::default()
     };
-    let mut engine = engine_cuda::open(boot, contract_of).expect("the engine opens");
+    let mut engine = backend_cuda::open(boot, contract_of).expect("the engine opens");
     let loaded = engine
         .load(load::LoadRequest {
             trace: fixture.trace.clone(),
@@ -2918,7 +2927,7 @@ fn submitted_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
     let mut steps = Vec::new();
     let mut fed = 0u32;
     let mut folded = 0u32;
-    let mut fire = |engine: &mut engine_cuda::Cuda,
+    let mut fire = |engine: &mut backend_cuda::Cuda,
                     refs: &mut Refs,
                     pages: &mut Vec<u32>,
                     fed: u32,
@@ -3047,7 +3056,7 @@ fn submitted_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_submit_buffered() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -3110,7 +3119,7 @@ fn served_rows(fixture: &Fixture, cache: &Path, rows: Rows) -> (Vec<(u64, u32)>,
     // The table's rows alone: the model's routed experts dense, as the
     // base engine seats them.
     let mut knobs = knobs();
-    knobs.weights = engine_cuda::WeightPin::DenseExperts;
+    knobs.weights = backend_cuda::WeightPin::DenseExperts;
     let mut shell = load_with(fixture, cache, knobs);
     let facts = shell.chunk_facts().expect("the pool states its chunks");
     facts.validate().expect("the engine's chunk facts hold");
@@ -3205,7 +3214,7 @@ fn served_rows(fixture: &Fixture, cache: &Path, rows: Rows) -> (Vec<(u64, u32)>,
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_rows() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -3257,7 +3266,7 @@ fn served_experts_as(fixture: &Fixture, cache: &Path, rows: Rows, told: bool) ->
     let began = std::time::Instant::now();
     use engine::chunk::{ResidentWeight, WeightAtom, WeightKind, WeightResidency};
     let mut knobs = knobs();
-    knobs.weights = engine_cuda::WeightPin::Cached;
+    knobs.weights = backend_cuda::WeightPin::Cached;
     knobs.weights_held = told;
     let mut shell = load_with(fixture, cache, knobs);
     let loaded = began.elapsed();
@@ -3421,7 +3430,7 @@ fn served_experts_as(fixture: &Fixture, cache: &Path, rows: Rows, told: bool) ->
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_held_small() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -3469,7 +3478,7 @@ fn golden_held_small() {
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_held_small_against_cached() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -3549,7 +3558,7 @@ fn golden_held_small_against_cached() {
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_experts() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -3657,12 +3666,12 @@ fn golden_experts() {
 fn load_lanes(
     fixture: &Fixture,
     cache: &Path,
-    knobs: engine_cuda::Knobs,
+    knobs: backend_cuda::Knobs,
     lanes: u32,
     kv_budget: Option<u64>,
 ) -> Shell {
     Shell::load(Boot {
-        kv_budget: kv_budget.map(engine_cuda::store::KvSize::Bytes),
+        kv_budget: kv_budget.map(backend_cuda::store::KvSize::Bytes),
         knobs,
         cache_dir: Some(cache),
         ..crate::common::boot(
@@ -3788,7 +3797,10 @@ fn served_two_sets(
     let mut knobs = knobs();
     knobs.pin = match serving {
         Serving::Recorded => knobs.pin,
-        Serving::Eager => Some((engine_cuda::Graphs::Off, Some(engine_cuda::Recording::Off))),
+        Serving::Eager => Some((
+            backend_cuda::Graphs::Off,
+            Some(backend_cuda::Recording::Off),
+        )),
     };
     let mut shell = load_with(fixture, cache, knobs);
     // As a worker boots it: the fitted pool backed whole, its facts stated.
@@ -3865,7 +3877,7 @@ fn served_two_sets(
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_eager_resume() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -4001,7 +4013,7 @@ fn bf16_apart(a: &[u8], b: &[u8]) -> f64 {
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_partial_fold_keeps_its_rows() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -4059,7 +4071,7 @@ fn least_budget(
     let knobs = || {
         let mut knobs = knobs();
         if untabled {
-            knobs.weights = engine_cuda::WeightPin::UntabledExperts;
+            knobs.weights = backend_cuda::WeightPin::UntabledExperts;
         }
         knobs
     };
@@ -4128,7 +4140,7 @@ fn staged_steps(shell: &mut Shell, trace: &Trace) -> Vec<Vec<f32>> {
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_staged_experts() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -4152,7 +4164,7 @@ fn golden_staged_experts() {
 
         let staged = || {
             let mut knobs = knobs();
-            knobs.weights = engine_cuda::WeightPin::UntabledExperts;
+            knobs.weights = backend_cuda::WeightPin::UntabledExperts;
             knobs
         };
         let mut shell = load_with(&fixture, &cache, staged());
@@ -4174,7 +4186,7 @@ fn golden_staged_experts() {
         // The bound, from the trace: each staged bank's codes hold the most
         // experts one fire routes to, the routes one fire's.
         let classes = poem_ir::residency::residency(trace);
-        let bytes = engine_cuda::weights::plane_bytes(trace).expect("sized");
+        let bytes = backend_cuda::weights::plane_bytes(trace).expect("sized");
         let rows = u64::from(staging.rows());
         let (mut codes, mut routes) = (0u64, 0u64);
         for bank in staging.banks() {
@@ -4211,10 +4223,10 @@ fn golden_staged_experts() {
         // The first round builds what a fire builds; the second takes
         // nothing more of the device.
         let first = staged_steps(&mut shell, trace);
-        let free = engine_cuda::device::free_bytes();
+        let free = backend_cuda::device::free_bytes();
         let second = staged_steps(&mut shell, trace);
         assert_eq!(
-            engine_cuda::device::free_bytes(),
+            backend_cuda::device::free_bytes(),
             free,
             "{model}: a staged fire took device memory"
         );
@@ -4296,7 +4308,7 @@ fn golden_staged_experts() {
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_windowed_arms() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }

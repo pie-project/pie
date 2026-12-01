@@ -15,9 +15,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ash::vk;
+use backend_gpu::error::{Fault, Result};
 use comm::CommHandshake;
 use comm::fd_ipc::exchange_all_fds;
-use engine_gpu::error::{Fault, Result};
 
 use crate::device::Context;
 

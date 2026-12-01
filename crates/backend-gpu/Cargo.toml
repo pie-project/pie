@@ -1,15 +1,15 @@
 [package]
-name = "engine-gpu"
+name = "backend-gpu"
 version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "What engine-vulkan and engine-wgpu share: the dispatch layer, the stores, the step pipeline and the guest programs, generic over a Backend that owns buffers, frames and kernel encoding."
+description = "What backend-vulkan and backend-wgpu share: the dispatch layer, the stores, the step pipeline and the guest programs, generic over a Backend that owns buffers, frames and kernel encoding."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
 [lib]
-name = "engine_gpu"
+name = "backend_gpu"
 path = "src/lib.rs"
 
 [features]

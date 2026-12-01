@@ -1,4 +1,4 @@
-use engine_cuda::program::scratch_offsets;
+use backend_cuda::program::scratch_offsets;
 use eta_compiler::codegen::launch::LaunchPackage;
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;

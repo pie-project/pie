@@ -41,7 +41,7 @@ fn admits(name: &str) -> Result<(), String> {
     let stages = eta_compiler::plan::compile_bound(&bound);
     let launch = eta_compiler::codegen::launch::build(&bound, &stages);
     let plan = eta_exec::adopt_launch_package(launch).expect("the package adopts");
-    engine_xla::guest::admits(&plan.package).map_err(|why| why.to_string())
+    backend_xla::guest::admits(&plan.package).map_err(|why| why.to_string())
 }
 
 #[test]

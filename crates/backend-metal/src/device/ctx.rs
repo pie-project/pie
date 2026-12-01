@@ -1287,7 +1287,7 @@ const INJECTED: &str = "a failure injected by `fail_next_frame`";
 /// command buffer leaves, which a real device fault can't be made to give.
 ///
 /// A test seam only, compiled under the `fault-injection` feature (off by
-/// default; engine-metal's tests turn it on): a served binary has no such
+/// default; backend-metal's tests turn it on): a served binary has no such
 /// path, and nothing in serving, no config, env var or protocol, reaches
 /// it. Its flag is per thread and inert unless this is called there.
 #[cfg(feature = "fault-injection")]

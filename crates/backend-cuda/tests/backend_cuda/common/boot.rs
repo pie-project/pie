@@ -1,10 +1,10 @@
 //! A test load's boot: every field no test changes, at the tests' defaults.
-//! Shared by the engine's test binaries (`engine_cuda`, `golden`).
+//! Shared by the engine's test binaries (`backend_cuda`, `golden`).
 
 use std::path::Path;
 
+use backend_cuda::Boot;
 use checkpoint::contract::ModelContract;
-use engine_cuda::Boot;
 use poem_compiler::Budget;
 use poem_ir::Trace;
 
@@ -27,7 +27,7 @@ pub fn boot<'a>(
 ) -> Boot<'a> {
     Boot {
         voxels: None,
-        residency: engine_cuda::experts::Plan::default(),
+        residency: backend_cuda::experts::Plan::default(),
         trace,
         contract,
         checkpoint,
@@ -36,15 +36,15 @@ pub fn boot<'a>(
         page_size: 16,
         context,
         slots,
-        kv_budget: Some(engine_cuda::store::KvSize::Bytes(POOL)),
+        kv_budget: Some(backend_cuda::store::KvSize::Bytes(POOL)),
         allowance: engine::Allowance::WHOLE,
         context_declared: false,
         ordinal: 0,
-        knobs: engine_cuda::Knobs::default(),
+        knobs: backend_cuda::Knobs::default(),
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     }

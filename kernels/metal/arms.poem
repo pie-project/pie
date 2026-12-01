@@ -1,7 +1,7 @@
 # Rust-arm declarations, not Tier-1 kernels (a stopgap).
 #
-# Each symbol below is a cover engine-metal fires from its own Rust arm
-# (`crates/engine-metal/src/dispatch/custom.rs`). It is declared here only so
+# Each symbol below is a cover backend-metal fires from its own Rust arm
+# (`crates/backend-metal/src/dispatch/custom.rs`). It is declared here only so
 # the catalog forms the cover; its configure launches nothing, so the
 # dispatch falls through to the arm, which fires the fused kernel or declines
 # the form (the cover then runs its unfused nodes). This restores the covers

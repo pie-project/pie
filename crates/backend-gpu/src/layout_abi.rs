@@ -34,7 +34,7 @@ pub struct PieSeqKvMeta {
     pub flags: u32,
 }
 
-/// Sliding-ring KV page descriptor for `engine-gpu` windowed attention.
+/// Sliding-ring KV page descriptor for `backend-gpu` windowed attention.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PieKvRingMeta {

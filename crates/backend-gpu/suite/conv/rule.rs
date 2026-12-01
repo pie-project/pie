@@ -4,8 +4,8 @@
 //! unshuffle and avg-down, over three clips one of which a rule cannot shape
 //! (it lands empty) and the running row offsets after it.
 
-use engine_gpu::kernels_slang::Tensor;
-use engine_gpu::kernels_slang::conv::rule::{self, GridRule};
+use backend_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::conv::rule::{self, GridRule};
 use poem_ir::Dtype;
 
 use crate::gpu::Gpu;

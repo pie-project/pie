@@ -1,12 +1,12 @@
-use engine_cuda::window::{Copies, Windows};
+use backend_cuda::window::{Copies, Windows};
 use poem_compiler::{
     Budget, Budgets, CompiledModel, DeviceProfile, PatchLadder, RowAxis, compile_axes,
 };
 use poem_exec::fire::{FireDescriptor, Lane, compose_axes};
 use poem_ir::ops::Elemwise;
 
-fn test_slots() -> engine_cuda::window::Slots {
-    engine_cuda::window::Slots::new(8, 512, 8, 1, 4096, 4, 4096, false)
+fn test_slots() -> backend_cuda::window::Slots {
+    backend_cuda::window::Slots::new(8, 512, 8, 1, 4096, 4, 4096, false)
 }
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, Node, Platform, RuntimeInput, Trace, Ty, ValueDecl, ValueId,

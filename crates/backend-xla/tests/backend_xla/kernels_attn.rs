@@ -1,11 +1,11 @@
 //! The paged attention family against host references.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::handle::{DecodePlan, KvPool, PrefillPlan, RaggedTensor, Tensor};
+use backend_xla::lower::attn as low;
+use backend_xla::lower::stablehlo::attn::{self, arbiter};
+use backend_xla::lower::stablehlo::tensor::PageMap;
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::handle::{DecodePlan, KvPool, PrefillPlan, RaggedTensor, Tensor};
-use engine_xla::lower::attn as low;
-use engine_xla::lower::stablehlo::attn::{self, arbiter};
-use engine_xla::lower::stablehlo::tensor::PageMap;
 
 // ------------------------------------------------------------------ fixtures
 
@@ -13,7 +13,7 @@ use engine_xla::lower::stablehlo::tensor::PageMap;
 /// indptr, the positions, its data, the keys plane, the slab.
 #[allow(clippy::too_many_arguments)]
 fn capture(
-    ctx: &engine_xla::emit::Ctx<'_>,
+    ctx: &backend_xla::emit::Ctx<'_>,
     q: RaggedTensor,
     plan: &PrefillPlan,
     kv: &KvPool,
@@ -28,8 +28,8 @@ fn capture(
     kv_max: u32,
     requests: u32,
     scores: Tensor,
-) -> Result<(), engine_xla::lower::stablehlo::Error> {
-    engine_xla::lower::lower(ctx, |l| {
+) -> Result<(), backend_xla::lower::stablehlo::Error> {
+    backend_xla::lower::lower(ctx, |l| {
         let page_indptr = l.read(kv.page_indptr)?;
         let page_indices = l.read(kv.page_indices)?;
         let indptr = l.read(q.indptr)?;
@@ -40,7 +40,7 @@ fn capture(
         let tuning = l.tuning();
         let v = attn::score::capture(
             l.f(),
-            engine_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
+            backend_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
             positions,
             keys,
             page_indptr,
@@ -698,7 +698,7 @@ fn a_window_walk_bounded_by_its_rows_reach_answers_the_same_bits() {
             let fire = Fire::plain(&rows);
             let n = rows.len();
             let q = rng.bf16s(n * qh * d, 1.0);
-            let mut tuning = engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
+            let mut tuning = backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
             tuning.chunks.window_reach = reach;
             let mut b = Bench::new().with_tuning(tuning);
             let kv = pool.bind(&mut b);
@@ -731,7 +731,7 @@ fn a_window_walk_bounded_by_its_rows_reach_answers_the_same_bits() {
 /// Whether the device is a TPU: the Mosaic kernels (`tpu_custom_call`) run
 /// nowhere else.
 pub fn on_tpu() -> bool {
-    engine_xla::bench::client().is_some_and(|c| {
+    backend_xla::bench::client().is_some_and(|c| {
         let c = c.lock().expect("the client");
         c.device(0)
             .and_then(|d| c.device_kind(d).ok())
@@ -748,7 +748,7 @@ fn the_page_copy_kernel_reads_mapped_planes_tpu_only() {
         eprintln!("skipped: the page-copy kernel runs on a TPU");
         return;
     }
-    let tuning = engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
+    let tuning = backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
     for (qh, kvh, d, window) in [(16usize, 8usize, 128usize, None), (8, 2, 256, Some(512))] {
         let want = long_decode_case(qh, kvh, d, window, tuning, IDENTITY, false);
         let got = long_decode_case(qh, kvh, d, window, tuning, MAPPED, false);
@@ -763,7 +763,7 @@ fn the_page_copy_kernel_reads_mapped_planes_tpu_only() {
 
 #[test]
 fn a_batched_decode_through_the_page_copy_kernel_answers_the_reference() {
-    let tuning = engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
+    let tuning = backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
     for (qh, kvh, d) in [
         (16usize, 8usize, 128usize),
         (8, 2, 128),
@@ -787,7 +787,7 @@ fn long_decode_in(qh: usize, kvh: usize, d: usize, window: Option<u32>) {
         kvh,
         d,
         window,
-        engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT,
+        backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT,
     );
 }
 
@@ -796,7 +796,7 @@ fn long_decode_with(
     kvh: usize,
     d: usize,
     window: Option<u32>,
-    tuning: engine_xla::lower::stablehlo::tuning::Tuning,
+    tuning: backend_xla::lower::stablehlo::tuning::Tuning,
 ) {
     long_decode_case(qh, kvh, d, window, tuning, IDENTITY, false);
 }
@@ -808,7 +808,7 @@ fn long_decode_with(
 /// choice of the walk.
 #[test]
 fn a_masked_decode_through_the_page_copy_kernel_answers_the_reference() {
-    let tuning = engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
+    let tuning = backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
     for (qh, kvh, d) in [(16usize, 8usize, 128usize), (8, 1, 256)] {
         long_decode_case(qh, kvh, d, None, tuning, IDENTITY, true);
     }
@@ -820,7 +820,7 @@ fn long_decode_case(
     kvh: usize,
     d: usize,
     window: Option<u32>,
-    tuning: engine_xla::lower::stablehlo::tuning::Tuning,
+    tuning: backend_xla::lower::stablehlo::tuning::Tuning,
     maps: (PageMap, PageMap),
     masked: bool,
 ) -> Vec<f32> {
@@ -1994,7 +1994,7 @@ fn a_mapped_pool_reads_what_the_identity_pool_reads() {
                 2,
                 64,
                 window,
-                engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT,
+                backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT,
                 IDENTITY,
                 false,
             )],
@@ -2003,7 +2003,7 @@ fn a_mapped_pool_reads_what_the_identity_pool_reads() {
                 2,
                 64,
                 window,
-                engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT,
+                backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT,
                 MAPPED,
                 false,
             )],

@@ -216,7 +216,7 @@ fn plain_select(op: &Linear) -> Option<poem_ir::ValueId> {
 
 /// The tables a plain token-id gather alone reads: bf16, two axes, from
 /// the checkpoint, every reader a `Gather::Embed` with no weights, scales or
-/// concat over the table's own rows (engine-vulkan `rows::streamed`).
+/// concat over the table's own rows (backend-vulkan `rows::streamed`).
 #[must_use]
 pub fn streamed_rows(trace: &Trace) -> Vec<usize> {
     use poem_ir::residency::{Residency, residency};

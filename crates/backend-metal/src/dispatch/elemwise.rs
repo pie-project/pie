@@ -51,12 +51,12 @@ impl Run<'_> {
             outs: outs.into(),
             attrs: attrs.into(),
         };
-        packs
-            .try_dispatch_primitive(self, &call, 0)
-            .map_err(|e| crate::kernels_metal::Error::Backend {
+        packs.try_dispatch_primitive(self, &call, 0).map_err(|e| {
+            crate::kernels_metal::Error::Backend {
                 op,
                 detail: format!("{e}"),
-            })
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

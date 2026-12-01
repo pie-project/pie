@@ -1,4 +1,4 @@
-//! engine-cuda's integration tests, one binary: each module was a test file.
+//! backend-cuda's integration tests, one binary: each module was a test file.
 
 pub use common::POOL;
 

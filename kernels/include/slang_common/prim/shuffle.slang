@@ -4,7 +4,7 @@
 // subgroup. Slang lowers `WaveReadLaneAt` on WGSL to `subgroupShuffle` with
 // an i32 lane, which Naga refuses; WGSL's own `subgroupShuffleXor` takes the
 // mask as u32, and the module then asks for `enable subgroups;` (a browser
-// needs it; engine-wgpu drops it for Naga).
+// needs it; backend-wgpu drops it for Naga).
 float pie_shuffle_xor(float v, uint mask) {
     __target_switch
     {

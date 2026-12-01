@@ -15,7 +15,7 @@ use super::a_scattered_pool_serves_the_same_logits::{fixture_from, fixture_of, l
 #[test]
 fn a_pipeline_stage_ahead_of_the_last_loads_and_walks() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -83,7 +83,7 @@ fn takes_a_row_selected_readout_unattached(coord: engine::wire::ShardCoord) {
     use poem::{Platform, Request};
 
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -94,11 +94,11 @@ fn takes_a_row_selected_readout_unattached(coord: engine::wire::ShardCoord) {
     write(&path, &table());
     let trace = poem::trace_hybrid(NAME, &Rows, Platform::Metal);
 
-    let boot = engine_metal::DeviceBoot {
-        top: Some(engine_metal::Top::EveryRung),
-        ..engine_metal::DeviceBoot::default()
+    let boot = backend_metal::DeviceBoot {
+        top: Some(backend_metal::Top::EveryRung),
+        ..backend_metal::DeviceBoot::default()
     };
-    let mut engine = engine_metal::Metal::new(boot, contract_for);
+    let mut engine = backend_metal::Metal::new(boot, contract_for);
     engine
         .configure_shard(coord, &comm::CommConfig::default(), None)
         .expect("the shard configures");

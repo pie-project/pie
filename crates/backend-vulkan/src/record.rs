@@ -15,13 +15,13 @@ pub(crate) struct Recording {
     used: std::cell::Cell<u64>,
 
     /// The host step after each segment but the last, in order.
-    pub(crate) cuts: Vec<engine_gpu::store::experts::Cut<crate::device::Api>>,
+    pub(crate) cuts: Vec<backend_gpu::store::experts::Cut<crate::device::Api>>,
 }
 
 impl Recording {
     pub(crate) fn new(
         kept: Kept,
-        cuts: Vec<engine_gpu::store::experts::Cut<crate::device::Api>>,
+        cuts: Vec<backend_gpu::store::experts::Cut<crate::device::Api>>,
     ) -> Recording {
         Recording {
             kept,
@@ -88,7 +88,7 @@ pub(crate) struct Fill {
 
     pub(crate) image: Arc<Image>,
 
-    pub(crate) layout: Vec<engine_gpu::serve::ReadSpan>,
+    pub(crate) layout: Vec<backend_gpu::serve::ReadSpan>,
     pub(crate) launches: u32,
 
     /// Each binding of the score room the walk made, its bytes past the
@@ -104,7 +104,7 @@ impl Fill {
         family: Key,
         groups: Arc<Vec<[u32; 3]>>,
         image: Arc<Image>,
-        layout: Vec<engine_gpu::serve::ReadSpan>,
+        layout: Vec<backend_gpu::serve::ReadSpan>,
         launches: u32,
         room_pasts: Arc<Vec<u64>>,
     ) -> Fill {

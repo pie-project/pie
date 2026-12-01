@@ -6,7 +6,7 @@
 //! where and why each stopped is kept with it, so a load does not time it
 //! again.
 
-use engine_vulkan::device::{Api, Context, Frame};
+use backend_vulkan::device::{Api, Context, Frame};
 use profile::rates::Rates;
 
 /// A bound tight enough that the slowest kernels' curves stop short of the
@@ -22,11 +22,11 @@ fn the_rates_step_stays_under_a_simulated_bound() {
         eprintln!("not asked: no device");
         return;
     };
-    let (chip, _) = engine_vulkan::chip::resolve(&device.chip(), None);
-    let tuning = engine_vulkan::tuning::Tuning::new(chip, device.limits());
-    let tier = <Api as engine_gpu::serve::Serve>::tier(&device);
-    engine_vulkan::encode::profile_kernels(true);
-    let _ = engine_vulkan::encode::take_longest_frame_span_ns();
+    let (chip, _) = backend_vulkan::chip::resolve(&device.chip(), None);
+    let tuning = backend_vulkan::tuning::Tuning::new(chip, device.limits());
+    let tier = <Api as backend_gpu::serve::Serve>::tier(&device);
+    backend_vulkan::encode::profile_kernels(true);
+    let _ = backend_vulkan::encode::take_longest_frame_span_ns();
     let longest = std::cell::Cell::new(0u64);
     let timer = |frame: Frame| {
         let ns = (frame.commit_timed()? * 1e9) as u64;
@@ -34,7 +34,7 @@ fn the_rates_step_stays_under_a_simulated_bound() {
         longest.set(
             longest
                 .get()
-                .max(engine_vulkan::encode::take_longest_frame_span_ns()),
+                .max(backend_vulkan::encode::take_longest_frame_span_ns()),
         );
         Ok((None, ns))
     };
@@ -52,7 +52,7 @@ fn the_rates_step_stays_under_a_simulated_bound() {
         ..Rates::default()
     };
     let say = &mut |line: &str| eprintln!("{line}");
-    engine_gpu::rates::measure_saying::<Api, _>(
+    backend_gpu::rates::measure_saying::<Api, _>(
         &device,
         &tuning,
         tier,
@@ -64,20 +64,20 @@ fn the_rates_step_stays_under_a_simulated_bound() {
     .expect("the device's rates step lands under the bound");
     // A model's planes: a 1024-wide layer's and its output head's.
     let shapes = [(3072, 1024), (1024, 3072), (151_936, 1024)];
-    let kernels = engine_gpu::rates::dense_kernels(
-        engine_gpu::kernels_slang::Target::Spirv,
+    let kernels = backend_gpu::rates::dense_kernels(
+        backend_gpu::kernels_slang::Target::Spirv,
         &tuning,
         tier,
         TOP,
     );
-    let wanted = engine_gpu::rates::lacking(
-        engine_gpu::kernels_slang::Target::Spirv,
+    let wanted = backend_gpu::rates::lacking(
+        backend_gpu::kernels_slang::Target::Spirv,
         &kernels,
         &stated,
         &shapes,
         TOP,
     );
-    let curves = engine_gpu::rates::measure_shapes::<Api, _>(
+    let curves = backend_gpu::rates::measure_shapes::<Api, _>(
         &device,
         &tuning,
         tier,
@@ -93,8 +93,8 @@ fn the_rates_step_stays_under_a_simulated_bound() {
     .expect("the shapes' step lands under the bound");
     let longest = longest
         .get()
-        .max(engine_vulkan::encode::take_longest_frame_span_ns());
-    engine_vulkan::encode::profile_kernels(false);
+        .max(backend_vulkan::encode::take_longest_frame_span_ns());
+    backend_vulkan::encode::profile_kernels(false);
     assert!(longest > 0, "the device's timestamps timed no frame");
     assert!(
         longest <= BOUND.as_nanos() as u64,
@@ -117,8 +117,8 @@ fn the_rates_step_stays_under_a_simulated_bound() {
         ..stated
     };
     assert!(
-        engine_gpu::rates::lacking(
-            engine_gpu::kernels_slang::Target::Spirv,
+        backend_gpu::rates::lacking(
+            backend_gpu::kernels_slang::Target::Spirv,
             &kernels,
             &saved,
             &shapes,
@@ -141,9 +141,9 @@ fn a_bound_no_cube_fits_stops_the_curves_not_the_load() {
         return;
     };
     let tight = std::time::Duration::from_micros(10);
-    let (chip, _) = engine_vulkan::chip::resolve(&device.chip(), None);
-    let tuning = engine_vulkan::tuning::Tuning::new(chip, device.limits());
-    let tier = <Api as engine_gpu::serve::Serve>::tier(&device);
+    let (chip, _) = backend_vulkan::chip::resolve(&device.chip(), None);
+    let tuning = backend_vulkan::tuning::Tuning::new(chip, device.limits());
+    let tier = <Api as backend_gpu::serve::Serve>::tier(&device);
     let timer = |frame: Frame| Ok((None, (frame.commit_timed()? * 1e9) as u64));
     let stated = Rates {
         launch_ns: Some(4000),
@@ -151,20 +151,20 @@ fn a_bound_no_cube_fits_stops_the_curves_not_the_load() {
         ..Rates::default()
     };
     let shapes = [(3072, 1024), (1024, 3072)];
-    let kernels = engine_gpu::rates::dense_kernels(
-        engine_gpu::kernels_slang::Target::Spirv,
+    let kernels = backend_gpu::rates::dense_kernels(
+        backend_gpu::kernels_slang::Target::Spirv,
         &tuning,
         tier,
         TOP,
     );
-    let wanted = engine_gpu::rates::lacking(
-        engine_gpu::kernels_slang::Target::Spirv,
+    let wanted = backend_gpu::rates::lacking(
+        backend_gpu::kernels_slang::Target::Spirv,
         &kernels,
         &stated,
         &shapes,
         TOP,
     );
-    let curves = engine_gpu::rates::measure_shapes::<Api, _>(
+    let curves = backend_gpu::rates::measure_shapes::<Api, _>(
         &device,
         &tuning,
         tier,
@@ -207,10 +207,10 @@ fn a_bound_no_cube_fits_stops_the_curves_not_the_load() {
         .map(|&(n, k)| (n, k, 28, f64::from(2 * n * k)))
         .collect();
     let rungs = [1, 16, 256, TOP];
-    engine_gpu::dense::choose(
-        engine_gpu::kernels_slang::Target::Spirv,
+    backend_gpu::dense::choose(
+        backend_gpu::kernels_slang::Target::Spirv,
         &rungs,
-        |rows| engine_gpu::backend::Tactics::gemm(&tuning, tier, rows),
+        |rows| backend_gpu::backend::Tactics::gemm(&tuning, tier, rows),
         &rates,
         &planes,
         true,
@@ -234,9 +234,9 @@ fn a_head_past_the_bound_is_timed_on_slices_of_its_columns() {
         return;
     };
     let bound = std::time::Duration::from_millis(10);
-    let (chip, _) = engine_vulkan::chip::resolve(&device.chip(), None);
-    let tuning = engine_vulkan::tuning::Tuning::new(chip, device.limits());
-    let tier = <Api as engine_gpu::serve::Serve>::tier(&device);
+    let (chip, _) = backend_vulkan::chip::resolve(&device.chip(), None);
+    let tuning = backend_vulkan::tuning::Tuning::new(chip, device.limits());
+    let tier = <Api as backend_gpu::serve::Serve>::tier(&device);
     let timer = |frame: Frame| Ok((None, (frame.commit_timed()? * 1e9) as u64));
     let stated = Rates {
         launch_ns: Some(4000),
@@ -245,20 +245,20 @@ fn a_head_past_the_bound_is_timed_on_slices_of_its_columns() {
     };
     let top = 4;
     let shapes = [(151_936, 1024)];
-    let kernels = engine_gpu::rates::dense_kernels(
-        engine_gpu::kernels_slang::Target::Spirv,
+    let kernels = backend_gpu::rates::dense_kernels(
+        backend_gpu::kernels_slang::Target::Spirv,
         &tuning,
         tier,
         top,
     );
-    let wanted = engine_gpu::rates::lacking(
-        engine_gpu::kernels_slang::Target::Spirv,
+    let wanted = backend_gpu::rates::lacking(
+        backend_gpu::kernels_slang::Target::Spirv,
         &kernels,
         &stated,
         &shapes,
         top,
     );
-    let curves = engine_gpu::rates::measure_shapes::<Api, _>(
+    let curves = backend_gpu::rates::measure_shapes::<Api, _>(
         &device,
         &tuning,
         tier,

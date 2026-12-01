@@ -4,12 +4,12 @@
 //! the export (the profile as a user's file reads it, the bodies records as
 //! its cache holds them; a committed profile and committed records are read
 //! by the same keys) loads each measuring nothing (`Shell::measured_at_load`
-//! empty, the load's "measured 0"), as engine-gpu's suite checks the same.
+//! empty, the load's "measured 0"), as backend-gpu's suite checks the same.
 //! The fixtures are the golden probe's (`PIE_GOLDEN_CACHE`).
 
 use std::path::{Path, PathBuf};
 
-use engine_cuda::Shell;
+use backend_cuda::Shell;
 
 use super::golden_logits::{Fixture, cache_dir, fixture, knobs, load_under};
 
@@ -49,7 +49,7 @@ fn stored_file(dir: &Path) -> PathBuf {
 
 #[test]
 fn two_models_exported_boot_a_clean_home_measuring_nothing() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -79,7 +79,7 @@ fn two_models_exported_boot_a_clean_home_measuring_nothing() {
     let stored = stored_file(&profiles);
     let text = std::fs::read_to_string(&stored).expect("the stored profile reads");
     let (exported, report) = profile::export_reporting(
-        engine_cuda::chip::registry(),
+        backend_cuda::chip::registry(),
         "the device",
         &text,
         "user.toml",
@@ -94,7 +94,7 @@ fn two_models_exported_boot_a_clean_home_measuring_nothing() {
         .join(stored.strip_prefix(&profiles).expect("under the home"));
     std::fs::create_dir_all(into.parent().expect("a directory")).expect("the clean home");
     std::fs::write(&into, exported).expect("the export lands");
-    let bodies = engine_cuda::serve::export_bodies(&measured.join("cache"), &clean.join("cache"))
+    let bodies = backend_cuda::serve::export_bodies(&measured.join("cache"), &clean.join("cache"))
         .expect("the bodies records export");
     assert_eq!(bodies.len(), models.len(), "a record a model: {bodies:?}");
     for fixture in &models {

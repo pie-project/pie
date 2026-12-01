@@ -6,7 +6,7 @@
 //! entries a launch stamps at run time compiles to no function; it still has
 //! to compile.
 
-use engine_metal::device::{Context, Pipelines};
+use backend_metal::device::{Context, Pipelines};
 
 #[test]
 fn every_unit_compiles() {
@@ -18,7 +18,7 @@ fn every_unit_compiles() {
     let pipelines = Pipelines::new();
     let mut failed = Vec::new();
     let mut units = 0;
-    for (file, _) in engine_metal::kernels_metal::SOURCES {
+    for (file, _) in backend_metal::kernels_metal::SOURCES {
         if !file.ends_with(".metal") {
             continue;
         }

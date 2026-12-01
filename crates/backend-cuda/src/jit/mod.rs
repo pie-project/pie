@@ -3,7 +3,7 @@
 //!
 //! Compiles CUDA C++ source strings (both `floor/` reference kernels and
 //! `kernels/cuda/<domain>/*.cu` assets + `$PIE_HOME/kernels/cuda/` user
-//! overlays) directly inside `engine-cuda`, keyed on:
+//! overlays) directly inside `backend-cuda`, keyed on:
 //! `blake3(impl_hash, target_arch, compiler_version, flags)`.
 
 #![allow(unsafe_code)]

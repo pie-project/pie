@@ -3,9 +3,9 @@
 //! slot, and back to another host slot whole (CONTRACT-BC 22). Skipped
 //! without a PJRT plugin.
 
+use backend_xla::store::layout::CHANNEL;
 use engine::chunk::SlotCopy;
 use engine::transfer::MemoryDomain;
-use engine_xla::store::layout::CHANNEL;
 
 use crate::common_llm::{Model, Refs};
 

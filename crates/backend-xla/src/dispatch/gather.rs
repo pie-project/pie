@@ -262,13 +262,8 @@ impl Run<'_> {
                     let x_v = l.read(self.tensor(*x))?;
                     let o_left = self.tensor(*left);
                     let o_right = self.tensor(*right);
-                    let (v0, v1) = gather::split_rows(
-                        l.f(),
-                        x_v,
-                        *w0,
-                        o_left.landing(),
-                        o_right.landing(),
-                    )?;
+                    let (v0, v1) =
+                        gather::split_rows(l.f(), x_v, *w0, o_left.landing(), o_right.landing())?;
                     l.land(o_left, v0)?;
                     l.land(o_right, v1)?;
                     Ok(())

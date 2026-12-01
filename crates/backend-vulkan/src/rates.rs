@@ -1,9 +1,9 @@
-//! The device's rates on Vulkan ([`engine_gpu::rates::measure`]), every
+//! The device's rates on Vulkan ([`backend_gpu::rates::measure`]), every
 //! fire timed by the host's clock around submit and wait: what
 //! `pie tune vulkan --rates` states in the device's profile.
 
-use engine_gpu::backend::Tactics as _;
-use engine_gpu::error::Result;
+use backend_gpu::backend::Tactics as _;
+use backend_gpu::error::Result;
 
 use crate::device::{Api, Context, Frame};
 
@@ -22,8 +22,8 @@ pub fn provenance(device: &str) -> (&'static str, String) {
 }
 
 /// The bound the platform states on one GPU submission
-/// ([`engine_gpu::rates::stated_submit_bound`]).
-pub use engine_gpu::rates::stated_submit_bound;
+/// ([`backend_gpu::rates::stated_submit_bound`]).
+pub use backend_gpu::rates::stated_submit_bound;
 
 /// `tuning` with every roofline constant stated
 /// (`engine::rates::rates_at_load`, every engine's rule): as its layers
@@ -44,7 +44,7 @@ pub fn at_load(
         provenance: provenance(&measured.name),
         registry: crate::chip::registry(),
     });
-    let (chip, resident) = engine_gpu::rates::resolve_at_load(
+    let (chip, resident) = backend_gpu::rates::resolve_at_load(
         tuning.profile().clone(),
         save,
         device.left(),
@@ -58,16 +58,16 @@ pub fn at_load(
 }
 
 /// `[rates] resident_workgroups` timed where a load skips measuring and no
-/// layer states it (`engine_gpu::rates::resident_for_skip`): the
+/// layer states it (`backend_gpu::rates::resident_for_skip`): the
 /// workgroups, and the ms it took.
 fn resident_for_skip(
     device: &Context,
     tuning: &crate::tuning::Tuning,
     max_submit: Option<std::time::Duration>,
 ) -> Result<(f64, u128)> {
-    let tier = <Api as engine_gpu::serve::Serve>::tier(device);
+    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     let timer = |frame: Frame| Ok((None, (frame.commit_timed()? * 1e9) as u64));
-    engine_gpu::rates::resident_for_skip::<Api, _>(device, tuning, tier, &timer, max_submit)
+    backend_gpu::rates::resident_for_skip::<Api, _>(device, tuning, tier, &timer, max_submit)
 }
 
 /// The rates of `device` that `stated` lacks (every one where it states
@@ -78,18 +78,18 @@ pub fn measure(
     max_submit: Option<std::time::Duration>,
     stated: &profile::rates::Rates,
 ) -> Result<engine::rates::Measured> {
-    let tier = <Api as engine_gpu::serve::Serve>::tier(device);
+    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     let timer = |frame: Frame| Ok((None, (frame.commit_timed()? * 1e9) as u64));
     tracing::debug!(
         bound_ms = ?max_submit.map(|b| b.as_secs_f64() * 1e3),
         stated = ?stated_submit_bound().map(|b| b.as_secs_f64() * 1e3),
         "rates: measuring, each submission within the bound"
     );
-    engine_gpu::rates::measure::<Api, _>(device, tuning, tier, &timer, max_submit, stated)
+    backend_gpu::rates::measure::<Api, _>(device, tuning, tier, &timer, max_submit, stated)
         .map(|measured| on(device, measured))
 }
 
-/// `measured` stated as measured on `device` (`engine_gpu::stored`).
+/// `measured` stated as measured on `device` (`backend_gpu::stored`).
 fn on(device: &Context, mut measured: engine::rates::Measured) -> engine::rates::Measured {
     measured.rates.measured_on = Some(device.measured_on());
     measured
@@ -117,14 +117,14 @@ pub fn save_rates(
     };
     engine::rates::save_rates(&save, &rates)
         .map(drop)
-        .map_err(|why| engine_gpu::Fault::Device {
+        .map_err(|why| backend_gpu::Fault::Device {
             call: "rates at load",
             why,
         })
 }
 
 /// `tuning` with each dense kernel's curve at each of the model's `shapes`
-/// to `top_rows` (`engine_gpu::rates::shapes_at_load`), saved to the user's
+/// to `top_rows` (`backend_gpu::rates::shapes_at_load`), saved to the user's
 /// profile under `profiles`, each timed frame under `max_submit` where the
 /// device states one.
 #[allow(clippy::too_many_arguments)]
@@ -138,7 +138,7 @@ pub fn shapes_at_load(
     top_rows: u32,
     measuring: engine::rates::Measuring,
 ) -> Result<crate::tuning::Tuning> {
-    let tier = <Api as engine_gpu::serve::Serve>::tier(device);
+    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     // Each point timed by the device's two timestamps around its frame (a
     // spanned frame, none between its dispatches): the host's wait swings a
     // frame more than the kernels it weighs apart.
@@ -156,7 +156,7 @@ pub fn shapes_at_load(
         provenance: provenance(&measured.name),
         registry: crate::chip::registry(),
     });
-    let chip = engine_gpu::rates::shapes_at_load::<Api, _>(
+    let chip = backend_gpu::rates::shapes_at_load::<Api, _>(
         device,
         &tuning,
         tier,
@@ -179,13 +179,13 @@ pub fn measure_saying(
     tuning: &crate::tuning::Tuning,
     say: &mut dyn FnMut(&str),
 ) -> Result<engine::rates::Measured> {
-    let tier = <Api as engine_gpu::serve::Serve>::tier(device);
+    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     let timer = |frame: Frame| Ok((None, (frame.commit_timed()? * 1e9) as u64));
     tracing::debug!(
         bound_ms = ?stated_submit_bound().map(|b| b.as_secs_f64() * 1e3),
         "rates: measuring (pie tune), each submission within the bound"
     );
-    engine_gpu::rates::measure_saying::<Api, _>(
+    backend_gpu::rates::measure_saying::<Api, _>(
         device,
         tuning,
         tier,
@@ -198,26 +198,26 @@ pub fn measure_saying(
 }
 
 /// The bf16 matmul rate of `device` at `(m, n, k)`, under the tactic
-/// `tuning` picks ([`engine_gpu::rates::gemm_rate`]).
+/// `tuning` picks ([`backend_gpu::rates::gemm_rate`]).
 pub fn gemm_rate(
     device: &Context,
     tuning: &crate::tuning::Tuning,
     mnk: (u32, u32, u32),
 ) -> Result<f64> {
-    let tier = <Api as engine_gpu::serve::Serve>::tier(device);
+    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     let timer = |frame: Frame| Ok((None, (frame.commit_timed()? * 1e9) as u64));
-    engine_gpu::rates::gemm_rate::<Api>(device, tuning.gemm(tier, mnk.0), &timer, mnk)
+    backend_gpu::rates::gemm_rate::<Api>(device, tuning.gemm(tier, mnk.0), &timer, mnk)
 }
 
 /// The attention rate of `device` at `shape`, through the kernel a served
-/// fire takes there ([`engine_gpu::rates::attention_rate`]).
+/// fire takes there ([`backend_gpu::rates::attention_rate`]).
 pub fn attention_rate(
     device: &Context,
     tuning: &crate::tuning::Tuning,
     shape: engine::rates::AttnShape,
     launch: f64,
 ) -> Result<f64> {
-    let tier = <Api as engine_gpu::serve::Serve>::tier(device);
+    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     let timer = |frame: Frame| Ok((None, (frame.commit_timed()? * 1e9) as u64));
-    engine_gpu::rates::attention_rate::<Api, _>(device, tuning, tier, &timer, shape, launch)
+    backend_gpu::rates::attention_rate::<Api, _>(device, tuning, tier, &timer, shape, launch)
 }

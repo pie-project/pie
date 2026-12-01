@@ -88,9 +88,9 @@ impl Arg for f32 {
 /// The language an engine runs kernels-slang's modules in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// engine-vulkan.
+    /// backend-vulkan.
     Spirv,
-    /// engine-wgpu.
+    /// backend-wgpu.
     Wgsl,
 }
 

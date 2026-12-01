@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::common::fnv;
+use backend_cuda::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine_cuda::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{ParamSource, Trace};
@@ -158,14 +158,14 @@ const GROUPED: [Leg; 1] = [Leg::Tcgen05];
 #[cfg(feature = "rocm")]
 const GROUPED: [Leg; 1] = [Leg::Grouped];
 
-fn load(fixture: &Fixture, leg: Leg) -> engine_cuda::Result<Shell> {
+fn load(fixture: &Fixture, leg: Leg) -> backend_cuda::Result<Shell> {
     let grouped = leg != Leg::Below;
     let knob = if cfg!(feature = "rocm") {
         "moe.grouped"
     } else {
         "moe.tc5"
     };
-    let chip = engine_cuda::chip::profile(&format!("[kernel]\n{knob} = {grouped}\n"));
+    let chip = backend_cuda::chip::profile(&format!("[kernel]\n{knob} = {grouped}\n"));
     Shell::load(Boot {
         trace: fixture.trace.clone(),
         contract: &fixture.contract,
@@ -176,30 +176,30 @@ fn load(fixture: &Fixture, leg: Leg) -> engine_cuda::Result<Shell> {
         page_size: PAGE,
         context: fixture.text.ceiling.next_multiple_of(PAGE),
         slots: 2,
-        kv_budget: Some(engine_cuda::store::KvSize::Bytes(crate::POOL)),
+        kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
         context_declared: false,
         ordinal: 0,
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             chip: Some(chip),
             // The fire this proves is one of the ceiling's rows: the load
             // lays its rungs to them, not to the top the estimate would
             // choose for serving (which chunks a prompt below it).
-            every_rung: Some(engine_cuda::EveryRung::To(fixture.text.ceiling)),
-            pin: Some((engine_cuda::Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+            every_rung: Some(backend_cuda::EveryRung::To(fixture.text.ceiling)),
+            pin: Some((backend_cuda::Graphs::Off, None)),
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_cuda::experts::Plan::default(),
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        residency: backend_cuda::experts::Plan::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })
 }
 
-fn fire_at(fixture: &Fixture, tokens: u32, leg: Leg) -> engine_cuda::Result<(Vec<Vec<f32>>, f64)> {
+fn fire_at(fixture: &Fixture, tokens: u32, leg: Leg) -> backend_cuda::Result<(Vec<Vec<f32>>, f64)> {
     let mut shell = load(fixture, leg)?;
     shell.open(0).expect("slot 0 opens");
     shell.open(1).expect("slot 1 opens");
@@ -228,7 +228,7 @@ fn a_prefill_past_the_gemvs_grid_is_served_every_case() {
 
 fn a_prefill_past_the_gemvs_grid_is_served() {
     let _one = serialized();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -261,7 +261,7 @@ fn a_prefill_past_the_gemvs_grid_is_served() {
 
 fn the_two_legs_answer_the_same_model() {
     let _one = serialized();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -331,7 +331,7 @@ fn agree(leg: Leg, grouped: &[Vec<f32>], grouped_ms: f64, gemv: &[Vec<f32>], gem
 
 fn a_bank_past_the_cache_is_where_grouping_pays() {
     let _one = serialized();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -354,7 +354,7 @@ fn a_bank_past_the_cache_is_where_grouping_pays() {
 /// it: the consumer Blackwells (12.x, the RTX Spark's sm_121) have no TMEM.
 #[cfg(not(feature = "rocm"))]
 fn tcgen05() -> bool {
-    engine_cuda::kernels_cuda::linear::gemm_sm100::supported()
+    backend_cuda::kernels_cuda::linear::gemm_sm100::supported()
 }
 
 #[cfg(feature = "rocm")]

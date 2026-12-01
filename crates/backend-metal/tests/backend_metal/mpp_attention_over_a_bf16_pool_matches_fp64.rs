@@ -1,8 +1,8 @@
 #![cfg(target_vendor = "apple")]
 use crate::common::{bytes, f32s, mask_words, u32s, vals};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::{KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::{KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
 use poem_ir::Dtype;
 
 #[test]
@@ -14,7 +14,7 @@ fn mpp_attention_over_a_bf16_pool_matches_fp64() {
     // MPP ships with Metal 4, which is what the elastic pool asks of the device too.
     let handles = Handles::new();
     let pipes = Pipelines::new();
-    let tuning = engine_metal::chip::tuning("[kernel]\nsdpa.prefill = \"mpp\"", false);
+    let tuning = backend_metal::chip::tuning("[kernel]\nsdpa.prefill = \"mpp\"", false);
     // (head dim, rows, query heads, kv heads, requests, pages per request, first
     // position, tokens a page). The 16-token cases are the page size a served
     // model's chunk plan builds: the kernel reads a tile's two pages by their

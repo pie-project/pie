@@ -1,4 +1,4 @@
-//! engine-cuda's double-block and second-fire gates, on the xla engine.
+//! backend-cuda's double-block and second-fire gates, on the xla engine.
 
 use crate::common_dit;
 

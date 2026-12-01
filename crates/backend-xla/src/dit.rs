@@ -569,7 +569,7 @@ impl Dit {
         Ok(staged)
     }
 
-    /// The clip tables (engine-cuda `voxels::Tables::of`).
+    /// The clip tables (backend-cuda `voxels::Tables::of`).
     fn stage_voxels(
         &self,
         composition: &Composition,
@@ -778,7 +778,7 @@ pub fn land(
     Ok(())
 }
 
-/// Each lane's pixels, out of the downloaded plane and grid (engine-cuda
+/// Each lane's pixels, out of the downloaded plane and grid (backend-cuda
 /// `serve/settle.rs`).
 pub fn pixels_of(
     seat: &PixelsSeat,

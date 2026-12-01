@@ -32,7 +32,7 @@
 
 [[vk::binding(0)]] StructuredBuffer<int> capture;
 // A pair's score room, which an unpark or an evacuation moves: bindings named
-// `pie_room_*`, which engine-vulkan lays update-after-bind and rewrites in a
+// `pie_room_*`, which backend-vulkan lays update-after-bind and rewrites in a
 // recording as the room moves.
 [[vk::binding(1)]] StructuredBuffer<float> pie_room_keys;
 [[vk::binding(2)]] RWStructuredBuffer<float> pie_room_pages;

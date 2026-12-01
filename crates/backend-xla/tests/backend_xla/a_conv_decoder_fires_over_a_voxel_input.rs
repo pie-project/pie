@@ -1,12 +1,12 @@
-//! engine-cuda's twin gate, on the xla shell: a conv / group-norm / upsample /
+//! backend-cuda's twin gate, on the xla shell: a conv / group-norm / upsample /
 //! conv / pixel-shuffle decoder over two clips of different boxes answers the
 //! host reference, and a causal convolution carries its front frames across
 //! fires in the lane's slot.
 
 use std::path::{Path, PathBuf};
 
-use engine_xla::serve::{Clips, Seated};
-use engine_xla::{Boot, DeviceBoot, Lane, Shell};
+use backend_xla::serve::{Clips, Seated};
+use backend_xla::{Boot, DeviceBoot, Lane, Shell};
 use poem::ops::conv::{self, ConvShape};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, trace_hybrid};
 use poem_compiler::{Budget, VoxelLadder};
@@ -360,13 +360,13 @@ fn scratch() -> PathBuf {
     dir
 }
 
-fn device() -> Option<engine_xla::bench::DeviceLock> {
-    let lock = engine_xla::bench::lock_device();
+fn device() -> Option<backend_xla::bench::DeviceLock> {
+    let lock = backend_xla::bench::lock_device();
     // The last holder lets go of the device lock a moment before libtpu
     // lets go of the chip: a busy chip is retried for a while.
     let mut tries = 0;
     let found = loop {
-        match engine_xla::pjrt::Api::discover(None) {
+        match backend_xla::pjrt::Api::discover(None) {
             Err(why)
                 if tries < 60
                     && (why.to_string().contains("in use")

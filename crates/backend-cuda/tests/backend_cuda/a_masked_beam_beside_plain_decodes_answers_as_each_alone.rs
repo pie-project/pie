@@ -6,8 +6,8 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
+use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::{Mask, Masking, Readout};
-use engine_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use eta_compiler::contract::{Drift, near_tie};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
@@ -69,9 +69,9 @@ fn shell(trace: poem::Trace, path: &Path, graphs: Graphs, lanes: u32) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
 
     Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             pin: Some((graphs, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(
             trace,
@@ -241,7 +241,7 @@ fn serve(graphs: Graphs) {
 
 #[test]
 fn a_masked_beam_beside_plain_decodes_answers_as_each_alone() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -261,7 +261,7 @@ fn a_maskless_lane_answers_through_the_masked_arms_as_through_the_plain_ones() {
 }
 
 fn maskless_through_masked_arms(lanes: u32) {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

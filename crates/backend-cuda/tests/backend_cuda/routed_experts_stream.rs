@@ -1,4 +1,4 @@
-use engine_cuda::experts::{Attachments, Plan, Ranking};
+use backend_cuda::experts::{Attachments, Plan, Ranking};
 use poem::{Dtype, Platform};
 use poem_ir::Trace;
 
@@ -14,7 +14,7 @@ fn full_demand(trace: &Trace) -> u64 {
 
 #[test]
 fn routed_experts_stream_every_case() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -25,7 +25,7 @@ fn routed_experts_stream_every_case() {
 
 /// The dense routed banks of the micro text, and their bytes.
 fn banks(trace: &Trace) -> (Vec<usize>, u64) {
-    let cached = engine_cuda::store::layout::streamed_experts(trace);
+    let cached = backend_cuda::store::layout::streamed_experts(trace);
     assert!(
         !cached.is_empty(),
         "the micro text's banks are plain dense selects' the weight cache streams"

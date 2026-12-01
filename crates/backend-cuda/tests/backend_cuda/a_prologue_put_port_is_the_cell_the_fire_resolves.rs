@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
+use backend_cuda::serve::Attached;
+use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::ProgramRegistration;
-use engine_cuda::serve::Attached;
-use engine_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
@@ -66,9 +66,9 @@ impl ForwardHybrid for Micro {
 fn shell(trace: poem::Trace, path: &Path) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             pin: Some((Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(trace, &contract, path, Budget::new(1, 64), 256, 1)
     })
@@ -122,7 +122,7 @@ fn bind(shell: &mut Shell) -> engine::InstanceId {
     let bound = crate::bound::logits(stating_prologue(), VOCAB).expect("the prologue binds");
     let stages = compile_bound(&bound);
     let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let program = shell
         .register_program(&ProgramRegistration {
             program_hash: 0x9071,
@@ -167,7 +167,7 @@ fn bind(shell: &mut Shell) -> engine::InstanceId {
             PortMask::of(&[Port::EmbedTokens, Port::Positions]),
             &vec![None; count],
             &ids,
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: slots.0,
                 rings: slots.1,
                 scratch,
@@ -196,7 +196,7 @@ fn fire(shell: &mut Shell, word: u64, tokens: &[u32], attachments: &[Attached]) 
 
 #[test]
 fn the_forward_reads_the_ports_its_prologue_put() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

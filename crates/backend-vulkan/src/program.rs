@@ -2,20 +2,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use backend_gpu::program::Place;
+use backend_gpu::store::Pools;
+use backend_gpu::store::layout::INSTANCE;
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
 use engine::program::{
     BoundInstance, InstanceBinding, InstanceId, ProgramFacts, ProgramId, Rebind, RingFacts,
 };
-use engine_gpu::program::Place;
-use engine_gpu::store::Pools;
-use engine_gpu::store::layout::INSTANCE;
 #[cfg(feature = "vulkan")]
 use eta_exec::StepOutcome;
 use eta_exec::{ChannelState, ExecPlan, HostOp, InterpInstance, PassInputs, Value};
 use eta_ir::registry::{GeometryClass, Port, PortMask, Stage};
 
-use engine_gpu::program::Refusal;
-use engine_gpu::program::{decode, numel_of};
+use backend_gpu::program::Refusal;
+use backend_gpu::program::{decode, numel_of};
 
 struct Instance {
     #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
@@ -51,8 +51,8 @@ struct Instance {
     own_cells: Vec<ChannelId>,
 
     /// Its beam group's state, where its program states each beam's
-    /// parent (`engine_gpu::beam`).
-    beam: Option<engine_gpu::beam::Resident<crate::device::Api>>,
+    /// parent (`backend_gpu::beam`).
+    beam: Option<backend_gpu::beam::Resident<crate::device::Api>>,
 
     /// Ring cells a pass on the queue has yet to land.
     landing: Arc<Owed>,
@@ -60,7 +60,7 @@ struct Instance {
     faulted: Arc<AtomicBool>,
 }
 
-use engine_gpu::serve::InputCell;
+use backend_gpu::serve::InputCell;
 
 /// A fire naming an instance whose process parked, before a rebind named
 /// where it lies (`engine::Rebind::Parked`): the runtime's ordering broke.
@@ -75,17 +75,20 @@ fn parked_fire(instance: InstanceId) -> Refusal {
 /// One attachment's pass the step's deferred frame carries.
 #[cfg(feature = "vulkan")]
 pub type DeferredPass<'a> =
-    engine_gpu::guest::defer::DeferredPass<Vec<Vec<crate::guest::run::Readout<'a>>>>;
-use engine_gpu::guest::defer::{Owed, cell_facts, device_cell_bytes, fold_count, puts_into};
+    backend_gpu::guest::defer::DeferredPass<Vec<Vec<crate::guest::run::Readout<'a>>>>;
+use backend_gpu::guest::defer::{Owed, cell_facts, device_cell_bytes, fold_count, puts_into};
 
 /// Where an evacuation leaves each bound instance's session and each kept
 /// cell in the pool ([`Plane::resolve_rebind`]).
 #[cfg(feature = "vulkan")]
 pub struct Rebound {
     sessions: Vec<(InstanceId, crate::guest::session::Rebound)>,
-    cells: Vec<(ChannelId, engine_gpu::guest::held::Held<crate::device::Api>)>,
+    cells: Vec<(
+        ChannelId,
+        backend_gpu::guest::held::Held<crate::device::Api>,
+    )>,
     /// Each beam group's state where the evacuation leaves its place.
-    beams: Vec<(InstanceId, engine_gpu::beam::Resident<crate::device::Api>)>,
+    beams: Vec<(InstanceId, backend_gpu::beam::Resident<crate::device::Api>)>,
 }
 #[cfg(not(feature = "vulkan"))]
 pub struct Rebound;
@@ -94,7 +97,7 @@ pub struct Rebound;
 pub struct Plane {
     programs: BTreeMap<ProgramId, Arc<ExecPlan>>,
 
-    forms: engine_gpu::guest::Forms,
+    forms: backend_gpu::guest::Forms,
 
     channels: BTreeMap<ChannelId, Arc<ChannelState>>,
     instances: BTreeMap<InstanceId, Instance>,
@@ -118,7 +121,7 @@ pub struct Plane {
 
     /// The pairs whose state lies laid now, cleared at each new taking.
     #[cfg(feature = "vulkan")]
-    takings: engine_gpu::guest::state::Takings,
+    takings: backend_gpu::guest::state::Takings,
 
     /// Passes run on the device.
     tally: u64,
@@ -126,13 +129,13 @@ pub struct Plane {
 
 impl Plane {
     /// A registration's last step, on the engine's thread: the program
-    /// its compile adopted (`engine_gpu::program::adopt`) gets its id and
+    /// its compile adopted (`backend_gpu::program::adopt`) gets its id and
     /// its form is held; a compile that refused refuses here.
     pub fn finish(
         &mut self,
-        prepared: engine_gpu::program::Prepared,
+        prepared: backend_gpu::program::Prepared,
     ) -> Result<ProgramId, Refusal> {
-        let engine_gpu::program::Adopted { plan, form } = prepared?;
+        let backend_gpu::program::Adopted { plan, form } = prepared?;
         self.next_program += 1;
         let id = ProgramId(self.next_program);
         self.forms.hold(id, form);
@@ -248,7 +251,7 @@ impl Plane {
         &mut self,
         binding: &InstanceBinding,
         place: Option<&Place<'_, crate::device::Api>>,
-        layout: &engine_gpu::guest::state::GuestLayout,
+        layout: &backend_gpu::guest::state::GuestLayout,
     ) -> Result<BoundInstance, Refusal> {
         let plan = self
             .programs
@@ -331,7 +334,7 @@ impl Plane {
         let beam = match (layout.beam, place) {
             (None, _) => None,
             (Some(beam), Some(place)) => Some(
-                engine_gpu::beam::Resident::bind(place.pools, &binding.scratch, beam).map_err(
+                backend_gpu::beam::Resident::bind(place.pools, &binding.scratch, beam).map_err(
                     |fault| {
                         Refusal::Program(format!(
                             "program {} does not bind: its beam group's state: {fault}",
@@ -461,14 +464,14 @@ impl Plane {
         let Some(compiled) = self.forms.get(program) else {
             return Ok(ProgramFacts::default());
         };
-        let stride = engine_gpu::guest::session::step_stride(place.device.table_align());
-        let sizes = engine_gpu::guest::session::instance_table_sizes(
+        let stride = backend_gpu::guest::session::step_stride(place.device.table_align());
+        let sizes = backend_gpu::guest::session::instance_table_sizes(
             &plan.package.plans,
             compiled.all(),
             stride,
         );
         let instance =
-            engine_gpu::guest::held::table_footprint(place.pools, INSTANCE, &sizes, place.align)
+            backend_gpu::guest::held::table_footprint(place.pools, INSTANCE, &sizes, place.align)
                 .map_err(Refusal::fault)?;
         let mut rings = Vec::new();
         for (dense, decl) in plan.package.channels.iter().enumerate() {
@@ -525,7 +528,7 @@ impl Plane {
     }
 
     /// Where an evacuation leaves every table and cell
-    /// ([`engine_gpu::program::Programs::resolve_rebind`]): each resolved
+    /// ([`backend_gpu::program::Programs::resolve_rebind`]): each resolved
     /// against `pools`' moved table, then every moved session's runs
     /// claimed as one. Refused with nothing changed.
     pub fn resolve_rebind(
@@ -800,7 +803,7 @@ impl Plane {
             id: instance.0,
         })?;
         for channel in
-            engine_gpu::program::descriptor_channels(&seat.plan, seat.geometry, seat.device)
+            backend_gpu::program::descriptor_channels(&seat.plan, seat.geometry, seat.device)
         {
             let ring = &seat.inst.channels[channel as usize];
             seat.landing.wait((channel, ring.head()), &seat.faulted);
@@ -808,7 +811,7 @@ impl Plane {
         if seat.faulted.load(Ordering::Acquire) {
             return Err(Refusal::Program(format!("instance {instance} is poisoned")));
         }
-        engine_gpu::program::descriptor_ports(
+        backend_gpu::program::descriptor_ports(
             &seat.plan,
             &seat.inst,
             seat.geometry,
@@ -863,8 +866,8 @@ impl Plane {
                 )));
             }
         };
-        let indptr = engine_gpu::program::embed_indptr(&seat.plan, &seat.inst);
-        let span = engine_gpu::program::lane_span(
+        let indptr = backend_gpu::program::embed_indptr(&seat.plan, &seat.inst);
+        let span = backend_gpu::program::lane_span(
             &indptr,
             instance,
             "embed_tokens",
@@ -880,7 +883,7 @@ impl Plane {
             what: "instance",
             id: instance.0,
         })?;
-        Ok(engine_gpu::program::lane_count(&seat.plan, &seat.inst))
+        Ok(backend_gpu::program::lane_count(&seat.plan, &seat.inst))
     }
 
     /// Lane `lane_at`'s attention mask from the `attn_mask` cell the
@@ -925,8 +928,8 @@ impl Plane {
             .get(binding.channel as usize)
             .and_then(|decl| decl.shape.last().copied())
             .map_or(0, |keys| keys as usize);
-        let indptr = engine_gpu::program::embed_indptr(&seat.plan, &seat.inst);
-        engine_gpu::program::lane_mask(&ring.front(), keys, &indptr, instance, rows, lane_at)
+        let indptr = backend_gpu::program::embed_indptr(&seat.plan, &seat.inst);
+        backend_gpu::program::lane_mask(&ring.front(), keys, &indptr, instance, rows, lane_at)
             .map(Some)
     }
 
@@ -941,8 +944,8 @@ impl Plane {
     ) -> Result<
         Option<(
             u32,
-            engine_gpu::guest::state::BeamLayout,
-            engine_gpu::beam::Parents<crate::device::Api>,
+            backend_gpu::guest::state::BeamLayout,
+            backend_gpu::beam::Parents<crate::device::Api>,
         )>,
         Refusal,
     > {
@@ -972,10 +975,10 @@ impl Plane {
             return Ok(Some((
                 state,
                 beam.layout(),
-                engine_gpu::beam::Parents::Cell(cell),
+                backend_gpu::beam::Parents::Cell(cell),
             )));
         }
-        let parents = engine_gpu::guest::defer::parents(
+        let parents = backend_gpu::guest::defer::parents(
             instance,
             binding.channel,
             &seat.inst.channels[binding.channel as usize],
@@ -985,7 +988,7 @@ impl Plane {
         Ok(Some((
             state,
             beam.layout(),
-            engine_gpu::beam::Parents::Host(parents),
+            backend_gpu::beam::Parents::Host(parents),
         )))
     }
 
@@ -1175,9 +1178,9 @@ impl Plane {
         &self,
         instance: InstanceId,
         lane_at: usize,
-    ) -> Option<engine_gpu::serve::DeviceCell<crate::device::Api>> {
+    ) -> Option<backend_gpu::serve::DeviceCell<crate::device::Api>> {
         let seat = self.instances.get(&instance)?;
-        engine_gpu::guest::defer::token_feed(
+        backend_gpu::guest::defer::token_feed(
             &seat.plan,
             &seat.inst,
             seat.geometry,
@@ -1216,9 +1219,9 @@ impl Plane {
         &mut self,
         passes: Vec<DeferredPass<'_>>,
         device: &crate::device::Context,
-        done: Option<engine_gpu::settle::Done>,
+        done: Option<backend_gpu::settle::Done>,
     ) -> Result<(), Refusal> {
-        use engine_gpu::guest::defer::{Recorded, Recording, outcome_of};
+        use backend_gpu::guest::defer::{Recorded, Recording, outcome_of};
         let Plane {
             instances,
             tally,
@@ -1263,7 +1266,7 @@ impl Plane {
             let mut runner =
                 crate::guest::run::OnDevice::new(device, &mut seat.session, widen, seats).deferred(
                     frame,
-                    engine_gpu::program::read_at_fire(seat.geometry, seat.device),
+                    backend_gpu::program::read_at_fire(seat.geometry, seat.device),
                 );
             let outcome = eta_exec::step_with(
                 &mut seat.inst,
@@ -1298,7 +1301,7 @@ impl Plane {
             });
             Recording { frame, pass }
         };
-        engine_gpu::guest::defer::fire_deferred::<crate::device::Api, _, _>(
+        backend_gpu::guest::defer::fire_deferred::<crate::device::Api, _, _>(
             passes,
             record,
             done,
@@ -1318,7 +1321,7 @@ impl Plane {
         place: Option<&Place<'_, crate::device::Api>>,
         binding: &InstanceBinding,
         plan: &ExecPlan,
-        layout: &engine_gpu::guest::state::GuestLayout,
+        layout: &backend_gpu::guest::state::GuestLayout,
     ) -> Result<crate::guest::session::Session, String> {
         let place = place.ok_or_else(|| {
             "this engine bound no device, so a guest pass has nowhere to run".to_owned()
@@ -1351,15 +1354,17 @@ impl Plane {
             .ring
             .clone()
             .ok_or_else(|| "the load laid no guest ring".to_owned())?;
-        let extents = engine_gpu::guest::state::extents_of(&binding.extents);
+        let extents = backend_gpu::guest::state::extents_of(&binding.extents);
         // The instance's state and its pair's, at the places the runtime
         // took for them.
         let instance =
-            engine_gpu::guest::state::Placed::at(place.pools, &binding.scratch, layout.instance)
+            backend_gpu::guest::state::Placed::at(place.pools, &binding.scratch, layout.instance)
                 .map_err(|why| format!("its state does not lie at {:?}: {why}", binding.scratch))?
                 .keeping(layout.resident);
-        let pair = engine_gpu::guest::state::Placed::at(place.pools, &binding.pair, layout.pair)
-            .map_err(|why| format!("its pair's state does not lie at {:?}: {why}", binding.pair))?;
+        let pair = backend_gpu::guest::state::Placed::at(place.pools, &binding.pair, layout.pair)
+            .map_err(|why| {
+            format!("its pair's state does not lie at {:?}: {why}", binding.pair)
+        })?;
         crate::guest::session::Session::new(
             device,
             &plan.package,
@@ -1393,8 +1398,8 @@ impl Plane {
     }
 }
 
-impl engine_gpu::program::Programs<crate::device::Api> for Plane {
-    fn finish(&mut self, prepared: engine_gpu::program::Prepared) -> Result<ProgramId, Refusal> {
+impl backend_gpu::program::Programs<crate::device::Api> for Plane {
+    fn finish(&mut self, prepared: backend_gpu::program::Prepared) -> Result<ProgramId, Refusal> {
         Plane::finish(self, prepared)
     }
 
@@ -1404,7 +1409,7 @@ impl engine_gpu::program::Programs<crate::device::Api> for Plane {
 
     fn load(
         &mut self,
-        place: &engine_gpu::program::Place<'_, crate::device::Api>,
+        place: &backend_gpu::program::Place<'_, crate::device::Api>,
     ) -> Result<(), Refusal> {
         #[cfg(feature = "vulkan")]
         {
@@ -1413,7 +1418,7 @@ impl engine_gpu::program::Programs<crate::device::Api> for Plane {
                 Refusal::Program(format!("the guest pipelines did not build: {why}"))
             })?;
             tracing::info!(
-                calls = engine_gpu::guest::step_calls(),
+                calls = backend_gpu::guest::step_calls(),
                 built = library.built(),
                 ms = started.elapsed().as_millis() as u64,
                 "every guest step's pipeline is built"
@@ -1517,7 +1522,7 @@ impl engine_gpu::program::Programs<crate::device::Api> for Plane {
         &mut self,
         binding: &InstanceBinding,
         place: Option<&Place<'_, crate::device::Api>>,
-        layout: &engine_gpu::guest::state::GuestLayout,
+        layout: &backend_gpu::guest::state::GuestLayout,
     ) -> Result<BoundInstance, Refusal> {
         Plane::bind(self, binding, place, layout)
     }
@@ -1526,13 +1531,13 @@ impl engine_gpu::program::Programs<crate::device::Api> for Plane {
     fn scores(
         &self,
         instance: InstanceId,
-    ) -> Option<engine_gpu::serve::DeviceCell<crate::device::Api>> {
+    ) -> Option<backend_gpu::serve::DeviceCell<crate::device::Api>> {
         self.instances.get(&instance)?.session.scores()
     }
 
     fn moved_ends(&self, instance: InstanceId) -> Vec<(ChannelId, bool)> {
         self.instances.get(&instance).map_or_else(Vec::new, |seat| {
-            engine_gpu::program::moved_ends(&seat.plan.package)
+            backend_gpu::program::moved_ends(&seat.plan.package)
                 .into_iter()
                 .filter_map(|(dense, tail)| Some((*seat.ids.get(dense as usize)?, tail)))
                 .collect()
@@ -1550,8 +1555,8 @@ impl engine_gpu::program::Programs<crate::device::Api> for Plane {
     ) -> Result<
         Option<(
             u32,
-            engine_gpu::guest::state::BeamLayout,
-            engine_gpu::beam::Parents<crate::device::Api>,
+            backend_gpu::guest::state::BeamLayout,
+            backend_gpu::beam::Parents<crate::device::Api>,
         )>,
         Refusal,
     > {
@@ -1561,7 +1566,7 @@ impl engine_gpu::program::Programs<crate::device::Api> for Plane {
     fn beam_state(
         &self,
         instance: InstanceId,
-    ) -> Option<&engine_gpu::beam::Resident<crate::device::Api>> {
+    ) -> Option<&backend_gpu::beam::Resident<crate::device::Api>> {
         self.instances.get(&instance)?.beam.as_ref()
     }
 
@@ -1609,7 +1614,7 @@ impl engine_gpu::program::Programs<crate::device::Api> for Plane {
         &mut self,
         device: &crate::device::Context,
         instance: InstanceId,
-        seats: Vec<Vec<engine_gpu::guest::run::Readout<'_, crate::device::Api>>>,
+        seats: Vec<Vec<backend_gpu::guest::run::Readout<'_, crate::device::Api>>>,
     ) -> Result<(), Refusal> {
         let seat = self.instances.get(&instance).ok_or(Refusal::Closed {
             what: "instance",
@@ -1645,14 +1650,14 @@ fn offered_read(
     seats: &[Vec<crate::guest::run::Readout<'_>>],
 ) -> Result<(), Refusal> {
     let session = &seat.session;
-    let unread = engine_gpu::guest::run::unread_seat(
+    let unread = backend_gpu::guest::run::unread_seat(
         &seat.plan.package,
         |at, local| session.span(at, local).map(|(_, held)| held),
         seats,
     )
     .map_err(Refusal::fault)?;
     match unread {
-        Some((output, lane)) => Err(engine_gpu::program::unread(instance, &output, lane)),
+        Some((output, lane)) => Err(backend_gpu::program::unread(instance, &output, lane)),
         None => Ok(()),
     }
 }
@@ -1685,7 +1690,7 @@ mod registration_tests {
             },
             ..engine::program::ProgramRegistration::default()
         };
-        use engine_gpu::program::Programs as _;
+        use backend_gpu::program::Programs as _;
         let mut plane = Plane::default();
         let refused = plane.register(&registration);
         let Err(Refusal::Program(why)) = &refused else {

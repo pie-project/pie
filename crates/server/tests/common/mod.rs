@@ -97,18 +97,18 @@ pub fn gpu_load_req(
 
 #[cfg(all(any(feature = "cuda", feature = "rocm"), feature = "net"))]
 pub fn open_cuda(cache_dir: &Path) -> Box<dyn engine::driver::DeviceDriver> {
-    let boot = engine_cuda::DeviceBoot {
+    let boot = backend_cuda::DeviceBoot {
         ordinal: 0,
-        world: engine_cuda::World::default(),
+        world: backend_cuda::World::default(),
         comm: None,
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             measuring: engine::rates::Measuring::Skip,
             ..Default::default()
         },
         cache_dir: Some(cache_dir.to_path_buf()),
     };
     Box::new(
-        engine_cuda::open(boot, runtime::engine::load::contract_for).expect("open engine_cuda"),
+        backend_cuda::open(boot, runtime::engine::load::contract_for).expect("open backend_cuda"),
     )
 }
 
@@ -120,8 +120,8 @@ pub fn open_vulkan(cache_dir: &Path) -> Box<dyn engine::driver::DeviceDriver> {
         toml::Value::String(cache_dir.join("profiles").display().to_string()),
     );
     Box::new(
-        engine_vulkan::open(boot.as_bytes(), runtime::engine::load::contract_for)
-            .expect("open engine_vulkan"),
+        backend_vulkan::open(boot.as_bytes(), runtime::engine::load::contract_for)
+            .expect("open backend_vulkan"),
     )
 }
 

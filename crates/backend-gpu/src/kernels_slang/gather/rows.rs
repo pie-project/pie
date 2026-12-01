@@ -440,13 +440,7 @@ pub fn merge_rows(ctx: &Ctx<'_>, x: Tensor, side: u32, y: Tensor) -> Result<(), 
 }
 
 /// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
-pub fn slice(
-    ctx: &Ctx<'_>,
-    x: Tensor,
-    offset: u32,
-    width: u32,
-    y: Tensor,
-) -> Result<(), Error> {
+pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Result<(), Error> {
     const OP: &str = "gather.slice";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
     nonzero(OP, "slice width", width)?;
@@ -469,13 +463,7 @@ pub fn slice(
     let stride = words(OP, "row", x.dtype, x.width)?;
     ctx.fire(
         Fire::at(ROWS, "gather_rows_select_words").apply(grid(OP, slice, y.rows)?),
-        &[
-            x.arg(),
-            y.arg_mut(),
-            stride.arg(),
-            start.arg(),
-            slice.arg(),
-        ],
+        &[x.arg(), y.arg_mut(), stride.arg(), start.arg(), slice.arg()],
     )
 }
 

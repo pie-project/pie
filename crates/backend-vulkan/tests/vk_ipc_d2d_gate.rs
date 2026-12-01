@@ -11,11 +11,11 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use backend_vulkan::api::DeviceBoot;
+use backend_vulkan::comm::vk_ipc::VkIpcGroup;
+use backend_vulkan::device::{Buffer, Context, Memory};
 use comm::fd_ipc::FdExchanger;
 use comm::{CommHandshake, HandshakePolicy};
-use engine_vulkan::api::DeviceBoot;
-use engine_vulkan::comm::vk_ipc::VkIpcGroup;
-use engine_vulkan::device::{Buffer, Context, Memory};
 
 fn run_worker(rank: u32, sock: &str) {
     let ctx = Context::bind(
@@ -44,7 +44,7 @@ fn run_worker(rank: u32, sock: &str) {
         &ctx,
         nbytes,
         Memory::Device,
-        engine_gpu::books::owners::COLLECTIVE,
+        backend_gpu::books::owners::COLLECTIVE,
     )
     .expect("alloc device buffer");
     let expected_p2p: Vec<u32> = (0..count as u32)
@@ -82,7 +82,7 @@ fn run_worker(rank: u32, sock: &str) {
         &ctx,
         ov_bytes,
         Memory::Device,
-        engine_gpu::books::owners::COLLECTIVE,
+        backend_gpu::books::owners::COLLECTIVE,
     )
     .expect("alloc overlay token buffer");
     if rank == 1 {

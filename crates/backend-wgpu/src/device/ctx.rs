@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::api::DeviceBoot;
 use crate::encode::Mark;
-use engine_gpu::Owner;
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::Owner;
+use backend_gpu::error::{Fault, Result};
 
 use super::alloc::{Memory, Raw, Slab};
 use super::host::{self, Signal};
@@ -99,7 +99,7 @@ impl Timing {
                     usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 },
-                engine_gpu::books::owners::TIMESTAMPS,
+                backend_gpu::books::owners::TIMESTAMPS,
             ),
             readback: core.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("pie timestamps readback"),
@@ -214,7 +214,7 @@ pub(crate) struct Core {
     /// The device's loss, once seen ([`Lost`]): every call after fails by
     /// name ([`Fault::DeviceLost`]).
     pub(crate) lost: Lost,
-    pub(crate) books: Arc<engine_gpu::Books>,
+    pub(crate) books: Arc<backend_gpu::Books>,
     pub(crate) name: String,
     /// `None` without the subgroup feature.
     pub(crate) subgroup_min: Option<u32>,
@@ -397,7 +397,7 @@ impl Core {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             },
-            engine_gpu::books::owners::UNIFORMS,
+            backend_gpu::books::owners::UNIFORMS,
         );
         if self.uniform_buffer.set(buffer).is_ok() {
             self.uniform_stock.fetch_add(
@@ -421,7 +421,7 @@ impl Core {
                         | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 },
-                engine_gpu::books::owners::FRAME_SCRATCH,
+                backend_gpu::books::owners::FRAME_SCRATCH,
             )
         });
         self.scratch_stock.fetch_add(frames, Ordering::Relaxed);
@@ -493,7 +493,7 @@ impl Core {
 /// while it stands.
 pub(crate) struct Held {
     buffer: wgpu::Buffer,
-    books: Arc<engine_gpu::Books>,
+    books: Arc<backend_gpu::Books>,
     owner: Owner,
 }
 
@@ -752,7 +752,7 @@ impl Context {
             scratch_stock: std::sync::atomic::AtomicUsize::new(0),
             last_error,
             lost,
-            books: Arc::new(engine_gpu::Books::new()),
+            books: Arc::new(backend_gpu::Books::new()),
             subgroup_min,
             budget,
             shares_host: reading.source == super::memory::Source::HostAvailable,
@@ -770,7 +770,7 @@ impl Context {
                 DUMMY_BYTES
             },
             Memory::Device,
-            engine_gpu::books::owners::DUMMY,
+            backend_gpu::books::owners::DUMMY,
         )?;
         // Every kernel dispatch reads its scalars from this buffer, the
         // first at the load's rates pass, so it is made with the device.
@@ -812,7 +812,7 @@ impl Context {
     pub fn host_room(&self) -> Option<engine::HostRoom> {
         self.core
             .shares_host
-            .then(engine_gpu::host_memory::room_reader)
+            .then(backend_gpu::host_memory::room_reader)
     }
 
     #[must_use]
@@ -870,7 +870,7 @@ impl Context {
                 .min_storage_buffer_offset_alignment
                 .max(limits.min_uniform_buffer_offset_alignment),
         )
-        .max(engine_gpu::guest::held::TABLE_ALIGN)
+        .max(backend_gpu::guest::held::TABLE_ALIGN)
     }
 
     #[must_use]
@@ -889,7 +889,7 @@ impl Context {
     }
 
     /// The device as a measurement stored in the user's profile is keyed
-    /// by (`engine_gpu::stored`): the adapter's backend, its vendor and
+    /// by (`backend_gpu::stored`): the adapter's backend, its vendor and
     /// device ids and its driver as the adapter states them. Another driver
     /// measures again.
     #[must_use]
@@ -924,7 +924,7 @@ impl Context {
         if self.core.one_segment() {
             1
         } else {
-            engine_gpu::kernels_slang::SEGMENTS as u32
+            backend_gpu::kernels_slang::SEGMENTS as u32
         }
     }
 
@@ -942,7 +942,7 @@ impl Context {
 
     /// The device's books: every reservation under its owner.
     #[must_use]
-    pub fn books(&self) -> &engine_gpu::Books {
+    pub fn books(&self) -> &backend_gpu::Books {
         &self.core.books
     }
 
@@ -969,7 +969,7 @@ impl Context {
                 timing: Mutex::new(Vec::new()),
                 span: Mutex::new(None),
                 pass: Mutex::new(None),
-                time: engine_gpu::submit::DeviceTime::default(),
+                time: backend_gpu::submit::DeviceTime::default(),
                 wall: AtomicBool::new(false),
                 held: Mutex::new(Vec::new()),
                 guest: Mutex::new(FrameGuest::default()),
@@ -1016,7 +1016,7 @@ impl Context {
                     usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 },
-                engine_gpu::books::owners::TIMESTAMPS,
+                backend_gpu::books::owners::TIMESTAMPS,
             ),
             readback: core.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("pie span readback"),
@@ -1117,7 +1117,7 @@ pub(crate) struct Inner {
 
     /// A timed frame's device time, filled once its work is done
     /// ([`Context::timed_frame`]).
-    time: engine_gpu::submit::DeviceTime,
+    time: backend_gpu::submit::DeviceTime,
     /// A timed frame on a device that writes no timestamps: its time is the
     /// host's clock from its submit to its work done.
     wall: AtomicBool,
@@ -1173,7 +1173,7 @@ pub struct Frame {
     pub(crate) inner: Arc<Inner>,
     open: bool,
     pub(crate) dispatches: std::cell::Cell<u64>,
-    /// A load's bind walk's ([`engine_gpu::serve::Shell::walk_binds`]): its
+    /// A load's bind walk's ([`backend_gpu::serve::Shell::walk_binds`]): its
     /// sink builds and keeps each dispatch's bind group, encodes nothing, and
     /// the frame is never submitted.
     pub(crate) bind_only: bool,
@@ -1215,7 +1215,7 @@ impl Frame {
         offsets: &[u32],
         groups: [u32; 3],
     ) -> Result<()> {
-        let groups = engine_gpu::workgroups(
+        let groups = backend_gpu::workgroups(
             label,
             groups,
             [self.inner.core.limits.max_compute_workgroups_per_dimension; 3],
@@ -1484,7 +1484,7 @@ impl Frame {
         self.flush()
     }
 
-    /// [`engine_gpu::backend::Frame::submit_segment`]: the frame's encoder
+    /// [`backend_gpu::backend::Frame::submit_segment`]: the frame's encoder
     /// finished and held, and a new one opened; the held ones are submitted
     /// with the frame, in order, each its own submission. WebGPU's queue
     /// orders each after the one before, and the frame's uniform region
@@ -1768,12 +1768,12 @@ impl Frame {
     }
 }
 
-pub use engine_gpu::backend::OnDone;
+pub use backend_gpu::backend::OnDone;
 
 /// A timed frame's span read once its work is done: its readback mapped
 /// and its two timestamps' distance filled into `time`, or `time` told
 /// unread where the map failed.
-fn read_span(core: Arc<Core>, span: Arc<Span>, time: engine_gpu::submit::DeviceTime) {
+fn read_span(core: Arc<Core>, span: Arc<Span>, time: backend_gpu::submit::DeviceTime) {
     let period = f64::from(core.queue.get_timestamp_period());
     let readback = span.readback.clone();
     readback
@@ -1830,7 +1830,7 @@ impl Pending {
     /// The frame's device time, filled once its work is done where it was
     /// opened timed ([`Context::timed_frame`]); never filled otherwise.
     #[must_use]
-    pub fn device_time(&self) -> engine_gpu::submit::DeviceTime {
+    pub fn device_time(&self) -> backend_gpu::submit::DeviceTime {
         self.inner.time.clone()
     }
 
@@ -1903,7 +1903,7 @@ mod tests {
         };
         let device = Context::bind(&DeviceBoot::default(), allowance).unwrap();
         device.core().stock_rings(1);
-        let owner = engine_gpu::books::owners::TEST;
+        let owner = backend_gpu::books::owners::TEST;
         let mut buffer = Buffer::zeroed(&device, 64, owner).unwrap();
         // A frame opened before the loss and submitted after it.
         let mut before = device.frame().unwrap();
@@ -1929,7 +1929,7 @@ mod tests {
         };
         let device = Context::bind(&DeviceBoot::default(), allowance).unwrap();
         device.core().stock_rings(1);
-        let mut buffer = Buffer::zeroed(&device, 64, engine_gpu::books::owners::TEST).unwrap();
+        let mut buffer = Buffer::zeroed(&device, 64, backend_gpu::books::owners::TEST).unwrap();
         let ramp: Vec<u8> = (1..=24).collect();
         buffer.write(0, &ramp).unwrap();
         let mut frame = device.frame().unwrap();
@@ -1967,7 +1967,7 @@ mod tests {
         // and apart from it.
         for (from, into) in [(0, 4096), (4096, 0), (0, len + 4096)] {
             let mut buffer =
-                Buffer::zeroed(&device, size, engine_gpu::books::owners::TEST).unwrap();
+                Buffer::zeroed(&device, size, backend_gpu::books::owners::TEST).unwrap();
             buffer.write(0, &words).unwrap();
             let mut frame = device.frame().unwrap();
             frame
@@ -2017,7 +2017,7 @@ mod tests {
             }
             other => panic!("refused as {other}, not by the bound"),
         };
-        let owner = engine_gpu::books::owners::TEST;
+        let owner = backend_gpu::books::owners::TEST;
         let before = device.core.books.device();
         past(
             Buffer::zeroed(&device, bound + 4, owner).expect_err("refused"),

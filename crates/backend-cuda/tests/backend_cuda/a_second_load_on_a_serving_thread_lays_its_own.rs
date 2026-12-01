@@ -6,12 +6,12 @@
 //! (`a_buffer_asked_after_ready_is_refused_by_name`).
 
 use crate::common_encoder::{Rig, Weights, trace};
-use engine_cuda::Graphs;
-use engine_cuda::device::alloc;
+use backend_cuda::Graphs;
+use backend_cuda::device::alloc;
 
 #[test]
 fn a_second_load_on_a_serving_thread_lays_its_own() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }

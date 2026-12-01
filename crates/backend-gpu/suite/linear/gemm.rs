@@ -7,8 +7,8 @@
 //! one, and the f32 lane form at every weight and result dtype (f32 results
 //! only on WGSL).
 
-use engine_gpu::kernels_slang::Tensor;
-use engine_gpu::kernels_slang::linear::gemm::{self, Tactic};
+use backend_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::linear::gemm::{self, Tactic};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -56,7 +56,7 @@ fn the_dense_matmuls_answer_the_reference() {
             3usize,
             21usize,
             60usize,
-            engine_gpu::kernels_slang::Tier::Baseline,
+            backend_gpu::kernels_slang::Tier::Baseline,
             4u32,
             false,
         ),
@@ -64,7 +64,7 @@ fn the_dense_matmuls_answer_the_reference() {
             2,
             22,
             61,
-            engine_gpu::kernels_slang::Tier::Baseline,
+            backend_gpu::kernels_slang::Tier::Baseline,
             4,
             false,
         ),
@@ -73,7 +73,7 @@ fn the_dense_matmuls_answer_the_reference() {
             9,
             22,
             61,
-            engine_gpu::kernels_slang::Tier::Baseline,
+            backend_gpu::kernels_slang::Tier::Baseline,
             16,
             false,
         ),
@@ -81,7 +81,7 @@ fn the_dense_matmuls_answer_the_reference() {
             40,
             50,
             70,
-            engine_gpu::kernels_slang::Tier::Baseline,
+            backend_gpu::kernels_slang::Tier::Baseline,
             0,
             false,
         ),
@@ -89,7 +89,7 @@ fn the_dense_matmuls_answer_the_reference() {
             70,
             66,
             33,
-            engine_gpu::kernels_slang::Tier::Baseline,
+            backend_gpu::kernels_slang::Tier::Baseline,
             0,
             false,
         ),
@@ -99,7 +99,7 @@ fn the_dense_matmuls_answer_the_reference() {
             130,
             70,
             48,
-            engine_gpu::kernels_slang::Tier::Baseline,
+            backend_gpu::kernels_slang::Tier::Baseline,
             0,
             true,
         ),
@@ -107,7 +107,7 @@ fn the_dense_matmuls_answer_the_reference() {
             5,
             96,
             32,
-            engine_gpu::kernels_slang::Tier::Baseline,
+            backend_gpu::kernels_slang::Tier::Baseline,
             0,
             true,
         ),
@@ -115,7 +115,7 @@ fn the_dense_matmuls_answer_the_reference() {
             300,
             96,
             32,
-            engine_gpu::kernels_slang::Tier::Baseline,
+            backend_gpu::kernels_slang::Tier::Baseline,
             0,
             true,
         ),
@@ -123,7 +123,7 @@ fn the_dense_matmuls_answer_the_reference() {
             300,
             66,
             32,
-            engine_gpu::kernels_slang::Tier::Baseline,
+            backend_gpu::kernels_slang::Tier::Baseline,
             0,
             false,
         ),
@@ -131,12 +131,12 @@ fn the_dense_matmuls_answer_the_reference() {
     // The eight-column kernel at 1 to 16 rows on each workgroup's rows:
     // a block of them, the last part-filled, past them.
     for m in 1..=16 {
-        for vector in engine_gpu::kernels_slang::linear::gemm::VECTOR_ROWS {
+        for vector in backend_gpu::kernels_slang::linear::gemm::VECTOR_ROWS {
             cases.push((
                 m,
                 22,
                 64,
-                engine_gpu::kernels_slang::Tier::Baseline,
+                backend_gpu::kernels_slang::Tier::Baseline,
                 vector,
                 false,
             ));
@@ -147,7 +147,7 @@ fn the_dense_matmuls_answer_the_reference() {
             3,
             22,
             64,
-            engine_gpu::kernels_slang::Tier::Subgroup,
+            backend_gpu::kernels_slang::Tier::Subgroup,
             4,
             false,
         ));
@@ -157,7 +157,7 @@ fn the_dense_matmuls_answer_the_reference() {
             70,
             64,
             96,
-            engine_gpu::kernels_slang::Tier::Coopmat,
+            backend_gpu::kernels_slang::Tier::Coopmat,
             0,
             false,
         ));
@@ -169,7 +169,7 @@ fn the_dense_matmuls_answer_the_reference() {
         let (x, xr) = gpu.up(&noise(1 + m as u64, m * k));
         let (w, wr) = gpu.up(&noise(2 + n as u64, n * k));
         let (xt, wt) = (t(x, m, k, Dtype::Bf16), t(w, n, k, Dtype::Bf16));
-        let op: fn(f64) -> f64 = if tier == engine_gpu::kernels_slang::Tier::Coopmat {
+        let op: fn(f64) -> f64 = if tier == backend_gpu::kernels_slang::Tier::Coopmat {
             half
         } else {
             |v| v
@@ -193,7 +193,7 @@ fn the_dense_matmuls_answer_the_reference() {
                         xt,
                         wt,
                         y,
-                        engine_gpu::kernels_slang::ssm::RowSpan::whole(xt),
+                        backend_gpu::kernels_slang::ssm::RowSpan::whole(xt),
                     )
                 });
             },

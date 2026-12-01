@@ -22,12 +22,12 @@
 //!       (The sdpa READ path is `the_packed_kv_decode_reads` and is not exercised here.)
 
 use crate::common::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::attn;
-use engine_metal::kernels_metal::{KvPool, Tensor};
-use engine_metal::store::kv::Paging;
-use engine_metal::store::pool_demand;
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::attn;
+use backend_metal::kernels_metal::{KvPool, Tensor};
+use backend_metal::store::kv::Paging;
+use backend_metal::store::pool_demand;
 use poem_ir::{CacheRow, Dtype, Platform, Trace};
 
 /// Packed bytes for one head at codec block `block`: `block/2` nibble bytes plus
@@ -367,8 +367,8 @@ fn write_case(rig: &mut Rig, head_dim: usize) {
 #[test]
 fn the_pre_estimate_sizes_packed_kv_exactly_at_any_head_dim() {
     let _device = crate::device_alone();
-    use engine_metal::store::Rows;
-    use engine_metal::store::kv::{Facts, SpaceFacts};
+    use backend_metal::store::Rows;
+    use backend_metal::store::kv::{Facts, SpaceFacts};
 
     let paging = Paging::of(PAGE_SIZE, PAGE_SIZE, 0, PAGES).expect("paging");
 

@@ -24,7 +24,7 @@ fn a_tensor_parallel_rank_lands_its_share() {
         eprintln!("skipping: PIE_METAL_QWEN3_ZT names no imported Qwen3-0.6B");
         return;
     };
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -45,7 +45,7 @@ fn a_tensor_parallel_rank_lands_its_share() {
     for rank in 0..2 {
         Load {
             context: 256,
-            residency: engine_metal::ResidencyPlan::default().with_partition(rank, 2),
+            residency: backend_metal::ResidencyPlan::default().with_partition(rank, 2),
             ..Load::default()
         }
         .boot(&fixture)

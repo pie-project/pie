@@ -270,7 +270,7 @@ fn plane_pages(paging: Paging, windowed: bool) -> u64 {
     }
 }
 
-/// The widest window a windowed kv row is declared with (engine-cuda
+/// The widest window a windowed kv row is declared with (backend-cuda
 /// `store::window_of`). Every read of such a row must look through a window
 /// no wider, since the pages behind it read the null page.
 pub fn window_of(trace: &Trace) -> Result<Option<u32>> {

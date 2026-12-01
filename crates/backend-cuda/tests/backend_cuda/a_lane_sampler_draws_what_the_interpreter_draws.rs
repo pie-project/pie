@@ -7,9 +7,9 @@
 
 use std::collections::BTreeSet;
 
+use backend_cuda::device::Context;
+use backend_cuda::program::session::{Fired, Launched};
 use engine::{ChannelId, ProgramRegistration};
-use engine_cuda::device::Context;
-use engine_cuda::program::session::{Fired, Launched};
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
 use eta_compiler::plan::{LibraryOp, RegionKind, compile_bound};
@@ -181,7 +181,7 @@ fn draw_all(rank: bool, cases: &[Case], flies: &[Fly]) -> (usize, usize) {
     });
     assert!(lane, "the sampler chain is not handed the lane sampler");
     let context = Context::bind(0, None).expect("a device context");
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let registration = ProgramRegistration {
         program_hash: bound.hash,
         emitted_kernels: emit_program(backend, &stages, &bound),
@@ -200,7 +200,7 @@ fn draw_all(rank: bool, cases: &[Case], flies: &[Fly]) -> (usize, usize) {
         .iter()
         .map(|case| host_token(&bound, &seeds(rank, case)))
         .collect();
-    let take = |plane: &mut engine_cuda::ProgramPlane, instance| {
+    let take = |plane: &mut backend_cuda::ProgramPlane, instance| {
         let cell = plane
             .instance_mut(instance)
             .expect("the instance")
@@ -348,7 +348,7 @@ fn cases(rank: bool) -> Vec<Case> {
 /// test is no shell.
 fn state_masks() {
     let var = |name: &str| std::env::var(name).ok();
-    engine_cuda::program::launch::state_queue_masks(&engine_cuda::QueueMasks {
+    backend_cuda::program::launch::state_queue_masks(&backend_cuda::QueueMasks {
         visible_devices: var("HIP_VISIBLE_DEVICES").or_else(|| var("CUDA_VISIBLE_DEVICES")),
         hsa_cu_mask: var("HSA_CU_MASK"),
         global_cu_mask: var("ROC_GLOBAL_CU_MASK"),
@@ -358,7 +358,7 @@ fn state_masks() {
 #[test]
 fn a_lane_sampler_draws_what_the_interpreter_draws() {
     state_masks();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }
@@ -383,14 +383,14 @@ fn a_lane_sampler_draws_what_the_interpreter_draws() {
 #[test]
 fn a_wide_fire_s_lanes_draw_what_the_interpreter_draws() {
     state_masks();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }
     // The device's units, read in its context.
     let _context = Context::bind(0, None).expect("a device context");
-    let units = engine_cuda::program::launch::device_units();
-    let widths: BTreeSet<usize> = (1..=engine_cuda::program::launch::LANE_SAMPLER_BLOCKS)
+    let units = backend_cuda::program::launch::device_units();
+    let widths: BTreeSet<usize> = (1..=backend_cuda::program::launch::LANE_SAMPLER_BLOCKS)
         .map(|blocks| (units / blocks).max(1) as usize)
         .collect();
     let flies: Vec<Fly> = widths.iter().map(|&lanes| Fly::Together(lanes)).collect();

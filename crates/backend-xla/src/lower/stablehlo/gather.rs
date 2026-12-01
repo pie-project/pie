@@ -128,7 +128,7 @@ pub fn embed(
 }
 
 /// [`embed`] over a table landed folded, `[V/F, F·row]` (a bf16 row that is
-/// not whole lane tiles: `engine_xla::weights::gather_only`): row `id` is
+/// not whole lane tiles: `backend_xla::weights::gather_only`): row `id` is
 /// part `id % F` of stored row `id / F`.
 pub fn embed_folded(
     f: &mut Func,
@@ -782,13 +782,7 @@ pub fn concat_cols(f: &mut Func, xs: &[Operand], y: Landing) -> Result<Val, Erro
 }
 
 /// `y = x[:, offset .. offset + width]` over `y`'s rows.
-pub fn slice(
-    f: &mut Func,
-    x: Operand,
-    offset: u32,
-    width: u32,
-    y: Landing,
-) -> Result<Val, Error> {
+pub fn slice(f: &mut Func, x: Operand, offset: u32, width: u32, y: Landing) -> Result<Val, Error> {
     const OP: &str = "gather.slice";
     nonzero(OP, "slice width", width)?;
     same_dtype(OP, x, y)?;

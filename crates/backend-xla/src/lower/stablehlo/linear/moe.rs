@@ -1111,7 +1111,7 @@ fn gmm_spec(
     // mxfp4 codes as landed (`f4E2M1FN`), their exponents beside them.
     let scaled = mxfp4 && matches!(bank.codes, Codes::E2m1(_)) && elem == Elem::F4E2m1fn;
     // Block-FP8 codes, their f32 block factors beside them (the codes land
-    // `[K, E·N]`: see engine-xla's `gemm_only`).
+    // `[K, E·N]`: see backend-xla's `gemm_only`).
     let tile =
         elem == Elem::F8E4m3fn && bank.factor.is_some() && matches!(bank.codes, Codes::Int(_));
     if off

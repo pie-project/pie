@@ -1,7 +1,7 @@
 //! Beam groups' page lists (`new-memory/designs/BEAM-PAGE-LISTS.md`) from
 //! `kernels/runtime/beam.slang`: a group's head step (§5–6), then its
 //! beams' page copies over the kv planes (§6.4) and, on a hybrid, over the
-//! rs planes (§11.2). The Vulkan / WebGPU port of engine-cuda's
+//! rs planes (§11.2). The Vulkan / WebGPU port of backend-cuda's
 //! `beam_step`, `copy_pages` and `copy_rs_rows`: the same state layout,
 //! records and fault codes, every place a u32 word of the input store or of
 //! the chunk pool.

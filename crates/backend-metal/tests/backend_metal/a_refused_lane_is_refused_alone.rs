@@ -7,19 +7,19 @@
 //! the frame is refused naming it and nothing ran; at a later step the
 //! frame stops there, its ticket naming it, and the steps before it land
 //! whole. The plain lanes beside it fire on, and read their own rows.
-//! engine-gpu's suite holds the same test (`runtime/lane_refusal.rs`); this
+//! backend-gpu's suite holds the same test (`runtime/lane_refusal.rs`); this
 //! is Metal's mapping of its lane faults to that contract.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use backend_metal::serve::Seated;
 use checkpoint::contract::ModelContract;
 use checkpoint::file::emit::{self, Object};
 use checkpoint::serving::Stamp;
 use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
-use engine_metal::serve::Seated;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Trace, Weight, ops};
 
 pub(super) const NAME: &str = "lane-refusal-mini";
@@ -130,7 +130,7 @@ fn reads(table: &[f32], token: u32, values: &[f32]) {
 #[test]
 fn a_refused_lane_is_refused_alone() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -146,11 +146,11 @@ fn a_refused_lane_is_refused_alone() {
     // Every rung: the frames below are built by hand, three lanes wide,
     // past the one-token top the ruling picks for this miniature (the
     // runtime's step builder never forms a fire wider than the stated top).
-    let boot = engine_metal::DeviceBoot {
-        top: Some(engine_metal::Top::EveryRung),
-        ..engine_metal::DeviceBoot::default()
+    let boot = backend_metal::DeviceBoot {
+        top: Some(backend_metal::Top::EveryRung),
+        ..backend_metal::DeviceBoot::default()
     };
-    let mut engine = engine_metal::Metal::new(boot, contract_for);
+    let mut engine = backend_metal::Metal::new(boot, contract_for);
     engine
         .load(LoadRequest {
             trace: trace.clone(),
@@ -262,7 +262,7 @@ fn a_refused_lane_is_refused_alone() {
             // A kv-less lane names no slot; on a load placed for the
             // runtime every lane names its slots by ref.
             refs: true,
-            ..Seated::of(engine_metal::Lane {
+            ..Seated::of(backend_metal::Lane {
                 slot: slot as u32,
                 word: trace.facts.word(&Request::new(1, false)),
                 tokens,

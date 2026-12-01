@@ -4,7 +4,7 @@
 //! banks.
 
 use crate::gpu::{Gpu, close, noise};
-use engine_gpu::kernels_slang::{Bank, Tensor};
+use backend_gpu::kernels_slang::{Bank, Tensor};
 use poem_ir::Dtype;
 
 const VOCAB: usize = 10;
@@ -28,7 +28,7 @@ fn the_embeddings_answer_the_reference() {
         eprintln!("not asked: no device");
         return;
     };
-    let sb = |b: Bank| engine_gpu::kernels_slang::Bank {
+    let sb = |b: Bank| backend_gpu::kernels_slang::Bank {
         codes: b.codes,
         scales: b.scales,
         biases: b.biases,
@@ -59,7 +59,7 @@ fn the_embeddings_answer_the_reference() {
         .collect();
     let y = gpu.zeros(n * hidden);
     gpu.run(|c| {
-        engine_gpu::kernels_slang::gather::embed::embed(
+        backend_gpu::kernels_slang::gather::embed::embed(
             c,
             it,
             table,
@@ -86,7 +86,7 @@ fn the_embeddings_answer_the_reference() {
         .collect();
     let y = gpu.zeros(n * hidden);
     gpu.run(|c| {
-        engine_gpu::kernels_slang::gather::embed::embed_concat(
+        backend_gpu::kernels_slang::gather::embed::embed_concat(
             c,
             cat,
             table,
@@ -120,7 +120,7 @@ fn the_embeddings_answer_the_reference() {
         .collect();
     let y = gpu.zeros(2 * hidden);
     gpu.run(|c| {
-        engine_gpu::kernels_slang::gather::embed::embed_weighted(
+        backend_gpu::kernels_slang::gather::embed::embed_weighted(
             c,
             cat,
             wt,
@@ -174,7 +174,7 @@ fn the_embeddings_answer_the_reference() {
         let shape = format!("group {group}, {bits} bits");
         let y = gpu.zeros(n * hidden);
         gpu.run(|c| {
-            engine_gpu::kernels_slang::gather::embed::embed_banked(
+            backend_gpu::kernels_slang::gather::embed::embed_banked(
                 c,
                 it,
                 sb(bank),
@@ -189,7 +189,7 @@ fn the_embeddings_answer_the_reference() {
         );
         let y = gpu.zeros(n * hidden);
         gpu.run(|c| {
-            engine_gpu::kernels_slang::gather::embed::embed_concat_banked(
+            backend_gpu::kernels_slang::gather::embed::embed_concat_banked(
                 c,
                 cat,
                 sb(bank),
@@ -243,7 +243,7 @@ fn the_embeddings_answer_the_reference() {
         let (y, _) = gpu.up(&noise(99, n * hidden));
         gpu.run(|c| {
             for &(first, bank) in &runs {
-                engine_gpu::kernels_slang::gather::embed::embed_banked_rows(
+                backend_gpu::kernels_slang::gather::embed::embed_banked_rows(
                     c,
                     it,
                     bank,

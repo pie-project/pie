@@ -3,8 +3,8 @@
 //! super-blocks a row, so a lane walks two and a row of an odd scheme starts
 //! off a word; ten columns, so the last workgroup is part empty.
 
-use engine_gpu::kernels_slang::Tensor;
-use engine_gpu::kernels_slang::linear::kquant::{Scheme, Tactic};
+use backend_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::linear::kquant::{Scheme, Tactic};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -185,9 +185,9 @@ fn the_kquants_answer_the_reference() {
             }
             let tier = Tactic {
                 tier: if subgroup {
-                    engine_gpu::kernels_slang::Tier::Subgroup
+                    backend_gpu::kernels_slang::Tier::Subgroup
                 } else {
-                    engine_gpu::kernels_slang::Tier::Baseline
+                    backend_gpu::kernels_slang::Tier::Baseline
                 },
                 slices,
             };
@@ -199,7 +199,7 @@ fn the_kquants_answer_the_reference() {
                 &|g, o| {
                     let y = t(o[0].0, m, n, Dtype::Bf16);
                     g.run(|cx| {
-                        engine_gpu::kernels_slang::linear::kquant::lm_head(cx, tier, xt, wt, y)
+                        backend_gpu::kernels_slang::linear::kquant::lm_head(cx, tier, xt, wt, y)
                     });
                 },
             );

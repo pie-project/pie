@@ -6,8 +6,8 @@
 //! or slot is written, and the neighbour reads as it did.
 
 use crate::a_row_placed_below_its_floor_is_refused::{Fixture, PAGE, bind, fixture, read};
-use engine_cuda::serve::Attached;
-use engine_cuda::{Fault, Lane, Seated, Shell};
+use backend_cuda::serve::Attached;
+use backend_cuda::{Fault, Lane, Seated, Shell};
 
 /// The placing lane (lane 0, slot 1, reading through `translation`, its
 /// one lane the attachment's) beside a neighbour decoding one token on
@@ -54,7 +54,7 @@ fn beside(
 
 #[test]
 fn a_port_describing_a_neighbours_lane_is_refused() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

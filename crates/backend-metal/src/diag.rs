@@ -235,7 +235,7 @@ pub(crate) fn publish(stated: &Diagnostics) {
     let published = PUBLISHED.get_or_init(|| stated.clone());
     if published != stated {
         tracing::warn!(
-            "engine-metal: this process already published a diagnostics record, \
+            "backend-metal: this process already published a diagnostics record, \
              so the different one this boot states is ignored"
         );
     }
@@ -252,7 +252,7 @@ pub fn on() -> &'static Diagnostics {
 /// `alloc-trace`: one stderr line per Metal object the engine makes (a
 /// buffer, a heap, a library, a pipeline state), with the wall clock in
 /// microseconds since the epoch (to set against the server's ready line),
-/// what was made, its bytes, and the engine-metal frames that asked. What a
+/// what was made, its bytes, and the backend-metal frames that asked. What a
 /// serve makes after its load is in the lines past ready.
 pub fn made(what: &str, bytes: u64) {
     if !on().alloc_trace {
@@ -267,7 +267,7 @@ pub fn made(what: &str, bytes: u64) {
         .map(str::trim)
         .filter_map(|line| line.split_once(": ").map(|(_, name)| name))
         .filter(|name| {
-            (name.starts_with("engine_metal::") || name.starts_with("<engine_metal::"))
+            (name.starts_with("backend_metal::") || name.starts_with("<backend_metal::"))
                 && !name.contains("diag::made")
         })
         .take(6)

@@ -1,6 +1,6 @@
 # Vulkan SPIR-V Attention Kernel Manifest (`kernels/vulkan/attn/attn.poem`).
 # Aligned 1:1 with compiled Slang entrypoints, storage bindings, and `Params` uniform layouts
-# in `kernels/include/slang_common/` (`crates/engine-gpu/src/kernels_slang/`).
+# in `kernels/include/slang_common/` (`crates/backend-gpu/src/kernels_slang/`).
 
 def _vk_mla_latents(call, dev):
     total = call.cols("kv_a")

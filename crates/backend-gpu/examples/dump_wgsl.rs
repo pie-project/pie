@@ -2,12 +2,12 @@
 //! (`tools/wgsl-check.html` runs them through Chrome's Tint, which checks
 //! what naga does not, such as uniform control flow before a barrier).
 //!
-//! `cargo run -p engine-gpu --features wgsl --example dump_wgsl -- DIR`
+//! `cargo run -p backend-gpu --features wgsl --example dump_wgsl -- DIR`
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use engine_gpu::kernels_slang::{CENSUS, WGSL};
+use backend_gpu::kernels_slang::{CENSUS, WGSL};
 
 fn main() {
     let out = PathBuf::from(std::env::args().nth(1).expect("an output directory"));
@@ -32,7 +32,7 @@ fn main() {
     println!("{} shaders written to {}", WGSL.len(), out.display());
 }
 
-/// Every storage binding read-write, as engine-wgpu builds its pipelines.
+/// Every storage binding read-write, as backend-wgpu builds its pipelines.
 fn promote_storage(wgsl: &str) -> String {
     let mut out = String::with_capacity(wgsl.len() + 64);
     let mut rest = wgsl;

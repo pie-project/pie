@@ -8,11 +8,12 @@
 //! what that pass put once it landed. Each beam's logits, read back through
 //! the guest's `logits` output, answer what the host path answers for the
 //! same beams stated on the lanes, for two decode steps fired one after the other
-//! (engine-xla's `a_device_geometry_beam_answers_the_host_path`).
+//! (backend-xla's `a_device_geometry_beam_answers_the_host_path`).
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use backend_gpu::store::layout::LIST;
 use engine::Engine;
 use engine::channel::{ChannelId, ChannelRegistration, ChannelSeed};
 use engine::chunk::{ChunkFacts, Growth, ShapeId};
@@ -21,7 +22,6 @@ use engine::fire::{
 };
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::program::{InstanceBinding, InstanceId, ProgramRegistration};
-use engine_gpu::store::layout::LIST;
 use eta_ir::container::{
     ChanDType, ChannelDecl, HostRole, PortBinding, PortSource, StageProgram, TraceContainer,
 };
@@ -185,7 +185,7 @@ fn masks() -> Vec<Vec<Vec<bool>>> {
 
 /// A row of mask cells as the runs a lane states: unset first.
 fn runs(row: &[bool]) -> Mask {
-    Mask::new(engine_gpu::program::mask_runs(row), row.len() as u64)
+    Mask::new(backend_gpu::program::mask_runs(row), row.len() as u64)
 }
 
 /// Slot refs of one shape out of chunks of the test's own.

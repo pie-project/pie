@@ -907,8 +907,8 @@ impl Run<'_> {
                         && y.rows > 0
                         && self.tensor(*w).dtype == Dtype::Bf16
                     {
-                        let aligned16 = x.ptr.is_multiple_of(16)
-                            && self.tensor(*w).ptr.is_multiple_of(16);
+                        let aligned16 =
+                            x.ptr.is_multiple_of(16) && self.tensor(*w).ptr.is_multiple_of(16);
                         if self.try_linear_primitive(
                             "linear.matmul_grouped",
                             vec![Some(x_id), Some(*w)],
@@ -1000,8 +1000,14 @@ impl Run<'_> {
                             route_count,
                         )
                     {
-                        match linear::moe::cheapest(self.ctx(), x_t, bank_t, routes_t, &y_t, experts)
-                        {
+                        match linear::moe::cheapest(
+                            self.ctx(),
+                            x_t,
+                            bank_t,
+                            routes_t,
+                            &y_t,
+                            experts,
+                        ) {
                             Ok(linear::moe::Leg::Gemv)
                                 if self.try_linear_primitive(
                                     "linear.moe_select",
@@ -1196,8 +1202,7 @@ impl Run<'_> {
             } => {
                 let routed_t = self.tensor(*routed);
                 let y_t = self.tensor(*y);
-                let aligned16 =
-                    routed_t.ptr.is_multiple_of(16) && y_t.ptr.is_multiple_of(16);
+                let aligned16 = routed_t.ptr.is_multiple_of(16) && y_t.ptr.is_multiple_of(16);
                 if self.try_linear_primitive(
                     "linear.moe_combine",
                     vec![Some(*routed), Some(*weights), None],

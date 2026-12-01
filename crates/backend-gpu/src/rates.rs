@@ -75,7 +75,7 @@ pub const COPY_BYTES: u64 = 256 << 20;
 /// The bound the platform states on one GPU submission, which the rates
 /// step holds each of its frames (and its warm-up's cube) within, each at
 /// its estimate times the worst ratio of a frame's time to its estimate
-/// seen (`engine_gpu::rates`). On Android, KGSL's (Qualcomm's msm GPU
+/// seen (`backend_gpu::rates`). On Android, KGSL's (Qualcomm's msm GPU
 /// driver, `qcom/opensource/graphics-kernel`, branch
 /// gfx-kernel.lnx.16.0.r15-rel, the android16 / 6.12 line):
 ///
@@ -104,7 +104,7 @@ pub const COPY_BYTES: u64 = 256 << 20;
 ///
 /// So the bound stated on Android is `adreno_drawobj_timeout`'s 2 s, the
 /// one duration the driver states; where the GMU's bail-out is shorter, the per-submit
-/// trace (`RUST_LOG=engine_gpu::rates=debug`) shows the estimate and time
+/// trace (`RUST_LOG=backend_gpu::rates=debug`) shows the estimate and time
 /// of every submission up to the one that faults.
 ///
 /// On Windows the bound is the display driver's timeout detection (TDR): a

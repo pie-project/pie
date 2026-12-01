@@ -109,7 +109,7 @@ fn read_only_by(trace: &Trace, at: usize, reads: impl Fn(&Operation) -> bool) ->
 }
 
 /// The tables of `trace` this engine streams by their rows: read only by the
-/// plain embedding gather, out of the checkpoint (as `engine-cuda`'s
+/// plain embedding gather, out of the checkpoint (as `backend-cuda`'s
 /// `layout::streamed_rows`): a bf16 plane of its own with no companion, or
 /// affine 4/8-bit codes (the gather `embed_gather.metal` reads through a
 /// table) with their scales and zero points.
@@ -168,7 +168,7 @@ fn tabled_codes(dtype: poem_ir::Dtype) -> bool {
 
 /// The routed banks of `trace` this engine streams an expert at a time:
 /// planes out of the checkpoint read only at the `bank` port of a routed
-/// select whose kernels read an expert table (as `engine-cuda`'s
+/// select whose kernels read an expert table (as `backend-cuda`'s
 /// `layout::streamed_experts`, before its recipe grouping, which
 /// [`Shape::experts`] applies): a dense bf16 bank of a plain select (no
 /// bias, not quantized), or a quantized bank ([`tabled_codes`]) of any

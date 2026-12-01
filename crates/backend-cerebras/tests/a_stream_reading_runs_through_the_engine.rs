@@ -9,11 +9,11 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+use backend_cerebras::reading::{Denoise, Reading};
 use common::guest::Ran;
 use common::{MINI, grid, rows, trace};
 use engine::Engine;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
-use engine_cerebras::reading::{Denoise, Reading};
 use engine_cpu::Forward;
 use poem_ir::{Request, Trace};
 
@@ -44,7 +44,7 @@ fn rel_cos(a: &[f32], b: &[f32]) -> (f64, f64) {
 
 /// The program compiled with no capture into `dir`.
 fn compile(trace: &Trace, dir: &Path, gold: Option<&Path>) {
-    let o = engine_cerebras::kernels_cerebras::compile::stream::Options {
+    let o = backend_cerebras::kernels_cerebras::compile::stream::Options {
         reading: "denoise".into(),
         rows: rows() as u32,
         round16: true,
@@ -52,7 +52,7 @@ fn compile(trace: &Trace, dir: &Path, gold: Option<&Path>) {
         taps: Vec::new(),
         anneal: Default::default(),
     };
-    engine_cerebras::kernels_cerebras::compile::stream::compile(trace, &o, dir, gold)
+    backend_cerebras::kernels_cerebras::compile::stream::compile(trace, &o, dir, gold)
         .expect("the program compiles");
 }
 
@@ -119,10 +119,10 @@ fn flux_2_minis_statics_are_the_checkpoints() {
     // the checkpoint, through the import contract, as the engine lands it
     common::checkpoint(&trace, &ckpt);
     let contract = common::contract_for(&trace, &ckpt).expect("the contract reads the checkpoint");
-    let landed = engine_cerebras::prepare::land(&trace, &contract, &ckpt).expect("it lands");
+    let landed = backend_cerebras::prepare::land(&trace, &contract, &ckpt).expect("it lands");
     let mut weights = Forward::new(trace.clone(), None, &|n: &str, c: usize| {
         let p =
-            <engine_cerebras::prepare::Landed as engine_cerebras::kernels_cerebras::compile::tiles::Params>::get(
+            <backend_cerebras::prepare::Landed as backend_cerebras::kernels_cerebras::compile::tiles::Params>::get(
                 &landed, n,
             )
             .unwrap_or_else(|| panic!("{n} landed"));
@@ -145,7 +145,7 @@ fn flux_2_minis_statics_are_the_checkpoints() {
             assert!(b.entry.is_some(), "`{}`: no words and no entry", b.sym);
             continue;
         };
-        let want = engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(
+        let want = backend_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(
             a.file.as_deref().expect("on file"),
         )
         .expect("an h2d file")
@@ -187,7 +187,7 @@ fn capture(
                 Values::F32(v) => v.clone(),
                 Values::I32(v) => v.iter().map(|&x| x as f32).collect(),
             };
-            engine_cerebras::kernels_cerebras::compile::npy::write_f32(
+            backend_cerebras::kernels_cerebras::compile::npy::write_f32(
                 &dir.join(&name),
                 &[c.rows, c.width],
                 &v,
@@ -221,18 +221,18 @@ fn run_loop(
 ) -> Ran {
     let trace = trace();
     let cache = tempfile::tempdir().expect("a cache directory");
-    let mut cfg = engine_cerebras::Config {
+    let mut cfg = backend_cerebras::Config {
         cache_dir: Some(cache.path().to_path_buf()),
         num_threads: Some(8),
-        ..engine_cerebras::Config::default()
+        ..backend_cerebras::Config::default()
     };
-    cfg.debug = Some(engine_cerebras::config::Debug {
+    cfg.debug = Some(backend_cerebras::config::Debug {
         program: Some(program.to_path_buf()),
         link,
         stream_fabric: fabric.map(str::to_string),
-        ..engine_cerebras::config::Debug::default()
+        ..backend_cerebras::config::Debug::default()
     });
-    let mut engine = engine_cerebras::CerebrasEngine::new(cfg, common::contract_for);
+    let mut engine = backend_cerebras::CerebrasEngine::new(cfg, common::contract_for);
     let loaded = engine
         .load(LoadRequest {
             trace: trace.clone(),
@@ -355,18 +355,18 @@ fn a_batch_of_twos_entries_are_its_requests_in_turn() {
             continue;
         }
         let (sa, mut va) =
-            engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(&ca.join(&name))
+            backend_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(&ca.join(&name))
                 .expect("a");
         let (_, vb) =
-            engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(&cb.join(&name))
+            backend_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(&cb.join(&name))
                 .expect("b");
         va.extend(vb);
         let mut shape = sa.clone();
         shape[0] *= 2;
-        engine_cerebras::kernels_cerebras::compile::npy::write_f32(&gold.join(&name), &shape, &va)
+        backend_cerebras::kernels_cerebras::compile::npy::write_f32(&gold.join(&name), &shape, &va)
             .expect("a batch value");
     }
-    let o = engine_cerebras::kernels_cerebras::compile::stream::Options {
+    let o = backend_cerebras::kernels_cerebras::compile::stream::Options {
         reading: "denoise".into(),
         rows: rows() as u32,
         round16: true,
@@ -374,7 +374,7 @@ fn a_batch_of_twos_entries_are_its_requests_in_turn() {
         taps: Vec::new(),
         anneal: Default::default(),
     };
-    let p = engine_cerebras::kernels_cerebras::compile::stream::gemm::program(
+    let p = backend_cerebras::kernels_cerebras::compile::stream::gemm::program(
         &trace,
         &o,
         &[],
@@ -384,7 +384,7 @@ fn a_batch_of_twos_entries_are_its_requests_in_turn() {
     )
     .expect("a batch of two places");
     let dir = tmp.path().join("prog");
-    engine_cerebras::kernels_cerebras::compile::stream::gemm::compile_program(
+    backend_cerebras::kernels_cerebras::compile::stream::gemm::compile_program(
         &p,
         &dir,
         Some(&gold),
@@ -400,7 +400,7 @@ fn a_batch_of_twos_entries_are_its_requests_in_turn() {
     let mut seen = 0;
     for (arr, got) in reading.h2d.iter().zip(&entries) {
         let Some(got) = got else { continue };
-        let want = engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(
+        let want = backend_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(
             arr.file.as_deref().expect("on file"),
         )
         .expect("the compile's entry")

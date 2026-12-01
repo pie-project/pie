@@ -6,11 +6,11 @@ use super::session::{Pass, Session};
 use super::widen::Widen;
 use crate::device::Context;
 use crate::device::ctx::Frame;
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
-pub use engine_gpu::guest::run::{from_heap, local_of, root_bytes, to_heap};
+pub use backend_gpu::guest::run::{from_heap, local_of, root_bytes, to_heap};
 
-pub type Readout<'a> = engine_gpu::guest::run::Readout<'a, crate::device::Api>;
+pub type Readout<'a> = backend_gpu::guest::run::Readout<'a, crate::device::Api>;
 
 pub struct OnDevice<'a> {
     device: &'a Context,
@@ -36,12 +36,12 @@ pub struct Deferral {
     pub pass: Option<Pass>,
     pub landings: Vec<Landing>,
     /// The ports the host reads off the rings at the next fire
-    /// ([`engine_gpu::program::read_at_fire`]): their puts land.
+    /// ([`backend_gpu::program::read_at_fire`]): their puts land.
     pub reads: eta_ir::registry::PortMask,
 }
 
-pub use engine_gpu::guest::defer::Landing;
-use engine_gpu::guest::defer::{host_reads_not, keeps};
+pub use backend_gpu::guest::defer::Landing;
+use backend_gpu::guest::defer::{host_reads_not, keeps};
 
 impl<'a> OnDevice<'a> {
     pub fn new(
@@ -137,7 +137,7 @@ impl<'a> OnDevice<'a> {
                 let values = u32::try_from(held / 4).unwrap_or(0);
                 // Row `r` of a root read at lane `k` is lane `k + r`'s
                 // readout row, each through its own seat.
-                let rows = engine_gpu::guest::run::row_seats(&self.seats, root, values)?;
+                let rows = backend_gpu::guest::run::row_seats(&self.seats, root, values)?;
                 let (heap, base) = self.session.heap(at).ok_or_else(|| Fault::Program {
                     at: "guest::run",
                     why: format!("stage {at} has no heap"),
@@ -310,7 +310,7 @@ impl StageRunner for OnDevice<'_> {
     }
 }
 
-impl engine_gpu::guest::defer::LandedPass for Pass {
+impl backend_gpu::guest::defer::LandedPass for Pass {
     fn status(&self) -> Result<Option<u32>> {
         Pass::status(self)
     }

@@ -1,7 +1,7 @@
 //! The norm family against host references.
 
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::lower::stablehlo::elemwise::norm;
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::lower::stablehlo::elemwise::norm;
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
@@ -41,14 +41,14 @@ fn rmsnorm_and_its_per_head_plus_one_form_answer_the_host() {
     let z = b.zeros(dtype::Dtype::Bf16, rows, width);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let weight_v = l.read(w)?;
                 let o_y = y;
                 let v = norm::rmsnorm(l.f(), x_v, weight_v, 1e-6)?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let weight_v = l.read(h)?;
                 let o_y = z;
@@ -99,13 +99,13 @@ fn tall_per_head_norm(rows: u32, width: u32, head: u32) {
     let z = b.zeros(dtype::Dtype::Bf16, rows, width);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let weight_v = l.read(h)?;
                 let v = norm::rmsnorm_per_head(l.f(), x_v, weight_v, head, 1e-6)?;
                 l.land(y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let v = norm::rmsnorm_no_scale(l.f(), x_v, head, 1e-6)?;
                 l.land(z, v)
@@ -139,7 +139,7 @@ fn a_residual_add_lands_in_its_second_operand() {
     let y = b.bf16(4, 16, &ys);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let y_v = l.read(y)?;
                 let o_y = y;

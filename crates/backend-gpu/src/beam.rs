@@ -18,7 +18,7 @@
 //! translation staged once a group), and a fork's rows are copied plane by
 //! plane; the set's state is never written while the group searches. A lane out of bounds keeps the staged
 //! words (its own set's pages) and is faulted by name once the fire lands
-//! (`crate::settle::FedCheck`). The port of engine-cuda's `serve::pages`.
+//! (`crate::settle::FedCheck`). The port of backend-cuda's `serve::pages`.
 //!
 //! The group's state lies first in the instance's one place
 //! (`InstanceBinding::scratch`, `GuestState::resident`, [`Resident`]), its

@@ -3,7 +3,7 @@
 //! collective takes them. The rendezvous is the frame's own ordering.
 
 use crate::backend::Sink;
-use engine_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target, Tensor};
+use backend_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target, Tensor};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, close, noise};
@@ -31,8 +31,8 @@ impl Encode for Ranked<'_> {
         self.sink.target()
     }
 
-    fn comm(&self, _op: &'static str) -> Result<engine_gpu::kernels_slang::Comm, Error> {
-        Ok(engine_gpu::kernels_slang::Comm {
+    fn comm(&self, _op: &'static str) -> Result<backend_gpu::kernels_slang::Comm, Error> {
+        Ok(backend_gpu::kernels_slang::Comm {
             rank: RANK,
             world: WORLD,
             band: self.band,
@@ -107,9 +107,9 @@ fn case(gpu: &mut Gpu, op: Op, dtype: Dtype, n: usize) {
     gpu.run(|sink| {
         let c = &Ranked { sink, band };
         match op {
-            Op::Reduce => engine_gpu::kernels_slang::collective::band::all_reduce(c, xt),
-            Op::Gather => engine_gpu::kernels_slang::collective::band::all_gather(c, xt, yt),
-            Op::Scatter => engine_gpu::kernels_slang::collective::band::reduce_scatter(c, xt, yt),
+            Op::Reduce => backend_gpu::kernels_slang::collective::band::all_reduce(c, xt),
+            Op::Gather => backend_gpu::kernels_slang::collective::band::all_gather(c, xt, yt),
+            Op::Scatter => backend_gpu::kernels_slang::collective::band::reduce_scatter(c, xt, yt),
         }
     });
     let got = down(gpu, dtype, y, out_n);

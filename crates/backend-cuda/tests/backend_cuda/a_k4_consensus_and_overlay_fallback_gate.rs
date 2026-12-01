@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::fnv;
-use engine_cuda::{Lane, Shell};
+use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{ParamSource, Trace};
@@ -115,7 +115,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 #[test]
 fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -145,13 +145,13 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
         .word(&Request::new(prompt.len() as u32, false));
 
     let fire_with = |no_kernels: bool| -> Result<Vec<f32>, String> {
-        let knobs = engine_cuda::Knobs {
-            chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
+        let knobs = backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
             profiles: Some(dir.clone()),
             no_kernels,
             ..Default::default()
         };
-        let mut shell = Shell::load(engine_cuda::Boot {
+        let mut shell = Shell::load(backend_cuda::Boot {
             knobs,
             ..crate::common::boot(
                 base_trace.clone(),

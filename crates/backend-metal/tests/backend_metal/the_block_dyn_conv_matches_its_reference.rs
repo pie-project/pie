@@ -1,11 +1,11 @@
 #![cfg(target_vendor = "apple")]
 
 use crate::common::{bf16_bytes, bf16_floats, bf16_round};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::Tensor;
-use engine_metal::kernels_metal::ssm::dyn_conv;
-use engine_metal::kernels_metal::tensor::RaggedTensor;
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::kernels_metal::ssm::dyn_conv;
+use backend_metal::kernels_metal::tensor::RaggedTensor;
 use poem_ir::Dtype;
 
 const CHANNELS: u32 = 96;

@@ -8,8 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::fnv;
+use backend_cuda::{Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine_cuda::{Lane, Shell};
 use poem::{Dtype, Join, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{ParamSource, Trace};
@@ -172,7 +172,7 @@ fn load(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str) -> (Shell, S
         poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
             .expect("a container of the plan's own planes is read by its own names");
     drop(source);
-    let staged = Shell::stage(engine_cuda::Boot {
+    let staged = Shell::stage(backend_cuda::Boot {
         trace: trace.clone(),
         contract: &contract,
         checkpoint: &container,
@@ -184,22 +184,22 @@ fn load(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str) -> (Shell, S
         slots: 1,
         // The one sequence's tokens, whatever the model's state slots take
         // beside them (a hybrid's records outgrow a fixed pool's bytes).
-        kv_budget: Some(engine_cuda::store::KvSize::Tokens(u64::from(CEILING))),
+        kv_budget: Some(backend_cuda::store::KvSize::Tokens(u64::from(CEILING))),
         allowance: engine::Allowance::WHOLE,
         context_declared: false,
         ordinal: 0,
         // Eager: what a joined weight answers is the question, not how a
         // body records it, and capturing every composition of eleven rows
         // twice was most of this test's time.
-        knobs: engine_cuda::Knobs {
-            pin: Some((engine_cuda::Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+        knobs: backend_cuda::Knobs {
+            pin: Some((backend_cuda::Graphs::Off, None)),
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_cuda::experts::Plan::default(),
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        residency: backend_cuda::experts::Plan::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })
@@ -248,7 +248,7 @@ const APART_OPEN: [&str; 1] = ["muse-glimmer-30b-mini-l8-bf16-kv-bf16"];
 #[test]
 #[ignore = "the engine's apart forms of these rows are open"]
 fn the_open_rows_answer_apart_what_they_answer_joined() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         return;
     }
     for name in APART_OPEN {
@@ -258,7 +258,7 @@ fn the_open_rows_answer_apart_what_they_answer_joined() {
 
 #[test]
 fn a_joined_projection_answers_what_its_legs_answer() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }

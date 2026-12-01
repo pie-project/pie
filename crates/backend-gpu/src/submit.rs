@@ -918,7 +918,7 @@ impl SubmitBound {
              past \
              the \
              platform's stated bound of {:.0} ms on one GPU submission \
-             (engine_gpu::rates::stated_submit_bound); the widest prefill rung this load lays \
+             (backend_gpu::rates::stated_submit_bound); the widest prefill rung this load lays \
              is {} rows",
             step.rows,
             step.lanes,

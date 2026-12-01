@@ -1,10 +1,10 @@
 //! The recurrent (SSM) family against sequential host references.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::handle::Committed;
+use backend_xla::handle::{RaggedTensor, RecurrentPool, Tensor};
+use backend_xla::lower::stablehlo::tensor::PageMap;
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::handle::Committed;
-use engine_xla::handle::{RaggedTensor, RecurrentPool, Tensor};
-use engine_xla::lower::stablehlo::tensor::PageMap;
 
 const DROP: i32 = i32::MAX;
 
@@ -32,25 +32,25 @@ fn silu(z: f32) -> f32 {
     z / (1.0 + (-z).exp())
 }
 
-/// The ssm kernels lowered the way engine-xla's dispatch lowers them: the
+/// The ssm kernels lowered the way backend-xla's dispatch lowers them: the
 /// operands read in the kernel's order, the results landed in `y` and the
 /// pool. The tests drive them through these, with handles and a pool.
 #[allow(clippy::too_many_arguments)]
 mod ssm {
-    use engine_xla::emit::Ctx;
-    use engine_xla::handle::Committed;
-    use engine_xla::handle::{RaggedTensor, RecurrentPool, Tensor};
-    use engine_xla::lower::stablehlo::Error;
-    use engine_xla::lower::stablehlo::tensor::Operand;
-    use engine_xla::lower::{Lower, lower};
+    use backend_xla::emit::Ctx;
+    use backend_xla::handle::Committed;
+    use backend_xla::handle::{RaggedTensor, RecurrentPool, Tensor};
+    use backend_xla::lower::stablehlo::Error;
+    use backend_xla::lower::stablehlo::tensor::Operand;
+    use backend_xla::lower::{Lower, lower};
 
-    pub use engine_xla::lower::stablehlo::ssm::dyn_conv;
+    pub use backend_xla::lower::stablehlo::ssm::dyn_conv;
 
     fn seat(
         l: &mut Lower<'_, '_>,
         s: &Committed,
-    ) -> Result<engine_xla::lower::stablehlo::lanes::Committed<Operand>, Error> {
-        Ok(engine_xla::lower::stablehlo::lanes::Committed {
+    ) -> Result<backend_xla::lower::stablehlo::lanes::Committed<Operand>, Error> {
+        Ok(backend_xla::lower::stablehlo::lanes::Committed {
             replay: l.read(s.replay)?,
             commit: l.read(s.commit)?,
             slots: l.read(s.slots)?,
@@ -68,7 +68,7 @@ mod ssm {
     ) -> Result<(), Error> {
         lower(ctx, |l| {
             let (x, w, bank, slots) = (l.read(x)?, l.read(w)?, l.read(p.conv_state)?, l.slots(p)?);
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::short_conv(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::short_conv(
                 l.f(),
                 x,
                 w,
@@ -96,9 +96,9 @@ mod ssm {
             let bank = l.read(p.conv_state)?;
             let indptr = l.read(x.indptr)?;
             let slots = l.slots(p)?;
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::short_conv_chunked(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::short_conv_chunked(
                 l.f(),
-                engine_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
+                backend_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                 w,
                 bank,
                 slots,
@@ -121,7 +121,7 @@ mod ssm {
     ) -> Result<(), Error> {
         lower(ctx, |l| {
             let (x, w, bank, slots) = (l.read(x)?, l.read(w)?, l.read(p.conv_state)?, l.slots(p)?);
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::causal_conv1d(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::causal_conv1d(
                 l.f(),
                 x,
                 w,
@@ -152,9 +152,9 @@ mod ssm {
             let bank = l.read(p.conv_state)?;
             let indptr = l.read(x.indptr)?;
             let slots = l.slots(p)?;
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::causal_conv1d_chunked(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::causal_conv1d_chunked(
                 l.f(),
-                engine_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
+                backend_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                 w,
                 None,
                 bank,
@@ -185,7 +185,7 @@ mod ssm {
             let bank = l.read(p.conv_state)?;
             let indptr = l.read(indptr)?;
             let s = seat(l, committed)?;
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::causal_conv1d_committed(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::causal_conv1d_committed(
                 l.f(),
                 x,
                 indptr,
@@ -211,7 +211,7 @@ mod ssm {
     ) -> Result<(), Error> {
         lower(ctx, |l| {
             let (ba, dt, al) = (l.read(ba)?, l.read(dt)?, l.read(al)?);
-            let v = engine_xla::lower::stablehlo::ssm::gdn_prep(l.f(), ba, dt, al, g.landing())?;
+            let v = backend_xla::lower::stablehlo::ssm::gdn_prep(l.f(), ba, dt, al, g.landing())?;
             l.land(g, v)
         })
     }
@@ -232,7 +232,7 @@ mod ssm {
             let (qkv, gates, slab, slots) =
                 (l.read(qkv)?, l.read(gates)?, l.read(p.state)?, l.slots(p)?);
             let tuning = l.tuning();
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::gated_delta(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::gated_delta(
                 l.f(),
                 qkv,
                 gates,
@@ -269,9 +269,9 @@ mod ssm {
             let indptr = l.read(qkv.indptr)?;
             let slots = l.slots(p)?;
             let tuning = l.tuning();
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::gated_delta_chunked(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::gated_delta_chunked(
                 l.f(),
-                engine_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
+                backend_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                 gates,
                 slab,
                 slots,
@@ -307,7 +307,7 @@ mod ssm {
             let indptr = l.read(indptr)?;
             let s = seat(l, committed)?;
             let tuning = l.tuning();
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::gated_delta_committed(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::gated_delta_committed(
                 l.f(),
                 qkv,
                 indptr,
@@ -349,7 +349,7 @@ mod ssm {
             let slab = l.read(p.state)?;
             let slots = l.slots(p)?;
             let tuning = l.tuning();
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::kda_step(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::kda_step(
                 l.f(),
                 mixed,
                 fv,
@@ -394,9 +394,9 @@ mod ssm {
             let indptr = l.read(mixed.indptr)?;
             let slots = l.slots(p)?;
             let tuning = l.tuning();
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::kda_chunked(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::kda_chunked(
                 l.f(),
-                engine_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
+                backend_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                 fv,
                 bv,
                 dt,
@@ -441,7 +441,7 @@ mod ssm {
             let indptr = l.read(indptr)?;
             let s = seat(l, committed)?;
             let tuning = l.tuning();
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::kda_committed(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::kda_committed(
                 l.f(),
                 mixed,
                 indptr,
@@ -479,9 +479,9 @@ mod ssm {
             let bank = l.read(p.conv_state)?;
             let indptr = l.read(x.indptr)?;
             let slots = l.slots(p)?;
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::causal_conv1d_chunked(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::causal_conv1d_chunked(
                 l.f(),
-                engine_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
+                backend_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                 w,
                 Some(bias),
                 bank,
@@ -512,7 +512,7 @@ mod ssm {
                 l.read(p.conv_state)?,
                 l.slots(p)?,
             );
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::causal_conv1d(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::causal_conv1d(
                 l.f(),
                 x,
                 w,
@@ -544,8 +544,8 @@ mod ssm {
     fn banks(
         l: &mut Lower<'_, '_>,
         m: &Mamba2,
-    ) -> Result<engine_xla::lower::stablehlo::ssm::Mamba2, Error> {
-        Ok(engine_xla::lower::stablehlo::ssm::Mamba2 {
+    ) -> Result<backend_xla::lower::stablehlo::ssm::Mamba2, Error> {
+        Ok(backend_xla::lower::stablehlo::ssm::Mamba2 {
             a_log: l.read(m.a_log)?,
             dt_bias: l.read(m.dt_bias)?,
             d: l.read(m.d)?,
@@ -572,7 +572,7 @@ mod ssm {
             let slab = l.read(p.state)?;
             let slots = l.slots(p)?;
             let tuning = l.tuning();
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::mamba2(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::mamba2(
                 l.f(),
                 xbc,
                 dt,
@@ -605,9 +605,9 @@ mod ssm {
             let indptr = l.read(xbc.indptr)?;
             let slots = l.slots(p)?;
             let tuning = l.tuning();
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::mamba2_chunked(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::mamba2_chunked(
                 l.f(),
-                engine_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
+                backend_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                 dt,
                 z,
                 mb,
@@ -640,7 +640,7 @@ mod ssm {
             let indptr = l.read(indptr)?;
             let s = seat(l, committed)?;
             let tuning = l.tuning();
-            let (yv, next) = engine_xla::lower::stablehlo::ssm::mamba2_committed(
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::mamba2_committed(
                 l.f(),
                 xbc,
                 indptr,
@@ -664,7 +664,7 @@ fn pool(state: Tensor, slots: Tensor) -> RecurrentPool {
         slots,
         conv_state: state,
         new_conv_state: state,
-        map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
     }
 }
 
@@ -2164,7 +2164,7 @@ fn the_block_dyn_conv_moves_its_taps_per_row() {
         let y = b.zeros(Dtype::Bf16, rows as u32, c as u32);
         if !b
             .run(|ctx| {
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let x_v = (RaggedTensor {
                         data: x,
                         indptr: ip,
@@ -2938,10 +2938,10 @@ fn fused_against_xla(
         .map(round_bf16)
         .collect();
     let run = |kernel: bool| -> Option<(Vec<f32>, Vec<f32>)> {
-        engine_xla::lower::stablehlo::ssm::fused_chunks(Some(kernel));
-        let d = engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
-        let mut b = Bench::new().with_tuning(engine_xla::lower::stablehlo::tuning::Tuning {
-            ssm: engine_xla::lower::stablehlo::tuning::SsmChunks {
+        backend_xla::lower::stablehlo::ssm::fused_chunks(Some(kernel));
+        let d = backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
+        let mut b = Bench::new().with_tuning(backend_xla::lower::stablehlo::tuning::Tuning {
+            ssm: backend_xla::lower::stablehlo::tuning::SsmChunks {
                 row_blocks,
                 ..d.ssm
             },
@@ -2981,7 +2981,7 @@ fn fused_against_xla(
         return;
     };
     let (y_k, bank_k) = run(true).unwrap();
-    engine_xla::lower::stablehlo::ssm::fused_chunks(None);
+    backend_xla::lower::stablehlo::ssm::fused_chunks(None);
     let w = g.hv * g.dv;
     let mut want = bank0.clone();
     let (mut worst_x, mut worst_k) = (0f32, 0f32);
@@ -3064,8 +3064,8 @@ fn step_against_xla(g: &Gdn, rows: usize, seed: u64, mxu: i64) {
         .map(round_bf16)
         .collect();
     let run = |kernel: bool| -> Option<(Vec<f32>, Vec<f32>)> {
-        engine_xla::lower::stablehlo::ssm::step_kernel(Some(kernel));
-        let mut tuning = engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
+        backend_xla::lower::stablehlo::ssm::step_kernel(Some(kernel));
+        let mut tuning = backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT;
         tuning.ssm.step_mxu = mxu;
         let mut b = Bench::new().with_tuning(tuning);
         let x = b.bf16(rows as u32, g.width() as u32, &qkv);
@@ -3097,7 +3097,7 @@ fn step_against_xla(g: &Gdn, rows: usize, seed: u64, mxu: i64) {
         return;
     };
     let (y_k, bank_k) = run(true).unwrap();
-    engine_xla::lower::stablehlo::ssm::step_kernel(None);
+    backend_xla::lower::stablehlo::ssm::step_kernel(None);
     let worst = |a: &[f32], b: &[f32]| {
         a.iter()
             .zip(b)
@@ -3179,7 +3179,7 @@ fn mapped_kernel_fire(
 }
 
 fn on_tpu() -> bool {
-    engine_xla::bench::client().is_some_and(|c| {
+    backend_xla::bench::client().is_some_and(|c| {
         let c = c.lock().expect("the client");
         c.device(0)
             .and_then(|d| c.device_kind(d).ok())
@@ -3205,7 +3205,7 @@ fn the_gdn_kernels_step_a_mapped_bank_tpu_only() {
     };
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     // decode: 12 lanes, one on the sink (the bank's last slot)
-    engine_xla::lower::stablehlo::ssm::step_kernel(Some(true));
+    backend_xla::lower::stablehlo::ssm::step_kernel(Some(true));
     let slots = 14usize;
     let slot_of: Vec<i32> = (0..12)
         .map(|l| {
@@ -3218,12 +3218,12 @@ fn the_gdn_kernels_step_a_mapped_bank_tpu_only() {
         .collect();
     let want = mapped_kernel_fire(&g, None, &slot_of, slots, PageMap::IDENTITY, 61).unwrap();
     let got = mapped_kernel_fire(&g, None, &slot_of, slots, SLOT_MAP, 61).unwrap();
-    engine_xla::lower::stablehlo::ssm::step_kernel(None);
+    backend_xla::lower::stablehlo::ssm::step_kernel(None);
     assert_eq!(bits(&got.0), bits(&want.0), "step: y");
     assert_eq!(bits(&got.1), bits(&want.1), "step: bank");
     assert!(got.2, "step: a write left its slot");
     // chunks: lanes of 300 and 141 rows
-    engine_xla::lower::stablehlo::ssm::fused_chunks(Some(true));
+    backend_xla::lower::stablehlo::ssm::fused_chunks(Some(true));
     let indptr = [0i32, 300, 441];
     let mut slot_of_row = vec![DROP; 448];
     slot_of_row[..300].fill(3);
@@ -3231,7 +3231,7 @@ fn the_gdn_kernels_step_a_mapped_bank_tpu_only() {
     let want =
         mapped_kernel_fire(&g, Some(&indptr), &slot_of_row, 5, PageMap::IDENTITY, 62).unwrap();
     let got = mapped_kernel_fire(&g, Some(&indptr), &slot_of_row, 5, SLOT_MAP, 62).unwrap();
-    engine_xla::lower::stablehlo::ssm::fused_chunks(None);
+    backend_xla::lower::stablehlo::ssm::fused_chunks(None);
     let live = 441 * g.hv * g.dv;
     assert_eq!(bits(&got.0[..live]), bits(&want.0[..live]), "chunks: y");
     assert_eq!(bits(&got.1), bits(&want.1), "chunks: bank");

@@ -6,10 +6,10 @@
 
 use std::path::PathBuf;
 
+use backend_xla::{DeviceBoot, Xla};
 use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Loaded, Residency};
-use engine_xla::{DeviceBoot, Xla};
 use poem::{Platform, Request};
 
 use crate::common_dit::contract_for;
@@ -71,7 +71,7 @@ fn fnv(name: &str) -> u64 {
 }
 
 /// A checkpoint of `trace`'s own planes seeded by name and `seed`: norms
-/// near one, the rest small (engine-metal's fixture writer).
+/// near one, the rest small (backend-metal's fixture writer).
 pub fn write_checkpoint(path: &std::path::Path, trace: &poem_ir::Trace, seed: u64) {
     let mut writer = ztensor::Writer::create(path).expect("the fixture writes");
     let mut planes: Vec<_> = trace
@@ -81,7 +81,7 @@ pub fn write_checkpoint(path: &std::path::Path, trace: &poem_ir::Trace, seed: u6
         .collect();
     // A packed plane (gpt-oss's MXFP4 experts) is stored as the bf16 it is
     // quantized from, at the shape it has before the load packs it, and its
-    // scales are the load's own (engine-cuda `golden_logits::seeded_planes`).
+    // scales are the load's own (backend-cuda `golden_logits::seeded_planes`).
     let packed = |dtype: poem::Dtype| {
         !matches!(
             dtype,
@@ -302,7 +302,7 @@ impl Model {
         // A deployment serving a plane in another form than its floats
         // (gpt-oss's MXFP4 experts) loads from a serving artifact alone: its
         // artifact is imported from the seeded floats, by the plan's own
-        // names (engine-cuda `golden_logits::fixture_as`).
+        // names (backend-cuda `golden_logits::fixture_as`).
         let encoded = trace.params.iter().any(|param| {
             param.source == poem_ir::ParamSource::Checkpoint
                 && !matches!(

@@ -19,7 +19,7 @@ const fn voxels() -> u32 {
 
 #[test]
 fn the_token_regions_arm_while_the_voxel_regions_stay_eager() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

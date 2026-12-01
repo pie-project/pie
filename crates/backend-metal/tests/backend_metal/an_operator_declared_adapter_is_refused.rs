@@ -2,8 +2,8 @@
 //! arrives through a program's `lora` sink at bind and lands in `Adapter`
 //! slots; `register_adapter` names that replacement, loaded or not.
 
+use backend_metal::{DeviceBoot, Metal};
 use engine::adapter::{AdapterPlane, AdapterRegistration};
-use engine_metal::{DeviceBoot, Metal};
 
 #[test]
 fn an_operator_declared_adapter_is_refused() {

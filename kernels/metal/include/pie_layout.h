@@ -1,10 +1,10 @@
 /*
  * Pie Metal Physical Memory Layout ABI Contract (`kernels/metal/include/pie_layout.h`).
  *
- * Shared contract between `crates/engine-metal` (KV pool, q8 KV pages,
+ * Shared contract between `crates/backend-metal` (KV pool, q8 KV pages,
  * multi-buffer pool split function constants, window staging) and
  * `kernels/metal/` `.metal` shaders.
- * Verified against `crates/engine-metal/src/layout_abi.rs`.
+ * Verified against `crates/backend-metal/src/layout_abi.rs`.
  */
 
 #pragma once

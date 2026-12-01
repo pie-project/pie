@@ -6,7 +6,7 @@ use eta_ir::op::Op;
 use eta_ir::registry::Stage;
 use eta_ir::types::{Dtype, Shape};
 
-use engine_cuda::program::{describe_values, scratch_bytes};
+use backend_cuda::program::{describe_values, scratch_bytes};
 
 const LAYERS: u32 = 24;
 const HIDDEN: u32 = 1024;

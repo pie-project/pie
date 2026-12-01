@@ -202,10 +202,10 @@ fn forcing(q: &Qmm) -> String {
     }
 }
 
-/// The kernel `engine_gpu::kernels_slang::linear::qmm::ran` names for `q`.
+/// The kernel `backend_gpu::kernels_slang::linear::qmm::ran` names for `q`.
 #[cfg(feature = "vulkan")]
-fn kernel(q: &Qmm) -> engine_gpu::kernels_slang::linear::qmm::Rung {
-    use engine_gpu::kernels_slang::linear::qmm::Rung;
+fn kernel(q: &Qmm) -> backend_gpu::kernels_slang::linear::qmm::Rung {
+    use backend_gpu::kernels_slang::linear::qmm::Rung;
     match q {
         Qmm::Coopmat => Rung::Coopmat,
         Qmm::RegisterTiled { .. } => Rung::RegisterTiled,
@@ -385,14 +385,14 @@ pub(super) mod device {
     use std::cell::RefCell;
 
     use crate::tuning::Tuning;
-    use engine_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target, Tensor};
+    use backend_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target, Tensor};
     use poem_ir::Dtype;
     use profile::{Decision as _, Profile, Source};
 
     use super::{Bank, Grid, Measured, Point, body, candidates, forcing, kernel};
     use crate::device::{Api, Buffer, Context, Pipelines};
     use crate::encode::Sink;
-    use engine_gpu::Handles;
+    use backend_gpu::Handles;
 
     /// Remembers the entries it fired: which kernel a forced candidate ran.
     struct Watch<'a> {
@@ -402,7 +402,7 @@ pub(super) mod device {
 
     impl Encode for Watch<'_> {
         fn fire(&self, fire: Fire, args: &[ArgValue]) -> Result<(), Error> {
-            if let Some(key) = engine_gpu::kernels_slang::key(fire.entrypoint, fire.tier) {
+            if let Some(key) = backend_gpu::kernels_slang::key(fire.entrypoint, fire.tier) {
                 self.entries.borrow_mut().push(key);
             }
             self.inner.fire(fire, args)
@@ -525,7 +525,7 @@ pub(super) mod device {
                 let mut b = Buffer::zeroed(
                     device,
                     bytes.len() as u64,
-                    engine_gpu::books::owners::TUNING,
+                    backend_gpu::books::owners::TUNING,
                 )
                 .map_err(|e| e.to_string())?;
                 b.write(0, bytes).map_err(|e| e.to_string())?;
@@ -587,7 +587,7 @@ pub(super) mod device {
                 act[i] = seen(v);
             }
             let alloc = |bytes: u64| {
-                Buffer::zeroed(device, bytes, engine_gpu::books::owners::TUNING)
+                Buffer::zeroed(device, bytes, backend_gpu::books::owners::TUNING)
                     .map_err(|e| e.to_string())
             };
             let mut act_b = alloc(act_bytes.len() as u64)?;
@@ -617,7 +617,7 @@ pub(super) mod device {
                     done += 1;
                     let launch = |sink: &dyn Encode, tuning: &Tuning, copy: usize| {
                         let copy = copy % w.codes.len();
-                        let b = engine_gpu::kernels_slang::Bank {
+                        let b = backend_gpu::kernels_slang::Bank {
                             codes: Tensor::new(w.codes[copy], n, k, dtype(bank.bits, bank.group)),
                             scales: Tensor::new(w.scales[copy], n, k / bank.group, Dtype::Bf16),
                             biases: Some(Tensor::new(
@@ -630,7 +630,7 @@ pub(super) mod device {
                             bits: bank.bits,
                         };
                         let ladder = crate::encode::qmm_ladder(tuning, m, n, k, b);
-                        engine_gpu::kernels_slang::linear::qmm::matmul(
+                        backend_gpu::kernels_slang::linear::qmm::matmul(
                             sink,
                             &ladder,
                             Tensor::new(ha, m, k, Dtype::Bf16),
@@ -656,7 +656,7 @@ pub(super) mod device {
                             .entries
                             .borrow()
                             .iter()
-                            .find_map(|e| engine_gpu::kernels_slang::linear::qmm::ran(e));
+                            .find_map(|e| backend_gpu::kernels_slang::linear::qmm::ran(e));
                         drop(watch);
                         drop(sink);
                         frame.commit().map_err(|e| e.to_string())?;

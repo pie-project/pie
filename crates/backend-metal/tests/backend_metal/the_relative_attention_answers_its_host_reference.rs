@@ -6,9 +6,9 @@
 //! without one; and its base-2 log-sum-exp, which the row's sinks fold in.
 
 use crate::common::{bytes, f32s, mask_words, u32s, vals};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::{KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::{KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
 use poem_ir::{Dtype, Relative};
 
 #[test]

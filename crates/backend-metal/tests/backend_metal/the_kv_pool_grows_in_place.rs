@@ -11,15 +11,15 @@
 #![allow(unsafe_code)]
 #![cfg(target_vendor = "apple")]
 
-use engine_metal::Fault;
-use engine_metal::device::elastic::{self, TILE, Target, pages_for_bytes};
-use engine_metal::device::{Context, ElasticArena, Sparse};
+use backend_metal::Fault;
+use backend_metal::device::elastic::{self, TILE, Target, pages_for_bytes};
+use backend_metal::device::{Context, ElasticArena, Sparse};
 
 /// Under one chunk of 16 MiB; the multi-chunk path is covered by arithmetic.
 const VIRTUAL: u64 = 8 * 1024 * 1024;
 
 fn sparse() -> Option<(Context, std::sync::Arc<Sparse>)> {
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("no Metal device; skipping");
         return None;
     }
@@ -28,12 +28,12 @@ fn sparse() -> Option<(Context, std::sync::Arc<Sparse>)> {
     Some((device, sparse))
 }
 
-fn grow(buffer: &mut elastic::Elastic, bytes: u64) -> engine_metal::Result<()> {
+fn grow(buffer: &mut elastic::Elastic, bytes: u64) -> backend_metal::Result<()> {
     let mut targets = [Target { buffer, bytes }];
     elastic::grow_all(&mut targets).map(|_| ())
 }
 
-fn shrink(buffer: &mut elastic::Elastic, bytes: u64) -> engine_metal::Result<()> {
+fn shrink(buffer: &mut elastic::Elastic, bytes: u64) -> backend_metal::Result<()> {
     let mut targets = [Target { buffer, bytes }];
     // SAFETY: nothing is in flight; every frame these tests commit is
     // waited for before the next line.

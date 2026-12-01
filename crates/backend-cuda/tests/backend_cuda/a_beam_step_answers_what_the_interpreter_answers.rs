@@ -2,10 +2,10 @@
 //! case's program registered, bound with its seeds, its logits seated as the
 //! case states (one lane's seat, or a lane a row), fired, and every channel the host reads exactly what the interpreter puts there.
 
+use backend_cuda::device::{Buffer, Context};
+use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
+use backend_cuda::program::session::Fired;
 use engine::{ChannelId, ProgramRegistration};
-use engine_cuda::device::{Buffer, Context};
-use engine_cuda::program::launch::INTRINSIC_STORAGE_F32;
-use engine_cuda::program::session::Fired;
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::contract::{Accuracy, Binding, Case, Seat, beam_stage, split_stage};
 use eta_compiler::plan::compile_bound;
@@ -20,7 +20,7 @@ fn fired(case: &Case, seats: &[Seat]) -> Result<Vec<Vec<u8>>, String> {
 
 /// A guest item in a buffer of its own, every byte 0x7f: an f32 or bf16
 /// cell of it reads 3.4e38, above any log-probability.
-fn poisoned_span(_: engine_cuda::program::Item<'_>, bytes: u64) -> engine_cuda::Result<u64> {
+fn poisoned_span(_: backend_cuda::program::Item<'_>, bytes: u64) -> backend_cuda::Result<u64> {
     let mut buffer = Buffer::zeroed(bytes as usize)?;
     buffer.write(0, &vec![0x7f; bytes as usize])?;
     Ok(Box::leak(Box::new(buffer)).ptr())
@@ -30,11 +30,11 @@ fn poisoned_span(_: engine_cuda::program::Item<'_>, bytes: u64) -> engine_cuda::
 fn fired_over(
     case: &Case,
     seats: &[Seat],
-    span: &dyn Fn(engine_cuda::program::Item<'_>, u64) -> engine_cuda::Result<u64>,
+    span: &dyn Fn(backend_cuda::program::Item<'_>, u64) -> backend_cuda::Result<u64>,
 ) -> Result<Vec<Vec<u8>>, String> {
     let context = Context::bind(0, None).expect("a device context");
     let stages = compile_bound(&case.bound);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen");
     let registration = ProgramRegistration {
         program_hash: 0xbea0_0000 ^ u64::from(case.rows),
         emitted_kernels: emit_program(backend, &stages, &case.bound),
@@ -115,7 +115,7 @@ fn fired_over(
 
 #[test]
 fn a_beam_step_answers_what_the_interpreter_answers() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }
@@ -147,7 +147,7 @@ fn a_beam_step_answers_what_the_interpreter_answers() {
 /// it, lands among the top.
 #[test]
 fn a_split_row_answers_what_the_interpreter_answers() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }
@@ -170,13 +170,13 @@ fn a_split_row_answers_what_the_interpreter_answers() {
 /// Binds `case` in `plane`, its logits seated as the case states: the
 /// instance, and the plane its logits lie in (held as long as it fires).
 fn bind_case(
-    plane: &mut engine_cuda::ProgramPlane,
+    plane: &mut backend_cuda::ProgramPlane,
     context: &Context,
     case: &Case,
     hash: u64,
 ) -> (engine::InstanceId, Buffer) {
     let stages = compile_bound(&case.bound);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen");
     let registration = ProgramRegistration {
         program_hash: hash,
         emitted_kernels: emit_program(backend, &stages, &case.bound),
@@ -245,7 +245,7 @@ fn bind_case(
 #[test]
 fn groups_splitting_in_one_wave_answer_as_each_alone() {
     use eta_ir::registry::Stage;
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }
@@ -386,7 +386,7 @@ fn sampler_step() -> eta_ir::container::TraceContainer {
 fn a_split_select_beside_lane_samplers_answers_as_alone() {
     use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
     use eta_ir::registry::Stage;
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }
@@ -397,7 +397,7 @@ fn a_split_select_beside_lane_samplers_answers_as_alone() {
         .expect("the w4 beam step");
     let sampler = crate::bound::logits(sampler_step(), SAMPLER_VOCAB).expect("the sampler binds");
     let stages = compile_bound(&sampler);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen");
     let mut plane = crate::guest::alone_plane();
     let sampler_program = plane
         .register(

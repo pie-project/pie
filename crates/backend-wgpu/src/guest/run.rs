@@ -6,13 +6,13 @@ use super::session::{Pass, Session};
 use super::widen::Widen;
 use crate::device::Context;
 use crate::device::ctx::Frame;
-use engine_gpu::error::{Fault, Result};
-pub use engine_gpu::guest::defer::Landing;
-use engine_gpu::guest::defer::{host_reads_not, keeps};
+use backend_gpu::error::{Fault, Result};
+pub use backend_gpu::guest::defer::Landing;
+use backend_gpu::guest::defer::{host_reads_not, keeps};
 
-pub use engine_gpu::guest::run::{from_heap, local_of, root_bytes, to_heap};
+pub use backend_gpu::guest::run::{from_heap, local_of, root_bytes, to_heap};
 
-pub type Readout<'a> = engine_gpu::guest::run::Readout<'a, crate::device::Api>;
+pub type Readout<'a> = backend_gpu::guest::run::Readout<'a, crate::device::Api>;
 
 pub struct OnDevice<'a> {
     device: &'a Context,
@@ -37,11 +37,11 @@ pub struct Deferral {
     pub pass: Option<Pass>,
     pub landings: Vec<Landing>,
     /// The ports the host reads off the rings at the next fire
-    /// ([`engine_gpu::program::read_at_fire`]): their puts land.
+    /// ([`backend_gpu::program::read_at_fire`]): their puts land.
     pub reads: eta_ir::registry::PortMask,
 }
 
-impl engine_gpu::guest::defer::LandedPass for Pass {
+impl backend_gpu::guest::defer::LandedPass for Pass {
     fn status(&self) -> Result<Option<u32>> {
         Pass::status(self)
     }
@@ -53,8 +53,8 @@ impl engine_gpu::guest::defer::LandedPass for Pass {
 
     /// The frame's passes share its readback buffer: one map reads them all.
     fn readable(
-        passes: Vec<engine_gpu::guest::defer::Recorded<Self>>,
-        then: engine_gpu::guest::defer::Then<Self>,
+        passes: Vec<backend_gpu::guest::defer::Recorded<Self>>,
+        then: backend_gpu::guest::defer::Then<Self>,
     ) {
         let Some(outbox) = passes
             .first()
@@ -169,7 +169,7 @@ impl<'a> OnDevice<'a> {
                 let values = u32::try_from(held / 4).unwrap_or(0);
                 // Row `r` of a root read at lane `k` is lane `k + r`'s
                 // readout row, each through its own seat.
-                let rows = engine_gpu::guest::run::row_seats(&self.seats, root, values)?;
+                let rows = backend_gpu::guest::run::row_seats(&self.seats, root, values)?;
                 let (heap, base) = (&heap_of.0, heap_of.1);
                 let (into, _) = self
                     .session

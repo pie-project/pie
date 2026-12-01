@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Barrier};
 
-use engine_cuda::device::{Buffer, Context, Graph};
+use backend_cuda::device::{Buffer, Context, Graph};
 
 /// Runs `beside` on this thread while another holds a graph's capture
 /// open on its context's compute stream, as a load arming its bodies does;
@@ -43,7 +43,7 @@ fn capture_beside(beside: impl FnOnce()) -> bool {
 
 #[test]
 fn a_capture_survives_a_load_on_another_thread() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -58,7 +58,7 @@ fn a_capture_survives_a_load_on_another_thread() {
                 back.iter().all(|&byte| byte == 7),
                 "the read lands the write"
             );
-            engine_cuda::device::copy_d2h(held.ptr(), &mut back).expect("the copy");
+            backend_cuda::device::copy_d2h(held.ptr(), &mut back).expect("the copy");
             assert!(back.iter().all(|&byte| byte == 0), "the copy lands the set");
         }),
         ("a buffer dropped and its size asked for again", || {
@@ -80,16 +80,16 @@ fn a_capture_survives_a_load_on_another_thread() {
         ("a graph's instantiation weighed", || {
             let context = Context::bind(0, None).expect("device 0 binds");
             let mut held = Buffer::zeroed(4096).expect("a buffer");
-            let graph = engine_cuda::device::Graph::capture(context.stream(), || {
+            let graph = backend_cuda::device::Graph::capture(context.stream(), || {
                 held.zero_span_on(context.stream(), 0, 4096)
             })
             .expect("a graph");
             // As a body is weighed: instantiated, landed, the card's free
             // bytes read on either side.
-            let before = engine_cuda::device::free_bytes();
+            let before = backend_cuda::device::free_bytes();
             let exec = graph.instantiate(context.stream());
             assert!(exec.is_ok(), "the instantiation answers");
-            let _ = (before, engine_cuda::device::free_bytes());
+            let _ = (before, backend_cuda::device::free_bytes());
         }),
     ];
     for (what, beside) in cases {

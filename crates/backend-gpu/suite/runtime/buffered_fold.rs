@@ -21,7 +21,7 @@
 //! value the head reads) and what the fold's own logits move by when the
 //! same rows are fired in another composition (the claim's: a fold of the
 //! window in one fire, a lane alone): a reference computed both ways. A
-//! fire's dense kernel is its rung's (`engine_gpu::dense`: a vector kernel
+//! fire's dense kernel is its rung's (`backend_gpu::dense`: a vector kernel
 //! to a few rows, a tiled one past them, picked by measured rates), and
 //! kernels of other rungs accumulate in other orders, so the same rows
 //! folded in one fire of nine and in fires of six, one and two answer apart
@@ -29,8 +29,8 @@
 //! logit on qwen35-tiny), however the junk row is handled. A claim whose
 //! fold fires its rows one way only states no such spread.
 
+use backend_gpu::store::layout::FIXED;
 use engine::fire::{FoldLen, RsReset, RsVerb};
-use engine_gpu::store::layout::FIXED;
 
 use crate::backend::{Lane, Seated, Shell};
 use crate::model_logits::{CONTEXT, argmax, fixture, load, word};

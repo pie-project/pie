@@ -814,7 +814,7 @@ pub const ATTN_SET_BYTES: usize = WEIGHT_BYTES;
 /// kv laid in pages of `page` keys: [`ATTN_SET_BYTES`] of the shape's q rows
 /// and of k and v over the pages as laid, whole (bf16), and never fewer
 /// than 2. A few-key point's page is laid whole, so its sets are counted by
-/// it (as engine-cuda sizes them).
+/// it (as backend-cuda sizes them).
 #[must_use]
 pub fn attn_sets_at(shape: AttnShape, page: u32) -> usize {
     let q_bytes = shape.rows as usize * (shape.q_heads * shape.head_dim) as usize * 2;
@@ -1476,7 +1476,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-/// A device's clock read off a reference kernel (a backend's own: engine-gpu's
+/// A device's clock read off a reference kernel (a backend's own: backend-gpu's
 /// smallest shape on the matmul curve, CUDA's point's own body): the fastest
 /// of a few single fires and their spread, `(slowest - fastest) / fastest`.
 #[derive(Clone, Copy, Debug, PartialEq)]

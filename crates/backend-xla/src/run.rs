@@ -1,7 +1,7 @@
 //! A fire's walk: plan values resolved to handles, every node dispatched to
 //! a kernels-xla entry that emits into the fire's tracer.
 //!
-//! This is engine-wgpu's `Run` with the device-memory machinery taken out:
+//! This is backend-wgpu's `Run` with the device-memory machinery taken out:
 //! no expert seats, pumps or scratch rooms (every weight is resident and XLA
 //! plans its own temporaries), and no copy compaction (a traced slice is
 //! free).
@@ -123,7 +123,7 @@ pub struct FireBindings {
     pub positions: Tensor,
 
     /// Each row's index in its lane's cache (`kv_len - qo_len + i`): what
-    /// every attention bound reads, as engine-cuda counts it.
+    /// every attention bound reads, as backend-cuda counts it.
     pub cache_rows: Tensor,
 
     pub readout_rows: Tensor,

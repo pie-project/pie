@@ -10,10 +10,10 @@
 //! if it had not moved. A parent past the beams faults that lane, and only
 //! it; a record past the step's bounds faults every lane by name.
 
+use backend_gpu::guest::state::BeamLayout;
+use backend_gpu::kernels_slang::runtime::beam::{self as kb, Records};
+use backend_gpu::kernels_slang::{Segments, Tensor};
 use engine::beam::{Fire, State, fault, step};
-use engine_gpu::guest::state::BeamLayout;
-use engine_gpu::kernels_slang::runtime::beam::{self as kb, Records};
-use engine_gpu::kernels_slang::{Segments, Tensor};
 use poem_ir::Dtype;
 
 use crate::gpu::Gpu;
@@ -163,7 +163,7 @@ fn run(gpu: &mut Gpu, lanes: u32, folded: u32, seed: u64) {
         let slot = folded + t;
         let c = slot / PAGE - f0;
         let reserve = (lanes * (c + 2) + lanes * FRAMES + 1).min(cap);
-        let backed = engine_gpu::beam::backed(lanes, slot, folded, PAGE, FRAMES, reserve);
+        let backed = backend_gpu::beam::backed(lanes, slot, folded, PAGE, FRAMES, reserve);
         let trans: Vec<u32> = (0..backed).map(id_of).collect();
         // The step's record, each lane's table (its `c + 1` entries past
         // `f0` staged as sentinels) and write page, the copies, the planes.
@@ -410,7 +410,7 @@ fn a_bad_step_faults_by_name() {
         let slot = folded + t as u32;
         let c = slot / PAGE - folded / PAGE;
         let reserve = (lanes * (c + 2) + lanes * FRAMES + 1).min(cap);
-        let backed = engine_gpu::beam::backed(lanes, slot, folded, PAGE, FRAMES, reserve);
+        let backed = backend_gpu::beam::backed(lanes, slot, folded, PAGE, FRAMES, reserve);
         let mut store = vec![0u32; lay.words as usize];
         store[..kb::STEP_WORDS as usize]
             .copy_from_slice(&lay.step(0, lanes, cap, reserve, folded, slot, 0, backed));

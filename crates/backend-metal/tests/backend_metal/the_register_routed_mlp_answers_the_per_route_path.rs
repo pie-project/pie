@@ -7,10 +7,10 @@
 //! the shared expert, and both against f64.
 
 use crate::common::{bf16, noise};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::linear::{mlp, moe, qmm};
-use engine_metal::kernels_metal::{Bank, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::linear::{mlp, moe, qmm};
+use backend_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 const EXPERTS: u32 = 24;
@@ -203,7 +203,7 @@ fn the_register_routed_mlp_answers_the_per_route_path() {
     };
     let handles = Handles::new();
     let pipelines = Pipelines::new();
-    let tuning = engine_metal::chip::tuning("", false);
+    let tuning = backend_metal::chip::tuning("", false);
     // The routed banks as a checkpoint's experts land: an expert a row.
     let expert_rows = |bank: Bank, columns: u32| Bank {
         codes: Tensor::new(

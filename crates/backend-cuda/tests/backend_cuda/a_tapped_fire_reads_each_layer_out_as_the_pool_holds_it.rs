@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::common::fnv;
+use backend_cuda::{Lane, Seated, Shell};
 use checkpoint::contract::ModelContract;
-use engine_cuda::{Lane, Seated, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{ParamSource, Trace};
@@ -73,7 +73,7 @@ fn load(trace: &Trace, contract: &ModelContract, container: &Path) -> Shell {
 /// after the fire reads.
 #[test]
 fn a_tapped_fire_reads_each_layer_out_as_the_pool_holds_it() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -95,12 +95,12 @@ fn a_tapped_fire_reads_each_layer_out_as_the_pool_holds_it() {
     drop(source);
 
     let mut shell = load(&trace, &contract, &container);
-    let ring = engine_cuda::store::staging_ring_for(
+    let ring = backend_cuda::store::staging_ring_for(
         None,
         1,
         engine::runahead::Runahead::DEFAULT_FRAMES_IN_FLIGHT,
     )
-    .and_then(|bytes| bytes.map(engine_cuda::store::Ring::pin).transpose())
+    .and_then(|bytes| bytes.map(backend_cuda::store::Ring::pin).transpose())
     .expect("the staging ring pins");
     shell
         .seat_host_kv(None, 1, CONTEXT, 1, ring)

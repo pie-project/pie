@@ -1,6 +1,6 @@
 //! How a quantized weight plane is stored on the device: the stored forms
 //! the kernels read. The engine lands each checkpoint plane in its form
-//! (engine-xla's `pack`); a kernel sees the form in its operand's `dtype`.
+//! (backend-xla's `pack`); a kernel sees the form in its operand's `dtype`.
 //!
 //! # The storage contract
 //!

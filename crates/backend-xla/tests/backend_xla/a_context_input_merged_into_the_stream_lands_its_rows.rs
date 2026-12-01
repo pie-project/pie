@@ -1,4 +1,4 @@
-//! engine-cuda's twin gate on xla: a merged context input lands its rows before the walk.
+//! backend-cuda's twin gate on xla: a merged context input lands its rows before the walk.
 
 use crate::common_dit;
 

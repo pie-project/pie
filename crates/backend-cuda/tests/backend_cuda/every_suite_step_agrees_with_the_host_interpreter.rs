@@ -10,10 +10,10 @@
 //! `log`. A float built on them is held to a few ulps of its scale. The
 //! logits are fixed per seed, so a boundary either agrees or never does.
 
+use backend_cuda::device::{Buffer, Context};
+use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
+use backend_cuda::program::session::{Fired, Launched};
 use engine::{ChannelId, InstanceId, ProgramRegistration};
-use engine_cuda::device::{Buffer, Context};
-use engine_cuda::program::launch::INTRINSIC_STORAGE_F32;
-use engine_cuda::program::session::{Fired, Launched};
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
 use eta_compiler::plan::compile_bound;
@@ -483,7 +483,7 @@ fn registration(suite: &Suite) -> (BoundTrace, ProgramRegistration) {
     let bound: BoundTrace = crate::bound::logits(suite.traced.container().clone(), suite.vocab)
         .unwrap_or_else(|e| panic!("{}: binds: {e:?}", suite.name));
     let stages = compile_bound(&bound);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let registration = ProgramRegistration {
         program_hash: bound.hash,
         emitted_kernels: emit_program(backend, &stages, &bound),
@@ -1056,7 +1056,7 @@ fn bf16_suites() -> Vec<Suite> {
 /// computes without `exp` or `log` is the interpreter's bit for bit.
 #[test]
 fn every_bf16_suite_step_agrees_with_the_host_interpreter() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -1079,7 +1079,7 @@ fn every_bf16_suite_step_agrees_with_the_host_interpreter() {
 
 #[test]
 fn every_suite_step_agrees_with_the_host_interpreter() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -1111,7 +1111,7 @@ fn every_suite_step_agrees_with_the_host_interpreter() {
 /// beam step registers once they have.
 #[test]
 fn a_cold_registration_compiles_while_a_lane_fires() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -1163,7 +1163,7 @@ fn a_cold_registration_compiles_while_a_lane_fires() {
     let mut buffer = Buffer::zeroed(values.len() * 4).expect("a logits plane");
     let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
     buffer.write(0, &bytes).expect("the plane uploads");
-    let fire = |plane: &mut engine_cuda::ProgramPlane| {
+    let fire = |plane: &mut backend_cuda::ProgramPlane| {
         plane
             .bind_output(
                 lane,

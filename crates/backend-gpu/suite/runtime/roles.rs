@@ -212,9 +212,9 @@ fn an_instance_in_pool_slots_fires_through_moves() {
     ] = [1, 2, 3, 4, 5, 6, 7, 8].map(|k| top - k);
     let mut slots = Slots::of(&chunks, tables, cells);
     let instance_shape = slots.instance.expect("an Instance shape");
-    let channel_shape = slots
-        .channel
-        .expect("every backend keeps a channel's cells on the device (`engine_gpu::guest::defer`)");
+    let channel_shape = slots.channel.expect(
+        "every backend keeps a channel's cells on the device (`backend_gpu::guest::defer`)",
+    );
     let program = engine::Programs::register(
         &mut engine,
         &registration_of(&output_decls(&caps), program(), 0x5107),
@@ -318,7 +318,7 @@ fn an_instance_in_pool_slots_fires_through_moves() {
 
     // Park and unpark: each slot copied to the host tier, its device place
     // blanked, copied back into fresh refs, and rebound there.
-    let device = <backend::Api as engine_gpu::api::Host>::domain(bound.engine.boot());
+    let device = <backend::Api as backend_gpu::api::Host>::domain(bound.engine.boot());
     let held: [(ShapeId, u32, &Vec<u32>, u32, u32); 2] = [
         (
             instance_shape.id,

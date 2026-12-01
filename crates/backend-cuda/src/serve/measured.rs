@@ -96,7 +96,7 @@ pub(crate) fn read_judged(path: &Path, total: u64, ceiling: u64, room: u64) -> O
                 Err(e) => format!("not removed: {e}"),
             };
             tracing::warn!(
-                "engine-cuda: the bodies' record {} is implausible and discarded ({removed}): \
+                "backend-cuda: the bodies' record {} is implausible and discarded ({removed}): \
                  {why}; this load measures them again",
                 path.display(),
             );
@@ -104,7 +104,7 @@ pub(crate) fn read_judged(path: &Path, total: u64, ceiling: u64, room: u64) -> O
         }
         Verdict::Ignore(why) => {
             tracing::warn!(
-                "engine-cuda: the bodies' record {} is not held by this load: {why}; this load \
+                "backend-cuda: the bodies' record {} is not held by this load: {why}; this load \
                  measures them, the record is kept",
                 path.display(),
             );
@@ -316,7 +316,7 @@ pub(crate) fn conclude(
         Err(why) => return Err(why),
     }
     Ok(Some(format!(
-        "engine-cuda: the bodies' record under-held: {armed} of {wanted} compositions armed; \
+        "backend-cuda: the bodies' record under-held: {armed} of {wanted} compositions armed; \
          the record is dropped and the next load measures them again"
     )))
 }

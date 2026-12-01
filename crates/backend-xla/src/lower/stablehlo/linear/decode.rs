@@ -1,7 +1,7 @@
 //! A split-plane bank decoded to a dense bf16 plane, for the ops that read a
 //! weight as a plain array rather than contracting it (MLA's absorbed
 //! `kv_b`). Reference: kernels-cuda `linear::quant::decoded_plane` with
-//! `OffsetKind::Post` into bf16, which engine-cuda's `dense_or_decoded`
+//! `OffsetKind::Post` into bf16, which backend-cuda's `dense_or_decoded`
 //! stages for `attention.mla_absorb_q/out`: `w = s · c + b` (affine) or
 //! `w = e2m1(c) · 2^(e − 127)` (mxfp4), each weight rounded once to bf16.
 

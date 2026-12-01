@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::device::Buffer;
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
 /// The pool: buffers of `bytes` each, those free now.
 #[derive(Debug)]

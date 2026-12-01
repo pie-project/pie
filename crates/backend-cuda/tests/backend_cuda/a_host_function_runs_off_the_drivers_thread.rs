@@ -8,11 +8,11 @@ use std::sync::mpsc;
 /// PP fire's settle died reading null+8 inside it).
 #[test]
 fn a_host_function_runs_off_the_drivers_thread() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
-    let device = engine_cuda::device::ctx::Context::bind(0, None).expect("the device binds");
+    let device = backend_cuda::device::ctx::Context::bind(0, None).expect("the device binds");
     let (tx, rx) = mpsc::channel();
     for round in 0..64u32 {
         let tx = tx.clone();

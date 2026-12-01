@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 
 const SHELLS: [&str; 5] = [
-    "../engine-cuda/src",
-    "../engine-gpu/src",
-    "../engine-metal/src",
-    "../engine-vulkan/src",
-    "../engine-wgpu/src",
+    "../backend-cuda/src",
+    "../backend-gpu/src",
+    "../backend-metal/src",
+    "../backend-vulkan/src",
+    "../backend-wgpu/src",
 ];
 
 const FORBIDDEN: &str = "env::var";

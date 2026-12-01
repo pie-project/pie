@@ -638,7 +638,13 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
                         value: 1.0 / factor,
                         y: k,
                     }));
-                    if matches!(ty, Ty::Tensor { dtype: poem_ir::Dtype::F32, .. }) {
+                    if matches!(
+                        ty,
+                        Ty::Tensor {
+                            dtype: poem_ir::Dtype::F32,
+                            ..
+                        }
+                    ) {
                         return Ok((
                             Operation::Elemwise(Elemwise::Binary {
                                 x: raw,
@@ -875,7 +881,9 @@ impl At {
                 let parts = i128::from(blocks[0].parts.max(1));
                 for (item, &w) in items.iter_mut().zip(&widths) {
                     if w % parts != 0 {
-                        return Err(format!("`{op}`.widths element {w} does not split {parts} ways"));
+                        return Err(format!(
+                            "`{op}`.widths element {w} does not split {parts} ways"
+                        ));
                     }
                     *item = Tree::Int(w / parts);
                 }
@@ -891,7 +899,9 @@ impl At {
         }
         for (item, &w) in items.iter_mut().zip(&widths) {
             if w % world != 0 {
-                return Err(format!("`{op}`.widths element {w} does not split {world} ways"));
+                return Err(format!(
+                    "`{op}`.widths element {w} does not split {world} ways"
+                ));
             }
             *item = Tree::Int(w / world);
         }

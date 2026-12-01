@@ -15,14 +15,14 @@
 //! We run it at head_dim 256 AND 128 — the two blocks the packed codec ships.
 
 use crate::common::f32_to_bf16_bits;
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::run::CachePool;
+use backend_metal::store::kv::{Facts, Paging, SpaceFacts};
+use backend_metal::store::layout::{LIST, Layout};
+use backend_metal::store::{Pools, Rows, Seats, TableSeat};
 use engine::transfer::KvRun;
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::Tensor;
-use engine_metal::run::CachePool;
-use engine_metal::store::kv::{Facts, Paging, SpaceFacts};
-use engine_metal::store::layout::{LIST, Layout};
-use engine_metal::store::{Pools, Rows, Seats, TableSeat};
 use poem_compiler::chunk::{ChunkProfile, ChunkRecipe, RowId, SlotLayout, TokenRun};
 use poem_ir::{CacheRow, Dtype, Platform, Trace};
 
@@ -238,7 +238,7 @@ fn migrate_case(rig: &mut Rig, head_dim: usize) {
     let layout = Layout::new(
         4 * slot,
         2,
-        engine_metal::store::pool::segment_chunks(4 * slot),
+        backend_metal::store::pool::segment_chunks(4 * slot),
         PAGE_SIZE,
         [slot, 0],
         1,
@@ -273,7 +273,7 @@ fn migrate_case(rig: &mut Rig, head_dim: usize) {
     {
         let frame = rig.device.frame().expect("a frame");
         let sink = Sink::new(&rig.device, &frame, &rig.pipelines, &rig.handles);
-        engine_metal::kernels_metal::attn::kv_append(&sink, kt, vt, &pool_planes, wpt, wot)
+        backend_metal::kernels_metal::attn::kv_append(&sink, kt, vt, &pool_planes, wpt, wot)
             .expect("kv_append launch");
         frame.commit().expect("commit append");
     }

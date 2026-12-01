@@ -15,7 +15,7 @@ const fn voxels() -> u32 {
 
 #[test]
 fn the_cell_the_channel_holds_is_the_clip_the_convolution_reads() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

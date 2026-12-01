@@ -33,9 +33,9 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use engine_metal::store::kv::Paging;
-use engine_metal::store::pool_demand;
-use engine_metal::{Boot, Lane, Shell};
+use backend_metal::store::kv::Paging;
+use backend_metal::store::pool_demand;
+use backend_metal::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_compiler::catalog::{import_of, trace_of};
@@ -250,10 +250,10 @@ fn load(dir: &Path, deployment: Deployment, head_dim: u32) -> Shell {
         context: 128,
         slots: 4,
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_metal::ResidencyPlan::default(),
+        residency: backend_metal::ResidencyPlan::default(),
         allowance: engine::Allowance::WHOLE,
         profiles: None,
-        top: engine_metal::Top::EveryRung,
+        top: backend_metal::Top::EveryRung,
         measure: engine::rates::Measuring::Time,
     })
     .and_then(|mut shell| shell.raise_whole().map(|()| shell))
@@ -373,7 +373,7 @@ fn kv_cache_bytes(deployment: Deployment, head_dim: u32, paging: Paging) -> u64 
 #[test]
 fn the_rotated_packed_kv_serves() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: this machine publishes no Metal device");
         return;
     }

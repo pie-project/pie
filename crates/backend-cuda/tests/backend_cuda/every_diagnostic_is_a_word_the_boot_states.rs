@@ -1,5 +1,5 @@
-use engine_cuda::serve::diag::SyncGuard;
-use engine_cuda::{Diagnostics, Knobs};
+use backend_cuda::serve::diag::SyncGuard;
+use backend_cuda::{Diagnostics, Knobs};
 
 /// Whether a boot's diagnostics turned a word on.
 type Reads = fn(&Diagnostics) -> bool;

@@ -752,7 +752,7 @@ impl Engine for Cuda {
         let memory = crate::device::card::whose_memory(bound).map_err(fault)?;
         let host_tier = memory
             .host_tier(residency.host_kv_budget)
-            .map_err(|why| Error::Load(format!("engine-cuda: {why}")))?;
+            .map_err(|why| Error::Load(format!("backend-cuda: {why}")))?;
         // The host tier's staging ring is page-locked here, before anything
         // measures the device, so what it holds is counted gone before the
         // device's free bytes are read. A ring that cannot be pinned refuses

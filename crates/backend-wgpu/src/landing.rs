@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use crate::device::{Buffer, OnDone};
-use engine_gpu::error::Fault;
-use engine_gpu::serve::ReadSpan;
-use engine_gpu::settle::{Airborne, Done, merged};
+use backend_gpu::error::Fault;
+use backend_gpu::serve::ReadSpan;
+use backend_gpu::settle::{Airborne, Done, merged};
 
 #[cfg(feature = "wgpu")]
 pub type Guests = crate::program::Guests;
@@ -21,7 +21,7 @@ pub(crate) struct Seat {
     pub pixels: Option<Pixels>,
     pub guests: Option<Guests>,
     /// Where the fire's beam fault words lie in the readback, past its rows.
-    pub beam_tail: Option<engine_gpu::serve::BeamTail>,
+    pub beam_tail: Option<backend_gpu::serve::BeamTail>,
     /// The fed lanes' token rows to read with the fire's rows: the buffer
     /// they were copied to, their bytes, and where the fed check reads them.
     pub fed: Option<(Buffer, u64, crate::serve::FedWords)>,
@@ -50,7 +50,7 @@ type Rows = Vec<Vec<f32>>;
 /// laid any (`tail`), in one read.
 fn read_seat(
     layout: Vec<ReadSpan>,
-    tail: Option<engine_gpu::serve::BeamTail>,
+    tail: Option<backend_gpu::serve::BeamTail>,
     seat: &Buffer,
     on_read: impl FnOnce(Result<(Rows, Vec<u32>), Fault>) + Send + 'static,
 ) {
@@ -75,7 +75,7 @@ fn read_seat(
                     .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
                     .collect()
             });
-            (engine_gpu::serve::rows_from(&raw, &layout), words)
+            (backend_gpu::serve::rows_from(&raw, &layout), words)
         }));
     });
 }
@@ -91,7 +91,7 @@ struct Landing {
     mailbox: Mailbox,
     counts: Airborne,
     done: Option<Done>,
-    fed: Option<engine_gpu::settle::FedCheck>,
+    fed: Option<backend_gpu::settle::FedCheck>,
 }
 
 impl Landing {
@@ -333,7 +333,7 @@ pub(crate) fn on_done(
     mailbox: Mailbox,
     counts: Airborne,
     done: Option<Done>,
-    fed: Option<engine_gpu::settle::FedCheck>,
+    fed: Option<backend_gpu::settle::FedCheck>,
     worker: Worker,
 ) -> OnDone {
     let Seat {
@@ -350,7 +350,7 @@ pub(crate) fn on_done(
     let read_layout = layout.clone();
     let supplies = fed
         .clone()
-        .filter(engine_gpu::settle::FedCheck::reads_beams);
+        .filter(backend_gpu::settle::FedCheck::reads_beams);
     let verdict = mirror.clone();
     let land = move |read: Result<Rows, String>| {
         worker.land(Landing {
@@ -400,8 +400,8 @@ pub(crate) fn on_done(
 
 #[cfg(all(test, feature = "wgpu"))]
 mod tests {
+    use backend_gpu::program::Refusal;
     use engine::InstanceId;
-    use engine_gpu::program::Refusal;
 
     use super::Worker;
     use crate::program::{Faulted, Job};

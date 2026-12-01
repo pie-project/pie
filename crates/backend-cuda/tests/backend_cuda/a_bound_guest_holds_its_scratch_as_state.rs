@@ -5,10 +5,10 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
+use backend_cuda::serve::{Attached, StepView};
+use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::ProgramRegistration;
 use engine::frame::Shell as FrameShell;
-use engine_cuda::serve::{Attached, StepView};
-use engine_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
@@ -66,9 +66,9 @@ impl ForwardHybrid for Micro {
 fn shell(trace: poem::Trace, path: &Path) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             pin: Some((Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(
             trace,
@@ -120,7 +120,7 @@ fn register(shell: &mut Shell) -> engine::ProgramId {
     let bound = crate::bound::logits(epilogue(), VOCAB).expect("the epilogue binds");
     let stages = compile_bound(&bound);
     let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     shell
         .register_program(&ProgramRegistration {
             program_hash: 0x9e57,
@@ -178,7 +178,7 @@ fn fire(
 /// slots bound again lay nothing.
 #[test]
 fn a_pair_taken_again_at_the_same_refs_is_laid_again() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -227,7 +227,7 @@ fn a_pair_taken_again_at_the_same_refs_is_laid_again() {
                 PortMask::NONE,
                 &[None],
                 &[engine::ChannelId(1)],
-                engine_cuda::program::Slots {
+                backend_cuda::program::Slots {
                     instance: slots.0,
                     rings: slots.1,
                     scratch,
@@ -289,7 +289,7 @@ fn a_pair_taken_again_at_the_same_refs_is_laid_again() {
         .guest_span(engine::chunk::SlotRole::Instance, &refs, state.per_pair)
         .expect("the pair's run is a guest item's span");
     let foreign = vec![0xA5u8; usize::try_from(state.per_pair).expect("bytes")];
-    engine_cuda::device::alloc::stage_raw(shell.stream(), at, &foreign)
+    backend_cuda::device::alloc::stage_raw(shell.stream(), at, &foreign)
         .expect("another owner writes the slots");
     let retaken = bind(&mut shell, &mut guest, &pair, 2);
     assert_eq!(
@@ -316,7 +316,7 @@ fn a_pair_taken_again_at_the_same_refs_is_laid_again() {
 /// taking; an unpark's fresh room reads zero though garbage lay there.
 #[test]
 fn a_guests_state_reads_zero_when_its_slots_change_owner() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -354,7 +354,7 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
     };
     let foreign = |shell: &Shell, place: &engine::ScratchPlace, bytes: u64| {
         let bytes = vec![0xA5u8; usize::try_from(bytes).expect("bytes")];
-        engine_cuda::device::alloc::stage_raw(
+        backend_cuda::device::alloc::stage_raw(
             shell.stream(),
             span_of(shell, place, bytes.len() as u64),
             &bytes,
@@ -364,7 +364,7 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
     let zero = |shell: &mut Shell, place: &engine::ScratchPlace, bytes: u64| {
         shell.drain().expect("the device drains");
         let mut out = vec![0x5Au8; usize::try_from(bytes).expect("bytes")];
-        engine_cuda::device::alloc::copy_d2h(span_of(shell, place, bytes), &mut out)
+        backend_cuda::device::alloc::copy_d2h(span_of(shell, place, bytes), &mut out)
             .expect("the room reads");
         out.iter().all(|&byte| byte == 0)
     };
@@ -386,7 +386,7 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
                 PortMask::NONE,
                 &[None],
                 &[engine::ChannelId(1)],
-                engine_cuda::program::Slots {
+                backend_cuda::program::Slots {
                     instance: slots.0.clone(),
                     rings: slots.1.clone(),
                     scratch: scratch.clone(),
@@ -436,7 +436,7 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
     shell
         .rebind_program(
             b,
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: b_slots.0,
                 rings: b_slots.1,
                 scratch: fresh.clone(),
@@ -466,7 +466,7 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
 /// refused by name on A's stale claim.
 #[test]
 fn a_parked_instance_s_shed_room_is_another_s_and_its_unpark_claims_again() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -510,7 +510,7 @@ fn a_parked_instance_s_shed_room_is_another_s_and_its_unpark_claims_again() {
             PortMask::NONE,
             &[None],
             &[engine::ChannelId(1)],
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: slots.0.clone(),
                 rings: slots.1.clone(),
                 scratch: scratch.clone(),
@@ -545,7 +545,7 @@ fn a_parked_instance_s_shed_room_is_another_s_and_its_unpark_claims_again() {
     shell
         .rebind_program(
             a,
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: a_slots.0,
                 rings: a_slots.1,
                 scratch: fresh,
@@ -574,7 +574,7 @@ fn a_parked_instance_s_shed_room_is_another_s_and_its_unpark_claims_again() {
 /// refused on a stale claim.
 #[test]
 fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -622,7 +622,7 @@ fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
             PortMask::NONE,
             &[None],
             &[engine::ChannelId(1)],
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance,
                 rings,
                 scratch: scratch.clone(),
@@ -717,7 +717,7 @@ fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
     shell
         .rebind_program(
             a,
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: a_slots.0,
                 rings: a_slots.1,
                 scratch: fresh,
@@ -746,7 +746,7 @@ fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
 /// now, and the fires would read them.
 #[test]
 fn a_pair_whose_members_are_all_parked_is_laid_again_where_a_move_left_it() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -792,7 +792,7 @@ fn a_pair_whose_members_are_all_parked_is_laid_again_where_a_move_left_it() {
             PortMask::NONE,
             &[None],
             &[engine::ChannelId(1)],
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: slots.0,
                 rings: slots.1,
                 scratch: scratch.clone(),
@@ -871,7 +871,7 @@ fn a_pair_whose_members_are_all_parked_is_laid_again_where_a_move_left_it() {
     shell
         .rebind_program(
             a,
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: a_slots.0,
                 rings: a_slots.1,
                 scratch: a_scratch,
@@ -909,7 +909,7 @@ fn a_pair_whose_members_are_all_parked_is_laid_again_where_a_move_left_it() {
 /// where they went.
 #[test]
 fn an_evacuation_refused_late_moves_nothing() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -951,7 +951,7 @@ fn an_evacuation_refused_late_moves_nothing() {
     let read = |shell: &mut Shell| {
         shell.drain().expect("the device drains");
         let mut out = vec![0u8; usize::try_from(bytes).expect("bytes")];
-        engine_cuda::device::alloc::copy_d2h(span(shell), &mut out).expect("the scratch reads");
+        backend_cuda::device::alloc::copy_d2h(span(shell), &mut out).expect("the scratch reads");
         out
     };
 
@@ -968,7 +968,7 @@ fn an_evacuation_refused_late_moves_nothing() {
             PortMask::NONE,
             &[None],
             &[engine::ChannelId(1)],
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance,
                 rings,
                 scratch: scratch.clone(),
@@ -987,7 +987,7 @@ fn an_evacuation_refused_late_moves_nothing() {
     shell.drain().expect("the device drains");
     // A's state, marked: what an evacuation copies, or leaves.
     let marked: Vec<u8> = (0..bytes).map(|at| (at % 251) as u8 ^ 0x3C).collect();
-    engine_cuda::device::alloc::stage_raw(shell.stream(), span(&shell), &marked)
+    backend_cuda::device::alloc::stage_raw(shell.stream(), span(&shell), &marked)
         .expect("A's state is marked");
 
     let per_chunk = facts

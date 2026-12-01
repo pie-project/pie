@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::common::fnv;
-use engine_cuda::{Lane, Shell};
+use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{ExecCapability, ParamSource, Trace, plan_consensus_digest};
@@ -124,7 +124,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 #[test]
 fn a_star_piepack_loads_without_rebuilding_rust() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -215,13 +215,13 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
         let contract = poem::import::own_contract(&source, &base_trace.params, 1, Platform::Cuda)
             .expect("contract");
         drop(source);
-        let mut knobs = engine_cuda::Knobs {
-            chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
+        let mut knobs = backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
             profiles: Some(dir.clone()),
             ..Default::default()
         };
         knobs.diagnostics.fuse_chains = fuse_chains;
-        let mut shell = Shell::load(engine_cuda::Boot {
+        let mut shell = Shell::load(backend_cuda::Boot {
             knobs,
             ..crate::common::boot(
                 base_trace.clone(),

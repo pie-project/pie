@@ -11,7 +11,7 @@
 //! write pages with the pages its list names, bounds-checked against the
 //! group's pool and frozen slots; the copies it leaves in its state run
 //! next. A lane out of bounds keeps the staged words (its own set's pages)
-//! and is faulted by name at settle. The Metal port of engine-cuda's
+//! and is faulted by name at settle. The Metal port of backend-cuda's
 //! `serve::pages`.
 
 use crate::error::{Fault, Result};

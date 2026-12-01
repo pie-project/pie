@@ -5,7 +5,7 @@ use poem_ir::Platform;
 
 const PLATFORM: Platform = Platform::Cuda;
 
-const SHELL: &str = "engine-cuda";
+const SHELL: &str = "backend-cuda";
 
 struct Refusal {
     op: &'static str,

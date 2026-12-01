@@ -479,9 +479,9 @@ impl Run<'_> {
                 }
             }
             // A conv with each row's own taps: no lowering here reads them.
-            Ssm::CausalConv1d {
-                coeff: Some(_), ..
-            } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Ssm::CausalConv1d { coeff: Some(_), .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
             Ssm::CausalConv1d {
                 x,
                 weight,

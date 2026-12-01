@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 
 use crate::api::DeviceBoot;
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
 use super::alloc::{Buffer, Memory, Raw, Slab};
 
@@ -193,7 +193,7 @@ pub(crate) struct Core {
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) limits: vk::PhysicalDeviceLimits,
     pub(crate) transfer: Mutex<Transfer>,
-    pub(crate) books: engine_gpu::Books,
+    pub(crate) books: backend_gpu::Books,
     pub(crate) name: String,
     pub(crate) subgroup_size: u32,
     /// The narrowest subgroup a pipeline runs at.
@@ -285,7 +285,7 @@ impl Core {
     /// shares the host's memory, no more than the ceiling read at bind less
     /// every reservation.
     pub(crate) fn free(&self) -> u64 {
-        let reserved = engine_gpu::books::process_reserved();
+        let reserved = backend_gpu::books::process_reserved();
         let free = match self.budget() {
             Some((budget, usage)) => budget.saturating_sub(usage),
             None => self.device_local.saturating_sub(reserved),
@@ -300,7 +300,7 @@ impl Core {
         driver_share(
             self.budget().map(|(_, usage)| usage),
             self.cpu,
-            engine_gpu::books::process_reserved(),
+            backend_gpu::books::process_reserved(),
         )
     }
 
@@ -363,7 +363,7 @@ impl Core {
                 self,
                 STAGING_BYTES,
                 Memory::Staging,
-                engine_gpu::books::owners::STAGING,
+                backend_gpu::books::owners::STAGING,
             )?);
         }
         Ok(transfer.staging.as_ref().expect("just made"))
@@ -1013,7 +1013,7 @@ pub(crate) fn buffer_ceiling(storage_range: u32, allocation: u64, buffer: Option
 /// The most a load may hold in all where the device shares the host's
 /// memory and no memory budget says what it has: what the host's memory
 /// has available less what lmkd keeps free past it and the floor
-/// ([`engine_gpu::host_memory`]), plus what this process already holds,
+/// ([`backend_gpu::host_memory`]), plus what this process already holds,
 /// which that reading counts as taken. Every Android device shares it; off
 /// Android, an integrated or CPU device, or one whose largest device-local
 /// heap the host maps, without `VK_EXT_memory_budget`. A discrete card
@@ -1058,14 +1058,14 @@ fn host_ceiling(name: &str, shares_host: bool, memory_budget: bool) -> Result<Op
     if !cfg!(target_os = "android") && (memory_budget || !shares_host) {
         return Ok(None);
     }
-    let room = engine_gpu::host_memory::room()?;
-    let held = engine_gpu::books::process_reserved();
+    let room = backend_gpu::host_memory::room()?;
+    let held = backend_gpu::books::process_reserved();
     tracing::info!(
         device = name,
         available = room.available,
         defended = room.defended,
         cgroup = ?room.cgroup,
-        floor = engine_gpu::host_memory::SAFETY_FLOOR_BYTES,
+        floor = backend_gpu::host_memory::SAFETY_FLOOR_BYTES,
         room = room.room,
         held,
         "read at bind: the device shares the host's memory, so the load takes what it has \
@@ -1248,7 +1248,7 @@ impl Context {
                 .unwrap_or(false)
         };
 
-        let cores = engine_gpu::kernels_slang::cores::shader_cores(&device_exts, &mut |p2| {
+        let cores = backend_gpu::kernels_slang::cores::shader_cores(&device_exts, &mut |p2| {
             // SAFETY: `shader_cores` chains only structs of extensions it found
             // in `device_exts`, live for the call; `physical` is `instance`'s.
             unsafe { instance.get_physical_device_properties2(physical, p2) };
@@ -1480,7 +1480,7 @@ impl Context {
             memory,
             limits: props.limits,
             transfer: Mutex::new(transfer),
-            books: engine_gpu::Books::new(),
+            books: backend_gpu::Books::new(),
             name: name.clone(),
             subgroup_size: pinned.unwrap_or(subgroup.subgroup_size.max(1)),
             subgroup_min,
@@ -1509,7 +1509,7 @@ impl Context {
             &core,
             DUMMY_BYTES,
             Memory::Device,
-            engine_gpu::books::owners::DUMMY,
+            backend_gpu::books::owners::DUMMY,
         )?;
         let pipeline_cache = Arc::new(PipelineCache::open(&core, boot.pipeline_cache.clone())?);
         let (file, entry) = COPIER;
@@ -1518,9 +1518,10 @@ impl Context {
             entrypoint: entry,
             why: why.to_string(),
         };
-        let key = engine_gpu::kernels_slang::key(entry, engine_gpu::kernels_slang::Tier::Baseline)
-            .ok_or_else(|| unbuilt("kernels-slang names no such instantiation"))?;
-        let code = engine_gpu::kernels_slang::spirv(key)
+        let key =
+            backend_gpu::kernels_slang::key(entry, backend_gpu::kernels_slang::Tier::Baseline)
+                .ok_or_else(|| unbuilt("kernels-slang names no such instantiation"))?;
+        let code = backend_gpu::kernels_slang::spirv(key)
             .ok_or_else(|| unbuilt("kernels-slang holds no SPIR-V module by that key"))?;
         let copier = Arc::new(super::pipelines::build(
             &core,
@@ -1597,7 +1598,7 @@ impl Context {
     #[must_use]
     pub fn host_room(&self) -> Option<engine::HostRoom> {
         self.core.ceiling?;
-        Some(engine_gpu::host_memory::room_reader())
+        Some(backend_gpu::host_memory::room_reader())
     }
 
     #[must_use]
@@ -1636,7 +1637,7 @@ impl Context {
         limits
             .min_storage_buffer_offset_alignment
             .max(limits.min_uniform_buffer_offset_alignment)
-            .max(engine_gpu::guest::held::TABLE_ALIGN)
+            .max(backend_gpu::guest::held::TABLE_ALIGN)
     }
 
     #[must_use]
@@ -1690,7 +1691,7 @@ impl Context {
     }
 
     /// The device as a measurement stored in the user's profile is keyed
-    /// by (`engine_gpu::stored`): its vendor and device ids and its
+    /// by (`backend_gpu::stored`): its vendor and device ids and its
     /// driver's version. Another driver measures again.
     #[must_use]
     pub fn measured_on(&self) -> String {
@@ -1783,7 +1784,7 @@ impl Context {
 
     /// The device's books: every reservation under its owner.
     #[must_use]
-    pub fn books(&self) -> &engine_gpu::Books {
+    pub fn books(&self) -> &backend_gpu::Books {
         &self.core.books
     }
 
@@ -1956,7 +1957,7 @@ impl Context {
     /// walk's) lands on, `on_done` run by the watcher as for any other,
     /// with no command buffer, no submit and no wait on the device. It
     /// takes what the next frame would of the settings laid for it.
-    pub fn landed(&self, on_done: Option<engine_gpu::backend::OnDone>) -> Result<Pending> {
+    pub fn landed(&self, on_done: Option<backend_gpu::backend::OnDone>) -> Result<Pending> {
         self.arm_next.lock().expect("arm lock poisoned").take();
         self.room_next.lock().expect("room lock poisoned").take();
         self.fixed_next.lock().expect("fixed lock poisoned").take();
@@ -3651,7 +3652,7 @@ impl Frame {
         unsafe { core.device.queue_wait_idle(*queue) }.map_err(|e| core.fault("vkQueueWaitIdle", e))
     }
 
-    /// [`engine_gpu::backend::Frame::submit_segment`]: what the frame holds
+    /// [`backend_gpu::backend::Frame::submit_segment`]: what the frame holds
     /// ended as a segment of its own, recording on in a new buffer from the
     /// same (this thread's) pool that begins with a barrier on every command
     /// before it, as every frame begins. The segments are submitted with the
@@ -3956,7 +3957,10 @@ impl Frame {
     /// Submits; `on_done` runs once it lands. A spanned frame's closing
     /// timestamp is written first, so [`Pending::span_ns`] reads its device
     /// time once it landed.
-    pub fn commit_async(mut self, on_done: Option<engine_gpu::backend::OnDone>) -> Result<Pending> {
+    pub fn commit_async(
+        mut self,
+        on_done: Option<backend_gpu::backend::OnDone>,
+    ) -> Result<Pending> {
         self.stamp_end();
         let at = crate::encode::profiling().then(std::time::Instant::now);
         self.submit()?;
@@ -4298,7 +4302,8 @@ impl Kept {
         *core.last.lock().expect("last lock poisoned") = Last::Replay(Arc::downgrade(&submission));
         Ok(Pending::watched(
             submission,
-            on_done.map(|f| -> engine_gpu::backend::OnDone { Box::new(move |refused| f(refused)) }),
+            on_done
+                .map(|f| -> backend_gpu::backend::OnDone { Box::new(move |refused| f(refused)) }),
         ))
     }
 }
@@ -4381,7 +4386,7 @@ impl Drop for Submission {
 /// then releases every [`Pending::wait`] through `landing`.
 struct Watch {
     submission: Arc<Submission>,
-    on_done: engine_gpu::backend::OnDone,
+    on_done: backend_gpu::backend::OnDone,
     landing: Arc<Landing>,
 }
 
@@ -4449,7 +4454,7 @@ impl Pending {
     /// [`Pending::wait`], so the fence has the one waiter.
     fn watched(
         submission: Arc<Submission>,
-        on_done: Option<engine_gpu::backend::OnDone>,
+        on_done: Option<backend_gpu::backend::OnDone>,
     ) -> Pending {
         let Some(on_done) = on_done else {
             return Pending {

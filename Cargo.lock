@@ -287,6 +287,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "backend-cerebras"
+version = "0.6.0"
+dependencies = [
+ "blake3",
+ "checkpoint",
+ "comm",
+ "engine",
+ "engine-cpu",
+ "eta-compiler",
+ "eta-exec",
+ "libc",
+ "libloading 0.9.0",
+ "pie-dtype",
+ "pie-eta-dsl",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "poem-loop",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "toml",
+ "tracing",
+ "ztensor",
+]
+
+[[package]]
 name = "backend-cpu"
 version = "0.6.0"
 dependencies = [
@@ -305,6 +336,194 @@ dependencies = [
  "tracing",
  "transport",
  "ztensor",
+]
+
+[[package]]
+name = "backend-cuda"
+version = "0.6.0"
+dependencies = [
+ "backend-cuda",
+ "blake3",
+ "checkpoint",
+ "comm",
+ "cudarc",
+ "engine",
+ "engine-cpu",
+ "eta-compiler",
+ "eta-exec",
+ "inferlet",
+ "libc",
+ "libloading 0.9.0",
+ "memmap2",
+ "miniz_oxide 0.9.1",
+ "pie-dtype",
+ "pie-eta-dsl",
+ "pie-eta-ir",
+ "pie-kernel-abi",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "poem-loop",
+ "shard",
+ "state",
+ "tempfile",
+ "toml",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zstd 0.14.3",
+ "ztensor",
+ "ztensor-compat",
+]
+
+[[package]]
+name = "backend-gpu"
+version = "0.6.0"
+dependencies = [
+ "ash",
+ "checkpoint",
+ "comm",
+ "engine",
+ "eta-compiler",
+ "eta-exec",
+ "libc",
+ "memmap2",
+ "pie-dtype",
+ "pie-eta-dsl",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "poem-loop",
+ "tracing",
+ "web-std",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "backend-metal"
+version = "0.6.0"
+dependencies = [
+ "backend-metal",
+ "block2",
+ "cc",
+ "checkpoint",
+ "comm",
+ "engine",
+ "engine-cpu",
+ "eta-compiler",
+ "eta-exec",
+ "libc",
+ "media",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "pie-dtype",
+ "pie-eta-dsl",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "poem-loop",
+ "serde_json",
+ "toml",
+ "tracing",
+ "ztensor",
+ "ztensor-compat",
+]
+
+[[package]]
+name = "backend-vulkan"
+version = "0.6.0"
+dependencies = [
+ "ash",
+ "backend-gpu",
+ "backend-vulkan",
+ "checkpoint",
+ "comm",
+ "engine",
+ "engine-cpu",
+ "eta-compiler",
+ "eta-exec",
+ "libc",
+ "memmap2",
+ "naga",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "shard",
+ "toml",
+ "tracing",
+ "ztensor",
+ "ztensor-compat",
+]
+
+[[package]]
+name = "backend-wgpu"
+version = "0.6.0"
+dependencies = [
+ "ash",
+ "backend-gpu",
+ "backend-wgpu",
+ "checkpoint",
+ "engine",
+ "engine-cpu",
+ "eta-compiler",
+ "eta-exec",
+ "naga",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "shard",
+ "toml",
+ "tracing",
+ "web-std",
+ "wgpu",
+ "windows",
+ "ztensor",
+ "ztensor-compat",
+]
+
+[[package]]
+name = "backend-xla"
+version = "0.6.0"
+dependencies = [
+ "blake3",
+ "checkpoint",
+ "comm",
+ "engine",
+ "eta-compiler",
+ "eta-exec",
+ "libc",
+ "libloading 0.9.0",
+ "pie-dtype",
+ "pie-eta-dsl",
+ "pie-eta-ir",
+ "pie-poem",
+ "pie-poem-compiler",
+ "pie-poem-exec",
+ "pie-poem-ir",
+ "pie-profile",
+ "poem-loop",
+ "prost",
+ "serde",
+ "serde_json",
+ "toml",
+ "tracing",
+ "zstd 0.14.3",
+ "ztensor",
+ "ztensor-compat",
 ]
 
 [[package]]
@@ -1791,37 +2010,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "engine-cerebras"
-version = "0.6.0"
-dependencies = [
- "blake3",
- "checkpoint",
- "comm",
- "engine",
- "engine-cpu",
- "eta-compiler",
- "eta-exec",
- "libc",
- "libloading 0.9.0",
- "pie-dtype",
- "pie-eta-dsl",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "poem-loop",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "tempfile",
- "toml",
- "tracing",
- "ztensor",
-]
-
-[[package]]
 name = "engine-cpu"
 version = "0.6.0"
 dependencies = [
@@ -1834,194 +2022,6 @@ dependencies = [
  "serde_json",
  "state",
  "ztensor",
-]
-
-[[package]]
-name = "engine-cuda"
-version = "0.6.0"
-dependencies = [
- "blake3",
- "checkpoint",
- "comm",
- "cudarc",
- "engine",
- "engine-cpu",
- "engine-cuda",
- "eta-compiler",
- "eta-exec",
- "inferlet",
- "libc",
- "libloading 0.9.0",
- "memmap2",
- "miniz_oxide 0.9.1",
- "pie-dtype",
- "pie-eta-dsl",
- "pie-eta-ir",
- "pie-kernel-abi",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "poem-loop",
- "shard",
- "state",
- "tempfile",
- "toml",
- "tracing",
- "windows-sys 0.61.2",
- "zstd 0.14.3",
- "ztensor",
- "ztensor-compat",
-]
-
-[[package]]
-name = "engine-gpu"
-version = "0.6.0"
-dependencies = [
- "ash",
- "checkpoint",
- "comm",
- "engine",
- "eta-compiler",
- "eta-exec",
- "libc",
- "memmap2",
- "pie-dtype",
- "pie-eta-dsl",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "poem-loop",
- "tracing",
- "web-std",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "engine-metal"
-version = "0.6.0"
-dependencies = [
- "block2",
- "cc",
- "checkpoint",
- "comm",
- "engine",
- "engine-cpu",
- "engine-metal",
- "eta-compiler",
- "eta-exec",
- "libc",
- "media",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "pie-dtype",
- "pie-eta-dsl",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "poem-loop",
- "serde_json",
- "toml",
- "tracing",
- "ztensor",
- "ztensor-compat",
-]
-
-[[package]]
-name = "engine-vulkan"
-version = "0.6.0"
-dependencies = [
- "ash",
- "checkpoint",
- "comm",
- "engine",
- "engine-cpu",
- "engine-gpu",
- "engine-vulkan",
- "eta-compiler",
- "eta-exec",
- "libc",
- "memmap2",
- "naga",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "shard",
- "toml",
- "tracing",
- "ztensor",
- "ztensor-compat",
-]
-
-[[package]]
-name = "engine-wgpu"
-version = "0.6.0"
-dependencies = [
- "ash",
- "checkpoint",
- "engine",
- "engine-cpu",
- "engine-gpu",
- "engine-wgpu",
- "eta-compiler",
- "eta-exec",
- "naga",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "shard",
- "toml",
- "tracing",
- "web-std",
- "wgpu",
- "windows",
- "ztensor",
- "ztensor-compat",
-]
-
-[[package]]
-name = "engine-xla"
-version = "0.6.0"
-dependencies = [
- "blake3",
- "checkpoint",
- "comm",
- "engine",
- "eta-compiler",
- "eta-exec",
- "libc",
- "libloading 0.9.0",
- "pie-dtype",
- "pie-eta-dsl",
- "pie-eta-ir",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-exec",
- "pie-poem-ir",
- "pie-profile",
- "poem-loop",
- "prost",
- "serde",
- "serde_json",
- "toml",
- "tracing",
- "zstd 0.14.3",
- "ztensor",
- "ztensor-compat",
 ]
 
 [[package]]
@@ -4232,8 +4232,8 @@ name = "pie-browser"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "backend-wgpu",
  "console_error_panic_hook",
- "engine-wgpu",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
@@ -5675,20 +5675,20 @@ name = "server"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "backend-cerebras",
  "backend-cpu",
+ "backend-cuda",
+ "backend-metal",
+ "backend-vulkan",
+ "backend-wgpu",
+ "backend-xla",
  "blake3",
  "builtins",
  "checkpoint",
  "comm",
  "controller",
  "engine",
- "engine-cerebras",
  "engine-cpu",
- "engine-cuda",
- "engine-metal",
- "engine-vulkan",
- "engine-wgpu",
- "engine-xla",
  "fabric",
  "futures",
  "gateway",
@@ -6836,14 +6836,14 @@ name = "tune"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "backend-cerebras",
+ "backend-cuda",
+ "backend-metal",
+ "backend-vulkan",
+ "backend-wgpu",
+ "backend-xla",
  "checkpoint",
  "engine",
- "engine-cerebras",
- "engine-cuda",
- "engine-metal",
- "engine-vulkan",
- "engine-wgpu",
- "engine-xla",
  "pie-poem",
  "pie-poem-ir",
  "pie-profile",

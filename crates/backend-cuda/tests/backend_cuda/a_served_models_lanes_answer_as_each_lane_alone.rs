@@ -13,7 +13,7 @@
 mod eight_lanes {
     use std::path::Path;
 
-    use engine_cuda::tune::{Shape, load, patches};
+    use backend_cuda::tune::{Shape, load, patches};
 
     const LANES: u32 = 8;
     const PROMPT: u32 = 128;
@@ -53,7 +53,7 @@ mod eight_lanes {
         let (mut shell, trace) = load(
             Path::new(&artifact),
             &deployment,
-            engine_cuda::Knobs::default(),
+            backend_cuda::Knobs::default(),
             |trace| Shape {
                 slots,
                 budget: poem_compiler::Budget::new(LANES, 0),
@@ -77,7 +77,7 @@ mod eight_lanes {
                 shell.open(slot).expect("a slot opens");
                 let tokens = prompt(lane);
                 let rows = shell
-                    .fire(&[engine_cuda::Lane {
+                    .fire(&[backend_cuda::Lane {
                         slot,
                         word: word(tokens.len()),
                         tokens: &tokens,
@@ -90,8 +90,8 @@ mod eight_lanes {
         let (mut same, mut ties) = (0usize, 0usize);
         for step in 0..STEPS {
             let next: Vec<[u32; 1]> = (0..LANES as usize).map(|l| [last[l][0]]).collect();
-            let lanes: Vec<engine_cuda::Lane> = (0..LANES)
-                .map(|l| engine_cuda::Lane {
+            let lanes: Vec<backend_cuda::Lane> = (0..LANES)
+                .map(|l| backend_cuda::Lane {
                     slot: l,
                     word: word(1),
                     tokens: &next[l as usize],
@@ -101,7 +101,7 @@ mod eight_lanes {
             for lane in 0..LANES as usize {
                 let token = [last[lane][1]];
                 let alone = shell
-                    .fire(&[engine_cuda::Lane {
+                    .fire(&[backend_cuda::Lane {
                         slot: LANES + lane as u32,
                         word: word(1),
                         tokens: &token,
@@ -151,7 +151,7 @@ mod eight_lanes {
 mod mixed_readout {
     use std::path::Path;
 
-    use engine_cuda::tune::{Shape, load, patches};
+    use backend_cuda::tune::{Shape, load, patches};
 
     #[test]
     #[ignore = "a readout check run by hand on a served model"]
@@ -166,7 +166,7 @@ mod mixed_readout {
         let (mut shell, trace) = load(
             Path::new(&artifact),
             &deployment,
-            engine_cuda::Knobs::default(),
+            backend_cuda::Knobs::default(),
             |trace| Shape {
                 slots: 8,
                 budget: poem_compiler::Budget::new(4, 0),
@@ -189,7 +189,7 @@ mod mixed_readout {
         for (slot, salt) in [(0, 0), (4, 0), (1, 1), (5, 1), (2, 2), (6, 2)] {
             let tokens = prompt(salt, 96);
             shell
-                .fire(&[engine_cuda::Lane {
+                .fire(&[backend_cuda::Lane {
                     slot,
                     word: word(tokens.len()),
                     tokens: &tokens,
@@ -200,22 +200,22 @@ mod mixed_readout {
         let next = [[11u32], [12], [13]];
         let mixed = shell
             .fire(&[
-                engine_cuda::Lane {
+                backend_cuda::Lane {
                     slot: 0,
                     word: word(1),
                     tokens: &next[0],
                 },
-                engine_cuda::Lane {
+                backend_cuda::Lane {
                     slot: 3,
                     word: word(fresh.len()),
                     tokens: &fresh,
                 },
-                engine_cuda::Lane {
+                backend_cuda::Lane {
                     slot: 1,
                     word: word(1),
                     tokens: &next[1],
                 },
-                engine_cuda::Lane {
+                backend_cuda::Lane {
                     slot: 2,
                     word: word(1),
                     tokens: &next[2],
@@ -231,7 +231,7 @@ mod mixed_readout {
         .iter()
         .map(|&(slot, tokens)| {
             shell
-                .fire(&[engine_cuda::Lane {
+                .fire(&[backend_cuda::Lane {
                     slot,
                     word: word(tokens.len()),
                     tokens,

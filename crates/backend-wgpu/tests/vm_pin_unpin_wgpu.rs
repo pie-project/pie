@@ -104,10 +104,10 @@ fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String> {
         .map_err(|why| why.to_string())
 }
 
-fn open_wgpu() -> engine_gpu::api::Gpu<engine_wgpu::device::Api> {
+fn open_wgpu() -> backend_gpu::api::Gpu<backend_wgpu::device::Api> {
     let boot =
         b"[wgpu]\nadapter_index = 0\npower_preference = \"high-performance\"\nmeasure = false\n";
-    engine_wgpu::open(boot, contract_for).expect("open wgpu engine")
+    backend_wgpu::open(boot, contract_for).expect("open wgpu engine")
 }
 
 fn load_request(trace: Trace, checkpoint: std::path::PathBuf) -> LoadRequest {
@@ -151,7 +151,7 @@ trait StepRunner {
     fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket;
 }
 
-impl StepRunner for engine_gpu::api::Gpu<engine_wgpu::device::Api> {
+impl StepRunner for backend_gpu::api::Gpu<backend_wgpu::device::Api> {
     fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket {
         let mut ticket = self.submit(sub).expect("submit");
         self.settle_frame(&mut ticket).expect("settle");

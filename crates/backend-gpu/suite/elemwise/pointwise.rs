@@ -3,7 +3,7 @@
 //! reference, over even and odd counts.
 
 use crate::gpu::{Gpu, bf16, close, noise, widen};
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 fn silu(v: f64) -> f64 {
@@ -46,26 +46,26 @@ fn the_pointwise_kernels_answer_the_reference() {
             .collect();
 
         let (x, _) = gpu.up(&xv);
-        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::silu(k, bt(x)));
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::silu(k, bt(x)));
         close(&gpu.down(x, n + 1), &silued, &format!("silu bf16 {shape}"));
         let (x, _) = gpu.up(&xv);
-        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::tanh(k, bt(x)));
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::tanh(k, bt(x)));
         close(&gpu.down(x, n + 1), &tanhed, &format!("tanh bf16 {shape}"));
         let z = gpu.zeros(n + 1);
-        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::add(k, bt(x0), bt(y0), bt(z)));
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::add(k, bt(x0), bt(y0), bt(z)));
         close(&gpu.down(z, n), &summed[..n], &format!("add bf16 {shape}"));
 
         let x = gpu.up_f32(&xv);
-        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::tanh(k, ft(x)));
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::tanh(k, ft(x)));
         let want = keep(xv.iter().map(|v| f64::from(*v).tanh()).collect(), 7.0);
         close(&gpu.down_f32(x, n + 1), &want, &format!("tanh f32 {shape}"));
         let x = gpu.up_f32(&xv);
-        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::silu(k, ft(x)));
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::silu(k, ft(x)));
         let want = keep(xv.iter().map(|v| silu(f64::from(*v))).collect(), 7.0);
         close(&gpu.down_f32(x, n + 1), &want, &format!("silu f32 {shape}"));
         let (x, y) = (gpu.up_f32(&xv), gpu.up_f32(&yv));
         let z = gpu.up_f32(&vec![0.0; n + 1]);
-        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::add(k, ft(x), ft(y), ft(z)));
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::add(k, ft(x), ft(y), ft(z)));
         let want: Vec<f64> = xv
             .iter()
             .zip(&yv)
@@ -77,7 +77,7 @@ fn the_pointwise_kernels_answer_the_reference() {
         let x = gpu.up_f32(&xv);
         let (o, _) = gpu.up(&vec![7.0; n + 1]);
         gpu.run(|k| {
-            engine_gpu::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(k, ft(x), bt(o))
+            backend_gpu::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(k, ft(x), bt(o))
         });
         let want = keep(xr.iter().map(|v| f64::from(*v)).collect(), 7.0);
         close(
@@ -138,7 +138,7 @@ fn the_gelus_and_snake_answer_the_reference() {
         };
         for (tanh, f) in [(false, &exact as &dyn Fn(f64) -> f64), (true, &approx)] {
             let (x, _) = gpu.up(&xv);
-            gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::gelu(k, bt(x), tanh));
+            gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::gelu(k, bt(x), tanh));
             let want = keep(xr.iter().map(|v| f(f64::from(*v))).collect());
             close(
                 &gpu.down(x, n + 1),
@@ -146,7 +146,7 @@ fn the_gelus_and_snake_answer_the_reference() {
                 &format!("gelu (tanh {tanh}) bf16 {shape}"),
             );
             let x = gpu.up_f32(&xv);
-            gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::gelu(k, ft(x), tanh));
+            gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::gelu(k, ft(x), tanh));
             let want = keep(xv.iter().map(|v| f(f64::from(*v))).collect());
             close(
                 &gpu.down_f32(x, n + 1),
@@ -170,7 +170,7 @@ fn the_gelus_and_snake_answer_the_reference() {
             v + s * s / (f64::from(beta[c]).exp() + 1e-9)
         };
         let (x, _) = gpu.up(&xv);
-        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::snake(k, bt(x), at(a), at(b)));
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::snake(k, bt(x), at(a), at(b)));
         let want = keep(
             xr.iter()
                 .enumerate()
@@ -179,7 +179,7 @@ fn the_gelus_and_snake_answer_the_reference() {
         );
         close(&gpu.down(x, n + 1), &want, &format!("snake bf16 {shape}"));
         let x = gpu.up_f32(&xv);
-        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::snake(k, ft(x), at(a), at(b)));
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::snake(k, ft(x), at(a), at(b)));
         let want = keep(
             xv.iter()
                 .enumerate()
@@ -241,7 +241,7 @@ fn the_clamps_and_the_gate_answer_the_reference() {
                 .collect(),
         );
         let (x, _) = gpu.up(&xv);
-        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::clamp(k, lo, hi, bt(x)));
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::clamp(k, lo, hi, bt(x)));
 
         close(
             &gpu.down(x, n + 1),
@@ -250,7 +250,7 @@ fn the_clamps_and_the_gate_answer_the_reference() {
         );
         let (x, _) = gpu.up(&xv);
         gpu.run(|k| {
-            engine_gpu::kernels_slang::elemwise::pointwise::clamp_learned(
+            backend_gpu::kernels_slang::elemwise::pointwise::clamp_learned(
                 k,
                 one(lo_t),
                 one(hi_t),
@@ -264,7 +264,7 @@ fn the_clamps_and_the_gate_answer_the_reference() {
             &format!("clamp learned bf16 {shape}"),
         );
         let (x, _) = gpu.up(&xv);
-        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::sigmoid_mul(k, bt(g), bt(x)));
+        gpu.run(|k| backend_gpu::kernels_slang::elemwise::pointwise::sigmoid_mul(k, bt(g), bt(x)));
 
         close(
             &gpu.down(x, n + 1),

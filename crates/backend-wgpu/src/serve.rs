@@ -1,11 +1,11 @@
-//! The shared shell ([`engine_gpu::serve`]) bound to WebGPU: a step's rows
+//! The shared shell ([`backend_gpu::serve`]) bound to WebGPU: a step's rows
 //! land through a readback mirror into a mailbox, never by a blocking wait
 //! on the browser's thread.
 
-use engine_gpu::serve::{Launch, Plan, Prepared, Serve, Shell};
+use backend_gpu::serve::{Launch, Plan, Prepared, Serve, Shell};
 
 use crate::device::{Api, Buffer, Context, Frame, Pending, Pipelines};
-use engine_gpu::error::Result;
+use backend_gpu::error::Result;
 
 /// The token words a landing read back for its fed check.
 pub(crate) type FedWords = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
@@ -51,7 +51,7 @@ impl Serve for Api {
 
     type Shelf = Shelf;
 
-    type Flight = engine_gpu::submit::DeviceTime;
+    type Flight = backend_gpu::submit::DeviceTime;
 
     type Keep = std::convert::Infallible;
 
@@ -70,14 +70,14 @@ impl Serve for Api {
     const RECORDS: bool = false;
 
     /// A guest channel keeps a cell on the device between passes where the
-    /// host does not read it (`engine_gpu::guest::defer`).
+    /// host does not read it (`backend_gpu::guest::defer`).
     const CHANNEL_CELLS: bool = true;
 
     /// A step's guest passes run once it landed (`landing`), and a later
     /// fire may be on the queue by then: they read the arm's seat.
     const READS_SPAN: bool = false;
 
-    const TARGET: engine_gpu::kernels_slang::Target = engine_gpu::kernels_slang::Target::Wgsl;
+    const TARGET: backend_gpu::kernels_slang::Target = backend_gpu::kernels_slang::Target::Wgsl;
 
     fn table_align(device: &Context) -> u64 {
         device.table_align()
@@ -136,10 +136,10 @@ impl Serve for Api {
     fn time_kernels(
         device: &Context,
         tuning: &crate::tuning::Tuning,
-        tier: engine_gpu::kernels_slang::Tier,
+        tier: backend_gpu::kernels_slang::Tier,
         max_submit: Option<std::time::Duration>,
         launch: f64,
-        kernels: &[engine_gpu::kernels_slang::linear::gemm::Tactic],
+        kernels: &[backend_gpu::kernels_slang::linear::gemm::Tactic],
         pieces: &[u32],
         plane: (u32, u32),
         rows: u32,
@@ -152,7 +152,7 @@ impl Serve for Api {
                 started.elapsed().as_nanos() as u64,
             ))
         };
-        engine_gpu::rates::time_kernels::<Api, _>(
+        backend_gpu::rates::time_kernels::<Api, _>(
             device, tuning, tier, &timer, max_submit, launch, kernels, pieces, plane, rows,
         )
     }
@@ -160,10 +160,10 @@ impl Serve for Api {
     fn time_for_bound(
         device: &Context,
         tuning: &crate::tuning::Tuning,
-        tier: engine_gpu::kernels_slang::Tier,
+        tier: backend_gpu::kernels_slang::Tier,
         max_submit: std::time::Duration,
-        at: &engine_gpu::rates::ForBound,
-    ) -> Result<engine_gpu::rates::BoundTimes> {
+        at: &backend_gpu::rates::ForBound,
+    ) -> Result<backend_gpu::rates::BoundTimes> {
         let timer = |frame: crate::device::Frame| {
             let started = crate::device::host::Instant::now();
             let span = frame.commit_spanned()?;
@@ -172,7 +172,7 @@ impl Serve for Api {
                 started.elapsed().as_nanos() as u64,
             ))
         };
-        engine_gpu::rates::for_bound::<Api, _>(device, tuning, tier, &timer, max_submit, at)
+        backend_gpu::rates::for_bound::<Api, _>(device, tuning, tier, &timer, max_submit, at)
     }
 
     fn save_rates(
@@ -214,11 +214,11 @@ impl Serve for Api {
         }
     }
 
-    fn tier(device: &Context) -> engine_gpu::kernels_slang::Tier {
+    fn tier(device: &Context) -> backend_gpu::kernels_slang::Tier {
         if device.chip().subgroups_32() {
-            engine_gpu::kernels_slang::Tier::Subgroup
+            backend_gpu::kernels_slang::Tier::Subgroup
         } else {
-            engine_gpu::kernels_slang::Tier::Baseline
+            backend_gpu::kernels_slang::Tier::Baseline
         }
     }
 
@@ -229,13 +229,13 @@ impl Serve for Api {
     fn admit(
         device: &Context,
         tuning: &mut crate::tuning::Tuning,
-        tier: engine_gpu::kernels_slang::Tier,
+        tier: backend_gpu::kernels_slang::Tier,
         trace: &poem_ir::Trace,
     ) -> Result<()> {
         tuning.hold_decodes(
             tier,
-            &engine_gpu::scratch::decodes(trace),
-            &engine_gpu::scratch::windowed_decodes(trace),
+            &backend_gpu::scratch::decodes(trace),
+            &backend_gpu::scratch::windowed_decodes(trace),
             device.storage_buffers(),
         )
     }
@@ -265,7 +265,7 @@ impl Serve for Api {
         device: &'f Context,
         frame: &'f Frame,
         pipelines: &'f Pipelines,
-        handles: &'f engine_gpu::Handles<Api>,
+        handles: &'f backend_gpu::Handles<Api>,
     ) -> crate::encode::Sink<'f> {
         crate::encode::Sink::new(device, frame, pipelines, handles)
     }
@@ -291,11 +291,11 @@ impl Serve for Api {
         device.stamps(pieces)
     }
 
-    fn fire_timing(device: &Context) -> Result<engine_gpu::submit::FireTiming> {
+    fn fire_timing(device: &Context) -> Result<backend_gpu::submit::FireTiming> {
         Ok(if device.enabled().timestamps {
-            engine_gpu::submit::FireTiming::Timestamps
+            backend_gpu::submit::FireTiming::Timestamps
         } else {
-            engine_gpu::submit::FireTiming::SubmitToDone
+            backend_gpu::submit::FireTiming::SubmitToDone
         })
     }
 
@@ -334,8 +334,8 @@ impl Serve for Api {
         pipelines: &Pipelines,
         readout: &[Buffer],
         _weights_stream: bool,
-        _fires: engine_gpu::serve::FireBound,
-        guest: engine_gpu::serve::GuestRoom,
+        _fires: backend_gpu::serve::FireBound,
+        guest: backend_gpu::serve::GuestRoom,
     ) -> Result<Shelf> {
         // A frame takes a scratch chunk from the ring: stocked for each frame
         // in flight (an arm a readout seat) and the one a settle or a walk
@@ -362,7 +362,7 @@ impl Serve for Api {
                                 device,
                                 guest.chunk_bytes,
                                 crate::device::Memory::Readback,
-                                engine_gpu::books::owners::GUEST,
+                                backend_gpu::books::owners::GUEST,
                             )
                         })
                         .collect::<Result<Vec<_>>>()?,
@@ -375,7 +375,7 @@ impl Serve for Api {
                         u64::from(guest.max_lanes) * u64::from(guest.planes),
                     ),
                     crate::device::Memory::Device,
-                    engine_gpu::books::owners::GUEST,
+                    backend_gpu::books::owners::GUEST,
                 )?,
             ),
             #[cfg(feature = "wgpu")]
@@ -392,7 +392,7 @@ impl Serve for Api {
                             device,
                             u64::from(guest.max_tokens.max(1)) * 4,
                             crate::device::Memory::Readback,
-                            engine_gpu::books::owners::READOUT,
+                            backend_gpu::books::owners::READOUT,
                         )?,
                         FedWords::default(),
                     ))
@@ -405,7 +405,7 @@ impl Serve for Api {
                         device,
                         seat.bytes(),
                         crate::device::Memory::Readback,
-                        engine_gpu::books::owners::READOUT,
+                        backend_gpu::books::owners::READOUT,
                     )
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -416,7 +416,7 @@ impl Serve for Api {
 
     fn forget(_shelf: &mut Shelf) {}
 
-    fn token_row_reader(shell: &Shell<Api>, arm: usize) -> engine_gpu::settle::ReadRow {
+    fn token_row_reader(shell: &Shell<Api>, arm: usize) -> backend_gpu::settle::ReadRow {
         let words = shell
             .shelf
             .fed
@@ -437,7 +437,7 @@ impl Serve for Api {
             &shell.device,
             bytes,
             crate::device::Memory::Readback,
-            engine_gpu::books::owners::READOUT,
+            backend_gpu::books::owners::READOUT,
         )?;
         Ok(())
     }
@@ -472,7 +472,7 @@ impl Serve for Api {
             .filter(|span| span.hosted && span.rows > 0)
             .map(|span| (span.at, span.at, span.bytes()))
             .collect();
-        engine_gpu::backend::Frame::copy_regions(
+        backend_gpu::backend::Frame::copy_regions(
             &mut frame,
             &shell.readout[arm],
             &shell.shelf.mirror[arm],
@@ -482,7 +482,7 @@ impl Serve for Api {
         // from the store the head step wrote them in: read with the rows.
         let beam_tail = prepared.beam_tail;
         if let Some(tail) = beam_tail {
-            engine_gpu::backend::Frame::copy(
+            backend_gpu::backend::Frame::copy(
                 &mut frame,
                 shell.inputs_store(arm),
                 u64::from(tail.word) * 4,
@@ -492,12 +492,12 @@ impl Serve for Api {
             )?;
         }
         // The fed lanes' token rows, for the landing to read with its rows.
-        let fed = match fed_check.as_ref().map(engine_gpu::settle::FedCheck::rows) {
+        let fed = match fed_check.as_ref().map(backend_gpu::settle::FedCheck::rows) {
             Some(rows) if rows > 0 => {
                 let (store, tokens) = shell.token_seat(arm);
                 let (into, words) = &shell.shelf.fed[arm];
                 let bytes = (u64::from(rows) * 4).min(into.bytes());
-                engine_gpu::backend::Frame::copy(&mut frame, store, tokens, into, 0, bytes)?;
+                backend_gpu::backend::Frame::copy(&mut frame, store, tokens, into, 0, bytes)?;
                 Some((into.clone(), bytes, words.clone()))
             }
             _ => None,
@@ -533,7 +533,7 @@ impl Serve for Api {
 
     /// What a step in flight keeps: its device time, filled once its work
     /// is done where it was walked timed.
-    fn fly(pending: Pending, _fed: Option<Pending>) -> engine_gpu::submit::DeviceTime {
+    fn fly(pending: Pending, _fed: Option<Pending>) -> backend_gpu::submit::DeviceTime {
         pending.device_time()
     }
 

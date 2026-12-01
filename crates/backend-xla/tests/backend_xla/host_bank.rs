@@ -2,7 +2,7 @@
 //! program holds: each selected block reaches the device, bit for bit.
 //! Skipped without a PJRT plugin.
 
-use engine_xla::pjrt::{Api, Arg, Client, ElementType};
+use backend_xla::pjrt::{Api, Arg, Client, ElementType};
 
 const E: i64 = 16;
 const R: i64 = 64;

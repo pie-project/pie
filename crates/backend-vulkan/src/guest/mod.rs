@@ -1,9 +1,9 @@
-//! The shared guest forms ([`engine_gpu::guest`]) bound to Vulkan: a
+//! The shared guest forms ([`backend_gpu::guest`]) bound to Vulkan: a
 //! stage's WGSL lowers to SPIR-V.
 
-use engine_gpu::guest::Refused;
+use backend_gpu::guest::Refused;
 
-impl engine_gpu::guest::Lower for crate::device::Api {
+impl backend_gpu::guest::Lower for crate::device::Api {
     type Code = Vec<u32>;
 
     fn lower(stage: usize, source: String) -> Result<Vec<u32>, Refused> {
@@ -28,7 +28,7 @@ pub enum Slot {
 /// its offset.
 #[must_use]
 pub fn stage_layout() -> Vec<(u32, Slot)> {
-    use engine_gpu::guest::session::{HEAP_BINDING, STATUS_BINDING, STEP_BINDING, TABLES_BINDING};
+    use backend_gpu::guest::session::{HEAP_BINDING, STATUS_BINDING, STEP_BINDING, TABLES_BINDING};
     vec![
         (STATUS_BINDING, Slot::Storage),
         (TABLES_BINDING, Slot::Storage),
@@ -119,7 +119,7 @@ pub mod widen;
 #[cfg(all(test, feature = "vulkan"))]
 mod tests {
     use super::*;
-    use engine_gpu::guest::widen::{STORAGE_SOURCE, UNIFORM_SOURCE};
+    use backend_gpu::guest::widen::{STORAGE_SOURCE, UNIFORM_SOURCE};
 
     #[test]
     fn a_binding_declared_unlike_its_layout_refuses_to_lower() {

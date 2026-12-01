@@ -1,6 +1,6 @@
 //! Warm fires at load, every load, before it answers ready: the fire shapes a
 //! server meets are traced, compiled (or loaded from the disk cache, where a warm
-//! machine finds them) and run once before the first request, as engine-cuda
+//! machine finds them) and run once before the first request, as backend-cuda
 //! arms its bodies (`serve/arming.rs`), so no request waits on a compile.
 //!
 //! The ladder, over the canonical shapes `fire_inner` pads fires to:
@@ -1501,7 +1501,7 @@ fn lane_counts(p: u32) -> Vec<u32> {
 }
 
 /// The samples a width of loading behind serving takes, the fastest its
-/// rate: as many as the rates' curves time a point (engine-gpu
+/// rate: as many as the rates' curves time a point (backend-gpu
 /// `rates::REPEATS`).
 const LOAD_SAMPLES: usize = 3;
 

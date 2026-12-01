@@ -1,6 +1,6 @@
 #![cfg(target_vendor = "apple")]
 
-//! The weight cache's streamed weights (`engine_metal::store::streamed`:
+//! The weight cache's streamed weights (`backend_metal::store::streamed`:
 //! token-id-gathered table rows, routed experts) land the same logits, bit
 //! for bit, wherever their atoms are read from: the weight in place (nothing
 //! named), every atom in a pool slot, every other atom in one, the whole set
@@ -11,9 +11,9 @@
 //! a seat-addressed fire refuses to run over a weight slot in the seats' own
 //! chunks.
 
+use backend_metal::serve::Seated;
+use backend_metal::{Boot, Lane, Shell};
 use engine::chunk::{Evacuation, ResidentWeight, WeightAtom, WeightKind, WeightResidency};
-use engine_metal::serve::Seated;
-use engine_metal::{Boot, Lane, Shell};
 use poem_compiler::Budget;
 
 use super::a_scattered_pool_serves_the_same_logits::{Fixture, argmax, fixture_of, same, word};
@@ -30,7 +30,7 @@ fn load(fixture: &Fixture, whole: bool) -> Shell {
 /// The shell over `checkpoint`, told the runtime holds its weights where
 /// `held`.
 fn load_as(fixture: &Fixture, whole: bool, held: bool, checkpoint: &std::path::Path) -> Shell {
-    let residency = engine_metal::ResidencyPlan::default().with_weights_held(held);
+    let residency = backend_metal::ResidencyPlan::default().with_weights_held(held);
     Shell::load(Boot {
         trace: fixture.trace.clone(),
         contract: &fixture.contract,
@@ -51,7 +51,7 @@ fn load_as(fixture: &Fixture, whole: bool, held: bool, checkpoint: &std::path::P
             residency
         },
         profiles: None,
-        top: engine_metal::Top::EveryRung,
+        top: backend_metal::Top::EveryRung,
         measure: engine::rates::Measuring::Time,
     })
     .and_then(|mut shell| shell.raise_whole().map(|()| shell))
@@ -330,7 +330,7 @@ fn serve(fixture: &Fixture, mode: Mode) -> (Vec<Vec<f32>>, u64) {
 }
 
 fn check(model: &str) {
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -353,7 +353,9 @@ fn check_fixture(model: &str, fixture: &Fixture) {
         // A dropped shell gives the device back what it held, its
         // weight-cache tables in the residency set too: the next load
         // measures what the device holds before it as held outside.
-        let left = engine_metal::Context::bind().expect("a device").allocated();
+        let left = backend_metal::Context::bind()
+            .expect("a device")
+            .allocated();
         assert!(
             left <= 16 << 20,
             "{model}: {mode:?}: the dropped shell leaves {} MiB allocated",
@@ -389,7 +391,7 @@ fn row_streamed_tables_gathered_alike_serve_the_dense_logits() {
 
 /// A mixture's dense routed banks, an expert at a time.
 fn experts(model: &str) {
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -455,7 +457,7 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_dsv4() {
 /// and expert biases, an expert at a time) or tables (a block of rows at a
 /// time), out of the test kit's serving artifact.
 fn quantized(name: &str, kind: WeightKind) {
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }

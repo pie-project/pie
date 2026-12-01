@@ -8,10 +8,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use backend_cuda::serve::{Attached, Done, StepView};
+use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::ProgramRegistration;
 use engine::frame::Shell as FrameShell;
-use engine_cuda::serve::{Attached, Done, StepView};
-use engine_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
@@ -87,9 +87,9 @@ impl ForwardHybrid for Micro {
 fn shell(trace: poem::Trace, path: &Path, graphs: Graphs) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             pin: Some((graphs, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(trace, &contract, path, Budget::new(1, 64), 256, SLOTS)
     })
@@ -127,7 +127,7 @@ fn bind(shell: &mut Shell) -> engine::InstanceId {
     let bound = crate::bound::logits(refusing_prologue(), VOCAB).expect("the prologue binds");
     let stages = compile_bound(&bound);
     let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let program = shell
         .register_program(&ProgramRegistration {
             program_hash: 0x9a7e,
@@ -171,7 +171,7 @@ fn bind(shell: &mut Shell) -> engine::InstanceId {
             PortMask::NONE,
             &vec![None; count],
             &ids,
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: slots.0,
                 rings: slots.1,
                 scratch,
@@ -291,7 +291,7 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) -> (f32, f32) {
 
 #[test]
 fn a_prologue_that_does_not_commit_folds_no_state() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

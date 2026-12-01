@@ -308,13 +308,7 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
     Ok(())
 }
 
-pub fn slice(
-    ctx: &Ctx<'_>,
-    x: Tensor,
-    offset: u32,
-    width: u32,
-    y: Tensor,
-) -> Result<(), Error> {
+pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Result<(), Error> {
     const OP: &str = "gather.slice";
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "select_slice_bfloat16",
@@ -325,10 +319,7 @@ pub fn slice(
         y.width, width,
         "the sliced output is the width the statement states"
     );
-    if offset
-        .checked_add(width)
-        .is_none_or(|end| end > x.width)
-    {
+    if offset.checked_add(width).is_none_or(|end| end > x.width) {
         return Err(refuse(
             OP,
             format!(

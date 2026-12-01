@@ -1,7 +1,7 @@
+use backend_cuda::device::{Buffer, Context};
+use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
+use backend_cuda::program::session::Fired;
 use engine::{ChannelId, ProgramRegistration};
-use engine_cuda::device::{Buffer, Context};
-use engine_cuda::program::launch::INTRINSIC_STORAGE_F32;
-use engine_cuda::program::session::Fired;
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
 use eta_compiler::plan::compile_bound;
@@ -180,7 +180,7 @@ fn device_outputs(
     let context = Context::bind(0, None).expect("a CUDA context");
     let stages = compile_bound(bound);
     let launch = eta_compiler::codegen::launch::build(bound, &stages);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let registration = ProgramRegistration {
         program_hash: 0x5eed ^ u64::from(rows),
         emitted_kernels: emit_program(backend, &stages, bound),
@@ -316,7 +316,7 @@ fn an_epilogue_agrees_with_the_host_interpreter_every_case() {
 }
 
 fn the_device_answers_what_the_interpreter_answers() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -434,7 +434,7 @@ fn shared_row() -> TraceContainer {
 }
 
 fn a_row_every_row_shares_broadcasts_to_each_row() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -564,7 +564,7 @@ fn acceptance() -> TraceContainer {
 }
 
 fn the_acceptance_rule_agrees_with_the_interpreter() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -697,7 +697,7 @@ fn latent() -> Vec<f32> {
 }
 
 fn the_gaussian_draw_and_the_transcendentals_agree_with_the_interpreter() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -777,7 +777,7 @@ fn the_gaussian_draw_and_the_transcendentals_agree_with_the_interpreter() {
 }
 
 fn a_frame_gathers_out_of_one_frame() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -910,7 +910,7 @@ fn split_candidates(rows: u32, vocab: u32) -> TraceContainer {
 /// stretches are ragged at sixteen blocks, and for 2, 4 and 16 rows of a
 /// width whose quad shares and stretches cut apart.
 fn a_split_row_writes_every_cell_of_its_row() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

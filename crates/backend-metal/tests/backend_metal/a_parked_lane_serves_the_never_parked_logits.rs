@@ -9,12 +9,12 @@
 
 use std::collections::BTreeMap;
 
+use backend_metal::serve::Seated;
+use backend_metal::store::layout::{FIXED, LIST, RING, WINDOWS};
+use backend_metal::{Lane, Shell};
 use engine::chunk::{ShapeId, SlotCopy};
 use engine::fire::{FoldLen, Lineage, WindowFold};
 use engine::transfer::{DeviceReach, MemoryDomain};
-use engine_metal::serve::Seated;
-use engine_metal::store::layout::{FIXED, LIST, RING, WINDOWS};
-use engine_metal::{Lane, Shell};
 
 use super::a_scattered_pool_serves_the_same_logits::{
     Fixture, argmax, fixture_of, load_with, same, word,
@@ -360,7 +360,7 @@ fn check(model: &str) -> Vec<Kind> {
 #[test]
 fn a_lane_parked_to_disk_serves_the_never_parked_logits() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -379,7 +379,7 @@ fn a_lane_parked_to_disk_serves_the_never_parked_logits() {
 #[test]
 fn a_ref_lane_stating_no_ring_is_refused() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }

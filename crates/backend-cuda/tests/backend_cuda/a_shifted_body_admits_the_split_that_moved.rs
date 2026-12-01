@@ -1,11 +1,11 @@
-use engine_cuda::record::{BodyKey, Tiers};
-use engine_cuda::window::{Copies, Windows};
+use backend_cuda::record::{BodyKey, Tiers};
+use backend_cuda::window::{Copies, Windows};
 use poem_compiler::{Budget, CompiledModel, DeviceProfile, compile};
 use poem_exec::fire::{Composition, Lane, compose};
 use poem_ir::ops::Elemwise;
 
-fn test_slots() -> engine_cuda::window::Slots {
-    engine_cuda::window::Slots::new(8, 512, 8, 1, 4096, 4, 4096, false)
+fn test_slots() -> backend_cuda::window::Slots {
+    backend_cuda::window::Slots::new(8, 512, 8, 1, 4096, 4, 4096, false)
 }
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, Node, Platform, RuntimeInput, Trace, Ty, ValueDecl, ValueId,
@@ -119,7 +119,7 @@ fn shifting(trace: &Trace, compiled: &CompiledModel) -> Vec<bool> {
                 trace
                     .nodes
                     .get(node as usize)
-                    .is_some_and(|node| engine_cuda::shifted(&node.op))
+                    .is_some_and(|node| backend_cuda::shifted(&node.op))
             })
         })
         .collect()
@@ -245,14 +245,14 @@ fn the_gate_the_narrow_reading_refuses_is_one_the_wide_reading_admits() {
     let table_admits = table.admits(fire.rows(), &crippled, &lane_shifting(&compiled));
     assert_eq!(
         table_admits[windowed],
-        engine_cuda::window::Admit::Island,
+        backend_cuda::window::Admit::Island,
         "the region whose shift was taken away is the one that cannot be in a \
          graph, and the table has to say so at ITS index",
     );
     assert_eq!(
         table_admits
             .iter()
-            .filter(|admit| **admit == engine_cuda::window::Admit::Island)
+            .filter(|admit| **admit == backend_cuda::window::Admit::Island)
             .count(),
         1,
         "crippling one region made more than one island, so the table is not \
@@ -262,7 +262,7 @@ fn the_gate_the_narrow_reading_refuses_is_one_the_wide_reading_admits() {
         table
             .admits(fire.rows(), &shifted, &lane_shifting(&compiled))
             .iter()
-            .all(|admit| *admit == engine_cuda::window::Admit::Captured),
+            .all(|admit| *admit == backend_cuda::window::Admit::Captured),
         "the uncrippled slice left an island behind, so the collapsed reading \
          and the table disagree",
     );

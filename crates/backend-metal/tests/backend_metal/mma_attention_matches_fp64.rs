@@ -1,8 +1,8 @@
 #![cfg(target_vendor = "apple")]
 use crate::common::{bytes, f32s, mask_words, u32s, vals};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::{KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::{KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
 use poem_ir::Dtype;
 
 #[test]
@@ -13,7 +13,7 @@ fn mma_attention_matches_fp64() {
     };
     let handles = Handles::new();
     let pipes = Pipelines::new();
-    let tuning = engine_metal::chip::tuning("[kernel]\nsdpa.prefill = \"tiled\"", false);
+    let tuning = backend_metal::chip::tuning("[kernel]\nsdpa.prefill = \"tiled\"", false);
     // (head dim, rows, query heads, kv heads, requests, pages per request, first position)
     // Interleaved owners bring a request's rows back in later runs of a tile.
     for (d, m, qh, kh, requests, np, base) in [

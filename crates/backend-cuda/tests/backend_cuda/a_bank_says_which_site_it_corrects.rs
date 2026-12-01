@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use engine_cuda::blob::{Adapters, Site};
-use engine_cuda::{BankSeat, layer_of, role_of, site_of};
+use backend_cuda::blob::{Adapters, Site};
+use backend_cuda::{BankSeat, layer_of, role_of, site_of};
 
 const LAYERS: u64 = 2;
 const BANK_RANK: u64 = 4;

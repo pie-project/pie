@@ -5,9 +5,9 @@
 //! interpreter computes and draws the tokens it draws, over a vocabulary a
 //! trained model's rows span.
 
+use backend_cuda::device::Context;
+use backend_cuda::program::session::Fired;
 use engine::{ChannelId, ProgramRegistration};
-use engine_cuda::device::Context;
-use engine_cuda::program::session::Fired;
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
 use eta_compiler::plan::compile_bound;
@@ -68,7 +68,7 @@ impl Noise {
 
 #[test]
 fn a_verify_lands_what_the_point_rule_reads() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }
@@ -99,7 +99,7 @@ fn a_verify_lands_what_the_point_rule_reads() {
     .expect("the epilogue binds");
     let stages = compile_bound(&bound);
     let context = Context::bind(0, None).expect("a device context");
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let registration = ProgramRegistration {
         program_hash: bound.hash,
         emitted_kernels: emit_program(backend, &stages, &bound),

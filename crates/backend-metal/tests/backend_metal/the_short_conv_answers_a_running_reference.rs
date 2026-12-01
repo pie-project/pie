@@ -6,11 +6,11 @@
 //! row's own taps (Inkling 2's dynamic conv, a run of taps for each of
 //! `groups` runs of channels), and the state each lane carries out.
 
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::ssm;
-use engine_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
-use engine_metal::kernels_metal::{StateMap, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::ssm;
+use backend_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
+use backend_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 const WIDTH: usize = 4;

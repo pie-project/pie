@@ -1,12 +1,12 @@
-use engine_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target};
-use engine_gpu::{Handles, NIL};
+use backend_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target};
+use backend_gpu::{Handles, NIL};
 
 use crate::device::ctx::Frame;
 use crate::device::{Api, Context, Pipelines};
-use engine_gpu::error::Fault;
+use backend_gpu::error::Fault;
 
-static KERNEL_PROFILE: engine_gpu::kernel_profile::KernelProfile =
-    engine_gpu::kernel_profile::KernelProfile::new();
+static KERNEL_PROFILE: backend_gpu::kernel_profile::KernelProfile =
+    backend_gpu::kernel_profile::KernelProfile::new();
 
 static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -212,13 +212,13 @@ pub struct Sink<'a> {
     frame: &'a Frame,
     pipelines: &'a Pipelines,
     handles: &'a Handles<Api>,
-    outer: engine_gpu::probe::Recording,
+    outer: backend_gpu::probe::Recording,
 }
 
 #[cfg(feature = "wgpu")]
 impl Drop for Sink<'_> {
     fn drop(&mut self) {
-        engine_gpu::probe::restore(self.outer);
+        backend_gpu::probe::restore(self.outer);
     }
 }
 
@@ -231,7 +231,7 @@ impl<'a> Sink<'a> {
         pipelines: &'a Pipelines,
         handles: &'a Handles<Api>,
     ) -> Sink<'a> {
-        let outer = engine_gpu::probe::set_frame(frame);
+        let outer = backend_gpu::probe::set_frame(frame);
         Sink {
             device,
             frame,
@@ -297,19 +297,20 @@ impl Sink<'_> {
     }
 
     fn fire_inner(&self, fire: Fire, args: &[ArgValue]) -> Result<(), Error> {
-        let name = engine_gpu::kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| {
-            Sink::backend(
-                fire,
-                format!("not instantiated at the {} tier", fire.tier.name()),
-            )
-        })?;
+        let name =
+            backend_gpu::kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| {
+                Sink::backend(
+                    fire,
+                    format!("not instantiated at the {} tier", fire.tier.name()),
+                )
+            })?;
         let pipeline = self
             .pipelines
             .get(self.device, fire.file, name)
             .map_err(|fault| Sink::refuse(fire, fault))?;
         let core = self.device.core();
         let limits = &core.limits;
-        let groups = engine_gpu::workgroups(
+        let groups = backend_gpu::workgroups(
             name,
             fire.groups,
             [limits.max_compute_workgroups_per_dimension; 3],

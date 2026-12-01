@@ -3,10 +3,10 @@
 //! run, and the slot is written again only after. Skipped without a PJRT
 //! plugin.
 
-use engine_xla::inputs::ROW_WORDS;
-use engine_xla::pjrt::Arg;
-use engine_xla::store::stage::{Done, Ring};
-use engine_xla::trace::{Signature, Source};
+use backend_xla::inputs::ROW_WORDS;
+use backend_xla::pjrt::Arg;
+use backend_xla::store::stage::{Done, Ring};
+use backend_xla::trace::{Signature, Source};
 
 /// A program reading a staging slot of `rows` rows and returning nothing.
 fn reads_and_returns_nothing(rows: u32) -> String {
@@ -25,7 +25,7 @@ fn an_output_less_run_fences_the_slot_it_read() {
     let Some(_device) = crate::common_dit::device() else {
         return;
     };
-    let device = engine_xla::device::Device::open(None, 0).expect("the device opens");
+    let device = backend_xla::device::Device::open(None, 0).expect("the device opens");
     let rows = 8;
     let mut ring = Ring::lay(&device, 1, rows).expect("a staging ring lays");
     let at = ring

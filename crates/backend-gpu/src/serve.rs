@@ -4873,7 +4873,7 @@ impl<B: Serve> Shell<B> {
                 for_us = room.for_us(),
                 dir = %dir.display(),
                 %room,
-                "engine-gpu: the unstated disk tier"
+                "backend-gpu: the unstated disk tier"
             );
             bytes
         });
@@ -9980,7 +9980,7 @@ impl<B: Serve> engine::frame::Shell for Shell<B> {
         // or split in runs of `layers_a_piece` layers).
         if self.submit_bound.is_some() {
             tracing::debug!(
-                target: "engine_gpu::api",
+                target: "backend_gpu::api",
                 rung = prepared.rung,
                 plan = match &plan {
                     Plan::Replayed { .. } => "replayed",
@@ -10045,7 +10045,7 @@ impl<B: Serve> engine::frame::Shell for Shell<B> {
         // against the whole step its rung records (its own line, kept).
         if self.submit_bound.is_some() {
             tracing::debug!(
-                target: "engine_gpu::api",
+                target: "backend_gpu::api",
                 rung = prepared.rung,
                 split,
                 kept = keep.is_some(),

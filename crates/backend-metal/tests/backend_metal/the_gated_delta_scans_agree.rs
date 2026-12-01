@@ -2,15 +2,15 @@
 
 //! The gated-delta scans agree: each kernel fired directly from its file
 //! (`ssm/gated_delta.metal`'s per-step and committed entries) and each
-//! through `engine_metal::kernels_metal::ssm`'s dispatch (the step, committed and chunked
+//! through `backend_metal::kernels_metal::ssm`'s dispatch (the step, committed and chunked
 //! scans, plain and staged) leave the same bank and output, row by row.
 
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
-use engine_metal::kernels_metal::ssm::{self, Committed};
-use engine_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
-use engine_metal::kernels_metal::{StateMap, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
+use backend_metal::kernels_metal::ssm::{self, Committed};
+use backend_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
+use backend_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 const K_HEADS: u32 = 16;
@@ -99,7 +99,7 @@ fn the_staged_scans_agree() {
 }
 
 fn scans_agree(kernel: &str) {
-    let tuning = engine_metal::chip::tuning(kernel, false);
+    let tuning = backend_metal::chip::tuning(kernel, false);
     let Ok(device) = Context::bind() else {
         eprintln!("not asked: no Metal device");
         return;

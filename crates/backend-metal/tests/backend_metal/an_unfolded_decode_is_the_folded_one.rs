@@ -5,9 +5,9 @@
 //! replaying them from the folded state) answers each step what the same
 //! tokens folded step by step answer.
 
+use backend_metal::Lane;
+use backend_metal::serve::Seated;
 use engine::fire::{FoldLen, RsReset, RsVerb};
-use engine_metal::Lane;
-use engine_metal::serve::Seated;
 use poem::Request;
 
 use super::a_scattered_pool_serves_the_same_logits::{fixture_of, load_with};
@@ -25,7 +25,7 @@ fn spread(a: &[f32], b: &[f32]) -> f32 {
 #[test]
 fn an_unfolded_decode_is_the_folded_one() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         return;
     }
     let fixture = fixture_of("qwen35-tiny", None);
@@ -36,7 +36,7 @@ fn an_unfolded_decode_is_the_folded_one() {
     let tokens: Vec<u32> = (0..STEPS).map(|at| (5 + at * 53) % 256).collect();
     let per_page = shell.pool_layout().rs_tokens.max(1);
     let fold = RsVerb::Fold;
-    let fire = |shell: &mut engine_metal::Shell,
+    let fire = |shell: &mut backend_metal::Shell,
                 slot: u32,
                 held: u32,
                 toks: &[u32],
@@ -83,7 +83,7 @@ fn an_unfolded_decode_is_the_folded_one() {
         // A replaying decode reads its buffered rows as a linear attention
         // over the committed state (the carried scan): the folded walk's
         // arithmetic in another f32 order, so the gap is relative to the
-        // logits' scale (engine-cuda's golden_lagged bound), and no argmax
+        // logits' scale (backend-cuda's golden_lagged bound), and no argmax
         // moves where the top two stand apart.
         let d = spread(&folded, &replayed);
         let scale = folded.iter().fold(0f32, |m, &x| m.max(x.abs())).max(1e-6);

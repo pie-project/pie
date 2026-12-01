@@ -1,5 +1,5 @@
 //! The score capture's contract (Mac's `the_score_rows_are_the_oracles`,
-//! engine-metal), and a capturing lane's score rows served end to end, against the CPU oracle
+//! backend-metal), and a capturing lane's score rows served end to end, against the CPU oracle
 //! (`engine_cpu::Forward::at_context`): Qwen3's miniature loaded by the
 //! shell, four lanes prefilled together and then decoded together, the
 //! second and the fourth capturing scores (the first and the third not, so
@@ -21,7 +21,7 @@ use poem_ir::Trace;
 
 use crate::backend::{Lane, Seated, Shell};
 use crate::model_logits::{PAGE, fixture, load, load_lanes, seeded_bf16};
-use engine_gpu::serve::DeviceCell;
+use backend_gpu::serve::DeviceCell;
 
 const MODEL: &str = "qwen3-micro-text";
 const KEYS: &str = "attn.scores";
@@ -178,7 +178,7 @@ fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
     // time by the dispatches it binds, whatever they are): what a fire must
     // leave as it found it.
     let books = |shell: &crate::backend::Shell| {
-        let ledger = engine_gpu::backend::Context::books(shell.device()).ledger();
+        let ledger = backend_gpu::backend::Context::books(shell.device()).ledger();
         let uniforms: u64 = ledger
             .entries()
             .filter(|&(_, owner, _)| owner == "uniforms")
@@ -215,8 +215,8 @@ fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
                     let (buffer, at) = shell.pools().chunk_place(at).expect("the first segment");
                     let buffer = buffer.clone();
                     assert_ne!(
-                        engine_gpu::backend::Buffer::slab_id(&buffer),
-                        engine_gpu::backend::Buffer::slab_id(&first.buffer),
+                        backend_gpu::backend::Buffer::slab_id(&buffer),
+                        backend_gpu::backend::Buffer::slab_id(&first.buffer),
                         "the pool's first segment is not the room's"
                     );
                     DeviceCell {
@@ -226,8 +226,8 @@ fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
                     }
                 }
             };
-            let mut frame = engine_gpu::backend::Context::frame(shell.device()).expect("a frame");
-            engine_gpu::backend::Frame::copy(
+            let mut frame = backend_gpu::backend::Context::frame(shell.device()).expect("a frame");
+            backend_gpu::backend::Frame::copy(
                 &mut frame,
                 &first.buffer,
                 first.at,
@@ -236,7 +236,7 @@ fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
                 first.bytes,
             )
             .expect("the room's bytes move");
-            engine_gpu::backend::Frame::commit(frame).expect("the move lands");
+            backend_gpu::backend::Frame::commit(frame).expect("the move lands");
             room = to;
         }
         let tokens: Vec<Vec<u32>> = lanes
@@ -333,7 +333,7 @@ fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
             0,
             "a fire after ready recorded a body"
         );
-        if <crate::backend::Api as engine_gpu::serve::Serve>::RECORDS {
+        if <crate::backend::Api as backend_gpu::serve::Serve>::RECORDS {
             assert_eq!(
                 shell.unkept_serving(),
                 0,
@@ -448,7 +448,7 @@ fn an_idle_capture_needs_no_chunk() {
             .expect("its segment goes back");
     }
     fire(&mut shell, &[3]);
-    if <crate::backend::Api as engine_gpu::serve::Serve>::RECORDS {
+    if <crate::backend::Api as backend_gpu::serve::Serve>::RECORDS {
         assert_eq!(
             (
                 shell.recorded_serving(),
@@ -505,7 +505,7 @@ fn a_capturing_load_names_its_capture_kernels_at_the_baseline_tier() {
             .unwrap_or_else(|| panic!("the load names no `{prefix}` kernel"));
         assert_eq!(kernel.unit, "attn/score.slang");
         assert_eq!(
-            engine_gpu::kernels_slang::key(kernel.key, engine_gpu::kernels_slang::Tier::Baseline),
+            backend_gpu::kernels_slang::key(kernel.key, backend_gpu::kernels_slang::Tier::Baseline),
             Some(kernel.key),
             "`{}` is the baseline tier's",
             kernel.key

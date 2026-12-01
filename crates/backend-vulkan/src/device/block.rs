@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
 use super::alloc::{Buffer, Memory, Slab};
 use super::ctx::{Context, Core};
@@ -146,13 +146,13 @@ impl ArmBlock {
                 device,
                 bytes,
                 Memory::Device,
-                engine_gpu::books::owners::UNIFORMS,
+                backend_gpu::books::owners::UNIFORMS,
             )?,
             staging: Buffer::with(
                 device,
                 bytes,
                 Memory::Staging,
-                engine_gpu::books::owners::UNIFORMS,
+                backend_gpu::books::owners::UNIFORMS,
             )?,
             heads: Mutex::new(std::collections::HashMap::new()),
             staged: Mutex::new(None),
@@ -393,7 +393,7 @@ impl FireBlock {
                         core,
                         size,
                         Memory::Host,
-                        engine_gpu::books::owners::UNIFORMS,
+                        backend_gpu::books::owners::UNIFORMS,
                     )?);
                     self.image.chunks.push(Vec::new());
                 }
@@ -462,7 +462,7 @@ fn past(
             core,
             size,
             Memory::Host,
-            engine_gpu::books::owners::UNIFORMS,
+            backend_gpu::books::owners::UNIFORMS,
         )?;
         chunks.push((chunk, 0));
     }

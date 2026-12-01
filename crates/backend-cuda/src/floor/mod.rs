@@ -805,7 +805,7 @@ impl FloorModule {
         use std::ffi::CString;
 
         let compiled = crate::jit::compile_nvrtc(
-            "engine_cuda_floor.cu",
+            "backend_cuda_floor.cu",
             FLOOR_CUDA_SOURCE,
             target_arch,
             &[],
@@ -1548,7 +1548,7 @@ mod tests {
     #[test]
     fn nvrtc_compiles_all_floor_reference_kernels() {
         let unit = crate::jit::compile_nvrtc(
-            "engine_cuda_floor.cu",
+            "backend_cuda_floor.cu",
             FLOOR_CUDA_SOURCE,
             "sm_80",
             &[],

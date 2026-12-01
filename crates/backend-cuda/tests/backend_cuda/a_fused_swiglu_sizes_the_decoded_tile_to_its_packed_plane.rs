@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::bf16_bits;
+use backend_cuda::{Boot, Diagnostics, Graphs, Knobs, Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine_cuda::{Boot, Diagnostics, Graphs, Knobs, Lane, Shell};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
 use poem_ir::GluAct;
@@ -182,7 +182,7 @@ fn fixture() -> Fixture {
     }
 }
 
-fn fire(fixture: &Fixture, knobs: Knobs) -> engine_cuda::Result<(Vec<f32>, Vec<u64>)> {
+fn fire(fixture: &Fixture, knobs: Knobs) -> backend_cuda::Result<(Vec<f32>, Vec<u64>)> {
     let ceiling = TOKENS.next_multiple_of(PAGE);
     let mut shell = Shell::load(Boot {
         trace: fixture.trace.clone(),
@@ -194,7 +194,7 @@ fn fire(fixture: &Fixture, knobs: Knobs) -> engine_cuda::Result<(Vec<f32>, Vec<u
         page_size: PAGE,
         context: ceiling,
         slots: 1,
-        kv_budget: Some(engine_cuda::store::KvSize::Bytes(crate::POOL)),
+        kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
         context_declared: false,
         ordinal: 0,
@@ -205,9 +205,9 @@ fn fire(fixture: &Fixture, knobs: Knobs) -> engine_cuda::Result<(Vec<f32>, Vec<u
         },
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_cuda::experts::Plan::default(),
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        residency: backend_cuda::experts::Plan::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })?;
@@ -227,7 +227,7 @@ fn fire(fixture: &Fixture, knobs: Knobs) -> engine_cuda::Result<(Vec<f32>, Vec<u
 /// read.
 #[test]
 fn a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }

@@ -1,9 +1,9 @@
 //! The rotary family (rope, rope_mrope, act::rope_axes, the fused q norm +
 //! rope) against host references.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::lower::stablehlo::elemwise::{act, rope, rope_mrope};
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::lower::stablehlo::elemwise::{act, rope, rope_mrope};
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
@@ -89,7 +89,7 @@ fn partial_rope_turns_only_the_rotary_pairs_of_q_and_k() {
     let q2 = b.bf16(rows as u32, (qh * hd) as u32, &qs);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(q)?;
                 let k_v = l.read(k)?;
                 let positions_v = l.read(p)?;
@@ -113,7 +113,7 @@ fn partial_rope_turns_only_the_rotary_pairs_of_q_and_k() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(q2)?;
                 let positions_v = l.read(p)?;
                 let o_q = q2;
@@ -165,7 +165,7 @@ fn full_rope_turns_halves_and_interleaved_pairs() {
     let p = b.i32(rows as u32, 1, &pos);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(q)?;
                 let k_v = l.read(k)?;
                 let positions_v = l.read(p)?;
@@ -180,7 +180,7 @@ fn full_rope_turns_halves_and_interleaved_pairs() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(qi)?;
                 let k_v = l.read(ki)?;
                 let positions_v = l.read(p)?;
@@ -249,7 +249,7 @@ fn a_prompt_tall_rope_turns_by_halves_in_one_kernel() {
         let p = b.i32(rows as u32, 1, &pos);
         if !b
             .run(|ctx| {
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let q_v = l.read(q)?;
                     let k_v = l.read(k)?;
                     let positions_v = l.read(p)?;
@@ -299,7 +299,7 @@ fn a_prompt_tall_partial_rope_turns_in_one_kernel() {
     let p = b.i32(rows as u32, 1, &pos);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(q)?;
                 let k_v = l.read(k)?;
                 let positions_v = l.read(p)?;
@@ -383,7 +383,7 @@ fn norm_rope(rows: usize, qh: usize, kh: usize, hd: usize, rot: usize, plus_one:
     let p = b.i32(rows as u32, 1, &pos);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let xs = [
                     rope::Normed {
                         x: l.read(q)?,
@@ -478,7 +478,7 @@ fn the_tail_rope_turns_inverse_interleaved_and_yarn_ramped() {
     let d = b.bf16(rows as u32, w, &xs);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(a)?;
                 let positions_v = l.read(p)?;
                 let o_q = a;
@@ -497,7 +497,7 @@ fn the_tail_rope_turns_inverse_interleaved_and_yarn_ramped() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(c)?;
                 let positions_v = l.read(p)?;
                 let o_q = c;
@@ -516,7 +516,7 @@ fn the_tail_rope_turns_inverse_interleaved_and_yarn_ramped() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(d)?;
                 let positions_v = l.read(p)?;
                 let o_q = d;
@@ -587,7 +587,7 @@ fn yarn_rope_bends_frequencies_and_scales_both_halves() {
     let ki = b.bf16(rows as u32, hd as u32, &ks);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(q)?;
                 let k_v = l.read(k)?;
                 let positions_v = l.read(p)?;
@@ -615,7 +615,7 @@ fn yarn_rope_bends_frequencies_and_scales_both_halves() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(qi)?;
                 let k_v = l.read(ki)?;
                 let positions_v = l.read(p)?;
@@ -702,7 +702,7 @@ fn mrope_reads_each_pairs_axis_in_all_three_forms() {
     }
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(planes[0].0)?;
                 let k_v = l.read(planes[0].1)?;
                 let positions_v = l.read(p)?;
@@ -726,7 +726,7 @@ fn mrope_reads_each_pairs_axis_in_all_three_forms() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(planes[1].0)?;
                 let k_v = l.read(planes[1].1)?;
                 let positions_v = l.read(p)?;
@@ -750,7 +750,7 @@ fn mrope_reads_each_pairs_axis_in_all_three_forms() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let q_v = l.read(planes[2].0)?;
                 let k_v = l.read(planes[2].1)?;
                 let positions_v = l.read(p)?;
@@ -869,7 +869,7 @@ fn rope_axes_turns_each_form_and_the_ladder() {
     if !b
         .run(|ctx| {
             for (f, o) in forms.iter().zip(&outs) {
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let x_v = l.read(src)?;
                     let positions_v = l.read(p)?;
                     let o_o = *o;
@@ -887,7 +887,7 @@ fn rope_axes_turns_each_form_and_the_ladder() {
                     l.land(o_o, v)
                 })?;
             }
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(lsrc)?;
                 let positions_v = l.read(p)?;
                 let o_o = lsrc;

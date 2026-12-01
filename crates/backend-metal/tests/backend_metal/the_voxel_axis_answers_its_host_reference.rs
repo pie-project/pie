@@ -1,11 +1,11 @@
 #![cfg(target_vendor = "apple")]
 
 use crate::common::{bf16_bytes, bf16_floats, bf16_round};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::attn::voxel;
-use engine_metal::kernels_metal::conv::{conv3d, group_norm, resample, rule};
-use engine_metal::kernels_metal::{StateMap, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::attn::voxel;
+use backend_metal::kernels_metal::conv::{conv3d, group_norm, resample, rule};
+use backend_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 type Case = (

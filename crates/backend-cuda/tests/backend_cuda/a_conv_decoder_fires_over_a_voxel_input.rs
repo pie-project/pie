@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::bf16_bits;
-use engine_cuda::serve::{Clips, Seated};
-use engine_cuda::{Boot, Graphs, Knobs, Lane, Recording, Shell};
+use backend_cuda::serve::{Clips, Seated};
+use backend_cuda::{Boot, Graphs, Knobs, Lane, Recording, Shell};
 use poem::ops::conv::{self, ConvShape};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, trace_hybrid};
 use poem_compiler::{Budget, VoxelLadder};
@@ -359,7 +359,7 @@ fn a_conv_decoder_fires_over_a_voxel_input_every_case() {
 }
 
 fn the_decoder_answers_the_reference_for_two_clips_of_different_boxes() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping the conv decoder gate: no CUDA device");
         return;
     }
@@ -595,7 +595,7 @@ fn close(lane: &str, got: &[f32], want: &[f32]) {
 }
 
 fn a_causal_conv_carries_its_frames_across_fires_in_the_lanes_slot() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping the causal conv gate: no CUDA device");
         return;
     }

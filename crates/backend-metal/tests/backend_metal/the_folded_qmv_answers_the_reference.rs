@@ -20,11 +20,11 @@
 //!   bit width    in {2, 4, 8}
 
 use crate::common::{bf16, noise};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::Tensor;
-use engine_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
-use engine_metal::kernels_metal::linear::qmv;
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
+use backend_metal::kernels_metal::linear::qmv;
 use poem_ir::Dtype;
 
 const K: u32 = 2048; // contraction; a multiple of every group size and pack width

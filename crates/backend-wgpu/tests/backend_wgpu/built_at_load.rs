@@ -2,7 +2,7 @@
 //! name) is the load's, never counted as a fire's; what is built outside the
 //! walk, before it or after, is counted, once.
 
-use engine_gpu::serve::Serve as _;
+use backend_gpu::serve::Serve as _;
 
 use crate::backend::{Api, Shell};
 use crate::model_logits::{CONTEXT, fixture, load};
@@ -10,7 +10,7 @@ use crate::model_logits::{CONTEXT, fixture, load};
 /// Builds baseline kernel `name`, which no fire of the load asks for, as a
 /// fire that reached one no walk named would.
 fn build(shell: &Shell, name: &str) -> Vec<&'static str> {
-    let key = engine_gpu::kernels_slang::key(name, engine_gpu::kernels_slang::Tier::Baseline)
+    let key = backend_gpu::kernels_slang::key(name, backend_gpu::kernels_slang::Tier::Baseline)
         .expect("instantiated");
     shell
         .pipelines()

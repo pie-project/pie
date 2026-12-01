@@ -1,8 +1,8 @@
 #![cfg(feature = "device")]
 
 use crate::common_dit::{Lcg, NAME, Rig, WIDTH, Weights, attach, bf, frame, lane};
+use backend_cuda::Recording;
 use engine::Engine;
-use engine_cuda::Recording;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::Stage;
@@ -123,7 +123,7 @@ fn epilogue(rows: u32, width: u32) -> TraceContainer {
 
 #[test]
 fn the_token_class_fires_alone() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

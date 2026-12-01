@@ -3,7 +3,7 @@
 #include "prim/barrier.slang"
 
 // Beam page lists (new-memory/designs/BEAM-PAGE-LISTS.md), the Vulkan /
-// WebGPU port of engine-cuda's `beam_step`, `copy_pages` and `copy_rs_rows`
+// WebGPU port of backend-cuda's `beam_step`, `copy_pages` and `copy_rs_rows`
 // (kernels-cuda/kernels/runtime/channel.cu): the same state layout, records
 // and fault codes. These backends hold no device addresses, so every place
 // is a u32 word index: into the arm's input store (bound whole, from its

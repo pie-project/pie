@@ -7,25 +7,25 @@ use super::outbox::{Outbox, Pool};
 use crate::device::Context;
 use crate::device::alloc::Buffer;
 use crate::device::ctx::{Core, Frame};
-use engine_gpu::backend::Buffer as _;
-use engine_gpu::error::{Fault, Result};
-use engine_gpu::store::Pools;
-use engine_gpu::store::layout::INSTANCE;
+use backend_gpu::backend::Buffer as _;
+use backend_gpu::error::{Fault, Result};
+use backend_gpu::store::Pools;
+use backend_gpu::store::layout::INSTANCE;
 
-use engine::guest_claims::{Claims, Holder, PairClaim, Run};
-use engine_gpu::guest::held::{self, consecutive};
-use engine_gpu::guest::session::{
+use backend_gpu::guest::held::{self, consecutive};
+use backend_gpu::guest::session::{
     HEAP_BINDING, STATUS_BINDING, STATUS_SPAN, STEP_BINDING, StageTables, TABLES_BINDING, bases,
     stage_tables, step_groups, step_records, step_stride,
 };
-use engine_gpu::guest::state::{GuestLayout, Side};
+use backend_gpu::guest::state::{GuestLayout, Side};
+use engine::guest_claims::{Claims, Holder, PairClaim, Run};
 
 /// A span of a pool slot (or run) a guest holds.
 pub type Held = held::Held<crate::device::Api>;
 
 /// Where an instance's or its pair's state lies
-/// ([`engine_gpu::guest::state::Placed`]).
-pub type Pair = engine_gpu::guest::state::Placed<crate::device::Api>;
+/// ([`backend_gpu::guest::state::Placed`]).
+pub type Pair = backend_gpu::guest::state::Placed<crate::device::Api>;
 
 /// Where an instance's tables go: the `Instance` slots the runtime took
 /// for them, and a table's alignment there.
@@ -138,7 +138,7 @@ pub fn device_puts(package: &LaunchPackage, at: usize) -> Result<Vec<u32>> {
     for put in &stage.puts {
         // A put with no local is held on the host: no span to copy, none
         // to check.
-        if let Some(local) = engine_gpu::guest::run::local_of(package, at, put.value)? {
+        if let Some(local) = backend_gpu::guest::run::local_of(package, at, put.value)? {
             puts.push(local);
         }
     }
@@ -173,7 +173,7 @@ fn values_in_heap(
 }
 
 /// Every guest pipeline: one a call of the closed set
-/// ([`engine_gpu::guest::step_calls`]), each from a module of its own, all
+/// ([`backend_gpu::guest::step_calls`]), each from a module of its own, all
 /// on one layout. Built at load, before the engine serves, and shared by
 /// every session: a program registered while serving dispatches these and
 /// builds none. One a bind finds missing it builds then and counts
@@ -220,7 +220,7 @@ impl Mirrors {
                 device,
                 bytes,
                 crate::device::Memory::Device,
-                engine_gpu::books::owners::GUEST_MIRRORS,
+                backend_gpu::books::owners::GUEST_MIRRORS,
             )
         };
         let mirrors = Mirrors {
@@ -352,7 +352,7 @@ pub struct Library {
 impl std::fmt::Debug for Library {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Library")
-            .field("calls", &engine_gpu::guest::step_calls())
+            .field("calls", &backend_gpu::guest::step_calls())
             .field("built", &self.built())
             .finish()
     }
@@ -390,7 +390,7 @@ impl Library {
             });
         core.take_error("create_pipeline_layout")?;
         let started = crate::device::host::Instant::now();
-        let calls = engine_gpu::guest::step_calls();
+        let calls = backend_gpu::guest::step_calls();
         tracing::info!(calls, "building every guest step's pipeline");
         let pipelines: Vec<_> = (0..calls)
             .map(|call| {
@@ -445,7 +445,7 @@ impl Library {
             tracing::warn!(call, %why, "a guest step's pipeline did not build");
         }
         tracing::info!(
-            calls = engine_gpu::guest::step_calls(),
+            calls = backend_gpu::guest::step_calls(),
             built = library.built(),
             ms = started.elapsed().as_millis() as u64,
             total_ms = began.elapsed().as_millis() as u64,
@@ -567,7 +567,7 @@ struct Stage {
     areas: Vec<u32>,
     stride: u64,
 
-    /// Each step's workgroups ([`engine_gpu::guest::session::step_groups`]).
+    /// Each step's workgroups ([`backend_gpu::guest::session::step_groups`]).
     groups: Vec<u32>,
 
     offsets: Vec<u64>,
@@ -578,7 +578,7 @@ struct Stage {
     /// in the order they lie: descriptors, op params, offsets, config.
     tables: [Held; 4],
 
-    /// Its heap ([`engine_gpu::guest::state`]): the side whose state it
+    /// Its heap ([`backend_gpu::guest::state`]): the side whose state it
     /// lies in, its first byte there and its bytes.
     heap: (Side, u64, u64),
 }
@@ -675,7 +675,7 @@ pub struct Session {
     /// The group bound on its pair's taking that it is a member of: the
     /// group's name and the taking ([`Session::join_pair`]).
     pair_group: Option<(u64, u64)>,
-    /// The instance's state and its pair's ([`engine_gpu::guest::state`]),
+    /// The instance's state and its pair's ([`backend_gpu::guest::state`]),
     /// which its stages' heaps and the pair's score room lie in, their
     /// contents dead between fires.
     instance: Pair,
@@ -686,7 +686,7 @@ pub struct Session {
     library: Arc<Library>,
 
     /// The cells its channels keep on the device, by the program's index.
-    cells: engine_gpu::guest::defer::Cells<crate::device::Api>,
+    cells: backend_gpu::guest::defer::Cells<crate::device::Api>,
     /// Passes submitted and not yet waited on, oldest first.
     airborne: std::collections::VecDeque<crate::device::Pending>,
 }
@@ -731,13 +731,13 @@ impl Session {
     pub fn new(
         device: &Context,
         package: &LaunchPackage,
-        code: &[engine_gpu::guest::Lowered],
+        code: &[backend_gpu::guest::Lowered],
         library: Arc<Library>,
         extents: &Extents,
         tables: &Tables<'_>,
         [instance, pair]: [Pair; 2],
         layout: &GuestLayout,
-        cells: engine_gpu::guest::defer::Cells<crate::device::Api>,
+        cells: backend_gpu::guest::defer::Cells<crate::device::Api>,
     ) -> Result<Session> {
         let plans = &package.plans;
         if code.len() != plans.len() {
@@ -762,7 +762,7 @@ impl Session {
             .collect::<Result<Vec<StageTables>>>()?;
         // Every stage's tables and step records, then the status word, in
         // one run of the instance's slots
-        // ([`engine_gpu::guest::session::instance_table_sizes`]), written
+        // ([`backend_gpu::guest::session::instance_table_sizes`]), written
         // at once. The records lie in a pool segment beside storage, so they
         // bind as storage too, each at an offset storage's alignment allows;
         // each states where the instance lies, so they are written once the
@@ -978,7 +978,7 @@ impl Session {
     }
 
     /// Joins the group bound on its pair's taking `group` (its name and the
-    /// taking, [`engine_gpu::guest::state::Takings::group`]), claiming its
+    /// taking, [`backend_gpu::guest::state::Takings::group`]), claiming its
     /// own runs with it: refused by name, and its claims as they stood,
     /// where either overlaps another holder's.
     pub fn join_pair(&mut self, group: Option<(u64, u64)>) -> Result<()> {
@@ -993,10 +993,10 @@ impl Session {
 
     /// The pair's score room, where its program reads captured scores.
     #[must_use]
-    pub fn scores(&self) -> Option<engine_gpu::serve::DeviceCell<crate::device::Api>> {
+    pub fn scores(&self) -> Option<backend_gpu::serve::DeviceCell<crate::device::Api>> {
         let (at, bytes) = self.scores?;
         let (buffer, base) = self.pair.span()?;
-        Some(engine_gpu::serve::DeviceCell {
+        Some(backend_gpu::serve::DeviceCell {
             buffer: buffer.clone(),
             at: base + at,
             bytes,
@@ -1345,7 +1345,7 @@ impl Session {
     pub fn kept_cell(
         &self,
         channel: u32,
-    ) -> Option<engine_gpu::serve::DeviceCell<crate::device::Api>> {
+    ) -> Option<backend_gpu::serve::DeviceCell<crate::device::Api>> {
         self.cells.kept_cell(channel)
     }
 
@@ -1356,7 +1356,7 @@ impl Session {
 
     /// The cells its channels keep on the device.
     #[must_use]
-    pub fn cells(&self) -> &engine_gpu::guest::defer::Cells<crate::device::Api> {
+    pub fn cells(&self) -> &backend_gpu::guest::defer::Cells<crate::device::Api> {
         &self.cells
     }
 
@@ -1460,9 +1460,9 @@ fn build_call(
     one: bool,
 ) -> std::result::Result<wgpu::ComputePipeline, String> {
     let source =
-        engine_gpu::guest::step_module(call).ok_or_else(|| format!("no step call {call}"))?;
+        backend_gpu::guest::step_module(call).ok_or_else(|| format!("no step call {call}"))?;
     let source = widened(call, source)?;
-    let source = <crate::device::Api as engine_gpu::guest::Lower>::lower(call, source)
+    let source = <crate::device::Api as backend_gpu::guest::Lower>::lower(call, source)
         .map_err(|why| why.to_string())?;
     let source = if one { merged(call, source)? } else { source };
     let source = compacted(call, &source)?;
@@ -1485,7 +1485,7 @@ fn build_call(
                 label: Some("pie guest"),
                 layout: Some(pipeline_layout),
                 module: &module,
-                entry_point: Some(engine_gpu::guest::ENTRY),
+                entry_point: Some(backend_gpu::guest::ENTRY),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             })
@@ -1650,7 +1650,7 @@ fn build_stage(
     library: &Library,
     resolved: StageTables,
     tables: [Held; 4],
-    lowered: &engine_gpu::guest::Lowered,
+    lowered: &backend_gpu::guest::Lowered,
     args: Held,
     stride: u64,
     heap: (Side, u64, u64),
@@ -1789,12 +1789,12 @@ mod tests {
             budget: Some(1 << 30),
         };
         let device = Context::bind(&crate::api::DeviceBoot::default(), allowance).unwrap();
-        let owner = engine_gpu::books::owners::TEST;
+        let owner = backend_gpu::books::owners::TEST;
         let outbox = Buffer::with(
             &device,
             4096,
             crate::device::alloc::Memory::Readback,
-            engine_gpu::books::owners::GUEST,
+            backend_gpu::books::owners::GUEST,
         )
         .unwrap();
         let mut segment = Buffer::zeroed(&device, 8192, owner).unwrap();
@@ -1933,12 +1933,12 @@ mod tests {
             budget: Some(1 << 30),
         };
         let device = Context::bind(&crate::api::DeviceBoot::default(), allowance).unwrap();
-        let owner = engine_gpu::books::owners::TEST;
+        let owner = backend_gpu::books::owners::TEST;
         let outbox = Buffer::with(
             &device,
             4096,
             crate::device::alloc::Memory::Readback,
-            engine_gpu::books::owners::GUEST,
+            backend_gpu::books::owners::GUEST,
         )
         .unwrap();
         let mut segment = Buffer::zeroed(&device, 8192, owner).unwrap();

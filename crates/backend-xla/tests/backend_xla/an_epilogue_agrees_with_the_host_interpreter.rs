@@ -12,9 +12,9 @@
 
 use std::collections::BTreeMap;
 
-use engine_xla::device::Device;
-use engine_xla::guest::run::{Bound, Member, OnDevice, Stages, step_group};
-use engine_xla::readout::{Kept, Plane, Seat};
+use backend_xla::device::Device;
+use backend_xla::guest::run::{Bound, Member, OnDevice, Stages, step_group};
+use backend_xla::readout::{Kept, Plane, Seat};
 use eta_compiler::plan::compile_bound;
 use eta_exec::{ExecPlan, InterpInstance, PassInputs, StepOutcome, Value};
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
@@ -117,7 +117,7 @@ fn plan_over(container: TraceContainer, vocab: u32, lanes: usize) -> ExecPlan {
     let launch = eta_compiler::codegen::launch::build(&bound, &stages);
     let plan = eta_exec::adopt_launch_package(launch).expect("the package adopts");
     assert!(plan.executable, "{:?}", plan.reject_reason);
-    if let Err(why) = engine_xla::guest::admits(&plan.package) {
+    if let Err(why) = backend_xla::guest::admits(&plan.package) {
         panic!("the program has no device form: {why}");
     }
     plan
@@ -164,7 +164,7 @@ fn host(
 
 struct Dev {
     device: Device,
-    _lock: engine_xla::bench::DeviceLock,
+    _lock: backend_xla::bench::DeviceLock,
 }
 
 fn device() -> Option<Dev> {
@@ -174,7 +174,7 @@ fn device() -> Option<Dev> {
         eprintln!("no PJRT plugin named: skipping");
         return None;
     }
-    let lock = engine_xla::bench::lock_device();
+    let lock = backend_xla::bench::lock_device();
     match Device::open(None, 0) {
         Ok(device) => Some(Dev {
             device,
@@ -217,7 +217,7 @@ fn kept(device: &Device, plane: &[f32], rows: u32, layout: Vec<(u32, u32)>) -> K
 /// Where the program reads its outputs for the fire's lane `lane`,
 /// attached over that one lane.
 fn bound(plan: &ExecPlan, kept: &Kept, lane: usize) -> Vec<Bound> {
-    engine_xla::guest::run::bound(plan, Some(kept), lane as u32, 1)
+    backend_xla::guest::run::bound(plan, Some(kept), lane as u32, 1)
         .expect("the program reads its own lane")
         .expect("the lane binds")
 }
@@ -301,7 +301,7 @@ fn logits_plane(rows: u32, vocab: u32, seed: u64) -> Vec<f32> {
 const ROWS: u32 = 8;
 const VOCAB: u32 = 4096;
 
-/// engine-cuda's epilogue: softmax, gather_row, argmax, top-k, row sums.
+/// backend-cuda's epilogue: softmax, gather_row, argmax, top-k, row sums.
 fn statistics() -> (TraceContainer, Vec<u32>) {
     let mut p = Program::new();
     let (_, temp) = p.input(Shape::vector(1), Dtype::F32);
@@ -605,7 +605,7 @@ fn rowwise(rows: u32, vocab: u32) -> (TraceContainer, Vec<u32>) {
     (p.container(), outs)
 }
 
-/// engine-cuda's acceptance rule: sort, cumsum, scatter_set, casts, counts.
+/// backend-cuda's acceptance rule: sort, cumsum, scatter_set, casts, counts.
 fn acceptance() -> (TraceContainer, Vec<u32>) {
     let mut p = Program::new();
     let (_, entropy) = p.input(Shape::vector(ROWS), Dtype::F32);
@@ -1350,7 +1350,7 @@ fn a_guest_reads_no_row_past_its_own_lanes(device: &Device, stages: &mut Stages)
     }
 
     // Attached over both lanes, its two rows are its own.
-    let both = engine_xla::guest::run::bound(&plan, Some(&kept), 0, 2)
+    let both = backend_xla::guest::run::bound(&plan, Some(&kept), 0, 2)
         .expect("the program reads its own lanes")
         .expect("the lanes bind");
     assert_eq!(both[0].seat, Seat { first: 0, count: 2 });
@@ -1365,7 +1365,7 @@ fn a_guest_reads_no_row_past_its_own_lanes(device: &Device, stages: &mut Stages)
     // A program reading its lane 1, attached over lane 0 alone.
     let (container, _) = row_peaks(1, 1);
     let plan = plan_over(container, VOCAB, 2);
-    let refused = engine_xla::guest::run::bound(&plan, Some(&kept), 0, 1)
+    let refused = backend_xla::guest::run::bound(&plan, Some(&kept), 0, 1)
         .expect_err("a program reading a lane it is not attached over binds nothing");
     assert!(
         refused.contains("reads output `logits` of its lane 1, and it is attached over 1 lane(s)"),
@@ -1447,7 +1447,7 @@ fn carrying(vocab: u32) -> (TraceContainer, u32) {
 fn carried_cells_answer_what_the_rings_answer(device: &Device, stages: &mut Stages) {
     let (container, out) = carrying(VOCAB);
     let plan = plan_of(container, VOCAB);
-    let carried = engine_xla::guest::carried_channels(&plan.package);
+    let carried = backend_xla::guest::carried_channels(&plan.package);
     assert_eq!(
         carried,
         vec![0, 1],
@@ -1466,10 +1466,12 @@ fn carried_cells_answer_what_the_rings_answer(device: &Device, stages: &mut Stag
     let mut device_insts: Vec<InterpInstance> = seeds.iter().map(|s| instance(&plan, s)).collect();
     let mut host_insts: Vec<InterpInstance> = seeds.iter().map(|s| instance(&plan, s)).collect();
     // A small pool: each lane's cells in rows of their own, the sink last.
-    let words = engine_xla::guest::carried_words(&plan.package);
+    let words = backend_xla::guest::carried_words(&plan.package);
     let per_lane: u32 = words
         .iter()
-        .map(|&(_, w)| (engine_xla::guest::lower::cell_rows(w as usize) as u32).next_multiple_of(2))
+        .map(|&(_, w)| {
+            (backend_xla::guest::lower::cell_rows(w as usize) as u32).next_multiple_of(2)
+        })
         .sum();
     let pool_rows = per_lane * lanes + 8;
     let sink_row = pool_rows - 8;
@@ -1480,7 +1482,7 @@ fn carried_cells_answer_what_the_rings_answer(device: &Device, stages: &mut Stag
                 .iter()
                 .map(|&(c, w)| {
                     let first = at;
-                    at += (engine_xla::guest::lower::cell_rows(w as usize) as u32)
+                    at += (backend_xla::guest::lower::cell_rows(w as usize) as u32)
                         .next_multiple_of(2);
                     (c, first)
                 })
@@ -1498,7 +1500,7 @@ fn carried_cells_answer_what_the_rings_answer(device: &Device, stages: &mut Stag
             .zip(&cells)
             .map(|(i, c)| (i, c.as_slice()))
             .collect();
-        engine_xla::guest::run::write_cells(
+        backend_xla::guest::run::write_cells(
             device,
             &plan,
             &mut pool,
@@ -1548,7 +1550,7 @@ fn carried_cells_answer_what_the_rings_answer(device: &Device, stages: &mut Stag
     // Back to the rings: the cells the device carried are the interpreter's.
     let whole = pool.as_ref().expect("the pool");
     for (inst, c) in device_insts.iter().zip(&cells) {
-        engine_xla::guest::run::read_cells(&plan, whole, c, inst).expect("the cells come back");
+        backend_xla::guest::run::read_cells(&plan, whole, c, inst).expect("the cells come back");
     }
     for (d, h) in device_insts.iter().zip(&host_insts) {
         for c in 0..2 {

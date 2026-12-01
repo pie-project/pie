@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
 use super::ctx::{Context, Core};
 
@@ -572,11 +572,11 @@ impl Pipelines {
     /// shader stage, both counts read from the module it is compiled from.
     pub fn hold(device: &Context, file: &'static str, key: &'static str) -> Result<()> {
         let (own, pool) = storage(file, key, device.core().one_segment())?;
-        engine_gpu::storage_buffers(key, own, pool, device.storage_buffers())
+        backend_gpu::storage_buffers(key, own, pool, device.storage_buffers())
     }
 
     /// The bind groups made so far: each cache miss
-    /// ([`engine_gpu::serve::Serve::bound`]).
+    /// ([`backend_gpu::serve::Serve::bound`]).
     #[must_use]
     pub fn bound(&self) -> u64 {
         self.bind_misses.get()
@@ -615,7 +615,7 @@ impl Pipelines {
     }
 
     /// The pipeline of kernels-slang's module `key` (an instantiation at a
-    /// tier, `engine_gpu::kernels_slang::key`), from `file`; built on first use.
+    /// tier, `backend_gpu::kernels_slang::key`), from `file`; built on first use.
     pub fn get(
         &self,
         device: &Context,
@@ -632,7 +632,7 @@ impl Pipelines {
         #[cfg(target_arch = "wasm32")]
         tracing::info!(
             key,
-            form = if one && engine_gpu::kernels_slang::wgsl_one_segment(key).is_some() {
+            form = if one && backend_gpu::kernels_slang::wgsl_one_segment(key).is_some() {
                 "s1"
             } else {
                 "4"
@@ -689,16 +689,16 @@ impl Pipelines {
 /// the pool laid whole in one binding.
 #[must_use]
 pub fn one_segment(limit: u32) -> bool {
-    limit < engine_gpu::kernels_slang::POOL_OWN_MAX + engine_gpu::kernels_slang::SEGMENTS as u32
+    limit < backend_gpu::kernels_slang::POOL_OWN_MAX + backend_gpu::kernels_slang::SEGMENTS as u32
 }
 
 /// kernels-slang's module `key` of `file`, as this shell compiles it: its
 /// one-segment form where `one` (and `key` binds the pool).
 fn module(file: &'static str, key: &'static str, one: bool) -> Result<String> {
-    if one && let Some(wgsl) = engine_gpu::kernels_slang::wgsl_one_segment(key) {
+    if one && let Some(wgsl) = backend_gpu::kernels_slang::wgsl_one_segment(key) {
         return Ok(without_subgroup_enable(&promote_storage(wgsl)));
     }
-    let wgsl = engine_gpu::kernels_slang::wgsl(key).ok_or(Fault::Shader {
+    let wgsl = backend_gpu::kernels_slang::wgsl(key).ok_or(Fault::Shader {
         file,
         entrypoint: key,
         why: "kernels-slang holds no WGSL module by that key (built without \
@@ -849,7 +849,7 @@ fn build(
     // Every kernel is held here, at the latest: one the adapter cannot
     // bind is refused by its counts, not as a pipeline that failed to
     // validate.
-    engine_gpu::storage_buffers(
+    backend_gpu::storage_buffers(
         name,
         declared.own,
         declared.pool,

@@ -425,7 +425,10 @@ pub fn cast_bf16_to_f32(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error
     if x.dtype != Dtype::Bf16 || o.dtype != Dtype::F32 {
         return Err(refuse(
             OP,
-            format!("cast_bf16_to_f32 expects Bf16 -> F32, got {:?} -> {:?}", x.dtype, o.dtype),
+            format!(
+                "cast_bf16_to_f32 expects Bf16 -> F32, got {:?} -> {:?}",
+                x.dtype, o.dtype
+            ),
         ));
     }
     activation(ctx, OP, "cast_bf16_to_f32", x, o)
@@ -434,7 +437,10 @@ pub fn cast_bf16_to_f32(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error
 pub fn fill(ctx: &Ctx<'_>, value: f32, y: Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.fill";
     if y.dtype != Dtype::F32 {
-        return Err(Error::DtypeUnsupported { op: OP, dtype: y.dtype });
+        return Err(Error::DtypeUnsupported {
+            op: OP,
+            dtype: y.dtype,
+        });
     }
     ctx.fire(
         Fire::at(FILE, "fill_float32").apply(Grid::of(elementwise(OP, y.width, y.rows)?, GROUP)),

@@ -2,7 +2,7 @@
 //! forked off one prompt publish their token ids, positions, the slots
 //! their rows land in (working-set slots, whose pages the lane's
 //! translation table names) and KV extents on channels, and the engine
-//! resolves the fire's geometry from those cells (engine-cuda `program/ports.rs` + `serve/prepare.rs`). Each
+//! resolves the fire's geometry from those cells (backend-cuda `program/ports.rs` + `serve/prepare.rs`). Each
 //! beam's logits, read back through the guest's `logits` intrinsic, answer
 //! what the host path answers for the same beams stated on the lanes, for
 //! two decode steps.
@@ -441,7 +441,7 @@ fn device_fed_tokens_reach_the_next_fire() {
         .iter()
         .map(|r| {
             let mut got: Vec<u32> = (0..r.footprint.slots)
-                .map(|_| refs.take(engine_xla::store::layout::CHANNEL))
+                .map(|_| refs.take(backend_xla::store::layout::CHANNEL))
                 .collect();
             got.sort_unstable();
             assert!(

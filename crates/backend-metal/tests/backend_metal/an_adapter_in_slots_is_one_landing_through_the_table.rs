@@ -9,12 +9,12 @@
 //! lanes read the same logits; a forgotten id reads the zero plane; and its
 //! content key is the digest CUDA states for the same sink and seeds.
 
+use backend_metal::serve::Seated;
+use backend_metal::store::layout::ADAPTER;
+use backend_metal::{Lane, Shell};
 use engine::chunk::SlotCopy;
 use engine::program::InstanceId;
 use engine::transfer::MemoryDomain;
-use engine_metal::serve::Seated;
-use engine_metal::store::layout::ADAPTER;
-use engine_metal::{Lane, Shell};
 
 use super::a_scattered_pool_serves_the_same_logits::{Fixture, fixture_of, load_with, word};
 
@@ -74,10 +74,10 @@ fn the_adapter_key_is_cudas_digest_of_the_sink() {
     let a: Vec<u8> = (0u8..16).collect();
     let b: Vec<u8> = (100u8..124).collect();
     let key =
-        engine_metal::api::adapter_digest(5, [("lora_a", &a[..]), ("lora_b", &b[..])].into_iter());
+        backend_metal::api::adapter_digest(5, [("lora_a", &a[..]), ("lora_b", &b[..])].into_iter());
     assert_eq!(key, PINNED, "the digest CUDA's adapter_key_of states");
     assert_ne!(
-        engine_metal::api::adapter_digest(5, [("lora_a", &a[..]), ("lora_b", &a[..])].into_iter()),
+        backend_metal::api::adapter_digest(5, [("lora_a", &a[..]), ("lora_b", &a[..])].into_iter()),
         key,
         "other planes key otherwise"
     );
@@ -89,7 +89,7 @@ const PINNED: u128 = 0x48d3_ea2e_650c_f1e9_8eff_b3e0_9bc8_eb41;
 #[test]
 fn an_adapter_in_slots_is_one_landing_through_the_table() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }

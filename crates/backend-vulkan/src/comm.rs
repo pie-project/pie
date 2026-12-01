@@ -5,7 +5,7 @@ pub mod vk_ipc;
 use std::sync::{Arc, Barrier};
 
 use crate::device::{Buffer, Context};
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
 const SLOT_ALIGN: u64 = 256;
 
@@ -30,7 +30,7 @@ impl Group {
         let band = Buffer::zeroed(
             device,
             slot_bytes * u64::from(world),
-            engine_gpu::books::owners::COLLECTIVE,
+            backend_gpu::books::owners::COLLECTIVE,
         )?;
         Ok(Group {
             band: Arc::new(band),

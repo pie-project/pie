@@ -1,4 +1,4 @@
-//! engine-cuda's twin gate on xla: a channel-fed voxel input lands the committed cell.
+//! backend-cuda's twin gate on xla: a channel-fed voxel input lands the committed cell.
 
 use crate::common_dit;
 

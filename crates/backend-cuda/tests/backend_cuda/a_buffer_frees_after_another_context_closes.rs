@@ -4,11 +4,11 @@
 //! destroyed stream (a multi-tenant server opens and closes contexts as
 //! tenants come and go).
 
-use engine_cuda::device::{Buffer, Context};
+use backend_cuda::device::{Buffer, Context};
 
 #[test]
 fn a_buffer_frees_after_another_context_closes() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }

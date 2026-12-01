@@ -5,7 +5,7 @@
 //! the tiled one at its 64- and 32-channel tiles, taps spread in time, and
 //! output rows past every clip landing zero.
 
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -187,16 +187,16 @@ fn the_conv3d_answers_the_reference() {
         let b = case.bias.then(|| t(bb, 1, case.c_out, Dtype::F32));
         let (front, back) = case.pad();
         let u3 = |v: [usize; 3]| v.map(|n| n as u32);
-        let conv = engine_gpu::kernels_slang::conv::conv3d::Conv3d {
+        let conv = backend_gpu::kernels_slang::conv::conv3d::Conv3d {
             k: u3(K),
             stride: u3(STRIDE),
             pad: u3(front),
             pad_back: u3(back),
             causal_t: case.causal,
             time_pad: if case.replicate {
-                engine_gpu::kernels_slang::conv::conv3d::TimePad::Replicate
+                backend_gpu::kernels_slang::conv::conv3d::TimePad::Replicate
             } else {
-                engine_gpu::kernels_slang::conv::conv3d::TimePad::Zero
+                backend_gpu::kernels_slang::conv::conv3d::TimePad::Zero
             },
             dilation: [case.dilation as u32, 1, 1],
             depthwise: case.depthwise,
@@ -212,7 +212,7 @@ fn the_conv3d_answers_the_reference() {
             &[want],
             &|g, o| {
                 g.run(|c| {
-                    engine_gpu::kernels_slang::conv::conv3d::conv3d(
+                    backend_gpu::kernels_slang::conv::conv3d::conv3d(
                         c,
                         x,
                         grid,

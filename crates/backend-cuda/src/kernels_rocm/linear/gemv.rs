@@ -864,7 +864,7 @@ fn turn_launch(
 }
 
 /// The rates step's probe of the on-chip read rate (`[rates] cached_gbps`,
-/// engine-cuda `rates`): `blocks` blocks each read one `set_packs`-pack
+/// backend-cuda `rates`): `blocks` blocks each read one `set_packs`-pack
 /// (16-byte) set of the `sets` at `sets_base` once, block b the set b %
 /// `sets`, as a normed skinny product's blocks read its rows. `sink` holds
 /// `blocks` floats and is written by none.

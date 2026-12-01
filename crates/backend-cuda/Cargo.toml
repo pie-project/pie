@@ -1,15 +1,15 @@
 [package]
-name = "engine-cuda"
+name = "backend-cuda"
 version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "The menlo CUDA engine's dispatch layer: a Run that resolves plan ids to device handles and answers every Dispatch* trait by calling kernels-cuda entries on the stream Ctx. Merges into engine-cuda when the old stack is deleted."
+description = "The menlo CUDA engine's dispatch layer: a Run that resolves plan ids to device handles and answers every Dispatch* trait by calling kernels-cuda entries on the stream Ctx. Merges into backend-cuda when the old stack is deleted."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
 [lib]
-name = "engine_cuda"
+name = "backend_cuda"
 path = "src/lib.rs"
 
 [dependencies]
@@ -21,7 +21,7 @@ toml = "1.1"
 tracing = "0.1"
 libc = "0.2"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
-pie-kernel-abi = { path = "../pie-kernel-abi" }
+pie-kernel-abi = { path = "../kernel-abi" }
 poem-loop = { path = "../poem-loop" }
 
 engine = { path = "../engine" }
@@ -92,7 +92,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-engine-cuda = { path = ".", features = ["test-pins", "fault-injection"] }
+backend-cuda = { path = ".", features = ["test-pins", "fault-injection"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 eta-dsl = { package = "pie-eta-dsl", path = "../eta-dsl" }
 inferlet = { path = "../inferlet" }

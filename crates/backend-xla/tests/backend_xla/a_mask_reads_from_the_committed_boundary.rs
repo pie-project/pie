@@ -7,8 +7,8 @@
 //! not what they read with no mask (the hidden key is hidden). Skipped
 //! without a PJRT plugin.
 
+use backend_xla::{Lane, Seated, Shell};
 use engine::fire::{Mask, Masking};
-use engine_xla::{Lane, Seated, Shell};
 use poem::Request;
 
 use crate::common_llm::{Model, Refs};

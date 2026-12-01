@@ -286,7 +286,7 @@ impl Shell {
                         outcome.fault_lanes(
                             lane32..lane32 + 1,
                             Some(instance),
-                            &engine::beam::fault_reason(word, lane, "engine-cuda"),
+                            &engine::beam::fault_reason(word, lane, "backend-cuda"),
                         );
                     }
                 }

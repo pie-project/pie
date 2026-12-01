@@ -3,7 +3,7 @@
 //! frames, heads 64 and 300 wide (two of the instantiations), and rows past
 //! every clip landing zero.
 
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -82,7 +82,7 @@ fn the_voxel_attention_answers_the_reference() {
                 &|g| vec![(g.up(&vec![7.0; n]).0, n, false)],
                 &[want],
                 &|g, o| {
-                    use engine_gpu::kernels_slang::attn::voxel;
+                    use backend_gpu::kernels_slang::attn::voxel;
                     let segment = if frames == 0 {
                         voxel::Segment::Clip
                     } else {

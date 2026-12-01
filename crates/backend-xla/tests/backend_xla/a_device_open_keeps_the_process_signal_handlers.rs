@@ -39,7 +39,7 @@ fn signal_probe() {
     // what each signal reaches now (a function's address may differ by cast)
     let mine: Vec<_> = SIGNALS.iter().map(|&sig| handler_of(sig)).collect();
     // the plugin loaded and initialized: no chip taken
-    if engine_xla::pjrt::Api::discover(None).is_err() {
+    if backend_xla::pjrt::Api::discover(None).is_err() {
         println!("PROBE no device");
         return;
     }

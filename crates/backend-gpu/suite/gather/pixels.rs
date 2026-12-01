@@ -3,7 +3,7 @@
 //! taps of each patch (bilinear and by axis).
 
 use crate::gpu::{Gpu, landed};
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 #[test]
@@ -47,7 +47,7 @@ fn the_pixels_answer_the_reference() {
             &[want],
             &|g, o| {
                 g.run(|c| {
-                    engine_gpu::kernels_slang::gather::pixels::pixels(
+                    backend_gpu::kernels_slang::gather::pixels::pixels(
                         c,
                         xt,
                         patch as u32,
@@ -124,7 +124,7 @@ fn the_pixels_answer_the_reference() {
         };
         let (ids, ws) = fresh(&mut gpu);
         gpu.run(|c| {
-            engine_gpu::kernels_slang::gather::pixels::grid_taps(
+            backend_gpu::kernels_slang::gather::pixels::grid_taps(
                 c,
                 t(pb, n, 3, Dtype::I32),
                 t(gb, 2, 3, Dtype::I32),

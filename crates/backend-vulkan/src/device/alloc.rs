@@ -3,14 +3,14 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use ash::vk;
-use engine_gpu::pread::pread_jobs;
+use backend_gpu::pread::pread_jobs;
 
-use engine_gpu::Owner;
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::Owner;
+use backend_gpu::error::{Fault, Result};
 
 use super::ctx::{Context, Core, STAGING_BYTES, note_reservation};
 
-pub use engine_gpu::Memory;
+pub use backend_gpu::Memory;
 
 pub(crate) struct Raw {
     pub(crate) core: Arc<Core>,
@@ -60,7 +60,7 @@ impl Raw {
             Memory::Device => prefers(F::DEVICE_LOCAL).or_else(|| prefers(F::empty())),
             // The fire block: the host writes it each fire and every dispatch
             // reads it, so it lies on the device where the host can map it.
-            Memory::Host if owner == engine_gpu::books::owners::UNIFORMS => {
+            Memory::Host if owner == backend_gpu::books::owners::UNIFORMS => {
                 prefers(F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT)
                     .or_else(|| prefers(F::HOST_VISIBLE | F::HOST_COHERENT))
                     .or_else(|| prefers(F::HOST_VISIBLE))
@@ -82,11 +82,11 @@ impl Raw {
         // (`guest::session`), beside everything bound as storage.
         // The fire block holds each dispatch's scalars, bound as a uniform,
         // and its group counts, read by an indirect dispatch.
-        let uniform = if owner == engine_gpu::books::owners::POOL
-            || owner == engine_gpu::books::owners::GUEST
+        let uniform = if owner == backend_gpu::books::owners::POOL
+            || owner == backend_gpu::books::owners::GUEST
         {
             vk::BufferUsageFlags::UNIFORM_BUFFER
-        } else if owner == engine_gpu::books::owners::UNIFORMS {
+        } else if owner == backend_gpu::books::owners::UNIFORMS {
             vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER
         } else {
             vk::BufferUsageFlags::empty()
@@ -454,7 +454,7 @@ impl Buffer {
     }
 }
 
-impl engine_gpu::Buffer<super::Api> for Buffer {
+impl backend_gpu::Buffer<super::Api> for Buffer {
     fn with(device: &Context, bytes: u64, kind: Memory, owner: Owner) -> Result<Buffer> {
         Buffer::with(device, bytes, kind, owner)
     }

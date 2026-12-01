@@ -3,14 +3,14 @@ pub mod flavor;
 use std::path::Path;
 use std::path::PathBuf;
 
-#[cfg(any(feature = "engine-cuda", feature = "net", test))]
+#[cfg(any(feature = "backend-cuda", feature = "net", test))]
 use anyhow::Context;
 use anyhow::{Result, anyhow};
 
-#[cfg(feature = "engine-cuda")]
-use engine_cuda::comm::Transport;
-#[cfg(feature = "engine-cuda")]
-use engine_cuda::{DeviceBoot, Diagnostics, Knobs, QueueMasks, World, ordinal_of};
+#[cfg(feature = "backend-cuda")]
+use backend_cuda::comm::Transport;
+#[cfg(feature = "backend-cuda")]
+use backend_cuda::{DeviceBoot, Diagnostics, Knobs, QueueMasks, World, ordinal_of};
 
 #[cfg(feature = "cuda")]
 fn ensure_nvenc_registered() {
@@ -23,7 +23,7 @@ use crate::config;
 use crate::config::CerebrasEngineOptions;
 #[cfg(feature = "net")]
 use crate::config::CpuEngineOptions;
-#[cfg(feature = "engine-cuda")]
+#[cfg(feature = "backend-cuda")]
 use crate::config::CudaEngineOptions;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 use crate::config::MetalEngineOptions;
@@ -37,7 +37,7 @@ use crate::config::XlaEngineOptions;
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum EngineOptions {
-    #[cfg(feature = "engine-cuda")]
+    #[cfg(feature = "backend-cuda")]
     Cuda(CudaEngineOptions),
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     Metal(MetalEngineOptions),
@@ -130,10 +130,10 @@ fn budgets_of_ceiling(
     }
 }
 
-#[cfg(any(feature = "engine-cuda", test))]
+#[cfg(any(feature = "backend-cuda", test))]
 use engine::load::{CUDA_FIRE_LANES, CUDA_PAGE_SIZE};
 
-#[cfg(any(feature = "engine-cuda", test))]
+#[cfg(any(feature = "backend-cuda", test))]
 fn cuda_budgets(max_context: Option<u32>, declared: Option<u32>) -> engine::Budgets {
     let page_size = CUDA_PAGE_SIZE;
     let stated = max_context.filter(|&len| len > 0);
@@ -163,7 +163,7 @@ fn cuda_budgets(max_context: Option<u32>, declared: Option<u32>) -> engine::Budg
     }
 }
 
-#[cfg(feature = "engine-cuda")]
+#[cfg(feature = "backend-cuda")]
 fn device_boot(
     opts: &CudaEngineOptions,
     home: &Path,
@@ -211,7 +211,7 @@ fn device_boot(
     })
 }
 
-#[cfg(feature = "engine-cuda")]
+#[cfg(feature = "backend-cuda")]
 fn dump_device_boot(home: &Path, boot: &DeviceBoot, group_id: usize, rank: Option<usize>) {
     let dir = home.join("logs");
     let name = match rank {
@@ -339,7 +339,7 @@ fn default_disk_kv_dir(
     Ok(())
 }
 
-#[cfg(feature = "engine-cuda")]
+#[cfg(feature = "backend-cuda")]
 /// The context the model at `snapshot_dir` declares, stretched by the yarn
 /// factor a deployment turns at past the config.
 fn declared_context(
@@ -434,7 +434,7 @@ pub(crate) fn wgpu_boot_doc(
 /// Opens a local non-CPU engine from [`EngineOptions`] and returns its
 /// `(EngineBox, Budgets, Platform, kind)`.
 #[cfg_attr(
-    not(feature = "engine-cuda"),
+    not(feature = "backend-cuda"),
     allow(
         unused_variables,
         unreachable_code,
@@ -465,7 +465,7 @@ fn open_local_engine(
     );
     match options {
         #[cfg(not(any(
-            feature = "engine-cuda",
+            feature = "backend-cuda",
             feature = "vulkan",
             feature = "wgpu",
             feature = "xla",
@@ -474,7 +474,7 @@ fn open_local_engine(
             all(feature = "metal", target_vendor = "apple")
         )))]
         _ => unreachable!("`EngineOptions` has no variants in this build"),
-        #[cfg(feature = "engine-cuda")]
+        #[cfg(feature = "backend-cuda")]
         EngineOptions::Cuda(opts) => {
             #[cfg(feature = "cuda")]
             ensure_nvenc_registered();
@@ -482,7 +482,7 @@ fn open_local_engine(
             if opts.verbose {
                 dump_device_boot(home, &boot, group_id, None);
             }
-            let backend = engine_cuda::open(boot, runtime::engine::load::contract_for)
+            let backend = backend_cuda::open(boot, runtime::engine::load::contract_for)
                 .map(|engine| Box::new(engine) as DriverBox)
                 .map_err(::anyhow::Error::msg)?;
             Ok((
@@ -497,7 +497,7 @@ fn open_local_engine(
             let boot_doc = metal_boot_doc(opts.diagnostics.as_deref(), home, cache_dir, measure);
             let backend = opened.map_or_else(
                 || {
-                    engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                    backend_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map(|engine| Box::new(engine) as DriverBox)
                         .map_err(::anyhow::Error::msg)
                 },
@@ -520,7 +520,7 @@ fn open_local_engine(
             );
             let backend = opened.map_or_else(
                 || {
-                    engine_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                    backend_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map(|engine| Box::new(engine) as DriverBox)
                         .map_err(::anyhow::Error::msg)
                 },
@@ -540,7 +540,7 @@ fn open_local_engine(
             );
             let backend = opened.map_or_else(
                 || {
-                    engine_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                    backend_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map(|engine| Box::new(engine) as DriverBox)
                         .map_err(::anyhow::Error::msg)
                 },
@@ -570,7 +570,7 @@ fn open_local_engine(
             }
             let backend = opened.map_or_else(
                 || {
-                    engine_xla::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                    backend_xla::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map(|engine| Box::new(engine) as DriverBox)
                         .map_err(::anyhow::Error::msg)
                 },
@@ -612,7 +612,7 @@ fn open_local_engine(
             doc.insert("cerebras".into(), toml::Value::Table(cerebras));
             let boot_doc = toml::to_string(&doc)?;
             let backend =
-                engine_cerebras::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                backend_cerebras::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                     .map_err(::anyhow::Error::msg)?;
             let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
             Ok((backend, budgets, poem_ir::Platform::Cerebras, "cerebras"))
@@ -625,7 +625,7 @@ fn open_local_engine(
 }
 
 #[cfg_attr(
-    not(feature = "engine-cuda"),
+    not(feature = "backend-cuda"),
     allow(
         unused_variables,
         unreachable_code,
@@ -680,7 +680,7 @@ pub(crate) fn create_engine_backend(
         opened,
     )?;
     #[cfg_attr(
-        not(feature = "engine-cuda"),
+        not(feature = "backend-cuda"),
         allow(
             unreachable_code,
             reason = "`EngineOptions` has no variants in this build"
@@ -973,7 +973,7 @@ fn cap_loopback_vram(
     {
         residency.device.budget = Some(default_bytes);
     }
-    // `engine-cuda` enforces `device.budget` against card-wide `total - free`;
+    // `backend-cuda` enforces `device.budget` against card-wide `total - free`;
     // when multiple OS shard processes share one GPU on loopback, partition the
     // per-process KV ceiling (`ceiling / (3 * N)`) so each rank reserves room
     // for sibling weights, CUDA contexts, and concurrent arming peaks instead
@@ -1018,9 +1018,9 @@ fn unified_device_capacity(platform: poem_ir::Platform) -> Option<u64> {
     }
     #[cfg(all(feature = "metal", target_vendor = "apple"))]
     {
-        let ctx = engine_metal::device::Context::bind().ok()?;
+        let ctx = backend_metal::device::Context::bind().ok()?;
         Some(
-            engine_metal::device::ctx::wired_limit()
+            backend_metal::device::ctx::wired_limit()
                 .unwrap_or_else(|| ctx.recommended_working_set()),
         )
     }
@@ -1331,7 +1331,7 @@ fn open_gpu_endpoints(
             // metal shard's page and fire top), as a local stage of that
             // engine does: the stage trace is lowered with those budgets.
             let b = match (kind.as_str(), shard.fire_ceiling()) {
-                #[cfg(feature = "engine-cuda")]
+                #[cfg(feature = "backend-cuda")]
                 ("cuda", _) => cuda_budgets(max_context, declared_context(snapshot_dir, overrides)),
                 (_, Some(ceiling)) => budgets_of_ceiling(ceiling, max_context),
                 _ => remote_fallback_budgets(),
@@ -2941,7 +2941,7 @@ pub fn calculate_topology(world_size: usize, tp_degree: usize) -> Result<Vec<Vec
 }
 
 #[cfg_attr(
-    not(feature = "engine-cuda"),
+    not(feature = "backend-cuda"),
     allow(
         unused_variables,
         unreachable_code,
@@ -2951,7 +2951,7 @@ pub fn calculate_topology(world_size: usize, tp_degree: usize) -> Result<Vec<Vec
 )]
 pub(crate) fn build_options(e: &config::EngineConfig, flavor: Flavor) -> Result<EngineOptions> {
     match flavor {
-        #[cfg(feature = "engine-cuda")]
+        #[cfg(feature = "backend-cuda")]
         Flavor::Cuda => {
             let mut c: CudaEngineOptions = e.options_as()?;
             let device = e

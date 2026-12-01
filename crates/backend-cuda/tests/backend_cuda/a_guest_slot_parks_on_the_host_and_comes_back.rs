@@ -7,9 +7,9 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
+use backend_cuda::store::Tier;
+use backend_cuda::{Boot, Graphs, Recording, Shell};
 use engine::chunk::SlotRole;
-use engine_cuda::store::Tier;
-use engine_cuda::{Boot, Graphs, Recording, Shell};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops};
 use poem_compiler::Budget;
 
@@ -61,9 +61,9 @@ impl ForwardHybrid for Micro {
 fn shell(trace: poem::Trace, path: &Path) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             pin: Some((Graphs::Off, Some(Recording::Shaped))),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(trace, &contract, path, Budget::new(LANES, 64), 256, LANES)
     })
@@ -127,7 +127,7 @@ fn on_device(shell: &mut Shell, item: &Item, refs: &[u32]) -> Vec<u8> {
         .guest_span(item.role, refs, item.bytes)
         .expect("the run is a guest item's span");
     let mut held = vec![0u8; item.pattern.len()];
-    engine_cuda::device::alloc::copy_d2h_on(shell.stream(), at, &mut held)
+    backend_cuda::device::alloc::copy_d2h_on(shell.stream(), at, &mut held)
         .expect("the device slots read");
     held
 }
@@ -141,7 +141,7 @@ fn on_device(shell: &mut Shell, item: &Item, refs: &[u32]) -> Vec<u8> {
 /// the other's.
 #[test]
 fn a_guest_slot_parks_on_the_host_and_comes_back() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -185,12 +185,12 @@ fn a_guest_slot_parks_on_the_host_and_comes_back() {
         "{refused}"
     );
 
-    let ring = engine_cuda::store::staging_ring_for(
+    let ring = backend_cuda::store::staging_ring_for(
         Some(crate::POOL),
         1,
         engine::runahead::Runahead::DEFAULT_FRAMES_IN_FLIGHT,
     )
-    .and_then(|bytes| bytes.map(engine_cuda::store::Ring::pin).transpose())
+    .and_then(|bytes| bytes.map(backend_cuda::store::Ring::pin).transpose())
     .expect("the staging ring pins");
     shell
         .seat_host_kv(Some(crate::POOL), 1, 256, 1, ring)
@@ -327,7 +327,7 @@ fn a_guest_slot_parks_on_the_host_and_comes_back() {
 /// and the host tier still holds what they held.
 #[test]
 fn a_park_is_told_landed_once_it_has_read_its_slots() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -340,12 +340,12 @@ fn a_park_is_told_landed_once_it_has_read_its_slots() {
     shell
         .commit_segments(facts.segments.max.min(4))
         .expect("the segments commit");
-    let ring = engine_cuda::store::staging_ring_for(
+    let ring = backend_cuda::store::staging_ring_for(
         Some(crate::POOL),
         1,
         engine::runahead::Runahead::DEFAULT_FRAMES_IN_FLIGHT,
     )
-    .and_then(|bytes| bytes.map(engine_cuda::store::Ring::pin).transpose())
+    .and_then(|bytes| bytes.map(backend_cuda::store::Ring::pin).transpose())
     .expect("the staging ring pins");
     shell
         .seat_host_kv(Some(crate::POOL), 1, 256, 1, ring)
@@ -406,7 +406,7 @@ fn a_park_is_told_landed_once_it_has_read_its_slots() {
         let at = shell
             .guest_span(item.role, &item.device, item.bytes)
             .expect("the run is a guest item's span");
-        engine_cuda::device::alloc::stage_raw(
+        backend_cuda::device::alloc::stage_raw(
             shell.stream(),
             at,
             &vec![0x5au8 ^ round as u8; item.pattern.len()],

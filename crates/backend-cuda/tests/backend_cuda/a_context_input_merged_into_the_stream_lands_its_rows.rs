@@ -101,7 +101,7 @@ fn reference(weights: &Weights, x: &[f32], rows: usize, timestep: f32) -> Vec<f3
 
 #[test]
 fn the_merged_context_rows_and_the_f32_lane_chain_land_the_reference() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

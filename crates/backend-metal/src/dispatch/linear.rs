@@ -30,12 +30,12 @@ impl Run<'_> {
             outs: outs.into(),
             attrs: attrs.into(),
         };
-        packs
-            .try_dispatch_primitive(self, &call, 0)
-            .map_err(|e| crate::kernels_metal::Error::Backend {
+        packs.try_dispatch_primitive(self, &call, 0).map_err(|e| {
+            crate::kernels_metal::Error::Backend {
                 op,
                 detail: format!("{e}"),
-            })
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -625,10 +625,7 @@ impl Run<'_> {
             } else {
                 match op(at) {
                     Some(Operation::Gather(poem_ir::Gather::SplitHeads {
-                        x,
-                        left,
-                        right,
-                        ..
+                        x, left, right, ..
                     })) if between.is_empty() && members.iter().any(|m| m.1 == *x) => {
                         between.extend([*left, *right]);
                     }

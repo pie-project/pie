@@ -1,10 +1,10 @@
 //! PLE n-gram hashing against a sequential host reference.
 
+use backend_xla::bench::Bench;
+use backend_xla::handle::Committed;
+use backend_xla::handle::{RaggedTensor, RecurrentPool, Tensor};
+use backend_xla::lower::stablehlo::gather::ngram;
 use dtype::Dtype;
-use engine_xla::bench::Bench;
-use engine_xla::handle::Committed;
-use engine_xla::handle::{RaggedTensor, RecurrentPool, Tensor};
-use engine_xla::lower::stablehlo::gather::ngram;
 
 const DROP: i32 = i32::MAX;
 const MULTS: [u64; 3] = [
@@ -23,7 +23,7 @@ fn pool(state: Tensor, slots: Tensor) -> RecurrentPool {
         slots,
         conv_state: state,
         new_conv_state: state,
-        map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
     }
 }
 
@@ -127,7 +127,7 @@ fn ngram_ids_hash_windows_in_decode_chunked_and_committed_forms() {
         let p = pool(st, sl);
         let ran = b
             .run(|ctx| {
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let ids = l.read(idt)?;
                     let slab = l.read(p.state)?;
                     let map = l.read_opt(with_map.then_some(mt))?;
@@ -186,7 +186,7 @@ fn ngram_ids_hash_windows_in_decode_chunked_and_committed_forms() {
         let out = b.zeros(Dtype::I32, rows as u32, heads);
         let p = pool(st, sl);
         b.run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let data = l.read(idt)?;
                 let slab = l.read(p.state)?;
                 let map = l.read_opt(with_map.then_some(mt))?;
@@ -194,7 +194,7 @@ fn ngram_ids_hash_windows_in_decode_chunked_and_committed_forms() {
                 let slots = l.read(p.slots)?;
                 let (rows, next) = ngram::ngram_ids_chunked(
                     l.f(),
-                    engine_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
+                    backend_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                     slab,
                     slots,
                     EOS as u32,
@@ -250,12 +250,12 @@ fn ngram_ids_hash_windows_in_decode_chunked_and_committed_forms() {
             lane0: 1,
         };
         b.run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let ids_v = l.read(idt)?;
                 let state_v = l.read(p.state)?;
                 let map_v = l.read_opt(with_map.then_some(mt))?;
                 let indptr_v = l.read(ip)?;
-                let seat_v = engine_xla::lower::stablehlo::lanes::Committed {
+                let seat_v = backend_xla::lower::stablehlo::lanes::Committed {
                     replay: l.read(seat.replay)?,
                     commit: l.read(seat.commit)?,
                     slots: l.read(seat.slots)?,
@@ -338,7 +338,7 @@ fn the_selector_walk_feeds_each_pick_to_the_next_row() {
     let unary: Vec<f32> = (0..rows * k)
         .map(|_| (next() % 1000) as f32 / 500.0 - 1.0)
         .collect();
-    let bf = |x: f32| engine_xla::bench::round_bf16(x);
+    let bf = |x: f32| backend_xla::bench::round_bf16(x);
     let hp: Vec<f32> = (0..rows * rank)
         .map(|_| bf((next() % 1000) as f32 / 500.0 - 1.0))
         .collect();
@@ -362,7 +362,7 @@ fn the_selector_walk_feeds_each_pick_to_the_next_row() {
         let out = b.i32(rows as u32, 1, &before);
         if !b
             .run(|ctx| {
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let cand_v = (RaggedTensor {
                         data: ct,
                         indptr: ip,
@@ -375,7 +375,7 @@ fn the_selector_walk_feeds_each_pick_to_the_next_row() {
                     let succ_v = l.read(st)?;
                     let picks_v = l.read(out)?;
                     let o_picks = out;
-                    let v = engine_xla::lower::stablehlo::sampling::selector_walk::selector_walk(
+                    let v = backend_xla::lower::stablehlo::sampling::selector_walk::selector_walk(
                         l.f(),
                         cand_v,
                         unary_v,

@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use backend_cuda::serve::Attached;
+use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use checkpoint::contract::ModelContract;
 use comm::{
     CommAuth, CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, GpuComm,
@@ -31,8 +33,6 @@ use engine::ProgramRegistration;
 use engine::chunk::SlotRole;
 use engine::live::Tally;
 use engine::program::RingSlots;
-use engine_cuda::serve::Attached;
-use engine_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
@@ -170,7 +170,7 @@ fn load_shell(trace: Trace, ckpt: &Path, gpu_comm: Option<Arc<GpuComm>>) -> Shel
             .expect("own_contract");
     drop(source);
 
-    engine_cuda::device::ctx::bind_thread(0).expect("bind cuda:0");
+    backend_cuda::device::ctx::bind_thread(0).expect("bind cuda:0");
     let mut staged = Shell::stage(Boot {
         trace,
         contract: &contract,
@@ -181,23 +181,23 @@ fn load_shell(trace: Trace, ckpt: &Path, gpu_comm: Option<Arc<GpuComm>>) -> Shel
         page_size: PAGE,
         context: CONTEXT,
         slots: LANES,
-        kv_budget: Some(engine_cuda::store::KvSize::Bytes(POOL_BYTES)),
+        kv_budget: Some(backend_cuda::store::KvSize::Bytes(POOL_BYTES)),
         allowance: engine::Allowance {
             budget: Some(2u64 << 30),
         },
         context_declared: false,
         ordinal: 0,
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             measuring: engine::rates::Measuring::Skip,
-            every_rung: Some(engine_cuda::EveryRung::To(ROWS)),
+            every_rung: Some(backend_cuda::EveryRung::To(ROWS)),
             pin: Some((Graphs::On, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_cuda::experts::Plan::default(),
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        residency: backend_cuda::experts::Plan::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })
@@ -264,7 +264,7 @@ fn bind_score_reader(shell: &mut Shell, rows: u32) -> engine::InstanceId {
     .expect("bind reader");
     let stages = compile_bound(&bound);
     let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("codegen backend");
     let program = shell
         .register_program(&ProgramRegistration {
             program_hash: 0x5c07_e001,
@@ -349,7 +349,7 @@ fn bind_score_reader(shell: &mut Shell, rows: u32) -> engine::InstanceId {
             PortMask::default(),
             &[None],
             &[engine::ChannelId(1)],
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: inst_slots,
                 rings,
                 scratch,
@@ -362,7 +362,7 @@ fn bind_score_reader(shell: &mut Shell, rows: u32) -> engine::InstanceId {
 
 fn read_floats(at: u64, count: u32) -> Vec<f32> {
     let mut bytes = vec![0u8; count as usize * 4];
-    engine_cuda::device::Buffer::over(at, bytes.len())
+    backend_cuda::device::Buffer::over(at, bytes.len())
         .read(0, &mut bytes)
         .expect("read floats");
     bytes
@@ -503,7 +503,7 @@ fn pp_score_capture_stage1_child() {
 
 #[test]
 fn single_gpu_pp2_cuda_ipc_score_capture_graph_gate() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device");
         return;
     }

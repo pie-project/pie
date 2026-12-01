@@ -1,5 +1,5 @@
 //! `pie tune wgpu --check-estimate` and `--rates`: the check's loads of a
-//! model ([`engine_gpu::check::Bench`]) and the rates step alone.
+//! model ([`backend_gpu::check::Bench`]) and the rates step alone.
 
 use crate::device::host::Instant;
 use std::path::Path;
@@ -13,9 +13,9 @@ pub fn bench(
     profiles: &Path,
     artifact: &Path,
     deployment: &str,
-    contract_for: engine_gpu::api::ContractFor,
-) -> Result<engine_gpu::check::Bench<Api>, String> {
-    engine_gpu::check::Bench::new(
+    contract_for: backend_gpu::api::ContractFor,
+) -> Result<backend_gpu::check::Bench<Api>, String> {
+    backend_gpu::check::Bench::new(
         artifact,
         deployment,
         poem_ir::Platform::Wgpu,
@@ -24,7 +24,7 @@ pub fn bench(
             profiles: Some(profiles.to_path_buf()),
             ..crate::api::DeviceBoot::default()
         },
-        engine_gpu::check::Probe {
+        backend_gpu::check::Probe {
             timing: crate::encode::profile_timing,
             reset: crate::encode::reset_kernel_profile,
             rows: crate::encode::kernel_profile,
@@ -54,7 +54,7 @@ pub fn rated(profiles: &Path, say: &mut dyn FnMut(&str)) -> Result<engine::rates
         say("a rate's frames stopped at the device's bound on one submission before it settled");
     }
     let existing = std::fs::read_to_string(crate::chip::SHELF.user_path(profiles, &chip.name)).ok();
-    Ok(engine_gpu::rates::rated(
+    Ok(backend_gpu::rates::rated(
         &chip.name,
         existing.as_deref(),
         &measured.rates,

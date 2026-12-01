@@ -451,7 +451,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
             let flushed = B::submit_recording();
             let done = crate::Instant::now();
             tracing::debug!(
-                target: "engine_gpu::api",
+                target: "backend_gpu::api",
                 frame = split.step.map(|s| s.frame.0),
                 step = split.step.map(|s| s.step),
                 slice = split.begun,

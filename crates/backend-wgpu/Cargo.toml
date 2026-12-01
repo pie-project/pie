@@ -1,5 +1,5 @@
 [package]
-name = "engine-wgpu"
+name = "backend-wgpu"
 version.workspace = true
 rust-version.workspace = true
 edition = "2024"
@@ -9,14 +9,14 @@ license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
 [lib]
-name = "engine_wgpu"
+name = "backend_wgpu"
 path = "src/lib.rs"
 
 [dependencies]
 toml = "1.1"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 engine = { path = "../engine" }
-engine-gpu = { path = "../engine-gpu" }
+backend-gpu = { path = "../backend-gpu" }
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", default-features = false }
 profile = { package = "pie-profile", path = "../profile" }
@@ -59,7 +59,7 @@ wgpu = { version = "30", default-features = false, features = [
 ], optional = true }
 
 [dev-dependencies]
-engine-wgpu = { path = ".", features = ["test-limits"] }
+backend-wgpu = { path = ".", features = ["test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 # The CPU oracle the score capture is held against.
 engine-cpu = { path = "../engine-cpu" }
@@ -77,8 +77,8 @@ wgpu = [
     "dep:naga",
     "dep:ash",
     "dep:windows",
-    "engine-gpu/wgsl",
-    "engine-gpu/probe",
+    "backend-gpu/wgsl",
+    "backend-gpu/probe",
 ]
 
 [lints]

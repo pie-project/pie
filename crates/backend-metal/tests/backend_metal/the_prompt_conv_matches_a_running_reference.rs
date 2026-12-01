@@ -1,10 +1,10 @@
 #![cfg(target_vendor = "apple")]
 
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::ssm;
-use engine_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
-use engine_metal::kernels_metal::{StateMap, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::ssm;
+use backend_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
+use backend_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 const WIDTH: u32 = 4;

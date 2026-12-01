@@ -1,10 +1,10 @@
 //! An i32 output (a draft head's ids) reads into the program as stored, from
 //! the row it is bound at.
 
+use backend_cuda::device::{Buffer, Context};
+use backend_cuda::program::launch::INTRINSIC_STORAGE_RAW_I32;
+use backend_cuda::program::session::Fired;
 use engine::{ChannelId, ProgramRegistration};
-use engine_cuda::device::{Buffer, Context};
-use engine_cuda::program::launch::INTRINSIC_STORAGE_RAW_I32;
-use engine_cuda::program::session::Fired;
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
@@ -18,7 +18,7 @@ const DEPTH: u32 = 3;
 
 #[test]
 fn an_output_of_ids_reads_as_stored() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -59,7 +59,7 @@ fn an_output_of_ids_reads_as_stored() {
         .expect("the epilogue binds");
     let context = Context::bind(0, None).expect("a CUDA context");
     let stages = compile_bound(&bound);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let registration = ProgramRegistration {
         program_hash: 0x1d5,
         emitted_kernels: emit_program(backend, &stages, &bound),

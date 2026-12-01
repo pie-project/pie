@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
 /// Where a load's device memory was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub enum Source {
     /// on a device with memory of its own.
     VulkanHeap(usize),
     /// What the host's memory has available, less what lmkd keeps free
-    /// past it and the floor ([`engine_gpu::host_memory`]), plus what this
+    /// past it and the floor ([`backend_gpu::host_memory`]), plus what this
     /// process already holds: a device that shares the host's memory,
     /// without `VK_EXT_memory_budget`, whose heap size is the host's RAM.
     HostAvailable,
@@ -181,13 +181,13 @@ pub fn vulkan_heaps(
 /// taken.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn host_room() -> std::result::Result<u64, String> {
-    let room = engine_gpu::host_memory::room().map_err(|fault| fault.to_string())?;
-    let held = engine_gpu::books::process_reserved();
+    let room = backend_gpu::host_memory::room().map_err(|fault| fault.to_string())?;
+    let held = backend_gpu::books::process_reserved();
     tracing::info!(
         available = room.available,
         defended = room.defended,
         cgroup = ?room.cgroup,
-        floor = engine_gpu::host_memory::SAFETY_FLOOR_BYTES,
+        floor = backend_gpu::host_memory::SAFETY_FLOOR_BYTES,
         room = room.room,
         held,
         "the device shares the host's memory, so the load takes what it has available, \

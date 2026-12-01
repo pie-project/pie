@@ -5,11 +5,11 @@
 //! leaves: the staged, simdgroup and plain prompt scans, the committed scans
 //! of a fire whose seat buffers another lane, and the conv.
 
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::ssm::{self, Committed, RS_SNAPSHOTS, Snapshots};
-use engine_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
-use engine_metal::kernels_metal::{StateMap, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::ssm::{self, Committed, RS_SNAPSHOTS, Snapshots};
+use backend_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
+use backend_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 const K_HEADS: u32 = 16;
@@ -106,7 +106,7 @@ impl Gpu {
 /// the rows before each; slot 5 runs it whole with none. Slot 7 runs the
 /// committed scan whole, landing the first snapshot in slot 6, against slot
 /// 8's committed scan that keeps the state as of that row.
-fn gated_delta(gpu: &Gpu, dim: u32, tuning: &engine_metal::kernels_metal::Tuning, what: &str) {
+fn gated_delta(gpu: &Gpu, dim: u32, tuning: &backend_metal::kernels_metal::Tuning, what: &str) {
     let qkv_width = 2 * K_HEADS * dim + V_HEADS * dim;
     let bank_floats = u64::from(V_HEADS * dim * dim);
     let slots = 9u32;
@@ -244,8 +244,8 @@ fn a_prompt_scan_lands_its_snapshots() {
         handles: Handles::new(),
         pipelines: Pipelines::new(),
     };
-    let staged = engine_metal::chip::tuning("[kernel]\ngdn.scan = \"staged\"", false);
-    let simd = engine_metal::chip::tuning("", false);
+    let staged = backend_metal::chip::tuning("[kernel]\ngdn.scan = \"staged\"", false);
+    let simd = backend_metal::chip::tuning("", false);
     gated_delta(&gpu, 128, &staged, "staged");
     gated_delta(&gpu, 128, &simd, "simdgroup");
     // 96 is no stamped scan's width: the plain kernels run it.

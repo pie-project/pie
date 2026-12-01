@@ -1,4 +1,4 @@
-//! Under a stated bound on one GPU submission (`engine_gpu::submit`), the
+//! Under a stated bound on one GPU submission (`backend_gpu::submit`), the
 //! dense settle (`Shell::settle_dense`) submits no fire past it: each
 //! range's fires are admitted as serving admits its step, the range checked
 //! only where serving submits that step whole and each option only where
@@ -8,9 +8,9 @@
 
 use std::time::Duration;
 
+use backend_gpu::submit::StepRows;
 use engine::Engine;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
-use engine_gpu::submit::StepRows;
 
 use super::outputs::contract_for;
 use crate::backend;

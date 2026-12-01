@@ -1,11 +1,11 @@
-use engine_cuda::window::Windows;
+use backend_cuda::window::Windows;
 use poem::Platform;
 use poem_compiler::{Budget, CompiledModel, DeviceProfile, compile};
 use poem_exec::fire::{WindowTable, fallback};
 use poem_ir::Trace;
 
-fn test_slots() -> engine_cuda::window::Slots {
-    engine_cuda::window::Slots::new(8, 512, 8, 1, 4096, 2, 512, false)
+fn test_slots() -> backend_cuda::window::Slots {
+    backend_cuda::window::Slots::new(8, 512, 8, 1, 4096, 2, 512, false)
 }
 
 const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";
@@ -77,7 +77,7 @@ fn a_window_p4_promised_whole_is_still_a_bake_integrity_refusal() {
         &compiled,
         poem_ir::PerAxis::new([&ascending, &WindowTable::default(), &WindowTable::default()]),
         &indptr(&vec![1; count]),
-        engine_cuda::window::Copies::off(),
+        backend_cuda::window::Copies::off(),
         test_slots(),
     )
     .expect_err("a promise P4 made and this table broke");

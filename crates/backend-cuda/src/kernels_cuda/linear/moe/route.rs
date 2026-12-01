@@ -193,7 +193,9 @@ pub fn note_routes(
 /// How a fused gate ([`gate`]) scores its router's logits.
 #[derive(Clone, Copy, Debug)]
 pub enum GateScore {
-    Softmax { gain: Option<Tensor> },
+    Softmax {
+        gain: Option<Tensor>,
+    },
     Sigmoid {
         bias: Option<Tensor>,
         renormalize: bool,

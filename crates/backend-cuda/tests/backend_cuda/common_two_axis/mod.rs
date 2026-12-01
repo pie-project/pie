@@ -342,7 +342,7 @@ pub fn velocity_epilogue(rows: u32) -> TraceContainer {
 }
 
 pub struct Rig {
-    pub engine: engine_cuda::Cuda,
+    pub engine: backend_cuda::Cuda,
     pub loaded: Loaded,
     pub facts: poem_ir::Facts,
     /// The plan's guest inputs by name, in id order.
@@ -356,7 +356,7 @@ impl Rig {
     pub fn load(weights: &Weights, max_tokens: u32, buckets: Vec<u32>, max_voxels: u32) -> Rig {
         let dir = tempfile::tempdir().expect("a scratch directory");
         let path = weights.write(dir.path());
-        let mut engine = engine_cuda::open(engine_cuda::DeviceBoot::default(), contract_for)
+        let mut engine = backend_cuda::open(backend_cuda::DeviceBoot::default(), contract_for)
             .expect("the engine opens");
         let trace = trace();
         let facts = trace.facts.clone();
@@ -489,7 +489,7 @@ impl Rig {
         let stages = compile_bound(&bound);
         let launch = eta_compiler::codegen::launch::build(&bound, &stages);
         let backend =
-            Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+            Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
         let registration = ProgramRegistration {
             program_hash: 0x2a ^ salt,
             emitted_kernels: emit_program(backend, &stages, &bound),

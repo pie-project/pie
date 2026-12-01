@@ -1,4 +1,4 @@
-//! Tier-1 `.poem` `configure(call, dev)` kernel loader for `engine-cerebras` (v6).
+//! Tier-1 `.poem` `configure(call, dev)` kernel loader for `backend-cerebras` (v6).
 //!
 //! Evaluates `kernels/cerebras/**/*.poem` specs at wafer-program load/compile time,
 //! resolves their embedded `.csl` source modules (`kernels/cerebras/`), and

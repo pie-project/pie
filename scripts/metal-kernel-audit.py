@@ -191,7 +191,7 @@ def main():
             print(f"  {where}: {why}")
         if problems:
             print(f"\n{len(problems)} boundary violation(s). kernels-metal must not "
-                  f"reach engine-metal: pass the value in instead. See "
+                  f"reach backend-metal: pass the value in instead. See "
                   f".wiki/kernel-metal-refactor.md \u00a76 invariant (3).")
             return 1
         print(f"kernels-metal reaches nothing above it, and every one of its "

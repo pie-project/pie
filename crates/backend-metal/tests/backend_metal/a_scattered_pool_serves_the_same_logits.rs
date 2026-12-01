@@ -10,12 +10,12 @@
 
 use std::path::{Path, PathBuf};
 
+use backend_metal::serve::Seated;
+use backend_metal::store::layout::{FIXED, LIST};
+use backend_metal::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
 use engine::chunk::{Evacuation, Growth};
 use engine::fire::{FoldLen, Lineage, WindowFold};
-use engine_metal::serve::Seated;
-use engine_metal::store::layout::{FIXED, LIST};
-use engine_metal::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{ParamSource, Trace};
@@ -377,7 +377,7 @@ fn load_boot(
     runahead: engine::runahead::Runahead,
     profiles: Option<PathBuf>,
 ) -> Shell {
-    let residency = engine_metal::ResidencyPlan::default();
+    let residency = backend_metal::ResidencyPlan::default();
     Load {
         context,
         runahead,
@@ -403,7 +403,7 @@ pub(super) struct Load {
     pub(super) slots: u32,
     pub(super) kv_budget: Option<u64>,
     pub(super) runahead: engine::runahead::Runahead,
-    pub(super) residency: engine_metal::ResidencyPlan,
+    pub(super) residency: backend_metal::ResidencyPlan,
     pub(super) profiles: Option<PathBuf>,
     pub(super) measure: engine::rates::Measuring,
 }
@@ -417,7 +417,7 @@ impl Default for Load {
             slots: SEATS,
             kv_budget: None,
             runahead: engine::runahead::Runahead::F1,
-            residency: engine_metal::ResidencyPlan::default(),
+            residency: backend_metal::ResidencyPlan::default(),
             profiles: None,
             measure: engine::rates::Measuring::Time,
         }
@@ -426,7 +426,7 @@ impl Default for Load {
 
 impl Load {
     /// `fixture` loaded under these settings.
-    pub(super) fn boot(self, fixture: &Fixture) -> engine_metal::Result<Shell> {
+    pub(super) fn boot(self, fixture: &Fixture) -> backend_metal::Result<Shell> {
         Shell::load(Boot {
             trace: fixture.trace.clone(),
             contract: &fixture.contract,
@@ -443,7 +443,7 @@ impl Load {
             runahead: self.runahead,
             residency: self.residency,
             profiles: self.profiles,
-            top: engine_metal::Top::EveryRung,
+            top: backend_metal::Top::EveryRung,
             measure: self.measure,
         })
     }
@@ -749,7 +749,7 @@ pub(super) fn same(what: &str, got: &[Vec<f32>], want: &[Vec<f32>]) {
 }
 
 fn check(model: &str, hybrid: bool) {
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -865,7 +865,7 @@ fn check_near(model: &str, hybrid: bool, chunk: Option<u64>, profiles: &Profiles
 #[test]
 fn a_refused_evacuation_moves_nothing() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -912,7 +912,7 @@ fn a_refused_evacuation_moves_nothing() {
             &mut |shell| {
                 let before = shell.chunk_table().clone();
                 let moves = (0..held).map(|at| (first + at, low + at)).collect();
-                engine_metal::serve::fail_next_repoint();
+                backend_metal::serve::fail_next_repoint();
                 let refused = shell.evacuate(&Evacuation { moves });
                 assert!(
                     refused.is_err(),
@@ -957,14 +957,14 @@ struct OverBuffers;
 
 impl OverBuffers {
     fn cap() -> OverBuffers {
-        engine_metal::store::pool::cap_parts(1);
+        backend_metal::store::pool::cap_parts(1);
         OverBuffers
     }
 }
 
 impl Drop for OverBuffers {
     fn drop(&mut self) {
-        engine_metal::store::pool::cap_parts(0);
+        backend_metal::store::pool::cap_parts(0);
     }
 }
 
@@ -974,7 +974,7 @@ impl Drop for OverBuffers {
 #[test]
 fn a_pool_over_buffers_serves_the_same_logits() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         return;
     }
     let _over = OverBuffers::cap();
@@ -990,7 +990,7 @@ fn a_pool_over_buffers_serves_the_same_logits() {
 #[test]
 fn a_record_in_pieces_serves_the_whole_records_logits() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -1020,10 +1020,10 @@ fn a_record_in_pieces_serves_the_whole_records_logits() {
 #[allow(unsafe_code)]
 fn a_reserved_hybrid_pool_states_shared_chunks() {
     let _device = crate::device_alone();
-    use engine_metal::store::layout::Layout;
-    use engine_metal::store::{Pools, Rows};
+    use backend_metal::store::layout::Layout;
+    use backend_metal::store::{Pools, Rows};
 
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -1031,15 +1031,15 @@ fn a_reserved_hybrid_pool_states_shared_chunks() {
     let trace = poem_compiler::catalog::deployment(name)
         .expect("the deployment is listed")
         .trace(Platform::Metal);
-    let device = engine_metal::Context::bind().expect("the system device");
-    let facts = engine_metal::store::kv::probe(&trace).expect("the kv facts");
+    let device = backend_metal::Context::bind().expect("the system device");
+    let facts = backend_metal::store::kv::probe(&trace).expect("the kv facts");
     let budgets = poem_compiler::Budgets::of(Budget::new(SEATS, 64));
-    let recipe = engine_metal::chunks::recipe(&trace, &budgets).expect("a recipe");
-    let rs = engine_metal::rs::Layout::read(&trace).expect("the rs layout");
+    let recipe = backend_metal::chunks::recipe(&trace, &budgets).expect("a recipe");
+    let rs = backend_metal::rs::Layout::read(&trace).expect("the rs layout");
     let rows = Rows::plan(&trace, &recipe, &facts, rs.as_ref())
         .unwrap_or_else(|why| panic!("{name}: the recipe and this shell disagree: {why}"));
     let chunk = rows.chunk_bytes;
-    let segment = engine_metal::store::pool::segment_chunks(chunk);
+    let segment = backend_metal::store::pool::segment_chunks(chunk);
     let layout = Layout::new(
         chunk,
         3 * segment,
@@ -1056,7 +1056,8 @@ fn a_reserved_hybrid_pool_states_shared_chunks() {
         u32::try_from(Pools::map_bytes(rows.state_rows(), 4).div_ceil(chunk))
             .expect("a chunk count"),
     );
-    let paging = engine_metal::store::kv::Paging::of(rows.tokens, 256, SEATS, 1).expect("a paging");
+    let paging =
+        backend_metal::store::kv::Paging::of(rows.tokens, 256, SEATS, 1).expect("a paging");
     let bands = rows.bands.clone();
     let mut pools = Pools::reserve(&device, rows, layout, paging).expect("a pool");
     let facts = pools.chunk_facts();

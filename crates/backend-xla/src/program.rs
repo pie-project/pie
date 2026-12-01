@@ -1,4 +1,4 @@
-//! The eta program plane, from engine-wgpu's plane without its wgpu device half.
+//! The eta program plane, from backend-wgpu's plane without its wgpu device half.
 //! A program runs its passes on the device (`Plane::fire_guests`),
 //! instances of one program batched into one executable per stage; one with
 //! a stage that does not lower to StableHLO (`crate::guest`), or that reads
@@ -1818,7 +1818,7 @@ impl Plane {
     }
 }
 
-// Device-resolved geometry (engine-cuda `program/ports.rs::resolve`): the
+// Device-resolved geometry (backend-cuda `program/ports.rs::resolve`): the
 // descriptor ports an instance bound in `DeviceGeometry` (or the decode
 // envelope) publishes, read off the host rings' committed fronts.
 impl Plane {

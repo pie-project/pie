@@ -10,10 +10,10 @@
 //! first `rotary_dim/2` pairs instead, as HF's `proportional` rope type does.
 
 use crate::common::{bf16_bytes, bf16_floats, bf16_round};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::Tensor;
-use engine_metal::kernels_metal::elemwise::rope;
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::kernels_metal::elemwise::rope;
 use poem_ir::Dtype;
 
 fn noise(at: u64) -> u32 {

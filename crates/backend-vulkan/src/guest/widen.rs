@@ -6,9 +6,9 @@ use ash::vk;
 use crate::device::Context;
 use crate::device::alloc::{Buffer, Memory};
 use crate::device::ctx::{Core, Frame};
-use engine_gpu::guest::widen::{Cfg, STORAGE_SOURCE, WG, config_bytes, word};
+use backend_gpu::guest::widen::{Cfg, STORAGE_SOURCE, WG, config_bytes, word};
 
-use engine_gpu::error::Result;
+use backend_gpu::error::Result;
 
 /// What the widen's pipeline layout binds: source, destination, config.
 const LAYOUT: [(u32, super::Slot); 3] = [
@@ -37,7 +37,7 @@ impl std::fmt::Debug for Widen {
 impl Widen {
     pub fn new(device: &Context) -> Result<Widen> {
         let words = super::lower(usize::MAX, STORAGE_SOURCE, &LAYOUT).map_err(|why| {
-            engine_gpu::error::Fault::Program {
+            backend_gpu::error::Fault::Program {
                 at: "guest::widen",
                 why: format!("the readout widen does not lower: {why}"),
             }
@@ -47,7 +47,7 @@ impl Widen {
             device,
             size_of::<Cfg>() as u64,
             Memory::Host,
-            engine_gpu::books::owners::GUEST,
+            backend_gpu::books::owners::GUEST,
         )?;
 
         let bindings = LAYOUT.map(|(at, slot)| binding(at, super::descriptor_type(slot)));
@@ -106,7 +106,7 @@ impl Widen {
         lanes: u32,
     ) -> Result<()> {
         if !src_at.is_multiple_of(4) || !dst_at.is_multiple_of(4) {
-            return Err(engine_gpu::error::Fault::Program {
+            return Err(backend_gpu::error::Fault::Program {
                 at: "guest::widen",
                 why: format!(
                     "a widen reads and writes whole words, and was offered byte offsets \

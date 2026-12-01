@@ -639,7 +639,7 @@ fn decode(bytes: &[u8], dtype: eta_ir::container::ChanDType, shape: &[u32]) -> O
 }
 
 // The float-port feeds of the diffusion and video families (serve.rs reads a
-// port's cell here at every submit; engine-cuda `Plane::feed_cell`).
+// port's cell here at every submit; backend-cuda `Plane::feed_cell`).
 impl Plane {
     /// The committed front cell of channel `channel` of instance `instance`: the cell its own
     /// `take` would read this fire.

@@ -2,9 +2,9 @@
 
 use crate::common_encoder;
 
+use backend_cuda::Graphs;
 use common_encoder::{Lcg, Rig, WIDTH, Weights, assert_close, attach, bf, frame, lane, reference};
 use engine::Engine;
-use engine_cuda::Graphs;
 
 const ROWS: [usize; 3] = [5, 13, 29];
 
@@ -58,7 +58,7 @@ fn a_bidirectional_attention_adds_its_relative_bias_through_the_engine_every_cas
 }
 
 fn three_lanes_of_unequal_length_land_the_host_reference() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -66,7 +66,7 @@ fn three_lanes_of_unequal_length_land_the_host_reference() {
 }
 
 fn the_same_fire_lands_the_host_reference_from_an_armed_body() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

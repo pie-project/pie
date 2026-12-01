@@ -1,4 +1,4 @@
-//! Weight streaming on XLA (`engine_xla::store::streamed`): a model's
+//! Weight streaming on XLA (`backend_xla::store::streamed`): a model's
 //! streamable weights (PLE row tables, routed experts) live in the pool,
 //! and whatever lies resident, every fire answers what the base build
 //! answered at the same pool size. Each case fires the bitwise gate's

@@ -1,8 +1,8 @@
-//! The diffusion miniatures engine-cuda's `common_dit` and `common_two_axis` gate on, for
+//! The diffusion miniatures backend-cuda's `common_dit` and `common_two_axis` gate on, for
 //! the xla engine, checked against host references.
 //!
 //! The lanes attach a carrier program that takes each fed channel's cell
-//! (so every fire reads the next cell, as engine-cuda's epilogues make it);
+//! (so every fire reads the next cell, as backend-cuda's epilogues make it);
 //! guest intrinsics over velocity and pixels are the guest runtime's to
 //! lower, so the gates read the engine's own readouts.
 
@@ -11,13 +11,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use backend_xla::{DeviceBoot, Xla};
 use checkpoint::contract::ModelContract;
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::fire::{Attachment, FrameSubmission, InputFeed, Lane, Readout, Step, StepVoxels};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Loaded, Residency};
 use engine::program::{InstanceBinding, InstanceId, ProgramId, ProgramRegistration};
 use engine::{Channels, Engine, Programs};
-use engine_xla::{DeviceBoot, Xla};
 use eta_compiler::plan::compile_bound;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
@@ -44,13 +44,13 @@ pub const TAPS: u32 = 27;
 
 /// Whether a PJRT plugin is here to run on; device gates skip otherwise.
 #[must_use]
-pub fn device() -> Option<engine_xla::bench::DeviceLock> {
-    let lock = engine_xla::bench::lock_device();
+pub fn device() -> Option<backend_xla::bench::DeviceLock> {
+    let lock = backend_xla::bench::lock_device();
     // The last holder lets go of the device lock a moment before libtpu
     // lets go of the chip: a busy chip is retried for a while.
     let mut tries = 0;
     let found = loop {
-        match engine_xla::pjrt::Api::discover(None) {
+        match backend_xla::pjrt::Api::discover(None) {
             Err(why)
                 if tries < 60
                     && (why.to_string().contains("in use")

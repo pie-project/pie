@@ -1,5 +1,5 @@
 //! flux2-mini's VAE decode on the wafer: its `vae.decode` reading compiled by the grid compiler
-//! (`engine_cerebras::kernels_cerebras::compile::stream::grid`) from the trace alone. On the host, the compile's own
+//! (`backend_cerebras::kernels_cerebras::compile::stream::grid`) from the trace alone. On the host, the compile's own
 //! program (`grid::emulate`) is engine-cpu's decode within the bf16 tolerance;
 //! `flux_2_minis_vae_on_the_fabric` (ignored) runs it on a fabric (`READING_OUT`, `READING_CLIP`).
 
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use engine_cerebras::kernels_cerebras::compile::stream::{grid, tiled};
+use backend_cerebras::kernels_cerebras::compile::stream::{grid, tiled};
 use engine_cpu::Forward;
 use engine_cpu::forward::{StreamLane, StreamStep, Values};
 use poem_ir::ValueId;
@@ -58,10 +58,10 @@ fn psnr(a: &[f32], b: &[f32]) -> f64 {
 fn forward(trace: &poem_ir::Trace, ckpt: &Path) -> Forward {
     common::checkpoint(trace, ckpt);
     let contract = common::contract_for(trace, ckpt).expect("the contract");
-    let landed = engine_cerebras::prepare::land(trace, &contract, ckpt).expect("it lands");
+    let landed = backend_cerebras::prepare::land(trace, &contract, ckpt).expect("it lands");
     Forward::new(trace.clone(), None, &|n: &str, c: usize| {
         let p =
-            <engine_cerebras::prepare::Landed as engine_cerebras::kernels_cerebras::compile::tiles::Params>::get(
+            <backend_cerebras::prepare::Landed as backend_cerebras::kernels_cerebras::compile::tiles::Params>::get(
                 &landed, n,
             )
             .unwrap_or_else(|| panic!("{n} landed"));
@@ -242,7 +242,7 @@ fn flux_2_minis_tiled_vae_program_is_the_reference() {
 /// The program's host side on the host fabric, as the engine serves it: engine-cpu's decode.
 #[test]
 fn flux_2_minis_vae_reading_serves_on_the_host_fabric() {
-    use engine_cerebras::reading::{HostFabric, Reading};
+    use backend_cerebras::reading::{HostFabric, Reading};
     let trace = common::trace();
     let tmp = tempfile::tempdir().expect("a scratch directory");
     let mut f = forward(&trace, &tmp.path().join("ckpt"));
@@ -282,7 +282,7 @@ fn flux_2_minis_vae_reading_serves_on_the_host_fabric() {
 /// The tiled program's host side on the host fabric, as engine-cpu's decode.
 #[test]
 fn flux_2_minis_tiled_vae_reading_serves_on_the_host_fabric() {
-    use engine_cerebras::reading::{HostFabric, Reading};
+    use backend_cerebras::reading::{HostFabric, Reading};
     let trace = common::trace();
     let tmp = tempfile::tempdir().expect("a scratch directory");
     let mut f = forward(&trace, &tmp.path().join("ckpt"));

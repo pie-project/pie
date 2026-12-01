@@ -9,16 +9,16 @@
 //! back as it left. Several rounds over the same buffers, as layers and
 //! steps reuse them.
 
-use engine_cuda::device::{Buffer, Context};
-use engine_cuda::ep::{Widest, wire};
-use engine_cuda::kernels_cuda::collective::{Placement, Tokens, combine, dispatch};
-use engine_cuda::kernels_cuda::{Ctx, Tensor};
+use backend_cuda::device::{Buffer, Context};
+use backend_cuda::ep::{Widest, wire};
+use backend_cuda::kernels_cuda::collective::{Placement, Tokens, combine, dispatch};
+use backend_cuda::kernels_cuda::{Ctx, Tensor};
 use poem_ir::Dtype;
 
 use crate::micro::{ordinals, ranks};
 
 fn down<T: Copy + Default>(at: u64, count: usize) -> Vec<T> {
-    use engine_cuda::device::rt;
+    use backend_cuda::device::rt;
     let mut out = vec![T::default(); count];
     // SAFETY: `out` holds `count` elements; `at` is a device range of at
     // least that many the wire carved; the copy is synchronous.
@@ -46,7 +46,7 @@ fn up<T: Copy>(values: &[T]) -> Buffer {
 #[test]
 fn an_expert_parallel_wire_carries_tokens_out_and_back() {
     let _alone = crate::alone();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

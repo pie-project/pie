@@ -7,11 +7,11 @@
 //! served, else the instance would read its ring where it no longer lies.
 
 use crate::common_two_axis::{Rig, WIDTH, Weights, assert_close, frame, trace};
+use backend_cuda::program::Endpoint;
 use engine::chunk::SlotRole;
 use engine::fire::Attachment;
 use engine::program::Rebind;
 use engine::{Channels, Engine, Programs};
-use engine_cuda::program::Endpoint;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::Stage;
@@ -97,14 +97,14 @@ fn ring_bytes(rig: &Rig, slots: &[u32], ring: &Endpoint) -> (u64, Vec<u8>) {
         .guest_span(SlotRole::Channel, slots, span)
         .expect("the ring's slots are a channel item");
     let mut held = vec![0u8; usize::try_from(span).expect("a ring's span")];
-    engine_cuda::device::alloc::copy_d2h_on(shell.stream(), at, &mut held)
+    backend_cuda::device::alloc::copy_d2h_on(shell.stream(), at, &mut held)
         .expect("the ring's slots read");
     (at, held)
 }
 
 #[test]
 fn a_closed_channel_is_kept_until_its_last_instance_closes() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -181,9 +181,9 @@ fn a_closed_channel_is_kept_until_its_last_instance_closes() {
         let fresh_at = shell
             .guest_span(SlotRole::Channel, &fresh, span)
             .expect("the fresh slots are a channel item");
-        engine_cuda::device::alloc::stage_raw(shell.stream(), fresh_at, &parked)
+        backend_cuda::device::alloc::stage_raw(shell.stream(), fresh_at, &parked)
             .expect("the parked ring copies back");
-        engine_cuda::device::alloc::stage_raw(shell.stream(), old_at, &vec![MARK; parked.len()])
+        backend_cuda::device::alloc::stage_raw(shell.stream(), old_at, &vec![MARK; parked.len()])
             .expect("the old slots are overwritten");
     }
     rig.engine

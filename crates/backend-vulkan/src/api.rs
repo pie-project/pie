@@ -1,4 +1,4 @@
-//! The runtime's engine ([`engine_gpu::api`]) bound to Vulkan: a guest pass
+//! The runtime's engine ([`backend_gpu::api`]) bound to Vulkan: a guest pass
 //! reads its lane's outputs on the device, behind the forward on the queue,
 //! and a sampler may land on its own while the next forward reads its token
 //! there.
@@ -10,19 +10,19 @@ use engine::fire::{FireTicket, Step};
 use engine::transfer::{DeviceReach, MemoryDomain};
 use eta_ir::registry::{PortMask, Stage};
 
-use engine_gpu::api::{Envelope, Host, PendingStep, each_pass, fault, program_attachments};
+use backend_gpu::api::{Envelope, Host, PendingStep, each_pass, fault, program_attachments};
 #[cfg(feature = "vulkan")]
-use engine_gpu::api::{attachment_lanes, refusal};
+use backend_gpu::api::{attachment_lanes, refusal};
 
 use crate::device::Api;
-use engine_gpu::serve::Landed;
+use backend_gpu::serve::Landed;
 #[cfg(feature = "vulkan")]
-use engine_gpu::serve::Shell;
+use backend_gpu::serve::Shell;
 
 use crate::serve::Seats;
 #[cfg(feature = "vulkan")]
-use engine_gpu::settle::Done;
-use engine_gpu::settle::{Meet, merged};
+use backend_gpu::settle::Done;
+use backend_gpu::settle::{Meet, merged};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DeviceBoot {
@@ -52,7 +52,7 @@ pub struct DeviceBoot {
 
     /// A test's device whose platform states a bound on one GPU submission
     /// (as Android's KGSL states 2 s): the bound every serving step is held
-    /// to, in place of the platform's (`engine_gpu::rates::
+    /// to, in place of the platform's (`backend_gpu::rates::
     /// stated_submit_bound`). Test builds only (`test-limits`): no config
     /// or profile reaches it.
     #[cfg(feature = "test-limits")]
@@ -60,7 +60,7 @@ pub struct DeviceBoot {
 
     /// A test's load whose harness states what the test fires: its fires
     /// laid to the rows its budgets state, in place of the fire-top rule's fire
-    /// top (`engine_gpu::serve::Serve::fires_stated`). Test builds only
+    /// top (`backend_gpu::serve::Serve::fires_stated`). Test builds only
     /// (`test-limits`): no config or profile reaches it.
     #[cfg(feature = "test-limits")]
     pub fires_stated: bool,
@@ -80,7 +80,7 @@ pub struct DeviceBoot {
     pub verify_fills: bool,
 }
 
-pub type Vulkan = engine_gpu::api::Gpu<Api>;
+pub type Vulkan = backend_gpu::api::Gpu<Api>;
 
 impl Host for Api {
     const KIND: &'static str = "vulkan";
@@ -103,7 +103,7 @@ impl Host for Api {
             .with(eta_ir::registry::Port::Fold)
             .with(eta_ir::registry::Port::AttnMask)
             // Each beam's parent: the engine keeps the beams' page lists
-            // (`engine_gpu::beam`).
+            // (`backend_gpu::beam`).
             .with(eta_ir::registry::Port::Parents)
     }
 
@@ -222,7 +222,7 @@ impl Host for Api {
     ) -> EngineResult<()> {
         for attachment in &step.attachments {
             // Device geometry resolves every port its lanes read, the
-            // shared engine's ([`engine_gpu::program::device_lanes`]).
+            // shared engine's ([`backend_gpu::program::device_lanes`]).
             if gpu.programs.geometry(attachment.instance)
                 == Some(eta_ir::registry::GeometryClass::DeviceGeometry)
             {
@@ -235,7 +235,7 @@ impl Host for Api {
                     Ok(count) => count,
                     Err(refused) => break 'pass Some(refused.to_string()),
                 };
-                if let Some(why) = engine_gpu::api::overreach(attachment, lane_count) {
+                if let Some(why) = backend_gpu::api::overreach(attachment, lane_count) {
                     break 'pass Some(why);
                 }
                 for lane_at in 0..lane_count {
@@ -359,7 +359,7 @@ fn defer_attachments(
     landed: &Landed,
     wrote: Vec<engine::KvWrites>,
     faulted: Vec<engine::LaneFault>,
-    fed: Option<engine_gpu::settle::FedCheck>,
+    fed: Option<backend_gpu::settle::FedCheck>,
 ) -> EngineResult<()> {
     #[cfg(feature = "vulkan")]
     {

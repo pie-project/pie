@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
-use engine_cuda::{Boot, Lane, Shell};
+use backend_cuda::{Boot, Lane, Shell};
 use poem::{Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{CacheRow, Trace};
@@ -51,13 +51,13 @@ fn served(
     path: &Path,
     prompt: &[u32],
     decodes: u32,
-) -> (Vec<Vec<f32>>, engine_cuda::serve::RingSeen, usize) {
+) -> (Vec<Vec<f32>>, backend_cuda::serve::RingSeen, usize) {
     let deployment = poem_compiler::catalog::deployment(name).expect("the catalog ships the mini");
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
-            pin: Some((engine_cuda::Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+        knobs: backend_cuda::Knobs {
+            pin: Some((backend_cuda::Graphs::Off, None)),
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(trace, &contract, path, Budget::new(1, CHUNK), 1024, 1)
     })
@@ -89,7 +89,7 @@ fn served(
 // the ring has wrapped over pages the window left behind.
 #[test]
 fn a_windowed_row_reads_what_the_full_row_reads() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -122,7 +122,7 @@ fn a_windowed_row_reads_what_the_full_row_reads() {
 // regions onto side streams.
 #[test]
 fn a_ring_fold_lands_after_every_read_of_its_fire() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -163,9 +163,9 @@ fn served_masked(trace: Trace, path: &Path, prompt: &[u32], decodes: u32) -> Vec
     let deployment = poem_compiler::catalog::deployment(DEPLOYMENT).expect("the mini");
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
-            pin: Some((engine_cuda::Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+        knobs: backend_cuda::Knobs {
+            pin: Some((backend_cuda::Graphs::Off, None)),
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(trace, &contract, path, Budget::new(1, CHUNK), 1024, 1)
     })
@@ -190,7 +190,7 @@ fn served_masked(trace: Trace, path: &Path, prompt: &[u32], decodes: u32) -> Vec
         let mask = Masking::Extent(Mask::new(vec![0, 8, 8, columns - 16], u64::from(columns)));
         let token = [(step * 7919) % 4096];
         let word = facts.word(&Request::new(1, false));
-        let seated = engine_cuda::serve::Seated::masked(
+        let seated = backend_cuda::serve::Seated::masked(
             Lane {
                 slot: 0,
                 word,
@@ -210,7 +210,7 @@ fn served_masked(trace: Trace, path: &Path, prompt: &[u32], decodes: u32) -> Vec
 // reads its windowed rows from ring + buffer as from the full rows.
 #[test]
 fn a_masked_lane_reads_its_ring_as_its_full_rows() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -236,15 +236,15 @@ fn decoded(
     prompt: &[u32],
     rows: u32,
     from: Option<bool>,
-) -> (Vec<f32>, engine_cuda::serve::RingSeen) {
+) -> (Vec<f32>, backend_cuda::serve::RingSeen) {
+    use backend_cuda::serve::Seated;
     use engine::fire::{Readout, RsSnapshot};
-    use engine_cuda::serve::Seated;
     let deployment = poem_compiler::catalog::deployment(DEPLOYMENT).expect("the mini");
     let contract = contract_for(trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
-            pin: Some((engine_cuda::Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+        knobs: backend_cuda::Knobs {
+            pin: Some((backend_cuda::Graphs::Off, None)),
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(
             trace.clone(),
@@ -315,7 +315,7 @@ fn decoded(
 // The record without the snapshot answers otherwise.
 #[test]
 fn a_ring_snapshot_holds_the_rows_before_it() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

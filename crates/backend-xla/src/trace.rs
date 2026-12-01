@@ -3,7 +3,7 @@
 //! A *root* is one array the fire program may name: a weight plane, a pool
 //! plane, a per-fire input, or an activation the plan computes. A *handle*
 //! (the `buf` of a `crate::handle::Tensor`) is a row window of a root. The
-//! engine resolves plan values to handles exactly as engine-wgpu does; the
+//! engine resolves plan values to handles exactly as backend-wgpu does; the
 //! tracer then turns every kernel's reads and writes of handles into SSA
 //! values of one StableHLO function:
 //!
@@ -128,7 +128,7 @@ pub fn storage(dtype: Dtype, rows: u32, width: u32) -> Option<Ty> {
 }
 
 /// Bytes one row of `width` logical elements of a packed format occupies,
-/// as the checkpoint lands it (see engine-wgpu `plane_bytes`).
+/// as the checkpoint lands it (see backend-wgpu `plane_bytes`).
 #[must_use]
 pub fn packed_row_bytes(dtype: Dtype, width: u64) -> Option<u64> {
     Some(match dtype {

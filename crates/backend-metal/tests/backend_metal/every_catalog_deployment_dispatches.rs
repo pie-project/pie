@@ -5,7 +5,7 @@ use poem_ir::Platform;
 
 const PLATFORM: Platform = Platform::Metal;
 
-const SHELL: &str = "engine-metal";
+const SHELL: &str = "backend-metal";
 
 struct Refusal {
     op: &'static str,
@@ -17,19 +17,19 @@ struct Refusal {
 const REFUSED: &[Refusal] = &[
     Refusal {
         op: "collective.all_reduce",
-        why: "one device; engine-vulkan refuses it too, kernels-cuda answers it through NCCL",
+        why: "one device; backend-vulkan refuses it too, kernels-cuda answers it through NCCL",
         file: "src/kernels_metal/collective.rs",
         needle: "op: \"collective.all_reduce\"",
     },
     Refusal {
         op: "collective.all_gather",
-        why: "one device; engine-vulkan refuses it too, kernels-cuda answers it through NCCL",
+        why: "one device; backend-vulkan refuses it too, kernels-cuda answers it through NCCL",
         file: "src/kernels_metal/collective.rs",
         needle: "op: \"collective.all_gather\"",
     },
     Refusal {
         op: "collective.reduce_scatter",
-        why: "one device; engine-vulkan refuses it too, kernels-cuda answers it through NCCL",
+        why: "one device; backend-vulkan refuses it too, kernels-cuda answers it through NCCL",
         file: "src/kernels_metal/collective.rs",
         needle: "op: \"collective.reduce_scatter\"",
     },

@@ -97,14 +97,14 @@ pub fn resolve(device: &Device, profiles: Option<&Path>) -> (Profile, Report) {
 /// again ([`profile::rates::Rates::sift`]), each said in the load log.
 #[must_use]
 pub fn resolve_stored(device: &Device, on: &str, profiles: Option<&Path>) -> (Profile, Report) {
-    engine_gpu::stored::resolve(
+    backend_gpu::stored::resolve(
         &SHELF,
         registry(),
         &device.name,
         &device.facts(),
         profiles,
         on,
-        <crate::device::Api as engine_gpu::serve::Serve>::TARGET,
+        <crate::device::Api as backend_gpu::serve::Serve>::TARGET,
     )
 }
 
@@ -119,9 +119,9 @@ pub fn probe() -> Option<(String, Facts)> {
 #[must_use]
 pub fn now_at(index: u32) -> Option<Box<dyn profile::rates::Now>> {
     measured_on_at(index).map(|on| {
-        Box::new(engine_gpu::stored::Keys::new(
+        Box::new(backend_gpu::stored::Keys::new(
             on,
-            engine_gpu::kernels_slang::Target::Spirv,
+            backend_gpu::kernels_slang::Target::Spirv,
         )) as Box<dyn profile::rates::Now>
     })
 }
@@ -164,7 +164,7 @@ mod tests {
     use profile::Source;
 
     use super::*;
-    use engine_gpu::backend::Tactics as _;
+    use backend_gpu::backend::Tactics as _;
 
     #[test]
     fn the_registry_holds_together() {

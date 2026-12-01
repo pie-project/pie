@@ -106,7 +106,7 @@ pub fn profiles() -> &'static std::path::Path {
         };
         // No device: no rates, and no test that would read them runs.
         if let Err(why) =
-            <crate::backend::Api as engine_gpu::serve::Serve>::open(&boot, ALLOWANCE, None)
+            <crate::backend::Api as backend_gpu::serve::Serve>::open(&boot, ALLOWANCE, None)
         {
             eprintln!("the process's rates step: {why}");
         }
@@ -258,7 +258,7 @@ fn share_bytes() -> Option<u64> {
     *BYTES.get_or_init(|| {
         let read = Context::bind(&device_boot(), engine::Allowance::WHOLE)
             .ok()
-            .map(|device| engine_gpu::backend::Context::capacity(&device) / SHARES);
+            .map(|device| backend_gpu::backend::Context::capacity(&device) / SHARES);
         match (read, ALLOWANCE.budget) {
             (Some(read), Some(stated)) => Some(read.min(stated)),
             (read, stated) => read.or(stated),
@@ -317,7 +317,7 @@ impl Gpu {
         let mut buf = Buffer::zeroed(
             &self.device,
             bytes.len() as u64,
-            engine_gpu::books::owners::TEST,
+            backend_gpu::books::owners::TEST,
         )
         .expect("a buffer");
         buf.write(0, &bytes).expect("written");
@@ -332,7 +332,7 @@ impl Gpu {
         let mut buf = Buffer::zeroed(
             &self.device,
             bytes.len() as u64,
-            engine_gpu::books::owners::TEST,
+            backend_gpu::books::owners::TEST,
         )
         .expect("a buffer");
         buf.write(0, &bytes).expect("written");
@@ -347,7 +347,7 @@ impl Gpu {
         let mut buf = Buffer::zeroed(
             &self.device,
             bytes.len() as u64,
-            engine_gpu::books::owners::TEST,
+            backend_gpu::books::owners::TEST,
         )
         .expect("a buffer");
         buf.write(0, &bytes).expect("written");
@@ -362,7 +362,7 @@ impl Gpu {
         let mut buf = Buffer::zeroed(
             &self.device,
             bytes.len() as u64,
-            engine_gpu::books::owners::TEST,
+            backend_gpu::books::owners::TEST,
         )
         .expect("a buffer");
         buf.write(0, &bytes).expect("written");
@@ -372,9 +372,9 @@ impl Gpu {
     }
 
     /// Whether this device lays its pool in one segment: a pool of planes
-    /// of their own is then one buffer ([`engine_gpu::kernels_slang::KvPool::packed`]).
+    /// of their own is then one buffer ([`backend_gpu::kernels_slang::KvPool::packed`]).
     pub fn one_segment(&self) -> bool {
-        engine_gpu::backend::Context::pool_segments(&self.device) == 1
+        backend_gpu::backend::Context::pool_segments(&self.device) == 1
     }
 
     /// `n` bf16 elements of `handle`'s buffer from element `skip`: a window
@@ -416,7 +416,7 @@ impl Gpu {
         let buf = Buffer::zeroed(
             &self.device,
             (n * 2) as u64,
-            engine_gpu::books::owners::TEST,
+            backend_gpu::books::owners::TEST,
         )
         .expect("a buffer");
         let handle = self.handles.bind(&buf, 0, buf.bytes()).expect("bound");
@@ -424,7 +424,7 @@ impl Gpu {
         handle
     }
 
-    pub fn run(&self, f: impl FnOnce(&Sink<'_>) -> Result<(), engine_gpu::kernels_slang::Error>) {
+    pub fn run(&self, f: impl FnOnce(&Sink<'_>) -> Result<(), backend_gpu::kernels_slang::Error>) {
         let frame = self.device.frame().expect("a frame");
         {
             let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
@@ -489,13 +489,13 @@ impl Gpu {
 /// A window's query CSR at int `at` of a table whose other ints are zero
 /// (a scan blind to `at` reads empty requests there): `at` 0 is the CSR
 /// alone, a later one a window's cut of the fire's packed table.
-pub fn csr_at(gpu: &mut Gpu, indptr: &[i32], at: usize) -> engine_gpu::kernels_slang::ssm::Csr {
+pub fn csr_at(gpu: &mut Gpu, indptr: &[i32], at: usize) -> backend_gpu::kernels_slang::ssm::Csr {
     let mut table = vec![0i32; at];
     table.extend_from_slice(indptr);
     table.extend_from_slice(&[0; 3]);
     let buf = gpu.up_i32(&table);
-    engine_gpu::kernels_slang::ssm::Csr {
-        table: engine_gpu::kernels_slang::Tensor::new(
+    backend_gpu::kernels_slang::ssm::Csr {
+        table: backend_gpu::kernels_slang::Tensor::new(
             buf,
             table.len() as u32,
             1,
@@ -514,14 +514,14 @@ pub const CSR_AT: [usize; 2] = [0, 5];
 /// planes (the second from a third of the rows on), as a fire whose lanes
 /// lie in two runs of a region takes them.
 #[must_use]
-pub fn row_cuts(rows: u32) -> Vec<Vec<engine_gpu::kernels_slang::ssm::RowSpan>> {
-    let whole = engine_gpu::kernels_slang::ssm::RowSpan { row0: 0, rows };
+pub fn row_cuts(rows: u32) -> Vec<Vec<backend_gpu::kernels_slang::ssm::RowSpan>> {
+    let whole = backend_gpu::kernels_slang::ssm::RowSpan { row0: 0, rows };
     let cut = (rows / 3).max(1);
     let mut cuts = vec![vec![whole]];
     if rows > 1 {
         cuts.push(vec![
-            engine_gpu::kernels_slang::ssm::RowSpan { row0: 0, rows: cut },
-            engine_gpu::kernels_slang::ssm::RowSpan {
+            backend_gpu::kernels_slang::ssm::RowSpan { row0: 0, rows: cut },
+            backend_gpu::kernels_slang::ssm::RowSpan {
                 row0: cut,
                 rows: rows - cut,
             },
@@ -575,14 +575,14 @@ pub fn lane_cuts(indptr: &[i32]) -> Vec<Vec<(u32, Vec<i32>)>> {
     cuts
 }
 
-pub fn tiers() -> &'static [engine_gpu::kernels_slang::Tier] {
+pub fn tiers() -> &'static [backend_gpu::kernels_slang::Tier] {
     if crate::backend::SPIRV {
         &[
-            engine_gpu::kernels_slang::Tier::Baseline,
-            engine_gpu::kernels_slang::Tier::Subgroup,
+            backend_gpu::kernels_slang::Tier::Baseline,
+            backend_gpu::kernels_slang::Tier::Subgroup,
         ]
     } else {
-        &[engine_gpu::kernels_slang::Tier::Baseline]
+        &[backend_gpu::kernels_slang::Tier::Baseline]
     }
 }
 
@@ -639,25 +639,25 @@ pub fn landed(
 }
 
 /// A paged pool of two planes as this device holds them: two buffers
-/// ([`engine_gpu::kernels_slang::KvPool::planes`]), or, on a device of one segment, one
-/// ([`engine_gpu::kernels_slang::KvPool::packed`]) laid by [`Gpu::zeros_planes`] /
+/// ([`backend_gpu::kernels_slang::KvPool::planes`]), or, on a device of one segment, one
+/// ([`backend_gpu::kernels_slang::KvPool::packed`]) laid by [`Gpu::zeros_planes`] /
 /// [`Gpu::up_planes`], the values past the keys.
 #[allow(clippy::too_many_arguments)]
 pub fn kv_planes(
     one_segment: bool,
-    keys: engine_gpu::kernels_slang::Tensor,
-    values: engine_gpu::kernels_slang::Tensor,
-    page_indices: engine_gpu::kernels_slang::Tensor,
-    page_indptr: engine_gpu::kernels_slang::Tensor,
+    keys: backend_gpu::kernels_slang::Tensor,
+    values: backend_gpu::kernels_slang::Tensor,
+    page_indices: backend_gpu::kernels_slang::Tensor,
+    page_indptr: backend_gpu::kernels_slang::Tensor,
     page_size: i32,
     seq_stride: u64,
     head_stride: u64,
-) -> engine_gpu::kernels_slang::KvPool {
+) -> backend_gpu::kernels_slang::KvPool {
     if one_segment && keys.buf != values.buf {
-        engine_gpu::kernels_slang::KvPool::packed(
+        backend_gpu::kernels_slang::KvPool::packed(
             keys,
             values,
-            engine_gpu::kernels_slang::words_of(keys),
+            backend_gpu::kernels_slang::words_of(keys),
             page_indices,
             page_indptr,
             page_size,
@@ -665,7 +665,7 @@ pub fn kv_planes(
             head_stride,
         )
     } else {
-        engine_gpu::kernels_slang::KvPool::planes(
+        backend_gpu::kernels_slang::KvPool::planes(
             keys,
             values,
             page_indices,

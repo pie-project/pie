@@ -1,6 +1,6 @@
 //! Phase 0a hardware gate: 1-GPU CUDA running behind `Shard::local` and
 //! serialized `Shard::loopback` (`ShardCore` + `StepControl`)
-//! matches direct `engine_cuda::Cuda` bitwise across prefill + multi-step
+//! matches direct `backend_cuda::Cuda` bitwise across prefill + multi-step
 //! decode with CUDA Graphs enabled.
 
 #![cfg(feature = "device")]
@@ -8,12 +8,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use backend_cuda::Graphs;
 use engine::Engine;
 use engine::chunk::{SlotKind, SlotRole};
 use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::ShardEvent;
-use engine_cuda::Graphs;
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops};
 use shard::{Shard, ShardCore};
 
@@ -99,7 +99,7 @@ trait TestRunner {
     fn fire_step(&mut self, step: Step) -> engine::fire::FrameTicket;
 }
 
-impl TestRunner for engine_cuda::Cuda {
+impl TestRunner for backend_cuda::Cuda {
     fn load_model(&mut self, req: LoadRequest) -> engine::load::Loaded {
         self.load(req).expect("cuda model loads")
     }
@@ -217,16 +217,16 @@ fn run_engine(
     (prefill_logits, last_logits, decode_elapsed)
 }
 
-fn try_open_cuda(cache_dir: &std::path::Path) -> Result<engine_cuda::Cuda, String> {
-    let boot = engine_cuda::DeviceBoot {
-        knobs: engine_cuda::Knobs {
+fn try_open_cuda(cache_dir: &std::path::Path) -> Result<backend_cuda::Cuda, String> {
+    let boot = backend_cuda::DeviceBoot {
+        knobs: backend_cuda::Knobs {
             pin: Some((Graphs::On, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: Some(cache_dir.to_path_buf()),
-        ..engine_cuda::DeviceBoot::default()
+        ..backend_cuda::DeviceBoot::default()
     };
-    engine_cuda::open(boot, contract_for)
+    backend_cuda::open(boot, contract_for)
 }
 
 #[test]

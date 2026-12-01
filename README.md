@@ -17,7 +17,7 @@
 [Benchmarks]: https://benchmarks.pie-project.org/
 [Paper (SOSP'25)]: https://ingim.org/papers/gim2025pie.pdf
 
-Pie runs WebAssembly programs—[*inferlets*](examples)—directly next to the
+Pie runs WebAssembly programs—[*inferlets*](inferlets)—directly next to the
 model. An inferlet drives the forward pass, owns its state, and compiles custom
 epilogues to GPU kernels, so decoding, sampling, caching, and agent loops are
 written per application in Python, JavaScript, or Rust.
@@ -45,8 +45,8 @@ archives and GPU flavors, or run Pie in your browser on the [Playground].
 
 ## Write an inferlet
 
-Greedy text completion in Python ([`examples/quickstart-py`](examples/quickstart-py)),
-one forward pass per token (also in [JavaScript](examples/quickstart-js) and
+Greedy text completion in Python ([`inferlets/quickstart-py`](inferlets/quickstart-py)),
+one forward pass per token (also in [JavaScript](inferlets/quickstart-js) and
 [Rust](crates/inferlet)):
 
 ```python
@@ -75,16 +75,16 @@ async def main(input: dict) -> dict:
 ```
 
 `epilogue` is traced once and compiled into a GPU kernel; the host only sees
-the token it publishes. More in [`examples/`](examples):
-[device loop-carried decode](examples/text-completion),
-[speculative decoding](examples/mtp-speculative-decoding),
-[beam search](examples/beam-search),
-[KV eviction](examples/snapkv-eviction) and
-[prefix sharing](examples/prefix-tree-kv-cache),
-[constrained decoding](examples/json-schema-constrained-decoding),
-[custom samplers](examples/top-a-sampling),
-[watermarking](examples/synthid-tournament-sampling), and
-[media generation](examples/text-to-media).
+the token it publishes. More in [`inferlets/`](inferlets):
+[device loop-carried decode](inferlets/text-completion),
+[speculative decoding](inferlets/mtp-speculative-decoding),
+[beam search](inferlets/beam-search),
+[KV eviction](inferlets/snapkv-eviction) and
+[prefix sharing](inferlets/prefix-tree-kv-cache),
+[constrained decoding](inferlets/json-schema-constrained-decoding),
+[custom samplers](inferlets/top-a-sampling),
+[watermarking](inferlets/synthid-tournament-sampling), and
+[media generation](inferlets/text-to-media).
 
 ## Run & serve
 
@@ -149,7 +149,7 @@ await (await client.run("caption", image=out)).result()
 ```
 
 See
-[`examples/working-set-handles`](examples/working-set-handles).
+[`inferlets/working-set-handles`](inferlets/working-set-handles).
 
 To embed in a process, use [`pie-server`](https://pypi.org/project/pie-server/)
 (Python) or [`@pie-project/server`](https://www.npmjs.com/package/@pie-project/server)

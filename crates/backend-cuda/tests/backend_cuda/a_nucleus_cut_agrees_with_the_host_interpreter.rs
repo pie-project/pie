@@ -3,11 +3,11 @@
 //! order and sums its mass sequentially in f32, so the kept set is decided by
 //! that exact rounding, and the device must land on the same boundary.
 
+use backend_cuda::device::Context;
+use backend_cuda::program::Plane;
+use backend_cuda::program::session::Fired;
 use engine::ProgramRegistration;
 use engine::{ChannelId, InstanceId};
-use engine_cuda::device::Context;
-use engine_cuda::program::Plane;
-use engine_cuda::program::session::Fired;
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
 use eta_compiler::plan::compile_bound;
@@ -99,7 +99,7 @@ impl Rig {
         let stages = compile_bound(bound);
         let launch = eta_compiler::codegen::launch::build(bound, &stages);
         let backend =
-            Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+            Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
         let registration = ProgramRegistration {
             program_hash: 0x70_9c07 ^ u64::from(rows),
             emitted_kernels: emit_program(backend, &stages, bound),
@@ -338,7 +338,7 @@ fn a_cut_keeps_the_same_elements_every_fire() {
 
 #[test]
 fn a_nucleus_cut_agrees_with_the_host_interpreter_every_case() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }

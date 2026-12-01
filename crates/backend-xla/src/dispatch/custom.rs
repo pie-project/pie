@@ -948,7 +948,7 @@ fn rule(rule: GridRule) -> conv::GridRule {
 impl Run<'_> {
     /// A convolution weight in the tap-major order `conv::conv3d::conv3d` reads
     /// (`[C_out, taps · C_in]`, input channel inner), relabelled from the
-    /// checkpoint's natural `[C_out, C_in · taps]` (engine-cuda
+    /// checkpoint's natural `[C_out, C_in · taps]` (backend-cuda
     /// `voxels::relabel_conv_weights`, done per program here: the plan
     /// declares every such weight `ConvTapsMajor { c_in, taps }`).
     fn taps_major(
@@ -993,7 +993,7 @@ impl Run<'_> {
             })
     }
 
-    /// engine-cuda's `dispatch/spatial.rs`, entry for entry. The lane tables
+    /// backend-cuda's `dispatch/spatial.rs`, entry for entry. The lane tables
     /// are device data, so a convolution runs the table-as-data
     /// `conv::conv3d::conv3d`; `conv3d_boxed` (clip boxes as static attributes)
     /// needs the boxes on the host, which the walk does not hold.

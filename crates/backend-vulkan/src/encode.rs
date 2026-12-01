@@ -1,13 +1,13 @@
 #![allow(unsafe_code)]
-use engine_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target};
-use engine_gpu::{Handles, NIL};
+use backend_gpu::kernels_slang::{ArgValue, Encode, Error, Fire, Target};
+use backend_gpu::{Handles, NIL};
 
 use crate::device::ctx::Frame;
 use crate::device::{Api, Context, Pipelines};
-use engine_gpu::error::Fault;
+use backend_gpu::error::Fault;
 
-static KERNEL_PROFILE: engine_gpu::kernel_profile::KernelProfile =
-    engine_gpu::kernel_profile::KernelProfile::new();
+static KERNEL_PROFILE: backend_gpu::kernel_profile::KernelProfile =
+    backend_gpu::kernel_profile::KernelProfile::new();
 
 static PROFILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -182,7 +182,7 @@ pub struct Sink<'a> {
 
     comm: Option<&'a crate::comm::Comm>,
 
-    outer: engine_gpu::probe::Recording,
+    outer: backend_gpu::probe::Recording,
 
     /// The pool's segments below the span's, by raw buffer, as the walk
     /// found them placed.
@@ -198,7 +198,7 @@ impl<'a> Sink<'a> {
         pipelines: &'a Pipelines,
         handles: &'a Handles<Api>,
     ) -> Sink<'a> {
-        let outer = engine_gpu::probe::set_frame(frame);
+        let outer = backend_gpu::probe::set_frame(frame);
 
         LAST_FIRE.with(|cell| cell.set(None));
         let segments = device
@@ -243,7 +243,7 @@ impl<'a> Sink<'a> {
 #[cfg(feature = "vulkan")]
 impl Drop for Sink<'_> {
     fn drop(&mut self) {
-        engine_gpu::probe::restore(self.outer);
+        backend_gpu::probe::restore(self.outer);
     }
 }
 
@@ -284,7 +284,7 @@ impl Encode for Sink<'_> {
         self.frame.fixed_rows()
     }
 
-    fn comm(&self, op: &'static str) -> Result<engine_gpu::kernels_slang::Comm, Error> {
+    fn comm(&self, op: &'static str) -> Result<backend_gpu::kernels_slang::Comm, Error> {
         let comm = self.comm.ok_or(Error::Unsupported { op })?;
 
         let band = self
@@ -298,7 +298,7 @@ impl Encode for Sink<'_> {
             op,
             detail: fault.to_string(),
         })?;
-        Ok(engine_gpu::kernels_slang::Comm {
+        Ok(backend_gpu::kernels_slang::Comm {
             rank: comm.rank(),
             world: comm.world(),
             band,
@@ -323,13 +323,13 @@ impl Sink<'_> {
     fn fire_inner(&self, fire: Fire, args: &[ArgValue]) -> Result<(), Error> {
         use ash::vk;
 
-        let key = engine_gpu::kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| {
+        let key = backend_gpu::kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| {
             Sink::backend(
                 fire,
                 format!("not instantiated at the {} tier", fire.tier.name()),
             )
         })?;
-        let groups = engine_gpu::workgroups(
+        let groups = backend_gpu::workgroups(
             key,
             fire.groups,
             self.device.core.limits.max_compute_work_group_count,
@@ -942,8 +942,8 @@ pub(crate) fn qmm_ladder(
     rows: u32,
     columns: u32,
     contraction: u32,
-    bank: engine_gpu::kernels_slang::Bank,
-) -> Vec<engine_gpu::kernels_slang::linear::qmm::Qmm> {
+    bank: backend_gpu::kernels_slang::Bank,
+) -> Vec<backend_gpu::kernels_slang::linear::qmm::Qmm> {
     let at = tuning.qmm_at(rows, columns, contraction, bank.bits, bank.group);
     tuning.qmm(&at).into_iter().map(qmm_rung).collect()
 }
@@ -955,8 +955,8 @@ pub(crate) fn qmm_rungs(
     capacity: u32,
     columns: u32,
     contraction: u32,
-    bank: engine_gpu::kernels_slang::Bank,
-) -> Vec<engine_gpu::kernels_slang::linear::qmm::Qmm> {
+    bank: backend_gpu::kernels_slang::Bank,
+) -> Vec<backend_gpu::kernels_slang::linear::qmm::Qmm> {
     let at = |rows| tuning.qmm_at(rows, columns, contraction, bank.bits, bank.group);
     tuning
         .qmm_between(&at(1), &at(capacity.max(1)))
@@ -965,9 +965,9 @@ pub(crate) fn qmm_rungs(
         .collect()
 }
 
-fn qmm_rung(rung: crate::tuning::Qmm) -> engine_gpu::kernels_slang::linear::qmm::Qmm {
+fn qmm_rung(rung: crate::tuning::Qmm) -> backend_gpu::kernels_slang::linear::qmm::Qmm {
     use crate::tuning::Qmm;
-    use engine_gpu::kernels_slang::linear::qmm::Qmm as Rung;
+    use backend_gpu::kernels_slang::linear::qmm::Qmm as Rung;
     match rung {
         Qmm::Coopmat => Rung::Coopmat,
         Qmm::RegisterTiled { bm, k16 } => Rung::RegisterTiled { bm, k16 },

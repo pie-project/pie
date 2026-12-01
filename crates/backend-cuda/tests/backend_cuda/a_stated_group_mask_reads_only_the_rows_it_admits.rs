@@ -8,12 +8,12 @@
 
 use crate::common_encoder;
 
+use backend_cuda::Graphs;
 use common_encoder::{
     Lcg, Rig, WIDTH, Weights, assert_close, attach, bf, frame, lane, reference_with,
 };
 use engine::Engine;
 use engine::fire::{Mask, Masking};
-use engine_cuda::Graphs;
 
 const ROWS: [usize; 3] = [5, 13, 29];
 
@@ -121,7 +121,7 @@ fn fire_and_compare(graphs: Graphs) {
 
 #[test]
 fn a_stated_group_mask_reads_only_the_rows_it_admits_every_case() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }
@@ -133,7 +133,7 @@ fn a_stated_group_mask_reads_only_the_rows_it_admits_every_case() {
 /// lane's mask is refused by name, and the load lays no mask stretch.
 #[test]
 fn a_mask_over_an_attention_stating_none_is_refused() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }

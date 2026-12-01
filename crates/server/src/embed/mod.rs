@@ -145,7 +145,7 @@ impl Settings {
 fn native_kind() -> EngineKind {
     if cfg!(all(feature = "metal", target_vendor = "apple")) {
         EngineKind::Metal
-    } else if cfg!(feature = "engine-cuda") {
+    } else if cfg!(feature = "backend-cuda") {
         EngineKind::Cuda
     } else if cfg!(feature = "vulkan") {
         EngineKind::Vulkan

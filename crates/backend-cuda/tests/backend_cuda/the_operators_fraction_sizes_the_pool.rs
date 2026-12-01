@@ -1,13 +1,13 @@
-use engine::Allowance;
-use engine_cuda::device::elastic::map_unit_for;
-use engine_cuda::device::elastic::{
+use backend_cuda::device::elastic::map_unit_for;
+use backend_cuda::device::elastic::{
     budget_bytes, ceiling_of, mapped_on_demand, room_under, safety_floor_bytes,
 };
-use engine_cuda::store::kv::Paging;
-use engine_cuda::store::{
+use backend_cuda::store::kv::Paging;
+use backend_cuda::store::{
     Accounting, MEASURING, decoded_weight_reserve, holds, one_slot_bytes, tokens_within,
     window_fire_bytes, window_of,
 };
+use engine::Allowance;
 
 const CARD: u64 = 48_305_799_168;
 

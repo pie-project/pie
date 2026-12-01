@@ -33,10 +33,10 @@
 //! to loosen).
 
 use crate::common::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, mask_words};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::attn::{self, DecodePlan, PrefillPlan};
-use engine_metal::kernels_metal::{KvPool, RaggedTensor, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::attn::{self, DecodePlan, PrefillPlan};
+use backend_metal::kernels_metal::{KvPool, RaggedTensor, Tensor};
 use poem_ir::Dtype;
 
 const KV_HEADS: usize = 2;
@@ -398,7 +398,7 @@ fn read_over(rig: &Rig, pool: &KvPool, op: Op, f: &Fires) -> (Vec<f32>, Option<V
         Op::Prefill => {
             attn::prefill(
                 s,
-                &engine_metal::chip::tuning("", false),
+                &backend_metal::chip::tuning("", false),
                 qrag,
                 &plan_open,
                 pool,
@@ -413,7 +413,7 @@ fn read_over(rig: &Rig, pool: &KvPool, op: Op, f: &Fires) -> (Vec<f32>, Option<V
         Op::Masked => {
             attn::masked(
                 s,
-                &engine_metal::chip::tuning("", false),
+                &backend_metal::chip::tuning("", false),
                 qrag,
                 &plan_keep,
                 f.keep_mask,
@@ -429,7 +429,7 @@ fn read_over(rig: &Rig, pool: &KvPool, op: Op, f: &Fires) -> (Vec<f32>, Option<V
         Op::PrefillLse => {
             attn::prefill_lse(
                 s,
-                &engine_metal::chip::tuning("", false),
+                &backend_metal::chip::tuning("", false),
                 qrag,
                 &plan_open,
                 pool,
@@ -664,7 +664,7 @@ fn decode_over(
     rig.fire(|s| {
         attn::decode(
             s,
-            &engine_metal::chip::tuning("", false),
+            &backend_metal::chip::tuning("", false),
             qt,
             plan,
             pool,

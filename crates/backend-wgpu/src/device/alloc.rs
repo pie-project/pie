@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
-use engine_gpu::pread::pread_jobs;
+use backend_gpu::pread::pread_jobs;
 
 use crate::encode::Mark;
-use engine_gpu::Owner;
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::Owner;
+use backend_gpu::error::{Fault, Result};
 
 use super::ctx::{Context, Core, note_reservation};
 use super::host::Signal;
@@ -17,7 +17,7 @@ use super::host::Signal;
 #[cfg(not(target_arch = "wasm32"))]
 const PREAD_CHUNK: u64 = 256 << 20;
 
-pub use engine_gpu::Memory;
+pub use backend_gpu::Memory;
 
 static IDS: AtomicU64 = AtomicU64::new(1);
 
@@ -58,7 +58,7 @@ impl Raw {
         // The pool's segments hold guest configs a stage binds as a uniform,
         // and a guest stage's own buffers its steps' uniforms
         // (`guest::session`), beside everything bound as storage.
-        if (owner == engine_gpu::books::owners::POOL || owner == engine_gpu::books::owners::GUEST)
+        if (owner == backend_gpu::books::owners::POOL || owner == backend_gpu::books::owners::GUEST)
             && kind == Memory::Device
         {
             usage |= wgpu::BufferUsages::UNIFORM;
@@ -381,7 +381,7 @@ impl Buffer {
     }
 }
 
-impl engine_gpu::Buffer<super::Api> for Buffer {
+impl backend_gpu::Buffer<super::Api> for Buffer {
     fn with(device: &Context, bytes: u64, kind: Memory, owner: Owner) -> Result<Buffer> {
         Buffer::with(device, bytes, kind, owner)
     }

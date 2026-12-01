@@ -118,7 +118,7 @@ pub struct PhysicalPool {
 }
 
 /// What the driver holds beside a pool: the device's free figure already
-/// leaves it out (engine-cuda's `cudaMemGetInfo` on ROCm); the pool states
+/// leaves it out (backend-cuda's `cudaMemGetInfo` on ROCm); the pool states
 /// it, for the load's line and a refusal.
 #[derive(Debug, Clone)]
 pub struct Beside {

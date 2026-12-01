@@ -7,9 +7,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::backend::{self, Boot, Context, DeviceBoot, Lane, Seated, Shell};
+use backend_gpu::store::layout::{FIXED, LIST};
 use checkpoint::contract::ModelContract;
 use engine::chunk::Evacuation;
-use engine_gpu::store::layout::{FIXED, LIST};
 use poem::{Dtype, Request};
 use poem_compiler::Budget;
 use poem_ir::{ParamSource, Trace};
@@ -771,9 +771,9 @@ fn a_served_miniature_is_in_the_ledger_whole() {
 /// outside any frame, the host tier still holds what they held.
 #[test]
 fn a_park_is_told_landed_once_it_has_read_its_slots() {
+    use backend_gpu::backend::Buffer as _;
     use engine::chunk::{SlotCopy, SlotKind};
     use engine::transfer::MemoryDomain;
-    use engine_gpu::backend::Buffer as _;
     let fixture = fixture("qwen3-micro-text", None);
     let Some(mut shell) = load_with(
         &fixture,
@@ -787,7 +787,7 @@ fn a_park_is_told_landed_once_it_has_read_its_slots() {
     ) else {
         return;
     };
-    let device = <backend::Api as engine_gpu::api::Host>::domain(&DeviceBoot::default());
+    let device = <backend::Api as backend_gpu::api::Host>::domain(&DeviceBoot::default());
     let host = MemoryDomain::HostPinned;
     let facts = shell.pool_chunk_facts();
     shell
@@ -1517,7 +1517,7 @@ fn fire_rings(
 ) -> Vec<Vec<f32>> {
     let tables: Vec<Vec<(engine::chunk::ShapeId, Vec<u32>)>> = lanes
         .iter()
-        .map(|(lane, _)| vec![(engine_gpu::store::layout::WINDOW, lane.table.clone())])
+        .map(|(lane, _)| vec![(backend_gpu::store::layout::WINDOW, lane.table.clone())])
         .collect();
     let seated: Vec<Seated<'_>> = lanes
         .iter()
@@ -1544,9 +1544,9 @@ fn fire_rings(
             })
         })
         .collect();
-    let folds: Vec<engine_gpu::store::frozen::DeviceFold> = lanes
+    let folds: Vec<backend_gpu::store::frozen::DeviceFold> = lanes
         .iter()
-        .map(|(lane, _)| engine_gpu::store::frozen::DeviceFold {
+        .map(|(lane, _)| backend_gpu::store::frozen::DeviceFold {
             count: lane.device.then_some(lane.fold),
             reports: 0,
         })
@@ -1665,9 +1665,9 @@ fn a_stop_truncate_leaves_the_ring_untouched() {
 /// and denormals among them); tier refs in an order not the set's own.
 #[test]
 fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
+    use backend_gpu::backend::Buffer as _;
     use engine::chunk::{SlotCopy, SlotShape};
     use engine::transfer::MemoryDomain;
-    use engine_gpu::backend::Buffer as _;
     let fixture = fixture("qwen35-tiny", None);
     let Some(mut shell) = load_with(
         &fixture,
@@ -1687,7 +1687,7 @@ fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("the slot file's dir");
-    let device = <backend::Api as engine_gpu::api::Host>::domain(&crate::gpu::device_boot());
+    let device = <backend::Api as backend_gpu::api::Host>::domain(&crate::gpu::device_boot());
     let (host, disk) = (MemoryDomain::HostPinned, MemoryDomain::LocalDisk);
     shell
         .seat_disk_kv(Some(64 << 20), Some(&dir), SEATS, CONTEXT)
@@ -1716,7 +1716,7 @@ fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
         slots: from.iter().copied().zip(to.iter().copied()).collect(),
         runs: Vec::new(),
     };
-    for (k, id) in [LIST, FIXED, engine_gpu::store::layout::RS]
+    for (k, id) in [LIST, FIXED, backend_gpu::store::layout::RS]
         .into_iter()
         .enumerate()
     {
@@ -1795,7 +1795,7 @@ const POISON: u32 = 0x7fc0_7fc0;
 /// writes, the recurrent state, a fire's arena and its kernels' scratch, as
 /// recycled memory may hold anything.
 fn fill(shell: &mut Shell, pattern: u32) {
-    use engine_gpu::backend::Buffer as _;
+    use backend_gpu::backend::Buffer as _;
     shell.drain().expect("every frame lands first");
     let facts = shell.pool_chunk_facts();
     shell
@@ -2036,7 +2036,7 @@ fn state_lent_in_the_span_outlives_a_narrow_rungs_fires() {
     ) else {
         return;
     };
-    let device = <backend::Api as engine_gpu::api::Host>::domain(&crate::gpu::device_boot());
+    let device = <backend::Api as backend_gpu::api::Host>::domain(&crate::gpu::device_boot());
     // The prefills take the top rung; the decodes after them two lanes.
     let mut fed: [Vec<u32>; 2] = prompts();
     let mut held = [0u32; 2];

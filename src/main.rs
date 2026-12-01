@@ -266,7 +266,7 @@ fn die_quietly_on_closed_pipe() {}
 // reads the count and before any thread (the runtime's) runs: an
 // expert-parallel group of four or eight ranks on one device needs more
 // than the default eight, and refuses to wire without them.
-#[cfg(all(target_os = "linux", feature = "engine-cuda"))]
+#[cfg(all(target_os = "linux", feature = "backend-cuda"))]
 #[used]
 #[allow(unsafe_code)]
 #[unsafe(link_section = ".init_array")]

@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
+use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::{Mask, Masking, Readout};
-use engine_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
 
@@ -58,9 +58,9 @@ impl ForwardHybrid for Micro {
 fn shell(trace: poem::Trace, path: &Path) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             pin: Some((Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(trace, &contract, path, Budget::new(2, 64), 256, 2)
     })
@@ -83,7 +83,7 @@ fn worst(a: &[f32], b: &[f32]) -> f32 {
 /// slot 20. Admitting the sibling, it reads it.
 #[test]
 fn a_beam_reads_up_to_its_slot_what_its_mask_admits() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

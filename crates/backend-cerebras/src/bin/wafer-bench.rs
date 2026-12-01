@@ -17,9 +17,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use engine_cerebras::artifact::{ArtifactModel, Weights, argmax, read};
-use engine_cerebras::kernels_cerebras::compile::emit::stamps::{self, Probe, Read};
-use engine_cerebras::sdk::{Platform, Rect, Runtime, Sdk, Simulator, Target};
+use backend_cerebras::artifact::{ArtifactModel, Weights, argmax, read};
+use backend_cerebras::kernels_cerebras::compile::emit::stamps::{self, Probe, Read};
+use backend_cerebras::sdk::{Platform, Rect, Runtime, Sdk, Simulator, Target};
 use serde_json::{Value, json};
 
 const USAGE: &str = "usage: wafer-bench --program <dir> --weights <dir>[:<prefix>] --golden \
@@ -245,7 +245,7 @@ fn ring(
             }
             first_launch = false;
             launches += 1;
-            let order = engine_cerebras::artifact::seat_rows(g.len(), &st, n);
+            let order = backend_cerebras::artifact::seat_rows(g.len(), &st, n);
             for (i, &j) in g.iter().enumerate() {
                 let rows = order.iter().zip(&r).filter(|((s, _), _)| *s == i);
                 for (k, (_, &best)) in rows.enumerate() {
@@ -403,7 +403,7 @@ fn times(
 /// `--decode`: a unit decode program run teacher-forced through the golden, token by token, each
 /// step past the prompt held to the golden's next token. `--steps N`: the first N steps alone.
 fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
-    use engine_cerebras::reading::Reading;
+    use backend_cerebras::reading::Reading;
     let need = |k: &str| get.get(k).cloned().ok_or_else(|| USAGE.to_string());
     // the program given, or (`--cache`) the one the engine compiles on load for the model
     let (dir, program) = match get.get("cache") {
@@ -414,11 +414,11 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
                 .parse(&model)
                 .ok_or_else(|| format!("{model}: no such deployment"))?
                 .trace(poem_ir::Platform::Cerebras);
-            let cfg = engine_cerebras::config::Config {
+            let cfg = backend_cerebras::config::Config {
                 cache_dir: Some(cache.into()),
                 cmaddr: get.get("cmaddr").cloned(),
                 // (`--anneal <moves a block>`: the annealing placer on the unit program kept)
-                wafer: engine_cerebras::config::Wafer {
+                wafer: backend_cerebras::config::Wafer {
                     anneal: get
                         .get("anneal")
                         .map(|a| a.parse::<u64>().map_err(|e| format!("--anneal: {e}")))
@@ -435,11 +435,11 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
                 .get("lanes")
                 .map_or(Ok(1), |p| p.parse::<u32>())
                 .map_err(|e| format!("--lanes: {e}"))?;
-            let (d, l, at) = engine_cerebras::prepare::unit_program(
+            let (d, l, at) = backend_cerebras::prepare::unit_program(
                 &cfg,
                 &trace,
                 positions,
-                engine_cerebras::prepare::Lanes::Exactly(lanes),
+                backend_cerebras::prepare::Lanes::Exactly(lanes),
             )?;
             println!("DECODE_PROGRAM {} at {at} positions", d.display());
             (d.display().to_string(), l.display().to_string())
@@ -471,14 +471,15 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
     let t0 = std::time::Instant::now();
     // (a stamped artifact's own planes, or a raw checkpoint's through the import contract)
     let contract = poem_compiler::catalog::repository().contract_for(&trace, &ckpt)?;
-    let landed = std::cell::RefCell::new(engine_cerebras::prepare::land(&trace, &contract, &ckpt)?);
+    let landed =
+        std::cell::RefCell::new(backend_cerebras::prepare::land(&trace, &contract, &ckpt)?);
     let of =
-        |name: &str, count: usize| engine_cerebras::prepare::plane(&landed.borrow(), name, count);
+        |name: &str, count: usize| backend_cerebras::prepare::plane(&landed.borrow(), name, count);
     let mut host = engine_cpu::Forward::host_for(trace.clone(), &of, &reading.entry_values())?;
     // (each landed param dropped once the forward holds it; the statics are made from the
     // forward's weights a run of rows at a time once the program is loaded: bounded host memory)
     let take = |name: &str, count: usize| {
-        engine_cerebras::prepare::take_plane(&mut landed.borrow_mut(), name, count)
+        backend_cerebras::prepare::take_plane(&mut landed.borrow_mut(), name, count)
     };
     let mut weights = engine_cpu::Forward::new(trace.clone(), None, &take)?;
     drop(landed);
@@ -507,7 +508,7 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
         &mut weights,
         &reading.step(&trace, None, &[]),
         STATIC_RUN,
-        &mut |a, w| engine_cerebras::reading::Fabric::write(&mut rt, &a, &w),
+        &mut |a, w| backend_cerebras::reading::Fabric::write(&mut rt, &a, &w),
     )?;
     println!(
         "DECODE statics made and written in {:.0} s",
@@ -556,7 +557,7 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
             save_tsc(&mut rt, &reading, dir, gs)?;
         }
         // the program's own argmax (its head roots'), against the logits read back
-        let on_wafer = engine_cerebras::reading::Fabric::argmax(&mut rt, &reading)?;
+        let on_wafer = backend_cerebras::reading::Fabric::argmax(&mut rt, &reading)?;
         // the step's copies (the stamps apart): before and through its launch, and after it
         let io2 = rt.io;
         let ms = |a: u64, b: u64| (a - b) as f64 / 1e6;
@@ -651,7 +652,7 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
 
 /// `--statics <dir>`: the static arrays made elsewhere, the `k`-th array's words in `<k>.u32`.
 fn statics_of(
-    reading: &engine_cerebras::reading::Reading,
+    reading: &backend_cerebras::reading::Reading,
     dir: &str,
 ) -> Result<Vec<Option<Vec<u32>>>, String> {
     (0..reading.h2d.len())
@@ -676,7 +677,7 @@ fn statics_of(
 /// 3 MB (`tsc<i>_<row>.tsc`: from fabric row `row` on).
 fn save_tsc(
     rt: &mut Runtime,
-    reading: &engine_cerebras::reading::Reading,
+    reading: &backend_cerebras::reading::Reading,
     dir: &str,
     i: usize,
 ) -> Result<(), String> {
@@ -696,7 +697,7 @@ fn save_tsc(
 
 /// `--reading`: a stream reading's steps on the program, the host's ops the engine's.
 fn reading(get: &HashMap<String, String>) -> Result<bool, String> {
-    use engine_cerebras::reading::{Denoise, Reading};
+    use backend_cerebras::reading::{Denoise, Reading};
     let need = |k: &str| get.get(k).cloned().ok_or_else(|| USAGE.to_string());
     let mut reading = Reading::open(Path::new(&need("reading")?))?;
     // (`--poll 1`: each launch timed to its end on the device, the reads after it aside)
@@ -739,9 +740,9 @@ fn reading(get: &HashMap<String, String>) -> Result<bool, String> {
             let t0 = std::time::Instant::now();
             // (a stamped artifact's own planes, or a raw checkpoint's through the import contract)
             let contract = poem_compiler::catalog::repository().contract_for(&trace, &ckpt)?;
-            let landed = engine_cerebras::prepare::land(&trace, &contract, &ckpt)?;
+            let landed = backend_cerebras::prepare::land(&trace, &contract, &ckpt)?;
             let of =
-                |name: &str, count: usize| engine_cerebras::prepare::plane(&landed, name, count);
+                |name: &str, count: usize| backend_cerebras::prepare::plane(&landed, name, count);
             let mut weights = engine_cpu::Forward::new(trace.clone(), None, &of)?;
             let statics = reading.statics(&mut weights, &reading.step(&trace, None, &[]))?;
             host = engine_cpu::Forward::host_for(trace.clone(), &of, &reading.entry_values())?;

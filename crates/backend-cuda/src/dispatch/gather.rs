@@ -62,7 +62,7 @@ impl Run<'_> {
     ) {
         for i in 0..4 {
             attrs.push(poem_ir::BoundAttr::U32(
-                mults.get(i).copied().unwrap_or(0) as u32,
+                mults.get(i).copied().unwrap_or(0) as u32
             ));
         }
         for i in 0..4 {
@@ -72,7 +72,7 @@ impl Run<'_> {
         }
         for i in 0..32 {
             attrs.push(poem_ir::BoundAttr::U32(
-                primes.get(i).copied().unwrap_or(0) as u32,
+                primes.get(i).copied().unwrap_or(0) as u32
             ));
         }
         for i in 0..32 {
@@ -150,7 +150,13 @@ impl Run<'_> {
         )? {
             return Ok(());
         }
-        gather::slice(self.ctx(), self.tensor(x), offset, width, &mut self.tensor(y))
+        gather::slice(
+            self.ctx(),
+            self.tensor(x),
+            offset,
+            width,
+            &mut self.tensor(y),
+        )
     }
 
     fn gather(&mut self, op: &Gather) -> Result<(), crate::kernels_cuda::Error> {

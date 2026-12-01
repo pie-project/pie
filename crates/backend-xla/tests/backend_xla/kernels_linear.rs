@@ -1,9 +1,9 @@
 //! The dense linear family (gemm + fused CUDA forms), the MLP activations and
 //! the LoRA correction against host references.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::lower::stablehlo::linear::{gemm, glu_gemm, lora, mlp};
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::lower::stablehlo::linear::{gemm, glu_gemm, lora, mlp};
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
@@ -75,7 +75,7 @@ fn dense_projections_answer_the_host() {
     let rel = b.zeros(Dtype::F32, m as u32, (heads * extent) as u32);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let act_v = l.read(x)?;
                 let w_v = l.read(w)?;
                 let o_y = y;
@@ -84,7 +84,7 @@ fn dense_projections_answer_the_host() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let act_v = l.read(x)?;
                 let w_v = l.read(w)?;
                 let o_y = head;
@@ -93,7 +93,7 @@ fn dense_projections_answer_the_host() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(rxt)?;
                 let w_v = l.read(rwt)?;
                 let o_y = rel;
@@ -147,7 +147,7 @@ fn an_f32_activation_is_contracted_at_f32() {
     let z = b.zeros(Dtype::F32, m as u32, n as u32);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let act_v = l.read(x)?;
                 let w_v = l.read(w)?;
                 let o_y = y;
@@ -157,7 +157,7 @@ fn an_f32_activation_is_contracted_at_f32() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let act_v = l.read(x)?;
                 let w_v = l.read(w32)?;
                 let o_y = z;
@@ -194,57 +194,57 @@ fn every_mlp_activation_answers_the_host() {
     let iu = i as u32;
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let packed_v = l.read(packed)?;
                 let o_y = outs[0];
                 let v = mlp::swiglu(l.f(), packed_v, iu, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let packed_v = l.read(packed)?;
                 let o_y = outs[1];
                 let v = mlp::swiglu_clamp(l.f(), packed_v, iu, limit, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let packed_v = l.read(packed)?;
                 let o_y = outs[2];
                 let v = mlp::swiglu_clamp_alpha(l.f(), packed_v, iu, limit, alpha, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let gate_v = l.read(gate)?;
                 let up_v = l.read(up)?;
                 let o_y = outs[3];
                 let v = mlp::swiglu_clamp_split(l.f(), gate_v, up_v, limit, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let gate_v = l.read(gate)?;
                 let up_v = l.read(up)?;
                 let o_y = outs[4];
                 let v = mlp::geglu_tanh(l.f(), gate_v, up_v, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(gate)?;
                 let o_y = outs[5];
                 let v = mlp::gelu_tanh(l.f(), x_v, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let packed_v = l.read(packed)?;
                 let o_y = outs[6];
                 let v = mlp::geglu_tanh_packed(l.f(), packed_v, iu, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let packed_v = l.read(packed)?;
                 let o_y = outs[7];
                 let v = mlp::situ(l.f(), packed_v, iu, beta, Some(up_cap), o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let packed_v = l.read(packed)?;
                 let o_y = outs[8];
                 let v = mlp::situ(l.f(), packed_v, iu, beta, None, o_y.landing())?;
@@ -340,7 +340,7 @@ fn a_gate_and_an_up_apart_land_what_they_land_packed() {
     if !b
         .run(|ctx| {
             for k in 0..FORMS {
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let (g, u) = (l.read(gate)?, l.read(up)?);
                     let o_y = outs[2 * k];
                     let y = o_y.landing();
@@ -355,7 +355,7 @@ fn a_gate_and_an_up_apart_land_what_they_land_packed() {
                     };
                     l.land(o_y, v)
                 })?;
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let p = l.read(packed)?;
                     let o_y = outs[2 * k + 1];
                     let y = o_y.landing();
@@ -404,7 +404,7 @@ fn a_lora_correction_adds_each_rows_own_adapter() {
     let y = b.bf16(rows as u32, n_out as u32, &ys);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let bank_a_v = l.read(at)?;
                 let routes_v = l.read(rt)?;
@@ -475,7 +475,7 @@ fn the_glu_gemm_kernel_answers_the_host() {
         let y = b.zeros(Dtype::Bf16, m as u32, i as u32);
         if !b
             .run(|ctx| {
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let x_v = l.read(x)?.val;
                     let w_v = l.read(w)?.val;
                     let v = glu_gemm::geglu(l.f(), x_v, w_v, m as u32, i as i64)?

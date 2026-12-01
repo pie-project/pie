@@ -1352,7 +1352,7 @@ where
             &engine::StepFacts::stated(&caps, &engine::ReadoutFacts::default()),
         );
         tracing::info!(
-            "engine-gpu: step set: {}; the arm walk keys on it",
+            "backend-gpu: step set: {}; the arm walk keys on it",
             caps.steps.shapes.census(),
         );
         shell.steps = Some(caps.steps.shapes.clone());

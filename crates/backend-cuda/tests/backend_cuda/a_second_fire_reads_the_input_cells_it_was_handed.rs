@@ -23,7 +23,7 @@ fn request(rng: &mut Lcg, text_rows: usize, image_rows: usize) -> HostRequest {
 
 #[test]
 fn the_second_fire_lands_the_second_cells() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

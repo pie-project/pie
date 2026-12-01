@@ -8,7 +8,7 @@ use wasmtime::component::{Component, Linker, ResourceType};
 
 fn guest_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/target/wasm32-wasip3/release/text_completion.wasm")
+        .join("../../inferlets/target/wasm32-wasip3/release/text_completion.wasm")
 }
 
 fn stub_pie_world(

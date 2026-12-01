@@ -2,7 +2,7 @@
 //! keys and values written into their pages, and the shared form that writes
 //! the keys to landed.
 
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -61,14 +61,14 @@ fn the_kv_append_answers_the_reference() {
         &[want_k.clone(), want_v],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::attn::kv_append::kv_append(
+                backend_gpu::kernels_slang::attn::kv_append::kv_append(
                     c,
                     kt,
                     vt,
                     &pool(o[0].0, o[1].0),
                     u(wp),
                     u(wo),
-                    engine_gpu::kernels_slang::attn::kv_append::Rows::whole(kt),
+                    backend_gpu::kernels_slang::attn::kv_append::Rows::whole(kt),
                 )
             })
         },
@@ -83,13 +83,13 @@ fn the_kv_append_answers_the_reference() {
         &[want_k.clone(), want_k],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::attn::kv_append::kv_append_shared(
+                backend_gpu::kernels_slang::attn::kv_append::kv_append_shared(
                     c,
                     kt,
                     &pool(o[0].0, o[1].0),
                     u(wp),
                     u(wo),
-                    engine_gpu::kernels_slang::attn::kv_append::Rows::whole(kt),
+                    backend_gpu::kernels_slang::attn::kv_append::Rows::whole(kt),
                 )
             })
         },

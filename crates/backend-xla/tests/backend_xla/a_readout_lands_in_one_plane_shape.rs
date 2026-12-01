@@ -6,7 +6,7 @@
 //! frames in flight; on a load of one they are refused, as is a fire reading
 //! out past the store. Skipped without a PJRT plugin.
 
-use engine_xla::{Lane, Seated, Shell};
+use backend_xla::{Lane, Seated, Shell};
 use poem::Request;
 
 use crate::common_llm::{Model, Refs};

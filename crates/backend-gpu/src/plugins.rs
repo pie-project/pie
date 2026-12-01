@@ -181,8 +181,8 @@ pub fn launch_pass_to_gpu_fire(pass: &LaunchPass) -> crate::kernels_slang::encod
 #[cfg(not(target_arch = "wasm32"))]
 type SlotNames = (Vec<String>, Vec<String>, Vec<String>);
 
-/// Runtime Tier-1 `.poem` `configure(call, dev)` launcher for `engine-vulkan`
-/// and `engine-wgpu` (zero Starlark runtime on `wasm32`).
+/// Runtime Tier-1 `.poem` `configure(call, dev)` launcher for `backend-vulkan`
+/// and `backend-wgpu` (zero Starlark runtime on `wasm32`).
 pub struct LoadedGpuPacks {
     target: &'static str,
     specs: Vec<KernelSpec>,
@@ -856,7 +856,9 @@ mod tests {
             c.strides.insert(name.into(), cols);
         };
 
-        let eval_both = |symbol: &str, call: &CallSnapshot| -> (ConcreteLaunchPlan, ConcreteLaunchPlan) {
+        let eval_both = |symbol: &str,
+                         call: &CallSnapshot|
+         -> (ConcreteLaunchPlan, ConcreteLaunchPlan) {
             assert!(vk.has_primitive(symbol), "vulkan missing `{symbol}`");
             assert!(wg.has_primitive(symbol), "wgpu missing `{symbol}`");
             let eval_one = |packs: &LoadedGpuPacks, dev: &DevSnapshot| -> ConcreteLaunchPlan {
@@ -1128,7 +1130,10 @@ mod tests {
         set_slot(&mut c, "weights", Dtype::F32, 8, 4);
         set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
         let (vp, _) = eval_both("linear.moe_combine", &c);
-        assert_eq!(first_pass(&vp).entry, "linear_moe_combine_weighted_sum_bf16");
+        assert_eq!(
+            first_pass(&vp).entry,
+            "linear_moe_combine_weighted_sum_bf16"
+        );
 
         // 16. linear.group_routes
         let mut c = CallSnapshot {
@@ -1162,7 +1167,9 @@ mod tests {
         set_slot(&mut embed_c, "y", Dtype::Bf16, 8, 128);
         embed_c.attrs.insert("mode".into(), BoundAttr::U32(0));
         embed_c.attrs.insert("vocab".into(), BoundAttr::U32(128));
-        embed_c.attrs.insert("concat".into(), BoundAttr::Bool(false));
+        embed_c
+            .attrs
+            .insert("concat".into(), BoundAttr::Bool(false));
         assert!(
             eval_configure_variants(embed_cfg, &embed_c, &tight_wgpu)
                 .expect("eval tight wgpu")

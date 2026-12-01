@@ -204,7 +204,7 @@ impl Metal {
             let due = std::mem::take(&mut *queue.lock().expect("the poison queue's lock"));
             if !due.is_empty() {
                 let poisoned = shell.poison_given_back(&due);
-                tracing::trace!(target: "engine_metal::poison", due = due.len(), poisoned, "given-back slots poisoned");
+                tracing::trace!(target: "backend_metal::poison", due = due.len(), poisoned, "given-back slots poisoned");
             }
         }
         Ok(shell)
@@ -1118,7 +1118,7 @@ impl Engine for Metal {
         // is walked, none eager.
         caps.steps.eager.clear();
         tracing::info!(
-            "engine-metal: step set: {}; the walk fires every one of the {}, none eager",
+            "backend-metal: step set: {}; the walk fires every one of the {}, none eager",
             caps.steps.shapes.census(),
             caps.steps.shapes.len(),
         );

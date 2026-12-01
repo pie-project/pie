@@ -6,10 +6,10 @@
 //! channel-major rows with the frame doubled and four bilinear taps, and
 //! Gemma's pixel-major rows with two axis taps.
 
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::Tensor;
-use engine_metal::kernels_metal::gather;
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::kernels_metal::gather;
 use media::front::{Image, Rgb8};
 use poem_ir::Dtype;
 

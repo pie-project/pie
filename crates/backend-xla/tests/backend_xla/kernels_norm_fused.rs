@@ -2,9 +2,9 @@
 //! plus-one norms, the scale-free layernorm, the fused residual chains and
 //! the depth blend, against host references.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::lower::stablehlo::elemwise::norm;
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::lower::stablehlo::elemwise::norm;
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
@@ -51,14 +51,14 @@ fn the_qwen_path_norms_answer_the_host() {
     let y4 = b.zeros(Dtype::Bf16, r, w);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let weight_v = l.read(wt)?;
                 let o_y = y1;
                 let v = norm::rmsnorm_plus_one(l.f(), x_v, weight_v, 1e-6)?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(a)?;
                 let gate_v = l.read(z)?;
                 let weight_v = l.read(g)?;
@@ -75,7 +75,7 @@ fn the_qwen_path_norms_answer_the_host() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(a)?;
                 let gate_v = l.read(z)?;
                 let weight_v = l.read(g)?;
@@ -92,7 +92,7 @@ fn the_qwen_path_norms_answer_the_host() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(a)?;
                 let gate_v = l.read(z)?;
                 let weight_v = l.read(g)?;
@@ -160,7 +160,7 @@ fn a_tall_fires_gated_norm_answers_the_host() {
         if !b
             .run(|ctx| {
                 for (y, sig) in [(ys[0], false), (ys[1], true)] {
-                    engine_xla::lower::lower(ctx, |l| {
+                    backend_xla::lower::lower(ctx, |l| {
                         let x_v = l.read(a)?;
                         let gate_v = l.read(z)?;
                         let weight_v = l.read(g)?;
@@ -208,7 +208,7 @@ fn layernorm_without_scale_answers_the_host() {
     let ln = b.zeros(Dtype::Bf16, r, w);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let o_y = ln;
                 let v = norm::layernorm_no_scale(l.f(), x_v, 1e-5, o_y.landing())?;
@@ -253,7 +253,7 @@ fn res_blend_softmaxes_over_blocks_and_prefix() {
     let y = b.zeros(Dtype::Bf16, r, h);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let blocks_v = bs
                     .iter()
                     .map(|t| l.read(*t))
@@ -325,27 +325,27 @@ fn the_remaining_norm_entries_answer_the_host() {
     let s = b.bf16(1, 1, &[1.5]);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let weight_v = l.read(ht)?;
                 let o_y = per_head;
                 let v = norm::rmsnorm_per_head(l.f(), x_v, weight_v, head as u32, 1e-6)?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let weight_v = l.read(wt)?;
                 let o_y = grouped;
                 let v = norm::rmsnorm_grouped_plus_one(l.f(), x_v, weight_v, group as u32, 1e-6)?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let o_y = no_scale;
                 let v = norm::rmsnorm_no_scale(l.f(), x_v, head as u32, 1e-6)?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let weight_v = l.read(wt)?;
                 let bias_v = l.read(bt)?;
@@ -353,14 +353,14 @@ fn the_remaining_norm_entries_answer_the_host() {
                 let v = norm::layernorm(l.f(), x_v, weight_v, bias_v, 1e-5)?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let bias_v = l.read(bt)?;
                 let out_v = l.read(biased)?;
                 let o_out = biased;
                 let v = norm::add_bias(l.f(), bias_v, out_v)?;
                 l.land(o_out, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let bias_v = l.read(bt)?;
                 let scale_v = l.read(wt)?;
                 let out_v = l.read(std)?;
@@ -368,19 +368,19 @@ fn the_remaining_norm_entries_answer_the_host() {
                 let v = norm::standardize(l.f(), bias_v, scale_v, out_v)?;
                 l.land(o_out, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(ms)?;
                 let o_x = ms;
                 let v = norm::mul_scalar(l.f(), 0.3, x_v)?;
                 l.land(o_x, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(ss)?;
                 let o_x = ss;
                 let v = norm::silu_scaled(l.f(), 1.7, x_v)?;
                 l.land(o_x, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let s_v = l.read(s)?;
                 let x_v = l.read(sc)?;
                 let o_x = sc;

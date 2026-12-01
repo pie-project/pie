@@ -4,7 +4,7 @@
 //! moment a peer dies, over the channel's UDS coordinator.
 //!
 //! The segment itself is not touched here: its slot size follows the loaded
-//! model, so `engine_metal::tp` creates-or-attaches it after load.
+//! model, so `backend_metal::tp` creates-or-attaches it after load.
 //! Peer death is the coordinator's fault watcher (socket EOF, or a fault frame
 //! on any sibling's EOF or an abort); nothing after the barrier is timed.
 

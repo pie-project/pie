@@ -1,7 +1,7 @@
 /*
  * Pie Drop-In Kernel C-ABI (`pie_kernel_abi.h`, ABI version 1).
  *
- * Exact binary match for `crates/pie-kernel-abi/src/lib.rs`.
+ * Exact binary match for `crates/kernel-abi/src/lib.rs`.
  * External C++/CUDA/ROCm/Mirage/FlashInfer `.so` packs include this header
  * and export an entry function:
  *

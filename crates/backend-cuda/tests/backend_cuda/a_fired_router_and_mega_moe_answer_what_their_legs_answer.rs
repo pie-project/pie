@@ -26,8 +26,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::fnv;
+use backend_cuda::{Knobs, Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine_cuda::{Knobs, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{Binding, Linear, Operation, ParamSource, Trace};
@@ -191,7 +191,7 @@ fn logits(
 ) -> Answer {
     let knobs = match tuning {
         Tuning::Chip(flags) => {
-            let user = engine_cuda::chip::SHELF.user_path(profiles, device);
+            let user = backend_cuda::chip::SHELF.user_path(profiles, device);
             std::fs::create_dir_all(user.parent().expect("a user file sits in a directory"))
                 .expect("the user profile directory");
             std::fs::write(
@@ -205,15 +205,15 @@ fn logits(
             .expect("the user profile");
             Knobs {
                 profiles: Some(profiles.to_path_buf()),
-                pin: Some((engine_cuda::Graphs::Off, None)),
+                pin: Some((backend_cuda::Graphs::Off, None)),
                 ..Knobs::default()
             }
         }
         Tuning::Defaults => Knobs {
-            chip: Some(engine_cuda::chip::profile(
+            chip: Some(backend_cuda::chip::profile(
                 "[fuse]\nmatmul_moe_route = false\nmoe_mega = false\n",
             )),
-            pin: Some((engine_cuda::Graphs::Off, None)),
+            pin: Some((backend_cuda::Graphs::Off, None)),
             ..Knobs::default()
         },
     };
@@ -222,7 +222,7 @@ fn logits(
         poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
             .expect("a container of the plan's own planes is read by its own names");
     drop(source);
-    let staged = Shell::stage(engine_cuda::Boot {
+    let staged = Shell::stage(backend_cuda::Boot {
         knobs,
         ..crate::common::boot(
             trace.clone(),
@@ -237,7 +237,7 @@ fn logits(
     let mut shell = staged.finish().expect("the row arms");
     shell.open(0).unwrap();
     let word = trace.facts.word(&Request::new(prompt.len() as u32, false));
-    let before = engine_cuda::kernels_cuda::jit::fire_counts();
+    let before = backend_cuda::kernels_cuda::jit::fire_counts();
     let began = std::time::Instant::now();
     let mut out = shell
         .fire(&[Lane {
@@ -247,7 +247,7 @@ fn logits(
         }])
         .unwrap();
     let took = began.elapsed();
-    let fires = engine_cuda::kernels_cuda::jit::fire_counts()
+    let fires = backend_cuda::kernels_cuda::jit::fire_counts()
         .into_iter()
         .map(|(op, n)| (op, n - before.get(op).copied().unwrap_or(0)))
         .filter(|(_, n)| *n > 0)
@@ -305,7 +305,7 @@ fn check(name: &str, mega_takes: bool, device: &str) {
         }
     };
     let trace = row.trace(Platform::Cuda);
-    let catalog = poem_compiler::kernels::builtin_catalog(engine_cuda::KERNEL_TARGET);
+    let catalog = poem_compiler::kernels::builtin_catalog(backend_cuda::KERNEL_TARGET);
     let fused = poem_compiler::fuse::select::annotate_specs(
         trace.clone(),
         &catalog,
@@ -482,18 +482,18 @@ fn check(name: &str, mega_takes: bool, device: &str) {
 
 #[test]
 fn a_fired_router_and_mega_moe_answer_what_their_legs_answer() {
-    let Some((device, facts)) = engine_cuda::chip::probe(0) else {
+    let Some((device, facts)) = backend_cuda::chip::probe(0) else {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     };
-    if facts.get(engine_cuda::chip::ARCH) != Some(100) {
+    if facts.get(backend_cuda::chip::ARCH) != Some(100) {
         eprintln!(
             "skipping: {device} is not sm_100, whose profile fires the fused router and \
              the mega-MoE"
         );
         return;
     }
-    engine_cuda::kernels_cuda::jit::count_fires();
+    backend_cuda::kernels_cuda::jit::count_fires();
     let failed: Vec<String> = ROWS
         .iter()
         .filter_map(|&(name, mega_takes)| {

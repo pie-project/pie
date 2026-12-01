@@ -12,9 +12,9 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
+use backend_cuda::serve::Attached;
+use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::ProgramRegistration;
-use engine_cuda::serve::Attached;
-use engine_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
@@ -107,7 +107,7 @@ fn shell(trace: Trace, path: &Path) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
         voxels: None,
-        residency: engine_cuda::experts::Plan::default(),
+        residency: backend_cuda::experts::Plan::default(),
         trace,
         contract: &contract,
         checkpoint: path,
@@ -116,22 +116,22 @@ fn shell(trace: Trace, path: &Path) -> Shell {
         page_size: PAGE,
         context: CONTEXT,
         slots: LANES,
-        kv_budget: Some(engine_cuda::store::KvSize::Bytes(crate::POOL)),
+        kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
         context_declared: false,
         ordinal: 0,
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             // Every lane fires in one fire: the load lays its rungs to the
             // rows its budget states, not to the top the estimate would
             // choose for serving (which fires a wider wave as several).
-            every_rung: Some(engine_cuda::EveryRung::To(ROWS)),
+            every_rung: Some(backend_cuda::EveryRung::To(ROWS)),
             pin: Some((Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })
@@ -189,7 +189,7 @@ fn bind(shell: &mut Shell, rows: u32) -> engine::InstanceId {
         .expect("the reader binds");
     let stages = compile_bound(&bound);
     let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let program = shell
         .register_program(&ProgramRegistration {
             program_hash: 0x5c07e,
@@ -233,7 +233,7 @@ fn bind(shell: &mut Shell, rows: u32) -> engine::InstanceId {
             PortMask::default(),
             &[None],
             &[engine::ChannelId(1)],
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: slots.0,
                 rings: slots.1,
                 scratch,
@@ -252,7 +252,7 @@ fn bind(shell: &mut Shell, rows: u32) -> engine::InstanceId {
 
 fn floats(at: u64, count: u32) -> Vec<f32> {
     let mut bytes = vec![0u8; count as usize * 4];
-    engine_cuda::device::Buffer::over(at, bytes.len())
+    backend_cuda::device::Buffer::over(at, bytes.len())
         .read(0, &mut bytes)
         .expect("the rows read back");
     bytes
@@ -273,7 +273,7 @@ fn apart(got: &[f32], want: &[f32]) -> f32 {
 
 #[test]
 fn the_score_rows_are_the_oracles() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

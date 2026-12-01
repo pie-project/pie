@@ -1,5 +1,5 @@
 //! Bounded replay's floors and a lane's last key (DeepSeek-V4.1):
-//! engine-cuda's `attn/kv_window.cu`, `replay_floor` and `kv_ends`.
+//! backend-cuda's `attn/kv_window.cu`, `replay_floor` and `kv_ends`.
 
 use dtype::Dtype;
 

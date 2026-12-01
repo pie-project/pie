@@ -244,8 +244,8 @@ pub use device::measure;
 
 #[cfg(feature = "vulkan")]
 mod device {
-    use engine_gpu::backend::Tactics as _;
-    use engine_gpu::kernels_slang::Tensor;
+    use backend_gpu::backend::Tactics as _;
+    use backend_gpu::kernels_slang::Tensor;
     use poem_ir::Dtype;
     use profile::{Profile, Source};
 
@@ -253,7 +253,7 @@ mod device {
     use crate::device::{Api, Buffer, Context, Pipelines};
     use crate::tune::qmm::device::{SHAPE_BYTES, STREAM_BYTES, bf16, noise, seen, time, to_f32};
     use crate::tuning::Tuning;
-    use engine_gpu::Handles;
+    use backend_gpu::Handles;
 
     pub fn measure(
         device: &Context,
@@ -287,7 +287,7 @@ mod device {
         let pipelines = Pipelines::new();
         let widest = *grid.rows.iter().max().expect("rows");
         let alloc = |bytes: u64| {
-            Buffer::zeroed(device, bytes, engine_gpu::books::owners::TUNING)
+            Buffer::zeroed(device, bytes, backend_gpu::books::owners::TUNING)
                 .map_err(|e| e.to_string())
         };
         for (at, &(n, k, share)) in grid.shapes.iter().enumerate() {
@@ -327,14 +327,14 @@ mod device {
                 .map_err(|e| e.to_string())?;
             for &m in &grid.rows {
                 let launch =
-                    |sink: &dyn engine_gpu::kernels_slang::Encode, t: &Tuning, copy: usize| {
-                        engine_gpu::kernels_slang::linear::gemm::matmul(
+                    |sink: &dyn backend_gpu::kernels_slang::Encode, t: &Tuning, copy: usize| {
+                        backend_gpu::kernels_slang::linear::gemm::matmul(
                             sink,
-                            t.gemm(engine_gpu::kernels_slang::Tier::Baseline, m),
+                            t.gemm(backend_gpu::kernels_slang::Tier::Baseline, m),
                             Tensor::new(ha, m, k, Dtype::Bf16),
                             Tensor::new(hw[copy % hw.len()], n, k, Dtype::Bf16),
                             Tensor::new(ho, m, n, Dtype::Bf16),
-                            engine_gpu::kernels_slang::ssm::RowSpan::whole(Tensor::new(
+                            backend_gpu::kernels_slang::ssm::RowSpan::whole(Tensor::new(
                                 ha,
                                 m,
                                 k,

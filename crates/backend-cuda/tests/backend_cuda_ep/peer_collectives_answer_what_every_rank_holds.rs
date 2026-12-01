@@ -3,8 +3,8 @@
 
 //! ROCm has no peer kernels (its collectives are RCCL's), so this is CUDA's alone.
 
-use engine_cuda::device::{Buffer, Context};
-use engine_cuda::kernels_cuda::{Ctx, Tensor, collective};
+use backend_cuda::device::{Buffer, Context};
+use backend_cuda::kernels_cuda::{Ctx, Tensor, collective};
 use poem_ir::Dtype;
 
 use crate::micro::{ordinals, ranks};
@@ -35,13 +35,13 @@ fn values(bytes: &[u8]) -> Vec<f32> {
 #[test]
 fn peer_collectives_answer_what_every_rank_holds() {
     let _alone = crate::alone();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
     let world = ranks();
     let ordinals = ordinals(world);
-    let peers = engine_cuda::comm::open_peers(&ordinals).expect("every rank reaches every other");
+    let peers = backend_cuda::comm::open_peers(&ordinals).expect("every rank reaches every other");
     let devices: Vec<Context> = (ordinals.iter())
         .map(|&ordinal| Context::bind(ordinal, None).unwrap())
         .collect();

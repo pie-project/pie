@@ -175,8 +175,8 @@ impl Weights {
             Err(Some(why)) => {
                 let held = std::fs::metadata(path).map(|it| it.len()).unwrap_or(0);
                 tracing::warn!(
-                    "engine-metal: {} loads cold — {why}.\n\
-                     engine-metal: that road reads all {:.2} GiB of it through the executor; \
+                    "backend-metal: {} loads cold — {why}.\n\
+                     backend-metal: that road reads all {:.2} GiB of it through the executor; \
                      the warm arm would have read no weight byte at all.",
                     path.display(),
                     held as f64 / (1u64 << 30) as f64,
@@ -1278,7 +1278,7 @@ fn warm(
         bytes = window_bytes,
         artifact_bytes = map.len(),
         held,
-        "engine-metal: weight windows mapped{}",
+        "backend-metal: weight windows mapped{}",
         if held { " and held resident" } else { "" }
     );
     // Each plane kept apart is bound to no memory until a fire would read

@@ -56,23 +56,23 @@ fn rel_cos(a: &[f32], b: &[f32]) -> (f64, f64) {
 }
 
 /// The engine, its programs compiled on load into `cache` at `rows()` rows a class.
-fn engine_at(cache: &Path, fabric: Option<&str>) -> engine_cerebras::CerebrasEngine {
-    let mut cfg = engine_cerebras::Config {
+fn engine_at(cache: &Path, fabric: Option<&str>) -> backend_cerebras::CerebrasEngine {
+    let mut cfg = backend_cerebras::Config {
         cache_dir: Some(cache.to_path_buf()),
         num_threads: Some(8),
         // a system's programs are linked against its whole wafer (`prepare::stream_programs`)
         cmaddr: std::env::var("READING_CMADDR").ok(),
-        ..engine_cerebras::Config::default()
+        ..backend_cerebras::Config::default()
     };
     cfg.wafer.stream_rows = Some(rows() as u32);
-    cfg.debug = Some(engine_cerebras::config::Debug {
+    cfg.debug = Some(backend_cerebras::config::Debug {
         stream_fabric: fabric.map(str::to_string),
-        ..engine_cerebras::config::Debug::default()
+        ..backend_cerebras::config::Debug::default()
     });
-    engine_cerebras::CerebrasEngine::new(cfg, common::contract_for)
+    backend_cerebras::CerebrasEngine::new(cfg, common::contract_for)
 }
 
-fn load(engine: &mut engine_cerebras::CerebrasEngine, ckpt: &Path) -> engine::caps::Capabilities {
+fn load(engine: &mut backend_cerebras::CerebrasEngine, ckpt: &Path) -> engine::caps::Capabilities {
     let grid = common::grid();
     engine
         .load(LoadRequest {
@@ -103,7 +103,7 @@ fn load(engine: &mut engine_cerebras::CerebrasEngine, ckpt: &Path) -> engine::ca
 
 /// The guest's text pass over `tokens`: an epilogue that puts the `hidden` rows read out in a
 /// channel. Returns them.
-fn text_pass(engine: &mut engine_cerebras::CerebrasEngine, tokens: &[u32]) -> Vec<f32> {
+fn text_pass(engine: &mut backend_cerebras::CerebrasEngine, tokens: &[u32]) -> Vec<f32> {
     let trace = common::trace();
     let n = tokens.len() as u32;
     let out = Channel::new([n * HIDDEN as u32], eta_dsl::dtype::f32);
@@ -304,7 +304,7 @@ fn host_loop(steps: u32, context: &[f32]) -> Vec<Vec<f32>> {
     })
     .expect("flux2-mini loads");
     let image_rows = common::grid()[1] * common::grid()[2] / 4;
-    let d = engine_cerebras::reading::Denoise::of(MINI, steps, Some(image_rows))
+    let d = backend_cerebras::reading::Denoise::of(MINI, steps, Some(image_rows))
         .expect("a flow schedule");
     let mut inputs = common::inputs();
     let mut ctx = context.to_vec();
@@ -437,10 +437,10 @@ fn flux_2_minis_vae_decode_answers_diffusers() {
     let ckpt = tmp.path().join("ckpt");
     common::checkpoint(&trace, &ckpt);
     let contract = common::contract_for(&trace, &ckpt).expect("the contract");
-    let landed = engine_cerebras::prepare::land(&trace, &contract, &ckpt).expect("it lands");
+    let landed = backend_cerebras::prepare::land(&trace, &contract, &ckpt).expect("it lands");
     let mut f = Forward::new(trace.clone(), None, &|n: &str, c: usize| {
         let p =
-            <engine_cerebras::prepare::Landed as engine_cerebras::kernels_cerebras::compile::tiles::Params>::get(
+            <backend_cerebras::prepare::Landed as backend_cerebras::kernels_cerebras::compile::tiles::Params>::get(
                 &landed, n,
             )
             .unwrap_or_else(|| panic!("{n} landed"));

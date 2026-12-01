@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::device::Context;
 use crate::device::alloc::Buffer;
 use crate::device::ctx::Frame;
-use engine_gpu::guest::widen::{Cfg, TABLE_SOURCE, WG, config_bytes, word};
+use backend_gpu::guest::widen::{Cfg, TABLE_SOURCE, WG, config_bytes, word};
 
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
 /// A row of a pass's outputs to widen: `lanes` bf16 values at byte `src_at`
 /// of `src` into f32 at byte `dst_at` of `dst`.
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn rows_from_two_seats_widen_in_one_call() {
         let Some(device) = device() else { return };
-        let owner = engine_gpu::books::owners::TEST;
+        let owner = backend_gpu::books::owners::TEST;
         let mut a = Buffer::zeroed(&device, 256, owner).unwrap();
         let mut b = Buffer::zeroed(&device, 256, owner).unwrap();
         let mut dst = Buffer::zeroed(&device, 256, owner).unwrap();
@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn rows_past_a_region_are_refused() {
         let Some(device) = device() else { return };
-        let owner = engine_gpu::books::owners::TEST;
+        let owner = backend_gpu::books::owners::TEST;
         let src = Buffer::zeroed(&device, 64, owner).unwrap();
         let dst = Buffer::zeroed(&device, 64, owner).unwrap();
         let table = Buffer::with(

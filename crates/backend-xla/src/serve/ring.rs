@@ -2,7 +2,7 @@
 //! attention kernels read a window's rows by one page table, so each fire
 //! composes a lane's from three kinds of pages, every one laid as a
 //! window-buffer slot and named by a grain index of the window buffer's
-//! grain (engine-cuda `serve/ring.rs`):
+//! grain (backend-cuda `serve/ring.rs`):
 //!
 //! - the ring pages of the lane's record, for the rows below its buffer's
 //!   `base` (all folded): page `n` on ring page `n mod R`;

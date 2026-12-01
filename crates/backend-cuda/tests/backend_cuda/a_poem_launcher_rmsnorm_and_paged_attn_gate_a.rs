@@ -3,10 +3,10 @@
 //! Phase K1 Hard Exit Gate on L40S GPU:
 //! 1. Verifies `fused.rmsnorm` executes via `kernels/cuda/elemwise/{elemwise.poem,norm.cu}`
 //!    (`KernelImpl::PoemConfigure` + NVRTC JIT, with `"fused.rmsnorm"` deleted from
-//!    `engine-cuda`'s `try_pack_cover`) on `qwen3-micro-text` with CUDA Graphs armed,
+//!    `backend-cuda`'s `try_pack_cover`) on `qwen3-micro-text` with CUDA Graphs armed,
 //!    passing Gate A (`min_row_cos >= 0.9999`) against `engine-cpu` oracle.
 //! 2. Verifies `attn.paged` (`kernels/cuda/attn/{attn.poem,paged.cu}`) configures via
-//!    `eval_configure_variants`, compiles via `engine_cuda::jit::compile_nvrtc`, executes
+//!    `eval_configure_variants`, compiles via `backend_cuda::jit::compile_nvrtc`, executes
 //!    bounded 1-CTA binary-search `pie_paged_step_prepare` STRICTLY ONCE per step
 //!    (verified via device atomic counter across 4 layers + CUDA Graph replay), and
 //!    matches the f32 CPU oracle at Gate A (`min_row_cos >= 0.9999`) across:
@@ -17,12 +17,12 @@
 use std::ffi::{CString, c_void};
 use std::path::{Path, PathBuf};
 
+use backend_cuda::device::Context;
+use backend_cuda::device::alloc::Buffer;
+use backend_cuda::layout_abi::PieSeqKvMeta;
+use backend_cuda::{Lane, Shell};
 use cudarc::driver::sys as dr;
 use cudarc::runtime::sys as rt;
-use engine_cuda::device::Context;
-use engine_cuda::device::alloc::Buffer;
-use engine_cuda::layout_abi::PieSeqKvMeta;
-use engine_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{BoundAttr, KernelImpl, ParamSource, PassOp, Trace};
@@ -123,7 +123,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) -> std::collections::HashMap<Str
 
 #[test]
 fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -194,13 +194,13 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
 
     // 3. CUDA Shell with `fused.rmsnorm` served exclusively via `kernels/cuda/elemwise/{elemwise.poem,norm.cu}`
     //    and CUDA Graphs armed!
-    let mut knobs = engine_cuda::Knobs {
-        chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
+    let mut knobs = backend_cuda::Knobs {
+        chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
         profiles: Some(dir.clone()),
         ..Default::default()
     };
     knobs.diagnostics.fuse_chains = true;
-    let mut gpu = Shell::load(engine_cuda::Boot {
+    let mut gpu = Shell::load(backend_cuda::Boot {
         knobs,
         ..crate::common::boot(
             trace.clone(),
@@ -258,13 +258,13 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
 
     // 4. Compare against `fuse_chains = false` (same CUDA matmul/attn, NO fused.rmsnorm)
     //    AND `--no-kernels` Reference Floor!
-    let mut no_fuse_knobs = engine_cuda::Knobs {
-        chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
+    let mut no_fuse_knobs = backend_cuda::Knobs {
+        chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
         profiles: Some(dir.clone()),
         ..Default::default()
     };
     no_fuse_knobs.diagnostics.fuse_chains = false;
-    let mut no_fuse_gpu = Shell::load(engine_cuda::Boot {
+    let mut no_fuse_gpu = Shell::load(backend_cuda::Boot {
         knobs: no_fuse_knobs,
         ..crate::common::boot(
             trace.clone(),
@@ -294,12 +294,12 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
         .expect("no_fuse decode")
         .remove(0);
 
-    let floor_knobs = engine_cuda::Knobs {
+    let floor_knobs = backend_cuda::Knobs {
         profiles: Some(dir.clone()),
         no_kernels: true,
         ..Default::default()
     };
-    let mut floor_gpu = Shell::load(engine_cuda::Boot {
+    let mut floor_gpu = Shell::load(backend_cuda::Boot {
         knobs: floor_knobs,
         ..crate::common::boot(
             trace.clone(),
@@ -456,7 +456,7 @@ fn cpu_paged_attn_ref(
 
 #[test]
 fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -476,9 +476,11 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         panic!("attn.paged must be KernelImpl::PoemConfigure");
     };
 
-    let target_arch = engine_cuda::jit::gpu_arch_flag(cc_major as u32, cc_minor as u32, false);
-    let mut loaded_mods: std::collections::HashMap<(String, String), (dr::CUmodule, dr::CUfunction)> =
-        std::collections::HashMap::new();
+    let target_arch = backend_cuda::jit::gpu_arch_flag(cc_major as u32, cc_minor as u32, false);
+    let mut loaded_mods: std::collections::HashMap<
+        (String, String),
+        (dr::CUmodule, dr::CUfunction),
+    > = std::collections::HashMap::new();
     let mut resolve_fn = |source: &str, entry: &str, smem: u32| -> dr::CUfunction {
         let key = (source.to_owned(), entry.to_owned());
         if let Some(&(_, f)) = loaded_mods.get(&key) {
@@ -487,15 +489,9 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let rel = format!("cuda/attn/{source}");
         let src = poem_compiler::kernels::builtin_kernel_source(&rel)
             .unwrap_or_else(|| panic!("embedded `{rel}` missing"));
-        let compiled = engine_cuda::jit::compile_nvrtc(
-            &rel,
-            src,
-            &target_arch,
-            &[],
-            &[],
-            &[entry],
-        )
-        .unwrap_or_else(|e| panic!("NVRTC compile of `{rel}` (`{entry}`): {e}"));
+        let compiled =
+            backend_cuda::jit::compile_nvrtc(&rel, src, &target_arch, &[], &[], &[entry])
+                .unwrap_or_else(|e| panic!("NVRTC compile of `{rel}` (`{entry}`): {e}"));
         let mut module: dr::CUmodule = core::ptr::null_mut();
         let mut func: dr::CUfunction = core::ptr::null_mut();
         #[allow(unsafe_code)]
@@ -857,7 +853,12 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             // SAFETY: `fn_prep` belongs to the live `module` and `prep_args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
-                    dr::cuLaunchKernelEx(&raw const cfg, func, ptrs.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::cuLaunchKernelEx(
+                        &raw const cfg,
+                        func,
+                        ptrs.as_mut_ptr(),
+                        core::ptr::null_mut()
+                    ),
                     dr::CUresult::CUDA_SUCCESS,
                     "cuLaunchKernelEx failed for `{}` in `{}`",
                     pass.entry,
@@ -987,17 +988,17 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
 
 #[test]
 fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping L40S P2 test: no CUDA device");
         return;
     }
     let device = Context::bind(0, None).expect("bind GPU 0");
     let (cc_major, cc_minor) = device.capability();
-    let target_arch = engine_cuda::jit::gpu_arch_flag(cc_major as u32, cc_minor as u32, false);
+    let target_arch = backend_cuda::jit::gpu_arch_flag(cc_major as u32, cc_minor as u32, false);
 
     let src = poem_compiler::kernels::builtin_kernel_source("cuda/elemwise/elemwise_k2.cu")
         .expect("embedded cuda/elemwise/elemwise_k2.cu");
-    let compiled = engine_cuda::jit::compile_nvrtc(
+    let compiled = backend_cuda::jit::compile_nvrtc(
         "cuda/elemwise/elemwise_k2.cu",
         src,
         &target_arch,
@@ -1442,7 +1443,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
 
 #[test]
 fn a_real_qwen3_serving_dispatches_attn_paged_with_greedy_and_throughput() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device");
         return;
     }
@@ -1466,15 +1467,15 @@ fn a_real_qwen3_serving_dispatches_attn_paged_with_greedy_and_throughput() {
     let target =
         checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);
     let prospect =
-        engine_cuda::weights::prospect(&trace, &contract, hf_dir, target).expect("prospect");
-    let residency = engine_cuda::experts::Plan::cut(&prospect.ranking);
-    let mut shell = Shell::load(engine_cuda::Boot {
+        backend_cuda::weights::prospect(&trace, &contract, hf_dir, target).expect("prospect");
+    let residency = backend_cuda::experts::Plan::cut(&prospect.ranking);
+    let mut shell = Shell::load(backend_cuda::Boot {
         voxels: None,
         trace: trace.clone(),
         contract: &contract,
         checkpoint: hf_dir,
         budget: poem_compiler::Budget::new(8, 512),
-        patches: engine_cuda::tune::patches(&trace, 512),
+        patches: backend_cuda::tune::patches(&trace, 512),
         page_size: 16,
         context: 1024,
         slots: 8,
@@ -1482,12 +1483,12 @@ fn a_real_qwen3_serving_dispatches_attn_paged_with_greedy_and_throughput() {
         allowance: engine::Allowance::WHOLE,
         context_declared: false,
         ordinal: 0,
-        knobs: engine_cuda::Knobs::default(),
+        knobs: backend_cuda::Knobs::default(),
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
         residency,
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })

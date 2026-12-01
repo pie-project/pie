@@ -1,8 +1,8 @@
 //! The hyper-connection family against host references.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::lower::stablehlo::elemwise::hc;
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::lower::stablehlo::elemwise::hc;
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
@@ -51,20 +51,20 @@ fn expand_mix_inject_and_ple_gate_answer_the_host() {
     let pg = b.zeros(Dtype::Bf16, r, mh);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xt)?;
                 let o_y = ex;
                 let v = hc::expand(l.f(), x_v, M as u32, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let gates_v = l.read(gt)?;
                 let normed_v = l.read(nt)?;
                 let o_y = mx;
                 let v = hc::mix(l.f(), gates_v, normed_v, M as u32, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let gates_v = l.read(gl)?;
                 let o_v = l.read(ot)?;
                 let hyper_v = l.read(hy)?;
@@ -72,7 +72,7 @@ fn expand_mix_inject_and_ple_gate_answer_the_host() {
                 let v = hc::inject(l.f(), o_v, gates_v, M as u32, hyper_v)?;
                 l.land(o_hyper, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let value_v = l.read(xt)?;
                 let key_v = l.read(kt)?;
                 let query_v = l.read(qt)?;
@@ -186,20 +186,20 @@ fn the_mhc_chain_norms_projects_gates_folds_and_collapses() {
     let col = b.zeros(Dtype::Bf16, r, h);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let streams_v = l.read(st)?;
                 let o_y = normed;
                 let v = hc::rmsnorm_f32(l.f(), streams_v, 1e-6, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let normed_v = l.read(normed)?;
                 let hc_fn_v = l.read(fw)?;
                 let o_mixes = mixes;
                 let v = hc::project(l.f(), normed_v, hc_fn_v, M as u32, o_mixes.landing())?;
                 l.land(o_mixes, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let normed_v = l.read(mixes)?;
                 let scale_v = l.read(sc)?;
                 let base_v = l.read(bs)?;
@@ -226,7 +226,7 @@ fn the_mhc_chain_norms_projects_gates_folds_and_collapses() {
                 l.land(o_x, v2)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xt)?;
                 let post_mix_v = l.read(post)?;
                 let comb_mix_v = l.read(comb)?;
@@ -235,14 +235,14 @@ fn the_mhc_chain_norms_projects_gates_folds_and_collapses() {
                 let v = hc::fold(l.f(), x_v, streams_v, post_mix_v, comb_mix_v, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let normed_v = l.read(normed)?;
                 let hc_fn_v = l.read(fc)?;
                 let o_mixes = cm;
                 let v = hc::project(l.f(), normed_v, hc_fn_v, M as u32, o_mixes.landing())?;
                 l.land(o_mixes, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let mixes_v = l.read(cm)?;
                 let streams_v = l.read(st)?;
                 let scale_v = l.read(sc)?;

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::common::fnv;
-use engine_cuda::{Lane, Shell};
+use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_exec::sanitize::{
@@ -257,7 +257,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 #[test]
 fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -284,13 +284,13 @@ fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
 
     // 1. Baseline run with built-in kernels (no PIE_HOME drop-in).
     let baseline_logits = {
-        let mut knobs = engine_cuda::Knobs {
-            chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
+        let mut knobs = backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
             profiles: Some(dir.clone()),
             ..Default::default()
         };
         knobs.diagnostics.fuse_chains = false;
-        let mut shell = Shell::load(engine_cuda::Boot {
+        let mut shell = Shell::load(backend_cuda::Boot {
             knobs,
             ..crate::common::boot(
                 base_trace.clone(),
@@ -361,13 +361,13 @@ optim(
     // Load Shell under `$PIE_HOME` with CUDA Graphs ARMED so internal
     // `cuGraphExecKernelNodeSetParams_v2` patching executes across replay sizes!
     let _env = EnvGuard::set_pie_home(&dir);
-    let mut knobs = engine_cuda::Knobs {
-        chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
+    let mut knobs = backend_cuda::Knobs {
+        chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
         profiles: Some(dir.clone()),
         ..Default::default()
     };
     knobs.diagnostics.fuse_chains = false;
-    let mut dropin_shell = Shell::load(engine_cuda::Boot {
+    let mut dropin_shell = Shell::load(backend_cuda::Boot {
         knobs,
         ..crate::common::boot(
             base_trace.clone(),
@@ -424,7 +424,7 @@ optim(
 
 #[test]
 fn a_layer2_so_plugin_enforces_global_capture_policing_and_abi() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -434,7 +434,7 @@ fn a_layer2_so_plugin_enforces_global_capture_policing_and_abi() {
     let _scratch = Scratch(dir.clone());
     std::fs::create_dir_all(&dir).expect("mkdir");
 
-    let include_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../pie-kernel-abi/include");
+    let include_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kernel-abi/include");
 
     // 1. Clean Layer-2 `.so` plugin that validates borrowed handles and stays capture-safe.
     let good_c = dir.join("good_plugin.c");
@@ -549,7 +549,7 @@ const PieKernelVtable* pie_kernel_bad_abi(void) { return &BAD_ABI_VT; }
         assert!(status.success(), "cc failed for {}", src.display());
     }
 
-    let device = engine_cuda::device::Context::bind(0, None).expect("bind GPU 0");
+    let device = backend_cuda::device::Context::bind(0, None).expect("bind GPU 0");
     let mut trace = Trace {
         name: "so_gate_test".into(),
         platform: Platform::Cuda,
@@ -598,7 +598,7 @@ const PieKernelVtable* pie_kernel_bad_abi(void) { return &BAD_ABI_VT; }
         entry: "pie_kernel_good".into(),
         scratch: Default::default(),
     };
-    let loaded = engine_cuda::plugins::LoadedPacks::load(&device, &trace, &[], &[good_spec])
+    let loaded = backend_cuda::plugins::LoadedPacks::load(&device, &trace, &[], &[good_spec])
         .expect("clean Layer-2 .so must pass capture-policing gate");
     assert!(loaded.has_external_kernels());
 
@@ -611,7 +611,7 @@ const PieKernelVtable* pie_kernel_bad_abi(void) { return &BAD_ABI_VT; }
         scratch: Default::default(),
     };
     trace.covers[0].candidates[0].mode = poem_ir::ExecCapability::CaptureSafe;
-    let err = engine_cuda::plugins::LoadedPacks::load(&device, &trace, &[], &[bad_spec])
+    let err = backend_cuda::plugins::LoadedPacks::load(&device, &trace, &[], &[bad_spec])
         .err()
         .expect("bad .so calling cudaMalloc inside enqueue() MUST be rejected!");
     let msg = err.to_string();
@@ -628,7 +628,7 @@ const PieKernelVtable* pie_kernel_bad_abi(void) { return &BAD_ABI_VT; }
         entry: "pie_kernel_bad_abi".into(),
         scratch: Default::default(),
     };
-    let abi_err = engine_cuda::plugins::LoadedPacks::load(&device, &trace, &[], &[bad_abi_spec])
+    let abi_err = backend_cuda::plugins::LoadedPacks::load(&device, &trace, &[], &[bad_abi_spec])
         .err()
         .expect("ABI-mismatched .so MUST be refused by name!");
     let abi_msg = abi_err.to_string();
@@ -640,13 +640,13 @@ const PieKernelVtable* pie_kernel_bad_abi(void) { return &BAD_ABI_VT; }
 
 #[test]
 fn a_three_replay_gpu_canary_passes_clean_ptx_and_rejects_padding_clobber() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
 
     use cudarc::driver::sys as dr;
-    let device = engine_cuda::device::Context::bind(0, None).expect("bind GPU 0");
+    let device = backend_cuda::device::Context::bind(0, None).expect("bind GPU 0");
     let stream = device.stream();
 
     let mut image = SCALE_F32_PTX.as_bytes().to_vec();
@@ -678,13 +678,13 @@ fn a_three_replay_gpu_canary_passes_clean_ptx_and_rejects_padding_clobber() {
     let scale = 2.5f32;
     let total_f32s = GUARD_ZONE_F32S * 2 + bucket * width;
     let total_bytes = total_f32s * 4;
-    let mut d_in = engine_cuda::device::alloc::Buffer::zeroed(total_bytes).expect("d_in");
-    let mut d_out = engine_cuda::device::alloc::Buffer::zeroed(total_bytes).expect("d_out");
+    let mut d_in = backend_cuda::device::alloc::Buffer::zeroed(total_bytes).expect("d_in");
+    let mut d_out = backend_cuda::device::alloc::Buffer::zeroed(total_bytes).expect("d_out");
     let tol = SanitizerTolerance::for_dtype(Dtype::F32);
 
     let run_ptx = |func: dr::CUfunction,
-                   d_in: &mut engine_cuda::device::alloc::Buffer,
-                   d_out: &mut engine_cuda::device::alloc::Buffer| {
+                   d_in: &mut backend_cuda::device::alloc::Buffer,
+                   d_out: &mut backend_cuda::device::alloc::Buffer| {
         run_3_replay_canary(
             width,
             tol,

@@ -752,8 +752,7 @@ impl Run<'_> {
                         None => true,
                         Some(m) => self.is_port_value(m),
                     };
-                    let floor_ok =
-                        floor.is_none() || !self.ctx().tuning().compressed_replay();
+                    let floor_ok = floor.is_none() || !self.ctx().tuning().compressed_replay();
                     if mask_supported
                         && floor_ok
                         && let Some(packs) = self.loaded_packs()
@@ -761,8 +760,7 @@ impl Run<'_> {
                     {
                         let pool = self.pool_absolute(*cache);
                         let q_t = self.tensor(*q);
-                        let pool_ok =
-                            attn::kv::native_bf16(&pool) || attn::kv::native_e4m3(&pool);
+                        let pool_ok = attn::kv::native_bf16(&pool) || attn::kv::native_e4m3(&pool);
                         let k_bpe = pool.keys.dtype.bits().div_ceil(8).max(1);
                         let v_bpe = pool.values.dtype.bits().div_ceil(8).max(1);
                         if pool_ok
@@ -1692,7 +1690,11 @@ impl Run<'_> {
                         && self.try_attn_primitive(
                             "attn.pool_boundary",
                             vec![Some(*positions), Some(*row_valid)],
-                            vec![Some(*boundary_pos), Some(*boundary_req), Some(*boundary_rope)],
+                            vec![
+                                Some(*boundary_pos),
+                                Some(*boundary_req),
+                                Some(*boundary_rope),
+                            ],
                             vec![
                                 poem_ir::BoundAttr::U32(*ratio),
                                 poem_ir::BoundAttr::U32(bp_t.rows),
@@ -2160,11 +2162,11 @@ impl Run<'_> {
             }
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
-            Attn::Paged { .. }
-            | Attn::MlaPaged { .. }
-            | Attn::PoolLse { .. } => Err(crate::kernels_cuda::Error::Unsupported {
-                op: poem_ir::Operands::name(op),
-            }),
+            Attn::Paged { .. } | Attn::MlaPaged { .. } | Attn::PoolLse { .. } => {
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: poem_ir::Operands::name(op),
+                })
+            }
         }
     }
 }

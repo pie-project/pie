@@ -568,7 +568,7 @@ impl Engine for CerebrasEngine {
             &engine::StepFacts::stated(&caps, &engine::ReadoutFacts::default()),
         );
         tracing::info!(
-            "engine-cerebras: step set: {}; its arm walk does not key on the set yet, so none \
+            "backend-cerebras: step set: {}; its arm walk does not key on the set yet, so none \
              of the {} is checked against what it records",
             caps.steps.shapes.census(),
             caps.steps.shapes.len(),

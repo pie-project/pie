@@ -41,7 +41,7 @@ pub fn rung(lanes: u32) -> u32 {
 /// The group's state layout on this load, at its width rung: its pool holds
 /// its beams' pages (each at most a sequence's, `pages_per_slot`), the pages
 /// one fire hands out, those pending over the frames in flight and the
-/// prompt's own page (§3, as engine-cuda lays it).
+/// prompt's own page (§3, as backend-cuda lays it).
 #[must_use]
 pub fn layout(group: Group, page_size: u32, pages_per_slot: u32, frames: u32) -> Layout {
     rung_layout(rung(group.lanes), page_size, pages_per_slot, frames)

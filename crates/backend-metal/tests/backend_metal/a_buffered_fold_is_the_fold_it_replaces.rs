@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
+use backend_metal::serve::Seated;
+use backend_metal::{Boot, Lane, Shell};
 use engine::fire::{FoldLen, RsReset, RsVerb};
-use engine_metal::serve::Seated;
-use engine_metal::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 
@@ -84,13 +84,13 @@ fn serving(shell: Shell, trace: poem::Trace) -> Shell {
 }
 
 fn ready() -> Option<Shell> {
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping the buffered fold gate: no Metal device");
         return None;
     }
     let Some(fixture) = fixture() else {
         eprintln!(
-            "skipping the buffered fold gate: no qwen4 fixture (crates/engine-metal/tests/fixtures/qwen4-micro or PIE_QWEN4_FIXTURE)"
+            "skipping the buffered fold gate: no qwen4 fixture (crates/backend-metal/tests/fixtures/qwen4-micro or PIE_QWEN4_FIXTURE)"
         );
         return None;
     };
@@ -126,8 +126,8 @@ fn load(
         runahead: engine::runahead::Runahead::F1,
         allowance: engine::Allowance::WHOLE,
         profiles: None,
-        residency: engine_metal::ResidencyPlan::default(),
-        top: engine_metal::Top::EveryRung,
+        residency: backend_metal::ResidencyPlan::default(),
+        top: backend_metal::Top::EveryRung,
         measure: engine::rates::Measuring::Time,
     })
     .and_then(|mut shell| shell.raise_whole().map(|()| shell))
@@ -137,7 +137,7 @@ fn load(
 /// A Qwen3.5 shell (`qwen35-tiny`: gated-delta layers and attention, no
 /// PLE) over its own synthetic checkpoint.
 fn ready_gdn() -> Option<Shell> {
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping the buffered fold gate: no Metal device");
         return None;
     }
@@ -414,7 +414,7 @@ fn a_gdn_buffered_fold_is_the_fold_it_replaces() {
 /// decode or a prompt piece of another sequence), answers as it does in a
 /// fire of its own: its logits, and the state its replay folds; the folding
 /// lane answers as alone too. A beam's lanes replay their lineage beside
-/// other sequences' decodes so (as engine-gpu's suite and CUDA's
+/// other sequences' decodes so (as backend-gpu's suite and CUDA's
 /// golden_logits state it).
 #[test]
 fn a_replaying_lane_beside_a_folding_lane_answers_as_alone() {

@@ -23,11 +23,11 @@
 //!      bf16-out path is held to a bf16-output bound.
 
 use crate::common::{bf16, noise};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
-use engine_metal::kernels_metal::linear::{qmm, qmv};
-use engine_metal::kernels_metal::{Bank, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
+use backend_metal::kernels_metal::linear::{qmm, qmv};
+use backend_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 // The M1a oracle: `ForkBlock { tensor, block_index, bytes: [u8;28], expect_bits:
@@ -270,7 +270,7 @@ fn a_random_activation_answers_the_host_decoded_weights(
     let sink = Sink::new(device, &frame, pipelines, handles);
     qmm::matmul(
         &sink,
-        &engine_metal::chip::tuning("", false),
+        &backend_metal::chip::tuning("", false),
         act,
         bank,
         y,

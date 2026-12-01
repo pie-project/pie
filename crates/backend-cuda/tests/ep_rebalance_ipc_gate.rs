@@ -22,15 +22,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use backend_cuda::device::Buffer;
+use backend_cuda::ep::{EpRank, wire_ipc_bootstrap};
+use backend_cuda::{Lane, Shell};
 use checkpoint::contract::ModelContract;
 use comm::{
     CommAuth, CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind, ExpertMove, GpuComm,
     GpuExpertExchanger, HandshakePolicy, HostCoordinator, PeerEndpoint, RebalancePlan, SPARE_SLOT,
 };
 use engine::placement::{Placement, SPARE};
-use engine_cuda::device::Buffer;
-use engine_cuda::ep::{EpRank, wire_ipc_bootstrap};
-use engine_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{CommId, ParamSource, Trace};
@@ -120,18 +120,18 @@ fn prompt_tokens(len: usize, seed: u32) -> Vec<u32> {
 fn stage_micro(
     trace: &Trace,
     ckpt: &Path,
-    expert: engine_cuda::World,
-) -> engine_cuda::serve::Staged {
+    expert: backend_cuda::World,
+) -> backend_cuda::serve::Staged {
     let source = ztensor::Source::open(ckpt).expect("open micro ckpt");
     let contract: ModelContract =
         poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
             .expect("own_contract");
     drop(source);
 
-    engine_cuda::device::ctx::bind_thread(0).expect("bind cuda:0");
+    backend_cuda::device::ctx::bind_thread(0).expect("bind cuda:0");
     let mut budget = Budget::new(1, CEILING);
     budget.buckets = vec![64, 128, 256];
-    Shell::stage(engine_cuda::Boot {
+    Shell::stage(backend_cuda::Boot {
         trace: trace.clone(),
         contract: &contract,
         checkpoint: ckpt,
@@ -141,7 +141,7 @@ fn stage_micro(
         page_size: PAGE,
         context: CEILING,
         slots: 2,
-        kv_budget: Some(engine_cuda::store::KvSize::Bytes(KV_BYTES)),
+        kv_budget: Some(backend_cuda::store::KvSize::Bytes(KV_BYTES)),
         // Each process's share of the one device. ROCm's context, modules
         // and hipBLASLt workspace charge more of a budget than CUDA's.
         allowance: engine::Allowance {
@@ -153,15 +153,15 @@ fn stage_micro(
         },
         context_declared: false,
         ordinal: 0,
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             measuring: engine::rates::Measuring::Skip,
-            pin: Some((engine_cuda::Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+            pin: Some((backend_cuda::Graphs::Off, None)),
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_cuda::experts::Plan::default(),
-        world: engine_cuda::World::default(),
+        residency: backend_cuda::experts::Plan::default(),
+        world: backend_cuda::World::default(),
         expert,
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
@@ -251,7 +251,7 @@ fn run_rank(
 ) -> (Vec<f32>, Vec<f32>, u64) {
     let whole = poem_compiler::catalog::trace_of(MICRO, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
     let lowered = poem_compiler::expert::lower(whole.clone(), 2, 0).expect("lower EP=2");
-    let mut staged = stage_micro(&lowered, ckpt, engine_cuda::World { rank, size: 2 });
+    let mut staged = stage_micro(&lowered, ckpt, backend_cuda::World { rank, size: 2 });
     let shape = staged.shell.ep_shape().expect("EP shape");
 
     let wire_cfg = CommChannelConfig {
@@ -402,7 +402,7 @@ fn ep_rebalance_child_helper() {
 
 #[test]
 fn single_gpu_two_process_ep2_moe_cuda_ipc_rebalance_logits_gate() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device");
         return;
     }
@@ -417,7 +417,7 @@ fn single_gpu_two_process_ep2_moe_cuda_ipc_rebalance_logits_gate() {
     let widest = 37 + 15;
     let word0 = whole.facts.word(&Request::new(p0.len() as u32, false));
     let want_logits = {
-        let staged = stage_micro(&whole, &ckpt, engine_cuda::World::default());
+        let staged = stage_micro(&whole, &ckpt, backend_cuda::World::default());
         let mut one = staged.finish().expect("finish 1-rank oracle");
         one.open(0).expect("open oracle lane");
         let bucket = one.bucket_for(widest).expect("oracle bucket");

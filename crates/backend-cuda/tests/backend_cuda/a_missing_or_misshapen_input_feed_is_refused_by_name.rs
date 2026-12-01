@@ -8,7 +8,7 @@ use engine::fire::InputFeed;
 
 #[test]
 fn a_missing_feed_and_a_wrong_cell_are_refused_by_name() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

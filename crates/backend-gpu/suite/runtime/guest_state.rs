@@ -1,12 +1,12 @@
 //! A guest program's state lies in its instance's and its pair's places in
-//! the pool (`Engine::guest_state`, `engine_gpu::guest::state`): an unpark
+//! the pool (`Engine::guest_state`, `backend_gpu::guest::state`): an unpark
 //! moves it to fresh room, nothing copied, the passes after reading what
 //! they read before; and an evacuation is all or nothing, a move its
 //! rebind refuses leaving every chunk as it stood.
 
+use backend_gpu::backend::Buffer as _;
 use engine::chunk::Evacuation;
 use engine::program::{Rebind, ScratchPlace};
-use engine_gpu::backend::Buffer as _;
 use eta_ir::registry::GeometryClass;
 
 use super::outputs::{Bound, EXTENTS, Loaded, bound};
@@ -18,7 +18,7 @@ fn fill_room(engine: &backend::Engine, place: &ScratchPlace, bytes: u64, fill: u
     let (buffer, at) = match place {
         ScratchPlace::None => return,
         ScratchPlace::Run { first, .. } => pools
-            .slot_place(engine_gpu::store::layout::INSTANCE, *first)
+            .slot_place(backend_gpu::store::layout::INSTANCE, *first)
             .expect("the run's chunk"),
         ScratchPlace::Chunks { pieces, .. } => {
             pools.chunk_place(pieces[0]).expect("the run's chunks")

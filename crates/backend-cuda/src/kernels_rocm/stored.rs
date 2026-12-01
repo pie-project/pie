@@ -1,5 +1,5 @@
 //! What a measurement stored in a device's profile is keyed by on ROCm
-//! (`profile::rates::Now`, stated by `engine-cuda`): the device as its
+//! (`profile::rates::Now`, stated by `backend-cuda`): the device as its
 //! measurements depend on it, and the code of what a measurement fired.
 //!
 //! A kernel of this crate is compiled at run time from the units it carries

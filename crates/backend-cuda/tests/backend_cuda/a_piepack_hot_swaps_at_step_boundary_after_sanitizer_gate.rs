@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use engine_cuda::{Boot, Lane, Shell};
+use backend_cuda::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_exec::profile::profile_uncovered;
@@ -115,7 +115,7 @@ fn step_slot(shell: &mut Shell, trace: &Trace, slot: u32, tokens: &[u32]) -> Vec
 }
 
 fn run_nan_padded_gpu_sanitizer_gate() {
-    let device = engine_cuda::device::Context::bind(0, None).expect("bind cuda device 0");
+    let device = backend_cuda::device::Context::bind(0, None).expect("bind cuda device 0");
     let win = SanitizerWindow::default(); // bucket = 16, live = 7, offset = 5, width = 64
     let live_in: Vec<f32> = (0..(win.live * win.width))
         .map(|i| ((i as f32) * 0.03125) - 2.0)
@@ -126,8 +126,8 @@ fn run_nan_padded_gpu_sanitizer_gate() {
     let host_poison = vec![f32::from_bits(POISON_F32_BITS); win.bucket * win.width];
     let bytes = win.bucket * win.width * size_of::<f32>();
 
-    let mut d_in = engine_cuda::device::Buffer::zeroed(bytes).expect("d_in");
-    let mut d_out = engine_cuda::device::Buffer::zeroed(bytes).expect("d_out");
+    let mut d_in = backend_cuda::device::Buffer::zeroed(bytes).expect("d_in");
+    let mut d_out = backend_cuda::device::Buffer::zeroed(bytes).expect("d_out");
     let in_bytes: Vec<u8> = host_in.iter().flat_map(|v| v.to_le_bytes()).collect();
     let poison_bytes: Vec<u8> = host_poison.iter().flat_map(|v| v.to_le_bytes()).collect();
     d_in.write(0, &in_bytes).expect("upload input");
@@ -136,19 +136,19 @@ fn run_nan_padded_gpu_sanitizer_gate() {
     // Launch ONLY over the live slice `offset..(offset + live)` via byte offset pointer.
     let row_bytes = (win.width * size_of::<f32>()) as u64;
     let live_offset_bytes = (win.offset as u64) * row_bytes;
-    let x_live = engine_cuda::kernels_cuda::Tensor::new(
+    let x_live = backend_cuda::kernels_cuda::Tensor::new(
         d_in.ptr() + live_offset_bytes,
         win.live as u32,
         win.width as u32,
         Dtype::F32,
     );
-    let mut o_live = engine_cuda::kernels_cuda::Tensor::new(
+    let mut o_live = backend_cuda::kernels_cuda::Tensor::new(
         d_out.ptr() + live_offset_bytes,
         win.live as u32,
         win.width as u32,
         Dtype::F32,
     );
-    engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_live, &mut o_live)
+    backend_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_live, &mut o_live)
         .expect("silu live slice");
     device.synchronize().expect("sync sanitizer launch");
 
@@ -166,19 +166,19 @@ fn run_nan_padded_gpu_sanitizer_gate() {
     // Now simulate a broken kernel that freezes host row count (`bucket = 16`)
     // and overwrites padding rows: gate MUST reject with PaddingClobbered!
     d_out.write(0, &poison_bytes).expect("reset poison output");
-    let x_bad = engine_cuda::kernels_cuda::Tensor::new(
+    let x_bad = backend_cuda::kernels_cuda::Tensor::new(
         d_in.ptr(),
         win.bucket as u32,
         win.width as u32,
         Dtype::F32,
     );
-    let mut o_bad = engine_cuda::kernels_cuda::Tensor::new(
+    let mut o_bad = backend_cuda::kernels_cuda::Tensor::new(
         d_out.ptr(),
         win.bucket as u32,
         win.width as u32,
         Dtype::F32,
     );
-    engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bad, &mut o_bad)
+    backend_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bad, &mut o_bad)
         .expect("bad silu full bucket");
     device.synchronize().expect("sync bad launch");
 
@@ -199,7 +199,7 @@ fn run_nan_padded_gpu_sanitizer_gate() {
 
 #[test]
 fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -232,20 +232,20 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
         page_size: PAGE,
         context: 2 * TOKENS,
         slots: 3,
-        kv_budget: Some(engine_cuda::store::KvSize::Bytes(crate::POOL)),
+        kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
         context_declared: false,
         ordinal: 0,
-        knobs: engine_cuda::Knobs {
-            chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
+        knobs: backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
             profiles: Some(dir.clone()),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_cuda::experts::Plan::default(),
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        residency: backend_cuda::experts::Plan::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })
@@ -285,7 +285,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
     //    covers while releasing layer-0 `input_layernorm` and `fused.glu` covers
     //    so `annotate_chains` synthesizes real `Binding::SynthRegion` kernels
     //    (`embed + rmsnorm` and `swiglu`) strictly within the reserved Arena ceiling.
-    let synth_catalog = poem_compiler::kernels::builtin_catalog(engine_cuda::KERNEL_TARGET);
+    let synth_catalog = poem_compiler::kernels::builtin_catalog(backend_cuda::KERNEL_TARGET);
     let mut clean_trace = shell.trace().clone();
     clean_trace.covers.retain(|c| {
         let drop_it = c.candidates.iter().any(|cand| {
@@ -304,7 +304,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
     }
     let (chained_trace, regions_map) = poem_compiler::fuse::cover::annotate_chains(
         clean_trace,
-        &engine_cuda::synth::serves_region,
+        &backend_cuda::synth::serves_region,
     );
     let proposed_trace = poem_compiler::fuse::select::annotate_specs_where(
         chained_trace,
@@ -316,7 +316,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
         !regions_map.is_empty(),
         "continual synthesis should discover synth regions on qwen3-micro-text"
     );
-    let proposed_regions = engine_cuda::synth::Regions::load(
+    let proposed_regions = backend_cuda::synth::Regions::load(
         &proposed_trace,
         &regions_map,
         &BTreeMap::new(),
@@ -356,7 +356,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
                 specs_v2.clone(),
                 bad_layout_trace,
                 proposed_compiled.clone(),
-                engine_cuda::synth::Regions::default(),
+                backend_cuda::synth::Regions::default(),
             )
             .expect_err("changed LayoutReq must be rejected");
         assert!(
@@ -374,7 +374,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
             specs_v2.clone(),
             proposed_trace.clone(),
             bad_arena_compiled,
-            engine_cuda::synth::Regions::default(),
+            backend_cuda::synth::Regions::default(),
         )
         .expect_err("oversized arena must be rejected");
     assert!(
@@ -396,7 +396,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
             shell.specs().to_vec(),
             proposed_trace.clone(),
             proposed_compiled.clone(),
-            engine_cuda::synth::Regions::default(),
+            backend_cuda::synth::Regions::default(),
         )
         .expect_err("re-arming with missing synthesized regions must fail");
     assert!(
@@ -428,7 +428,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
             shell.specs().to_vec(),
             proposed_trace.clone(),
             proposed_compiled.clone(),
-            engine_cuda::synth::Regions::load(
+            backend_cuda::synth::Regions::load(
                 &proposed_trace,
                 &regions_map,
                 &BTreeMap::new(),

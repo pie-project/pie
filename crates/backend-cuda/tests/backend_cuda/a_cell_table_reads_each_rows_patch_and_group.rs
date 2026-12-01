@@ -148,7 +148,7 @@ fn text_want(rows: u32, group_rows: u32, peer: [u32; 3]) -> Vec<f32> {
 
 #[test]
 fn a_cell_table_reads_each_rows_patch_and_group() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -157,7 +157,7 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
     let weights = Weights::random(&trace, 1);
     let dir = tempfile::tempdir().expect("a scratch directory");
     let path = weights.write(dir.path());
-    let mut engine = engine_cuda::open(engine_cuda::DeviceBoot::default(), contract_for)
+    let mut engine = backend_cuda::open(backend_cuda::DeviceBoot::default(), contract_for)
         .expect("the engine opens");
     let loaded = engine
         .load(LoadRequest {
@@ -243,7 +243,7 @@ fn a_cell_table_reads_each_rows_patch_and_group() {
         let stages = compile_bound(&bound);
         let launch = eta_compiler::codegen::launch::build(&bound, &stages);
         let backend =
-            Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+            Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
         let program = engine
             .register(&ProgramRegistration {
                 program_hash: 0xce11 ^ u64::from(rows),

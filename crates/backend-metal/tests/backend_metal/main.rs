@@ -1,4 +1,4 @@
-//! engine-metal's integration tests, one binary: each module was a test file.
+//! backend-metal's integration tests, one binary: each module was a test file.
 
 /// The device one test holds at a time ([`device_alone`]): each shell's
 /// room is the device less every other live use, so tests sharing it in
@@ -107,7 +107,7 @@ mod an_unfolded_decode_is_the_folded_one;
 /// runtime commits what a bind takes.
 #[cfg(target_vendor = "apple")]
 pub(crate) fn guest_places(
-    shell: &mut engine_metal::Shell,
+    shell: &mut backend_metal::Shell,
     program: engine::ProgramId,
     extents: &eta_exec::Extents,
     nth: u32,

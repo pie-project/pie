@@ -1,9 +1,9 @@
 //! The compressed-attention (pool) family against host references.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::handle::{KvPool, RaggedTensor, Tensor};
+use backend_xla::lower::attn::pool;
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::handle::{KvPool, RaggedTensor, Tensor};
-use engine_xla::lower::attn::pool;
 
 const PS: usize = 4;
 /// Request 0 holds pages 3, 1, 4; request 1 pages 0, 2.
@@ -30,14 +30,14 @@ fn cell(req: usize, pos: usize) -> usize {
 }
 
 /// Compressor kv pages at `3p + 1` of the plane, garbage between.
-const KV_MAP: engine_xla::lower::stablehlo::tensor::PageMap =
-    engine_xla::lower::stablehlo::tensor::PageMap {
+const KV_MAP: backend_xla::lower::stablehlo::tensor::PageMap =
+    backend_xla::lower::stablehlo::tensor::PageMap {
         stride: 3,
         offset: 1,
     };
 
 /// The plane pages a `map` lays the pool's 5 pages over, one more as a sink.
-fn laid_pages(map: engine_xla::lower::stablehlo::tensor::PageMap) -> usize {
+fn laid_pages(map: backend_xla::lower::stablehlo::tensor::PageMap) -> usize {
     if map.is_identity() {
         5
     } else {
@@ -46,7 +46,7 @@ fn laid_pages(map: engine_xla::lower::stablehlo::tensor::PageMap) -> usize {
 }
 
 /// `plane` (5 pages of `w`) with page `p` at `map(p)`, garbage elsewhere.
-fn lay(plane: &[f32], w: usize, map: engine_xla::lower::stablehlo::tensor::PageMap) -> Vec<f32> {
+fn lay(plane: &[f32], w: usize, map: backend_xla::lower::stablehlo::tensor::PageMap) -> Vec<f32> {
     let mut out = vec![64.0f32; laid_pages(map) * PS * w];
     for p in 0..5 {
         let at = map.page(p as i64) as usize * PS * w;
@@ -59,7 +59,7 @@ fn lay(plane: &[f32], w: usize, map: engine_xla::lower::stablehlo::tensor::PageM
 fn unlay(
     laid: &[f32],
     w: usize,
-    map: engine_xla::lower::stablehlo::tensor::PageMap,
+    map: backend_xla::lower::stablehlo::tensor::PageMap,
 ) -> (Vec<f32>, bool) {
     let mut out = vec![0.0f32; 5 * PS * w];
     let mut held = vec![false; laid_pages(map)];
@@ -77,8 +77,8 @@ fn unlay(
 }
 
 /// Compressor score pages at `2p + 3`.
-const SCORE_MAP: engine_xla::lower::stablehlo::tensor::PageMap =
-    engine_xla::lower::stablehlo::tensor::PageMap {
+const SCORE_MAP: backend_xla::lower::stablehlo::tensor::PageMap =
+    backend_xla::lower::stablehlo::tensor::PageMap {
         stride: 2,
         offset: 3,
     };
@@ -89,7 +89,7 @@ const SCORE_MAP: engine_xla::lower::stablehlo::tensor::PageMap =
 /// both through their own maps to the identity planes' bits.
 #[test]
 fn mapped_compressor_planes_file_and_pool_what_identity_ones_do() {
-    use engine_xla::lower::stablehlo::tensor::PageMap;
+    use backend_xla::lower::stablehlo::tensor::PageMap;
     let hd = 6usize;
     let width = 2 * hd;
     let pitch = width + 4;
@@ -122,12 +122,12 @@ fn mapped_compressor_planes_file_and_pool_what_identity_ones_do() {
         let ran = b
             .run(|ctx| {
                 for (src, state, map) in [(kvt, sk, maps[0]), (sct, ss, maps[1])] {
-                    engine_xla::lower::lower(ctx, |l| {
+                    backend_xla::lower::lower(ctx, |l| {
                         let s = l.read(src)?;
                         let wpv = l.read(wp)?;
                         let wov = l.read(wo)?;
                         let st = l.read(state)?;
-                        let v = engine_xla::lower::stablehlo::attn::pool::state_write_plane(
+                        let v = backend_xla::lower::stablehlo::attn::pool::state_write_plane(
                             l.f(),
                             s,
                             &pages,
@@ -139,14 +139,14 @@ fn mapped_compressor_planes_file_and_pool_what_identity_ones_do() {
                         l.land(state, v)
                     })?;
                 }
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let pi = l.read(pages.page_indices)?;
                     let pp = l.read(pages.page_indptr)?;
                     let bpv = l.read(bp)?;
                     let brv = l.read(br)?;
                     let skv = l.read(sk)?;
                     let ssv = l.read(ss)?;
-                    let y = engine_xla::lower::stablehlo::attn::pool::gather(
+                    let y = backend_xla::lower::stablehlo::attn::pool::gather(
                         l.f(),
                         bpv,
                         brv,
@@ -197,8 +197,8 @@ fn kv_pool(b: &mut Bench, keys: Tensor) -> KvPool {
         max_pages: 3,
         seq_stride: u64::from(keys.width),
         head_stride: u64::from(keys.width),
-        keys_map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
-        values_map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        keys_map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        values_map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
     }
 }
 
@@ -293,7 +293,7 @@ fn the_compressor_files_its_state_and_pools_each_block() {
                 4,
                 sk,
                 ss,
-                [engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY; 2],
+                [backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY; 2],
             )
         })
         .unwrap()
@@ -339,7 +339,7 @@ fn the_compressor_files_its_state_and_pools_each_block() {
                 ratio as u32,
                 sk,
                 ss,
-                [engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY; 2],
+                [backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY; 2],
                 ape.then_some(at),
                 out,
             )
@@ -430,7 +430,7 @@ fn pooled_readers_attend_over_closed_blocks() {
         let lse = b.zeros(Dtype::F32, rows as u32, heads as u32);
         let pages = kv_pool(&mut b, keys);
         b.run(|ctx| {
-            use engine_xla::lower::stablehlo::attn::pool as call;
+            use backend_xla::lower::stablehlo::attn::pool as call;
             let c = if selected {
                 call::attention_lse_selected(
                     qt,
@@ -545,7 +545,7 @@ fn a_compact_pool_files_and_reads_an_entry_a_row() {
         .run(|ctx| {
             // A bound tighter than the rows that close: every row is filed.
             pool::kv_append(ctx, et, bp, br, &pages, Some(8))?;
-            let c = engine_xla::lower::stablehlo::attn::pool::attention_lse(
+            let c = backend_xla::lower::stablehlo::attn::pool::attention_lse(
                 qt,
                 pt,
                 rt,

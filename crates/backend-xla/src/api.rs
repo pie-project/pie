@@ -650,7 +650,7 @@ impl Engine for Xla {
         // Qwen3.5: ~47 GB over 424 programs), and XLA's runtime evicts and
         // reloads them, a device allocation after ready.
         tracing::info!(
-            "engine-xla: program code is cached by XLA and may reload after ready; resident code follows in a later release"
+            "backend-xla: program code is cached by XLA and may reload after ready; resident code follows in a later release"
         );
         // from here a program built is a fire the ladder missed
         shell.device().seal();
@@ -773,7 +773,7 @@ impl Engine for Xla {
             "the set computed before the ladder is the one the caps state"
         );
         tracing::info!(
-            "engine-xla: step set: {}; the warm ladder lays each shape at the treatments it states",
+            "backend-xla: step set: {}; the warm ladder lays each shape at the treatments it states",
             caps.steps.shapes.census(),
         );
         self.programs.seat(budgets.max_lanes);
@@ -1590,7 +1590,7 @@ fn capture(step: &engine::fire::Step) {
 }
 
 /// One lane of a device-resolved fire, as its instance's descriptor ports
-/// state it (engine-cuda `serve/prepare.rs`, the `envelope_of` lanes).
+/// state it (backend-cuda `serve/prepare.rs`, the `envelope_of` lanes).
 #[derive(Debug, Default)]
 struct DeviceLane {
     tokens: Vec<u32>,
@@ -2205,7 +2205,7 @@ impl Xla {
             let column = (slot / page).saturating_sub(f0);
             let pool_refs = lane0.reserve.get(f0 as usize..).unwrap_or(&[]);
             // the pages the beams can name this fire (the lowest-free rule
-            // bounds them: §3), as engine-cuda stages them
+            // bounds them: §3), as backend-cuda stages them
             let frames = self.caps.as_ref().map_or(1, |caps| caps.frames_in_flight);
             let live32 = live as u32;
             let backed = (live32 * (column + 2) + live32 * frames + 1).min(pool_refs.len() as u32);
@@ -2558,7 +2558,7 @@ impl Xla {
                             hold.fault_lane(
                                 lane,
                                 instance,
-                                &engine::beam::fault_reason(code, lane as usize, "engine-xla"),
+                                &engine::beam::fault_reason(code, lane as usize, "backend-xla"),
                             );
                         }
                     }

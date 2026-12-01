@@ -1,11 +1,11 @@
 #![cfg(target_vendor = "apple")]
 
 use crate::common::{bf16, noise};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
-use engine_metal::kernels_metal::linear::qmm;
-use engine_metal::kernels_metal::{Bank, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
+use backend_metal::kernels_metal::linear::qmm;
+use backend_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 #[test]
@@ -14,7 +14,7 @@ fn every_prefill_row_answers_an_exact_affine_reference() {
     let Ok(device) = Context::bind() else {
         return;
     };
-    let tuning = engine_metal::chip::tuning("[kernel]\nqmm = [\"mpp\", \"qmv\"]", false);
+    let tuning = backend_metal::chip::tuning("[kernel]\nqmm = [\"mpp\", \"qmv\"]", false);
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let cases = [

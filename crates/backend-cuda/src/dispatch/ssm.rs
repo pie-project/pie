@@ -72,7 +72,12 @@ impl Run<'_> {
             return Ok(false);
         }
         let vec8_ok = pool
-            .rows("ssm.causal_conv1d", pool.conv_slab, pool.conv_stride, xt.width)
+            .rows(
+                "ssm.causal_conv1d",
+                pool.conv_slab,
+                pool.conv_stride,
+                xt.width,
+            )
             .ok()
             .is_some_and(|r| r.keeps(8) && r.atoms().is_multiple_of(8))
             && [xt.ptr, yt.ptr, wt.ptr, pool.conv_slab.ptr]
@@ -384,7 +389,12 @@ impl Run<'_> {
                         let qkv_t = self.tensor(*qkv);
                         let yt = self.tensor(*y);
                         let fused_ok = pool
-                            .rows("ssm.gated_delta", pool.slab, pool.slot_stride_elems, *v_heads)
+                            .rows(
+                                "ssm.gated_delta",
+                                pool.slab,
+                                pool.slot_stride_elems,
+                                *v_heads,
+                            )
                             .ok()
                             .is_some_and(|r| r.keeps(8))
                             && [qkv_t.ptr, yt.ptr, pool.slab.ptr]
@@ -461,7 +471,12 @@ impl Run<'_> {
                             let qkv_t = self.tensor(*qkv);
                             let yt = self.tensor(*y);
                             let fla_aligned = pool
-                                .rows("ssm.gated_delta", pool.slab, pool.slot_stride_elems, *v_heads)
+                                .rows(
+                                    "ssm.gated_delta",
+                                    pool.slab,
+                                    pool.slot_stride_elems,
+                                    *v_heads,
+                                )
                                 .ok()
                                 .is_some_and(|r| r.keeps(8))
                                 && [qkv_t.ptr, yt.ptr, pool.slab.ptr]

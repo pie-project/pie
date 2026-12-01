@@ -1,5 +1,5 @@
 //! A bf16 view of the u32 pool reads its elements in the packed rows order
-//! (`engine_xla::lower::stablehlo::hlo::view`): element `r·256 + h·128 + l` of the flat view
+//! (`backend_xla::lower::stablehlo::hlo::view`): element `r·256 + h·128 + l` of the flat view
 //! is half `h` of word `l` of pool row `r`, as a Mosaic kernel bitcasts a
 //! block in VMEM, not the bytes' natural little-endian order. Bytes laid in
 //! that order (`store::streamed`'s `packed_rows`, what every streamed weight
@@ -7,9 +7,9 @@
 //! block and by row; bytes laid naturally read back through the u32 rows
 //! bitcast, and through the view only permuted. Skipped without a device.
 
+use backend_xla::bench::Bench;
+use backend_xla::lower::stablehlo::hlo::{Elem, GatherDims};
 use dtype::Dtype;
-use engine_xla::bench::Bench;
-use engine_xla::lower::stablehlo::hlo::{Elem, GatherDims};
 
 const ROWS: usize = 64;
 const PER_ROW: usize = 256;
@@ -65,7 +65,7 @@ fn read(words: &[u32], width: usize, how: Read) -> Option<Vec<u16>> {
     let rows = b.i32(view_rows as u32, 1, &ids);
     let ran = b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let pool_v = l.read(pool)?.val;
                 let f = l.f();
                 let v = match how {

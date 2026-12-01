@@ -1,5 +1,5 @@
 [package]
-name = "engine-vulkan"
+name = "backend-vulkan"
 version.workspace = true
 rust-version.workspace = true
 edition = "2024"
@@ -9,7 +9,7 @@ license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
 [lib]
-name = "engine_vulkan"
+name = "backend_vulkan"
 path = "src/lib.rs"
 
 [dependencies]
@@ -21,7 +21,7 @@ poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 
 engine = { path = "../engine" }
 comm = { path = "../comm" }
-engine-gpu = { path = "../engine-gpu" }
+backend-gpu = { path = "../backend-gpu" }
 
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
@@ -50,7 +50,7 @@ ash = { version = "0.38", default-features = false, features = [
 ], optional = true }
 
 [dev-dependencies]
-engine-vulkan = { path = ".", features = ["test-limits"] }
+backend-vulkan = { path = ".", features = ["test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 # The CPU oracle the score capture is held against.
 engine-cpu = { path = "../engine-cpu" }
@@ -64,8 +64,8 @@ test-limits = []
 vulkan = [
     "dep:ash",
     "dep:naga",
-    "engine-gpu/spirv",
-    "engine-gpu/probe",
+    "backend-gpu/spirv",
+    "backend-gpu/probe",
 ]
 
 [lints]

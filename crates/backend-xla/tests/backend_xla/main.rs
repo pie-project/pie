@@ -1,4 +1,4 @@
-//! engine-xla's integration tests, one binary: each module was a test file.
+//! backend-xla's integration tests, one binary: each module was a test file.
 
 mod a_batched_decode_answers_what_each_lane_answers_alone;
 mod a_beam_step_matches_the_host_replay;

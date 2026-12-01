@@ -24,7 +24,7 @@ fn request(rng: &mut Lcg, text_rows: usize, image_rows: usize) -> HostRequest {
 
 #[test]
 fn the_double_block_lands_the_host_reference_on_four_lanes() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

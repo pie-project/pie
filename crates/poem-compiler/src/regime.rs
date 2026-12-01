@@ -307,11 +307,10 @@ pub fn desugar_regime_splits(
             for sub in &old_nodes[old_idx..old_idx + sink_len] {
                 sub.op.outputs(&mut orig_span_outs);
             }
-            let mut arm_outs_by_orig: HashMap<ValueId, Vec<(ValueId, Guard)>> =
-                orig_span_outs
-                    .iter()
-                    .map(|&v| (v, Vec::with_capacity(o_arms.len())))
-                    .collect();
+            let mut arm_outs_by_orig: HashMap<ValueId, Vec<(ValueId, Guard)>> = orig_span_outs
+                .iter()
+                .map(|&v| (v, Vec::with_capacity(o_arms.len())))
+                .collect();
             for ((o_arm, arm_g), (lse_arm, _)) in o_arms.into_iter().zip(lse_arms) {
                 let eff_guard = Guard::and(base_guard.clone(), arm_g);
                 let mut val_map: HashMap<ValueId, ValueId> = HashMap::with_capacity(sink_len + 2);
@@ -338,7 +337,8 @@ pub fn desugar_regime_splits(
                             return mapped;
                         }
                         if let Some(arms) = struct_arms.get(&id)
-                            && let Some((arm_v, _)) = arms.iter().find(|(_, ag)| eff_guard.implies(ag))
+                            && let Some((arm_v, _)) =
+                                arms.iter().find(|(_, ag)| eff_guard.implies(ag))
                         {
                             return *arm_v;
                         }

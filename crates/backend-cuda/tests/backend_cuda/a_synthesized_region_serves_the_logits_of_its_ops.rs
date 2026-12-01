@@ -12,7 +12,7 @@
 //! Close, not bit for bit. A chain rounds every value it defines where the
 //! unfused ops store it, its stream among them (read on by the norm as
 //! stored, even where nothing past the chain reads it), and sums a norm in
-//! its own order (`engine_cuda::kernels_cuda`'s `elemwise::synth` tests hold it to the
+//! its own order (`backend_cuda::kernels_cuda`'s `elemwise::synth` tests hold it to the
 //! poem-loop interpreter within each op's tolerance). Both runs decode one
 //! sequence, the reference's greedy picks, and each step's logits stay
 //! within a share of their spread or of the ops' own carry ([`close`]).
@@ -20,8 +20,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use backend_cuda::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine_cuda::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{ParamSource, Trace};
@@ -169,7 +169,7 @@ fn load(fixture: &Fixture, overrides: &str, tokens: u32) -> Shell {
         page_size: PAGE,
         context: 2 * tokens,
         slots: 1,
-        kv_budget: Some(engine_cuda::store::KvSize::Bytes(crate::POOL)),
+        kv_budget: Some(backend_cuda::store::KvSize::Bytes(crate::POOL)),
         allowance: engine::Allowance::WHOLE,
         context_declared: false,
         ordinal: 0,
@@ -178,16 +178,16 @@ fn load(fixture: &Fixture, overrides: &str, tokens: u32) -> Shell {
         // later load of the model serves them. Unkept, each load picks
         // again by times a few percent apart, and a product another kernel
         // runs rounds its sums another way.
-        knobs: engine_cuda::Knobs {
-            chip: Some(engine_cuda::chip::profile(overrides)),
+        knobs: backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile(overrides)),
             profiles: Some(fixture._dir.0.clone()),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_cuda::experts::Plan::default(),
-        world: engine_cuda::World::default(),
-        expert: engine_cuda::World::default(),
+        residency: backend_cuda::experts::Plan::default(),
+        world: backend_cuda::World::default(),
+        expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })
@@ -404,7 +404,7 @@ fn served_from(
 #[test]
 fn a_synthesized_region_serves_the_logits_of_its_ops() {
     let _one = serialized();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -436,7 +436,7 @@ fn a_synthesized_region_serves_the_logits_of_its_ops() {
 #[test]
 fn an_anchored_region_serves_the_logits_of_its_ops() {
     let _one = serialized();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -484,7 +484,7 @@ fn an_anchored_region_serves_the_logits_of_its_ops() {
 #[test]
 fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
     let _one = serialized();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -620,7 +620,7 @@ const ANCHORED: [(&str, &[u32], bool); 4] = [
 #[test]
 fn two_models_served_at_once_answer_what_each_answers_alone() {
     let _one = serialized();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }

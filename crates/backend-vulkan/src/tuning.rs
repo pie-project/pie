@@ -1,7 +1,7 @@
-//! The hardware-dependent decisions engine-vulkan reads when it fires
+//! The hardware-dependent decisions backend-vulkan reads when it fires
 //! kernels-slang's entries, and [`Tuning`], the values one load runs under.
 
-use engine_gpu::tuning::{DecodeSplitMinKeys, MoeTileRows, SdpaTileRowsPerRequest};
+use backend_gpu::tuning::{DecodeSplitMinKeys, MoeTileRows, SdpaTileRowsPerRequest};
 use profile::{Decision, Domain, Profile, Registry, Var};
 
 pub const FACTS: &[Var] = &[
@@ -92,7 +92,7 @@ pub enum Qmm {
 
 impl Qmm {
     fn fits_shape(&self, at: &QmmAt) -> bool {
-        use engine_gpu::kernels_slang::linear::{qmm, qmv};
+        use backend_gpu::kernels_slang::linear::{qmm, qmv};
         let (group, bits) = (
             u32::try_from(at.group).unwrap_or(0),
             u32::try_from(at.bits).unwrap_or(0),
@@ -127,12 +127,12 @@ pub enum GemmPath {
 }
 
 /// Cooperative-matrix tiles where the path takes them.
-fn gemm_tactic(coopmat: bool) -> engine_gpu::kernels_slang::linear::gemm::Tactic {
-    engine_gpu::kernels_slang::linear::gemm::Tactic {
+fn gemm_tactic(coopmat: bool) -> backend_gpu::kernels_slang::linear::gemm::Tactic {
+    backend_gpu::kernels_slang::linear::gemm::Tactic {
         tier: if coopmat {
-            engine_gpu::kernels_slang::Tier::Coopmat
+            backend_gpu::kernels_slang::Tier::Coopmat
         } else {
-            engine_gpu::kernels_slang::Tier::Baseline
+            backend_gpu::kernels_slang::Tier::Baseline
         },
         vector: 0,
         // The wide tile where no cooperative matrix serves: the matmul curve
@@ -362,7 +362,7 @@ impl Tuning {
     }
 }
 
-impl engine_gpu::backend::Tactics for Tuning {
+impl backend_gpu::backend::Tactics for Tuning {
     fn profile(&self) -> &profile::Profile {
         Tuning::profile(self)
     }
@@ -372,8 +372,8 @@ impl engine_gpu::backend::Tactics for Tuning {
         rows: u32,
         columns: u32,
         contraction: u32,
-        bank: engine_gpu::kernels_slang::Bank,
-    ) -> Vec<engine_gpu::kernels_slang::linear::qmm::Qmm> {
+        bank: backend_gpu::kernels_slang::Bank,
+    ) -> Vec<backend_gpu::kernels_slang::linear::qmm::Qmm> {
         crate::encode::qmm_ladder(self, rows, columns, contraction, bank)
     }
 
@@ -382,20 +382,20 @@ impl engine_gpu::backend::Tactics for Tuning {
         capacity: u32,
         columns: u32,
         contraction: u32,
-        bank: engine_gpu::kernels_slang::Bank,
-    ) -> Vec<engine_gpu::kernels_slang::linear::qmm::Qmm> {
+        bank: backend_gpu::kernels_slang::Bank,
+    ) -> Vec<backend_gpu::kernels_slang::linear::qmm::Qmm> {
         crate::encode::qmm_rungs(self, capacity, columns, contraction, bank)
     }
 
     /// The subgroup tier where every subgroup holds a 32-lane strip; four
     /// strips a workgroup, the 4090's best at every scheme and row count
     /// measured (kernels-slang.md §15).
-    fn kquant(&self) -> engine_gpu::kernels_slang::linear::kquant::Tactic {
-        engine_gpu::kernels_slang::linear::kquant::Tactic {
+    fn kquant(&self) -> backend_gpu::kernels_slang::linear::kquant::Tactic {
+        backend_gpu::kernels_slang::linear::kquant::Tactic {
             tier: if self.limits.lanes >= 32 {
-                engine_gpu::kernels_slang::Tier::Subgroup
+                backend_gpu::kernels_slang::Tier::Subgroup
             } else {
-                engine_gpu::kernels_slang::Tier::Baseline
+                backend_gpu::kernels_slang::Tier::Baseline
             },
             slices: 4,
         }
@@ -404,18 +404,18 @@ impl engine_gpu::backend::Tactics for Tuning {
     /// Cooperative-matrix tiles where the profile takes them at `rows`.
     fn gemm(
         &self,
-        _tier: engine_gpu::kernels_slang::Tier,
+        _tier: backend_gpu::kernels_slang::Tier,
         rows: u32,
-    ) -> engine_gpu::kernels_slang::linear::gemm::Tactic {
+    ) -> backend_gpu::kernels_slang::linear::gemm::Tactic {
         gemm_tactic(self.gemm_coopmat(rows))
     }
 
     /// The tactic of each path the profile takes over those rows.
     fn gemm_tactics(
         &self,
-        _tier: engine_gpu::kernels_slang::Tier,
+        _tier: backend_gpu::kernels_slang::Tier,
         capacity: u32,
-    ) -> Vec<engine_gpu::kernels_slang::linear::gemm::Tactic> {
+    ) -> Vec<backend_gpu::kernels_slang::linear::gemm::Tactic> {
         let mut tactics = Vec::new();
         for path in self.gemm_paths(capacity) {
             let tactic = gemm_tactic(path == GemmPath::Coopmat);
@@ -430,14 +430,14 @@ impl engine_gpu::backend::Tactics for Tuning {
         &self,
         pairs: u32,
         experts: u32,
-    ) -> engine_gpu::kernels_slang::linear::moe::select::Batch {
-        engine_gpu::kernels_slang::linear::moe::select::Batch {
+    ) -> backend_gpu::kernels_slang::linear::moe::select::Batch {
+        backend_gpu::kernels_slang::linear::moe::select::Batch {
             tile: self.moe_tile_rows(pairs, experts),
             padded: self.moe_sorted_rows(pairs, experts),
             tier: if self.moe_coopmat() {
-                engine_gpu::kernels_slang::Tier::Coopmat
+                backend_gpu::kernels_slang::Tier::Coopmat
             } else {
-                engine_gpu::kernels_slang::Tier::Baseline
+                backend_gpu::kernels_slang::Tier::Baseline
             },
             sort_lanes: self.sort_lanes(),
         }
@@ -445,13 +445,13 @@ impl engine_gpu::backend::Tactics for Tuning {
 
     fn routed_tier(
         &self,
-        _tier: engine_gpu::kernels_slang::Tier,
-    ) -> engine_gpu::kernels_slang::Tier {
-        engine_gpu::kernels_slang::Tier::Baseline
+        _tier: backend_gpu::kernels_slang::Tier,
+    ) -> backend_gpu::kernels_slang::Tier {
+        backend_gpu::kernels_slang::Tier::Baseline
     }
 
-    fn lora_tier(&self) -> engine_gpu::kernels_slang::Tier {
-        engine_gpu::kernels_slang::Tier::Subgroup
+    fn lora_tier(&self) -> backend_gpu::kernels_slang::Tier {
+        backend_gpu::kernels_slang::Tier::Subgroup
     }
 
     /// Prefill tiles 16 rows of 16 lanes folding by shuffles where every
@@ -460,13 +460,13 @@ impl engine_gpu::backend::Tactics for Tuning {
     /// memory.
     fn sdpa(
         &self,
-        _tier: engine_gpu::kernels_slang::Tier,
+        _tier: backend_gpu::kernels_slang::Tier,
         head_dim: u32,
-    ) -> engine_gpu::kernels_slang::attn::sdpa::Tactic {
+    ) -> backend_gpu::kernels_slang::attn::sdpa::Tactic {
         let limits = self.limits;
         let shuffles = limits.lanes >= 16 && limits.invocations >= 256;
-        engine_gpu::kernels_slang::attn::sdpa::Tactic {
-            tier: engine_gpu::kernels_slang::Tier::Subgroup,
+        backend_gpu::kernels_slang::attn::sdpa::Tactic {
+            tier: backend_gpu::kernels_slang::Tier::Subgroup,
             narrow: limits.lanes < 32,
             decode_threads: self.sdpa_decode_threads(head_dim),
             tile_rows: if shuffles { 16 } else { self.sdpa_tile_rows() },
@@ -480,9 +480,9 @@ impl engine_gpu::backend::Tactics for Tuning {
     /// The recurrences fold their norms through subgroups, which every
     /// Vulkan device this engine runs on has, any width; a register-state
     /// recurrence runs at every row count.
-    fn recurrent(&self) -> engine_gpu::kernels_slang::ssm::gdn_recurrent::Tactic {
-        engine_gpu::kernels_slang::ssm::gdn_recurrent::Tactic {
-            tier: engine_gpu::kernels_slang::Tier::Subgroup,
+    fn recurrent(&self) -> backend_gpu::kernels_slang::ssm::gdn_recurrent::Tactic {
+        backend_gpu::kernels_slang::ssm::gdn_recurrent::Tactic {
+            tier: backend_gpu::kernels_slang::Tier::Subgroup,
             register_min_rows: 0,
         }
     }
@@ -521,8 +521,8 @@ mod tests {
     /// cooperative-matrix pipeline.
     #[test]
     fn a_row_crossover_inside_the_load_names_both_paths_pipelines() {
-        use engine_gpu::backend::Tactics as _;
-        use engine_gpu::kernels_slang::linear::gemm;
+        use backend_gpu::backend::Tactics as _;
+        use backend_gpu::kernels_slang::linear::gemm;
 
         let mut r = Registry::new("vulkan-test", FACTS, AXES);
         register(&mut r);
@@ -534,10 +534,10 @@ mod tests {
         }]);
         assert!(report.rejected.is_empty(), "{:?}", report.rejected);
         let t = Tuning::new(profile, Limits::ASSUMED);
-        let tier = engine_gpu::kernels_slang::Tier::Coopmat;
+        let tier = backend_gpu::kernels_slang::Tier::Coopmat;
         let kernels = |tactic| {
             gemm::kernels(
-                engine_gpu::kernels_slang::Target::Spirv,
+                backend_gpu::kernels_slang::Target::Spirv,
                 tactic,
                 "linear.matmul",
                 1024,
@@ -550,7 +550,7 @@ mod tests {
         };
         let coopmat = (
             "linear_gemm_tiled_bm_64_bf16",
-            engine_gpu::kernels_slang::Tier::Coopmat,
+            backend_gpu::kernels_slang::Tier::Coopmat,
         );
         for capacity in [95, 96, 256] {
             let named: Vec<_> = t

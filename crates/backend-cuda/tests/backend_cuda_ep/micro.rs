@@ -29,7 +29,7 @@ pub fn ranks() -> u32 {
 /// Each rank's device: rank `r` on device `r % count`, so two ranks run on
 /// two peers and a larger group shares each device among its ranks.
 pub fn ordinals(ranks: u32) -> Vec<i32> {
-    let count = engine_cuda::device::ctx::count().max(1) as u32;
+    let count = backend_cuda::device::ctx::count().max(1) as u32;
     (0..ranks).map(|rank| (rank % count) as i32).collect()
 }
 
@@ -62,7 +62,7 @@ fn charged() -> u64 {
             poem_compiler::catalog::trace_of(MICRO, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
         let (_dir, path) = checkpoint(&whole, "charge");
         let mut probe =
-            engine_cuda::open(boot(ordinals(1)[0]), contract_for).expect("the engine opens");
+            backend_cuda::open(boot(ordinals(1)[0]), contract_for).expect("the engine opens");
         let tiny = engine::Allowance {
             budget: Some(1 << 20),
         };
@@ -221,9 +221,9 @@ fn request_under(trace: &Trace, checkpoint: &Path, device: engine::Allowance) ->
 /// The diagnostics every boot of the process states, as a worker's boots
 /// would: `PIE_EP_DIAG`'s words (the sync guard: `sync-guard`,
 /// `sync-guard=panic`), none by default.
-pub fn diagnostics() -> engine_cuda::Diagnostics {
+pub fn diagnostics() -> backend_cuda::Diagnostics {
     std::env::var("PIE_EP_DIAG").map_or_else(
-        |_| engine_cuda::Diagnostics::default(),
+        |_| backend_cuda::Diagnostics::default(),
         |words| {
             words
                 .parse()
@@ -236,7 +236,7 @@ pub fn diagnostics() -> engine_cuda::Diagnostics {
 /// the same on any card, one without a profile too, and times nothing. The
 /// answers are checked, not the speed: round figures of an L40S's order.
 pub fn chip() -> profile::Profile {
-    engine_cuda::chip::profile(
+    backend_cuda::chip::profile(
         "[rates]\n\
          launch_ns = 904\n\
          gemm_tflops_by_rows = [[1024, [[256, 50.0], [8192, 200.0]]], \
@@ -251,10 +251,10 @@ pub fn chip() -> profile::Profile {
 }
 
 /// A rank's boot on `ordinal`, or a one-rank engine's.
-pub fn boot(ordinal: i32) -> engine_cuda::DeviceBoot {
-    let mut boot = engine_cuda::DeviceBoot {
+pub fn boot(ordinal: i32) -> backend_cuda::DeviceBoot {
+    let mut boot = backend_cuda::DeviceBoot {
         ordinal,
-        ..engine_cuda::DeviceBoot::default()
+        ..backend_cuda::DeviceBoot::default()
     };
     boot.knobs.diagnostics = diagnostics();
     boot.knobs.work_queues = Some(work_queues());
@@ -272,7 +272,7 @@ pub fn work_queues() -> u32 {
     std::env::var(var)
         .ok()
         .and_then(|word| word.trim().parse().ok())
-        .unwrap_or(engine_cuda::ep::DEFAULT_WORK_QUEUES)
+        .unwrap_or(backend_cuda::ep::DEFAULT_WORK_QUEUES)
 }
 
 /// `whole`'s checkpoint, every expert, in a directory of its own.

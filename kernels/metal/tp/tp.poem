@@ -1,5 +1,5 @@
 # Metal Tensor-Parallel Collective Kernel Manifest (`kernels/metal/tp/tp.poem`).
-# Registers `tp/exchange.metal` entrypoints through PoemConfigure so `engine-metal`
+# Registers `tp/exchange.metal` entrypoints through PoemConfigure so `backend-metal`
 # resolves them from the compiled Metal catalog (and hashes `exchange.metal` into
 # Metal's kernel consensus digest) rather than hardcoding raw `.metal` paths.
 

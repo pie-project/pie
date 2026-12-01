@@ -1,10 +1,10 @@
 #![cfg(target_vendor = "apple")]
 
 use crate::common::{bf16, noise};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::linear::qmm;
-use engine_metal::kernels_metal::{Bank, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::linear::qmm;
+use backend_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 #[test]
@@ -13,7 +13,7 @@ fn every_register_row_answers_an_affine_reference() {
     let Ok(device) = Context::bind() else {
         return;
     };
-    let tuning = engine_metal::chip::tuning("[kernel]\nqmm = [\"register\", \"qmv\"]", false);
+    let tuning = backend_metal::chip::tuning("[kernel]\nqmm = [\"register\", \"qmv\"]", false);
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let cases = [
@@ -200,7 +200,7 @@ fn a_table_one_matmul_laid_feeds_the_next() {
     let Ok(device) = Context::bind() else {
         return;
     };
-    let tuning = engine_metal::chip::tuning("[kernel]\nqmm = [\"register\", \"qmv\"]", false);
+    let tuning = backend_metal::chip::tuning("[kernel]\nqmm = [\"register\", \"qmv\"]", false);
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let upload = |bytes: &[u8]| {
@@ -298,7 +298,7 @@ fn a_norm_lays_the_table_its_projections_read() {
     let Ok(device) = Context::bind() else {
         return;
     };
-    let tuning = engine_metal::chip::tuning("[kernel]\nqmm = [\"register\", \"qmv\"]", false);
+    let tuning = backend_metal::chip::tuning("[kernel]\nqmm = [\"register\", \"qmv\"]", false);
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let upload = |bytes: &[u8]| {
@@ -334,7 +334,7 @@ fn a_norm_lays_the_table_its_projections_read() {
                 (tensor(&x_b), tensor(&plain_out_b), tensor(&laid_out_b));
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
-            engine_metal::kernels_metal::elemwise::norm::residual_add_rmsnorm(
+            backend_metal::kernels_metal::elemwise::norm::residual_add_rmsnorm(
                 &sink,
                 x_t,
                 tensor(&plain_res_b),
@@ -344,7 +344,7 @@ fn a_norm_lays_the_table_its_projections_read() {
                 plain_out,
             )
             .expect("norm");
-            engine_metal::kernels_metal::elemwise::norm::residual_add_rmsnorm_table(
+            backend_metal::kernels_metal::elemwise::norm::residual_add_rmsnorm_table(
                 &sink,
                 x_t,
                 tensor(&laid_res_b),
@@ -433,7 +433,7 @@ fn a_swiglu_lays_the_table_its_down_reads() {
     let Ok(device) = Context::bind() else {
         return;
     };
-    let tuning = engine_metal::chip::tuning("[kernel]\nqmm = [\"register\", \"qmv\"]", false);
+    let tuning = backend_metal::chip::tuning("[kernel]\nqmm = [\"register\", \"qmv\"]", false);
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let upload = |bytes: &[u8]| {
@@ -469,9 +469,9 @@ fn a_swiglu_lays_the_table_its_down_reads() {
             let yh = bind(&upload(&vec![0x5a; (m * n * 2) as usize]));
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
-            engine_metal::kernels_metal::linear::mlp::swiglu(&sink, packed_t, k, plain)
+            backend_metal::kernels_metal::linear::mlp::swiglu(&sink, packed_t, k, plain)
                 .expect("swiglu");
-            engine_metal::kernels_metal::linear::mlp::swiglu_table(
+            backend_metal::kernels_metal::linear::mlp::swiglu_table(
                 &sink,
                 packed_t,
                 k,
@@ -535,7 +535,7 @@ fn own_table(
     n: u32,
 ) -> Vec<u8> {
     let (m, k) = (act.rows, act.width);
-    let tuning = engine_metal::chip::tuning("[kernel]\nqmm = [\"register\", \"qmv\"]", false);
+    let tuning = backend_metal::chip::tuning("[kernel]\nqmm = [\"register\", \"qmv\"]", false);
     let (bank, _planes) = bank_of(device, handles, k, n, 0x5);
     let upload = |bytes: &[u8]| {
         let mut buffer = Buffer::zeroed(device, bytes.len() as u64).expect("a plane");
@@ -637,9 +637,9 @@ fn a_gate_lays_the_table_its_out_projection_reads() {
             let th = bind(&upload(&vec![0xa5; (table_rows * k * 2) as usize]));
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
-            engine_metal::kernels_metal::elemwise::gate::sigmoid_mul(&sink, gate, plain)
+            backend_metal::kernels_metal::elemwise::gate::sigmoid_mul(&sink, gate, plain)
                 .expect("gate");
-            engine_metal::kernels_metal::elemwise::gate::sigmoid_mul_table(
+            backend_metal::kernels_metal::elemwise::gate::sigmoid_mul_table(
                 &sink,
                 gate,
                 laid,
@@ -698,14 +698,14 @@ fn a_plain_norm_lays_the_table_its_projections_read() {
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
             if plus_one {
-                engine_metal::kernels_metal::elemwise::norm::rmsnorm_plus_one(
+                backend_metal::kernels_metal::elemwise::norm::rmsnorm_plus_one(
                     &sink, x_t, w_t, 1e-6, plain,
                 )
             } else {
-                engine_metal::kernels_metal::elemwise::norm::rmsnorm(&sink, x_t, w_t, 1e-6, plain)
+                backend_metal::kernels_metal::elemwise::norm::rmsnorm(&sink, x_t, w_t, 1e-6, plain)
             }
             .expect("norm");
-            engine_metal::kernels_metal::elemwise::norm::rmsnorm_table(
+            backend_metal::kernels_metal::elemwise::norm::rmsnorm_table(
                 &sink,
                 x_t,
                 w_t,

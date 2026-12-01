@@ -41,7 +41,10 @@ impl<B: GpuApi> Run<'_, B> {
         outs: Vec<Option<poem_ir::ValueId>>,
         attrs: Vec<poem_ir::BoundAttr>,
     ) -> Result<bool, crate::kernels_slang::Error> {
-        let is_vulkan = matches!(self.ctx.target(), crate::kernels_slang::encode::Target::Spirv);
+        let is_vulkan = matches!(
+            self.ctx.target(),
+            crate::kernels_slang::encode::Target::Spirv
+        );
         let packs = crate::plugins::builtin_packs(is_vulkan);
         if !packs.has_primitive(op) {
             return Ok(false);
@@ -53,12 +56,12 @@ impl<B: GpuApi> Run<'_, B> {
             outs: outs.into(),
             attrs: attrs.into(),
         };
-        packs
-            .try_dispatch_primitive(self, &call, 0)
-            .map_err(|e| crate::kernels_slang::Error::Backend {
+        packs.try_dispatch_primitive(self, &call, 0).map_err(|e| {
+            crate::kernels_slang::Error::Backend {
                 op,
                 detail: format!("{e}"),
-            })
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1,6 +1,6 @@
 #![cfg(feature = "device")]
 
-use engine_cuda::store::{Pools, kv};
+use backend_cuda::store::{Pools, kv};
 use poem::{Dtype, Platform};
 use poem_exec::store::kv::Paging;
 
@@ -15,7 +15,7 @@ const SLOTS: u32 = 2;
 // fill copy at.
 #[test]
 fn a_ring_page_id_reaches_its_address() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -30,13 +30,13 @@ fn a_ring_page_id_reaches_its_address() {
     let paging = Paging::of(PAGE, CONTEXT, SLOTS, u64::from(SLOTS * CONTEXT / PAGE))
         .expect("a pool of two full sequences")
         .windowed(
-            engine_cuda::store::window_of(&trace).expect("the trace's window"),
+            backend_cuda::store::window_of(&trace).expect("the trace's window"),
             256,
         );
-    let (free, total) = engine_cuda::store::device_memory().expect("the card reports its memory");
+    let (free, total) = backend_cuda::store::device_memory().expect("the card reports its memory");
     let mut pools = Pools::reserve(
         0,
-        engine_cuda::device::elastic::ceiling_of(
+        backend_cuda::device::elastic::ceiling_of(
             total,
             total - free,
             engine::Allowance {

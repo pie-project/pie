@@ -1,9 +1,9 @@
 //! The layout family against host references.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::handle::Bank;
+use backend_xla::lower::stablehlo::{gather, sampling};
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::handle::Bank;
-use engine_xla::lower::stablehlo::{gather, sampling};
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
@@ -60,21 +60,21 @@ fn embeds_and_select_answer_the_host() {
     let vy = b.zeros(Dtype::Bf16, n, width);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let ids_v = l.read(i)?;
                 let table_v = l.read(t)?;
                 let o_y = y;
                 let v = gather::embed(l.f(), ids_v, table_v, vocab, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let ids_v = l.read(ci)?;
                 let table_v = l.read(t)?;
                 let o_y = cy;
                 let v = gather::embed_concat(l.f(), ids_v, table_v, vocab, 1, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let table_v = l.read(t)?;
                 let ids_v = l.read(wi)?;
                 let weights_v = l.read(ww)?;
@@ -83,13 +83,13 @@ fn embeds_and_select_answer_the_host() {
                     gather::embed_weighted(l.f(), ids_v, weights_v, table_v, vocab, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let table_v = l.read(rt)?;
                 let o_y = sy;
                 let v = gather::slice(l.f(), table_v, 8, 8, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let ids_v = l.read(i)?;
                 let table_v = l.read(shard)?;
                 let o_y = vy;
@@ -208,14 +208,14 @@ fn affine_embeds_decode_their_rows() {
     let cy = b.zeros(Dtype::Bf16, 2, 2 * width);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let ids_v = l.read(i)?;
                 let table_v = l.bank(b4)?;
                 let o_y = y;
                 let v = gather::embed_gather_mb_4bit(l.f(), ids_v, table_v, vocab, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let ids_v = l.read(ci)?;
                 let table_v = l.bank(b2)?;
                 let o_y = cy;
@@ -244,7 +244,7 @@ fn affine_embeds_decode_their_rows() {
 }
 
 /// A table landed folded (`[V/f, f·row]` bytes, scales and biases each by
-/// their own `f`, as engine-xla lands a gather-only table) reads the rows
+/// their own `f`, as backend-xla lands a gather-only table) reads the rows
 /// it unfolds to.
 #[test]
 fn a_folded_affine_table_reads_its_rows() {
@@ -273,7 +273,7 @@ fn a_folded_affine_table_reads_its_rows() {
     let y = b.zeros(Dtype::Bf16, ids.len() as u32, width);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let ids_v = l.read(i)?;
                 let table_v = l.bank(bank)?;
                 let o_y = y;
@@ -326,7 +326,7 @@ fn splits_cut_where_they_state() {
     let r = b.zeros(Dtype::F32, rows, 6);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let packed_v = l.read(p)?;
                 let o_q = q;
                 let o_k = k;
@@ -345,7 +345,7 @@ fn splits_cut_where_they_state() {
                 l.land(o_v, v2)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let packed_v = l.read(g_in)?;
                 let o_q = gq;
                 let o_gate = gg;
@@ -355,7 +355,7 @@ fn splits_cut_where_they_state() {
                 l.land(o_gate, v1)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |lw| {
+            backend_xla::lower::lower(ctx, |lw| {
                 let x_v = lw.read(x)?;
                 let o_left = l;
                 let o_right = r;
@@ -406,14 +406,14 @@ fn row_moves_gather_scatter_and_permute() {
     let un = b.bf16(7, width as u32, &wide);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let index_v = l.read(gi)?;
                 let wide_v = l.read(w)?;
                 let o_tight = g;
                 let v = gather::gather_rows(l.f(), wide_v, index_v, o_tight.landing())?;
                 l.land(o_tight, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let index_v = l.read(si)?;
                 let tight_v = l.read(t)?;
                 let wide_v = l.read(s)?;
@@ -421,7 +421,7 @@ fn row_moves_gather_scatter_and_permute() {
                 let v = gather::scatter_rows(l.f(), tight_v, index_v, wide_v)?;
                 l.land(o_wide, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let routes_v = l.read(li)?;
                 let src_v = l.read(t)?;
                 let y_v = l.read(live)?;
@@ -429,14 +429,14 @@ fn row_moves_gather_scatter_and_permute() {
                 let v = gather::scatter_live_rows(l.f(), src_v, routes_v, y_v)?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let perm_v = l.read(pi)?;
                 let x_v = l.read(w)?;
                 let o_y = pk;
                 let v = gather::pack_rows(l.f(), x_v, perm_v, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let perm_v = l.read(pi)?;
                 let x_v = l.read(t)?;
                 let y_v = l.read(un)?;
@@ -483,13 +483,13 @@ fn folds_pool_and_merge_blocks_of_rows() {
     let merge = b.zeros(Dtype::Bf16, 2, 4 * width as u32);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xs)?;
                 let o_y = pool;
                 let v = gather::pool_rows(l.f(), x_v, side, o_y.landing())?;
                 l.land_head(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xs)?;
                 let o_y = merge;
                 let v = gather::merge_rows(l.f(), x_v, side, o_y.landing())?;
@@ -613,7 +613,7 @@ fn pixels_and_grid_taps_answer_the_host() {
     let aw = b.zeros(Dtype::F32, n, 2);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let o_y = chw;
                 if let Some(v) =
@@ -623,7 +623,7 @@ fn pixels_and_grid_taps_answer_the_host() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let o_y = hwc;
                 if let Some(v) =
@@ -633,7 +633,7 @@ fn pixels_and_grid_taps_answer_the_host() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let positions_v = l.read(pos)?;
                 let segments_v = l.read(seg)?;
                 let bilinear = Some(gather::Bilinear {
@@ -657,7 +657,7 @@ fn pixels_and_grid_taps_answer_the_host() {
                 }
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let positions_v = l.read(pos)?;
                 let bilinear = None;
                 let o_ids = ai;
@@ -732,19 +732,19 @@ fn argmax_and_topk_rank_rows_lowest_index_first() {
     let bi = b.zeros(Dtype::I32, 4, k);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xs)?;
                 let o_y = y;
                 let v = sampling::argmax(l.f(), x_v, 0, o_y.landing())?;
                 l.land_column(o_y, 0, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xb)?;
                 let o_y = y;
                 let v = sampling::argmax(l.f(), x_v, 1, o_y.landing())?;
                 l.land_column(o_y, 1, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xs)?;
                 let o_values = tv;
                 let o_indices = ti;
@@ -754,7 +754,7 @@ fn argmax_and_topk_rank_rows_lowest_index_first() {
                 l.land(o_indices, v1)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xb)?;
                 let o_values = bv;
                 let o_indices = bi;

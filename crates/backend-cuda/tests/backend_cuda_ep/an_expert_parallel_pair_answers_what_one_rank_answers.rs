@@ -15,9 +15,9 @@
 //! on): the routes are checked first, exactly where they are made, so a
 //! wrong route is told apart from a kernel that rounds another way.
 
+use backend_cuda::ep::{EpRank, Wire, wire};
+use backend_cuda::{Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine_cuda::ep::{EpRank, Wire, wire};
-use engine_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{Collective, Def, Linear, Operation, Trace};
@@ -41,13 +41,13 @@ unsafe impl Send for Loaded {}
 impl Loaded {
     /// One lane's logits, fired at the group's `bucket` on its own thread.
     fn fire_at(&mut self, bucket: u32, lane: Lane<'_>) -> Vec<Vec<f32>> {
-        engine_cuda::device::ctx::bind_thread(self.ordinal).unwrap();
+        backend_cuda::device::ctx::bind_thread(self.ordinal).unwrap();
         self.shell.at_bucket(bucket);
         self.shell.fire(&[lane]).unwrap()
     }
 
     fn idle(&mut self, bucket: u32) {
-        engine_cuda::device::ctx::bind_thread(self.ordinal).unwrap();
+        backend_cuda::device::ctx::bind_thread(self.ordinal).unwrap();
         self.shell.fire_idle(bucket).unwrap();
     }
 }
@@ -63,11 +63,11 @@ unsafe impl<T> Send for Carried<T> {}
 fn stage(
     trace: &Trace,
     whole: &Trace,
-    expert: engine_cuda::World,
+    expert: backend_cuda::World,
     ordinal: i32,
     tag: &str,
     graphs: bool,
-) -> (engine_cuda::serve::Staged, Scratch) {
+) -> (backend_cuda::serve::Staged, Scratch) {
     let dir = std::env::temp_dir().join(format!("pie-ep-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("the scratch directory");
@@ -80,8 +80,8 @@ fn stage(
     drop(source);
     // Read before the bind: the charge's probe binds a device of its own.
     let allowance = crate::micro::allowance();
-    engine_cuda::device::ctx::bind_thread(ordinal).unwrap();
-    let staged = Shell::stage(engine_cuda::Boot {
+    backend_cuda::device::ctx::bind_thread(ordinal).unwrap();
+    let staged = Shell::stage(backend_cuda::Boot {
         trace: trace.clone(),
         contract: &contract,
         checkpoint: &container,
@@ -91,20 +91,20 @@ fn stage(
         page_size: PAGE,
         context: CEILING,
         slots: 2,
-        kv_budget: Some(engine_cuda::store::KvSize::Bytes(KV)),
+        kv_budget: Some(backend_cuda::store::KvSize::Bytes(KV)),
         allowance,
         context_declared: false,
         ordinal,
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             chip: Some(crate::micro::chip()),
-            pin: (!graphs).then_some((engine_cuda::Graphs::Off, None)),
+            pin: (!graphs).then_some((backend_cuda::Graphs::Off, None)),
             diagnostics: crate::micro::diagnostics(),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: None,
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_cuda::experts::Plan::default(),
-        world: engine_cuda::World::default(),
+        residency: backend_cuda::experts::Plan::default(),
+        world: backend_cuda::World::default(),
         expert,
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
@@ -114,7 +114,7 @@ fn stage(
 }
 
 fn load(trace: &Trace, ordinal: i32, tag: &str, graphs: bool) -> Loaded {
-    let world = engine_cuda::World::default();
+    let world = backend_cuda::World::default();
     let (staged, dir) = stage(trace, trace, world, ordinal, tag, graphs);
     Loaded {
         shell: staged.finish().expect("the micro arms"),
@@ -124,9 +124,9 @@ fn load(trace: &Trace, ordinal: i32, tag: &str, graphs: bool) -> Loaded {
 }
 
 /// A staged rank armed on the thread that will have driven it.
-fn arm(staged: Carried<(engine_cuda::serve::Staged, Scratch)>, ordinal: i32) -> Carried<Loaded> {
+fn arm(staged: Carried<(backend_cuda::serve::Staged, Scratch)>, ordinal: i32) -> Carried<Loaded> {
     let Carried((staged, dir)) = staged;
-    engine_cuda::device::ctx::bind_thread(ordinal).unwrap();
+    backend_cuda::device::ctx::bind_thread(ordinal).unwrap();
     Carried(Loaded {
         shell: staged.finish().expect("the rank arms"),
         ordinal,
@@ -145,7 +145,7 @@ fn group(
     let size = ordinals.len() as u32;
     let mut staged: Vec<_> = (0..size)
         .map(|rank| {
-            let expert = engine_cuda::World { rank, size };
+            let expert = backend_cuda::World { rank, size };
             let ordinal = ordinals[rank as usize];
             let tag = format!("rank{rank}-{graphs}");
             stage(lowered, whole, expert, ordinal, &tag, graphs)
@@ -159,7 +159,7 @@ fn group(
     let wires = wire(ordinals, shape.widest, crate::micro::work_queues())
         .expect("every rank reaches every other");
     for (r, (staged, _)) in staged.iter_mut().enumerate() {
-        engine_cuda::device::ctx::bind_thread(ordinals[r]).unwrap();
+        backend_cuda::device::ctx::bind_thread(ordinals[r]).unwrap();
         let ep = EpRank::new(wires.clone(), r as u32, &shape.layers).expect("the placement");
         staged.shell.join_ep(ep).expect("the seats");
     }
@@ -187,7 +187,7 @@ fn lane(word: impl Fn(usize) -> u64, slot: u32, tokens: &[u32]) -> Lane<'_> {
 #[test]
 fn an_expert_parallel_pair_answers_what_one_rank_answers() {
     let _alone = crate::alone();
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -219,7 +219,7 @@ fn check(graphs: bool) {
     let widest = prompts.iter().map(Vec::len).max().unwrap_or(0) as u32;
     let mut want = Vec::new();
     let mut bucket = 0;
-    for &ordinal in ordinals.iter().take(engine_cuda::device::ctx::count()) {
+    for &ordinal in ordinals.iter().take(backend_cuda::device::ctx::count()) {
         let tag = format!("one-{graphs}-{ordinal}");
         let mut one = load(&whole, ordinal, &tag, graphs);
         bucket = (one.shell)
@@ -235,7 +235,7 @@ fn check(graphs: bool) {
 
     let (mut ranks, wires) = group(&lowered, &whole, &ordinals, graphs);
     for loaded in &mut ranks {
-        engine_cuda::device::ctx::bind_thread(loaded.ordinal).unwrap();
+        backend_cuda::device::ctx::bind_thread(loaded.ordinal).unwrap();
         loaded.shell.open(0).unwrap();
         loaded.shell.open(1).unwrap();
     }
@@ -290,7 +290,7 @@ fn round(x: f32) -> f32 {
 }
 
 fn down<T: Copy + Default>(at: u64, count: usize) -> Vec<T> {
-    use engine_cuda::device::rt;
+    use backend_cuda::device::rt;
     let mut out = vec![T::default(); count];
     // SAFETY: `out` holds `count` elements; `at` is a device range of at
     // least that many the wire carved; the copy is synchronous, and every
@@ -411,14 +411,14 @@ fn routes_return(
         .held;
     let routed: Vec<Vec<u16>> = (wires.iter().zip(ordinals))
         .map(|(w, &ordinal)| {
-            engine_cuda::device::ctx::bind_thread(ordinal).unwrap();
+            backend_cuda::device::ctx::bind_thread(ordinal).unwrap();
             let r = w.routed(bucket, top_k, width as u32, Dtype::Bf16);
             down(r.ptr, step * k * width)
         })
         .collect();
     let mut returned: Vec<usize> = vec![0; world];
     for (d, (w, &ordinal)) in wires.iter().zip(ordinals).enumerate() {
-        engine_cuda::device::ctx::bind_thread(ordinal).unwrap();
+        backend_cuda::device::ctx::bind_thread(ordinal).unwrap();
         let landing = w.landing(bucket, top_k, width as u32, Dtype::Bf16, false);
         let cap = world * step;
         let rows: Vec<u16> = down(landing.rows.ptr, cap * width);

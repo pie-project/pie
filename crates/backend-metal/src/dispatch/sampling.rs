@@ -29,12 +29,12 @@ impl Run<'_> {
             outs: outs.into(),
             attrs: attrs.into(),
         };
-        packs
-            .try_dispatch_primitive(self, &call, 0)
-            .map_err(|e| crate::kernels_metal::Error::Backend {
+        packs.try_dispatch_primitive(self, &call, 0).map_err(|e| {
+            crate::kernels_metal::Error::Backend {
                 op,
                 detail: format!("{e}"),
-            })
+            }
+        })
     }
 
     fn sampling(&mut self, op: &Sampling) -> Result<(), crate::kernels_metal::Error> {

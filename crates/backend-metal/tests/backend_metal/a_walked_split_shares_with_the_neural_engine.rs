@@ -5,8 +5,8 @@
 //! load's split fires land, to the bit, what a load never walked lands.
 #![cfg(target_vendor = "apple")]
 
-use engine_metal::chip::{AneMlp, AneProjections};
-use engine_metal::{Lane, Seated, Shell};
+use backend_metal::chip::{AneMlp, AneProjections};
+use backend_metal::{Lane, Seated, Shell};
 use poem_compiler::Budget;
 
 use super::a_scattered_pool_serves_the_same_logits::{
@@ -133,7 +133,8 @@ fn a_split_load(model: &str, mlp: bool, rows: &[u32]) {
 #[test]
 fn a_walked_split_shares_with_the_neural_engine() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() || engine_metal::kernels_metal::ane::available().is_err() {
+    if !backend_metal::device::present() || backend_metal::kernels_metal::ane::available().is_err()
+    {
         eprintln!("skipping: no Metal device or Neural Engine");
         return;
     }

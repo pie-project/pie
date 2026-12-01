@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
+use backend_cuda::{Boot, Graphs, Lane, Recording, Seated, Shell};
 use engine::fire::Readout;
-use engine_cuda::{Boot, Graphs, Lane, Recording, Seated, Shell};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops};
 use poem_compiler::Budget;
 
@@ -58,9 +58,9 @@ impl ForwardHybrid for Micro {
 fn shell(trace: poem::Trace, path: &Path) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             pin: Some((Graphs::Off, Some(Recording::Shaped))),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(trace, &contract, path, Budget::new(LANES, 64), 256, LANES)
     })
@@ -98,7 +98,7 @@ fn fire(
 /// what it answers in a load that never ran the three lanes.
 #[test]
 fn a_padded_row_writes_nothing() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

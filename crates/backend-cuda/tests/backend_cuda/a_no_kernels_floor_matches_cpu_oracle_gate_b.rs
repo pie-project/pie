@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::common::fnv;
-use engine_cuda::{Lane, Shell};
+use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{Binding, ParamSource, Trace};
@@ -112,12 +112,12 @@ fn verify_model_gate_b(model_name: &str, prompt: &[u32], next_tok: u32, min_e2e_
     drop(source);
 
     // 1. Run `--no-kernels` Reference Floor on L40S GPU (0 `Binding::Pack` covers).
-    let knobs = engine_cuda::Knobs {
+    let knobs = backend_cuda::Knobs {
         profiles: Some(dir.clone()),
         no_kernels: true,
         ..Default::default()
     };
-    let mut shell = Shell::load(engine_cuda::Boot {
+    let mut shell = Shell::load(backend_cuda::Boot {
         knobs,
         ..crate::common::boot(
             base_trace.clone(),
@@ -219,12 +219,12 @@ fn verify_model_gate_b(model_name: &str, prompt: &[u32], next_tok: u32, min_e2e_
     }
 
     // 3. Full accelerated CUDA path vs `--no-kernels` Reference Floor (Gate A).
-    let accel_knobs = engine_cuda::Knobs {
+    let accel_knobs = backend_cuda::Knobs {
         profiles: Some(dir.clone()),
         no_kernels: false,
         ..Default::default()
     };
-    let mut accel_shell = Shell::load(engine_cuda::Boot {
+    let mut accel_shell = Shell::load(backend_cuda::Boot {
         knobs: accel_knobs,
         ..crate::common::boot(
             base_trace,
@@ -271,7 +271,7 @@ fn verify_model_gate_b(model_name: &str, prompt: &[u32], next_tok: u32, min_e2e_
 
 #[test]
 fn a_no_kernels_floor_matches_cpu_oracle_gate_b() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }

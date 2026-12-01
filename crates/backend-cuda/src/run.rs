@@ -2271,11 +2271,8 @@ impl<'c> Run<'c> {
                     GeomKind::GroupIndptr { select } | GeomKind::LaneIndptr { select } => {
                         self.fire.packings.iter().any(|(have, _)| *have == *select)
                     }
-                    _ => self
-                        .fire
-                        .geometry
-                        .get(self.table_of(*kind))
-                        .is_some_and(|seat| match kind {
+                    _ => self.fire.geometry.get(self.table_of(*kind)).is_some_and(
+                        |seat| match kind {
                             GeomKind::Indptr => seat.indptr.is_some(),
                             GeomKind::Indices => seat.indices.is_some(),
                             GeomKind::SeqLens => seat.seq_lens.is_some(),
@@ -2288,7 +2285,8 @@ impl<'c> Run<'c> {
                             | GeomKind::GroupOfLane
                             | GeomKind::GroupIndptr { .. }
                             | GeomKind::LaneIndptr { .. } => true,
-                        }),
+                        },
+                    ),
                 },
             },
             _ => false,

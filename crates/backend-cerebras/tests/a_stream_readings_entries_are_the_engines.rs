@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use engine_cerebras::reading::{Denoise, Reading};
+use backend_cerebras::reading::{Denoise, Reading};
 use engine_cpu::Forward;
 use engine_cpu::forward::{Captured, Output, StreamStep, Values};
 use poem_ir::{Request, Trace};
@@ -67,7 +67,7 @@ fn velocity(outs: &[Output]) -> Vec<f32> {
 
 /// The program's directory, compiled with the capture's values.
 fn compile(trace: &Trace, gold: &Path, out: &Path) {
-    let o = engine_cerebras::kernels_cerebras::compile::stream::Options {
+    let o = backend_cerebras::kernels_cerebras::compile::stream::Options {
         reading: "denoise".into(),
         rows: rows() as u32,
         round16: true,
@@ -75,12 +75,12 @@ fn compile(trace: &Trace, gold: &Path, out: &Path) {
         taps: Vec::new(),
         anneal: Default::default(),
     };
-    engine_cerebras::kernels_cerebras::compile::stream::compile(trace, &o, out, Some(gold))
+    backend_cerebras::kernels_cerebras::compile::stream::compile(trace, &o, out, Some(gold))
         .expect("the program compiles");
 }
 
 fn words(path: &Path) -> Vec<u32> {
-    let (_, v) = engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(path)
+    let (_, v) = backend_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(path)
         .expect("an h2d file");
     v.iter().map(|x| x.to_bits()).collect()
 }

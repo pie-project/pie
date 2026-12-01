@@ -46,13 +46,13 @@ pub struct Tactic {
     /// The vector kernels, a workgroup carrying this many activation rows
     /// (one of [`VECTOR_ROWS`]) over one read of the weight, at whatever
     /// rows the matmul lands; 0 for the tiled kernels. A load chooses it a
-    /// rung, by the estimate (`engine_gpu::dense`).
+    /// rung, by the estimate (`backend_gpu::dense`).
     pub vector: u32,
     /// Of the tiled kernels, the wide tile (SPIR-V's register tile, where
     /// the contraction is whole 16-element steps; WGSL's 64-row tile), else
     /// the narrow one (SPIR-V's 32 x 32, WGSL's 16-row). No choice under
     /// SPIR-V's cooperative-matrix tier. A load chooses it a rung, by the
-    /// estimate over each kernel's measured rate (`engine_gpu::dense`).
+    /// estimate over each kernel's measured rate (`backend_gpu::dense`).
     pub wide: bool,
 }
 

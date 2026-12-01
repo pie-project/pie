@@ -31,12 +31,12 @@ impl Run<'_> {
             outs: outs.into(),
             attrs: attrs.into(),
         };
-        packs
-            .try_dispatch_primitive(self, &call, 0)
-            .map_err(|e| crate::kernels_metal::Error::Backend {
+        packs.try_dispatch_primitive(self, &call, 0).map_err(|e| {
+            crate::kernels_metal::Error::Backend {
                 op,
                 detail: format!("{e}"),
-            })
+            }
+        })
     }
 
     fn gather(&mut self, op: &Gather) -> Result<(), crate::kernels_metal::Error> {
@@ -236,9 +236,7 @@ impl Run<'_> {
                 }
             }
             // A segment launch of the projection it splits landed both halves.
-            Gather::SplitCols { outs, .. }
-                if outs.len() == 2 && self.landed_ahead(outs[0]) =>
-            {
+            Gather::SplitCols { outs, .. } if outs.len() == 2 && self.landed_ahead(outs[0]) => {
                 Ok(())
             }
             Gather::SplitCols { x, widths, outs } => {

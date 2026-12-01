@@ -13,10 +13,10 @@
 
 use std::cell::RefCell;
 
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::linear::qmm;
-use engine_metal::kernels_metal::{Bank, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::linear::qmm;
+use backend_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 /// The whole bank: `N` output rows over `K_FULL` columns in groups of 64.
@@ -197,7 +197,7 @@ fn a_column_cut_of_a_bank_multiplies_as_its_copy() {
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
             qmm::matmul(
                 &sink,
-                &engine_metal::chip::tuning("", false),
+                &backend_metal::chip::tuning("", false),
                 act,
                 w,
                 y,
@@ -314,7 +314,7 @@ fn the_leading_output_columns_land_in_place() {
             match columns {
                 None => qmm::matmul(
                     &sink,
-                    &engine_metal::chip::tuning("", false),
+                    &backend_metal::chip::tuning("", false),
                     act,
                     w,
                     y,
@@ -323,7 +323,7 @@ fn the_leading_output_columns_land_in_place() {
                 ),
                 Some(c) => qmm::matmul_columns(
                     &sink,
-                    &engine_metal::chip::tuning("", false),
+                    &backend_metal::chip::tuning("", false),
                     act,
                     w,
                     y,

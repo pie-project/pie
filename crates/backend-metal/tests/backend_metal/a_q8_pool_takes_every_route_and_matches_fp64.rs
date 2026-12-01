@@ -1,8 +1,8 @@
 #![cfg(target_vendor = "apple")]
 use crate::common::{bytes, f32s, mask_words, u32s, vals};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::{DecodePlan, KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::{DecodePlan, KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
 use poem_ir::Dtype;
 
 #[test]
@@ -19,7 +19,7 @@ fn a_bf16_pool_takes_every_route_and_the_split_one_matches_fp64() {
 }
 fn routes(q8: bool) {
     // Prompt rows on the MPP kernel are mpp_attention_over_a_bf16_pool_matches_fp64's.
-    let tuning = engine_metal::chip::tuning("", false);
+    let tuning = backend_metal::chip::tuning("", false);
     let dev = Context::bind().unwrap();
     let handles = Handles::new();
     let pipes = Pipelines::new();
@@ -288,7 +288,7 @@ fn routes(q8: bool) {
                     .unwrap();
                 } else if route == 1 {
                     let tuning =
-                        engine_metal::chip::tuning("[kernel]\nsdpa.prefill = \"mpp\"", false);
+                        backend_metal::chip::tuning("[kernel]\nsdpa.prefill = \"mpp\"", false);
                     attn::arbiter::masked(
                         &sink,
                         RaggedTensor {

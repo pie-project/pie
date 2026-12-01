@@ -25,10 +25,10 @@ use eta_ir::op::Op;
 use eta_ir::registry::{Axis, EngineCaps, GeometryClass, OutputDecl, Port, PortMask, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
 
+use backend_metal::serve::{Attached, Seated, StepView};
+use backend_metal::{Done, Lane, Shell};
 use engine::frame::Shell as FrameShell;
 use engine::program::ProgramRegistration;
-use engine_metal::serve::{Attached, Seated, StepView};
-use engine_metal::{Done, Lane, Shell};
 
 use super::a_scattered_pool_serves_the_same_logits::{Fixture, fixture_of, load_ahead, word};
 
@@ -261,7 +261,7 @@ fn argmaxes(fixture: &Fixture, airborne: bool) -> Vec<Vec<u8>> {
     // envelope also binds, as served instances share rings: a member on a
     // ring with another attachment fires alone, from its own address table
     // (a batch copies its members' seats when it encodes them).
-    let shape = engine_metal::program::ChannelShape {
+    let shape = backend_metal::program::ChannelShape {
         capacity: 4,
         numel: 1,
         dtype: eta_ir::Dtype::I32,
@@ -285,7 +285,7 @@ fn argmaxes(fixture: &Fixture, airborne: bool) -> Vec<Vec<u8>> {
     // Frame 1 held on the device until frame 2 is staged: its epilogue is
     // still to run when frame 2's staging binds its lane's row.
     if airborne {
-        engine_metal::device::hold_next_frame();
+        backend_metal::device::hold_next_frame();
     }
     submit(&mut shell, fixture, id, 1, true, &tx);
     if !airborne {
@@ -299,7 +299,7 @@ fn argmaxes(fixture: &Fixture, airborne: bool) -> Vec<Vec<u8>> {
             2,
             "frame 2 staged while frame 1 flies"
         );
-        engine_metal::device::release_held_frame();
+        backend_metal::device::release_held_frame();
         heard(&rx, 1);
     }
     heard(&rx, 2);
@@ -327,7 +327,7 @@ fn argmaxes(fixture: &Fixture, airborne: bool) -> Vec<Vec<u8>> {
 #[test]
 fn an_airborne_pass_samples_its_own_row() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }

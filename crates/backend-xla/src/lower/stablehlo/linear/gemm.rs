@@ -246,7 +246,7 @@ pub fn act_x_wt(
 /// The relative-position bias of each head: `y[r, h, d] = Σ_j x[r, h, j] ·
 /// w[j, d]`, `x` `[rows, heads · d_rel]`, `w` `[d_rel, extent]`, `y` f32
 /// `[rows, heads · extent]`.
-/// Reference: kernels-cuda `linear::rel_bias::rel_bias` (engine-cuda
+/// Reference: kernels-cuda `linear::rel_bias::rel_bias` (backend-cuda
 /// `Linear::RelBias`).
 pub fn rel_bias(
     f: &mut Func,

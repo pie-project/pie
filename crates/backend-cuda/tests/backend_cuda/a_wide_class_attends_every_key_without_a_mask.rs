@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
+use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::{Mask, Masking, Readout};
-use engine_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use poem::{
     Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Trace, Weight, fact, ops,
     trace_hybrid,
@@ -102,9 +102,9 @@ impl ForwardHybrid for Micro {
 fn shell(trace: Trace, path: &Path, graphs: Graphs) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             pin: Some((graphs, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(trace, &contract, path, Budget::new(1, 64), 256, 1)
     })
@@ -153,7 +153,7 @@ fn worst(a: &[f32], b: &[f32]) -> f32 {
 // A wide class's lane stating no mask attends every key, as one stating the whole extent does.
 #[test]
 fn a_wide_class_attends_every_key_without_a_mask_every_case() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

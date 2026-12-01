@@ -11,7 +11,10 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
         cover: &poem_ir::Cover,
         rows: u32,
     ) -> Result<bool, KernelError> {
-        let is_vulkan = matches!(self.ctx.target(), crate::kernels_slang::encode::Target::Spirv);
+        let is_vulkan = matches!(
+            self.ctx.target(),
+            crate::kernels_slang::encode::Target::Spirv
+        );
         let packs = crate::plugins::builtin_packs(is_vulkan);
         for cand in &cover.candidates {
             if packs.try_dispatch(self, cand, rows)? {

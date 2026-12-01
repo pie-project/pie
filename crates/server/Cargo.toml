@@ -35,32 +35,32 @@ net = [
 ]
 # `pie serve` in one process: the controller and the gateway beside this worker.
 standalone = ["net", "dep:controller", "dep:gateway", "dep:rustls"]
-cuda = ["engine-cuda", "engine-cuda/cuda", "dep:media", "media/nvenc"]
-rocm = ["engine-cuda", "engine-cuda/rocm"]
-# engine-cuda is built in, under `cuda` or `rocm`.
-engine-cuda = ["dep:engine-cuda"]
-metal = ["dep:engine-metal"]
-vulkan = ["dep:engine-vulkan", "engine-vulkan/vulkan"]
-wgpu = ["dep:engine-wgpu", "engine-wgpu/wgpu"]
-xla = ["dep:engine-xla"]
-cerebras = ["dep:engine-cerebras"]
+cuda = ["backend-cuda", "backend-cuda/cuda", "dep:media", "media/nvenc"]
+rocm = ["backend-cuda", "backend-cuda/rocm"]
+# backend-cuda is built in, under `cuda` or `rocm`.
+backend-cuda = ["dep:backend-cuda"]
+metal = ["dep:backend-metal"]
+vulkan = ["dep:backend-vulkan", "backend-vulkan/vulkan"]
+wgpu = ["dep:backend-wgpu", "backend-wgpu/wgpu"]
+xla = ["dep:backend-xla"]
+cerebras = ["dep:backend-cerebras"]
 nixl = ["dep:transport", "transport/nixl", "pool?/nixl"]
 
 profile-fire = ["runtime/profile-fire"]
-test-slot-fill = ["runtime/test-slot-fill", "engine-cuda?/test-slot-fill", "engine-metal?/test-slot-fill"]
-fault-injection = ["engine-cuda?/fault-injection"]
+test-slot-fill = ["runtime/test-slot-fill", "backend-cuda?/test-slot-fill", "backend-metal?/test-slot-fill"]
+fault-injection = ["backend-cuda?/fault-injection"]
 
 [dependencies]
 comm = { path = "../comm" }
 units = { path = "../units" }
 runtime = { path = "../runtime" }
 media = { path = "../media", optional = true }
-engine-cuda = { path = "../engine-cuda", optional = true, default-features = false }
-engine-metal = { path = "../engine-metal", optional = true }
-engine-vulkan = { path = "../engine-vulkan", optional = true }
-engine-wgpu = { path = "../engine-wgpu", optional = true }
-engine-xla = { path = "../engine-xla", optional = true }
-engine-cerebras = { path = "../engine-cerebras", optional = true }
+backend-cuda = { path = "../backend-cuda", optional = true, default-features = false }
+backend-metal = { path = "../backend-metal", optional = true }
+backend-vulkan = { path = "../backend-vulkan", optional = true }
+backend-wgpu = { path = "../backend-wgpu", optional = true }
+backend-xla = { path = "../backend-xla", optional = true }
+backend-cerebras = { path = "../backend-cerebras", optional = true }
 poem = { package = "pie-poem", path = "../poem" }
 fabric = { path = "../fabric" }
 

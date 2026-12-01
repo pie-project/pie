@@ -2,7 +2,7 @@
  * Pie ROCm/HIP Single-Pass Elementwise, Norm, Activation & Merge Kernels
  * (`kernels/rocm/elemwise/elemwise_k2.hip`).
  *
- * Standalone v6 Tier-1 HIP source runtime-JIT'd by `engine-cuda::kernels_cuda::jit::hiprtc`
+ * Standalone v6 Tier-1 HIP source runtime-JIT'd by `backend-cuda::kernels_cuda::jit::hiprtc`
  * against `include/pie_layout.h` and `prim/device.hip` (supports both CDNA wavefront-64
  * and RDNA wavefront-32). Every kernel accepts `const pie::PieWindow* win` for HIP Graph replay.
  */

@@ -321,7 +321,7 @@ pub mod rt {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     eprintln!(
-                        "engine-cuda: the driver's queue save areas are not readable ({why}); \
+                        "backend-cuda: the driver's queue save areas are not readable ({why}); \
                          the device's free figure cannot be stated"
                     );
                 });

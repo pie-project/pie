@@ -1,10 +1,10 @@
 #![cfg(target_vendor = "apple")]
 
 use crate::common::{bf16, noise};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::linear::moe::{self, RoutedScratch};
-use engine_metal::kernels_metal::{Bank, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::linear::moe::{self, RoutedScratch};
+use backend_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 #[test]
@@ -18,7 +18,7 @@ fn every_routed_row_answers_its_experts_exact_affine_reference() {
     let pipelines = Pipelines::new();
     // Every pair count sorts, so a lone pair per expert still takes the
     // 8-row tile.
-    let tuning = engine_metal::chip::tuning(
+    let tuning = backend_metal::chip::tuning(
         r#"
 [kernel]
 moe.path = "mpp"

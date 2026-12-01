@@ -11,7 +11,7 @@ fn the_sinusoid_answers_the_reference() {
         return;
     };
     let t = |buf: u32, rows: usize, width: usize, dtype: Dtype| {
-        engine_gpu::kernels_slang::Tensor::new(buf, rows as u32, width as u32, dtype)
+        backend_gpu::kernels_slang::Tensor::new(buf, rows as u32, width as u32, dtype)
     };
     let rows = 3usize;
     let tv = [0.0f32, 0.37, 0.999];
@@ -36,7 +36,7 @@ fn the_sinusoid_answers_the_reference() {
 
         let y = gpu.zeros(2 * rows * dim);
         gpu.run(|c| {
-            engine_gpu::kernels_slang::elemwise::posenc::sinusoid(
+            backend_gpu::kernels_slang::elemwise::posenc::sinusoid(
                 c,
                 tt,
                 dim as u32,

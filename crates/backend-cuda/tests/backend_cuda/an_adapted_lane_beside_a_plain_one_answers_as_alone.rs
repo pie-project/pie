@@ -6,10 +6,10 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
+use backend_cuda::adapter::{planes_of, sink_of};
+use backend_cuda::{AdapterPlane, AdapterSource, Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
 use engine::live::Tally;
-use engine_cuda::adapter::{planes_of, sink_of};
-use engine_cuda::{AdapterPlane, AdapterSource, Boot, Graphs, Lane, Seated, Shell};
 use eta_compiler::plan::compile_bound;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
@@ -85,9 +85,9 @@ impl ForwardHybrid for Micro {
 fn shell(trace: poem::Trace, path: &Path, lanes: u32) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             pin: Some((Graphs::On, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(trace, &contract, path, Budget::new(lanes, 64), 256, 8)
     })
@@ -181,7 +181,7 @@ fn worst(a: &[f32], b: &[f32]) -> (f32, f32) {
 
 #[test]
 fn an_adapted_lane_beside_a_plain_one_answers_as_alone() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

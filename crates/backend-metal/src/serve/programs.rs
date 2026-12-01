@@ -22,7 +22,7 @@ impl Shell {
         let steps_before = crate::program::compile::step_pipelines_built();
         let compiled = self.programs.prewarm(&self.device, registrations)?;
         tracing::info!(
-            "engine-metal: guest regions prewarmed for {} standard program(s): {} compiled \
+            "backend-metal: guest regions prewarmed for {} standard program(s): {} compiled \
              ({} step pipeline(s)), in {} ms",
             registrations.len(),
             compiled,

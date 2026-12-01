@@ -1,6 +1,6 @@
 //! The shell: one loaded model on one device, and the fire path.
 //!
-//! A fire is staged on the host exactly as engine-wgpu stages it (the
+//! A fire is staged on the host exactly as backend-wgpu stages it (the
 //! composition, the page geometry, the row windows), then traced — every
 //! node of the walk emits StableHLO into one function — compiled once per
 //! distinct program (the text is the key), and run with the pools donated.
@@ -597,7 +597,7 @@ impl Shell {
             .collect()
     }
 
-    /// Loads with the voxel ladder derived from the plan (engine-cuda's
+    /// Loads with the voxel ladder derived from the plan (backend-cuda's
     /// defaults); [`Shell::load_with`] names one.
     pub fn load(boot: Boot<'_>) -> Result<Shell> {
         let voxels = poem_compiler::VoxelLadder::of(&boot.trace, None, None, boot.budget.max_lanes);
@@ -830,7 +830,7 @@ impl Shell {
         });
 
         // Windowed kv rows live in their own pool, a window per sequence
-        // (engine-cuda `serve/load.rs`).
+        // (backend-cuda `serve/load.rs`).
         let window = crate::store::window_of(&boot.trace)?;
         let paging_at = |pages: u64, slots: u32| -> Result<Paging> {
             Ok(Paging::of(boot.page_size, boot.context, slots, pages)?
@@ -2219,7 +2219,7 @@ impl Shell {
     }
 
     /// Fires lanes that carry clips and answers each one's pixels and output
-    /// boxes (engine-cuda `Shell::fire_voxels`).
+    /// boxes (backend-cuda `Shell::fire_voxels`).
     pub fn fire_voxels(
         &mut self,
         lanes: &[Seated<'_>],
@@ -3174,7 +3174,7 @@ impl Shell {
             })
             .collect::<Result<Vec<_>>>()?;
         // A guest that states its own write descriptor lands its rows where
-        // it says (engine-cuda `serve/prepare.rs`, `device_writes`).
+        // it says (backend-cuda `serve/prepare.rs`, `device_writes`).
         for (lane_at, row) in composition.lanes().iter().enumerate() {
             let Some((pages, offsets)) = lanes.get(row.source as usize).and_then(|s| s.writes)
             else {
@@ -3457,7 +3457,7 @@ impl Shell {
         // `h·w - max(h, w)` behind its row after an image). Every attention
         // bound — causal end, sliding window start, relative-bias distance,
         // score capture, MLA and the DSA indexer — reads `cache_rows`, the
-        // row's index in its lane's cache, as engine-cuda counts it off
+        // row's index in its lane's cache, as backend-cuda counts it off
         // `qo_indptr` and `kv_len` (`kv_len - qo_len + i`). Bounded at a
         // stated position instead, a row stated behind its cache index stops
         // short of keys it wrote itself.

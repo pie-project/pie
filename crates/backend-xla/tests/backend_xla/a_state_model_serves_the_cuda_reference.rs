@@ -1,5 +1,5 @@
 //! A Mamba-2 and a KDA miniature served on XLA against the CUDA reference:
-//! engine-cuda's golden-logits probe (`golden_logits.rs`) seeds each
+//! backend-cuda's golden-logits probe (`golden_logits.rs`) seeds each
 //! model's checkpoint by plane name and serves it over a fixed script of
 //! prefills and greedy decodes; here the same seeded planes are served
 //! over the same script, and each step's readout row is set beside the
@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! PIE_XLA_REF=<file of `cuda <model> <step> id:logit ...` lines> \
-//!   cargo test --release -p engine-xla --test engine_xla \
+//!   cargo test --release -p backend-xla --test backend_xla \
 //!   a_state_model_serves_the_cuda_reference -- --ignored --nocapture
 //! ```
 //!

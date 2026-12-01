@@ -2,7 +2,7 @@
 //! reference: two readings merged by their log-sum-exps (one side empty in
 //! places), the sink rescale, and the logit softcap over an odd count.
 
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -63,7 +63,7 @@ fn the_attention_epilogues_answer_the_reference() {
         &[want_o, want_l],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::attn::merge::merge_lse(
+                backend_gpu::kernels_slang::attn::merge::merge_lse(
                     c,
                     b(o1),
                     f(lse1),
@@ -104,7 +104,7 @@ fn the_attention_epilogues_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::attn::merge::sink(
+                backend_gpu::kernels_slang::attn::merge::sink(
                     c,
                     b(o[0].0),
                     f(lse),
@@ -130,7 +130,7 @@ fn the_attention_epilogues_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                engine_gpu::kernels_slang::attn::merge::logit_softcap(c, xt(o[0].0), cap as f32)
+                backend_gpu::kernels_slang::attn::merge::logit_softcap(c, xt(o[0].0), cap as f32)
             })
         },
     );

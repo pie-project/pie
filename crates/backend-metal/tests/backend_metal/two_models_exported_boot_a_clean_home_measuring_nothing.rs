@@ -3,9 +3,9 @@
 //! Two models measured in one home and exported: a clean home holding only
 //! the export (as a user's file reads it; a committed profile is read by the
 //! same keys) boots each measuring nothing (`Shell::measured_at_load` empty,
-//! the load's "measured 0"), as engine-gpu's suite checks the same.
+//! the load's "measured 0"), as backend-gpu's suite checks the same.
 
-use engine_metal::Shell;
+use backend_metal::Shell;
 
 use super::a_scattered_pool_serves_the_same_logits::{Fixture, Load, fixture_of};
 
@@ -37,7 +37,7 @@ fn stored_file(dir: &std::path::Path) -> std::path::PathBuf {
 #[test]
 fn two_models_exported_boot_a_clean_home_measuring_nothing() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -67,7 +67,7 @@ fn two_models_exported_boot_a_clean_home_measuring_nothing() {
     let stored = stored_file(&measured);
     let text = std::fs::read_to_string(&stored).expect("the stored profile reads");
     let (exported, report) = profile::export_reporting(
-        engine_metal::chip::registry(),
+        backend_metal::chip::registry(),
         "the device",
         &text,
         "user.toml",

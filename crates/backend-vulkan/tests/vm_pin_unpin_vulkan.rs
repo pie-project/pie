@@ -3,7 +3,7 @@
 //!
 //! Verifies on real NVIDIA Vulkan ICD (`Shard::local` and `Shard::loopback`):
 //! 1. Logical-to-physical page translation (`[500, 501, 502, 503]`) matches direct
-//!    `engine-vulkan` logits bitwise.
+//!    `backend-vulkan` logits bitwise.
 //! 2. `UnpinPages(Droppable)` refuses `Fire` on unpinned pages and warm re-pinning
 //!    restores bitwise-identical decoding.
 //! 3. `UnpinPages(Preserve)` + `UpdateBudget` shrink emits `CapacityChanged`, and
@@ -113,9 +113,9 @@ fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String> {
         .map_err(|why| why.to_string())
 }
 
-fn open_vulkan() -> engine_gpu::api::Gpu<engine_vulkan::device::Api> {
+fn open_vulkan() -> backend_gpu::api::Gpu<backend_vulkan::device::Api> {
     let boot = b"[vulkan]\ndevice_index = 0\nvalidation = false\nmeasure = false\n";
-    engine_vulkan::open(boot, contract_for).expect("open vulkan engine")
+    backend_vulkan::open(boot, contract_for).expect("open vulkan engine")
 }
 
 fn load_request(trace: Trace, checkpoint: std::path::PathBuf) -> LoadRequest {
@@ -159,7 +159,7 @@ trait StepRunner {
     fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket;
 }
 
-impl StepRunner for engine_gpu::api::Gpu<engine_vulkan::device::Api> {
+impl StepRunner for backend_gpu::api::Gpu<backend_vulkan::device::Api> {
     fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket {
         let mut ticket = self.submit(sub).expect("submit");
         self.settle_frame(&mut ticket).expect("settle");

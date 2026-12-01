@@ -7,9 +7,9 @@
 //! Qwen3.5-0.8B's shape (16 key heads, 16 value heads, 128 wide), rows
 //! across two pages and a chunk boundary.
 
-use engine_gpu::kernels_slang::Tensor;
-use engine_gpu::kernels_slang::ssm::gdn_recurrent::{Gated, Tactic};
-use engine_gpu::kernels_slang::ssm::{CARRY_HEADER, Carry, CarryPlane, RowSpan, StatePool};
+use backend_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::ssm::gdn_recurrent::{Gated, Tactic};
+use backend_gpu::kernels_slang::ssm::{CARRY_HEADER, Carry, CarryPlane, RowSpan, StatePool};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, noise};
@@ -86,7 +86,7 @@ fn a_groups_fold_is_the_carried_steps_commit() {
                 let y_t = t(y, 1, VH * D, Dtype::F32);
                 gpu.run(|c| {
                     if fold {
-                        engine_gpu::kernels_slang::ssm::gdn_recurrent::gated_delta_carried_fold(
+                        backend_gpu::kernels_slang::ssm::gdn_recurrent::gated_delta_carried_fold(
                             c,
                             tactic,
                             t(qkv, 1, pitch, Dtype::Bf16),
@@ -102,7 +102,7 @@ fn a_groups_fold_is_the_carried_steps_commit() {
                             1,
                         )
                     } else {
-                        engine_gpu::kernels_slang::ssm::gdn_recurrent::gated_delta_carried(
+                        backend_gpu::kernels_slang::ssm::gdn_recurrent::gated_delta_carried(
                             c,
                             tactic,
                             t(qkv, 1, pitch, Dtype::Bf16),

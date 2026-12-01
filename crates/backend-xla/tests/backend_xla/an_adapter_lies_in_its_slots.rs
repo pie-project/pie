@@ -4,13 +4,13 @@
 //! and a fire of several adapters answers each lane what it answers alone.
 //! Skipped without a PJRT plugin.
 
+use backend_xla::store::layout::ADAPTER;
 use engine::Engine;
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::chunk::SlotCopy;
 use engine::fire::{Attachment, FrameSubmission, Lane, Step};
 use engine::program::{InstanceBinding, InstanceId, ProgramId, ProgramRegistration};
 use engine::transfer::MemoryDomain;
-use engine_xla::store::layout::ADAPTER;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::Stage;
@@ -298,12 +298,21 @@ fn an_adapter_lies_in_its_slots() {
 
     // Its slots hold the planes the resolver builds, byte for byte.
     let seats = rig.model.engine.shell().expect("loaded").bank_seats();
-    let mut want =
-        engine_xla::adapter::planes_of(engine_xla::adapter::Role::A, None, &wire(rig.a, 7), &seats)
-            .expect("A resolves");
+    let mut want = backend_xla::adapter::planes_of(
+        backend_xla::adapter::Role::A,
+        None,
+        &wire(rig.a, 7),
+        &seats,
+    )
+    .expect("A resolves");
     want.extend(
-        engine_xla::adapter::planes_of(engine_xla::adapter::Role::B, None, &wire(rig.b, 8), &seats)
-            .expect("B resolves"),
+        backend_xla::adapter::planes_of(
+            backend_xla::adapter::Role::B,
+            None,
+            &wire(rig.b, 8),
+            &seats,
+        )
+        .expect("B resolves"),
     );
     let device = rig.model.loaded.caps.device.domain;
     let host: Vec<u32> = (0..want.len() as u32).collect();

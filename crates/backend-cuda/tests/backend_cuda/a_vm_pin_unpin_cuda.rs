@@ -13,12 +13,12 @@
 
 use std::sync::{Arc, Mutex};
 
+use backend_cuda::Graphs;
 use engine::Engine;
 use engine::chunk::{SlotKind, SlotRole};
 use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::{PageKind, ShardEvent, UnpinMode};
-use engine_cuda::Graphs;
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops};
 use shard::{Shard, ShardCore};
 
@@ -97,23 +97,23 @@ fn load_request(trace: poem::Trace, checkpoint: std::path::PathBuf) -> LoadReque
     }
 }
 
-fn try_open_cuda(cache_dir: &std::path::Path) -> Result<engine_cuda::Cuda, String> {
-    let boot = engine_cuda::DeviceBoot {
-        knobs: engine_cuda::Knobs {
+fn try_open_cuda(cache_dir: &std::path::Path) -> Result<backend_cuda::Cuda, String> {
+    let boot = backend_cuda::DeviceBoot {
+        knobs: backend_cuda::Knobs {
             pin: Some((Graphs::On, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         cache_dir: Some(cache_dir.to_path_buf()),
-        ..engine_cuda::DeviceBoot::default()
+        ..backend_cuda::DeviceBoot::default()
     };
-    engine_cuda::open(boot, contract_for)
+    backend_cuda::open(boot, contract_for)
 }
 
 trait StepRunner {
     fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket;
 }
 
-impl StepRunner for engine_cuda::Cuda {
+impl StepRunner for backend_cuda::Cuda {
     fn submit_and_settle(&mut self, sub: &FrameSubmission) -> engine::fire::FrameTicket {
         let mut ticket = self.submit(sub).expect("submit");
         self.settle_frame(&mut ticket).expect("settle_frame");

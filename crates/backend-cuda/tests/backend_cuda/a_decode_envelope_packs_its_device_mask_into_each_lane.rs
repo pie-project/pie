@@ -3,11 +3,11 @@
 use std::path::Path;
 
 use crate::common_encoder::{Weights, contract_for};
+use backend_cuda::serve::Attached;
+use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use engine::ProgramRegistration;
 use engine::fire::{Mask, Masking, Readout};
 use engine::runahead::Runahead;
-use engine_cuda::serve::Attached;
-use engine_cuda::{Boot, Graphs, Lane, Seated, Shell};
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
@@ -71,9 +71,9 @@ impl ForwardHybrid for Micro {
 fn shell(trace: poem::Trace, path: &Path, runahead: Runahead) -> Shell {
     let contract = contract_for(&trace, path).expect("the random planes fit the trace");
     let mut shell = Shell::load(Boot {
-        knobs: engine_cuda::Knobs {
+        knobs: backend_cuda::Knobs {
             pin: Some((Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         },
         runahead,
         ..crate::common::boot(
@@ -178,7 +178,7 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
     let bound = crate::bound::logits(beam_step(beams), VOCAB).expect("the beam step binds");
     let stages = compile_bound(&bound);
     let launch = eta_compiler::codegen::launch::build(&bound, &stages);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let program = shell
         .register_program(&ProgramRegistration {
             program_hash: 0xbea0 + u64::from(beams),
@@ -208,7 +208,7 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
         .commit_segments(segments)
         .expect("the first segment commits");
     let mut guest = crate::guest::Guest::of(&facts, segments * facts.segment_chunks);
-    let adopted: Vec<Option<std::sync::Arc<engine_cuda::program::Endpoint>>> = if shared {
+    let adopted: Vec<Option<std::sync::Arc<backend_cuda::program::Endpoint>>> = if shared {
         bound
             .container
             .channels
@@ -218,15 +218,15 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
                     panic!("the beam step's channels are concrete");
                 };
                 let numel = channel.shape.numel() as usize;
-                let cell = engine_cuda::program::launch::native_cell_bytes(dtype, numel) as u32;
-                let span = engine_cuda::program::Endpoint::cell_span(cell, channel.capacity);
+                let cell = backend_cuda::program::launch::native_cell_bytes(dtype, numel) as u32;
+                let span = backend_cuda::program::Endpoint::cell_span(cell, channel.capacity);
                 let slots =
                     guest.channel(&shell.guest_footprint(engine::chunk::SlotRole::Channel, span));
                 let at = shell
                     .guest_span(engine::chunk::SlotRole::Channel, &slots, span)
                     .expect("the ring's slots");
                 Some(std::sync::Arc::new(
-                    engine_cuda::program::Endpoint::open(
+                    backend_cuda::program::Endpoint::open(
                         HostRole::None,
                         cell,
                         channel.capacity,
@@ -266,7 +266,7 @@ fn bind_on(shell: &mut Shell, beams: u32, device: PortMask, shared: bool) -> eng
             device,
             &adopted,
             &ids,
-            engine_cuda::program::Slots {
+            backend_cuda::program::Slots {
                 instance: slots.0,
                 rings: slots.1,
                 scratch,
@@ -349,7 +349,7 @@ fn worst(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
 /// lanes that state them is refused.
 #[test]
 fn a_decode_envelope_packs_its_device_mask_into_each_lane() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -437,10 +437,10 @@ fn a_decode_envelope_packs_its_device_mask_into_each_lane() {
 /// search diverged at `frame_dispatch_depth = 1`.
 #[test]
 fn a_decode_envelope_embeds_each_lanes_token_its_epilogue_has_yet_to_put() {
+    use backend_cuda::serve::StepView;
     use engine::frame::Shell as FrameShell;
-    use engine_cuda::serve::StepView;
 
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -478,7 +478,7 @@ fn a_decode_envelope_embeds_each_lanes_token_its_epilogue_has_yet_to_put() {
             let (open, gate) = std::sync::mpsc::channel::<()>();
             let held_too_long = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let told = std::sync::Arc::clone(&held_too_long);
-            engine_cuda::device::ctx::host_fn_on(
+            backend_cuda::device::ctx::host_fn_on(
                 shell.stream(),
                 Box::new(move || {
                     if gate

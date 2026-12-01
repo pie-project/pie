@@ -239,11 +239,11 @@ impl Guest {
 /// each channel that is an item of its own. Its items lie where
 /// [`alone_span`] puts them.
 pub fn alone_slots(
-    plane: &engine_cuda::ProgramPlane,
+    plane: &backend_cuda::ProgramPlane,
     program: engine::ProgramId,
-) -> engine_cuda::program::Slots {
+) -> backend_cuda::program::Slots {
     let held = plane.held(program).expect("the program's items");
-    engine_cuda::program::Slots {
+    backend_cuda::program::Slots {
         instance: Vec::new(),
         rings: held
             .ring_bytes
@@ -263,8 +263,8 @@ pub fn alone_slots(
 
 /// A guest item of a plane with no pool: a buffer of its own, the test
 /// process's until it ends.
-pub fn alone_span(_: engine_cuda::program::Item<'_>, bytes: u64) -> engine_cuda::Result<u64> {
-    let buffer = engine_cuda::device::Buffer::zeroed(bytes as usize)?;
+pub fn alone_span(_: backend_cuda::program::Item<'_>, bytes: u64) -> backend_cuda::Result<u64> {
+    let buffer = backend_cuda::device::Buffer::zeroed(bytes as usize)?;
     Ok(Box::leak(Box::new(buffer)).ptr())
 }
 
@@ -272,25 +272,26 @@ pub fn alone_span(_: engine_cuda::program::Item<'_>, bytes: u64) -> engine_cuda:
 /// in a buffer of their own as long as the plane states them
 /// ([`alone_span`], `ProgramPlane::pair_room`), the test process's until it
 /// ends.
-pub fn alone_plane() -> engine_cuda::ProgramPlane {
+pub fn alone_plane() -> backend_cuda::ProgramPlane {
     alone_plane_fenced().0
 }
 
 /// [`alone_plane`], and the fence past its lane arenas: a zeroed run as long
 /// as they are, right after them, that no launch of the plane's writes.
-pub fn alone_plane_fenced() -> (engine_cuda::ProgramPlane, Fence) {
-    let mut plane = engine_cuda::ProgramPlane::new(engine_cuda::program::compile::Disk::disabled());
+pub fn alone_plane_fenced() -> (backend_cuda::ProgramPlane, Fence) {
+    let mut plane =
+        backend_cuda::ProgramPlane::new(backend_cuda::program::compile::Disk::disabled());
     // The flight and the lane arenas a load lays: the widest flight a
     // power of two of the device's units, its samplers' arenas beside.
-    use engine_cuda::program::launch::{Arenas, device_units};
+    use backend_cuda::program::launch::{Arenas, device_units};
     let units = device_units().max(1);
     plane.set_flight(1 << units.ilog2());
     // The most lanes a test's fire carries: one a unit, the widest a lane
     // sampler's test flies.
     plane.set_fire_lanes(units);
     let bytes = Arenas::bytes_for(plane.flight(), units);
-    let arenas = engine_cuda::device::Buffer::zeroed(2 * bytes as usize).expect("the lane arenas");
-    let arenas: &'static engine_cuda::device::Buffer = Box::leak(Box::new(arenas));
+    let arenas = backend_cuda::device::Buffer::zeroed(2 * bytes as usize).expect("the lane arenas");
+    let arenas: &'static backend_cuda::device::Buffer = Box::leak(Box::new(arenas));
     plane.set_arenas(Arenas {
         at: arenas.ptr(),
         bytes,
@@ -306,7 +307,7 @@ pub fn alone_plane_fenced() -> (engine_cuda::ProgramPlane, Fence) {
 
 /// The run past a plane's lane arenas ([`alone_plane_fenced`]).
 pub struct Fence {
-    buffer: &'static engine_cuda::device::Buffer,
+    buffer: &'static backend_cuda::device::Buffer,
     at: u64,
 }
 

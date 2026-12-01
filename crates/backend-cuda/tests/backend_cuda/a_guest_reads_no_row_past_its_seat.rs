@@ -3,11 +3,11 @@
 //! lane's (another lane's, here a sentinel), nor a row-pointer table's slot
 //! no seat wrote.
 
+use backend_cuda::ProgramPlane;
+use backend_cuda::device::{Buffer, Context};
+use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
+use backend_cuda::program::session::Fired;
 use engine::{ChannelId, ProgramRegistration};
-use engine_cuda::ProgramPlane;
-use engine_cuda::device::{Buffer, Context};
-use engine_cuda::program::launch::INTRINSIC_STORAGE_F32;
-use engine_cuda::program::session::Fired;
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
@@ -59,7 +59,7 @@ fn bound(context: &Context, plane: &mut ProgramPlane, rows: u32) -> engine::Inst
     let bound = eta_ir::validate::bind(container, vec![vec![decl]], EngineCaps::default())
         .expect("the epilogue binds");
     let stages = compile_bound(&bound);
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let registration = ProgramRegistration {
         program_hash: 0x5e47 + u64::from(rows),
         emitted_kernels: emit_program(backend, &stages, &bound),
@@ -125,7 +125,7 @@ fn plane_rows(rows: u32) -> (Buffer, Vec<f32>) {
 
 #[test]
 fn a_guest_reads_no_row_past_its_seat() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

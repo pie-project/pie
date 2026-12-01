@@ -2,9 +2,9 @@
 //! its own profile states a measured value; the functions below are that
 //! base table, frozen.
 
-use engine_metal::chip::{self, AneMlp, AneProjections, WeightsLayout};
-use engine_metal::kernels_metal::Tuning;
-use engine_metal::kernels_metal::tuning::{GdnScan, Qmm, QmmAt, fill};
+use backend_metal::chip::{self, AneMlp, AneProjections, WeightsLayout};
+use backend_metal::kernels_metal::Tuning;
+use backend_metal::kernels_metal::tuning::{GdnScan, Qmm, QmmAt, fill};
 use profile::Source;
 
 /// `(fp16 tiled from rows, crossover_tg, qmm_mpp, sdpa_mpp, gdn scan)`.
@@ -219,13 +219,13 @@ fn assert_old_tuning(
         "{device}"
     );
     assert_eq!(
-        poem_compiler::fuse::flags::on(&profile, &engine_metal::catalog())
+        poem_compiler::fuse::flags::on(&profile, &backend_metal::catalog())
             .specs
             .into_iter()
             .map(|s| s.symbol)
             .collect::<Vec<_>>(),
         // A checked-in profile turns no fusion off.
-        engine_metal::specs()
+        backend_metal::specs()
             .iter()
             .map(|s| s.symbol.clone())
             .collect::<Vec<_>>(),

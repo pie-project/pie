@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use engine_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
+use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
 use poem::{Platform, Request};
 use poem_compiler::Budget;
 
@@ -17,9 +17,9 @@ fn shell(name: &str) -> Shell {
     let deployment = poem_compiler::catalog::deployment(name).expect("the deployment is listed");
     let trace = deployment.trace(Platform::Xla);
     let paging =
-        engine_xla::store::kv::Paging::of(PAGE, CONTEXT, SLOTS, u64::from(SLOTS * CONTEXT / PAGE))
+        backend_xla::store::kv::Paging::of(PAGE, CONTEXT, SLOTS, u64::from(SLOTS * CONTEXT / PAGE))
             .expect("the paging lays out");
-    let kv_budget = engine_xla::store::pool_demand(&trace, paging).expect("the pools size");
+    let kv_budget = backend_xla::store::pool_demand(&trace, paging).expect("the pools size");
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
@@ -57,7 +57,7 @@ fn fire(shell: &mut Shell, what: &str, lanes: &[(u32, &[u32], &[u32], u32)]) {
     // Page `p` is the `p`th slot of the pool's scratch run; each seat its
     // own record.
     let all = shell.pools().scratch(0, 64).pages;
-    let owned: Vec<(Vec<u32>, engine_xla::store::Scratch)> = lanes
+    let owned: Vec<(Vec<u32>, backend_xla::store::Scratch)> = lanes
         .iter()
         .map(|&(slot, _, pages, _)| {
             (

@@ -4,7 +4,7 @@
 //! with no slot), with the softplus gate and the floored sigmoid gate, at
 //! the baseline and (on SPIR-V) the subgroup tier. The f32 outputs and every slot's state are compared.
 
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{CSR_AT, Gpu, Out, committed_batches, csr_at, landed, noise};
@@ -90,8 +90,8 @@ impl Planes {
         floor: f32,
         f: Tensor,
         b: Tensor,
-    ) -> engine_gpu::kernels_slang::ssm::kda::Gates {
-        engine_gpu::kernels_slang::ssm::kda::Gates {
+    ) -> backend_gpu::kernels_slang::ssm::kda::Gates {
+        backend_gpu::kernels_slang::ssm::kda::Gates {
             f,
             b,
             dt_bias: self.dt_bias,
@@ -145,7 +145,7 @@ fn the_kda_answers_the_reference() {
     let bank64 = f64s(&bank0);
     let bank0 = &bank0;
     let pool = |bank: u32, slots: u32, rows: usize| {
-        engine_gpu::kernels_slang::ssm::StatePool::bank(
+        backend_gpu::kernels_slang::ssm::StatePool::bank(
             t(bank, SLOTS, slab, Dtype::F32),
             t(slots, rows, 1, Dtype::U32),
         )
@@ -182,7 +182,7 @@ fn the_kda_answers_the_reference() {
                 &[want_y, want_s],
                 &|g, o| {
                     g.run(|c| {
-                        engine_gpu::kernels_slang::ssm::kda::kda(
+                        backend_gpu::kernels_slang::ssm::kda::kda(
                             c,
                             tier,
                             p.mixed,
@@ -217,7 +217,7 @@ fn the_kda_answers_the_reference() {
                     &[want_y.clone(), want_s.clone()],
                     &|g, o| {
                         g.run(|c| {
-                            engine_gpu::kernels_slang::ssm::kda::kda_chunked(
+                            backend_gpu::kernels_slang::ssm::kda::kda_chunked(
                                 c,
                                 tier,
                                 p.mixed,
@@ -238,11 +238,11 @@ fn the_kda_answers_the_reference() {
             let slot_rows = [1u32, 1, 1, 2, 2];
             let (p, host) = upload(&mut gpu, 40, rows, floor);
             let sb = gpu.up_u32(&slot_rows);
-            let max = engine_gpu::kernels_slang::ssm::RS_SNAPSHOTS as usize;
+            let max = backend_gpu::kernels_slang::ssm::RS_SNAPSHOTS as usize;
             let mut table = vec![0i32; 4 * 2 * max];
             table[2 * max] = 2;
             table[2 * max + max] = 0;
-            let snaps = engine_gpu::kernels_slang::ssm::Snapshots {
+            let snaps = backend_gpu::kernels_slang::ssm::Snapshots {
                 table: t(gpu.up_i32(&table), table.len(), 1, Dtype::I32),
                 lane0: 1,
             };
@@ -267,13 +267,13 @@ fn the_kda_answers_the_reference() {
                     &[want_y.clone(), want_s.clone()],
                     &|g, o| {
                         g.run(|c| {
-                            engine_gpu::kernels_slang::ssm::kda::kda_chunked(
+                            backend_gpu::kernels_slang::ssm::kda::kda_chunked(
                                 c,
                                 tier,
                                 p.mixed,
                                 csr,
                                 &p.gates(fl, p.f, p.b),
-                                &engine_gpu::kernels_slang::ssm::StatePool {
+                                &backend_gpu::kernels_slang::ssm::StatePool {
                                     snapshots: Some(snaps),
                                     ..pool(o[1].0, sb, rows)
                                 },
@@ -315,7 +315,7 @@ fn the_kda_answers_the_reference() {
                 begin += span;
             }
             let i32s = |buf: u32, n: usize| t(buf, n, 1, Dtype::I32);
-            let committed = engine_gpu::kernels_slang::ssm::Committed {
+            let committed = backend_gpu::kernels_slang::ssm::Committed {
                 replay: i32s(rb, 4),
                 commit: i32s(cb, 4),
                 slots: i32s(sb, 4),
@@ -339,16 +339,16 @@ fn the_kda_answers_the_reference() {
                         &|g, o| {
                             g.run(|c| {
                                 for &(first, lanes, row0) in &batches {
-                                    engine_gpu::kernels_slang::ssm::kda::kda_committed(
+                                    backend_gpu::kernels_slang::ssm::kda::kda_committed(
                                         c,
                                         tier,
                                         p.mixed,
-                                        engine_gpu::kernels_slang::ssm::Csr {
+                                        backend_gpu::kernels_slang::ssm::Csr {
                                             at: csr.at + first,
                                             lanes,
                                             ..csr
                                         },
-                                        &engine_gpu::kernels_slang::ssm::Committed {
+                                        &backend_gpu::kernels_slang::ssm::Committed {
                                             lane0: committed.lane0 + first,
                                             ..committed
                                         },

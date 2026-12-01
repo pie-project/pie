@@ -10,14 +10,14 @@ use std::collections::HashSet;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use engine_cuda::device::{Buffer, Context};
+use backend_cuda::device::{Buffer, Context};
 
 /// Sizes across the heap's classes and the recycler's.
 const SIZES: [usize; 4] = [4 << 10, 64 << 10, 1_986_560, 4 << 20];
 
 #[test]
 fn a_closed_contexts_kept_memory_serves_the_next() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no device: skipping");
         return;
     }
@@ -35,7 +35,7 @@ fn a_closed_contexts_kept_memory_serves_the_next() {
         // The buffers above dropped behind fences on the first context's
         // stream; it closes with them kept.
         drop(first);
-        let dead = engine_cuda::device::held::dead_marks();
+        let dead = backend_cuda::device::held::dead_marks();
         let second = Context::bind(0, None).expect("a second device context");
         let taken: Vec<Buffer> = SIZES
             .iter()

@@ -1,6 +1,6 @@
 //! Compile every `// pie:instantiate NAME KEY=VALUE...` line under
 //! `kernels/` with slangc, once a target the features ask for: SPIR-V
-//! (`spirv`, engine-vulkan's) and WGSL (`wgsl`, engine-wgpu's, with
+//! (`spirv`, backend-vulkan's) and WGSL (`wgsl`, backend-wgpu's, with
 //! `PIE_WGSL` defined). An instantiation naming `PIE_TARGET=spirv` (or
 //! `wgsl`) is built for that target alone. `PIE_TIER=<tier>` builds it at an
 //! architecture tier (`subgroup`, `fp16`, `coopmat`; `baseline` without

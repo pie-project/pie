@@ -16,7 +16,7 @@
 //! ```
 //!
 //! `--profile <file>` (any subcommand) prices under the chip's calibration a profile file states
-//! (`engine-cerebras/profiles/cs3.toml`), else the defaults.
+//! (`backend-cerebras/profiles/cs3.toml`), else the defaults.
 //!
 //! `plan` writes `<dir>/plan.json` (the [`Plan`]) and names the preset it took.
 //! `--model` names a catalog deployment (`qwen35-d9b-bf16-kv-bf16`); `--set` pins the search's
@@ -33,13 +33,13 @@
 
 use std::path::{Path, PathBuf};
 
-use engine_cerebras::kernels_cerebras::compile::build::{self, EMITS, Fabric};
-use engine_cerebras::kernels_cerebras::compile::emit::params::Levers;
-use engine_cerebras::kernels_cerebras::compile::plan::{Plan, Shape};
-use engine_cerebras::kernels_cerebras::compile::program::Program;
-use engine_cerebras::kernels_cerebras::compile::search::{self, Seated, Want};
-use engine_cerebras::kernels_cerebras::compile::target::{self, Ask};
-use engine_cerebras::kernels_cerebras::compile::toolchain::{Arch, Cslc, Toolchain};
+use backend_cerebras::kernels_cerebras::compile::build::{self, EMITS, Fabric};
+use backend_cerebras::kernels_cerebras::compile::emit::params::Levers;
+use backend_cerebras::kernels_cerebras::compile::plan::{Plan, Shape};
+use backend_cerebras::kernels_cerebras::compile::program::Program;
+use backend_cerebras::kernels_cerebras::compile::search::{self, Seated, Want};
+use backend_cerebras::kernels_cerebras::compile::target::{self, Ask};
+use backend_cerebras::kernels_cerebras::compile::toolchain::{Arch, Cslc, Toolchain};
 
 const USAGE: &str = "usage: wafer-compile plan (--model <deployment> | --shape <shape.json> | \
      --plan <plan.json>) [--set K=V,...] [--positions N] [--seats N|auto [--min-positions N] \
@@ -153,7 +153,7 @@ fn plan(args: &[String]) -> Result<(), String> {
         Some(planned) => {
             eprintln!(
                 "wafer-compile plan: the {} kernels, preset {}",
-                engine_cerebras::kernels_cerebras::compile::kernels::KernelSet::of_shape(
+                backend_cerebras::kernels_cerebras::compile::kernels::KernelSet::of_shape(
                     &planned.plan.shape
                 )
                 .name(),
@@ -219,9 +219,9 @@ fn confirm(
         }
         let linked = Levers::of(&s.plan.levers, "").and_then(|levers| {
             let prog = Program::of(s.plan.clone())?;
-            engine_cerebras::kernels_cerebras::compile::check::keep();
+            backend_cerebras::kernels_cerebras::compile::check::keep();
             build::emit(&prog, &levers, None, dir, &EMITS)?;
-            if let Some(rep) = engine_cerebras::kernels_cerebras::compile::check::last() {
+            if let Some(rep) = backend_cerebras::kernels_cerebras::compile::check::last() {
                 rep.ok()?;
             }
             build::link(dir, &cslc, Arch::Wse3, fabric)
@@ -261,12 +261,12 @@ fn build(args: &[String]) -> Result<(), String> {
     let emit: Vec<&str> = get(&f, "--emit").map_or(EMITS.to_vec(), |e| e.split(',').collect());
     let levers = Levers::of(&plan.levers, get(&f, "--levers").unwrap_or(""))?;
     // (a decode program's memory is its model's: its sizes are comptime functions)
-    let room = engine_cerebras::kernels_cerebras::compile::cost::memory::room(
+    let room = backend_cerebras::kernels_cerebras::compile::cost::memory::room(
         &plan,
-        engine_cerebras::kernels_cerebras::compile::cost::memory::anchor(&plan.shape),
+        backend_cerebras::kernels_cerebras::compile::cost::memory::anchor(&plan.shape),
     );
     let prog = Program::of(plan)?;
-    engine_cerebras::kernels_cerebras::compile::check::keep();
+    backend_cerebras::kernels_cerebras::compile::check::keep();
     build::emit(
         &prog,
         &levers,
@@ -275,7 +275,7 @@ fn build(args: &[String]) -> Result<(), String> {
         &emit,
     )?;
     // the static check of what was emitted (routes, queues, a PE's memory)
-    if let Some(mut rep) = engine_cerebras::kernels_cerebras::compile::check::last() {
+    if let Some(mut rep) = backend_cerebras::kernels_cerebras::compile::check::last() {
         rep.model_room = Some(room as i64);
         println!("{}", rep.line());
         rep.ok()?;
@@ -317,7 +317,7 @@ fn stream(args: &[String]) -> Result<(), String> {
     let ieee = args.iter().any(|a| a == "--ieee");
     // the annealer after the search: `--anneal <moves a block>`, `--anneal-seed <n>`,
     // `--anneal-units 1` (units move too, not the K / V columns alone)
-    let anneal = engine_cerebras::kernels_cerebras::compile::place::anneal::Anneal {
+    let anneal = backend_cerebras::kernels_cerebras::compile::place::anneal::Anneal {
         per_block: get("--anneal")
             .map_or(Ok(0), |m| m.parse())
             .map_err(|e| format!("--anneal: {e}"))?,
@@ -341,7 +341,7 @@ fn stream(args: &[String]) -> Result<(), String> {
         let lanes: u32 = get("--lanes")
             .map_or(Ok(1), |r| r.parse())
             .map_err(|e| format!("--lanes: {e}"))?;
-        let p = engine_cerebras::kernels_cerebras::compile::stream::compile_decode(
+        let p = backend_cerebras::kernels_cerebras::compile::stream::compile_decode(
             &trace,
             positions,
             lanes,
@@ -357,22 +357,22 @@ fn stream(args: &[String]) -> Result<(), String> {
             p.stream.w,
             p.stream.h,
             p.stream.py,
-            engine_cerebras::kernels_cerebras::compile::cost::stream::time(&p).cycles / 1e6
+            backend_cerebras::kernels_cerebras::compile::cost::stream::time(&p).cycles / 1e6
         );
         return Ok(());
     }
-    if engine_cerebras::kernels_cerebras::compile::stream::grid::is_grid(&trace, &reading) {
+    if backend_cerebras::kernels_cerebras::compile::stream::grid::is_grid(&trace, &reading) {
         // a grid reading (a VAE's): its passes over one unit, on the clip `--rows` token rows make
-        let clip = engine_cerebras::kernels_cerebras::compile::stream::grid::clip_of(
+        let clip = backend_cerebras::kernels_cerebras::compile::stream::grid::clip_of(
             &trace, &reading, rows,
         );
-        let g = engine_cerebras::kernels_cerebras::compile::stream::grid::compile_within(
+        let g = backend_cerebras::kernels_cerebras::compile::stream::grid::compile_within(
             &trace,
             &reading,
             clip,
             !ieee,
             None,
-            engine_cerebras::kernels_cerebras::compile::stream::grid::WEIGHT_WORDS,
+            backend_cerebras::kernels_cerebras::compile::stream::grid::WEIGHT_WORDS,
             Path::new(&out),
         )?;
         println!(
@@ -387,7 +387,7 @@ fn stream(args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
-    let o = engine_cerebras::kernels_cerebras::compile::stream::Options {
+    let o = backend_cerebras::kernels_cerebras::compile::stream::Options {
         reading: reading.clone(),
         rows,
         round16: !ieee,
@@ -395,10 +395,10 @@ fn stream(args: &[String]) -> Result<(), String> {
         taps: Vec::new(),
         anneal,
     };
-    let crow = engine_cerebras::kernels_cerebras::compile::stream::parse_rows(
+    let crow = backend_cerebras::kernels_cerebras::compile::stream::parse_rows(
         &get("--class-rows").unwrap_or_default(),
     )?;
-    let (w, h) = engine_cerebras::kernels_cerebras::compile::stream::compile_whole(
+    let (w, h) = backend_cerebras::kernels_cerebras::compile::stream::compile_whole(
         &trace,
         &o,
         &crow,
@@ -419,8 +419,8 @@ fn run() -> Result<(), String> {
     if let Some(i) = args.iter().position(|a| a == "--profile") {
         let path = args.get(i + 1).ok_or(USAGE)?.clone();
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-        engine_cerebras::kernels_cerebras::tuning::set(
-            engine_cerebras::kernels_cerebras::tuning::load(&text, &path)?,
+        backend_cerebras::kernels_cerebras::tuning::set(
+            backend_cerebras::kernels_cerebras::tuning::load(&text, &path)?,
         )?;
         args.drain(i..i + 2);
     }
@@ -429,9 +429,9 @@ fn run() -> Result<(), String> {
         Some("build") => build(&args[1..]),
         Some("link") => link(&args[1..]),
         Some("stream") => {
-            engine_cerebras::kernels_cerebras::compile::check::keep();
+            backend_cerebras::kernels_cerebras::compile::check::keep();
             stream(&args[1..])?;
-            engine_cerebras::kernels_cerebras::compile::check::last().map_or(Ok(()), |rep| {
+            backend_cerebras::kernels_cerebras::compile::check::last().map_or(Ok(()), |rep| {
                 println!("{}", rep.line());
                 rep.ok()
             })

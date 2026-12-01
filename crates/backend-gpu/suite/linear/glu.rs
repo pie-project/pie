@@ -2,7 +2,7 @@
 //! reference: the packed `[gate | up]` forms (SwiGLU, GeGLU, clamped,
 //! GPT-OSS, SiTU) and the split ones over an odd count, a sentinel past it.
 
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -78,17 +78,17 @@ fn the_glus_answer_the_reference() {
                 &|g, o| {
                     let (pt, y) = (pt, b(o[0].0, rows, inter));
                     g.run(|cx| match k {
-                        0 => engine_gpu::kernels_slang::linear::glu::swiglu(cx, pt, iu, y),
-                        1 => {
-                            engine_gpu::kernels_slang::linear::glu::geglu_tanh_packed(cx, pt, iu, y)
-                        }
-                        2 => engine_gpu::kernels_slang::linear::glu::swiglu_clamp(
+                        0 => backend_gpu::kernels_slang::linear::glu::swiglu(cx, pt, iu, y),
+                        1 => backend_gpu::kernels_slang::linear::glu::geglu_tanh_packed(
+                            cx, pt, iu, y,
+                        ),
+                        2 => backend_gpu::kernels_slang::linear::glu::swiglu_clamp(
                             cx, pt, iu, limit, y,
                         ),
-                        3 => engine_gpu::kernels_slang::linear::glu::swiglu_clamp_alpha(
+                        3 => backend_gpu::kernels_slang::linear::glu::swiglu_clamp_alpha(
                             cx, pt, iu, limit, alpha, y,
                         ),
-                        _ => engine_gpu::kernels_slang::linear::glu::situ(
+                        _ => backend_gpu::kernels_slang::linear::glu::situ(
                             cx,
                             pt,
                             iu,
@@ -132,11 +132,11 @@ fn the_glus_answer_the_reference() {
             &|g, o| {
                 let (gt, ut, y) = (gt, ut, b(o[0].0, r, w));
                 g.run(|cx| match k {
-                    0 => engine_gpu::kernels_slang::linear::glu::geglu_tanh(cx, gt, ut, y),
-                    1 => engine_gpu::kernels_slang::linear::glu::swiglu_clamp_split(
+                    0 => backend_gpu::kernels_slang::linear::glu::geglu_tanh(cx, gt, ut, y),
+                    1 => backend_gpu::kernels_slang::linear::glu::swiglu_clamp_split(
                         cx, gt, ut, limit, y,
                     ),
-                    _ => engine_gpu::kernels_slang::linear::glu::gelu_tanh(cx, gt, y),
+                    _ => backend_gpu::kernels_slang::linear::glu::gelu_tanh(cx, gt, y),
                 })
             },
         );
@@ -190,7 +190,7 @@ fn a_gate_and_an_up_apart_land_what_they_land_packed() {
         let (apart, joined) = (gpu.zeros(n), gpu.zeros(n));
         let (ya, yj) = (b(apart, rows, inter), b(joined, rows, inter));
         gpu.run(|cx| {
-            use engine_gpu::kernels_slang::linear::glu as g;
+            use backend_gpu::kernels_slang::linear::glu as g;
             match k {
                 0 => g::swiglu_clamp_split(cx, gt, ut, inf, ya)?,
                 1 => g::swiglu_clamp_split(cx, gt, ut, limit, ya)?,

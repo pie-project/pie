@@ -4,9 +4,9 @@
 //! lane offset moves only the lanes it names.
 #![allow(unsafe_code)]
 
-use engine_cuda::device::alloc::{copy_d2h, raw_alloc, stage_raw};
-use engine_cuda::kernels_cuda::attn::score::{self, CaptureRows};
-use engine_cuda::kernels_cuda::jit::Ctx;
+use backend_cuda::device::alloc::{copy_d2h, raw_alloc, stage_raw};
+use backend_cuda::kernels_cuda::attn::score::{self, CaptureRows};
+use backend_cuda::kernels_cuda::jit::Ctx;
 
 const LANES: u32 = 3;
 /// Not a multiple of the 256-thread block, so the strided loops' tails run.
@@ -44,7 +44,7 @@ fn key(lane: u32, i: u32) -> f32 {
 
 #[test]
 fn score_rows_gather_and_scatter_on_rocm() {
-    engine_cuda::device::ctx::bind_thread(0).expect("bind device 0");
+    backend_cuda::device::ctx::bind_thread(0).expect("bind device 0");
     let row = CONTEXT as usize;
     // Lanes 0 and 2 capture; lane 1 captures nothing (a 0 row address).
     let rows: Vec<u64> = (0..LANES).map(|_| alloc(row * 4)).collect();

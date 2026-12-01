@@ -5,11 +5,11 @@
 //! lane's own readout plane is still served, fire after fire (a replayed
 //! one among them, where the backend records).
 
+use backend_gpu::serve::Serve;
 use engine::Engine;
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::fire::{Attachment, FrameSubmission, Lane, Readout, Step};
 use engine::program::InstanceBinding;
-use engine_gpu::serve::Serve;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::{GeometryClass, Stage};

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use backend_cuda::Graphs;
 use checkpoint::contract::ModelContract;
 use checkpoint::file::emit::{self, Object};
 use checkpoint::serving::Stamp;
@@ -10,7 +11,6 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Loaded, Residency};
 use engine::program::{InstanceBinding, ProgramRegistration};
 use engine::{ChannelId, InstanceId, ProgramId};
 use engine::{Channels, Engine, Programs};
-use engine_cuda::Graphs;
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
@@ -364,7 +364,7 @@ pub struct LaneHandles {
 }
 
 pub struct Rig {
-    pub engine: engine_cuda::Cuda,
+    pub engine: backend_cuda::Cuda,
     pub loaded: Loaded,
     pub facts: poem_ir::Facts,
     pub programs: BTreeMap<u32, ProgramId>,
@@ -387,14 +387,14 @@ impl Rig {
     ) -> Rig {
         let dir = tempfile::tempdir().expect("a scratch directory");
         let path = weights.write(dir.path());
-        let boot = engine_cuda::DeviceBoot {
-            knobs: engine_cuda::Knobs {
+        let boot = backend_cuda::DeviceBoot {
+            knobs: backend_cuda::Knobs {
                 pin: Some((graphs, None)),
-                ..engine_cuda::Knobs::default()
+                ..backend_cuda::Knobs::default()
             },
-            ..engine_cuda::DeviceBoot::default()
+            ..backend_cuda::DeviceBoot::default()
         };
-        let mut engine = engine_cuda::open(boot, contract_for).expect("the engine opens");
+        let mut engine = backend_cuda::open(boot, contract_for).expect("the engine opens");
         let facts = trace.facts.clone();
         let loaded = engine
             .load(LoadRequest {
@@ -443,7 +443,7 @@ impl Rig {
         let stages = compile_bound(&bound);
         let launch = eta_compiler::codegen::launch::build(&bound, &stages);
         let backend =
-            Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+            Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
         let registration = ProgramRegistration {
             program_hash: 0xe4c ^ u64::from(rows),
             emitted_kernels: emit_program(backend, &stages, &bound),

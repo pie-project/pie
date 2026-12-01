@@ -1,9 +1,9 @@
 //! The MoE family (routers, routed matmuls, combines) against host references.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::handle::Bank;
+use backend_xla::lower::stablehlo::linear::moe;
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::handle::Bank;
-use engine_xla::lower::stablehlo::linear::moe;
 
 fn hash(i: usize, seed: u32) -> u32 {
     (i as u32)
@@ -98,7 +98,7 @@ fn the_routers_answer_the_host() {
     let o = outs.clone();
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(x)?;
                 let o_routes = o[0].0;
                 let o_weights = o[0].1;
@@ -114,7 +114,7 @@ fn the_routers_answer_the_host() {
                 l.land(o_weights, v1)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(x)?;
                 let scale_v = l.read(g)?;
                 let o_routes = o[1].0;
@@ -132,7 +132,7 @@ fn the_routers_answer_the_host() {
                 l.land(o_weights, v1)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(x)?;
                 let o_routes = o[2].0;
                 let o_weights = o[2].1;
@@ -150,7 +150,7 @@ fn the_routers_answer_the_host() {
                 l.land(o_weights, v1)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(x)?;
                 let bias_v = l.read(c)?;
                 let o_routes = o[3].0;
@@ -170,7 +170,7 @@ fn the_routers_answer_the_host() {
                 l.land(o_weights, v1)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(x)?;
                 let bias_v = l.read(c)?;
                 let o_routes = o[4].0;
@@ -190,7 +190,7 @@ fn the_routers_answer_the_host() {
                 l.land(o_weights, v1)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(x)?;
                 let bias_v = l.read(c)?;
                 let o_routes = o[5].0;
@@ -209,7 +209,7 @@ fn the_routers_answer_the_host() {
                 Ok(())
             })?;
             // A fan-out past the expert count: the tail lands expert 0 at weight 0.
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(x)?;
                 let o_routes = wide.0;
                 let o_weights = wide.1;
@@ -227,7 +227,7 @@ fn the_routers_answer_the_host() {
                 l.land(o_weights, v1)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(xs)?;
                 let correction_bias_v = l.read_opt(Some(cs))?;
                 let global_scale_v = l.read_opt(Some(gs))?;
@@ -249,7 +249,7 @@ fn the_routers_answer_the_host() {
                 l.land(o_weights, v1)?;
                 Ok(())
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let o_routes = groups;
                 let v = moe::group_routes(l.f(), 4, o_routes.landing())?;
                 l.land(o_routes, v)
@@ -348,7 +348,7 @@ fn a_sigmoid_router_reads_f32_logits_unrounded() {
     let weights = b.zeros(Dtype::F32, t as u32, k as u32);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let logits_v = l.read(x)?;
                 let bias_v = l.read(c)?;
                 let (v0, v1) = moe::topk_sigmoid_biased(
@@ -403,7 +403,7 @@ fn a_hash_route_reads_its_table_and_weighs_the_named_experts() {
     let w = b.zeros(Dtype::F32, t as u32, k as u32);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let ids_v = l.read(id)?;
                 let tid2eid_v = l.read(tab)?;
                 let logits_v = l.read(x)?;
@@ -481,14 +481,14 @@ fn the_combines_answer_the_host() {
     let y3 = b.zeros(Dtype::Bf16, t as u32, w as u32);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let routed_v = l.read(rt)?;
                 let weights_v = l.read(wt)?;
                 let o_y = y1;
                 let v = moe::weighted_sum(l.f(), routed_v, weights_v, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let bias_v = l.read(bi)?;
                 let routes_v = l.read(ro)?;
@@ -497,7 +497,7 @@ fn the_combines_answer_the_host() {
                 let v = moe::bias_sum(l.f(), x_v, bias_v, routes_v, weights_v, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let routed_v = l.read(tk)?;
                 let shared_v = l.read(sh)?;
                 let gate_v = l.read(ga)?;
@@ -661,7 +661,7 @@ impl HostBank {
         }
     }
 
-    fn dense(&self, b: &mut Bench, e: usize) -> engine_xla::handle::Tensor {
+    fn dense(&self, b: &mut Bench, e: usize) -> backend_xla::handle::Tensor {
         b.bf16(e as u32, (self.w.len() / e) as u32, &self.w)
     }
 }
@@ -730,7 +730,7 @@ fn check_select(bank: &HostBank, e: usize, n: usize, k: usize, which: &str) {
             "dense" => {
                 let d = bank.dense(&mut b, e);
                 b.run(|ctx| {
-                    engine_xla::lower::lower(ctx, |l| {
+                    backend_xla::lower::lower(ctx, |l| {
                         let x_v = l.read(xt)?;
                         let routes_v = l.read(rt)?;
                         let y_v = l.read(y)?;
@@ -746,7 +746,7 @@ fn check_select(bank: &HostBank, e: usize, n: usize, k: usize, which: &str) {
                 let bk = bank.land(&mut b, e);
                 if biased {
                     b.run(|ctx| {
-                        engine_xla::lower::lower(ctx, |l| {
+                        backend_xla::lower::lower(ctx, |l| {
                             let x_v = l.read(xt)?;
                             let routes_v = l.read(rt)?;
                             let bias_v = l.read(bt)?;
@@ -768,7 +768,7 @@ fn check_select(bank: &HostBank, e: usize, n: usize, k: usize, which: &str) {
                     })
                 } else {
                     b.run(|ctx| {
-                        engine_xla::lower::lower(ctx, |l| {
+                        backend_xla::lower::lower(ctx, |l| {
                             let x_v = l.read(xt)?;
                             let routes_v = l.read(rt)?;
                             let y_v = l.read(y)?;
@@ -860,12 +860,12 @@ fn a_grouped_matmul_runs_each_slice_through_its_expert() {
     let y2 = b.zeros(Dtype::Bf16, rows as u32, (groups * n) as u32);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let o_routes = rt;
                 let v = moe::group_routes(l.f(), groups as u32, o_routes.landing())?;
                 l.land(o_routes, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xt)?;
                 let routes_v = l.read(rt)?;
                 let y_v = l.read(y1)?;
@@ -876,7 +876,7 @@ fn a_grouped_matmul_runs_each_slice_through_its_expert() {
                     moe::matmul_grouped(l.f(), x_v, plane, routes_v, groups as u32, y_v, tuning)?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xt)?;
                 let routes_v = l.read(rt)?;
                 let y_v = l.read(y2)?;
@@ -900,7 +900,7 @@ fn a_grouped_matmul_runs_each_slice_through_its_expert() {
     }
 }
 
-/// An e5m2-exact weight (what `engine_xla::lower::stablehlo::pack` lands pre-scaled mxfp4 as).
+/// An e5m2-exact weight (what `backend_xla::lower::stablehlo::pack` lands pre-scaled mxfp4 as).
 fn e5m2_data(n: usize, seed: u32) -> Vec<f32> {
     const V: [f32; 8] = [0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
     (0..n)
@@ -912,7 +912,7 @@ fn e5m2_data(n: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
-/// The grouped-matmul kernel (`engine_xla::lower::stablehlo::linear::moe_gmm`) at the three
+/// The grouped-matmul kernel (`backend_xla::lower::stablehlo::linear::moe_gmm`) at the three
 /// cuts it makes of a bank: the TPU's `E·N`-minor layout in whole
 /// 128-lane blocks and in per-expert element windows (N not whole lane
 /// tiles: gpt-oss's down bank), and a row-major bank; e5m2 and bf16
@@ -967,7 +967,7 @@ fn the_grouped_matmul_kernel_answers_the_host() {
             let run = if f8 {
                 let bytes: Vec<u8> = w
                     .iter()
-                    .map(|&v| (engine_xla::lower::stablehlo::hlo::f16_bits(v) >> 8) as u8)
+                    .map(|&v| (backend_xla::lower::stablehlo::hlo::f16_bits(v) >> 8) as u8)
                     .collect();
                 let codes = b.raw(Dtype::E5m2, (e * n) as u32, k as u32, bytes);
                 let scales = b.u8((e * n) as u32, (k / 32) as u32, &vec![127; e * n * k / 32]);
@@ -980,7 +980,7 @@ fn the_grouped_matmul_kernel_answers_the_host() {
                 };
                 if biased {
                     b.run(|ctx| {
-                        engine_xla::lower::lower(ctx, |l| {
+                        backend_xla::lower::lower(ctx, |l| {
                             let x_v = l.read(xt)?;
                             let routes_v = l.read(rt)?;
                             let bias_v = l.read(bt)?;
@@ -1002,7 +1002,7 @@ fn the_grouped_matmul_kernel_answers_the_host() {
                     })
                 } else {
                     b.run(|ctx| {
-                        engine_xla::lower::lower(ctx, |l| {
+                        backend_xla::lower::lower(ctx, |l| {
                             let x_v = l.read(xt)?;
                             let routes_v = l.read(rt)?;
                             let y_v = l.read(y)?;
@@ -1024,7 +1024,7 @@ fn the_grouped_matmul_kernel_answers_the_host() {
             } else {
                 let d = b.bf16((e * n) as u32, k as u32, &w);
                 b.run(|ctx| {
-                    engine_xla::lower::lower(ctx, |l| {
+                    backend_xla::lower::lower(ctx, |l| {
                         let x_v = l.read(xt)?;
                         let routes_v = l.read(rt)?;
                         let y_v = l.read(y)?;
@@ -1091,12 +1091,12 @@ fn the_routed_mlp_on_one_sort_answers_its_parts() {
             .collect();
         let weights: Vec<f32> = data(t * tk, 65).iter().map(|v| v.abs()).collect();
         let run = |fused: bool, steps: i64, segment: i64, in_kernel: bool, one: i64| {
-            let mut b = Bench::new().with_tuning(engine_xla::lower::stablehlo::tuning::Tuning {
+            let mut b = Bench::new().with_tuning(backend_xla::lower::stablehlo::tuning::Tuning {
                 moe_gmm_run: steps,
                 moe_segment_tokens: segment,
                 moe_gmm_glu: in_kernel,
                 moe_gmm_fuse_from: one,
-                ..engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT
+                ..backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT
             });
             let xt = b.bf16(t as u32, h as u32, &x);
             let ut = b.bf16(e as u32, (2 * i * h) as u32, &wu);
@@ -1109,7 +1109,7 @@ fn the_routed_mlp_on_one_sort_answers_its_parts() {
             let y = b.zeros(Dtype::Bf16, t as u32, h as u32);
             let ran = b.run(|ctx| {
                 if fused {
-                    return engine_xla::lower::lower(ctx, |l| {
+                    return backend_xla::lower::lower(ctx, |l| {
                         let (x_v, u_v, r_v) = (l.read(xt)?, l.read(ut)?, l.read(rt)?);
                         let (d_v, g_v) = (l.read(dt)?, l.read(gt)?);
                         let tuning = l.tuning();
@@ -1131,18 +1131,18 @@ fn the_routed_mlp_on_one_sort_answers_its_parts() {
                         l.land(y, v)
                     });
                 }
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let (x_v, u_v, r_v, p_v) =
                         (l.read(xt)?, l.read(ut)?, l.read(rt)?, l.read(packed)?);
                     let tuning = l.tuning();
                     let v = moe::matmul_select(l.f(), x_v, u_v, r_v, p_v, tuning)?;
                     l.land(packed, v)
                 })?;
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let p_v = l.read(packed)?;
                     let v = match glu {
                         moe::ExpertGlu::Swiglu => {
-                            engine_xla::lower::stablehlo::linear::mlp::swiglu(
+                            backend_xla::lower::stablehlo::linear::mlp::swiglu(
                                 l.f(),
                                 p_v,
                                 i as u32,
@@ -1150,7 +1150,7 @@ fn the_routed_mlp_on_one_sort_answers_its_parts() {
                             )?
                         }
                         moe::ExpertGlu::GegluTanh => {
-                            engine_xla::lower::stablehlo::linear::mlp::geglu_tanh_packed(
+                            backend_xla::lower::stablehlo::linear::mlp::geglu_tanh_packed(
                                 l.f(),
                                 p_v,
                                 i as u32,
@@ -1160,14 +1160,14 @@ fn the_routed_mlp_on_one_sort_answers_its_parts() {
                     };
                     l.land(hidden, v)
                 })?;
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let (h_v, d_v, r_v, o_v) =
                         (l.read(hidden)?, l.read(dt)?, l.read(rt)?, l.read(routed)?);
                     let tuning = l.tuning();
                     let v = moe::matmul_select(l.f(), h_v, d_v, r_v, o_v, tuning)?;
                     l.land(routed, v)
                 })?;
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let (o_v, g_v) = (l.read(routed)?, l.read(gt)?);
                     let v = moe::weighted_sum(l.f(), o_v, g_v, y.landing())?;
                     l.land(y, v)
@@ -1217,7 +1217,7 @@ fn packed_rows(bytes: &mut [u8]) {
 }
 
 /// A dense routed select over a bank whose experts lie in the pool (a bank
-/// view: `engine_xla::lower::stablehlo::hlo::BankAt`, each expert's `K / 128` column panels
+/// view: `backend_xla::lower::stablehlo::hlo::BankAt`, each expert's `K / 128` column panels
 /// where a table puts them) lands what the select over the bank lands, bit
 /// for bit: one token's pairs (each expert sliced out of its panels), and
 /// wider fires through the grouped-matmul kernel reading the pool.
@@ -1274,7 +1274,7 @@ fn a_select_over_pooled_experts_lands_the_banks_bits() {
         let mut materialized = Vec::new();
         let ran = b
             .run(|ctx| {
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let x_v = l.read(xt)?;
                     let routes_v = l.read(rt)?;
                     let y_v = l.read(y1)?;
@@ -1283,22 +1283,24 @@ fn a_select_over_pooled_experts_lands_the_banks_bits() {
                     let v = moe::matmul_select(l.f(), x_v, bank_v, routes_v, y_v, tuning)?;
                     l.land(y1, v)
                 })?;
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let x_v = l.read(xt)?;
                     let routes_v = l.read(rt)?;
                     let y_v = l.read(y2)?;
                     let pool_v = l.read(pt)?.val;
                     let table_v = l.read(tt)?.val;
                     let table_v = l.f().reshape(table_v, &[e as i64])?;
-                    let view = l.f().bank_view(engine_xla::lower::stablehlo::hlo::BankAt {
-                        pool: pool_v,
-                        table: table_v,
-                        offset: offset as i64,
-                        experts: e as i64,
-                        n: n as i64,
-                        k: k as i64,
-                    })?;
-                    let bank_v = engine_xla::lower::stablehlo::tensor::Operand {
+                    let view = l
+                        .f()
+                        .bank_view(backend_xla::lower::stablehlo::hlo::BankAt {
+                            pool: pool_v,
+                            table: table_v,
+                            offset: offset as i64,
+                            experts: e as i64,
+                            n: n as i64,
+                            k: k as i64,
+                        })?;
+                    let bank_v = backend_xla::lower::stablehlo::tensor::Operand {
                         val: view,
                         rows: (e * n) as u32,
                         width: k as u32,
@@ -1403,11 +1405,11 @@ fn the_routed_mlp_over_pooled_experts_lands_the_banks_bits() {
         ] {
             let run = |pooled: bool| {
                 let mut b =
-                    Bench::new().with_tuning(engine_xla::lower::stablehlo::tuning::Tuning {
+                    Bench::new().with_tuning(backend_xla::lower::stablehlo::tuning::Tuning {
                         moe_gmm_run: steps,
                         moe_gmm_glu: in_kernel,
                         moe_gmm_fuse_from: one,
-                        ..engine_xla::lower::stablehlo::tuning::Tuning::DEFAULT
+                        ..backend_xla::lower::stablehlo::tuning::Tuning::DEFAULT
                     });
                 let xt = b.bf16(t as u32, h as u32, &x);
                 let ut = b.bf16((e * 2 * i) as u32, h as u32, &wu);
@@ -1421,24 +1423,25 @@ fn the_routed_mlp_over_pooled_experts_lands_the_banks_bits() {
                 let y = b.zeros(Dtype::Bf16, t as u32, h as u32);
                 let mut materialized = Vec::new();
                 let ran = b.run(|ctx| {
-                    engine_xla::lower::lower(ctx, |l| {
+                    backend_xla::lower::lower(ctx, |l| {
                         let (x_v, r_v, g_v) = (l.read(xt)?, l.read(rt)?, l.read(gt)?);
                         let (u_v, d_v) = if pooled {
                             let pool_v = l.read(pt)?.val;
                             let tv = l.read(tt)?.val;
                             let tv = l.f().reshape(tv, &[e as i64])?;
                             let mut view = |offset: usize, n: usize, k: usize| {
-                                let v =
-                                    l.f().bank_view(engine_xla::lower::stablehlo::hlo::BankAt {
+                                let v = l.f().bank_view(
+                                    backend_xla::lower::stablehlo::hlo::BankAt {
                                         pool: pool_v,
                                         table: tv,
                                         offset: offset as i64,
                                         experts: e as i64,
                                         n: n as i64,
                                         k: k as i64,
-                                    })?;
-                                Ok::<_, engine_xla::lower::stablehlo::hlo::Malformed>(
-                                    engine_xla::lower::stablehlo::tensor::Operand {
+                                    },
+                                )?;
+                                Ok::<_, backend_xla::lower::stablehlo::hlo::Malformed>(
+                                    backend_xla::lower::stablehlo::tensor::Operand {
                                         val: v,
                                         rows: (e * n) as u32,
                                         width: k as u32,

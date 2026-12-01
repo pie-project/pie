@@ -1179,7 +1179,7 @@ impl Run<'_> {
     }
 
     /// A weight read as a plain `[n, k]` array: its handle, or a bank
-    /// decoded to bf16 into a fire temp first (engine-cuda
+    /// decoded to bf16 into a fire temp first (backend-cuda
     /// `dense_or_decoded`).
     pub(crate) fn dense_or_decoded(
         &self,

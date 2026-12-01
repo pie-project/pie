@@ -306,7 +306,7 @@ fn logits(arm: Arm, prompt: &[u32]) -> Vec<f32> {
     let src = ztensor::Source::open(&container).expect("the fixture opens");
     let contract = micro.load(&src);
     drop(src);
-    let staged = engine_cuda::Shell::stage(crate::common::boot(
+    let staged = backend_cuda::Shell::stage(crate::common::boot(
         trace.clone(),
         &contract,
         &container,
@@ -321,7 +321,7 @@ fn logits(arm: Arm, prompt: &[u32]) -> Vec<f32> {
         .facts
         .word(&poem::Request::new(prompt.len() as u32, false));
     let mut out = shell
-        .fire(&[engine_cuda::Lane {
+        .fire(&[backend_cuda::Lane {
             slot: 0,
             word,
             tokens: prompt,
@@ -338,7 +338,7 @@ fn logits(arm: Arm, prompt: &[u32]) -> Vec<f32> {
 #[cfg(feature = "cuda")]
 #[test]
 fn a_tiled_projection_answers_what_the_row_major_one_answers() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }

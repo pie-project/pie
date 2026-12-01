@@ -1,7 +1,7 @@
 //! Mixture-of-experts routing on the first device, against a host
 //! reference: the experts picked exactly and their weights to f64.
 
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, close, noise};
@@ -118,20 +118,22 @@ fn moe_routing_answers_the_reference() {
         let sct = t(sc, 1, experts, Dtype::Bf16);
         let (lt, bt, it, wt, sct) = (lt, bt, it, wt, sct);
         gpu.run(|c| match form {
-            0 => engine_gpu::kernels_slang::linear::moe::route::topk_softmax(c, lt, eu, ku, it, wt),
-            1 => engine_gpu::kernels_slang::linear::moe::route::topk_softmax_scaled(
+            0 => {
+                backend_gpu::kernels_slang::linear::moe::route::topk_softmax(c, lt, eu, ku, it, wt)
+            }
+            1 => backend_gpu::kernels_slang::linear::moe::route::topk_softmax_scaled(
                 c, lt, sct, eu, ku, it, wt,
             ),
-            2 => engine_gpu::kernels_slang::linear::moe::route::topk_sigmoid(
+            2 => backend_gpu::kernels_slang::linear::moe::route::topk_sigmoid(
                 c, lt, eu, ku, true, scaling, it, wt,
             ),
-            3 => engine_gpu::kernels_slang::linear::moe::route::topk_sigmoid_biased(
+            3 => backend_gpu::kernels_slang::linear::moe::route::topk_sigmoid_biased(
                 c, lt, bt, eu, ku, true, scaling, it, wt,
             ),
-            4 => engine_gpu::kernels_slang::linear::moe::route::topk_sqrt_softplus(
+            4 => backend_gpu::kernels_slang::linear::moe::route::topk_sqrt_softplus(
                 c, lt, bt, eu, ku, true, scaling, it, wt,
             ),
-            _ => engine_gpu::kernels_slang::linear::moe::route::predict_route(
+            _ => backend_gpu::kernels_slang::linear::moe::route::predict_route(
                 c, lt, bt, eu, ku, it, wt,
             ),
         });
@@ -182,7 +184,7 @@ fn moe_routing_answers_the_reference() {
     let (it, wt) = (t(ids, rows, k, Dtype::I32), t(wb, rows, k, Dtype::F32));
     let (tkt, tbt) = (t(tk, rows, 1, Dtype::U32), t(tb, vocab, k, Dtype::I64));
     gpu.run(|c| {
-        engine_gpu::kernels_slang::linear::moe::route::hash_route(
+        backend_gpu::kernels_slang::linear::moe::route::hash_route(
             c,
             tkt,
             tbt,
@@ -201,7 +203,7 @@ fn moe_routing_answers_the_reference() {
     close(&gpu.down_f32(wb, rows * k), &want_w, who);
     let ids = gpu.up_i32(&vec![-9; rows * 4]);
     let it = t(ids, rows, 4, Dtype::I32);
-    gpu.run(|c| engine_gpu::kernels_slang::linear::moe::route::group_routes(c, 4, it));
+    gpu.run(|c| backend_gpu::kernels_slang::linear::moe::route::group_routes(c, 4, it));
 
     let want: Vec<i32> = (0..rows * 4).map(|i| (i % 4) as i32).collect();
     assert_eq!(ints(&gpu, ids, rows * 4), want, "group routes");

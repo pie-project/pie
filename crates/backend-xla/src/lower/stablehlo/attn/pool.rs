@@ -99,7 +99,7 @@ pub(crate) fn first(f: &mut Func, v: Val, n: i64) -> Built<Val> {
 }
 
 /// A pool whose positions are `1 / div` of an entry `row` wide (a compact
-/// pool, engine-cuda's `compressed::pool::compact`): its plane viewed as an
+/// pool, backend-cuda's `compressed::pool::compact`): its plane viewed as an
 /// entry a row, `page_size / div` a page, entry `c` at view position `c`.
 /// `None` for a pool that keeps an entry a position's row.
 pub(crate) fn compact_view(

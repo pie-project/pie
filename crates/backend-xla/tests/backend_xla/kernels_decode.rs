@@ -4,10 +4,10 @@
 //! f16 rows (the DiT timestep scalings), and a pooled reader whose page
 //! bound closes no block.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::handle::{Bank, KvPool, Tensor};
+use backend_xla::lower::stablehlo::elemwise::norm;
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::handle::{Bank, KvPool, Tensor};
-use engine_xla::lower::stablehlo::elemwise::norm;
 
 fn hash(i: usize, seed: u32) -> u32 {
     (i as u32)
@@ -131,7 +131,7 @@ fn a_bank_decodes_to_the_plane_its_codes_and_factors_state() {
     let ran = b
         .run(|ctx| {
             for (bank, out, _, _) in &cases {
-                engine_xla::lower::linear::decoded_plane(ctx, "attn.mla_absorb_q", *bank, *out)?;
+                backend_xla::lower::linear::decoded_plane(ctx, "attn.mla_absorb_q", *bank, *out)?;
             }
             Ok(())
         })
@@ -155,24 +155,24 @@ fn mul_scalar_rounds_its_scalar_to_the_row_element() {
     let xb = b.bf16(rows as u32, width as u32, &xs);
     let f16_bytes: Vec<u8> = xs
         .iter()
-        .flat_map(|&v| engine_xla::lower::stablehlo::hlo::f16_bits(v).to_le_bytes())
+        .flat_map(|&v| backend_xla::lower::stablehlo::hlo::f16_bits(v).to_le_bytes())
         .collect();
     let xh = b.raw(Dtype::F16, rows as u32, width as u32, f16_bytes);
     let ran = b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xf)?;
                 let o_x = xf;
                 let v = norm::mul_scalar(l.f(), s, x_v)?;
                 l.land(o_x, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xb)?;
                 let o_x = xb;
                 let v = norm::mul_scalar(l.f(), s, x_v)?;
                 l.land(o_x, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xh)?;
                 let o_x = xh;
                 let v = norm::mul_scalar(l.f(), s, x_v)?;
@@ -225,8 +225,8 @@ fn a_pooled_reader_whose_bound_closes_no_block_reads_nothing() {
         max_pages: 3,
         seq_stride: hd as u64,
         head_stride: hd as u64,
-        keys_map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
-        values_map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        keys_map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        values_map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
     };
     let o = b.bf16(
         rows as u32,
@@ -236,7 +236,7 @@ fn a_pooled_reader_whose_bound_closes_no_block_reads_nothing() {
     let lse = b.f32(rows as u32, heads as u32, &vec![1.0; rows * heads]);
     let ran = b
         .run(|ctx| {
-            let call = engine_xla::lower::stablehlo::attn::pool::attention_lse(
+            let call = backend_xla::lower::stablehlo::attn::pool::attention_lse(
                 q,
                 pos,
                 req,
@@ -248,7 +248,7 @@ fn a_pooled_reader_whose_bound_closes_no_block_reads_nothing() {
                 o,
                 lse,
             )?;
-            engine_xla::lower::attn::pool::lse(ctx, call, pages)
+            backend_xla::lower::attn::pool::lse(ctx, call, pages)
         })
         .unwrap();
     if !ran {

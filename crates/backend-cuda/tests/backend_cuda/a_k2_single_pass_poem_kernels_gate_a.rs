@@ -2,15 +2,15 @@
 
 //! Phase K2 Hard Exit Gate on L40S GPU:
 //! Verifies all 14 single-pass CUDA kernels in `kernels/cuda/elemwise/elemwise_k2.cu`
-//! compiled via `engine_cuda::jit::compile_nvrtc` against pure-f32 CPU references at
+//! compiled via `backend_cuda::jit::compile_nvrtc` against pure-f32 CPU references at
 //! Gate A (`min_row_cos >= 0.9999`), AND confirms all migrated single-pass covers are
 //! declared as `KernelImpl::PoemConfigure` in `kernels/cuda/{elemwise,linear}/`.
 
 use std::ffi::{CString, c_void};
 
+use backend_cuda::device::Context;
+use backend_cuda::device::alloc::Buffer;
 use cudarc::driver::sys as dr;
-use engine_cuda::device::Context;
-use engine_cuda::device::alloc::Buffer;
 use poem_ir::KernelImpl;
 
 use crate::common::fnv;
@@ -87,7 +87,7 @@ fn readback_bf16(buf: &Buffer, len: usize) -> Vec<f32> {
 
 #[test]
 fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -130,7 +130,7 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
     let stream = device.stream();
     let src = poem_compiler::kernels::builtin_kernel_source("cuda/elemwise/elemwise_k2.cu")
         .expect("cuda/elemwise/elemwise_k2.cu embedded");
-    let target_arch = engine_cuda::jit::gpu_arch_flag(cc_major as u32, cc_minor as u32, false);
+    let target_arch = backend_cuda::jit::gpu_arch_flag(cc_major as u32, cc_minor as u32, false);
     let entries = [
         "pie_residual_add_bf16",
         "pie_residual_add_rmsnorm_bf16",
@@ -147,7 +147,7 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
         "pie_merge_lse_bf16",
         "pie_glu_bf16",
     ];
-    let compiled = engine_cuda::jit::compile_nvrtc(
+    let compiled = backend_cuda::jit::compile_nvrtc(
         "cuda/elemwise/elemwise_k2.cu",
         src,
         &target_arch,

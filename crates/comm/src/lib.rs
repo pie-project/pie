@@ -111,7 +111,7 @@ pub enum CommTransportKind {
     VkIpc,
     /// Same-node Apple Silicon Metal collective: one POSIX shared-memory slab
     /// every rank's GPU maps, ordered by `MTLSharedEvent`s
-    /// (`engine_metal::tp`), bootstrapped by [`metal_tp::bootstrap`] over the
+    /// (`backend_metal::tp`), bootstrapped by [`metal_tp::bootstrap`] over the
     /// channel's UDS coordinator.
     MetalShm,
     /// NIXL RDMA / GPUDirect P2P transfer.

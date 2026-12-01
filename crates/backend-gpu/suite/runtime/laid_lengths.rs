@@ -73,7 +73,7 @@ fn an_unwalked_length_replays_its_family_with_a_laid_fill() {
         0,
         "a fire after ready recorded a body"
     );
-    if <crate::backend::Api as engine_gpu::serve::Serve>::RECORDS {
+    if <crate::backend::Api as backend_gpu::serve::Serve>::RECORDS {
         assert_eq!(
             shell.unkept_serving(),
             0,

@@ -1,15 +1,15 @@
 [package]
-name = "engine-metal"
+name = "backend-metal"
 version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "The menlo Metal engine's dispatch layer: a Run that resolves plan ids to device handles and answers every Dispatch* trait by calling kernels-metal entries through dyn Encode. Merges into engine-metal when the old stack is deleted."
+description = "The menlo Metal engine's dispatch layer: a Run that resolves plan ids to device handles and answers every Dispatch* trait by calling kernels-metal entries through dyn Encode. Merges into backend-metal when the old stack is deleted."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
 [lib]
-name = "engine_metal"
+name = "backend_metal"
 path = "src/lib.rs"
 
 [features]
@@ -18,7 +18,7 @@ path = "src/lib.rs"
 test-slot-fill = []
 # Tests only: `device::fail_next_frame`, which answers the next frame a
 # thread commits as failed. Off by default, so a served binary has no
-# injection path; engine-metal's own tests turn it on (the dev-dependency
+# injection path; backend-metal's own tests turn it on (the dev-dependency
 # on this crate below).
 fault-injection = []
 # Tests only: `DeviceBoot::top`, a load's top rung stated in place of the
@@ -100,7 +100,7 @@ objc2-metal = { version = "0.3", default-features = false, features = [
 cc = "1"
 
 [dev-dependencies]
-engine-metal = { path = ".", features = ["fault-injection", "test-limits"] }
+backend-metal = { path = ".", features = ["fault-injection", "test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 engine-cpu = { path = "../engine-cpu" }
 media = { path = "../media" }

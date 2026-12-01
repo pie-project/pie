@@ -412,7 +412,7 @@ pub struct Shell {
 
     patch_seat: Option<crate::inputs::PatchSeat>,
     voxel_seat: Option<crate::inputs::VoxelSeat>,
-    /// The classes whose passes read the token grid (as engine-gpu keeps).
+    /// The classes whose passes read the token grid (as backend-gpu keeps).
     token_gridded: poem_ir::ClassSet,
     patch_fold: u32,
     drops_patch_rows: bool,
@@ -2466,7 +2466,7 @@ impl Shell {
                 let bytes = need.min(room.for_us());
                 // Its inputs, stated at load: what the field rules on.
                 tracing::info!(
-                    "engine-metal: the unstated disk tier: {bytes} bytes of a derived need of \
+                    "backend-metal: the unstated disk tier: {bytes} bytes of a derived need of \
                      {need} bytes ({seats} seats x (state {state_bytes} B + {context} tokens of \
                      kv in {} pages of {page_bytes} B) + {guest} B of guest state the device \
                      holds live), within {} under {}: {room}",
@@ -3132,7 +3132,7 @@ fn beam_faulted(
             (
                 at..at + 1,
                 instance,
-                engine::beam::fault_reason(word, lane, "engine-metal"),
+                engine::beam::fault_reason(word, lane, "backend-metal"),
             )
         })
         .collect()

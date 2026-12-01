@@ -8,12 +8,12 @@
 //! ran, in order, across the fence — and the event reads the signaled value
 //! once the frame has landed.
 
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::Tensor;
-use engine_metal::kernels_metal::ane::Handoff;
-use engine_metal::kernels_metal::elemwise::pointwise;
-use engine_metal::kernels_metal::{Encode, Error};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::kernels_metal::ane::Handoff;
+use backend_metal::kernels_metal::elemwise::pointwise;
+use backend_metal::kernels_metal::{Encode, Error};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLSharedEvent};
 use poem_ir::Dtype;
 

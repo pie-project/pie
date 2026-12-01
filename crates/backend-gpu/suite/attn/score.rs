@@ -11,8 +11,8 @@
 //! windows narrower and wider than a lane's rows, and a model whose query
 //! heads are twice this row's (a rank's share).
 
-use engine_gpu::kernels_slang::attn::score::{Capture, TABLE_INTS, stats_floats};
-use engine_gpu::kernels_slang::{KvPool, Tensor};
+use backend_gpu::kernels_slang::attn::score::{Capture, TABLE_INTS, stats_floats};
+use backend_gpu::kernels_slang::{KvPool, Tensor};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, noise};
@@ -248,7 +248,7 @@ fn case(gpu: &mut Gpu, context: usize, observe: usize, q_heads: usize, workgroup
     let keys_t = t(scores, capturing as usize, context, Dtype::F32);
     gpu.run(|c| {
         for layer in 0..2 {
-            engine_gpu::kernels_slang::attn::score::capture(
+            backend_gpu::kernels_slang::attn::score::capture(
                 c,
                 &Capture {
                     q: t(qs[layer], rows, Q_HEADS * HEAD_DIM, Dtype::Bf16),
@@ -268,7 +268,7 @@ fn case(gpu: &mut Gpu, context: usize, observe: usize, q_heads: usize, workgroup
                 workgroup_bytes,
             )?;
         }
-        engine_gpu::kernels_slang::attn::score::pages(
+        backend_gpu::kernels_slang::attn::score::pages(
             c,
             t(tb, capturing as usize, TABLE_INTS as usize, Dtype::I32),
             capturing,

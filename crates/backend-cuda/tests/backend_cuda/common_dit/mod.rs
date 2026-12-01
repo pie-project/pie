@@ -418,7 +418,7 @@ pub struct LaneHandles {
 }
 
 pub struct Rig {
-    pub engine: engine_cuda::Cuda,
+    pub engine: backend_cuda::Cuda,
     pub loaded: Loaded,
     pub facts: poem_ir::Facts,
     pub programs: BTreeMap<u32, ProgramId>,
@@ -440,7 +440,7 @@ impl Rig {
             weights,
             max_tokens,
             buckets,
-            engine_cuda::Recording::default(),
+            backend_cuda::Recording::default(),
         )
     }
 
@@ -449,13 +449,13 @@ impl Rig {
         weights: &Weights,
         max_tokens: u32,
         buckets: Vec<u32>,
-        recording: engine_cuda::Recording,
+        recording: backend_cuda::Recording,
     ) -> Rig {
         let dir = tempfile::tempdir().expect("a scratch directory");
         let path = weights.write(dir.path());
-        let mut boot = engine_cuda::DeviceBoot::default();
-        boot.knobs.pin = Some((engine_cuda::Graphs::On, Some(recording)));
-        let mut engine = engine_cuda::open(boot, contract_for).expect("the engine opens");
+        let mut boot = backend_cuda::DeviceBoot::default();
+        boot.knobs.pin = Some((backend_cuda::Graphs::On, Some(recording)));
+        let mut engine = backend_cuda::open(boot, contract_for).expect("the engine opens");
         let facts = plan.facts.clone();
         let inputs = plan.inputs.iter().map(|input| input.name.clone()).collect();
         let loaded = engine
@@ -531,7 +531,7 @@ impl Rig {
         let stages = compile_bound(&bound);
         let launch = eta_compiler::codegen::launch::build(&bound, &stages);
         let backend =
-            Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+            Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
         let registration = ProgramRegistration {
             program_hash: 0xd17 ^ salt,
             emitted_kernels: emit_program(backend, &stages, &bound),

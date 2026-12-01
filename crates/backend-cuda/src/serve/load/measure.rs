@@ -263,7 +263,7 @@ pub(super) fn say_stale_banks(
         .map(|s| format!("{:?} {}x{} m{}", s.kind, s.rows, s.k, s.m))
         .collect();
     eprintln!(
-        "engine-cuda: rates: `[rates] product_ns`: {} decode product bank(s) served by their \
+        "backend-cuda: rates: `[rates] product_ns`: {} decode product bank(s) served by their \
          figures stored under a stale key (`pie tune` or a re-export refreshes them): {}",
         banks.len(),
         banks.join(", ")

@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::fnv;
+use backend_cuda::{Knobs, Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine_cuda::{Knobs, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{Binding, Linear, Operation, ParamSource, Trace};
@@ -112,14 +112,14 @@ fn logits(trace: &Trace, container: &Path, fused: bool, prompt: &[u32]) -> Vec<f
         poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
             .expect("a container of the plan's own planes is read by its own names");
     drop(source);
-    let chip = engine_cuda::chip::profile(&format!("[fuse]\nmatmul_moe_route = {fused}\n"));
-    let staged = Shell::stage(engine_cuda::Boot {
+    let chip = backend_cuda::chip::profile(&format!("[fuse]\nmatmul_moe_route = {fused}\n"));
+    let staged = Shell::stage(backend_cuda::Boot {
         knobs: Knobs {
             chip: Some(chip),
             ..Knobs::default()
         },
         // One context's kv beside the shapes every working set binds.
-        kv_budget: Some(engine_cuda::store::KvSize::Tokens(u64::from(CEILING))),
+        kv_budget: Some(backend_cuda::store::KvSize::Tokens(u64::from(CEILING))),
         ..crate::common::boot(
             trace.clone(),
             &contract,
@@ -147,7 +147,7 @@ fn check(name: &str) {
     let row =
         poem_compiler::catalog::deployment(name).unwrap_or_else(|| panic!("`{name}` is listed"));
     let trace = row.trace(Platform::Cuda);
-    let catalog = poem_compiler::kernels::builtin_catalog(engine_cuda::KERNEL_TARGET);
+    let catalog = poem_compiler::kernels::builtin_catalog(backend_cuda::KERNEL_TARGET);
     let formed = poem_compiler::fuse::select::annotate_specs(
         trace.clone(),
         &catalog,
@@ -204,7 +204,7 @@ fn check(name: &str) {
 
 #[test]
 fn a_fused_router_answers_what_its_product_and_pick_answer() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }

@@ -16,9 +16,9 @@ use eta_ir::op::Op;
 use eta_ir::registry::{Axis, EngineCaps, GeometryClass, OutputDecl, PortMask, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
 
+use backend_metal::serve::{Attached, Seated};
+use backend_metal::{Lane, Shell};
 use engine::program::ProgramRegistration;
-use engine_metal::serve::{Attached, Seated};
-use engine_metal::{Lane, Shell};
 
 use super::a_scattered_pool_serves_the_same_logits::{argmax, fixture_of, load_with, word};
 
@@ -133,7 +133,7 @@ fn bind(shell: &mut Shell, program: engine::ProgramId, rows: u32) -> engine::Ins
 #[test]
 fn a_guest_over_two_lanes_reads_each_lanes_own_row() {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }

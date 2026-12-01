@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use engine_metal::Lane;
+use backend_metal::Lane;
 use poem::Request;
 
 use super::a_scattered_pool_serves_the_same_logits::{fixture_of, load_with, seeded};
@@ -68,7 +68,7 @@ fn the_served_logits_answer_the_cpu_oracle() {
 
 fn answers_the_oracle(model: &str, layers: u32) {
     let _device = crate::device_alone();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         return;
     }
     let fixture = fixture_of(model, Some(layers));

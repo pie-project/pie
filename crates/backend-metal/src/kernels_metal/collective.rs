@@ -24,7 +24,7 @@ pub fn reduce_scatter(_ctx: &Ctx<'_>, _x: Tensor, _y: Tensor) -> Result<(), Erro
 
 /// A tensor-parallel exchange's slots, as one group binds them for one
 /// exchange: every rank's slot, `world` of them `stride` elements apart, in
-/// rank order (engine-metal's `tp`).
+/// rank order (backend-metal's `tp`).
 #[derive(Clone, Copy, Debug)]
 pub struct TpSlots {
     /// Every rank's slots, bound from the exchange's parity, in `x`'s dtype.

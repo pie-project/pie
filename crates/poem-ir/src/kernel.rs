@@ -211,11 +211,17 @@ pub enum LaunchArg {
         atoms_attr: String,
     },
     /// Device pointer to ragged sequence `qo_indptr` for `slot` (`RAGGED_INDPTR(slot)`).
-    RaggedIndptr { slot: String },
+    RaggedIndptr {
+        slot: String,
+    },
     /// Per-window grid base offset `u32` (`GRID_BASE(index)`).
-    GridBase { index: u8 },
+    GridBase {
+        index: u8,
+    },
     /// Device pointer to MoE expert pointer table (`EXPERT_TABLE(slot)`).
-    ExpertTable { slot: String },
+    ExpertTable {
+        slot: String,
+    },
     /// By-value 128-byte (64B-aligned) CUDA `CUtensorMap` descriptor (`TMA_MAP(...)`).
     TmaMap {
         slot: String,

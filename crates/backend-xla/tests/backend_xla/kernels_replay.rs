@@ -1,11 +1,11 @@
 //! DeepSeek-V4.1's bounded-replay floors, a lane's last key and the
-//! DSpark window with its sinks, against host references (engine-cuda's
+//! DSpark window with its sinks, against host references (backend-cuda's
 //! `attn/kv_window.cu` and `attn/compressed/decode.cu`).
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::handle::{KvPool, RaggedTensor, RecurrentPool, Tensor};
+use backend_xla::lower::attn;
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::handle::{KvPool, RaggedTensor, RecurrentPool, Tensor};
-use engine_xla::lower::attn;
 
 const PS: usize = 4;
 /// Request 0 holds pages 3, 1, 4; request 1 pages 0, 2.
@@ -26,8 +26,8 @@ fn kv_pool(b: &mut Bench, keys: Tensor) -> KvPool {
         max_pages: 3,
         seq_stride: u64::from(keys.width),
         head_stride: u64::from(keys.width),
-        keys_map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
-        values_map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        keys_map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        values_map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
     }
 }
 
@@ -50,7 +50,7 @@ fn a_replay_floor_marks_its_lanes_or_reads_their_state() {
             slots: slot_t,
             conv_state: state,
             new_conv_state: state,
-            map: engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+            map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
         };
         if !b
             .run(|ctx| attn::replay_floor(ctx, RaggedTensor { data, indptr }, pool, mark, floor))

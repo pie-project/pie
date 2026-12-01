@@ -1,10 +1,10 @@
-//! The shared guest forms ([`engine_gpu::guest`]) bound to WebGPU: a
+//! The shared guest forms ([`backend_gpu::guest`]) bound to WebGPU: a
 //! stage's WGSL is what the pipeline takes, its constant infinities read
 //! from private cells.
 
-use engine_gpu::guest::Refused;
+use backend_gpu::guest::Refused;
 
-impl engine_gpu::guest::Lower for crate::device::Api {
+impl backend_gpu::guest::Lower for crate::device::Api {
     type Code = String;
 
     fn lower(_stage: usize, source: String) -> Result<String, Refused> {

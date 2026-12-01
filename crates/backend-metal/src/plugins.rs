@@ -1,5 +1,5 @@
 //! Tier-1 `.poem` `configure(call, dev)` launcher and MSL dispatch bridge for
-//! `engine-metal` (v6).
+//! `backend-metal` (v6).
 //!
 //! Evaluates `KernelImpl::PoemConfigure` specs from `kernels/metal/**/*.poem`
 //! once per `(symbol, bucket_rows)` shape, caches materialized
@@ -718,7 +718,7 @@ mod tests {
     use super::*;
     use poem_ir::Dtype;
 
-    /// The covers `kernels/metal/arms.poem` declares for engine-metal's Rust
+    /// The covers `kernels/metal/arms.poem` declares for backend-metal's Rust
     /// arms (a configure that launches nothing): a stopgap each real manifest
     /// replaces, so the list changes only by an edit here.
     #[test]

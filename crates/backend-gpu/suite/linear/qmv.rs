@@ -7,8 +7,8 @@
 //! point (SPIR-V's) at every lane split the device's subgroups hold, one
 //! and two columns a lane.
 
-use engine_gpu::kernels_slang::linear::qmm::{self, Qmm};
-use engine_gpu::kernels_slang::{Bank, Tensor};
+use backend_gpu::kernels_slang::linear::qmm::{self, Qmm};
+use backend_gpu::kernels_slang::{Bank, Tensor};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};

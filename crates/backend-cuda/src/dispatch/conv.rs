@@ -71,7 +71,14 @@ impl Run<'_> {
                         GridRule::Upsample {
                             factor,
                             keep_first_frame,
-                        } => (1, factor, [0; 3], [0; 3], [0; 3], u32::from(keep_first_frame)),
+                        } => (
+                            1,
+                            factor,
+                            [0; 3],
+                            [0; 3],
+                            [0; 3],
+                            u32::from(keep_first_frame),
+                        ),
                         GridRule::Shuffle { r, trim_t } => (2, r, [0; 3], [0; 3], [0; 3], trim_t),
                         GridRule::Unshuffle { r } => (3, r, [0; 3], [0; 3], [0; 3], 0),
                         GridRule::AvgDown { factor } => (4, factor, [0; 3], [0; 3], [0; 3], 0),
@@ -168,15 +175,8 @@ impl Run<'_> {
                     let call = poem_ir::BoundCall {
                         symbol: "conv.conv3d".to_owned(),
                         alt: 0,
-                        ins: vec![
-                            Some(*x),
-                            Some(*grid),
-                            Some(*w),
-                            *bias,
-                            None,
-                            Some(*y_grid),
-                        ]
-                        .into(),
+                        ins: vec![Some(*x), Some(*grid), Some(*w), *bias, None, Some(*y_grid)]
+                            .into(),
                         outs: vec![Some(*y)].into(),
                         attrs: vec![
                             poem_ir::BoundAttr::U32(k[0]),

@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::fnv;
-use engine_cuda::{Lane, Shell};
+use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_exec::sanitize::{POISON_F32_BITS, SanitizerWindow, poison_f32_buffer, verify_f32_output};
@@ -87,7 +87,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 /// Captures a real CUDA Graph at `BucketRows(16)` with `DeviceWindowPtr`, then
 /// replays it with `live = 7, offset = 5` and NaN-poisoned padding rows.
 fn run_captured_graph_sanitizer_gate() {
-    let device = engine_cuda::device::Context::bind(0, None).expect("bind cuda device 0");
+    let device = backend_cuda::device::Context::bind(0, None).expect("bind cuda device 0");
     let win = SanitizerWindow::default(); // bucket=16, live=7, offset=5, width=64
     let bucket_rows = BucketRows(win.bucket as u32);
     let live_rows = HostLiveRows(win.live as u32);
@@ -101,10 +101,10 @@ fn run_captured_graph_sanitizer_gate() {
     let host_poison = vec![f32::from_bits(POISON_F32_BITS); win.bucket * win.width];
     let bytes = win.bucket * win.width * size_of::<f32>();
 
-    let mut d_in = engine_cuda::device::Buffer::zeroed(bytes).expect("d_in");
-    let mut d_out = engine_cuda::device::Buffer::zeroed(bytes).expect("d_out");
+    let mut d_in = backend_cuda::device::Buffer::zeroed(bytes).expect("d_in");
+    let mut d_out = backend_cuda::device::Buffer::zeroed(bytes).expect("d_out");
     // HBM DeviceWindowPtr struct: [live_rows, row_offset, lanes, lane_offset].
-    let mut d_win = engine_cuda::device::Buffer::zeroed(16).expect("d_win");
+    let mut d_win = backend_cuda::device::Buffer::zeroed(16).expect("d_win");
     let win_ptr = DeviceWindowPtr(d_win.ptr());
 
     // Capture at full bucket window `[16, 0, 1, 0]` — warm once before capture so
@@ -115,28 +115,28 @@ fn run_captured_graph_sanitizer_gate() {
         .write(0, &capture_win_bytes)
         .expect("upload capture win");
 
-    let x_bucket = engine_cuda::kernels_cuda::Tensor::new(
+    let x_bucket = backend_cuda::kernels_cuda::Tensor::new(
         d_in.ptr(),
         bucket_rows.0,
         win.width as u32,
         Dtype::F32,
     );
-    let mut o_bucket = engine_cuda::kernels_cuda::Tensor::new(
+    let mut o_bucket = backend_cuda::kernels_cuda::Tensor::new(
         d_out.ptr(),
         bucket_rows.0,
         win.width as u32,
         Dtype::F32,
     );
     device.ctx().arm_stage(win_ptr.0);
-    engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bucket, &mut o_bucket)
+    backend_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bucket, &mut o_bucket)
         .expect("warm silu");
     device.synchronize().expect("sync warm");
 
     // Capture the kernel into a real CUDA Graph at BucketRows(16).
-    let graph = engine_cuda::device::graph::Graph::capture(device.stream(), || {
+    let graph = backend_cuda::device::graph::Graph::capture(device.stream(), || {
         device.ctx().arm_stage(win_ptr.0);
-        engine_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bucket, &mut o_bucket)
-            .map_err(|e| engine_cuda::Fault::Unbound {
+        backend_cuda::kernels_cuda::elemwise::pointwise::silu(device.ctx(), x_bucket, &mut o_bucket)
+            .map_err(|e| backend_cuda::Fault::Unbound {
                 what: e.to_string(),
             })
     })
@@ -178,7 +178,7 @@ fn run_captured_graph_sanitizer_gate() {
 
 #[test]
 fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -257,13 +257,13 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
         let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
             .expect("contract");
         drop(source);
-        let mut knobs = engine_cuda::Knobs {
-            chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
+        let mut knobs = backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
             profiles: Some(dir.clone()),
-            ..engine_cuda::Knobs::default()
+            ..backend_cuda::Knobs::default()
         };
         knobs.diagnostics.fuse_chains = false;
-        let mut shell = Shell::load(engine_cuda::Boot {
+        let mut shell = Shell::load(backend_cuda::Boot {
             knobs,
             ..crate::common::boot(
                 trace.clone(),
@@ -329,7 +329,7 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
         let t = poem_compiler::catalog::trace_of(model, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
         let t = poem_compiler::fuse::select::annotate_specs(t, &cuda_catalog, &empty);
         let (t, _) =
-            poem_compiler::fuse::cover::annotate_chains(t, &engine_cuda::synth::serves_region);
+            poem_compiler::fuse::cover::annotate_chains(t, &backend_cuda::synth::serves_region);
         let compiled = poem_compiler::compile_axes(
             &t,
             &poem_compiler::Budgets::of(Budget::new(2, CEILING)),

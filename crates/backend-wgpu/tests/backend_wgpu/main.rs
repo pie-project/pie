@@ -1,21 +1,21 @@
-//! The shared GPU suite (`crates/engine-gpu/suite`) on the first wgpu
+//! The shared GPU suite (`crates/backend-gpu/suite`) on the first wgpu
 //! adapter (lavapipe through wgpu's Vulkan backend will do).
 
 #![cfg(feature = "wgpu")]
 
 /// What the suite takes from this backend.
 mod backend {
-    pub use engine_gpu::serve::{Clips, Lane};
-    pub use engine_wgpu::api::DeviceBoot;
-    pub use engine_wgpu::device::{Api, Buffer, Context, Pipelines};
-    pub use engine_wgpu::encode::Sink;
+    pub use backend_gpu::serve::{Clips, Lane};
+    pub use backend_wgpu::api::DeviceBoot;
+    pub use backend_wgpu::device::{Api, Buffer, Context, Pipelines};
+    pub use backend_wgpu::encode::Sink;
 
-    pub type Handles = engine_gpu::Handles<Api>;
-    pub type Shell = engine_gpu::serve::Shell<Api>;
-    pub type Boot<'a> = engine_gpu::serve::Boot<'a, Api>;
-    pub type Seated<'a> = engine_gpu::serve::Seated<'a, Api>;
+    pub type Handles = backend_gpu::Handles<Api>;
+    pub type Shell = backend_gpu::serve::Shell<Api>;
+    pub type Boot<'a> = backend_gpu::serve::Boot<'a, Api>;
+    pub type Seated<'a> = backend_gpu::serve::Seated<'a, Api>;
     /// The backend's engine.
-    pub type Engine = engine_gpu::api::Gpu<Api>;
+    pub type Engine = backend_gpu::api::Gpu<Api>;
 
     /// wgpu times no frame apart from its own fires here: nothing to watch.
     pub fn watch_frames(_on: bool) {}
@@ -55,9 +55,9 @@ mod backend {
     /// The adapter profile's moe tile rows and sorted rows for `pairs`
     /// routes over `experts`, and its sort's lanes.
     pub fn moe_rows(device: &Context, pairs: u32, experts: u32) -> (u32, u32, u32) {
-        use engine_gpu::backend::Tactics as _;
-        let (profile, _) = engine_wgpu::chip::resolve(&device.chip(), None);
-        let tuning = engine_wgpu::tuning::Tuning::new(profile);
+        use backend_gpu::backend::Tactics as _;
+        let (profile, _) = backend_wgpu::chip::resolve(&device.chip(), None);
+        let tuning = backend_wgpu::tuning::Tuning::new(profile);
         (
             tuning.moe_tile_rows(pairs, experts),
             tuning.moe_sorted_rows(pairs, experts),
@@ -74,26 +74,26 @@ macro_rules! spirv_only {
     };
 }
 
-#[path = "../../../engine-gpu/suite/attn/mod.rs"]
+#[path = "../../../backend-gpu/suite/attn/mod.rs"]
 mod attn;
 mod built_at_load;
-#[path = "../../../engine-gpu/suite/collective/mod.rs"]
+#[path = "../../../backend-gpu/suite/collective/mod.rs"]
 mod collective;
-#[path = "../../../engine-gpu/suite/conv/mod.rs"]
+#[path = "../../../backend-gpu/suite/conv/mod.rs"]
 mod conv;
-#[path = "../../../engine-gpu/suite/elemwise/mod.rs"]
+#[path = "../../../backend-gpu/suite/elemwise/mod.rs"]
 mod elemwise;
-#[path = "../../../engine-gpu/suite/gather/mod.rs"]
+#[path = "../../../backend-gpu/suite/gather/mod.rs"]
 mod gather;
-#[path = "../../../engine-gpu/suite/gpu.rs"]
+#[path = "../../../backend-gpu/suite/gpu.rs"]
 mod gpu;
-#[path = "../../../engine-gpu/suite/linear/mod.rs"]
+#[path = "../../../backend-gpu/suite/linear/mod.rs"]
 mod linear;
-#[path = "../../../engine-gpu/suite/model_logits.rs"]
+#[path = "../../../backend-gpu/suite/model_logits.rs"]
 mod model_logits;
-#[path = "../../../engine-gpu/suite/runtime/mod.rs"]
+#[path = "../../../backend-gpu/suite/runtime/mod.rs"]
 mod runtime;
-#[path = "../../../engine-gpu/suite/sampling/mod.rs"]
+#[path = "../../../backend-gpu/suite/sampling/mod.rs"]
 mod sampling;
-#[path = "../../../engine-gpu/suite/ssm/mod.rs"]
+#[path = "../../../backend-gpu/suite/ssm/mod.rs"]
 mod ssm;

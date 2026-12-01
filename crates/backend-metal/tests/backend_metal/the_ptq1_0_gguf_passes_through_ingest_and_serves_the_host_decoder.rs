@@ -42,11 +42,11 @@ use checkpoint::types::{BackendKind, Encoding, QuantScheme, TensorDecl, Visibili
 use poem::import::Builder;
 use poem::{Dtype, Platform, Weight};
 
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::Tensor;
-use engine_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
-use engine_metal::kernels_metal::linear::qmv;
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
+use backend_metal::kernels_metal::linear::qmv;
 use poem_ir::Dtype as IrDtype;
 
 // The M1a oracle: `ForkBlock { tensor, block_index, bytes: [u8;28], .. }` +

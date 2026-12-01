@@ -3,8 +3,8 @@
 //! Portable non-optimized Slang reference shaders obeying the strict WebGPU
 //! 8-storage-buffer binding budget and `kernels/include/slang_common/pie_layout.slang`.
 
-/// Unified portable Slang Reference Floor source shared by `engine-vulkan` and
-/// `engine-wgpu` under `--no-kernels`.
+/// Unified portable Slang Reference Floor source shared by `backend-vulkan` and
+/// `backend-wgpu` under `--no-kernels`.
 pub const FLOOR_SLANG_SOURCE: &str = r#"
 // Portable Layer 0 Reference Floor for Vulkan (.spv) and WebGPU (.wgsl).
 // Strictly <= 6 storage buffers per entry to stay inside WebGPU's 8-buffer cap.

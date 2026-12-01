@@ -1,9 +1,9 @@
 //! Pointwise activations, binaries, modulation, the timestep and bucket
 //! tables, embed/scale/add, gates and clamps against host references.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::lower::stablehlo::elemwise::{act, clip, gate};
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::lower::stablehlo::elemwise::{act, clip, gate};
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
@@ -48,45 +48,45 @@ fn activations_and_binaries_answer_the_host() {
     let of = b.zeros(Dtype::F32, rows, width);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let o_o = outs[0];
                 let v = act::silu(l.f(), x_v, o_o.landing())?;
                 l.land(o_o, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let o_o = outs[1];
                 let v = act::tanh(l.f(), x_v, o_o.landing())?;
                 l.land(o_o, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let o_o = outs[2];
                 let v = act::gelu_tanh(l.f(), x_v, o_o.landing())?;
                 l.land(o_o, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let o_o = outs[3];
                 let v = act::gelu_erf(l.f(), x_v, o_o.landing())?;
                 l.land(o_o, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let y_v = l.read(y)?;
                 let o_z = outs[4];
                 let v = act::add(l.f(), x_v, y_v, o_z.landing())?;
                 l.land(o_z, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let y_v = l.read(y)?;
                 let o_z = outs[5];
                 let v = act::mul(l.f(), x_v, y_v, o_z.landing())?;
                 l.land(o_z, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(xf)?;
                 let o_o = of;
                 let v = act::silu(l.f(), x_v, o_o.landing())?;
@@ -139,7 +139,7 @@ fn modulation_forms_and_lane_maps_answer_the_host() {
     let rr = b.bf16(r, w, &xs);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let m_v = l.read(m)?;
                 let lane_of_row_v = l.read_opt(None)?;
@@ -154,7 +154,7 @@ fn modulation_forms_and_lane_maps_answer_the_host() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let m_v = l.read(g1)?;
                 let lane_of_row_v = l.read_opt(Some(lane))?;
@@ -169,7 +169,7 @@ fn modulation_forms_and_lane_maps_answer_the_host() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x)?;
                 let m_v = l.read(g1)?;
                 let lane_of_row_v = l.read_opt(Some(lane))?;
@@ -184,7 +184,7 @@ fn modulation_forms_and_lane_maps_answer_the_host() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let r_v = l.read(rr)?;
                 let g_v = l.read(g1)?;
                 let y_v = l.read(y)?;
@@ -262,7 +262,7 @@ fn sinusoid_and_bucket_tables_answer_the_host() {
     let tu = b.zeros(Dtype::F32, heads as u32, span);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let t_v = l.read(t)?;
                 let o_y = y;
                 let v = act::sinusoid(
@@ -276,13 +276,13 @@ fn sinusoid_and_bucket_tables_answer_the_host() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let t_v = l.read(t)?;
                 let o_y = yf;
                 let v = act::sinusoid(l.f(), t_v, 32, 10000.0, true, 2.0, o_y.landing())?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let embedding_v = l.read(e)?;
                 let o_y = tb;
                 let v = act::relative_bucket_bias(
@@ -296,7 +296,7 @@ fn sinusoid_and_bucket_tables_answer_the_host() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let embedding_v = l.read(e)?;
                 let o_y = tu;
                 let v = act::relative_bucket_bias(
@@ -373,27 +373,27 @@ fn gates_and_clamps_answer_the_host() {
     let hi = b.bf16(1, 1, &[1.25]);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let gate_v = l.read(g)?;
                 let x_v = l.read(x1)?;
                 let o_x = x1;
                 let v = gate::sigmoid_mul(l.f(), gate_v, x_v)?;
                 l.land(o_x, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let gate_v = l.read(ghd)?;
                 let x_v = l.read(x2)?;
                 let o_x = x2;
                 let v = gate::sigmoid_mul_heads(l.f(), gate_v, hd as u32, 0.5, x_v)?;
                 l.land(o_x, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x3)?;
                 let o_x = x3;
                 let v = clip::clamp(l.f(), -1.3, 0.7001, x_v)?;
                 l.land(o_x, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(x4)?;
                 let lo_v = l.read(lo)?;
                 let hi_v = l.read(hi)?;

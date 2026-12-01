@@ -11,7 +11,7 @@ use engine::Engine;
 
 #[test]
 fn the_plan_loads_at_the_ceiling_and_fires_below_the_first_rung() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

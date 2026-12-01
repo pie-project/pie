@@ -5,10 +5,10 @@
 //! for bit, an unclamped one clamped at the largest finite f32.
 
 use crate::common::bf16_bytes;
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::Tensor;
-use engine_metal::kernels_metal::linear::mlp;
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::kernels_metal::linear::mlp;
 use poem_ir::Dtype;
 
 fn unit(at: u64) -> f32 {

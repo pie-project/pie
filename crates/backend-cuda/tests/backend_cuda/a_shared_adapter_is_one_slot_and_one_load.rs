@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use backend_cuda::blob::{Adapters, Blobs, Layout, Source};
+use backend_cuda::{AdapterPlane, BankSeat};
 use engine::InstanceId;
-use engine_cuda::blob::{Adapters, Blobs, Layout, Source};
-use engine_cuda::{AdapterPlane, BankSeat};
 
 const LAYERS: u64 = 3;
 const BANK_RANK: u64 = 8;
@@ -87,7 +87,7 @@ struct Landings {
 }
 
 impl Landings {
-    fn land(&self) -> impl FnOnce(u32, &[AdapterPlane<'_>]) -> engine_cuda::Result<()> + '_ {
+    fn land(&self) -> impl FnOnce(u32, &[AdapterPlane<'_>]) -> backend_cuda::Result<()> + '_ {
         move |_slot, planes| {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.planes

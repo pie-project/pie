@@ -1,10 +1,10 @@
 #![cfg(target_vendor = "apple")]
 
 use crate::common::{bf16, noise};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::linear::qmm;
-use engine_metal::kernels_metal::{Bank, Tensor};
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::linear::qmm;
+use backend_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
 /// The device, where it is an Apple10 GPU: the staged tile fills its
@@ -23,7 +23,7 @@ fn every_staged_row_answers_an_affine_reference() {
     let Some(device) = apple10() else {
         return;
     };
-    let tuning = engine_metal::chip::tuning("[kernel]\nqmm = [\"staged\", \"qmv\"]", false);
+    let tuning = backend_metal::chip::tuning("[kernel]\nqmm = [\"staged\", \"qmv\"]", false);
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let cases = [
@@ -163,7 +163,7 @@ fn the_coop_swiglu_is_the_matmul_then_the_swiglu() {
     let Some(device) = apple10() else {
         return;
     };
-    let tuning = engine_metal::chip::tuning("[kernel]\nqmm = [\"staged\", \"qmv\"]", false);
+    let tuning = backend_metal::chip::tuning("[kernel]\nqmm = [\"staged\", \"qmv\"]", false);
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let upload = |bytes: &[u8]| {
@@ -234,7 +234,7 @@ fn the_coop_swiglu_is_the_matmul_then_the_swiglu() {
                 8,
             )
             .expect("gate and up");
-            engine_metal::kernels_metal::linear::mlp::swiglu(&sink, packed, intermediate, two)
+            backend_metal::kernels_metal::linear::mlp::swiglu(&sink, packed, intermediate, two)
                 .expect("swiglu");
             assert!(
                 qmm::staged::coop_swiglu(&sink, &tuning, act, bank, intermediate, one, 8)

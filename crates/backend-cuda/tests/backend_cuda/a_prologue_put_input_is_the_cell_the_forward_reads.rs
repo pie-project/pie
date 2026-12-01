@@ -83,7 +83,7 @@ fn noising_prologue() -> TraceContainer {
 
 #[test]
 fn the_forward_reads_the_latent_its_prologue_put() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }

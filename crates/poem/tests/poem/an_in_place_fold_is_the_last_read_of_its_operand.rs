@@ -1,6 +1,4 @@
-use poem::{
-    Dtype, ForwardHybrid, Input, Platform, Predicate, StateRows, Value, ops, trace_hybrid,
-};
+use poem::{Dtype, ForwardHybrid, Input, Platform, Predicate, StateRows, Value, ops, trace_hybrid};
 use poem_ir::{Elemwise, Operands, Operation, RopeForm, Trace, ValueId};
 
 const WIDTH: u32 = 64;

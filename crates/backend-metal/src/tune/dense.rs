@@ -366,7 +366,7 @@ fn measure_at(
             // Each point the fastest of its rounds: noise only slows a
             // launch, so the fastest is the kernel's, and two measuring
             // boots agree on it where a median moves with the device's
-            // state (engine-gpu's curve rule).
+            // state (backend-gpu's curve rule).
             let times = time_rounds(
                 device,
                 &pipelines,

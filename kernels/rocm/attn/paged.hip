@@ -98,7 +98,7 @@ __device__ __forceinline__ long long kv_token(const Paged& p, int req, int t, in
 
 // ---------------------------------------------------------------- decode --
 
-// A fire's per-lane masks as a decode reads them (`engine-cuda`'s
+// A fire's per-lane masks as a decode reads them (`backend-cuda`'s
 // `mask::stage`): request r's word origin[r] (its boundary; bit 31, the wide
 // bit, says nothing to a decode row, its lane's last) and its plane of bits
 // from byte indptr[r]. Its single row reads key t where t < boundary, else

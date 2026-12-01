@@ -87,7 +87,7 @@ impl Config {
     /// just read, so a person debugging never edits a file to turn a trace on.
     ///
     /// The words themselves are the shell's vocabulary and are parsed there
-    /// (`engine_cuda::Diagnostics`, `engine_metal::Diagnostics`), at boot,
+    /// (`backend_cuda::Diagnostics`, `backend_metal::Diagnostics`), at boot,
     /// where an unknown one refuses by name.
     ///
     /// # Errors

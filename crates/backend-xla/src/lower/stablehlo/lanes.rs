@@ -223,7 +223,7 @@ pub(crate) fn slot_rows(
 ) -> Result<i64, Error> {
     let width = u64::from(bank.width());
     // one row a slot, padded to whole pool rows past a small state's stride
-    // (the state laid as `engine-xla`'s store lays it): its live stride at
+    // (the state laid as `backend-xla`'s store lays it): its live stride at
     // the row's front (`live`)
     if width >= stride {
         return Ok(1);

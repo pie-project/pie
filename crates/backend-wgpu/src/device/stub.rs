@@ -1,5 +1,5 @@
 use crate::api::DeviceBoot;
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
 #[must_use]
 pub fn reservations() -> u64 {
@@ -149,7 +149,7 @@ impl Context {
     }
 
     #[must_use]
-    pub fn books(&self) -> &engine_gpu::Books {
+    pub fn books(&self) -> &backend_gpu::Books {
         match self.never {}
     }
 
@@ -249,7 +249,7 @@ impl Frame {
     }
 }
 
-pub use engine_gpu::backend::OnDone;
+pub use backend_gpu::backend::OnDone;
 
 #[derive(Clone, Debug)]
 pub enum Stamps {}
@@ -266,7 +266,7 @@ impl Pending {
     }
 
     #[must_use]
-    pub fn device_time(&self) -> engine_gpu::submit::DeviceTime {
+    pub fn device_time(&self) -> backend_gpu::submit::DeviceTime {
         match self.never {}
     }
 
@@ -275,7 +275,7 @@ impl Pending {
     }
 }
 
-pub use engine_gpu::Memory;
+pub use backend_gpu::Memory;
 
 #[derive(Clone, Debug)]
 pub struct Buffer {
@@ -283,11 +283,11 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    pub fn zeroed(_device: &Context, _bytes: u64, _owner: engine_gpu::Owner) -> Result<Buffer> {
+    pub fn zeroed(_device: &Context, _bytes: u64, _owner: backend_gpu::Owner) -> Result<Buffer> {
         Err(Fault::Deviceless)
     }
 
-    pub fn host(_device: &Context, _bytes: u64, _owner: engine_gpu::Owner) -> Result<Buffer> {
+    pub fn host(_device: &Context, _bytes: u64, _owner: backend_gpu::Owner) -> Result<Buffer> {
         Err(Fault::Deviceless)
     }
 
@@ -295,7 +295,7 @@ impl Buffer {
         _device: &Context,
         _bytes: u64,
         _kind: Memory,
-        _owner: engine_gpu::Owner,
+        _owner: backend_gpu::Owner,
     ) -> Result<Buffer> {
         Err(Fault::Deviceless)
     }
@@ -362,12 +362,12 @@ impl Buffer {
     }
 }
 
-impl engine_gpu::Buffer<super::Api> for Buffer {
+impl backend_gpu::Buffer<super::Api> for Buffer {
     fn with(
         device: &Context,
         bytes: u64,
         kind: Memory,
-        owner: engine_gpu::Owner,
+        owner: backend_gpu::Owner,
     ) -> Result<Buffer> {
         Buffer::with(device, bytes, kind, owner)
     }

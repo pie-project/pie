@@ -107,7 +107,7 @@ fn armed_bodies_replay_across_segment_churn() {
         0,
         "a fire after ready recorded a body: the load arms every one before ready"
     );
-    if <crate::backend::Api as engine_gpu::serve::Serve>::RECORDS {
+    if <crate::backend::Api as backend_gpu::serve::Serve>::RECORDS {
         assert_eq!(
             shell.unkept_serving(),
             0,

@@ -1,5 +1,5 @@
 //! Lazy-connecting host-bridged communicator table ([`HostBridge`]) shared by
-//! GPU backends (`engine-cuda`, `engine-gpu`, `engine-metal`) for cross-process
+//! GPU backends (`backend-cuda`, `backend-gpu`, `backend-metal`) for cross-process
 //! remote/heterogeneous PP P2P and host-mediated collectives.
 
 use std::collections::BTreeMap;

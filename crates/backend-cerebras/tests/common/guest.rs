@@ -1,12 +1,12 @@
 //! The guest's denoise loop over flux2-mini's `denoise` reading, driven through
 //! `CerebrasEngine::submit` as the runtime drives a pass.
 
+use backend_cerebras::reading::Denoise;
 use engine::caps::Capabilities;
 use engine::channel::{ChannelId, ChannelRegistration, ChannelSeed};
 use engine::fire::{Attachment, FrameSubmission, InputFeed, Lane, Readout, Step, StepVoxels};
 use engine::program::{InstanceBinding, InstanceId, ProgramRegistration};
 use engine::{Channels, Engine, Programs};
-use engine_cerebras::reading::Denoise;
 use eta_dsl::prelude::*;
 use eta_ir::registry::{Axis, EngineCaps, GeometryClass, OutputDecl, Stage};
 use poem_ir::Request;
@@ -113,7 +113,7 @@ pub struct Ran {
 /// The guest's loop of `steps` steps over the text rows `context` on an engine `load`ed with
 /// flux2-mini, submitted a step a frame.
 pub fn loop_on(
-    engine: &mut engine_cerebras::CerebrasEngine,
+    engine: &mut backend_cerebras::CerebrasEngine,
     caps: &Capabilities,
     steps: u32,
     context: &[f32],
@@ -123,7 +123,7 @@ pub fn loop_on(
 
 /// [`loop_on`] with a context lane of `context_rows` rows (fewer than the program's class).
 pub fn loop_on_rows(
-    engine: &mut engine_cerebras::CerebrasEngine,
+    engine: &mut backend_cerebras::CerebrasEngine,
     caps: &Capabilities,
     steps: u32,
     context: &[f32],

@@ -1,4 +1,4 @@
-//! The runtime's engine ([`engine_gpu::api`]) bound to WebGPU: a step's
+//! The runtime's engine ([`backend_gpu::api`]) bound to WebGPU: a step's
 //! guest passes run where its rows land, off the submitting thread.
 
 use std::path::PathBuf;
@@ -9,8 +9,8 @@ use engine::transfer::{DeviceReach, MemoryDomain};
 use eta_ir::registry::PortMask;
 
 #[cfg(feature = "wgpu")]
-use engine_gpu::api::refusal;
-use engine_gpu::api::{Envelope, Host, PendingStep, program_attachments};
+use backend_gpu::api::refusal;
+use backend_gpu::api::{Envelope, Host, PendingStep, program_attachments};
 
 use crate::device::Api;
 
@@ -42,7 +42,7 @@ pub struct DeviceBoot {
 
     /// A test's device whose platform states a bound on one GPU submission
     /// (as Android's KGSL states 2 s): the bound every serving step is held
-    /// to, in place of the platform's (`engine_gpu::rates::
+    /// to, in place of the platform's (`backend_gpu::rates::
     /// stated_submit_bound`). Test builds only (`test-limits`): no config
     /// or profile reaches it.
     #[cfg(feature = "test-limits")]
@@ -50,7 +50,7 @@ pub struct DeviceBoot {
 
     /// A test's load whose harness states what the test fires: its fires
     /// laid to the rows its budgets state, in place of the fire-top rule's fire
-    /// top (`engine_gpu::serve::Serve::fires_stated`). Test builds only
+    /// top (`backend_gpu::serve::Serve::fires_stated`). Test builds only
     /// (`test-limits`): no config or profile reaches it.
     #[cfg(feature = "test-limits")]
     pub fires_stated: bool,
@@ -75,7 +75,7 @@ impl Default for DeviceBoot {
     }
 }
 
-pub type Wgpu = engine_gpu::api::Gpu<Api>;
+pub type Wgpu = backend_gpu::api::Gpu<Api>;
 
 impl Host for Api {
     const KIND: &'static str = "wgpu";
@@ -98,7 +98,7 @@ impl Host for Api {
             .with(eta_ir::registry::Port::Fold)
             .with(eta_ir::registry::Port::AttnMask)
             // Each beam's parent: the engine keeps the beams' page lists
-            // (`engine_gpu::beam`).
+            // (`backend_gpu::beam`).
             .with(eta_ir::registry::Port::Parents)
     }
 
@@ -143,7 +143,7 @@ impl Host for Api {
     ) -> EngineResult<()> {
         'attachments: for attachment in &step.attachments {
             // Device geometry resolves every port its lanes read, the
-            // shared engine's ([`engine_gpu::program::device_lanes`]).
+            // shared engine's ([`backend_gpu::program::device_lanes`]).
             if gpu.programs.geometry(attachment.instance)
                 == Some(eta_ir::registry::GeometryClass::DeviceGeometry)
             {
@@ -156,7 +156,7 @@ impl Host for Api {
                     continue;
                 }
             };
-            if let Some(why) = engine_gpu::api::overreach(attachment, lane_count) {
+            if let Some(why) = backend_gpu::api::overreach(attachment, lane_count) {
                 envelope.refused(step, attachment, &why, faulted);
                 continue;
             }
@@ -250,10 +250,10 @@ fn defer_attachments(
     gpu: &mut Wgpu,
     step: &Step,
     at: engine::StepDone,
-    landed: &engine_gpu::serve::Landed,
+    landed: &backend_gpu::serve::Landed,
     wrote: Vec<engine::KvWrites>,
     faulted: Vec<engine::LaneFault>,
-    fed: Option<engine_gpu::settle::FedCheck>,
+    fed: Option<backend_gpu::settle::FedCheck>,
 ) -> EngineResult<()> {
     #[cfg(feature = "wgpu")]
     {
@@ -269,7 +269,7 @@ fn defer_attachments(
         let passes: Vec<crate::program::DeferredPass<'_>> = program_attachments(step)
             .map(|attachment| crate::program::DeferredPass {
                 instance: attachment.instance,
-                lanes: engine_gpu::api::attachment_lanes(attachment),
+                lanes: backend_gpu::api::attachment_lanes(attachment),
                 seats: (attachment.lane..attachment.lane + attachment.lanes.max(1))
                     .map(|lane| {
                         let mut seats: Vec<crate::guest::run::Readout<'_>> = shell
@@ -300,7 +300,7 @@ fn defer_attachments(
                     .collect(),
             })
             .collect();
-        let done = sink.clone().map(|sink| engine_gpu::settle::Done {
+        let done = sink.clone().map(|sink| backend_gpu::settle::Done {
             at,
             sink,
             wrote,
@@ -336,7 +336,7 @@ fn run_prologues(
     }
     let device = gpu.loaded()?.device().clone();
     let programs = &gpu.programs;
-    engine_gpu::api::each_pass(prologues, "prologue", faulted, |attachment| {
+    backend_gpu::api::each_pass(prologues, "prologue", faulted, |attachment| {
         programs.fire_prologue(&device, attachment.instance)
     });
     Ok(())

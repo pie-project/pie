@@ -20,7 +20,7 @@ fn fnv(name: &str) -> u64 {
     hash
 }
 
-/// A plane's values by its name, as engine-cuda's EP micro writes its
+/// A plane's values by its name, as backend-cuda's EP micro writes its
 /// checkpoint: the same for one rank's whole bank and a rank's slots.
 fn plane(name: &str, count: usize) -> Vec<f32> {
     let norm = name.ends_with("norm");

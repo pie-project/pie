@@ -1,7 +1,7 @@
 #![cfg(feature = "device")]
 #![allow(unsafe_code)]
 
-use engine_cuda::store::{Pools, kv};
+use backend_cuda::store::{Pools, kv};
 use poem::{Dtype, Platform};
 use poem_exec::store::kv::Paging;
 
@@ -9,8 +9,8 @@ const PAGE: u32 = 16;
 const CONTEXT: u32 = 256;
 const SLOTS: u32 = 4;
 
-fn copy(dst: u64, src: u64, bytes: usize, kind: engine_cuda::device::rt::cudaMemcpyKind) {
-    use engine_cuda::device::rt;
+fn copy(dst: u64, src: u64, bytes: usize, kind: backend_cuda::device::rt::cudaMemcpyKind) {
+    use backend_cuda::device::rt;
     // SAFETY: both spans are live: one a host buffer of `bytes`, the other a
     // page of a plane the export says is mapped.
     let said = unsafe {
@@ -26,9 +26,11 @@ fn copy(dst: u64, src: u64, bytes: usize, kind: engine_cuda::device::rt::cudaMem
 
 #[test]
 fn an_exported_kv_stays_mapped() {
-    use engine_cuda::device::rt::cudaMemcpyKind::{cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice};
+    use backend_cuda::device::rt::cudaMemcpyKind::{
+        cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice,
+    };
 
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
@@ -42,10 +44,10 @@ fn an_exported_kv_stays_mapped() {
     let facts = kv::probe(&trace).expect("the micro trace's cache rows probe");
     let paging = Paging::of(PAGE, CONTEXT, SLOTS, u64::from(SLOTS * CONTEXT / PAGE))
         .expect("a pool of four full sequences");
-    let (free, total) = engine_cuda::store::device_memory().expect("the card reports its memory");
+    let (free, total) = backend_cuda::store::device_memory().expect("the card reports its memory");
     let mut pools = Pools::reserve(
         0,
-        engine_cuda::device::elastic::ceiling_of(
+        backend_cuda::device::elastic::ceiling_of(
             total,
             total - free,
             engine::Allowance {

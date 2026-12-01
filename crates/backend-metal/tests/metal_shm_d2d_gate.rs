@@ -11,8 +11,8 @@
 
 use std::process::Command;
 
-use engine_metal::comm_shm::MetalShmGroup;
-use engine_metal::{Buffer, Context};
+use backend_metal::comm_shm::MetalShmGroup;
+use backend_metal::{Buffer, Context};
 
 fn run_worker(rank: u32, shm_name: &str) {
     let ctx = Context::bind().expect("bind Apple Metal context");

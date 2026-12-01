@@ -14,10 +14,10 @@
 
 use std::path::Path;
 
+use backend_metal::serve::Seated;
+use backend_metal::store::layout::{FIXED, LIST, WINDOWS};
+use backend_metal::{Lane, Shell};
 use engine::fire::{FoldLen, Lineage, WindowFold};
-use engine_metal::serve::Seated;
-use engine_metal::store::layout::{FIXED, LIST, WINDOWS};
-use engine_metal::{Lane, Shell};
 use poem::{Dtype, Platform};
 
 use super::a_scattered_pool_serves_the_same_logits::{
@@ -84,7 +84,7 @@ fn a_lagged_window_fold_over_two_windows_serves_the_folded_logits() {
     // One case at a time, its fixture built under the lock too: each takes
     // much of the device beside the host memory its checkpoint holds.
     let _heavy = crate::common::one_heavy_load();
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }
@@ -157,7 +157,7 @@ impl Placed {
 /// then decodes past the ring's wrap; every step's logits agree within two
 /// bf16 units and the argmax.
 fn lagged(model: &str, fixture: &Fixture, context: u32, prompt: u32) {
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping: no Metal device");
         return;
     }

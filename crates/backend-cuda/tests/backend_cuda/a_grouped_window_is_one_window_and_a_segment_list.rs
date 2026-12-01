@@ -1,12 +1,12 @@
-use engine_cuda::window::{Copies, Windows};
+use backend_cuda::window::{Copies, Windows};
 use poem::Platform;
 use poem_compiler::{Budget, CompiledModel, DeviceProfile, FamilyCosts, compile};
 use poem_exec::fire::{Lane, compose};
 
 use poem_ir::Trace;
 
-fn test_slots() -> engine_cuda::window::Slots {
-    engine_cuda::window::Slots::new(8, 512, 8, 1, 4096, 2, 512, false)
+fn test_slots() -> backend_cuda::window::Slots {
+    backend_cuda::window::Slots::new(8, 512, 8, 1, 4096, 2, 512, false)
 }
 
 const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";

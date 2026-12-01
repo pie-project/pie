@@ -2,10 +2,10 @@
 //! kernels (`kernels-cuda/kernels/conv/*.cu`, `attn/voxel.cu`). Every fire holds two clips
 //! of different boxes and trailing rows no lane covers.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::lower::stablehlo::attn::voxel::Segment;
+use backend_xla::lower::stablehlo::conv::{self, Conv3d, GridRule, TimePad};
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::lower::stablehlo::attn::voxel::Segment;
-use engine_xla::lower::stablehlo::conv::{self, Conv3d, GridRule, TimePad};
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
@@ -199,7 +199,7 @@ fn conv3d_answers_by_gather_and_by_convolution() {
     if !b
         .run(|ctx| {
             for (conv, wt, yg, y, yb, cache, y_clips, _) in &runs {
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let y_grid_v = l.read(*yg)?;
                     let grid_v = l.read(gt)?;
                     let x_v = l.read(xt)?;
@@ -221,7 +221,7 @@ fn conv3d_answers_by_gather_and_by_convolution() {
                     )?;
                     l.land(o_y, v)
                 })?;
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let w_v = l.read(*wt)?;
                     let x_v = l.read(xt)?;
                     let cache_v = l.read_opt(*cache)?;
@@ -283,7 +283,7 @@ fn grid_rules_map_each_box() {
     if !b
         .run(|ctx| {
             for (rule, y) in rules.iter().zip(&outs) {
-                engine_xla::lower::lower(ctx, |l| {
+                backend_xla::lower::lower(ctx, |l| {
                     let grid_v = l.read(g)?;
                     let o_y = *y;
                     let v = conv::rule::derive_grid(l.f(), grid_v, *rule, o_y.landing())?;
@@ -389,7 +389,7 @@ fn group_norm_and_attention_stay_inside_their_clip() {
     let scale = 0.3f32;
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let grid_v = l.read(g)?;
                 let x_v = l.read(xt)?;
                 let weight_v = l.read(w)?;
@@ -409,13 +409,13 @@ fn group_norm_and_attention_stay_inside_their_clip() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let grid_v = l.read(g)?;
                 let q_v = l.read(qt)?;
                 let k_v = l.read(kt)?;
                 let v_v = l.read(vt)?;
                 let o_y = a;
-                let v = engine_xla::lower::stablehlo::attn::voxel::attention(
+                let v = backend_xla::lower::stablehlo::attn::voxel::attention(
                     l.f(),
                     q_v,
                     k_v,
@@ -428,13 +428,13 @@ fn group_norm_and_attention_stay_inside_their_clip() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let grid_v = l.read(g)?;
                 let q_v = l.read(qt)?;
                 let k_v = l.read(kt)?;
                 let v_v = l.read(vt)?;
                 let o_y = af;
-                let v = engine_xla::lower::stablehlo::attn::voxel::attention(
+                let v = backend_xla::lower::stablehlo::attn::voxel::attention(
                     l.f(),
                     q_v,
                     k_v,
@@ -614,7 +614,7 @@ fn resamples_move_voxels_between_clip_layouts() {
     );
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let y_grid_v = l.read(ug)?;
                 let grid_v = l.read(g)?;
                 let x_v = l.read(xt)?;
@@ -631,7 +631,7 @@ fn resamples_move_voxels_between_clip_layouts() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let y_grid_v = l.read(dg)?;
                 let grid_v = l.read(g)?;
                 let x_v = l.read(xt)?;
@@ -647,7 +647,7 @@ fn resamples_move_voxels_between_clip_layouts() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let y_grid_v = l.read(dg)?;
                 let grid_v = l.read(g)?;
                 let x_v = l.read(xt)?;
@@ -663,7 +663,7 @@ fn resamples_move_voxels_between_clip_layouts() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let y_grid_v = l.read(sg)?;
                 let grid_v = l.read(dg)?;
                 let x_v = l.read(pk)?;
@@ -680,7 +680,7 @@ fn resamples_move_voxels_between_clip_layouts() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let y_grid_v = l.read(g)?;
                 let grid_v = l.read(dg)?;
                 let x_v = l.read(pk4)?;
@@ -696,7 +696,7 @@ fn resamples_move_voxels_between_clip_layouts() {
                 )?;
                 l.land(o_y, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let y_grid_v = l.read(ag)?;
                 let grid_v = l.read(g)?;
                 let x_v = l.read(xt)?;
@@ -851,7 +851,7 @@ fn a_frame_cache_gathers_and_stores_each_clip_slot() {
     let cache = b.zeros(Dtype::Bf16, cache_rows as u32, c as u32);
     if !b
         .run(|ctx| {
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let grid_v = l.read(g)?;
                 let slot_ids_v = l.read(sl)?;
                 let slab_v = l.read(st)?;
@@ -866,7 +866,7 @@ fn a_frame_cache_gathers_and_stores_each_clip_slot() {
                 )?;
                 l.land(o_cache, v)
             })?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::lower(ctx, |l| {
                 let grid_v = l.read(g)?;
                 let slot_ids_v = l.read(sl)?;
                 let x_v = l.read(xt)?;

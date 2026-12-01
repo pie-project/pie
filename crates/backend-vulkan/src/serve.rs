@@ -1,12 +1,12 @@
-//! The shared shell ([`engine_gpu::serve`]) bound to Vulkan: a step's frame
+//! The shared shell ([`backend_gpu::serve`]) bound to Vulkan: a step's frame
 //! is kept and replayed where it repeats, and lands when its fence signals.
 
 use std::collections::BTreeMap;
 
-use engine_gpu::serve::{Landed, Launch, Plan, Prepared, ReadSpan, Serve, Shell, rows_from};
+use backend_gpu::serve::{Landed, Launch, Plan, Prepared, ReadSpan, Serve, Shell, rows_from};
 
 use crate::device::{Api, Buffer, Context, Frame, Pending, Pipelines};
-use engine_gpu::error::{Fault, Result};
+use backend_gpu::error::{Fault, Result};
 
 /// What the shell keeps of Vulkan's own: the frames kept to replay, and
 /// what each harvested step read out, for readers behind it on the queue.
@@ -24,7 +24,7 @@ pub struct Shelf {
 
     /// The host room every guest pass stages its host-held roots through
     /// and reads its status and puts back into
-    /// ([`engine_gpu::guest::ring`]): laid here, before the pool is sized.
+    /// ([`backend_gpu::guest::ring`]): laid here, before the pool is sized.
     #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
     pub(crate) guest: GuestRing,
 
@@ -182,7 +182,7 @@ fn note_fill(
 }
 
 /// The guest plane's ring of host room, a berth a pass in flight.
-pub type GuestRing = std::sync::Arc<engine_gpu::guest::ring::Ring<Buffer>>;
+pub type GuestRing = std::sync::Arc<backend_gpu::guest::ring::Ring<Buffer>>;
 
 struct LandedSeat {
     arm: usize,
@@ -241,7 +241,7 @@ impl Serve for Api {
     /// where the forward left them in its span.
     const READS_SPAN: bool = true;
 
-    const TARGET: engine_gpu::kernels_slang::Target = engine_gpu::kernels_slang::Target::Spirv;
+    const TARGET: backend_gpu::kernels_slang::Target = backend_gpu::kernels_slang::Target::Spirv;
 
     fn table_align(device: &Context) -> u64 {
         device.table_align()
@@ -297,10 +297,10 @@ impl Serve for Api {
     fn time_kernels(
         device: &Context,
         tuning: &crate::tuning::Tuning,
-        tier: engine_gpu::kernels_slang::Tier,
+        tier: backend_gpu::kernels_slang::Tier,
         max_submit: Option<std::time::Duration>,
         launch: f64,
-        kernels: &[engine_gpu::kernels_slang::linear::gemm::Tactic],
+        kernels: &[backend_gpu::kernels_slang::linear::gemm::Tactic],
         pieces: &[u32],
         plane: (u32, u32),
         rows: u32,
@@ -313,7 +313,7 @@ impl Serve for Api {
                 started.elapsed().as_nanos() as u64,
             ))
         };
-        engine_gpu::rates::time_kernels::<Api, _>(
+        backend_gpu::rates::time_kernels::<Api, _>(
             device, tuning, tier, &timer, max_submit, launch, kernels, pieces, plane, rows,
         )
     }
@@ -321,10 +321,10 @@ impl Serve for Api {
     fn time_for_bound(
         device: &Context,
         tuning: &crate::tuning::Tuning,
-        tier: engine_gpu::kernels_slang::Tier,
+        tier: backend_gpu::kernels_slang::Tier,
         max_submit: std::time::Duration,
-        at: &engine_gpu::rates::ForBound,
-    ) -> Result<engine_gpu::rates::BoundTimes> {
+        at: &backend_gpu::rates::ForBound,
+    ) -> Result<backend_gpu::rates::BoundTimes> {
         let timer = |frame: crate::device::Frame| {
             let started = std::time::Instant::now();
             let span = frame.commit_spanned()?;
@@ -333,7 +333,7 @@ impl Serve for Api {
                 started.elapsed().as_nanos() as u64,
             ))
         };
-        engine_gpu::rates::for_bound::<Api, _>(device, tuning, tier, &timer, max_submit, at)
+        backend_gpu::rates::for_bound::<Api, _>(device, tuning, tier, &timer, max_submit, at)
     }
 
     fn save_rates(
@@ -375,9 +375,9 @@ impl Serve for Api {
         }
     }
 
-    fn tier(_device: &Context) -> engine_gpu::kernels_slang::Tier {
+    fn tier(_device: &Context) -> backend_gpu::kernels_slang::Tier {
         // Vulkan's tactics read their own tuning, not the tier.
-        engine_gpu::kernels_slang::Tier::Subgroup
+        backend_gpu::kernels_slang::Tier::Subgroup
     }
 
     fn compiled(pipelines: &Pipelines) -> u64 {
@@ -405,7 +405,7 @@ impl Serve for Api {
         device: &'f Context,
         frame: &'f Frame,
         pipelines: &'f Pipelines,
-        handles: &'f engine_gpu::Handles<Api>,
+        handles: &'f backend_gpu::Handles<Api>,
     ) -> crate::encode::Sink<'f> {
         crate::encode::Sink::new(device, frame, pipelines, handles)
     }
@@ -413,7 +413,7 @@ impl Serve for Api {
     const BINDS_AT_LOAD: bool = false;
 
     fn bind_frame(_device: &Context) -> Result<Frame> {
-        Err(engine_gpu::error::Fault::Unbound {
+        Err(backend_gpu::error::Fault::Unbound {
             what: "a bind walk on Vulkan, which keeps no descriptor set per set of views".into(),
         })
     }
@@ -445,9 +445,9 @@ impl Serve for Api {
         device.stamps()
     }
 
-    fn fire_timing(device: &Context) -> Result<engine_gpu::submit::FireTiming> {
+    fn fire_timing(device: &Context) -> Result<backend_gpu::submit::FireTiming> {
         if device.writes_timestamps() {
-            Ok(engine_gpu::submit::FireTiming::Timestamps)
+            Ok(backend_gpu::submit::FireTiming::Timestamps)
         } else {
             Err(Fault::Unbound {
                 what: format!(
@@ -455,7 +455,7 @@ impl Serve for Api {
                      (timestampValidBits 0, or timestampPeriod 0): under the platform's stated \
                      bound on one GPU submission each fire's time moves the scale the next \
                      fires are estimated at",
-                    engine_gpu::backend::Context::name(device)
+                    backend_gpu::backend::Context::name(device)
                 ),
             })
         }
@@ -483,8 +483,8 @@ impl Serve for Api {
         pipelines: &Pipelines,
         readout: &[Buffer],
         weights_stream: bool,
-        fires: engine_gpu::serve::FireBound,
-        guest: engine_gpu::serve::GuestRoom,
+        fires: backend_gpu::serve::FireBound,
+        guest: backend_gpu::serve::GuestRoom,
     ) -> Result<Shelf> {
         // An arm's fire block holds what its widest fire lays: each dispatch's
         // group counts and its scalars at the uniform alignment, each with
@@ -498,7 +498,7 @@ impl Serve for Api {
         let scalars = most.min(512);
         // The recurrent copies' run tables, each its own place in the block
         // at the uniform alignment, as many as the widest fire lays
-        // (`engine_gpu::rs::run_tables`, the bound a fire's seat copies by).
+        // (`backend_gpu::rs::run_tables`, the bound a fire's seat copies by).
         let tables = fires.run_tables * (fires.run_table_bytes.next_multiple_of(uniform) + uniform);
         let per_dispatch = 16 + scalars.next_multiple_of(uniform) + uniform + storage;
         // A recording moves every readout copy with the copier (its table,
@@ -518,14 +518,14 @@ impl Serve for Api {
         device.lay_staging()?;
         // Every guest pass stages and reads back through a berth of one
         // ring of host room, laid for the frames in flight
-        // ([`engine_gpu::guest::ring::ring_bytes`]).
-        let ring = engine_gpu::guest::ring::ring_bytes(guest.chunk_bytes, guest.seats);
-        let guest = engine_gpu::guest::ring::Ring::new(
+        // ([`backend_gpu::guest::ring::ring_bytes`]).
+        let ring = backend_gpu::guest::ring::ring_bytes(guest.chunk_bytes, guest.seats);
+        let guest = backend_gpu::guest::ring::Ring::new(
             Buffer::with(
                 device,
                 ring,
-                engine_gpu::Memory::Host,
-                engine_gpu::books::owners::GUEST,
+                backend_gpu::Memory::Host,
+                backend_gpu::books::owners::GUEST,
             )?,
             ring,
         );
@@ -624,13 +624,13 @@ impl Serve for Api {
 
     fn plan(shell: &mut Shell<Api>, prepared: &mut Prepared<'_, Api>) -> Result<Plan<Api>> {
         // The kinds no recording holds, which the load states eager
-        // (by name, `engine_gpu::api`): the custom-mask buffer grows (a recording
+        // (by name, `backend_gpu::api`): the custom-mask buffer grows (a recording
         // would keep the one it outgrew); a fire landing snapshots binds a
         // table of its own; a token table streamed with no ring lays its
         // misses in a stage of its own; a split step submits a layer at a
         // time (a recording replays as one submit: a step past the
         // platform's bound on one submission walks a layer at a time by the
-        // shell's own admission, `engine_gpu::submit`; whole, a 512x512 VAE
+        // shell's own admission, `backend_gpu::submit`; whole, a 512x512 VAE
         // decode outlasts one Adreno submission and loses the device).
         let split = prepared.bindings.voxels.is_some();
         let key = (shell.shelf.recorder.records()
@@ -1197,7 +1197,7 @@ impl Serve for Api {
                 tracing::debug!(recorded, filled, "vulkan filled a fire shape");
                 Ok(pending)
             }
-            None => frame.commit_async(Some(on_done as engine_gpu::backend::OnDone)),
+            None => frame.commit_async(Some(on_done as backend_gpu::backend::OnDone)),
         }
     }
 
@@ -1246,7 +1246,7 @@ impl Serve for Api {
         // Under a stated submit bound, the step's device time from its
         // timestamps, read now its fence was waited (`Shell::timed`).
         if flight.estimate.is_some() || shell.spans_wanted() {
-            let time = engine_gpu::submit::DeviceTime::default();
+            let time = backend_gpu::submit::DeviceTime::default();
             match flight.api.pending.span_ns()? {
                 Some(ns) => time.set(ns),
                 None => time.unread(),
@@ -1309,7 +1309,7 @@ fn keyed(shell: &Shell<Api>, p: &Prepared<'_, Api>, reads: bool) -> crate::recor
     // So a recording replays as the fire's keys grow.
     let mut caches = p.caches.clone();
     for pool in &mut caches.0 {
-        if let engine_gpu::run::CachePool::Kv(kv) = pool {
+        if let backend_gpu::run::CachePool::Kv(kv) = pool {
             kv.page_indices.rows = 0;
         }
     }
@@ -1337,7 +1337,7 @@ fn keyed(shell: &Shell<Api>, p: &Prepared<'_, Api>, reads: bool) -> crate::recor
         key.hashed(
             &lane
                 .scores
-                .map(|room| (engine_gpu::backend::Buffer::slab_id(&room.buffer), room.at)),
+                .map(|room| (backend_gpu::backend::Buffer::slab_id(&room.buffer), room.at)),
         );
     }
 
@@ -1345,7 +1345,7 @@ fn keyed(shell: &Shell<Api>, p: &Prepared<'_, Api>, reads: bool) -> crate::recor
 }
 
 /// An output a lane read out: its seat, offset, element count, dtype and name.
-pub type ReadSeat<'a> = engine_gpu::serve::ReadSeat<'a, Api>;
+pub type ReadSeat<'a> = backend_gpu::serve::ReadSeat<'a, Api>;
 
 /// What a step read out, for readers on the device behind it.
 pub trait Seats {
@@ -1388,7 +1388,7 @@ fn next_frame(shell: &mut Shell<Api>, prepared: &Prepared<'_, Api>) {
     // GEMM's widest row tile carries its rows in its commands; a wider
     // one reads them from the fire block, one body for every row count
     // of its rung.
-    let tile = *engine_gpu::kernels_slang::linear::gemm::VECTOR_ROWS
+    let tile = *backend_gpu::kernels_slang::linear::gemm::VECTOR_ROWS
         .last()
         .expect("the vector GEMM states its row tiles");
     let decode = prepared.seats.iter().all(|seat| seat.rows == 1);

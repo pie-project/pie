@@ -25,7 +25,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use engine_metal::{Boot, Lane, Shell};
+use backend_metal::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_compiler::catalog::{import_of, trace_of};
@@ -262,10 +262,10 @@ pub(crate) fn try_load(dir: &Path, w: Dtype, rotate: bool) -> Result<Shell, Stri
         context: 128,
         slots: 4,
         runahead: engine::runahead::Runahead::F1,
-        residency: engine_metal::ResidencyPlan::default(),
+        residency: backend_metal::ResidencyPlan::default(),
         allowance: engine::Allowance::WHOLE,
         profiles: None,
-        top: engine_metal::Top::EveryRung,
+        top: backend_metal::Top::EveryRung,
         measure: engine::rates::Measuring::Time,
     })
     .and_then(|mut shell| shell.raise_whole().map(|()| shell))
@@ -386,7 +386,7 @@ fn the_kv_rotation_is_the_unrotated_forward() {
         "the rotated path emits four Hadamards (q,k,v,o) per attention layer"
     );
 
-    if !engine_metal::device::present() {
+    if !backend_metal::device::present() {
         eprintln!("skipping the forward invariant: this machine publishes no Metal device");
         return;
     }

@@ -5,11 +5,11 @@
 //! a GPU qmm stages its decoded tile), so the references round the decoded
 //! weight the same way and then accumulate in f64.
 
+use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::handle::{Bank, Tensor};
+use backend_xla::lower::stablehlo::hlo::f16_bits;
+use backend_xla::lower::stablehlo::linear::{kquant, quant};
 use dtype::Dtype;
-use engine_xla::bench::{Bench, assert_close, round_bf16};
-use engine_xla::handle::{Bank, Tensor};
-use engine_xla::lower::stablehlo::hlo::f16_bits;
-use engine_xla::lower::stablehlo::linear::{kquant, quant};
 
 fn hash(i: usize, seed: u32) -> u32 {
     (i as u32)
@@ -211,14 +211,14 @@ fn affine_banks_at_every_group_and_width_answer_the_host() {
     if !b
         .run(|ctx| {
             for c in &cases {
-                engine_xla::lower::linear::quant(ctx, false, x, c.bank, c.y)?;
-                engine_xla::lower::linear::quant(ctx, false, xbig, c.bank, c.yb)?;
+                backend_xla::lower::linear::quant(ctx, false, x, c.bank, c.y)?;
+                backend_xla::lower::linear::quant(ctx, false, xbig, c.bank, c.yb)?;
             }
-            engine_xla::lower::linear::quant(ctx, false, xf, u4, f32s[0])?;
-            engine_xla::lower::linear::quant(ctx, false, xfb, u4, f32s[1])?;
-            engine_xla::lower::linear::quant(ctx, false, xf, mx, f32s[2])?;
-            engine_xla::lower::linear::quant(ctx, false, xfb, mx, f32s[3])?;
-            engine_xla::lower::linear::quant(ctx, true, x, u4, lm)
+            backend_xla::lower::linear::quant(ctx, false, xf, u4, f32s[0])?;
+            backend_xla::lower::linear::quant(ctx, false, xfb, u4, f32s[1])?;
+            backend_xla::lower::linear::quant(ctx, false, xf, mx, f32s[2])?;
+            backend_xla::lower::linear::quant(ctx, false, xfb, mx, f32s[3])?;
+            backend_xla::lower::linear::quant(ctx, true, x, u4, lm)
         })
         .unwrap()
     {
@@ -475,8 +475,8 @@ fn every_k_quant_scheme_answers_the_host() {
     if !b
         .run(|ctx| {
             for c in &cases {
-                engine_xla::lower::linear::kquant(ctx, false, x, c.w, c.y)?;
-                let scheme = engine_xla::lower::linear::kquant_to_affine(
+                backend_xla::lower::linear::kquant(ctx, false, x, c.w, c.y)?;
+                let scheme = backend_xla::lower::linear::kquant_to_affine(
                     ctx, c.w, k as u32, c.codes, c.scales, c.biases,
                 )?;
                 assert_eq!(kquant::affine_group(scheme), c.group);
@@ -487,10 +487,10 @@ fn every_k_quant_scheme_answers_the_host() {
                     group: c.group,
                     bits: 8,
                 };
-                engine_xla::lower::linear::quant(ctx, false, x, bank, c.ya)?;
-                engine_xla::lower::linear::quant(ctx, false, xbig, bank, c.yb)?;
+                backend_xla::lower::linear::quant(ctx, false, x, bank, c.ya)?;
+                backend_xla::lower::linear::quant(ctx, false, xbig, bank, c.yb)?;
             }
-            engine_xla::lower::linear::kquant(ctx, true, x, lm_w, lm)
+            backend_xla::lower::linear::kquant(ctx, true, x, lm_w, lm)
         })
         .unwrap()
     {
@@ -575,9 +575,9 @@ fn nvfp4_answers_the_host() {
     let yb = b.zeros(Dtype::Bf16, big as u32, n as u32);
     if !b
         .run(|ctx| {
-            engine_xla::lower::linear::nvfp4(ctx, false, x, c, s, ts, y)?;
-            engine_xla::lower::linear::nvfp4(ctx, false, xbig, c, s, ts, yb)?;
-            engine_xla::lower::linear::nvfp4(ctx, true, x, c, s, ts, lm)
+            backend_xla::lower::linear::nvfp4(ctx, false, x, c, s, ts, y)?;
+            backend_xla::lower::linear::nvfp4(ctx, false, xbig, c, s, ts, yb)?;
+            backend_xla::lower::linear::nvfp4(ctx, true, x, c, s, ts, lm)
         })
         .unwrap()
     {
@@ -655,8 +655,8 @@ fn block_fp8_at(n: usize) {
     let landed = std::cell::Cell::new(false);
     if !b
         .run(|ctx| {
-            engine_xla::lower::linear::quant(ctx, false, x, bank, y)?;
-            engine_xla::lower::lower(ctx, |l| {
+            backend_xla::lower::linear::quant(ctx, false, x, bank, y)?;
+            backend_xla::lower::lower(ctx, |l| {
                 let a = l.read(xbig)?;
                 let w = l.bank(quant::bank_view(bank))?;
                 let tuning = l.tuning();

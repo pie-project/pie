@@ -2,7 +2,7 @@
 //! host reference: `g = -exp(a_log) softplus(a + dt_bias)` and `beta =
 //! sigmoid(b)`, the softplus past its linear cut included.
 
-use engine_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise, row_cuts};
@@ -46,7 +46,7 @@ fn the_gdn_gates_answer_the_reference() {
             &|g, o| {
                 g.run(|c| {
                     for &span in &spans {
-                        engine_gpu::kernels_slang::ssm::gdn_prep::gdn_prep(
+                        backend_gpu::kernels_slang::ssm::gdn_prep::gdn_prep(
                             c,
                             bat,
                             dtt,

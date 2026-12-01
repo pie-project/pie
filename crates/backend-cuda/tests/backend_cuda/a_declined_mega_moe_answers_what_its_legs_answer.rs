@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::fnv;
+use backend_cuda::{Lane, Shell};
 use checkpoint::contract::ModelContract;
-use engine_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{Binding, ParamSource, Trace};
@@ -79,12 +79,12 @@ fn logits(trace: &Trace, container: &Path, mega: bool, prompt: &[u32]) -> Vec<f3
         poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
             .expect("a container of the plan's own planes is read by its own names");
     drop(source);
-    let chip = engine_cuda::chip::profile(&format!("[fuse]\nmoe_mega = {mega}\n"));
-    let staged = Shell::stage(engine_cuda::Boot {
-        knobs: engine_cuda::Knobs {
+    let chip = backend_cuda::chip::profile(&format!("[fuse]\nmoe_mega = {mega}\n"));
+    let staged = Shell::stage(backend_cuda::Boot {
+        knobs: backend_cuda::Knobs {
             chip: Some(chip),
-            pin: Some((engine_cuda::Graphs::Off, None)),
-            ..engine_cuda::Knobs::default()
+            pin: Some((backend_cuda::Graphs::Off, None)),
+            ..backend_cuda::Knobs::default()
         },
         ..crate::common::boot(
             trace.clone(),
@@ -111,20 +111,20 @@ fn logits(trace: &Trace, container: &Path, mega: bool, prompt: &[u32]) -> Vec<f3
 
 #[test]
 fn a_declined_mega_moe_answers_what_its_legs_answer() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
     // A backend whose fusions hold no mega-MoE (ROCm) never forms one, so
     // it has no declined one to answer for.
-    if !engine_cuda::specs()
+    if !backend_cuda::specs()
         .iter()
         .any(|spec| spec.symbol == "fused.moe_mega")
     {
         eprintln!("skipping: this backend forms no `fused.moe_mega`");
         return;
     }
-    let catalog = poem_compiler::kernels::builtin_catalog(engine_cuda::KERNEL_TARGET);
+    let catalog = poem_compiler::kernels::builtin_catalog(backend_cuda::KERNEL_TARGET);
     let empty = std::collections::BTreeMap::new();
     for name in ROWS {
         let row = poem_compiler::catalog::deployment(name)

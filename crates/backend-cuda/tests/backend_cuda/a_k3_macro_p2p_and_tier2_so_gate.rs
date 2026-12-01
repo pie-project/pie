@@ -16,10 +16,10 @@
 
 use std::ffi::{CString, c_void};
 
+use backend_cuda::device::Context;
+use backend_cuda::device::alloc::Buffer;
+use backend_cuda::layout_abi::PieSeqKvMeta;
 use cudarc::driver::sys as dr;
-use engine_cuda::device::Context;
-use engine_cuda::device::alloc::Buffer;
-use engine_cuda::layout_abi::PieSeqKvMeta;
 use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
 use poem_ir::{BoundAttr, Dtype, KernelImpl};
 
@@ -134,7 +134,7 @@ impl NvrtcMod {
         let src = poem_compiler::kernels::builtin_kernel_source(rel_path)
             .unwrap_or_else(|| panic!("embedded kernel source `{rel_path}` missing"));
         let compiled =
-            engine_cuda::jit::compile_nvrtc(rel_path, src, target_arch, &[], &[], entries)
+            backend_cuda::jit::compile_nvrtc(rel_path, src, target_arch, &[], &[], entries)
                 .unwrap_or_else(|e| panic!("NVRTC compile `{rel_path}` failed: {e}"));
         let mut module: dr::CUmodule = core::ptr::null_mut();
         #[allow(unsafe_code)]
@@ -214,7 +214,7 @@ impl Drop for NvrtcMod {
 
 #[test]
 fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -281,7 +281,7 @@ fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
     let device = Context::bind(0, None).expect("bind GPU 0");
     let (cc_major, cc_minor) = device.capability();
     let stream = device.stream();
-    let arch = engine_cuda::jit::gpu_arch_flag(cc_major as u32, cc_minor as u32, false);
+    let arch = backend_cuda::jit::gpu_arch_flag(cc_major as u32, cc_minor as u32, false);
     let null_win: u64 = 0;
 
     // --- 3a. `pie_gdn_gates` ---

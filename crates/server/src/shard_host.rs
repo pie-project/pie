@@ -45,7 +45,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     // Validate backend availability eagerly before opening the TLS listener.
     match engine_kind.as_str() {
         "cpu" => {}
-        #[cfg(feature = "engine-cuda")]
+        #[cfg(feature = "backend-cuda")]
         "cuda" => {}
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         "metal" => {}
@@ -59,7 +59,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     let factory: BackendFactory = Arc::new(move || -> engine::error::Result<Box<dyn Backend>> {
         let _ = (&home, &device, &checkpoint_override);
         #[cfg(any(
-            feature = "engine-cuda",
+            feature = "backend-cuda",
             feature = "vulkan",
             feature = "wgpu",
             all(feature = "metal", target_vendor = "apple")
@@ -90,20 +90,20 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 .with_auth_token(token_for_backend.clone());
                 Ok(Box::new(cpu))
             }
-            #[cfg(feature = "engine-cuda")]
+            #[cfg(feature = "backend-cuda")]
             "cuda" => {
-                let boot = engine_cuda::DeviceBoot {
-                    ordinal: engine_cuda::ordinal_of(device.as_deref().unwrap_or("cuda:0")),
-                    world: engine_cuda::World::default(),
+                let boot = backend_cuda::DeviceBoot {
+                    ordinal: backend_cuda::ordinal_of(device.as_deref().unwrap_or("cuda:0")),
+                    world: backend_cuda::World::default(),
                     comm: None,
-                    knobs: engine_cuda::Knobs {
+                    knobs: backend_cuda::Knobs {
                         profiles: Some(home.join("profiles")),
                         measuring: engine::rates::Measuring::of(false),
-                        ..engine_cuda::Knobs::default()
+                        ..backend_cuda::Knobs::default()
                     },
                     cache_dir: Some(crate::disk::engine_cache_dir(&home)),
                 };
-                let eng = engine_cuda::open(boot, runtime::engine::load::contract_for)
+                let eng = backend_cuda::open(boot, runtime::engine::load::contract_for)
                     .map_err(|e| engine::error::Error::Load(e.to_string()))?;
                 Ok(wrap(Box::new(eng)))
             }
@@ -112,7 +112,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                 let cache_dir = crate::disk::engine_cache_dir(&home);
                 let boot_doc = crate::backend::metal_boot_doc(None, &home, &cache_dir, false);
                 let eng =
-                    engine_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                    backend_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;
                 Ok(wrap(Box::new(eng)))
             }
@@ -128,7 +128,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                     false,
                 );
                 let eng =
-                    engine_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                    backend_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;
                 Ok(wrap(Box::new(eng)))
             }
@@ -142,7 +142,7 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
                     false,
                 );
                 let eng =
-                    engine_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
+                    backend_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                         .map_err(|e| engine::error::Error::Load(e.to_string()))?;
                 Ok(wrap(Box::new(eng)))
             }

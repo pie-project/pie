@@ -425,7 +425,7 @@ pub fn plan_prefill(
 /// split and padded grid follow from its carved rows and lanes alone,
 /// never from the keys or the live rows, so every replay of that body asks
 /// exactly this. The load sizes the prefill grant as the most of it over
-/// the compositions its lattice arms (`engine_cuda::inputs`).
+/// the compositions its lattice arms (`backend_cuda::inputs`).
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_graph_float_bytes(
     rows: u32,

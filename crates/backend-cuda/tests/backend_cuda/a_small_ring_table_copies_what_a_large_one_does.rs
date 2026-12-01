@@ -1,7 +1,7 @@
 #![cfg(feature = "device")]
 
-use engine_cuda::device::Buffer;
-use engine_cuda::serve::ring_table::{RUN_BYTES, RingTable};
+use backend_cuda::device::Buffer;
+use backend_cuda::serve::ring_table::{RUN_BYTES, RingTable};
 
 /// Runs past what the table holds go out in several launches over it, in
 /// the stream's order, and land the bytes one launch over a large table
@@ -9,12 +9,12 @@ use engine_cuda::serve::ring_table::{RUN_BYTES, RingTable};
 /// both reused while earlier copies stand.
 #[test]
 fn a_small_ring_table_copies_what_a_large_one_does() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
     const RUNS: usize = 4001;
-    let device = engine_cuda::device::ctx::Context::bind(0, None).expect("the device binds");
+    let device = backend_cuda::device::ctx::Context::bind(0, None).expect("the device binds");
     // Run `i` copies `8 + i % 7` words from a place of its own to another,
     // the runs' order scrambled.
     let run_bytes = |i: usize| 8 * (8 + i % 7);
@@ -43,8 +43,8 @@ fn a_small_ring_table_copies_what_a_large_one_does() {
         table
             .copy(device.stream(), &runs, |at, count| {
                 launches += 1;
-                engine_cuda::kernels_cuda::runtime::channel::copy_runs(device.ctx(), at, count)
-                    .map_err(engine_cuda::Fault::from)
+                backend_cuda::kernels_cuda::runtime::channel::copy_runs(device.ctx(), at, count)
+                    .map_err(backend_cuda::Fault::from)
             })
             .expect("the runs go out");
         device.synchronize().expect("the stream drains");

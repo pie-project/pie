@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::fnv;
-use engine_cuda::{Lane, Shell};
+use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{Binding, ParamSource, Trace};
@@ -74,7 +74,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 #[test]
 fn a_pie_kernels_pack_and_no_kernels_floor_match_on_gpu() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
@@ -105,13 +105,13 @@ fn a_pie_kernels_pack_and_no_kernels_floor_match_on_gpu() {
 
     // 1. `--no-kernels` Reference Floor (`0` Binding::Pack covers).
     let floor_logits = {
-        let knobs = engine_cuda::Knobs {
-            chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
+        let knobs = backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
             profiles: Some(dir.clone()),
             no_kernels: true,
             ..Default::default()
         };
-        let mut shell = Shell::load(engine_cuda::Boot {
+        let mut shell = Shell::load(backend_cuda::Boot {
             knobs,
             ..crate::common::boot(
                 base_trace.clone(),
@@ -156,13 +156,13 @@ fn a_pie_kernels_pack_and_no_kernels_floor_match_on_gpu() {
 
     // 2. Consolidated `pie-kernels-cuda` pack active (`PieKernelVtable` dispatch).
     let pack_logits = {
-        let knobs = engine_cuda::Knobs {
-            chip: Some(engine_cuda::chip::profile(OPS_ONLY)),
+        let knobs = backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
             profiles: Some(dir.clone()),
             no_kernels: false,
             ..Default::default()
         };
-        let mut shell = Shell::load(engine_cuda::Boot {
+        let mut shell = Shell::load(backend_cuda::Boot {
             knobs,
             ..crate::common::boot(
                 base_trace.clone(),

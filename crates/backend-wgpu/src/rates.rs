@@ -1,10 +1,10 @@
-//! The device's rates on wgpu ([`engine_gpu::rates::measure`]): the
+//! The device's rates on wgpu ([`backend_gpu::rates::measure`]): the
 //! matmul and the copy timed by the adapter's timestamps (the frame's span)
 //! where it grants them, else by the host's clock around submit and wait.
 //! A browser's load calls it (its adapter is masked, so no profile states
 //! its rates); so does `pie tune wgpu --rates`.
 
-use engine_gpu::error::Result;
+use backend_gpu::error::Result;
 
 use crate::device::{Api, Context, Frame};
 
@@ -23,10 +23,10 @@ pub fn provenance(device: &str) -> (&'static str, String) {
 }
 
 /// The bound the platform states on one GPU submission, the same the
-/// native Vulkan engine states ([`engine_gpu::rates::stated_submit_bound`]):
+/// native Vulkan engine states ([`backend_gpu::rates::stated_submit_bound`]):
 /// wgpu submits through the same driver, whose watchdog loses the device
 /// past it.
-pub use engine_gpu::rates::stated_submit_bound;
+pub use backend_gpu::rates::stated_submit_bound;
 
 /// `tuning` with every roofline constant stated
 /// (`engine::rates::rates_at_load`, every engine's rule): as its layers
@@ -49,7 +49,7 @@ pub fn at_load(
         provenance: provenance(&measured.name),
         registry: crate::chip::registry(),
     });
-    let (chip, resident) = engine_gpu::rates::resolve_at_load(
+    let (chip, resident) = backend_gpu::rates::resolve_at_load(
         tuning.profile().clone(),
         save,
         device.left(),
@@ -63,16 +63,16 @@ pub fn at_load(
 }
 
 /// `[rates] resident_workgroups` timed where a load skips measuring and no
-/// layer states it (`engine_gpu::rates::resident_for_skip`): the
+/// layer states it (`backend_gpu::rates::resident_for_skip`): the
 /// workgroups, and the ms it took.
 fn resident_for_skip(
     device: &Context,
     tuning: &crate::tuning::Tuning,
     max_submit: Option<std::time::Duration>,
 ) -> Result<(f64, u128)> {
-    let tier = <Api as engine_gpu::serve::Serve>::tier(device);
+    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     let timer = timer();
-    engine_gpu::rates::resident_for_skip::<Api, _>(device, tuning, tier, &timer, max_submit)
+    backend_gpu::rates::resident_for_skip::<Api, _>(device, tuning, tier, &timer, max_submit)
 }
 
 /// The rates of `device` that `stated` lacks (every one where it states
@@ -94,12 +94,12 @@ pub fn measure_saying(
     stated: &profile::rates::Rates,
     say: &mut dyn FnMut(&str),
 ) -> Result<engine::rates::Measured> {
-    let tier = <Api as engine_gpu::serve::Serve>::tier(device);
+    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     let timer = timer();
-    let mut measured = engine_gpu::rates::measure_saying::<Api, _>(
+    let mut measured = backend_gpu::rates::measure_saying::<Api, _>(
         device, tuning, tier, &timer, max_submit, stated, say,
     )?;
-    // Stated as measured on this adapter (`engine_gpu::stored`).
+    // Stated as measured on this adapter (`backend_gpu::stored`).
     measured.rates.measured_on = Some(device.measured_on());
     Ok(measured)
 }
@@ -126,14 +126,14 @@ pub fn save_rates(
     };
     engine::rates::save_rates(&save, &rates)
         .map(drop)
-        .map_err(|why| engine_gpu::Fault::Device {
+        .map_err(|why| backend_gpu::Fault::Device {
             call: "rates at load",
             why,
         })
 }
 
 /// `tuning` with each dense kernel's curve at each of the model's `shapes`
-/// to `top_rows` (`engine_gpu::rates::shapes_at_load`), saved to the user's
+/// to `top_rows` (`backend_gpu::rates::shapes_at_load`), saved to the user's
 /// profile under `profiles`, each timed frame under `max_submit` where the
 /// device states one.
 #[allow(clippy::too_many_arguments)]
@@ -147,7 +147,7 @@ pub fn shapes_at_load(
     top_rows: u32,
     measuring: engine::rates::Measuring,
 ) -> Result<crate::tuning::Tuning> {
-    let tier = <Api as engine_gpu::serve::Serve>::tier(device);
+    let tier = <Api as backend_gpu::serve::Serve>::tier(device);
     // Each point timed by the device's two timestamps around its frame (a
     // spanned frame, written between passes, where the device enabled
     // timestamps): the host's wait swings a frame more than the kernels it
@@ -166,7 +166,7 @@ pub fn shapes_at_load(
         provenance: provenance(&measured.name),
         registry: crate::chip::registry(),
     });
-    let chip = engine_gpu::rates::shapes_at_load::<Api, _>(
+    let chip = backend_gpu::rates::shapes_at_load::<Api, _>(
         device,
         &tuning,
         tier,

@@ -6,13 +6,13 @@
 //! lane's replayed rows folded first and its own rows landed, a lane longer
 //! than one staged pass and a prompt lane's snapshots among them.
 
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::ssm::{
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::ssm::{
     self, Committed, Paged, RS_SNAPSHOTS, Snapshots, VerifyGates,
 };
-use engine_metal::kernels_metal::tensor::RecurrentPool;
-use engine_metal::kernels_metal::{StateMap, Tensor};
+use backend_metal::kernels_metal::tensor::RecurrentPool;
+use backend_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;
 
 const K_HEADS: u32 = 16;
@@ -361,7 +361,7 @@ fn walks_agree(bench: &Bench, lanes: &Lanes, snaps: Option<(&[i32], &[i32])>) {
     let own_y = bench.zeroed(own, Y_WIDTH, Dtype::F32);
     let old = committed(&lanes.old_slots);
     let new = committed(&lanes.new_slots);
-    let tuning = engine_metal::chip::tuning("", false);
+    let tuning = backend_metal::chip::tuning("", false);
     let work = bench.zeroed(lanes.rows.len() as u32, BANK_FLOATS as u32, Dtype::F32);
     bench.run(&|sink| {
         ssm::gdn_prep(sink, x.ba, x.dt_bias, x.a_log, ext_gates).expect("the gate prep");

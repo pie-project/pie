@@ -6,10 +6,10 @@
 
 use std::sync::Arc;
 
+use backend_cuda::device::Context;
+use backend_cuda::program::Endpoint;
+use backend_cuda::program::session::{Fired, Launched};
 use engine::{ChannelId, ProgramRegistration};
-use engine_cuda::device::Context;
-use engine_cuda::program::Endpoint;
-use engine_cuda::program::session::{Fired, Launched};
 use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
@@ -62,14 +62,14 @@ fn program() -> TraceContainer {
 
 #[test]
 fn a_cell_no_op_reads_is_taken_and_not_copied() {
-    if !engine_cuda::device::present() {
+    if !backend_cuda::device::present() {
         eprintln!("no CUDA device: skipping");
         return;
     }
     let bound = crate::bound::logits(program(), 16).expect("the program binds");
     let stages = compile_bound(&bound);
     let context = Context::bind(0, None).expect("a device context");
-    let backend = Backend::parse(engine_cuda::api::CODEGEN).expect("the engine's codegen backend");
+    let backend = Backend::parse(backend_cuda::api::CODEGEN).expect("the engine's codegen backend");
     let registration = ProgramRegistration {
         program_hash: bound.hash,
         emitted_kernels: emit_program(backend, &stages, &bound),
@@ -127,7 +127,7 @@ fn a_cell_no_op_reads_is_taken_and_not_copied() {
         let head = session.cursor(TOKENS).expect("the channel").head;
         let (at, bytes) = session.cell(TOKENS as usize, head).expect("the cell");
         let garbage = vec![MARK.wrapping_add(round as u8); bytes as usize];
-        engine_cuda::device::alloc::stage_raw(stream, at, &garbage).expect("the cell is marked");
+        backend_cuda::device::alloc::stage_raw(stream, at, &garbage).expect("the cell is marked");
 
         let fired = plane.fire(&context, instance).expect("the fire runs");
         assert!(matches!(fired, Fired::Committed), "{fired:?}");
@@ -139,7 +139,7 @@ fn a_cell_no_op_reads_is_taken_and_not_copied() {
         );
         assert_eq!(session.cursor(TOKENS).expect("the channel").head, head + 1);
         let mut held = vec![0u8; bytes as usize];
-        engine_cuda::device::alloc::copy_d2h_on(stream, at, &mut held).expect("the cell reads");
+        backend_cuda::device::alloc::copy_d2h_on(stream, at, &mut held).expect("the cell reads");
         assert_eq!(held, garbage, "the port's cell is not copied");
     }
     // Back-pressure: with no cell behind its port a fire does not fly.

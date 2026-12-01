@@ -14,6 +14,8 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use backend_gpu::store::layout::{FIXED, LIST, RS};
+use backend_gpu::submit::{Admitted, StepRows};
 use engine::Engine;
 use engine::channel::ChannelId;
 use engine::chunk::{ChunkFacts, Growth, ShapeId, SlotKind};
@@ -24,8 +26,6 @@ use engine::fire::{
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::program::{InstanceBinding, InstanceId};
 use engine::{StepDone, StepOutcome};
-use engine_gpu::store::layout::{FIXED, LIST, RS};
-use engine_gpu::submit::{Admitted, StepRows};
 use eta_ir::container::{
     ChanDType, ChannelDecl, HostRole, PortBinding, PortSource, StageProgram, TraceContainer,
 };
@@ -370,7 +370,7 @@ impl Model {
     }
 
     /// The bound the load holds its steps to, held to `bound`.
-    fn held(&mut self, bound: f64) -> engine_gpu::submit::SubmitBound {
+    fn held(&mut self, bound: f64) -> backend_gpu::submit::SubmitBound {
         let shell = self.engine.loaded_mut().expect("loaded");
         shell.hold_to(bound);
         shell
@@ -569,7 +569,7 @@ fn a_device_fold_replays_what_a_host_fold_replays() {
 
 /// Under a stated submit bound small enough that one layer of a step of two
 /// 256-row qwen35-tiny prompts (attention and gated-delta layers) is past
-/// it, the step is cut lane by lane, then by rows (`engine_gpu::submit::
+/// it, the step is cut lane by lane, then by rows (`backend_gpu::submit::
 /// next_cut`), each lane's recurrent state carried in its own record: both
 /// prompts' logits, and a decode of both after, are what the step served
 /// whole under a roomy bound. The tight load is held to a bound between a

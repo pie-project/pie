@@ -23,10 +23,10 @@
 //! unpack (nibble-8)*scale).
 
 use crate::common::{bf16_bits_to_f32, f32_to_bf16_bits};
-use engine_metal::device::{Buffer, Context, Handles, Pipelines};
-use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::Tensor;
-use engine_metal::kernels_metal::attn::kv_codec;
+use backend_metal::device::{Buffer, Context, Handles, Pipelines};
+use backend_metal::encode::Sink;
+use backend_metal::kernels_metal::Tensor;
+use backend_metal::kernels_metal::attn::kv_codec;
 use poem_ir::Dtype;
 
 const BLOCK: usize = 256;

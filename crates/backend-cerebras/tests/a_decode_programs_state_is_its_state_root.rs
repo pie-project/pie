@@ -2,7 +2,7 @@
 //! recurrent column a region), and the engine reads it from there alone; a program compiled
 //! before the root is refused.
 
-use engine_cerebras::reading::Reading;
+use backend_cerebras::reading::Reading;
 
 fn decode(model: &str, lanes: u32) -> (tempfile::TempDir, Reading) {
     let trace = poem_compiler::catalog::repository()
@@ -10,7 +10,7 @@ fn decode(model: &str, lanes: u32) -> (tempfile::TempDir, Reading) {
         .unwrap_or_else(|| panic!("{model} parses"))
         .trace(poem_ir::Platform::Cerebras);
     let dir = tempfile::tempdir().expect("a scratch directory");
-    engine_cerebras::kernels_cerebras::compile::stream::compile_decode(
+    backend_cerebras::kernels_cerebras::compile::stream::compile_decode(
         &trace,
         256,
         lanes,
@@ -31,7 +31,7 @@ fn a_paged_programs_lanes_pages_and_rows_are_its_state_roots() {
     assert_eq!(g.lanes, 4);
     assert!(g.pages > 1 && g.size >= 64, "{g:?}");
     // every attention PE takes the page tables and the rows
-    let n = |rs: &[engine_cerebras::sdk::Rect]| rs.iter().map(|r| r.w * r.h).sum::<i32>();
+    let n = |rs: &[backend_cerebras::sdk::Rect]| rs.iter().map(|r| r.w * r.h).sum::<i32>();
     assert!(n(&r.ptab) > 0 && n(&r.rowp) >= n(&r.ptab));
     // the description is the file's `state` alone: the old keys are refused
     let at = dir.path().join("host.json");

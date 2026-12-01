@@ -1,6 +1,6 @@
 """Greedy text completion, device-carried — the Python twin of `text-completion`.
 
-Same program as `examples/text-completion/src/lib.rs`, traced from
+Same program as `inferlets/text-completion/src/lib.rs`, traced from
 Python: one prefill pass whose greedy pick seeds the decode once, then a
 1-wide decode pass whose token is loop-carried on the device (`reduce_argmax`
 in the epilogue, put straight back into the channel `embed` reads) with the

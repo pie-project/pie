@@ -5,9 +5,9 @@
 //! cell closed too. Each pass adds one to the cell's second word and puts it
 //! on a reader ring. Skipped without a PJRT plugin.
 
+use backend_xla::store::layout::CHANNEL;
 use engine::channel::{ChannelId, ChannelRegistration, ChannelSeed};
 use engine::program::{BindExtents, InstanceBinding, InstanceId, ProgramId};
-use engine_xla::store::layout::CHANNEL;
 use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
 use eta_ir::op::Op;
 use eta_ir::registry::{GeometryClass, Stage};
