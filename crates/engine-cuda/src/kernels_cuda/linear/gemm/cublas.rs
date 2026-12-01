@@ -155,9 +155,18 @@ pub(crate) fn act_x_wt(
     let handle: cublasHandle_t = ctx.cublas(op)?.cast::<cublasContext>();
     let call = Call { act, w, y, m, n, k };
     let tuning = ctx.tuning();
-    // A product bound by its weight's read streams it once.
+    // A product bound by its weight's read streams it once. During a size-only
+    // walk with route measurement active (`ctx.routes().is_some()`), keep
+    // falling through after `Skinny` so `LT_WORKSPACE` is also sized for any
+    // bucket where `routes_by_body()` later forces `Serves::Lt`.
     if let Some(skeleton) = streamed(ctx, Epilogue::store(), w, m, n, k) {
-        return skeleton.fire(ctx, Epilogue::store(), w, act, &[], &[y], None, m, n, k);
+        skeleton.fire(ctx, Epilogue::store(), w, act, &[], &[y], None, m, n, k)?;
+        if !(crate::kernels_cuda::sizing::active()
+            && matches!(skeleton, Skeleton::Skinny)
+            && ctx.routes().is_some())
+        {
+            return Ok(());
+        }
     }
     // A prefill's wide product on cuBLAS's own algorithm with a split's
     // partials summed in bf16, as torch runs it by default
@@ -281,7 +290,12 @@ pub(crate) fn anchored(
     }
     if let Some(skeleton) = streamed(ctx, epi, w, m, n, k) {
         skeleton.fire(ctx, epi, w, act, ins, outs, paging, m, n, k)?;
-        return Ok(true);
+        if !(crate::kernels_cuda::sizing::active()
+            && matches!(skeleton, Skeleton::Skinny)
+            && ctx.routes().is_some())
+        {
+            return Ok(true);
+        }
     }
     if let [out] = outs
         && epi.parts() == 1
