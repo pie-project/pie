@@ -2366,7 +2366,7 @@ mod tests {
                     shape: shape.clone(),
                     dtype: *dtype,
                     source: ParamSource::Checkpoint,
-                    shard: Shard::Replicated,
+                    shard: Split::Replicated,
                     layout: ParamLayout::Natural,
                     placement: ParamPlacement::Device,
                     experts: None,
