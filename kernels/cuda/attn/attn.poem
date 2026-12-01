@@ -2718,7 +2718,7 @@ def _qkv_fused_write(call, dev):
 kernel(
     "fused.qkv_fused_qknorm_rope_vnorm_write",
     target = "cuda",
-    stage = "pre",
+    stage = "post_anchor",
     ins = ["packed", "positions", "cache", "write_page", "write_offset", "q_norm", "k_norm"],
     outs = ["q"],
     variants = [
@@ -2730,7 +2730,7 @@ kernel(
     "fused.qkv_fused_qknorm_rope_vnorm_write",
     form = "padded",
     target = "cuda",
-    stage = "pre",
+    stage = "post_anchor",
     ins = ["packed", "positions", "cache", "write_page", "write_offset", "q_norm", "k_norm"],
     outs = ["q"],
     variants = [

@@ -214,12 +214,34 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
         .collect();
     row_order.sort_unstable();
     row_order.dedup();
+    // Same re-densification for `ExpertAtom.layer` over surviving `Residency::Expert`
+    // params so promoted/resident expert banks do not leave gaps.
+    let mut expert_order: Vec<u32> = out
+        .iter()
+        .filter_map(|r| match r {
+            Residency::Expert(atom) => atom.layer,
+            _ => None,
+        })
+        .collect();
+    expert_order.sort_unstable();
+    expert_order.dedup();
     for slot in &mut out {
-        if let Residency::Rows(atom) = slot
-            && let Some(node_at) = atom.layer
-            && let Ok(rank) = row_order.binary_search(&node_at)
-        {
-            atom.layer = u32::try_from(rank).ok();
+        match slot {
+            Residency::Rows(atom) => {
+                if let Some(node_at) = atom.layer
+                    && let Ok(rank) = row_order.binary_search(&node_at)
+                {
+                    atom.layer = u32::try_from(rank).ok();
+                }
+            }
+            Residency::Expert(atom) => {
+                if let Some(group) = atom.layer
+                    && let Ok(rank) = expert_order.binary_search(&group)
+                {
+                    atom.layer = u32::try_from(rank).ok();
+                }
+            }
+            Residency::Resident => {}
         }
     }
     out
