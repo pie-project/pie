@@ -192,6 +192,12 @@ impl Shell {
         self.pipelines.take_unbuilt()
     }
 
+    /// The host-bridged collectives (host round trips) and the fires that
+    /// ran one since last taken: `Tally::HostSync` and `Tally::Eager`.
+    pub fn take_host_bridged(&self) -> (u64, u64) {
+        self.host_bridged.take()
+    }
+
     /// The step set the runtime's builder forms over this load
     /// ([`engine::StepShapes::of`] of [`engine::StepRules::runtime`] over the
     /// load's own facts), for a walk the load request did not hand one.

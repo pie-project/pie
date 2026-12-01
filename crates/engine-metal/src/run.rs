@@ -194,6 +194,8 @@ pub enum StructSlot {
 pub(crate) struct HostStaging<'c> {
     pub device: &'c crate::device::Context,
     pub slot: &'c std::cell::RefCell<Option<crate::device::Buffer>>,
+    /// Host-bridged collectives this walk ran.
+    pub ran: &'c std::cell::Cell<u64>,
 }
 
 pub struct Run<'c> {
@@ -502,6 +504,13 @@ impl<'c> Run<'c> {
         self.handles
             .bind(buf, 0, buf.bytes())
             .map_err(|fault| run_fault(format!("host collective staging: {fault}")))
+    }
+
+    /// One more host-bridged collective run by this walk (a host round trip).
+    pub(crate) fn note_host_bridged(&self) {
+        if let Some(staging) = self.host_staging.as_ref() {
+            staging.ran.set(staging.ran.get() + 1);
+        }
     }
 
     /// Whether host-bridged `comm` services collectives around this walk.

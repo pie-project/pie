@@ -450,6 +450,10 @@ pub struct Shell {
     /// Shared staging a host-bridged collective (cross-host TP over `comm`)
     /// blits a private arena operand through.
     comm_coll_staging: std::cell::RefCell<Option<Buffer>>,
+    /// Host-bridged collectives run since last taken (each a host round
+    /// trip: the device drained, the operand reduced over `comm`), and the
+    /// fires that ran one, for the live tallies.
+    host_bridged: std::cell::Cell<(u64, u64)>,
     /// True when `resolve_step_control` already ran guest prologues for the next
     /// submitted step so `FrameShell::prepare` does not fire them twice.
     pre_resolved_prologues: bool,
@@ -2053,6 +2057,7 @@ impl PreparedLoad<'_> {
             comm_recv_staging: std::cell::RefCell::new(None),
             comm_send_staging: std::cell::RefCell::new(None),
             comm_coll_staging: std::cell::RefCell::new(None),
+            host_bridged: std::cell::Cell::new((0, 0)),
             pre_resolved_prologues: false,
             #[cfg(target_vendor = "apple")]
             tp: None,
