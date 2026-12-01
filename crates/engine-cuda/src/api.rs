@@ -599,7 +599,9 @@ impl Engine for Cuda {
             rank: coord.tp_rank,
             size: coord.tp_size.max(1),
         };
-        self.overlay_root = coord.pp_size.saturating_sub(1) * coord.tp_size.max(1);
+        self.overlay_root = comm_cfg
+            .overlay_root
+            .unwrap_or_else(|| coord.pp_size.saturating_sub(1) * coord.tp_size.max(1));
         let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
         if !bridge.is_empty() {
             self.host_comm = Some(Arc::new(bridge));

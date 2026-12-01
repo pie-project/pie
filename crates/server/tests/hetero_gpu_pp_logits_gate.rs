@@ -123,6 +123,7 @@ fn hetero_gpu_pp2_teacher_forced_logits_rel_rmse_gate() {
                 topology: comm::CommTopology::Star,
                 listen_addr: None,
             }],
+            overlay_root: None,
         },
         global_analysis: None,
     };

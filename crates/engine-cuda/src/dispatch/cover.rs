@@ -58,7 +58,9 @@ impl Run<'_> {
                         .map_or((&[][..], 0u32), |s| (s.reads.as_slice(), s.width));
                     if let Ok(forms) = crate::synth::forms(self.values(), &cover.ins, reads, |v| {
                         Some(self.tensor(v).dtype)
-                    }) && self.region_kernel(key, width, &forms).is_none()
+                    }) && self
+                        .region_kernel(key, width, &forms, &cover.outs)
+                        .is_none()
                     {
                         continue;
                     }

@@ -1136,6 +1136,13 @@ fn push_pp_edge_channels(
     transport: comm::CommTransportKind,
     auth: &comm::CommAuth,
 ) {
+    let gpu_device_transport = matches!(
+        transport,
+        comm::CommTransportKind::CudaIpc
+            | comm::CommTransportKind::HipIpc
+            | comm::CommTransportKind::Nccl
+            | comm::CommTransportKind::Rccl
+    );
     if s > 0 {
         let idx = s - 1;
         let tp_src = tp_per_stage[idx as usize];
@@ -1147,7 +1154,7 @@ fn push_pp_edge_channels(
                 src_stage: idx,
                 dst_stage: s,
             },
-            transport: if is_1to1 {
+            transport: if is_1to1 || gpu_device_transport {
                 transport
             } else {
                 comm::CommTransportKind::Tcp
@@ -1165,6 +1172,11 @@ fn push_pp_edge_channels(
         let tp_src = tp_per_stage[s as usize];
         let tp_dst = tp_per_stage[(s + 1) as usize];
         let is_1to1 = tp_src == 1 && tp_dst == 1;
+        let edge_transport = if is_1to1 || gpu_device_transport {
+            transport
+        } else {
+            comm::CommTransportKind::Tcp
+        };
         if is_1to1 {
             channels.push(comm::CommChannelConfig {
                 id: engine::wire::CommId(100 + idx),
@@ -1172,7 +1184,7 @@ fn push_pp_edge_channels(
                     src_stage: s,
                     dst_stage: s + 1,
                 },
-                transport,
+                transport: edge_transport,
                 world_size: 2,
                 local_rank: 0,
                 peers: vec![peer_endpoint(1, &edge_addrs[idx as usize])],
@@ -1190,7 +1202,7 @@ fn push_pp_edge_channels(
                     src_stage: s,
                     dst_stage: s + 1,
                 },
-                transport: comm::CommTransportKind::Tcp,
+                transport: edge_transport,
                 world_size: 1 + tp_dst,
                 local_rank: 0,
                 peers,
@@ -1207,7 +1219,7 @@ fn push_pp_edge_channels(
                     src_stage: s,
                     dst_stage: s + 1,
                 },
-                transport: comm::CommTransportKind::Tcp,
+                transport: edge_transport,
                 world_size: 0,
                 local_rank: 0,
                 peers: Vec::new(),
@@ -1385,6 +1397,15 @@ fn same_node_metal_shm(
         && kinds.iter().all(|k| k == "metal")
 }
 
+/// The same-node GPU IPC transport of this build: HIP's under ROCm (whose
+/// `comm` carries no CUDA IPC), CUDA's otherwise. A `cuda` shard is the
+/// `cuda` engine over either runtime, and its peers on one node map one
+/// another's memory through the runtime the build links.
+#[cfg(all(feature = "net", feature = "rocm", not(feature = "cuda")))]
+const GPU_IPC: comm::CommTransportKind = comm::CommTransportKind::HipIpc;
+#[cfg(all(feature = "net", not(all(feature = "rocm", not(feature = "cuda")))))]
+const GPU_IPC: comm::CommTransportKind = comm::CommTransportKind::CudaIpc;
+
 #[cfg(feature = "net")]
 fn same_node_cuda_ipc(endpoints: &[String], all_loopback: bool, kinds: &[String]) -> bool {
     let distinct_procs = endpoints.iter().filter(|s| *s == "local").count() <= 1;
@@ -1419,11 +1440,21 @@ fn open_group_engine(
         wave_depth: pp,
         comm: Default::default(),
     };
-    let mut group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
-        .map_err(|e| anyhow!("ShardGroup::open({label}): {e}"))?;
-    if !coords.is_empty() {
-        group.attach_comm_coordinators(coords);
-    }
+    // The coordinators go in before the shards open: one whose load fails
+    // aborts them, answering a peer waiting in its transport's rendezvous.
+    #[cfg(not(target_arch = "wasm32"))]
+    let group =
+        shard::group::ShardGroup::open_with_coordinators(&plan, shard_plans, shards, coords)
+            .map_err(|e| anyhow!("ShardGroup::open({label}): {e}"))?;
+    #[cfg(target_arch = "wasm32")]
+    let group = {
+        let mut group = shard::group::ShardGroup::open(&plan, shard_plans, shards)
+            .map_err(|e| anyhow!("ShardGroup::open({label}): {e}"))?;
+        if !coords.is_empty() {
+            group.attach_comm_coordinators(coords);
+        }
+        group
+    };
     let mut loaded = group
         .loaded()
         .ok_or_else(|| anyhow!("ShardGroup::open({label}) produced no Loaded facts"))?;
@@ -2166,10 +2197,10 @@ pub(crate) fn create_gpu_pp_shard_group(
                         CommId::DEFAULT_TP,
                         tp_s,
                         auth_token.as_ref(),
-                        "GPU PP stage TP (CudaIpc)",
+                        "GPU PP stage TP (GPU IPC)",
                     )?;
                     port_offset += 1;
-                    (coord, CommTransportKind::CudaIpc, addr)
+                    (coord, GPU_IPC, addr)
                 } else if tp_uses_uds_shm(s_loopback) {
                     #[cfg(unix)]
                     {
@@ -2227,19 +2258,20 @@ pub(crate) fn create_gpu_pp_shard_group(
         None
     };
 
-    let pp_transport =
-        if !use_p2p && all_tp1 && same_node_cuda_ipc(&flat_endpoints, all_loopback, &flat_kinds) {
-            CommTransportKind::CudaIpc
-        } else {
-            CommTransportKind::Tcp
-        };
-    let overlay_addr = if !use_p2p && all_tp1 && pp_transport == CommTransportKind::CudaIpc {
+    let same_node_gpu_ipc =
+        !use_p2p && same_node_cuda_ipc(&flat_endpoints, all_loopback, &flat_kinds);
+    let pp_transport = if same_node_gpu_ipc {
+        GPU_IPC
+    } else {
+        CommTransportKind::Tcp
+    };
+    let overlay_addr = if same_node_gpu_ipc {
         let (ov_coord, addr) = bind_tcp_coord(
             None,
             None,
             0,
             CommId(200),
-            pp,
+            total_shards,
             auth_token.as_ref(),
             "GPU PP overlay",
         )?;
@@ -2248,6 +2280,7 @@ pub(crate) fn create_gpu_pp_shard_group(
     } else {
         None
     };
+    let eta_rank = stage_shard_ids[(pp - 1) as usize][0];
 
     let mesh_plan = MeshPlan::new(pp, 1, 1)
         .with_stage_cuts(to_compiler_stage_cut(stage_cut))
@@ -2335,16 +2368,29 @@ pub(crate) fn create_gpu_pp_shard_group(
             if let Some(plan) = &p2p_plan {
                 let default_ip = |node: &str| plan.default_ip(node);
                 if tp_s > 1 {
+                    let s_kinds: Vec<String> = stage_shard_ids[s as usize]
+                        .iter()
+                        .map(|&id| flat_kinds[id as usize].clone())
+                        .collect();
+                    let tp_transport = plan.topo.stage_transport(s as usize, &s_kinds);
                     comm_cfg.channels.push(plan.topo.build_stage_tp_channel(
                         s as usize,
                         t as usize,
                         &plan.node_ports,
                         &default_ip,
-                        CommTransportKind::Tcp,
+                        tp_transport,
                         &auth,
                     )?);
                 }
                 if s > 0 {
+                    let prev_sid = stage_shard_ids[(s - 1) as usize][0];
+                    let cur_sid = stage_shard_ids[s as usize][0];
+                    let bridge_transport = plan.topo.bridge_transport(
+                        (s - 1) as usize,
+                        s as usize,
+                        &flat_kinds[prev_sid as usize],
+                        &flat_kinds[cur_sid as usize],
+                    );
                     comm_cfg.channels.push(plan.topo.build_pp_bridge_channel(
                         s - 1,
                         s,
@@ -2352,11 +2398,19 @@ pub(crate) fn create_gpu_pp_shard_group(
                         t,
                         plan.edge_ports[(s - 1) as usize],
                         &default_ip,
-                        CommTransportKind::Tcp,
+                        bridge_transport,
                         &auth,
                     ));
                 }
                 if s + 1 < pp {
+                    let cur_sid = stage_shard_ids[s as usize][0];
+                    let next_sid = stage_shard_ids[(s + 1) as usize][0];
+                    let bridge_transport = plan.topo.bridge_transport(
+                        s as usize,
+                        (s + 1) as usize,
+                        &flat_kinds[cur_sid as usize],
+                        &flat_kinds[next_sid as usize],
+                    );
                     comm_cfg.channels.push(plan.topo.build_pp_bridge_channel(
                         s,
                         s + 1,
@@ -2364,7 +2418,7 @@ pub(crate) fn create_gpu_pp_shard_group(
                         t,
                         plan.edge_ports[s as usize],
                         &default_ip,
-                        CommTransportKind::Tcp,
+                        bridge_transport,
                         &auth,
                     ));
                 }
@@ -2396,12 +2450,13 @@ pub(crate) fn create_gpu_pp_shard_group(
                     &auth,
                 );
                 if let Some(ov_addr) = &overlay_addr {
+                    comm_cfg.overlay_root = Some(eta_rank);
                     push_overlay_channel(
                         &mut comm_cfg.channels,
-                        pp,
-                        s,
-                        all_other_peers(pp, s, &view(ov_addr)),
-                        CommTransportKind::CudaIpc,
+                        total_shards,
+                        sid,
+                        all_other_peers(total_shards, sid, &view(ov_addr)),
+                        GPU_IPC,
                         &auth,
                     );
                 }
@@ -2619,7 +2674,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     let effective_tp_transport = if use_p2p {
         CommTransportKind::Tcp
     } else if same_node_cuda_ipc(tp_shards, all_loopback, &rank_kinds) {
-        CommTransportKind::CudaIpc
+        GPU_IPC
     } else if same_node_metal_shm(tp_shards, tp_transport, &rank_kinds) {
         CommTransportKind::MetalShm
     } else {
@@ -2628,7 +2683,7 @@ pub(crate) fn create_gpu_tp_shard_group(
     // A GPU collective takes the TP channel; host overlay feedback rides its
     // own channel: CUDA IPC's in its slab, Metal's over the host bridge.
     let overlay_transport = match effective_tp_transport {
-        CommTransportKind::CudaIpc => Some(CommTransportKind::CudaIpc),
+        GPU_IPC => Some(GPU_IPC),
         CommTransportKind::MetalShm => Some(CommTransportKind::Tcp),
         _ => None,
     };
@@ -2655,12 +2710,13 @@ pub(crate) fn create_gpu_tp_shard_group(
         let mut comm_cfg = CommConfig::default();
         if let Some(plan) = &p2p_plan {
             let default_ip = |node: &str| plan.default_ip(node);
+            let tp_transport = plan.topo.stage_transport(0, &rank_kinds);
             comm_cfg.channels.push(plan.topo.build_stage_tp_channel(
                 0,
                 t as usize,
                 &plan.node_ports,
                 &default_ip,
-                CommTransportKind::Tcp,
+                tp_transport,
                 &auth,
             )?);
         } else {

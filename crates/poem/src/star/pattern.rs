@@ -371,6 +371,9 @@ pub struct DevSnapshot {
     /// The rate the last-level caches serve reads at, in GB/s (`[rates]
     /// cached_gbps`); `None` where unmeasured.
     pub cached_gbps: Option<f64>,
+    /// The device profile's `kernel.elemwise.rows_vec`: row-vectorized norm
+    /// kernels (and their reduction order) where the profile asks for them.
+    pub rows_vec: bool,
 }
 
 impl Default for DevSnapshot {
@@ -386,6 +389,7 @@ impl Default for DevSnapshot {
             max_storage_buffers: 8,
             launch_ns: None,
             cached_gbps: None,
+            rows_vec: false,
         }
     }
 }
@@ -519,6 +523,7 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
                 Some(gbps) => heap.alloc(gbps),
                 None => Star::new_none(),
             }),
+            "rows_vec" => Some(Star::new_bool(self.0.rows_vec)),
             _ => None,
         }
     }
@@ -536,6 +541,7 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
                 | "max_storage_buffers"
                 | "launch_ns"
                 | "cached_gbps"
+                | "rows_vec"
         )
     }
 }
@@ -1123,10 +1129,10 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] threadgroup_mem: NoneOr<
             UnpackList<i32>,
         >,
-        #[starlark(require = named, default = 0)] scratch_bytes: i32,
-        #[starlark(require = named, default = 0)] zeroed_bytes: i32,
+        #[starlark(require = named, default = 0)] scratch_bytes: i64,
+        #[starlark(require = named, default = 0)] zeroed_bytes: i64,
         #[starlark(require = named, default = NoneOr::None)] key: NoneOr<String>,
-        #[starlark(require = named, default = 0)] plan_bytes: i32,
+        #[starlark(require = named, default = 0)] plan_bytes: i64,
     ) -> anyhow::Result<LaunchPassValue> {
         let smem_u32 = u32::try_from(if smem > 0 { smem } else { shared_mem_bytes }).unwrap_or(0);
         let tg_mem = match threadgroup_mem {
@@ -1183,8 +1189,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
     fn plan<'v>(
         passes: UnpackList<Star<'v>>,
         #[starlark(default = NoneOr::None)] step_prepare: NoneOr<Star<'v>>,
-        #[starlark(default = 0)] scratch_bytes: i32,
-        #[starlark(default = 0)] zeroed_bytes: i32,
+        #[starlark(default = 0)] scratch_bytes: i64,
+        #[starlark(default = 0)] zeroed_bytes: i64,
     ) -> anyhow::Result<ConcretePlanValue> {
         let mut out_passes = Vec::with_capacity(passes.items.len());
         let mut total_scratch = u64::try_from(scratch_bytes).unwrap_or(0);
@@ -2230,6 +2236,7 @@ mod tests {
             max_storage_buffers: 16,
             launch_ns: Some(1536),
             cached_gbps: None,
+            rows_vec: false,
         };
         let mut compared = 0;
         for spec in &before {
@@ -2300,6 +2307,55 @@ mod tests {
             format!("{after:?}"),
             "the spec table must not move"
         );
+    }
+
+    #[test]
+    fn a_plan_states_a_scratch_past_two_gib() {
+        // A unified-memory device's top rung runs tens of thousands of rows,
+        // and a slab sized by them can pass i32.
+        let src = r#"
+def _big(call, dev):
+    work = launch(source = "x.cu", entry = "k", grid = [1, 1, 1], block = [32, 1, 1], scratch_bytes = 3000000000)
+    return plan(passes = [work], scratch_bytes = 3000000000, zeroed_bytes = 2500000000)
+
+kernel(
+    "fused.big",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {}, configure = _big)],
+)
+"#;
+        let specs = eval_manifest_source("cuda/test/big.poem", src, &[]).expect("eval manifest");
+        let cfg = specs
+            .iter()
+            .find_map(|s| match &s.impl_ {
+                KernelImpl::PoemConfigure(cfg) => Some(cfg),
+                _ => None,
+            })
+            .expect("configure");
+        let dev = DevSnapshot {
+            target: "cuda".to_owned(),
+            sm_major: 12,
+            sm_minor: 1,
+            sm_count: 48,
+            max_smem: 101376,
+            max_smem_optin: 101376,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
+            rows_vec: false,
+        };
+        let call = CallSnapshot {
+            symbol: "fused.big".to_owned(),
+            bucket_rows: 32768,
+            ..Default::default()
+        };
+        let plan = eval_configure_variants(cfg, &call, &dev)
+            .expect("configure evaluates")
+            .expect("configure matches");
+        assert_eq!(plan.scratch_bytes, 3_000_000_000);
     }
 
     #[test]

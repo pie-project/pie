@@ -199,6 +199,15 @@ pub fn compile_nvrtc(
         header_texts.push(CString::new(hdr.text).map_err(|e| e.to_string())?);
     }
     for &(name, text) in extra_headers {
+        // NVRTC refuses a program that names one header twice; the shim's
+        // spelling of a header wins.
+        if SHIM
+            .iter()
+            .chain(INCLUDE.iter())
+            .any(|hdr| hdr.name == name)
+        {
+            continue;
+        }
         header_names.push(CString::new(name).map_err(|e| e.to_string())?);
         header_texts.push(CString::new(text).map_err(|e| e.to_string())?);
     }

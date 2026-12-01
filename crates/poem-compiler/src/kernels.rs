@@ -690,6 +690,7 @@ mod tests {
                 max_storage_buffers: 8,
                 launch_ns: None,
                 cached_gbps: None,
+                rows_vec: false,
             };
             for spec in specs {
                 let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
@@ -1040,6 +1041,7 @@ mod tests {
             max_storage_buffers: 3,
             launch_ns: None,
             cached_gbps: None,
+            rows_vec: false,
             max_smem: 16384,
             ..Default::default()
         };
@@ -1976,6 +1978,7 @@ kernel(
                     max_storage_buffers: 16,
                     launch_ns: None,
                     cached_gbps: None,
+                    rows_vec: false,
                 },
             ),
             (
@@ -1992,6 +1995,7 @@ kernel(
                     max_storage_buffers: 16,
                     launch_ns: None,
                     cached_gbps: None,
+                    rows_vec: false,
                 },
             ),
             (
@@ -2008,6 +2012,7 @@ kernel(
                     max_storage_buffers: 31,
                     launch_ns: None,
                     cached_gbps: None,
+                    rows_vec: false,
                 },
             ),
             (
@@ -2024,6 +2029,7 @@ kernel(
                     max_storage_buffers: 16,
                     launch_ns: None,
                     cached_gbps: None,
+                    rows_vec: false,
                 },
             ),
             (
@@ -2040,6 +2046,7 @@ kernel(
                     max_storage_buffers: 8,
                     launch_ns: None,
                     cached_gbps: None,
+                    rows_vec: false,
                 },
             ),
             (
@@ -2056,6 +2063,7 @@ kernel(
                     max_storage_buffers: 16,
                     launch_ns: None,
                     cached_gbps: None,
+                    rows_vec: false,
                 },
             ),
         ];

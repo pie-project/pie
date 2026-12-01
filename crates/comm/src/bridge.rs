@@ -413,6 +413,7 @@ mod tests {
                         topology: CommTopology::Star,
                         listen_addr: None,
                     }],
+                    overlay_root: None,
                 },
                 None,
             )
@@ -502,6 +503,7 @@ mod tests {
                     topology: CommTopology::BridgeBroadcast,
                     listen_addr: None,
                 }],
+                overlay_root: None,
             },
             None,
         );
@@ -568,6 +570,7 @@ mod tests {
                             },
                             pp_channel,
                         ],
+                        overlay_root: None,
                     },
                     None,
                 )

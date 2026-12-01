@@ -227,6 +227,22 @@ impl ProcessGuard {
         self.kill_now();
     }
 
+    /// Waits up to `timeout` for the child to exit on its own, returning its
+    /// status, or `None` while it still runs.
+    pub fn wait_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.exited = true;
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Immediately terminates (`SIGKILL`) and reaps the child process.
     pub fn kill_now(&mut self) {
         if self.exited {

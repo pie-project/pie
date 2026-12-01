@@ -65,12 +65,20 @@ pub fn ceiling_of(total: u64, held: u64, allowance: engine::Allowance) -> u64 {
 }
 
 /// What may still be taken under `ceiling` of a card with `free` of
-/// `total` bytes free, past the driver's safety floor.
+/// `total` bytes free, past the driver's safety floor. In use counts this
+/// process's own bytes past what the other holders held when the ceiling
+/// was resolved ([`crate::device::own::in_use`]), so a peer sharing the
+/// card does not move the room; the card's free bytes still bound it.
 #[must_use]
 pub fn room_under(ceiling: u64, free: u64, total: u64) -> u64 {
+    #[cfg(feature = "device")]
+    let in_use = crate::device::own::in_use(free, total);
+    #[cfg(not(feature = "device"))]
+    let in_use = total.saturating_sub(free);
     ceiling
         .min(total)
-        .saturating_sub(total.saturating_sub(free))
+        .saturating_sub(in_use)
+        .min(free)
         .saturating_sub(safety_floor_bytes())
 }
 

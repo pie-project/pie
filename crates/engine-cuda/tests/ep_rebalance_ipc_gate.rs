@@ -145,7 +145,11 @@ fn stage_micro(
         // Each process's share of the one device. ROCm's context, modules
         // and hipBLASLt workspace charge more of a budget than CUDA's.
         allowance: engine::Allowance {
-            budget: Some(if cfg!(feature = "rocm") { 6u64 << 30 } else { 2u64 << 30 }),
+            budget: Some(if cfg!(feature = "rocm") {
+                6u64 << 30
+            } else {
+                2u64 << 30
+            }),
         },
         context_declared: false,
         ordinal: 0,

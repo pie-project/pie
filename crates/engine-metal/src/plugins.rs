@@ -57,6 +57,7 @@ pub fn metal_dev_snapshot() -> DevSnapshot {
         max_storage_buffers: 31,
         launch_ns: None,
         cached_gbps: None,
+        rows_vec: false,
     }
 }
 

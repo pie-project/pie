@@ -67,6 +67,9 @@ pub struct DeviceMeta {
     /// handed to `configure(call, dev)` as `dev.launch_ns` / `dev.cached_gbps`.
     pub launch_ns: Option<u32>,
     pub cached_gbps: Option<f64>,
+    /// The loaded profile's `kernel.elemwise.rows_vec`, handed to
+    /// `configure(call, dev)` as `dev.rows_vec`.
+    pub rows_vec: bool,
 }
 
 /// Slot name tables for one symbol pattern so Layer-1 `LaunchArg`s resolve by
@@ -183,12 +186,19 @@ pub struct LoadedPacks {
     /// written into each `prep.key` slab during the current step (cleared at `prepare_step`).
     #[cfg(feature = "device")]
     prepared_step_keys: std::sync::Mutex<HashMap<String, PreparedStepWriter>>,
-    /// Dynamically grown per-step device plan slabs for direct `attn.paged` dispatch.
+    /// Dynamically grown per-step device plan slabs for direct `attn.paged`
+    /// dispatch, one per `(prep.key, stream)`: a body forked across streams
+    /// runs attention regions concurrently, and a shared slab let one
+    /// stream's `step_prepare` rewrite the plan another stream's worker was
+    /// reading (rows and splits of the wrong window: an illegal address).
     #[cfg(feature = "device")]
-    dynamic_step_plans: std::sync::Mutex<HashMap<String, Buffer>>,
-    /// Dynamically grown ephemeral scratch slab for direct `attn.paged` dispatch.
+    dynamic_step_plans: std::sync::Mutex<HashMap<(String, u64), Buffer>>,
+    /// Dynamically grown ephemeral scratch slab for direct `attn.paged`
+    /// dispatch, one per stream, for the same reason: split-KV counters and
+    /// partials are window-relative rows, so two streams sharing one slab
+    /// collide.
     #[cfg(feature = "device")]
-    dynamic_scratch: std::sync::Mutex<Option<Buffer>>,
+    dynamic_scratch: std::sync::Mutex<HashMap<u64, Buffer>>,
     /// Replaced dynamic plan/scratch buffers retained until `LoadedPacks::drop`
     /// so earlier captured CUDA/HIP Graphs that baked their device addresses
     /// never suffer a use-after-free when a larger bucket grows the active slab.
@@ -245,7 +255,7 @@ impl Default for LoadedPacks {
             #[cfg(feature = "device")]
             dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
-            dynamic_scratch: std::sync::Mutex::new(None),
+            dynamic_scratch: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             retired_slabs: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
@@ -311,6 +321,7 @@ impl LoadedPacks {
             max_smem_optin: dev_props.max_smem_per_block_optin,
             launch_ns,
             cached_gbps,
+            rows_vec: device.ctx().tuning().rows_vec(),
         };
         let mut packs = Self {
             specs: specs.to_vec(),
@@ -331,7 +342,7 @@ impl LoadedPacks {
             #[cfg(feature = "device")]
             dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
-            dynamic_scratch: std::sync::Mutex::new(None),
+            dynamic_scratch: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             retired_slabs: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
@@ -1092,6 +1103,7 @@ impl LoadedPacks {
                         max_storage_buffers: 16,
                         launch_ns: self.device.launch_ns,
                         cached_gbps: self.device.cached_gbps,
+                        rows_vec: self.device.rows_vec,
                     };
                     let computed = match poem::star::pattern::eval_configure_variants(
                         cfg, &call_snap, &dev_snap,
@@ -1116,8 +1128,14 @@ impl LoadedPacks {
             let capturing = crate::device::alloc::is_capturing(stream);
             let serving = crate::device::alloc::is_serving();
 
-            let Some(scratch_override_ptr) =
-                self.ensure_plan_resources(&cfg.base_dir, &plan, "attn.paged", capturing, serving)?
+            let Some(scratch_override_ptr) = self.ensure_plan_resources(
+                &cfg.base_dir,
+                &plan,
+                "attn.paged",
+                stream,
+                capturing,
+                serving,
+            )?
             else {
                 return Ok(false);
             };
@@ -1574,12 +1592,13 @@ impl LoadedPacks {
                 self.device.sm_minor,
                 arch_accelerated,
             );
+            let library = library_headers_for(&source_text);
             let unit = crate::jit::compile_nvrtc(
                 rel_path,
                 &source_text,
                 &target_arch,
                 &[],
-                &[],
+                &library,
                 &wanted_refs,
             )
             .map_err(|e| {
@@ -1679,12 +1698,13 @@ impl LoadedPacks {
                 self.device.sm_minor,
                 arch_accelerated,
             );
+            let library = library_headers_for(&source_text);
             let unit = crate::jit::compile_nvrtc(
                 rel_path,
                 &source_text,
                 &target_arch,
                 &[],
-                &[],
+                &library,
                 &wanted_refs,
             )
             .map_err(|e| {
@@ -1773,6 +1793,7 @@ impl LoadedPacks {
         base_dir: &str,
         plan: &ConcreteLaunchPlan,
         op: &'static str,
+        stream: *mut c_void,
         capturing: bool,
         serving: bool,
     ) -> std::result::Result<Option<u64>, KernelError> {
@@ -1857,7 +1878,8 @@ impl LoadedPacks {
                     op,
                     detail: "dynamic_step_plans mutex poisoned".into(),
                 })?;
-            let needs_alloc = map.get(&prep.key).is_none_or(|b| b.bytes() < need);
+            let slab = (prep.key.clone(), stream as u64);
+            let needs_alloc = map.get(&slab).is_none_or(|b| b.bytes() < need);
             if needs_alloc {
                 if capturing || serving {
                     return Ok(None);
@@ -1866,7 +1888,7 @@ impl LoadedPacks {
                     op,
                     detail: format!("alloc step_plan failed: {e}"),
                 })?;
-                if let Some(old) = map.insert(prep.key.clone(), buf)
+                if let Some(old) = map.insert(slab, buf)
                     && let Ok(mut retired) = self.retired_slabs.lock()
                 {
                     retired.push(old);
@@ -1883,7 +1905,8 @@ impl LoadedPacks {
                     op,
                     detail: "dynamic_scratch mutex poisoned".into(),
                 })?;
-            let needs_alloc = guard.as_ref().is_none_or(|b| b.bytes() < need);
+            let at = stream as u64;
+            let needs_alloc = guard.get(&at).is_none_or(|b| b.bytes() < need);
             if needs_alloc {
                 if capturing || serving {
                     return Ok(None);
@@ -1892,13 +1915,13 @@ impl LoadedPacks {
                     op,
                     detail: format!("alloc scratch failed: {e}"),
                 })?;
-                if let Some(old) = guard.replace(buf)
+                if let Some(old) = guard.insert(at, buf)
                     && let Ok(mut retired) = self.retired_slabs.lock()
                 {
                     retired.push(old);
                 }
             }
-            guard.as_ref().map_or(0, Buffer::ptr)
+            guard.get(&at).map_or(0, Buffer::ptr)
         } else {
             0
         };
@@ -1991,6 +2014,7 @@ impl LoadedPacks {
                 &cfg.base_dir,
                 &plan,
                 "poem_configure",
+                stream,
                 capturing,
                 serving,
             )?
@@ -2078,7 +2102,10 @@ impl LoadedPacks {
                     .dynamic_step_plans
                     .lock()
                     .ok()
-                    .and_then(|m| m.get(&prep.key).map(Buffer::ptr))
+                    .and_then(|m| {
+                        m.get(&(prep.key.clone(), run.ctx().stream() as u64))
+                            .map(Buffer::ptr)
+                    })
                     .or_else(|| {
                         self.step_plans
                             .get(&prep.key)
@@ -2940,6 +2967,39 @@ fn encode_attrs(attrs: &[BoundAttr]) -> Vec<PieAttr> {
         .collect()
 }
 
+/// The kernel library's headers, for a `.poem` CUDA source that includes
+/// one of them (a manifest launching a library kernel such as
+/// `elemwise/norm.cu`'s `rmsnorm_runs`); none for a source that includes
+/// only the shim, so its unit (and its cache key) stays as it was.
+#[cfg(all(feature = "device", not(feature = "rocm")))]
+fn library_headers_for(source: &str) -> Vec<(&'static str, &'static str)> {
+    use crate::kernels_cuda::source::LIBRARY;
+    let includes_library = source.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("#include")
+            .and_then(|rest| rest.trim().strip_prefix('"'))
+            .and_then(|rest| rest.split('"').next())
+            .is_some_and(|name| LIBRARY.iter().any(|header| header.name == name))
+    });
+    if includes_library {
+        // Headers only: the library also lists every kernel source, and its
+        // `include/` files (under both spellings) are already the shim's.
+        LIBRARY
+            .iter()
+            .filter(|header| {
+                (header.name.ends_with(".cuh") || header.name.ends_with(".h"))
+                    && !header.name.starts_with("include/")
+                    && !LIBRARY
+                        .iter()
+                        .any(|other| other.name.strip_prefix("include/") == Some(header.name))
+            })
+            .map(|header| (header.name, header.text))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(feature = "device")]
 fn dev_snapshot(meta: &DeviceMeta) -> poem::star::pattern::DevSnapshot {
     poem::star::pattern::DevSnapshot {
@@ -2952,6 +3012,7 @@ fn dev_snapshot(meta: &DeviceMeta) -> poem::star::pattern::DevSnapshot {
         ipc_p2p: false,
         launch_ns: meta.launch_ns,
         cached_gbps: meta.cached_gbps,
+        rows_vec: meta.rows_vec,
         ..Default::default()
     }
 }
@@ -3461,6 +3522,7 @@ fn poem_unit_write(path: &std::path::Path, bytes: &[u8]) {
     }
 }
 
+#[cfg(feature = "device")]
 fn poem_module_key(rel_path: &str, arch_accelerated: bool) -> String {
     format!("poem:{rel_path}:accel={arch_accelerated}")
 }
@@ -3757,6 +3819,7 @@ mod rocm_attn_manifest_tests {
             max_storage_buffers: 16,
             launch_ns: None,
             cached_gbps: None,
+            rows_vec: false,
         };
 
         // 1. Qwen3-0.6B decode (head_dim=128, q_heads=16, kv_heads=8, group=2):
@@ -3901,6 +3964,7 @@ mod rocm_attn_manifest_tests {
             max_storage_buffers: 16,
             launch_ns: None,
             cached_gbps: None,
+            rows_vec: false,
         };
         let find_spec = |sym: &str| {
             specs
@@ -4083,6 +4147,7 @@ mod rocm_attn_manifest_tests {
             max_storage_buffers: 16,
             launch_ns: None,
             cached_gbps: None,
+            rows_vec: false,
         };
         let find_cfg = |sym: &str| match &specs
             .iter()
@@ -4263,6 +4328,7 @@ mod rocm_attn_manifest_tests {
             let cheap_launch = DevSnapshot {
                 launch_ns: Some(1),
                 cached_gbps: Some(1.0),
+                rows_vec: false,
                 ..mi300x.clone()
             };
             let mut call = CallSnapshot {

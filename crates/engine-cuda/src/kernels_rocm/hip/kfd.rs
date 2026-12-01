@@ -254,6 +254,27 @@ pub fn process_vram() -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// The bytes of the current device KFD counts as every other process's:
+/// what the processes sharing the card hold of it, where KFD lists them
+/// (the host's PID namespace).
+pub fn others_vram() -> Option<u64> {
+    let node = node_of_current_device().ok()?;
+    let gpu = fs::read_to_string(node.join("gpu_id")).ok()?;
+    let name = format!("vram_{}", gpu.trim());
+    let own = std::process::id().to_string();
+    let mut others = 0u64;
+    for entry in fs::read_dir(PROCESSES).ok()? {
+        let entry = entry.ok()?;
+        if entry.file_name().to_str() == Some(own.as_str()) {
+            continue;
+        }
+        if let Ok(bytes) = fs::read_to_string(entry.path().join(&name)) {
+            others = others.saturating_add(bytes.trim().parse().unwrap_or(0));
+        }
+    }
+    Some(others)
+}
+
 /// KFD's list of this process's queues on the current device, compute and
 /// copy alike, where that list is this process's to read (the host's PID
 /// namespace): what the tests hold HIP's rule ([`save_areas`]) to.

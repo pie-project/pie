@@ -36,7 +36,11 @@ pub fn ordinals(ranks: u32) -> Vec<i32> {
 /// What a load may take of its device past what this process's context
 /// and modules charge it (`[engine.memory] budget_device`): small and
 /// fixed, so the ranks sharing a device fit beside each other.
-const ROOM: u64 = if cfg!(feature = "rocm") { 4 << 30 } else { 1 << 30 };
+const ROOM: u64 = if cfg!(feature = "rocm") {
+    4 << 30
+} else {
+    1 << 30
+};
 
 /// What a load may take of its device: [`ROOM`] past the charge the engine
 /// states for this process's context and modules ([`charged`]), so the

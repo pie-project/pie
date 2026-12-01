@@ -2145,14 +2145,20 @@ impl<'c> Run<'c> {
     }
 
     /// The kernel the load generated for the region of `body` over rows
-    /// `width` wide.
+    /// `width` wide, its parameters read as `forms` says and landing in
+    /// `outs` as their planes store them.
     pub(crate) fn region_kernel(
         &self,
         body: u64,
         width: u32,
         forms: &[crate::kernels_cuda::synth::In],
+        outs: &[ValueId],
     ) -> Option<crate::kernels_cuda::synth::Synthesized> {
-        self.regions.get(body, width, forms)
+        let results: Vec<crate::kernels_cuda::synth::Out> = outs
+            .iter()
+            .map(|&v| crate::kernels_cuda::synth::Out::Rows(self.tensor(v).dtype))
+            .collect();
+        self.regions.get(body, width, forms, &results)
     }
 
     pub(crate) fn lane_shaped(&self, id: ValueId) -> bool {
@@ -2162,15 +2168,37 @@ impl<'c> Run<'c> {
         )
     }
 
+    /// Whether attention over query `id` attends one row a lane, as a decode
+    /// does: a `Dim::Lanes` query, or a `Dim::Readouts` one in a fire that
+    /// reads out at most one row a lane (Gemma 4's shared-KV tail). A lane
+    /// reading out several rows (an MTP head over its draft window) has a
+    /// query row a token, which attends causally as a prefill.
+    pub(crate) fn attends_a_row_a_lane(&self, id: ValueId) -> bool {
+        match &self.values[id.0 as usize].ty {
+            Ty::Tensor { shape, .. } => match shape.first() {
+                Some(Dim::Lanes) => true,
+                Some(Dim::Readouts) => self
+                    .fire
+                    .readout_indptr
+                    .windows(2)
+                    .all(|w| w[1].saturating_sub(w[0]) <= 1),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether `id` lives inside an EP expert region whose rows span every
     /// rank's received tokens (`world * bucket`) rather than this rank's
     /// local token window (`win->live_rows`).
+    #[cfg(feature = "device")]
     pub(crate) fn expert_shaped(&self, id: ValueId) -> bool {
         self.expert.get(id.0 as usize).copied().unwrap_or(false)
     }
 
     /// Declared IR `(dtype, last_const_dim)` for values without a single flat
     /// device `Tensor` (e.g. quantized multi-plane weights or KV pools).
+    #[cfg(feature = "device")]
     pub(crate) fn value_dtype_and_cols(&self, id: ValueId) -> Option<(poem_ir::Dtype, u32)> {
         let Ty::Tensor { dtype, shape } = &self.values.get(id.0 as usize)?.ty else {
             return None;
@@ -2859,7 +2887,6 @@ impl<'c> Run<'c> {
     /// (or `live_rows` in eager execution). Moving-window bodies (`plane == true`,
     /// `whole == false`) carry `ctx.pad().bucket == 0`, so their true row ceiling
     /// comes from `Standing::rows(span)` / `standing.pad.bucket`.
-    #[cfg(feature = "device")]
     pub(crate) fn window_bucket_rows(&self, live_rows: u32) -> u32 {
         let standing = self.standing();
         let span = self.window().span();
@@ -3298,12 +3325,7 @@ impl<'c> Run<'c> {
                         return false;
                     }
                     any_reader = true;
-                    let q_is_lanes = matches!(
-                        self.values.get(q.0 as usize).map(|v| &v.ty),
-                        Some(Ty::Tensor { shape, .. })
-                            if matches!(shape.first(), Some(Dim::Lanes | Dim::Readouts))
-                    );
-                    all_readout_rows &= q_is_lanes;
+                    all_readout_rows &= self.attends_a_row_a_lane(*q);
                     if selection.is_some() || bias.is_some() {
                         plain_for_grouped = false;
                     }

@@ -16,6 +16,7 @@ path = "src/lib.rs"
 [dependencies]
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 serde = { version = "1.0", features = ["derive"] }
+crc32fast = "1"
 thiserror = "2.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -37,8 +38,22 @@ rocm = ["dep:libloading"]
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 serde_json = "1.0"
+
+# `examples/tb_rdma_probe.rs` lands TB5 SENDs in shared MTLBuffers (`TB_MTL=1`).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "MTLDevice",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLResource",
+] }
 
 [lints]
 workspace = true
