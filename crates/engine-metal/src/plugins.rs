@@ -55,6 +55,8 @@ pub fn metal_dev_snapshot() -> DevSnapshot {
         max_smem_optin: 32 * 1024,
         ipc_p2p: false,
         max_storage_buffers: 31,
+        launch_ns: None,
+        cached_gbps: None,
     }
 }
 

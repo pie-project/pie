@@ -1,4 +1,4 @@
-#![cfg(feature = "cuda")]
+#![cfg(any(feature = "cuda", feature = "rocm"))]
 #![allow(unsafe_code)]
 
 //! An expert-parallel group, rank `r` on device `r % count`: each reads its
@@ -290,7 +290,7 @@ fn round(x: f32) -> f32 {
 }
 
 fn down<T: Copy + Default>(at: u64, count: usize) -> Vec<T> {
-    use engine_cuda::kernels_cuda::cudarc::runtime::sys as rt;
+    use engine_cuda::device::rt;
     let mut out = vec![T::default(); count];
     // SAFETY: `out` holds `count` elements; `at` is a device range of at
     // least that many the wire carved; the copy is synchronous, and every

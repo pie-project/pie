@@ -63,6 +63,10 @@ pub struct DeviceMeta {
     pub sm_minor: u32,
     pub max_smem: u32,
     pub max_smem_optin: u32,
+    /// The device profile's measured `[rates] launch_ns` / `cached_gbps`,
+    /// handed to `configure(call, dev)` as `dev.launch_ns` / `dev.cached_gbps`.
+    pub launch_ns: Option<u32>,
+    pub cached_gbps: Option<f64>,
 }
 
 /// Slot name tables for one symbol pattern so Layer-1 `LaunchArg`s resolve by
@@ -166,6 +170,12 @@ pub struct LoadedPacks {
     /// of retrying or failing the model load.
     #[cfg(feature = "device")]
     failed_dynamic_entries: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// Every entry each `.poem` source unit's load-time covers ask for (by
+    /// module key, with its dynamic shared memory), gathered before they
+    /// load, so a unit compiles once with all of them rather than once more
+    /// as each cover adds one.
+    #[cfg(feature = "device")]
+    unit_entries: HashMap<String, HashMap<String, u32>>,
     /// Materialized `configure(call, dev)` plans cached by `(cover_id, bucket_rows, fan)`.
     #[cfg(feature = "device")]
     configured_plans: std::sync::Mutex<HashMap<(u32, u32, u32), Option<ConcreteLaunchPlan>>>,
@@ -227,6 +237,8 @@ impl Default for LoadedPacks {
             #[cfg(feature = "device")]
             failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "device")]
+            unit_entries: HashMap::new(),
+            #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             prepared_step_keys: std::sync::Mutex::new(HashMap::new()),
@@ -265,6 +277,26 @@ impl LoadedPacks {
         patterns: &[PatternSpec],
         specs: &[KernelSpec],
     ) -> Result<Self> {
+        Self::load_with_rates(device, trace, patterns, specs, None, None)
+    }
+
+    /// [`Self::load`] with the device profile's measured launch overhead
+    /// (ns) and cached read rate (GB/s), which `configure(call, dev)` reads
+    /// as `dev.launch_ns` / `dev.cached_gbps` (`None` where unmeasured).
+    /// The measured rates this load handed `configure(call, dev)`.
+    #[must_use]
+    pub fn device_rates(&self) -> (Option<u32>, Option<f64>) {
+        (self.device.launch_ns, self.device.cached_gbps)
+    }
+
+    pub fn load_with_rates(
+        device: &Context,
+        trace: &Trace,
+        patterns: &[PatternSpec],
+        specs: &[KernelSpec],
+        launch_ns: Option<u32>,
+        cached_gbps: Option<f64>,
+    ) -> Result<Self> {
         let (cc_major, cc_minor) = device.capability();
         let dev_props = device.device();
         let sm_major = u32::try_from(cc_major).unwrap_or(0);
@@ -277,6 +309,8 @@ impl LoadedPacks {
             sm_minor,
             max_smem: dev_props.max_smem_per_sm,
             max_smem_optin: dev_props.max_smem_per_block_optin,
+            launch_ns,
+            cached_gbps,
         };
         let mut packs = Self {
             specs: specs.to_vec(),
@@ -288,6 +322,8 @@ impl LoadedPacks {
             dynamic_modules: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "device")]
+            unit_entries: HashMap::new(),
             #[cfg(feature = "device")]
             configured_plans: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -362,6 +398,11 @@ impl LoadedPacks {
                 continue;
             };
             packs.prepare_impl_at_load(spec_idx, spec, &spec.impl_)?;
+        }
+
+        #[cfg(feature = "device")]
+        {
+            packs.unit_entries = packs.poem_unit_entries(trace, specs);
         }
 
         // Phase-1 `plan()` + Capture-Policing Gate for Layer-2 `.so` plugins,
@@ -1049,6 +1090,8 @@ impl LoadedPacks {
                         // the host-mapped pinned abort word (`pie_ipc_wait_flag`).
                         ipc_p2p: false,
                         max_storage_buffers: 16,
+                        launch_ns: self.device.launch_ns,
+                        cached_gbps: self.device.cached_gbps,
                     };
                     let computed = match poem::star::pattern::eval_configure_variants(
                         cfg, &call_snap, &dev_snap,
@@ -1338,6 +1381,58 @@ impl LoadedPacks {
         }
     }
 
+    /// The entries the load below asks each `.poem` source unit for: every
+    /// cover's configure probes (the rungs [`Self::preload_poem_configure_cover`]
+    /// walks), by module key, each with the most dynamic shared memory asked.
+    #[cfg(feature = "device")]
+    fn poem_unit_entries(
+        &self,
+        trace: &Trace,
+        specs: &[KernelSpec],
+    ) -> HashMap<String, HashMap<String, u32>> {
+        let dev_snap = dev_snapshot(&self.device);
+        let mut units: HashMap<String, HashMap<String, u32>> = HashMap::new();
+        for cover in &trace.covers {
+            for cand in &cover.candidates {
+                let (Binding::Pack(bid), Some(call)) = (cand.binding, cand.call.as_ref()) else {
+                    continue;
+                };
+                let Some(KernelImpl::PoemConfigure(cfg)) =
+                    specs.get(bid.0 as usize).map(|s| &s.impl_)
+                else {
+                    continue;
+                };
+                let slots = self.slots.get(&call.symbol).cloned();
+                for &probe_rows in &[1u32, 16, 64, 256, 1024] {
+                    let call_snap =
+                        build_call_snapshot_from_trace(trace, call, slots.as_ref(), probe_rows);
+                    let Ok(Some(plan)) =
+                        poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
+                    else {
+                        continue;
+                    };
+                    let prep = plan.step_prepare.as_ref().map(|p| &p.pass);
+                    let launches = plan.passes.iter().filter_map(|op| match op {
+                        PassOp::Launch(pass) => Some(pass),
+                        _ => None,
+                    });
+                    for pass in prep.into_iter().chain(launches) {
+                        let slot = units
+                            .entry(poem_module_key(
+                                &join_kernel_source(&cfg.base_dir, &pass.source),
+                                pass.arch_accelerated,
+                            ))
+                            .or_default()
+                            .entry(pass.entry.clone())
+                            .or_insert(0);
+                        *slot = (*slot).max(pass.max_dynamic_smem.max(pass.shared_mem_bytes));
+                    }
+                }
+            }
+        }
+        units
+    }
+
     #[cfg(feature = "device")]
     fn preload_poem_configure_cover(
         &mut self,
@@ -1460,6 +1555,14 @@ impl LoadedPacks {
             let slot = merged.entry(e.clone()).or_insert(0);
             *slot = (*slot).max(*smem);
         }
+        // The unit compiles with every entry the load will ask it for, so a
+        // later cover's entry finds it loaded instead of recompiling the unit.
+        if let Some(all) = self.unit_entries.get(&mod_key) {
+            for (e, smem) in all {
+                let slot = merged.entry(e.clone()).or_insert(0);
+                *slot = (*slot).max(*smem);
+            }
+        }
         let mut entry_names: Vec<String> = merged.keys().cloned().collect();
         entry_names.sort();
         let source_text = resolve_cuda_source_text(rel_path)?;
@@ -1489,22 +1592,7 @@ impl LoadedPacks {
             let _ = arch_accelerated;
             let arch =
                 crate::kernels_cuda::jit::cache::arch(self.device.ordinal).unwrap_or("gfx942");
-            let built = crate::kernels_cuda::jit::hiprtc::compile_text(
-                &crate::kernels_cuda::jit::hiprtc::Job {
-                    name: "poem_hip",
-                    source: source_text,
-                    arch,
-                    headers: crate::kernels_cuda::source::LIBRARY,
-                    wanted: &entry_names,
-                },
-            )
-            .map_err(|e| {
-                Fault::Unsupported(format!("hiprtc compile error for `{rel_path}`: {e}"))
-            })?;
-            crate::kernels_cuda::hip::code_object::refuse_late_buffers(&built.code)
-                .map_err(Fault::Unsupported)?;
-            let map = entry_names.iter().cloned().zip(built.lowered).collect();
-            (built.code, map)
+            rocm_poem_unit(rel_path, source_text, arch, &entry_names)?
         };
 
         let mut module: dr::CUmodule = core::ptr::null_mut();
@@ -1609,22 +1697,7 @@ impl LoadedPacks {
             let _ = (arch_accelerated, smem);
             let arch =
                 crate::kernels_cuda::jit::cache::arch(self.device.ordinal).unwrap_or("gfx942");
-            let built = crate::kernels_cuda::jit::hiprtc::compile_text(
-                &crate::kernels_cuda::jit::hiprtc::Job {
-                    name: "poem_hip",
-                    source: source_text,
-                    arch,
-                    headers: crate::kernels_cuda::source::LIBRARY,
-                    wanted: &entry_names,
-                },
-            )
-            .map_err(|e| {
-                Fault::Unsupported(format!("hiprtc compile error for `{rel_path}`: {e}"))
-            })?;
-            crate::kernels_cuda::hip::code_object::refuse_late_buffers(&built.code)
-                .map_err(Fault::Unsupported)?;
-            let map = entry_names.iter().cloned().zip(built.lowered).collect();
-            (built.code, map)
+            rocm_poem_unit(rel_path, source_text, arch, &entry_names)?
         };
 
         let mut module: dr::CUmodule = core::ptr::null_mut();
@@ -2877,6 +2950,8 @@ fn dev_snapshot(meta: &DeviceMeta) -> poem::star::pattern::DevSnapshot {
         max_smem: meta.max_smem,
         max_smem_optin: meta.max_smem_optin,
         ipc_p2p: false,
+        launch_ns: meta.launch_ns,
+        cached_gbps: meta.cached_gbps,
         ..Default::default()
     }
 }
@@ -3189,6 +3264,203 @@ pub(crate) fn resolve_manifest_fire(
 }
 
 #[cfg(feature = "device")]
+/// A `.poem` HIP unit (`rel_path`'s `entry_names`) compiled for `arch`, from
+/// the code-object cache or hiprtc, logged as `jit::cache` logs its units.
+/// The cache also keeps a unit's refusal (a code object that asks HIP for
+/// scratch): a later boot declines it without compiling it again. The key
+/// moves with the unit's text, the carried headers, the entries, the
+/// architecture and hiprtc's version.
+#[cfg(all(feature = "device", feature = "rocm"))]
+fn rocm_poem_unit(
+    rel_path: &str,
+    source_text: String,
+    arch: &str,
+    entry_names: &[String],
+) -> Result<(Vec<u8>, HashMap<String, String>)> {
+    use crate::kernels_cuda::source;
+    let started = std::time::Instant::now();
+    let rtc = crate::kernels_cuda::jit::hiprtc::version()
+        .map_err(|e| Fault::Unsupported(format!("hiprtc version for `{rel_path}`: {e}")))?;
+    let key = format!(
+        "poem/{rel_path}/{arch}/r{:016x}/h{:016x}/i{:016x}/rtc{rtc}",
+        source::fnv1a64(source_text.as_bytes()),
+        source::digest(source::LIBRARY),
+        source::fnv1a64(entry_names.join("\n").as_bytes()),
+    );
+    let path = crate::kernels_cuda::disk::dir(crate::kernels_cuda::disk::CODE_OBJECTS)
+        .map(|d| d.join(format!("{:016x}.poem", source::fnv1a64(key.as_bytes()))));
+    let done = |compiled: bool, verdict: &str| {
+        tracing::info!(
+            unit = rel_path,
+            entries = ?entry_names,
+            arch,
+            compiled,
+            verdict,
+            ms = started.elapsed().as_secs_f64() * 1e3,
+            "resolved a poem device unit"
+        );
+    };
+    if let Some(cached) = path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| poem_unit_decode(&key, &b))
+    {
+        return match cached {
+            PoemUnit::Image(image, lowered) => {
+                done(false, "ok");
+                Ok((image, entry_names.iter().cloned().zip(lowered).collect()))
+            }
+            PoemUnit::Refused(why) => {
+                done(false, "refused (cached)");
+                Err(Fault::Unsupported(why))
+            }
+        };
+    }
+    let built =
+        crate::kernels_cuda::jit::hiprtc::compile_text(&crate::kernels_cuda::jit::hiprtc::Job {
+            name: "poem_hip",
+            source: source_text,
+            arch,
+            headers: source::LIBRARY,
+            wanted: entry_names,
+        })
+        .map_err(|e| Fault::Unsupported(format!("hiprtc compile error for `{rel_path}`: {e}")))?;
+    let unit = match crate::kernels_cuda::hip::code_object::refuse_late_buffers(&built.code) {
+        Ok(()) => PoemUnit::Image(built.code, built.lowered),
+        Err(why) => PoemUnit::Refused(why),
+    };
+    if let Some(path) = &path {
+        poem_unit_write(path, &poem_unit_encode(&key, &unit));
+    }
+    match unit {
+        PoemUnit::Image(image, lowered) => {
+            done(true, "ok");
+            Ok((image, entry_names.iter().cloned().zip(lowered).collect()))
+        }
+        PoemUnit::Refused(why) => {
+            done(true, "refused");
+            Err(Fault::Unsupported(why))
+        }
+    }
+}
+
+#[cfg(all(feature = "device", feature = "rocm"))]
+enum PoemUnit {
+    Image(Vec<u8>, Vec<String>),
+    Refused(String),
+}
+
+/// `key`, then a tag (0 an image with its lowered names, 1 a refusal with its
+/// reason), then the body, then the FNV-1a hash of all of it.
+#[cfg(all(feature = "device", feature = "rocm"))]
+fn poem_unit_encode(key: &str, unit: &PoemUnit) -> Vec<u8> {
+    fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    let mut out = Vec::new();
+    put(&mut out, key.as_bytes());
+    match unit {
+        PoemUnit::Image(image, lowered) => {
+            out.push(0);
+            out.extend_from_slice(
+                &u32::try_from(lowered.len())
+                    .unwrap_or(u32::MAX)
+                    .to_le_bytes(),
+            );
+            for name in lowered {
+                put(&mut out, name.as_bytes());
+            }
+            put(&mut out, image);
+        }
+        PoemUnit::Refused(why) => {
+            out.push(1);
+            put(&mut out, why.as_bytes());
+        }
+    }
+    let sum = crate::kernels_cuda::source::fnv1a64(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// A cache file's unit, if it is whole and under `key`; anything else is a
+/// miss, and the compile overwrites it.
+#[cfg(all(feature = "device", feature = "rocm"))]
+fn poem_unit_decode(key: &str, bytes: &[u8]) -> Option<PoemUnit> {
+    fn take(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (len, rest) = bytes.split_at_checked(4)?;
+        rest.split_at_checked(u32::from_le_bytes(len.try_into().ok()?) as usize)
+    }
+    let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
+    if u64::from_le_bytes(sum.try_into().ok()?) != crate::kernels_cuda::source::fnv1a64(body) {
+        return None;
+    }
+    let (stored, rest) = take(body)?;
+    if stored != key.as_bytes() {
+        return None;
+    }
+    let (&tag, mut rest) = rest.split_first()?;
+    match tag {
+        0 => {
+            let (count, tail) = rest.split_at_checked(4)?;
+            rest = tail;
+            let mut lowered = Vec::new();
+            for _ in 0..u32::from_le_bytes(count.try_into().ok()?) {
+                let (name, tail) = take(rest)?;
+                lowered.push(std::str::from_utf8(name).ok()?.to_owned());
+                rest = tail;
+            }
+            let (image, tail) = take(rest)?;
+            (tail.is_empty() && !image.is_empty()).then(|| PoemUnit::Image(image.to_vec(), lowered))
+        }
+        1 => {
+            let (why, tail) = take(rest)?;
+            let why = std::str::from_utf8(why).ok()?;
+            tail.is_empty().then(|| PoemUnit::Refused(why.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(all(test, feature = "device", feature = "rocm"))]
+mod poem_unit_cache_tests {
+    use super::{PoemUnit, poem_unit_decode, poem_unit_encode};
+
+    #[test]
+    fn a_poem_unit_round_trips_and_a_damaged_or_foreign_one_is_a_miss() {
+        let image = PoemUnit::Image(vec![1, 2, 3], vec!["_Z1a".into(), "_Z1b".into()]);
+        let bytes = poem_unit_encode("k", &image);
+        assert!(matches!(
+            poem_unit_decode("k", &bytes),
+            Some(PoemUnit::Image(i, l)) if i == [1, 2, 3] && l == ["_Z1a", "_Z1b"]
+        ));
+        assert!(poem_unit_decode("other", &bytes).is_none());
+        let mut torn = bytes.clone();
+        torn[6] ^= 1;
+        assert!(poem_unit_decode("k", &torn).is_none());
+        let refused = poem_unit_encode(
+            "k",
+            &PoemUnit::Refused("asks the HIP runtime for scratch".into()),
+        );
+        assert!(matches!(
+            poem_unit_decode("k", &refused),
+            Some(PoemUnit::Refused(why)) if why.contains("scratch")
+        ));
+    }
+}
+
+#[cfg(all(feature = "device", feature = "rocm"))]
+fn poem_unit_write(path: &std::path::Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let staging = path.with_extension(format!("poem.{}", std::process::id()));
+    if std::fs::write(&staging, bytes).is_ok() && std::fs::rename(&staging, path).is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+}
+
 fn poem_module_key(rel_path: &str, arch_accelerated: bool) -> String {
     format!("poem:{rel_path}:accel={arch_accelerated}")
 }
@@ -3483,6 +3755,8 @@ mod rocm_attn_manifest_tests {
             max_smem_optin: 65536,
             ipc_p2p: false,
             max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
         };
 
         // 1. Qwen3-0.6B decode (head_dim=128, q_heads=16, kv_heads=8, group=2):
@@ -3549,13 +3823,25 @@ mod rocm_attn_manifest_tests {
             "::pie::attn::pie_paged_merge_partials<128>"
         );
 
-        // 2. Qwen3-0.6B short prefill (bucket_rows=16, is_decode=false):
-        //    must resolve to `pie_paged_prefill_mfma<128, false, true, false>`.
+        // 2. Qwen3-0.6B short prefill (bucket_rows=16, group 2, is_decode=false):
+        //    32 query rows, a prefix-cache hit's shape: the KV-unsplit MFMA
+        //    prefill declines, and the built-in split prefill serves it.
         let mut prefill_call = decode_call.clone();
         prefill_call.bucket_rows = 16;
         prefill_call
             .attrs
             .insert("is_decode".into(), BoundAttr::Bool(false));
+        assert!(
+            eval_configure_variants(cfg, &prefill_call, &mi300x)
+                .expect("prefill configure succeeds")
+                .is_none(),
+            "a few query rows decline the MFMA prefill for the split prefill"
+        );
+        //    At 256 query rows (16 rows, group 16) the MFMA prefill fills the
+        //    device: `pie_paged_prefill_mfma<128, false, true, false>`.
+        prefill_call
+            .attrs
+            .insert("q_heads".into(), BoundAttr::U32(128));
         let pre = eval_configure_variants(cfg, &prefill_call, &mi300x)
             .expect("prefill configure succeeds")
             .expect("prefill variant matches");
@@ -3613,6 +3899,8 @@ mod rocm_attn_manifest_tests {
             max_smem_optin: 65536,
             ipc_p2p: false,
             max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
         };
         let find_spec = |sym: &str| {
             specs
@@ -3793,6 +4081,8 @@ mod rocm_attn_manifest_tests {
             max_smem_optin: 65536,
             ipc_p2p: false,
             max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
         };
         let find_cfg = |sym: &str| match &specs
             .iter()
@@ -3819,7 +4109,7 @@ mod rocm_attn_manifest_tests {
             (1536, 2048),
             (4096, 6144),
         ];
-        for &m in &[1u32, 2, 3, 4] {
+        for &m in &[1u32, 2, 3, 4, 5, 8, 16] {
             for &(k, n) in proj_shapes {
                 let mut call = CallSnapshot {
                     symbol: "fused.residual_add_rmsnorm_matmul".to_owned(),
@@ -3858,7 +4148,7 @@ mod rocm_attn_manifest_tests {
             (1536, 6144, 1536),
             (4096, 14_336, 4096),
         ];
-        for &m in &[1u32, 2, 3, 4, 8] {
+        for &m in &[1u32, 2, 3, 4, 5, 8] {
             for &(k, inter, n) in mlp_shapes {
                 let mut ncall = CallSnapshot {
                     symbol: "fused.residual_add_rmsnorm_matmul_swiglu_matmul".to_owned(),
@@ -3962,6 +4252,44 @@ mod rocm_attn_manifest_tests {
             !entries.is_empty(),
             "linear.poem must select at least one skinny entry"
         );
+        assert!(
+            entries.contains("::pie::linear::pie_skinnyt_bf16<8, 1, 4, 0, true>")
+                && entries.contains("::pie::linear::pie_skinnyt_bf16<8, 1, 4, 1, true>"),
+            "Qwen3-0.6B M=8 decode must take the turned kernel's norm/SwiGLU folds: {entries:?}"
+        );
+        // A device whose measured launch is too cheap for the redundant reads
+        // (`dev.launch_ns` / `dev.cached_gbps`) keeps the norm apart.
+        {
+            let cheap_launch = DevSnapshot {
+                launch_ns: Some(1),
+                cached_gbps: Some(1.0),
+                ..mi300x.clone()
+            };
+            let mut call = CallSnapshot {
+                symbol: "fused.residual_add_rmsnorm_matmul".to_owned(),
+                bucket_rows: 8,
+                ..Default::default()
+            };
+            for (slot, cols) in [
+                ("x", 1024),
+                ("y", 1024),
+                ("weight", 1024),
+                ("w", 1024),
+                ("y_out", 1024),
+                ("out", 1024),
+                ("z", 4096),
+            ] {
+                call.dtypes.insert(slot.into(), Dtype::Bf16);
+                call.cols.insert(slot.into(), cols);
+            }
+            call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+            assert!(
+                eval_configure_variants(norm_mm_cfg, &call, &cheap_launch)
+                    .expect("norm_mm configure")
+                    .is_none(),
+                "a fold that does not pay at the device's measured rates must decline"
+            );
+        }
 
         // 3. When `hipcc` is installed (e.g. on ROCm hosts), compile every collected
         //    instantiation for `gfx942` with `-Rpass-analysis=kernel-resource-usage` and
@@ -3988,6 +4316,10 @@ mod rocm_attn_manifest_tests {
             if sym.starts_with("::pie::linear::pie_skinny_norm_bf16<") {
                 src.push_str(&format!(
                     "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, const ::pie::u32* __restrict__, ::pie::u32, int, int, int, float, int, int);\n"
+                ));
+            } else if sym.starts_with("::pie::linear::pie_skinnyt_bf16<") {
+                src.push_str(&format!(
+                    "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, const ::pie::u32* __restrict__, ::pie::u32, int, int, float, float, int, int, int);\n"
                 ));
             } else if sym.starts_with("::pie::linear::pie_skinny_bf16<") {
                 src.push_str(&format!(
@@ -4026,7 +4358,11 @@ mod rocm_attn_manifest_tests {
         );
         let mut saw_scratch_report = false;
         let mut spills: Vec<String> = Vec::new();
+        let mut function = "";
         for line in stderr.lines() {
+            if line.contains("Function Name:") {
+                function = line;
+            }
             // hipcc prints "ScratchSize [bytes/lane]: 0".
             if let Some(rest) = line
                 .split_once("ScratchSize")
@@ -4040,7 +4376,7 @@ mod rocm_attn_manifest_tests {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(u64::MAX);
                 if bytes > 0 {
-                    spills.push(line.to_owned());
+                    spills.push(format!("{function}\n{line}"));
                 }
             }
         }

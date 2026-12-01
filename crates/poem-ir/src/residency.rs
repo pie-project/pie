@@ -58,8 +58,8 @@ pub struct RowAtom {
     /// Whether every gather reads it through hashed n-gram ids
     /// ([`Gather::NgramIds`]) rather than a token's id itself.
     pub hashed: bool,
-    /// Topological group index of the first gather that reads this table
-    /// (dense `0, 1, …` in trace order, one per distinct `(rows, ids_per_token, hashed)`).
+    /// Topological gather-site index of the first gather that reads this table
+    /// (dense `0, 1, …` in trace order, one per distinct first-reading gather node).
     pub layer: Option<u32>,
 }
 
@@ -87,8 +87,9 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
     let mut mixed = vec![false; trace.params.len()];
     let mut reads = Vec::new();
     let mut expert_groups: Vec<ValueId> = Vec::new();
-    let mut row_groups: Vec<(u64, u32, bool)> = Vec::new();
-    for node in &trace.nodes {
+    let mut row_first_node: Vec<Option<u32>> = vec![None; trace.params.len()];
+    for (at, node) in trace.nodes.iter().enumerate() {
+        let at_u32 = u32::try_from(at).unwrap_or(u32::MAX);
         reads.clear();
         roles(trace, &node.op, &mut reads);
         for &(v, role) in &reads {
@@ -123,20 +124,14 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
                     hashed,
                 } => {
                     let rows = trace.params[p].shape.first().copied().unwrap_or(0);
-                    let key = (rows, ids_per_token, hashed);
-                    let group = row_groups
-                        .iter()
-                        .position(|&k| k == key)
-                        .unwrap_or_else(|| {
-                            let idx = row_groups.len();
-                            row_groups.push(key);
-                            idx
-                        });
+                    if row_first_node[p].is_none() {
+                        row_first_node[p] = Some(at_u32);
+                    }
                     Residency::Rows(RowAtom {
                         rows,
                         ids_per_token,
                         hashed,
-                        layer: u32::try_from(group).ok(),
+                        layer: row_first_node[p],
                     })
                 }
             };
@@ -205,6 +200,26 @@ pub fn residency(trace: &Trace) -> Vec<Residency> {
     for (p, slot) in out.iter_mut().enumerate() {
         if crate::cover::requires_device_resident(trace, p as u32) {
             *slot = Residency::Resident;
+        }
+    }
+    // Re-densify `RowAtom.layer` over surviving `Residency::Rows` params by
+    // their first-reading gather node in trace order (`0, 1, …`) so tied or
+    // mixed tables that turned `Resident` do not leave gaps.
+    let mut row_order: Vec<u32> = out
+        .iter()
+        .filter_map(|r| match r {
+            Residency::Rows(atom) => atom.layer,
+            _ => None,
+        })
+        .collect();
+    row_order.sort_unstable();
+    row_order.dedup();
+    for slot in &mut out {
+        if let Residency::Rows(atom) = slot
+            && let Some(node_at) = atom.layer
+            && let Ok(rank) = row_order.binary_search(&node_at)
+        {
+            atom.layer = u32::try_from(rank).ok();
         }
     }
     out

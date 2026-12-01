@@ -180,6 +180,15 @@ struct ServeArgs {
     #[arg(long, value_delimiter = ',', value_name = "SPEC")]
     tp_shards: Vec<String>,
 
+    /// Cluster topology TOML (`[[nodes]]`, multi-trunk `[[links]]`, `[[stages]]`) for flexible
+    /// decentralized P2P topologies (3+3 bridged triangles, rings, 4-node full meshes, multi-trunk).
+    #[arg(long, value_name = "PATH")]
+    topology: Option<std::path::PathBuf>,
+
+    /// Collective / P2P fabric topology (`auto`, `star`, `full-mesh`, `ring`).
+    #[arg(long, value_name = "MODE")]
+    pp_topology: Option<server::topology::PpTopologyKind>,
+
     /// Shared-secret bearer token file for remote `Shard::connect` (`--pp-shards`).
     #[arg(long, value_name = "PATH")]
     auth_token_file: Option<std::path::PathBuf>,
@@ -626,11 +635,57 @@ fn apply_serve_overrides(
             "`--tp-shards` cannot be combined with `--pp-shards`/`--pp-tp`; use `+` inside `--pp-shards` (e.g. `host64:9001,host128a:9001+host128b:9001`)"
         );
     }
+    if args.topology.is_some()
+        && (args.pp.is_some()
+            || args.tp.is_some()
+            || !args.pp_shards.is_empty()
+            || !args.tp_shards.is_empty()
+            || !args.pp_tp.is_empty())
+    {
+        bail!(
+            "`--topology` defines nodes and stages directly and cannot be combined with \
+             `--pp`, `--tp`, `--pp-shards`, `--tp-shards`, or `--pp-tp`"
+        );
+    }
     if let Some(words) = diag {
         worker.state_diagnostics(words)?;
     }
     if args.no_measure {
         worker.skip_measuring()?;
+    }
+    if let Some(path) = &args.topology {
+        let topo = server::topology::ClusterTopology::load(path)?;
+        worker.engine.topology_file = Some(path.clone());
+        if topo.stages.len() > 1 {
+            worker.engine.pp_shards = topo.pp_shards();
+            worker.engine.pipeline_parallel_size =
+                u32::try_from(topo.stages.len()).context("topology stages fit u32")?;
+        } else if topo.stages[0].members.len() > 1 {
+            worker.engine.tp_shards = topo.stages[0]
+                .members
+                .iter()
+                .map(|m| topo.nodes[m].shard.clone())
+                .collect();
+            worker.engine.tensor_parallel_size =
+                u32::try_from(topo.stages[0].members.len()).context("topology TP fits u32")?;
+        }
+        if args.pp_cuts.is_empty() && args.pp_weights.is_empty() {
+            match topo.stage_cut()? {
+                server::config::PpStageCut::Explicit(cuts) => {
+                    worker.engine.pp_cuts =
+                        cuts.into_iter().map(|(a, b)| format!("{a}:{b}")).collect();
+                    worker.engine.pp_weights.clear();
+                }
+                server::config::PpStageCut::Weighted(w) => {
+                    worker.engine.pp_weights = w;
+                    worker.engine.pp_cuts.clear();
+                }
+                server::config::PpStageCut::Balanced => {}
+            }
+        }
+    }
+    if let Some(pp_topo) = args.pp_topology {
+        worker.engine.pp_topology = pp_topo;
     }
     if let Some(pp) = args.pp {
         worker.engine.pipeline_parallel_size = pp;
@@ -856,6 +911,8 @@ mod tests {
             pp_weights: Vec::new(),
             pp_tp: Vec::new(),
             tp_shards: Vec::new(),
+            topology: None,
+            pp_topology: None,
             auth_token_file: None,
             tp: None,
             budget_device: Some(1 << 30),
@@ -923,6 +980,57 @@ mod tests {
             cfg.engine.pp_stage_cut().unwrap(),
             server::config::PpStageCut::Weighted(vec![64, 256])
         );
+
+        // --topology conflicts with --pp-shards, and loads valid multi-stage cluster.toml.
+        let mut conflict_topo = empty_serve_args();
+        conflict_topo.topology = Some(std::path::PathBuf::from("/tmp/dummy.toml"));
+        conflict_topo.pp_shards = vec!["local".into(), "127.0.0.1:9100".into()];
+        let err = apply_serve_overrides(&mut cfg, None, &conflict_topo)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--topology"), "{err}");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pie-cli-topo-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let topo_file = tmp_dir.join("cluster.toml");
+        std::fs::write(
+            &topo_file,
+            r#"
+[nodes.m1]
+shard = "local"
+[nodes.m2]
+shard = "10.0.0.2:9001"
+[nodes.m3]
+shard = "10.0.0.3:9001"
+[[stages]]
+members = ["m1"]
+weight = 64
+[[stages]]
+members = ["m2", "m3"]
+tp_topology = "ring"
+weight = 256
+"#,
+        )
+        .unwrap();
+        let mut cfg_topo = server::Config::parse_file(&raw, None).unwrap();
+        let mut with_topo = empty_serve_args();
+        with_topo.topology = Some(topo_file.clone());
+        with_topo.pp_topology = Some(server::topology::PpTopologyKind::Ring);
+        apply_serve_overrides(&mut cfg_topo, None, &with_topo).expect("apply --topology");
+        assert_eq!(cfg_topo.engine.effective_pp_degree(), 2);
+        assert_eq!(
+            cfg_topo.engine.effective_tp_per_stage(1).unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            cfg_topo.engine.pp_topology,
+            server::topology::PpTopologyKind::Ring
+        );
+        assert_eq!(
+            cfg_topo.engine.pp_stage_cut().unwrap(),
+            server::config::PpStageCut::Weighted(vec![64, 256])
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

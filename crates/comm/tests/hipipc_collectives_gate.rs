@@ -141,8 +141,11 @@ fn open(rank: u32, addr: &str) -> GpuComm {
                 node_id: "coord".into(),
                 address: addr.to_string(),
                 device_ordinal: Some(0),
+                trunks: Vec::new(),
             }],
             auth: CommAuth::None,
+            topology: comm::CommTopology::Star,
+            listen_addr: None,
         }],
     };
     GpuComm::open(&cfg, None, 0).expect("open HipIpc GpuComm")

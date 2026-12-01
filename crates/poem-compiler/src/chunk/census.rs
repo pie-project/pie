@@ -471,7 +471,7 @@ fn rs_rows(
         _ => None,
     };
     let mut recurrences = Vec::new();
-    let mut windows: Vec<(u32, ValueId, Option<u32>)> = Vec::new();
+    let mut windows: Vec<(u32, ValueId)> = Vec::new();
     for (at, node) in trace.nodes.iter().enumerate() {
         let fallback_group = u32::try_from(at).ok();
         if let Some(conv) = buffered
@@ -563,7 +563,7 @@ fn rs_rows(
                 if let Some(row) = cache(*state)
                     && !windows.iter().any(|(seen, ..)| *seen == row)
                 {
-                    windows.push((row, *ids, fallback_group));
+                    windows.push((row, *ids));
                 }
             }
             _ => {}
@@ -572,10 +572,6 @@ fn rs_rows(
     let mut rows = Vec::new();
     let mut push = |planes: Vec<RsPlane>, state: Option<u32>, layer: Option<u32>, shard| {
         let id = RowId::Rs(u32::try_from(rows.len()).unwrap_or(u32::MAX));
-        let layer = state
-            .and_then(|row| readers.get(row as usize))
-            .and_then(|r| r.layer)
-            .or(layer);
         rows.push((
             TokenRow {
                 id,
@@ -588,7 +584,8 @@ fn rs_rows(
             RsRow { state, planes },
         ));
     };
-    for (values, state, layer) in recurrences {
+    let mut max_recurrence_layer: Option<u32> = None;
+    for (values, state, fallback_layer) in recurrences {
         let mut planes = Vec::with_capacity(values.len());
         let mut width = 0u64;
         for (value, bytes) in values {
@@ -600,6 +597,13 @@ fn rs_rows(
             planes.push(RsPlane { value, bytes });
         }
         let row = cache(state);
+        let layer = row
+            .and_then(|row| readers.get(row as usize))
+            .and_then(|r| r.layer)
+            .or(fallback_layer);
+        if let Some(l) = layer {
+            max_recurrence_layer = Some(max_recurrence_layer.map_or(l, |cur| cur.max(l)));
+        }
         // The rs planes are cut as the recurrence's own state is: as many
         // parts as its heads let the ranks cut.
         let shard = match row.and_then(|row| trace.caches.get(row as usize)) {
@@ -615,7 +619,11 @@ fn rs_rows(
         };
         push(planes, row, layer, shard);
     }
-    for (row, ids, layer) in windows {
+    // N-gram id windows sort after every buffered recurrence row in the rs list
+    // while keeping `Option<u32>` layer order strictly non-decreasing (matching
+    // both `store::rs::Buffers::reserve` and layer-major rs-list invariants).
+    let mut next_window_layer = max_recurrence_layer.map_or(0, |l| l.saturating_add(1));
+    for (row, ids) in windows {
         let element = match trace.values.get(ids.0 as usize).map(|d| &d.ty) {
             Some(Ty::Tensor { dtype, .. }) => elem_bytes(*dtype),
             _ => None,
@@ -624,6 +632,8 @@ fn rs_rows(
             .zip(element)
             .map(|(w, e)| w * e)
             .ok_or(ChunkError::UnsizedRs)?;
+        let layer = Some(next_window_layer);
+        next_window_layer = next_window_layer.saturating_add(1);
         push(
             vec![RsPlane { value: ids, bytes }],
             Some(row),

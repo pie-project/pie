@@ -3,6 +3,8 @@
 //!
 //! Every op and `Input` method a package can spell the arguments and
 //! result of. Not bound:
+//! `collective::send`
+//! `collective::recv`
 //! `conv::grid`
 //! `elemwise::unary`
 //! `elemwise::reduce`

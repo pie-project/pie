@@ -14,6 +14,8 @@ pub mod handshake;
 pub mod host;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub mod metal_tp;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod p2p;
 pub mod rebalance;
 pub mod rendezvous;
 #[cfg(not(target_arch = "wasm32"))]
@@ -33,6 +35,8 @@ pub use gpu::GpuComm;
 pub use handshake::{COMM_PROTOCOL_VERSION, CommHandshake, HandshakePolicy, verify_handshake};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{HostClient, HostCoordinator, TransportAddr};
+#[cfg(not(target_arch = "wasm32"))]
+pub use p2p::{LinkTransport, P2pMesh};
 pub use rebalance::{
     ExpertExchanger, ExpertMove, ExpertPlane, GpuExpertExchanger, RebalancePlan, SPARE_SLOT,
 };
@@ -106,10 +110,82 @@ pub enum CommTransportKind {
     MetalShm,
     /// NIXL RDMA / GPUDirect P2P transfer.
     Nixl,
+    /// macOS Thunderbolt 5 RDMA over UC verbs (`/usr/lib/librdma.dylib`,
+    /// LID-only per-link L2 segments, `RDMA_WRITE_WITH_IMM` + TCP OOB bootstrap).
+    TbRdma,
     /// TCP / QUIC socket fallback for cross-node or heterogeneous PP edges.
     Tcp,
     /// Local POSIX shared memory / IPC ring.
     Shm,
+}
+
+/// Collective / P2P link topology for a logical communicator channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CommTopology {
+    /// Legacy single-hub [`HostCoordinator`] star relay (default for backwards compat).
+    #[default]
+    Star,
+    /// Direct 1-hop peer-to-peer mesh where every rank connects to every other rank
+    /// (lowest latency for 2–4 node clusters, e.g. 3-Mac triangle or 4-Mac full mesh).
+    FullMesh,
+    /// Bandwidth-optimal ring where each rank connects only to its immediate
+    /// predecessor and successor (2 ports/host, scales to 5+ nodes without cross-ring routing).
+    Ring {
+        /// Optional explicit rank ring order (defaults to `0..world_size` when empty).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        order: Vec<u32>,
+    },
+    /// Pipeline bridge: Stage `s` rank 0 sends once over a direct P2P edge to
+    /// Stage `s+1` rank 0, which broadcasts locally inside Stage `s+1`'s `COMM_TP` group.
+    BridgeBroadcast,
+}
+
+const fn default_link_weight() -> u16 {
+    1
+}
+
+/// One physical network or RDMA link between two ranks (multiple entries on a
+/// [`PeerEndpoint`] form a multi-trunk bundle for striped transfers).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LinkEndpoint {
+    /// Target TCP socket address (`ip:port`) on this link's L2 segment
+    /// (also carries out-of-band QP/LID/rkey bootstrap and recovery for `TbRdma`).
+    pub address: String,
+    /// Optional local bind IP to pin traffic onto a specific physical interface/cable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_bind: Option<String>,
+    /// Optional local RDMA verbs device name (e.g. `"rdma_en1"` paired with `en1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma_device: Option<String>,
+    /// Relative striping weight for asymmetric multi-trunk bundles (`>= 1`).
+    #[serde(default = "default_link_weight")]
+    pub weight: u16,
+}
+
+impl LinkEndpoint {
+    #[must_use]
+    pub fn tcp(address: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            local_bind: None,
+            rdma_device: None,
+            weight: 1,
+        }
+    }
+}
+
+/// Out-of-band bootstrap descriptor for one macOS TB5 RDMA UC-QP peer link
+/// (`rdma_enX` -> single peer on its L2 segment, LID-only addressing).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TbRdmaPeerEntry {
+    pub peer_rank: u32,
+    pub local_rdma_dev: String,
+    pub remote_lid: u16,
+    pub remote_qpn: u32,
+    pub remote_psn: u32,
+    pub remote_rkey: u32,
+    pub remote_landing_addr: u64,
+    pub remote_landing_len: u64,
 }
 
 /// Optional authentication parameters for cross-node communicators.
@@ -131,6 +207,22 @@ pub struct PeerEndpoint {
     pub address: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_ordinal: Option<u32>,
+    /// Optional multi-trunk physical links to this peer. When empty, `address`
+    /// is used as a single trunk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trunks: Vec<LinkEndpoint>,
+}
+
+impl PeerEndpoint {
+    /// Returns the effective list of physical trunks for dialing this peer.
+    #[must_use]
+    pub fn effective_trunks(&self) -> Vec<LinkEndpoint> {
+        if self.trunks.is_empty() {
+            vec![LinkEndpoint::tcp(self.address.clone())]
+        } else {
+            self.trunks.clone()
+        }
+    }
 }
 
 /// Configuration for one logical communicator identified by [`CommId`].
@@ -145,11 +237,19 @@ pub struct CommChannelConfig {
     pub peers: Vec<PeerEndpoint>,
     #[serde(default)]
     pub auth: CommAuth,
+    /// Link topology (`Star` default for backwards compatibility; `FullMesh`,
+    /// `Ring`, or `BridgeBroadcast` for direct peer-to-peer / multi-trunk fabrics).
+    #[serde(default)]
+    pub topology: CommTopology,
+    /// Local bind address (`ip:port`, e.g. `0.0.0.0:19100`) for accepting
+    /// direct peer connections under non-`Star` topologies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_addr: Option<String>,
 }
 
 impl CommChannelConfig {
     /// Validates basic structural invariants (`world_size > 0`, `local_rank < world_size`,
-    /// unique peer ranks within `0..world_size`).
+    /// unique peer ranks within `0..world_size`, valid ring order and trunk weights).
     pub fn validate(&self) -> CommResult<()> {
         if self.world_size == 0 {
             return Err(CommError::InvalidConfig(format!(
@@ -176,6 +276,35 @@ impl CommChannelConfig {
                     "channel {:?} lists duplicate peer rank {}",
                     self.id, peer.rank
                 )));
+            }
+            for trunk in &peer.trunks {
+                if trunk.weight == 0 {
+                    return Err(CommError::InvalidConfig(format!(
+                        "channel {:?} peer {} has zero-weight trunk `{}`",
+                        self.id, peer.rank, trunk.address
+                    )));
+                }
+            }
+        }
+        if let CommTopology::Ring { order } = &self.topology
+            && !order.is_empty()
+        {
+            if order.len() != self.world_size as usize {
+                return Err(CommError::InvalidConfig(format!(
+                    "channel {:?} ring order length {} != world_size {}",
+                    self.id,
+                    order.len(),
+                    self.world_size
+                )));
+            }
+            let mut ring_seen = HashSet::new();
+            for &r in order {
+                if r >= self.world_size || !ring_seen.insert(r) {
+                    return Err(CommError::InvalidConfig(format!(
+                        "channel {:?} ring order contains invalid or duplicate rank {r}",
+                        self.id
+                    )));
+                }
             }
         }
         Ok(())
@@ -286,17 +415,21 @@ mod tests {
                             node_id: "node-a".into(),
                             address: "10.0.0.1:5000".into(),
                             device_ordinal: Some(0),
+                            trunks: Vec::new(),
                         },
                         PeerEndpoint {
                             rank: 1,
                             node_id: "node-a".into(),
                             address: "10.0.0.1:5001".into(),
                             device_ordinal: Some(1),
+                            trunks: Vec::new(),
                         },
                     ],
                     auth: CommAuth::SharedSecret {
                         token_id: "cluster-k1".into(),
                     },
+                    topology: crate::CommTopology::Star,
+                    listen_addr: None,
                 },
                 CommChannelConfig {
                     id: CommId(1),
@@ -309,6 +442,8 @@ mod tests {
                     local_rank: 0,
                     peers: Vec::new(),
                     auth: CommAuth::None,
+                    topology: crate::CommTopology::Star,
+                    listen_addr: None,
                 },
             ],
         };
@@ -332,6 +467,8 @@ mod tests {
                 local_rank: 2,
                 peers: Vec::new(),
                 auth: CommAuth::None,
+                topology: crate::CommTopology::Star,
+                listen_addr: None,
             }],
         };
         assert!(matches!(
@@ -349,6 +486,8 @@ mod tests {
                     local_rank: 0,
                     peers: Vec::new(),
                     auth: CommAuth::None,
+                    topology: crate::CommTopology::Star,
+                    listen_addr: None,
                 },
                 CommChannelConfig {
                     id: CommId(5),
@@ -358,6 +497,8 @@ mod tests {
                     local_rank: 0,
                     peers: Vec::new(),
                     auth: CommAuth::None,
+                    topology: crate::CommTopology::Star,
+                    listen_addr: None,
                 },
             ],
         };

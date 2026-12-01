@@ -141,10 +141,13 @@ fn run_tp2_logits_gate(label: &str, toml_override: Option<&str>) {
                             node_id: "coord".into(),
                             address: tp_addr.clone(),
                             device_ordinal: None,
+                            trunks: Vec::new(),
                         }],
                         auth: CommAuth::SharedSecret {
                             token_id: "shard-auth".into(),
                         },
+                        topology: comm::CommTopology::Star,
+                        listen_addr: None,
                     }],
                 },
                 global_analysis: None,

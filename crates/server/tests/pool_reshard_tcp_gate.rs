@@ -1,6 +1,8 @@
 //! Phase 3c Gate: Live TCP `Shard -> Pool -> Shard` asymmetric KV & hybrid-state
 //! resharding using pinned-DRAM `pool::Pool`, `transport::tcp`, and `state::reshard::plan`.
 
+#![cfg(feature = "net")]
+
 use std::sync::Arc;
 
 use server::reshard::{
