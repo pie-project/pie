@@ -610,6 +610,11 @@ fn qwen38_flash_next_mini_buffers_its_ngram_ids_as_an_rs_row_beside_the_others()
             "{preset}: three delta layers, the PLE conv and the ids"
         );
         assert_eq!(recipe.rs.run(*id).unwrap().per_token, 4);
+        assert_eq!(
+            runs.last().map(|r| r.row),
+            Some(*id),
+            "{preset}: n-gram ids window must follow every buffered recurrence run"
+        );
         // The PLE conv commits only as a fold does: its input is an rs row of
         // its own (`poem_compiler::rs::buffered_convs`, `Feeds::Alone`).
         let conv: Vec<_> = recipe
@@ -677,4 +682,23 @@ fn a_kv_u4_deployment_lists_its_heads_packed() {
         assert_eq!(want, rows * 2 * 2 * 130);
         assert!(wrongs(&trace, &recipe).is_empty(), "{preset}");
     }
+}
+
+#[test]
+fn gemma4_per_layer_row_tables_have_distinct_gather_site_indices() {
+    let deployment = catalog::deployment("gemma4-e4b-mini-l6-bf16-kv-bf16").unwrap();
+    let trace = deployment.trace(Platform::Metal);
+    let classes = poem_ir::residency::residency(&trace);
+    let layers: Vec<Option<u32>> = classes
+        .iter()
+        .filter_map(|c| match c {
+            poem_ir::residency::Residency::Rows(atom) => Some(atom.layer),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        layers,
+        (0..6).map(Some).collect::<Vec<_>>(),
+        "each per-layer embedding table must get its own gather-site index"
+    );
 }
