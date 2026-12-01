@@ -442,12 +442,308 @@ pub fn cast_bf16_to_f32(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error
 
 pub fn fill(ctx: &Ctx<'_>, value: f32, y: Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.fill";
-    if y.dtype != Dtype::F32 {
-        return Err(Error::DtypeUnsupported { op: OP, dtype: y.dtype });
-    }
+    let entry = dtype_dispatch!(OP, y.dtype, {
+        F32 => "fill_float32",
+        Bf16 => "fill_bfloat16",
+        F16 => "fill_float16",
+    });
     ctx.fire(
-        Fire::at(FILE, "fill_float32").apply(Grid::of(elementwise(OP, y.width, y.rows)?, GROUP)),
+        Fire::at(FILE, entry).apply(Grid::of(elementwise(OP, y.width, y.rows)?, GROUP)),
         &[y.arg_mut(), value.arg()],
+    )
+}
+
+pub fn cast(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.cast";
+    let entry = match (x.dtype, o.dtype) {
+        (Dtype::F32, Dtype::Bf16) => "cast_f32_to_bf16",
+        (Dtype::Bf16, Dtype::F32) => "cast_bf16_to_f32",
+        (Dtype::I32, Dtype::F32) => "cast_i32_to_f32",
+        (Dtype::F32, Dtype::I32) => "cast_f32_to_i32",
+        (Dtype::F16, Dtype::F32) => "cast_f16_to_f32",
+        (Dtype::F32, Dtype::F16) => "cast_f32_to_f16",
+        (Dtype::Bf16, Dtype::F16) => "cast_bf16_to_f16",
+        (Dtype::F16, Dtype::Bf16) => "cast_f16_to_bf16",
+        (from, to) => {
+            return Err(refuse(
+                OP,
+                format!("unsupported cast {from:?} -> {to:?}"),
+            ));
+        }
+    };
+    activation(ctx, OP, entry, x, o)
+}
+
+/// An operand with effective 2D broadcast geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct Broadcast {
+    pub tensor: Tensor,
+    pub rows: u32,
+    pub width: u32,
+    pub is_weight: bool,
+}
+
+/// General 2D broadcast binary op across all 14 `BinaryOp` op codes.
+pub fn binary_broadcast(
+    ctx: &Ctx<'_>,
+    x: Broadcast,
+    y: Broadcast,
+    z: Tensor,
+    op_code: u32,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.binary";
+    let entry = match (x.tensor.dtype, y.tensor.dtype, z.dtype) {
+        (Dtype::F32, Dtype::F32, Dtype::F32) => "binary_broadcast_f32_f32_f32",
+        (Dtype::Bf16, Dtype::Bf16, Dtype::Bf16) => "binary_broadcast_bf16_bf16_bf16",
+        (Dtype::F32, Dtype::Bf16, Dtype::F32) => "binary_broadcast_f32_bf16_f32",
+        (Dtype::Bf16, Dtype::F32, Dtype::F32) => "binary_broadcast_bf16_f32_f32",
+        (Dtype::Bf16, Dtype::Bf16, Dtype::F32) => "binary_broadcast_bf16_bf16_f32",
+        (Dtype::F32, Dtype::F32, Dtype::Bf16) => "binary_broadcast_f32_f32_bf16",
+        (Dtype::F32, Dtype::Bf16, Dtype::Bf16) => "binary_broadcast_f32_bf16_bf16",
+        (Dtype::Bf16, Dtype::F32, Dtype::Bf16) => "binary_broadcast_bf16_f32_bf16",
+        (Dtype::F16, Dtype::F16, Dtype::F16) => "binary_broadcast_f16_f16_f16",
+        (Dtype::F32, Dtype::F16, Dtype::F32) => "binary_broadcast_f32_f16_f32",
+        (Dtype::F16, Dtype::F32, Dtype::F32) => "binary_broadcast_f16_f32_f32",
+        (Dtype::F16, Dtype::F16, Dtype::F32) => "binary_broadcast_f16_f16_f32",
+        (Dtype::F32, Dtype::F32, Dtype::F16) => "binary_broadcast_f32_f32_f16",
+        (xd, yd, zd) => {
+            return Err(refuse(
+                OP,
+                format!("unsupported binary broadcast dtypes ({xd:?}, {yd:?}) -> {zd:?}"),
+            ));
+        }
+    };
+    nonzero(OP, "x.rows", x.rows)?;
+    nonzero(OP, "x.width", x.width)?;
+    nonzero(OP, "y.rows", y.rows)?;
+    nonzero(OP, "y.width", y.width)?;
+    let lanes = elementwise(OP, z.width, z.rows)?;
+    let total = lanes[0];
+    ctx.fire(
+        Fire::at(FILE, entry).apply(Grid::of(lanes, GROUP)),
+        &[
+            x.tensor.arg(),
+            y.tensor.arg(),
+            z.arg_mut(),
+            x.rows.arg(),
+            x.width.arg(),
+            u32::from(x.is_weight).arg(),
+            y.rows.arg(),
+            y.width.arg(),
+            u32::from(y.is_weight).arg(),
+            z.width.arg(),
+            total.arg(),
+            op_code.arg(),
+        ],
+    )
+}
+
+/// General elementwise unary op across all 17 `UnaryOp` op codes.
+pub fn unary_op(ctx: &Ctx<'_>, x: Tensor, o: Tensor, op_code: u32) -> Result<(), Error> {
+    const OP: &str = "elemwise.unary";
+    if x.dtype != o.dtype {
+        return Err(refuse(
+            OP,
+            format!("unary input {:?} != output {:?}", x.dtype, o.dtype),
+        ));
+    }
+    let entry = dtype_dispatch!(OP, o.dtype, {
+        Bf16 => "unary_op_bfloat16",
+        F32 => "unary_op_float32",
+        F16 => "unary_op_float16",
+    });
+    let lanes = elementwise(OP, o.width, o.rows)?;
+    let total = lanes[0];
+    ctx.fire(
+        Fire::at(FILE, entry).apply(Grid::of(lanes, GROUP)),
+        &[x.arg(), o.arg_mut(), total.arg(), op_code.arg()],
+    )
+}
+
+/// General 2D broadcast select: `cond != 0.0 ? a : b`.
+pub fn select_broadcast(
+    ctx: &Ctx<'_>,
+    cond: Broadcast,
+    a: Broadcast,
+    b: Broadcast,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.select";
+    let entry = match (cond.tensor.dtype, a.tensor.dtype, b.tensor.dtype, y.dtype) {
+        (Dtype::F32, Dtype::F32, Dtype::F32, Dtype::F32) => "select_broadcast_f32_f32_f32_f32",
+        (Dtype::F32, Dtype::Bf16, Dtype::Bf16, Dtype::Bf16) => {
+            "select_broadcast_f32_bf16_bf16_bf16"
+        }
+        (Dtype::Bf16, Dtype::Bf16, Dtype::Bf16, Dtype::Bf16) => {
+            "select_broadcast_bf16_bf16_bf16_bf16"
+        }
+        (Dtype::F32, Dtype::F16, Dtype::F16, Dtype::F16) => "select_broadcast_f32_f16_f16_f16",
+        (Dtype::F16, Dtype::F16, Dtype::F16, Dtype::F16) => "select_broadcast_f16_f16_f16_f16",
+        (Dtype::F32, Dtype::F32, Dtype::Bf16, Dtype::F32) => "select_broadcast_f32_f32_bf16_f32",
+        (Dtype::F32, Dtype::Bf16, Dtype::F32, Dtype::F32) => "select_broadcast_f32_bf16_f32_f32",
+        (Dtype::F32, Dtype::F32, Dtype::F16, Dtype::F32) => "select_broadcast_f32_f32_f16_f32",
+        (Dtype::F32, Dtype::F16, Dtype::F32, Dtype::F32) => "select_broadcast_f32_f16_f32_f32",
+        (Dtype::Bf16, Dtype::F32, Dtype::F32, Dtype::F32) => "select_broadcast_bf16_f32_f32_f32",
+        (cd, ad, bd, yd) => {
+            return Err(refuse(
+                OP,
+                format!("unsupported select broadcast dtypes ({cd:?}, {ad:?}, {bd:?}) -> {yd:?}"),
+            ));
+        }
+    };
+    nonzero(OP, "cond.rows", cond.rows)?;
+    nonzero(OP, "cond.width", cond.width)?;
+    nonzero(OP, "a.rows", a.rows)?;
+    nonzero(OP, "a.width", a.width)?;
+    nonzero(OP, "b.rows", b.rows)?;
+    nonzero(OP, "b.width", b.width)?;
+    let lanes = elementwise(OP, y.width, y.rows)?;
+    let total = lanes[0];
+    ctx.fire(
+        Fire::at(FILE, entry).apply(Grid::of(lanes, GROUP)),
+        &[
+            cond.tensor.arg(),
+            a.tensor.arg(),
+            b.tensor.arg(),
+            y.arg_mut(),
+            cond.rows.arg(),
+            cond.width.arg(),
+            u32::from(cond.is_weight).arg(),
+            a.rows.arg(),
+            a.width.arg(),
+            u32::from(a.is_weight).arg(),
+            b.rows.arg(),
+            b.width.arg(),
+            u32::from(b.is_weight).arg(),
+            y.width.arg(),
+            total.arg(),
+        ],
+    )
+}
+
+/// Axis reduction (`op_code`: `0=Sum, 1=Max, 2=Min`; `axis_kind`: `0=Row, 1=Head, 2=Stride`).
+pub fn reduce_axis(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    o: Tensor,
+    op_code: u32,
+    axis_kind: u32,
+    axis_param: u32,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.reduce";
+    let entry = match (x.dtype, o.dtype) {
+        (Dtype::F32, Dtype::F32) => "reduce_axis_float32",
+        (Dtype::Bf16, Dtype::F32) => "reduce_axis_bfloat16",
+        (Dtype::F16, Dtype::F32) => "reduce_axis_float16",
+        (Dtype::Bf16, Dtype::Bf16) => "reduce_axis_bfloat16_bf16",
+        (xd, od) => {
+            return Err(refuse(
+                OP,
+                format!("unsupported reduce dtypes {xd:?} -> {od:?}"),
+            ));
+        }
+    };
+    nonzero(OP, "x.width", x.width)?;
+    if x.rows != o.rows {
+        return Err(refuse(
+            OP,
+            format!("reduce input rows {} != output rows {}", x.rows, o.rows),
+        ));
+    }
+    match axis_kind {
+        0 => {
+            if o.width != 1 {
+                return Err(refuse(OP, format!("row reduce expects output width 1, got {}", o.width)));
+            }
+        }
+        1 => {
+            if axis_param == 0 || !x.width.is_multiple_of(axis_param) || o.width != x.width / axis_param {
+                return Err(refuse(
+                    OP,
+                    format!("head reduce param {axis_param} incompatible with {} -> {}", x.width, o.width),
+                ));
+            }
+        }
+        2 => {
+            if axis_param == 0 || !x.width.is_multiple_of(axis_param) || o.width != axis_param {
+                return Err(refuse(
+                    OP,
+                    format!("stride reduce param {axis_param} incompatible with {} -> {}", x.width, o.width),
+                ));
+            }
+        }
+        other => return Err(refuse(OP, format!("unknown reduce axis kind {other}"))),
+    }
+    let lanes = elementwise(OP, o.width, o.rows)?;
+    let total = lanes[0];
+    ctx.fire(
+        Fire::at(FILE, entry).apply(Grid::of(lanes, GROUP)),
+        &[
+            x.arg(),
+            o.arg_mut(),
+            x.width.arg(),
+            o.width.arg(),
+            total.arg(),
+            op_code.arg(),
+            axis_kind.arg(),
+            axis_param.arg(),
+        ],
+    )
+}
+
+/// Column index `0..width` across every row of `y`.
+pub fn iota(ctx: &Ctx<'_>, y: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.iota";
+    let entry = dtype_dispatch!(OP, y.dtype, {
+        F32 => "iota_float32",
+        Bf16 => "iota_bfloat16",
+        F16 => "iota_float16",
+    });
+    let lanes = elementwise(OP, y.width, y.rows)?;
+    let total = lanes[0];
+    ctx.fire(
+        Fire::at(FILE, entry).apply(Grid::of(lanes, GROUP)),
+        &[y.arg_mut(), y.width.arg(), total.arg()],
+    )
+}
+
+/// In-row gather: `y[r, c] = x[r, clamp(uint(at[r, c]), 0, x.width - 1)]`.
+pub fn peer_gather(ctx: &Ctx<'_>, x: Tensor, at: Tensor, y: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.peer";
+    let entry = match (x.dtype, at.dtype, y.dtype) {
+        (Dtype::F32, Dtype::F32, Dtype::F32) => "peer_gather_f32_f32_f32",
+        (Dtype::Bf16, Dtype::F32, Dtype::Bf16) => "peer_gather_bf16_f32_bf16",
+        (Dtype::Bf16, Dtype::Bf16, Dtype::Bf16) => "peer_gather_bf16_bf16_bf16",
+        (Dtype::F16, Dtype::F32, Dtype::F16) => "peer_gather_f16_f32_f16",
+        (xd, ad, yd) => {
+            return Err(refuse(
+                OP,
+                format!("unsupported peer gather dtypes ({xd:?}, {ad:?}) -> {yd:?}"),
+            ));
+        }
+    };
+    nonzero(OP, "x.width", x.width)?;
+    if x.rows != y.rows || at.rows != y.rows || at.width != y.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "peer shapes mismatch: x={}x{}, at={}x{}, y={}x{}",
+                x.rows, x.width, at.rows, at.width, y.rows, y.width
+            ),
+        ));
+    }
+    let lanes = elementwise(OP, y.width, y.rows)?;
+    let total = lanes[0];
+    ctx.fire(
+        Fire::at(FILE, entry).apply(Grid::of(lanes, GROUP)),
+        &[
+            x.arg(),
+            at.arg(),
+            y.arg_mut(),
+            x.width.arg(),
+            y.width.arg(),
+            total.arg(),
+        ],
     )
 }
 

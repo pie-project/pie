@@ -1240,5 +1240,120 @@ mod tests {
         let pass = first_pass(&eval("linear.group_routes", &c));
         assert_eq!(pass.entry, "group_routes");
         assert_eq!(pass.args.len(), 2);
+
+        // 20. elemwise.unary general floor ops (all 17 ops + f16)
+        let mut c = CallSnapshot {
+            symbol: "elemwise.unary".into(),
+            bucket_rows: 150,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::F32, 150, 64);
+        set_slot(&mut c, "y", Dtype::F32, 150, 64);
+        c.attrs.insert("op".into(), BoundAttr::Str("exp".into()));
+        let pass = first_pass(&eval("elemwise.unary", &c));
+        assert_eq!(pass.entry, "unary_op_float32");
+        assert_eq!(pass.args.len(), 4);
+        set_slot(&mut c, "x", Dtype::F16, 150, 64);
+        set_slot(&mut c, "y", Dtype::F16, 150, 64);
+        c.attrs.insert("op".into(), BoundAttr::Str("silu".into()));
+        let pass = first_pass(&eval("elemwise.unary", &c));
+        assert_eq!(pass.entry, "unary_op_float16");
+        assert_eq!(pass.args.len(), 4);
+
+        // 21. elemwise.binary broadcast Lt (dsv41-flash-mini: f32[150, 64] < f32[150, 1])
+        let mut c = CallSnapshot {
+            symbol: "elemwise.binary".into(),
+            bucket_rows: 150,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::F32, 150, 64);
+        set_slot(&mut c, "y", Dtype::F32, 150, 1);
+        set_slot(&mut c, "z", Dtype::F32, 150, 64);
+        c.attrs.insert("op".into(), BoundAttr::Str("lt".into()));
+        let pass = first_pass(&eval("elemwise.binary", &c));
+        assert_eq!(pass.entry, "binary_broadcast_f32_f32_f32");
+        assert_eq!(pass.args.len(), 12);
+
+        // 22. elemwise.cast extended dtypes
+        let mut c = CallSnapshot {
+            symbol: "elemwise.cast".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::I32, 8, 64);
+        set_slot(&mut c, "y", Dtype::F32, 8, 64);
+        let pass = first_pass(&eval("elemwise.cast", &c));
+        assert_eq!(pass.entry, "cast_i32_to_f32");
+        assert_eq!(pass.args.len(), 2);
+        set_slot(&mut c, "x", Dtype::F16, 8, 64);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 64);
+        let pass = first_pass(&eval("elemwise.cast", &c));
+        assert_eq!(pass.entry, "cast_f16_to_bf16");
+        assert_eq!(pass.args.len(), 2);
+
+        // 23. elemwise.select
+        let mut c = CallSnapshot {
+            symbol: "elemwise.select".into(),
+            bucket_rows: 150,
+            ..Default::default()
+        };
+        set_slot(&mut c, "cond", Dtype::F32, 150, 64);
+        set_slot(&mut c, "a", Dtype::Bf16, 150, 64);
+        set_slot(&mut c, "b", Dtype::Bf16, 150, 1);
+        set_slot(&mut c, "y", Dtype::Bf16, 150, 64);
+        let pass = first_pass(&eval("elemwise.select", &c));
+        assert_eq!(pass.entry, "select_broadcast_f32_bf16_bf16_bf16");
+        assert_eq!(pass.args.len(), 15);
+
+        // 24. elemwise.reduce (Row, Head, Stride)
+        let mut c = CallSnapshot {
+            symbol: "elemwise.reduce".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "y", Dtype::F32, 16, 1);
+        c.attrs.insert("op".into(), BoundAttr::Str("max".into()));
+        c.attrs.insert("axis".into(), BoundAttr::U32(0));
+        c.attrs.insert("param".into(), BoundAttr::U32(0));
+        let pass = first_pass(&eval("elemwise.reduce", &c));
+        assert_eq!(pass.entry, "reduce_axis_bfloat16");
+        assert_eq!(pass.args.len(), 8);
+
+        // 25. elemwise.fill
+        let mut c = CallSnapshot {
+            symbol: "elemwise.fill".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "y", Dtype::F32, 16, 1);
+        c.attrs.insert("value".into(), BoundAttr::F32(1.0e9));
+        let pass = first_pass(&eval("elemwise.fill", &c));
+        assert_eq!(pass.entry, "fill_float32");
+        assert_eq!(pass.args.len(), 2);
+
+        // 26. elemwise.iota
+        let mut c = CallSnapshot {
+            symbol: "elemwise.iota".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "y", Dtype::F32, 16, 64);
+        let pass = first_pass(&eval("elemwise.iota", &c));
+        assert_eq!(pass.entry, "iota_float32");
+        assert_eq!(pass.args.len(), 3);
+
+        // 27. elemwise.peer
+        let mut c = CallSnapshot {
+            symbol: "elemwise.peer".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "at", Dtype::F32, 16, 64);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
+        let pass = first_pass(&eval("elemwise.peer", &c));
+        assert_eq!(pass.entry, "peer_gather_bf16_f32_bf16");
+        assert_eq!(pass.args.len(), 6);
     }
 }

@@ -32,7 +32,124 @@ fn yarn_ramp_bounds(
     (low_dim, high_dim)
 }
 
+fn unary_op_meta(op: poem_ir::UnaryOp) -> (&'static str, u32) {
+    match op {
+        poem_ir::UnaryOp::Exp => ("exp", 0),
+        poem_ir::UnaryOp::Log => ("log", 1),
+        poem_ir::UnaryOp::Recip => ("recip", 2),
+        poem_ir::UnaryOp::Sin => ("sin", 3),
+        poem_ir::UnaryOp::Cos => ("cos", 4),
+        poem_ir::UnaryOp::Sqrt => ("sqrt", 5),
+        poem_ir::UnaryOp::Rsqrt => ("rsqrt", 6),
+        poem_ir::UnaryOp::Tanh => ("tanh", 7),
+        poem_ir::UnaryOp::Erf => ("erf", 8),
+        poem_ir::UnaryOp::Floor => ("floor", 9),
+        poem_ir::UnaryOp::Neg => ("neg", 10),
+        poem_ir::UnaryOp::Abs => ("abs", 11),
+        poem_ir::UnaryOp::Sign => ("sign", 12),
+        poem_ir::UnaryOp::Sigmoid => ("sigmoid", 13),
+        poem_ir::UnaryOp::Silu => ("silu", 14),
+        poem_ir::UnaryOp::Gelu { tanh: false } => ("gelu", 15),
+        poem_ir::UnaryOp::Gelu { tanh: true } => ("gelu_tanh", 16),
+    }
+}
+
+fn binary_op_meta(op: poem_ir::BinaryOp) -> (&'static str, u32) {
+    match op {
+        poem_ir::BinaryOp::Add => ("add", 0),
+        poem_ir::BinaryOp::Sub => ("sub", 1),
+        poem_ir::BinaryOp::Mul => ("mul", 2),
+        poem_ir::BinaryOp::Div => ("div", 3),
+        poem_ir::BinaryOp::Mod => ("mod", 4),
+        poem_ir::BinaryOp::Max => ("max", 5),
+        poem_ir::BinaryOp::Min => ("min", 6),
+        poem_ir::BinaryOp::Pow => ("pow", 7),
+        poem_ir::BinaryOp::Gt => ("gt", 8),
+        poem_ir::BinaryOp::Ge => ("ge", 9),
+        poem_ir::BinaryOp::Eq => ("eq", 10),
+        poem_ir::BinaryOp::Ne => ("ne", 11),
+        poem_ir::BinaryOp::Lt => ("lt", 12),
+        poem_ir::BinaryOp::Le => ("le", 13),
+    }
+}
+
+fn reduce_op_meta(op: poem_ir::ReduceOp) -> (&'static str, u32) {
+    match op {
+        poem_ir::ReduceOp::Sum => ("sum", 0),
+        poem_ir::ReduceOp::Max => ("max", 1),
+        poem_ir::ReduceOp::Min => ("min", 2),
+    }
+}
+
 impl Run<'_> {
+    fn is_const_row(&self, id: ValueId) -> bool {
+        let Some(decl) = self.values().get(id.0 as usize) else {
+            return false;
+        };
+        matches!(decl.def, poem_ir::Def::Weight(_))
+            || matches!(
+                &decl.ty,
+                poem_ir::Ty::Tensor { shape, .. }
+                    if matches!(
+                        shape.as_slice(),
+                        [poem_ir::Dim::Const(_)]
+                            | [poem_ir::Dim::Const(1), poem_ir::Dim::Const(_)]
+                    )
+            )
+    }
+
+    fn broadcast_operand(
+        &self,
+        op_id: ValueId,
+        out_id: ValueId,
+        out_rows: u32,
+        op: &'static str,
+    ) -> Result<elemwise::pointwise::Broadcast, crate::kernels_metal::Error> {
+        let t = self.tensor(op_id)?;
+        let is_fan_weights = matches!(
+            (
+                self.values().get(out_id.0 as usize).map(|d| &d.ty),
+                self.values().get(op_id.0 as usize).map(|d| &d.ty),
+            ),
+            (
+                Some(poem_ir::Ty::Tensor { shape: out_s, .. }),
+                Some(poem_ir::Ty::Tensor { shape: op_s, .. }),
+            ) if matches!(
+                (out_s.as_slice(), op_s.as_slice()),
+                ([poem_ir::Dim::TokensTimes(k), _], [poem_ir::Dim::Tokens, poem_ir::Dim::Const(k2)])
+                    if u64::from(*k) == *k2
+            )
+        );
+        if is_fan_weights {
+            return Ok(elemwise::pointwise::Broadcast {
+                tensor: t,
+                rows: out_rows,
+                width: 1,
+                is_weight: false,
+            });
+        }
+        if self.is_const_row(op_id) {
+            let len = t.rows.checked_mul(t.width).ok_or_else(|| {
+                crate::kernels_metal::Error::Backend {
+                    op,
+                    detail: format!("constant operand {}x{} overflows u32 elements", t.rows, t.width),
+                }
+            })?;
+            return Ok(elemwise::pointwise::Broadcast {
+                tensor: t,
+                rows: 1,
+                width: len,
+                is_weight: true,
+            });
+        }
+        Ok(elemwise::pointwise::Broadcast {
+            tensor: t,
+            rows: t.rows,
+            width: t.width,
+            is_weight: false,
+        })
+    }
+
     fn try_elemwise_primitive(
         &mut self,
         op: &'static str,
@@ -145,43 +262,46 @@ impl Run<'_> {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
             Elemwise::Unary { x, op: uop, y } => {
-                let op_name = match uop {
-                    poem_ir::UnaryOp::Silu => Some("silu"),
-                    poem_ir::UnaryOp::Gelu { tanh: true } => Some("gelu_tanh"),
-                    poem_ir::UnaryOp::Gelu { tanh: false } => Some("gelu"),
-                    poem_ir::UnaryOp::Tanh => Some("tanh"),
-                    poem_ir::UnaryOp::Sqrt => Some("sqrt"),
-                    poem_ir::UnaryOp::Abs => Some("abs"),
-                    _ => None,
-                };
-                if let Some(name) = op_name
-                    && self.try_elemwise_primitive(
-                        "elemwise.unary",
-                        vec![Some(*x)],
-                        vec![Some(*y)],
-                        vec![
-                            poem_ir::BoundAttr::Str(name.to_owned()),
-                            poem_ir::BoundAttr::U32(1),
-                        ],
-                    )?
-                {
+                let (name, op_code) = unary_op_meta(*uop);
+                if self.try_elemwise_primitive(
+                    "elemwise.unary",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Str(name.to_owned()),
+                        poem_ir::BoundAttr::U32(1),
+                    ],
+                )? {
                     return Ok(());
                 }
                 let xt = self.tensor(*x)?;
                 let yt = self.tensor(*y)?;
-                match uop {
-                    poem_ir::UnaryOp::Silu => elemwise::pointwise::silu(self.ctx(), xt, yt),
-                    poem_ir::UnaryOp::Gelu { tanh: true } => {
-                        elemwise::pointwise::gelu_tanh(self.ctx(), xt, yt)
+                let fast_dt = xt.dtype == yt.dtype
+                    && matches!(xt.dtype, poem_ir::Dtype::Bf16 | poem_ir::Dtype::F32);
+                if fast_dt {
+                    match uop {
+                        poem_ir::UnaryOp::Silu => {
+                            return elemwise::pointwise::silu(self.ctx(), xt, yt);
+                        }
+                        poem_ir::UnaryOp::Gelu { tanh: true } => {
+                            return elemwise::pointwise::gelu_tanh(self.ctx(), xt, yt);
+                        }
+                        poem_ir::UnaryOp::Gelu { tanh: false } => {
+                            return elemwise::pointwise::gelu(self.ctx(), xt, yt);
+                        }
+                        poem_ir::UnaryOp::Tanh => {
+                            return elemwise::pointwise::tanh(self.ctx(), xt, yt);
+                        }
+                        poem_ir::UnaryOp::Sqrt => {
+                            return elemwise::pointwise::sqrt(self.ctx(), xt, yt);
+                        }
+                        poem_ir::UnaryOp::Abs => {
+                            return elemwise::pointwise::abs(self.ctx(), xt, yt);
+                        }
+                        _ => {}
                     }
-                    poem_ir::UnaryOp::Gelu { tanh: false } => {
-                        elemwise::pointwise::gelu(self.ctx(), xt, yt)
-                    }
-                    poem_ir::UnaryOp::Tanh => elemwise::pointwise::tanh(self.ctx(), xt, yt),
-                    poem_ir::UnaryOp::Sqrt => elemwise::pointwise::sqrt(self.ctx(), xt, yt),
-                    poem_ir::UnaryOp::Abs => elemwise::pointwise::abs(self.ctx(), xt, yt),
-                    _ => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
                 }
+                elemwise::pointwise::unary_op(self.ctx(), xt, yt, op_code)
             }
             Elemwise::Binary {
                 x,
@@ -189,61 +309,87 @@ impl Run<'_> {
                 z,
                 op: binary,
             } => {
-                let op_name = match binary {
-                    poem_ir::BinaryOp::Add => Some("add"),
-                    poem_ir::BinaryOp::Mul => Some("mul"),
-                    poem_ir::BinaryOp::Div => Some("div"),
-                    poem_ir::BinaryOp::Mod => Some("mod"),
-                    _ => None,
-                };
-                if let Some(name) = op_name
-                    && self.try_elemwise_primitive(
-                        "elemwise.binary",
-                        vec![Some(*x), Some(*y)],
-                        vec![Some(*z)],
-                        vec![poem_ir::BoundAttr::Str(name.to_owned())],
-                    )?
-                {
+                let (name, op_code) = binary_op_meta(*binary);
+                let zt = self.tensor(*z)?;
+                let xb = self.broadcast_operand(*x, *z, zt.rows, "elemwise.binary")?;
+                let yb = self.broadcast_operand(*y, *z, zt.rows, "elemwise.binary")?;
+                if self.try_elemwise_primitive(
+                    "elemwise.binary",
+                    vec![Some(*x), Some(*y)],
+                    vec![Some(*z)],
+                    vec![
+                        poem_ir::BoundAttr::Str(name.to_owned()),
+                        poem_ir::BoundAttr::Bool(xb.is_weight),
+                        poem_ir::BoundAttr::Bool(yb.is_weight),
+                        poem_ir::BoundAttr::U32(xb.rows),
+                        poem_ir::BoundAttr::U32(xb.width),
+                        poem_ir::BoundAttr::U32(yb.rows),
+                        poem_ir::BoundAttr::U32(yb.width),
+                    ],
+                )? {
                     return Ok(());
                 }
-                let xt = self.tensor(*x)?;
-                let yt = self.tensor(*y)?;
-                let zt = self.tensor(*z)?;
-                let same_shape_dtype = xt.dtype == zt.dtype
-                    && yt.dtype == zt.dtype
-                    && xt.rows == zt.rows
-                    && xt.width == zt.width
-                    && yt.rows == zt.rows
-                    && yt.width == zt.width;
-                if matches!(binary, poem_ir::BinaryOp::Mul) && !same_shape_dtype {
-                    if yt.rows == 1
-                        && yt.width == 1
-                        && xt.rows == zt.rows
-                        && xt.width == zt.width
-                        && xt.dtype == yt.dtype
-                        && xt.dtype == zt.dtype
-                    {
-                        return elemwise::pointwise::scale_out(self.ctx(), yt, xt, zt);
+                let x_full = xb.rows == zt.rows && xb.width == zt.width;
+                let same_shape_dtype = x_full
+                    && xb.tensor.dtype == zt.dtype
+                    && yb.tensor.dtype == zt.dtype
+                    && yb.rows == zt.rows
+                    && yb.width == zt.width;
+                let fast_dt = matches!(zt.dtype, poem_ir::Dtype::Bf16 | poem_ir::Dtype::F32);
+                if same_shape_dtype && fast_dt {
+                    match binary {
+                        poem_ir::BinaryOp::Add => {
+                            return elemwise::pointwise::add(self.ctx(), xb.tensor, yb.tensor, zt);
+                        }
+                        poem_ir::BinaryOp::Mul => {
+                            return elemwise::pointwise::mul(self.ctx(), xb.tensor, yb.tensor, zt);
+                        }
+                        poem_ir::BinaryOp::Div => {
+                            return elemwise::pointwise::div(self.ctx(), xb.tensor, yb.tensor, zt);
+                        }
+                        poem_ir::BinaryOp::Mod => {
+                            return elemwise::pointwise::modulo(
+                                self.ctx(),
+                                xb.tensor,
+                                yb.tensor,
+                                zt,
+                            );
+                        }
+                        _ => {}
                     }
-                    if yt.width == 1
-                        && (yt.rows == 1 || yt.rows == zt.rows)
-                        && yt.dtype == poem_ir::Dtype::F32
-                        && zt.dtype == poem_ir::Dtype::F32
-                        && xt.rows == zt.rows
-                        && xt.width == zt.width
-                    {
-                        return elemwise::pointwise::mul_scalar_row(self.ctx(), xt, yt, zt);
-                    }
-                    return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
                 }
-                let f = match binary {
-                    poem_ir::BinaryOp::Add => elemwise::pointwise::add,
-                    poem_ir::BinaryOp::Mul => elemwise::pointwise::mul,
-                    poem_ir::BinaryOp::Div => elemwise::pointwise::div,
-                    poem_ir::BinaryOp::Mod => elemwise::pointwise::modulo,
-                    _ => return Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
-                };
-                f(self.ctx(), xt, yt, zt)
+                if matches!(binary, poem_ir::BinaryOp::Mul) && x_full && !same_shape_dtype {
+                    if yb.rows == 1
+                        && yb.width == 1
+                        && xb.tensor.dtype == yb.tensor.dtype
+                        && xb.tensor.dtype == zt.dtype
+                        && fast_dt
+                    {
+                        return elemwise::pointwise::scale_out(
+                            self.ctx(),
+                            yb.tensor,
+                            xb.tensor,
+                            zt,
+                        );
+                    }
+                    if yb.width == 1
+                        && (yb.rows == 1 || yb.rows == zt.rows)
+                        && yb.tensor.dtype == poem_ir::Dtype::F32
+                        && zt.dtype == poem_ir::Dtype::F32
+                        && matches!(
+                            xb.tensor.dtype,
+                            poem_ir::Dtype::Bf16 | poem_ir::Dtype::F32
+                        )
+                    {
+                        return elemwise::pointwise::mul_scalar_row(
+                            self.ctx(),
+                            xb.tensor,
+                            yb.tensor,
+                            zt,
+                        );
+                    }
+                }
+                elemwise::pointwise::binary_broadcast(self.ctx(), xb, yb, zt, op_code)
             }
             Elemwise::Cast { x, y } => {
                 if self.try_elemwise_primitive(
@@ -258,22 +404,107 @@ impl Run<'_> {
                 let dst = self.tensor(*y)?;
                 if src.dtype == dst.dtype {
                     crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
-                } else if src.dtype == poem_ir::Dtype::F32 && dst.dtype == poem_ir::Dtype::Bf16 {
-                    elemwise::pointwise::cast_f32_to_bf16(self.ctx(), src, dst)
-                } else if src.dtype == poem_ir::Dtype::Bf16 && dst.dtype == poem_ir::Dtype::F32 {
-                    elemwise::pointwise::cast_bf16_to_f32(self.ctx(), src, dst)
                 } else {
-                    Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+                    elemwise::pointwise::cast(self.ctx(), src, dst)
                 }
             }
             Elemwise::Fill { value, y, .. } => {
+                if self.try_elemwise_primitive(
+                    "elemwise.fill",
+                    vec![],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::F32(*value)],
+                )? {
+                    return Ok(());
+                }
                 elemwise::pointwise::fill(self.ctx(), *value, self.tensor(*y)?)
             }
-            Elemwise::Select { .. }
-            | Elemwise::Reduce { .. }
-            | Elemwise::Iota { .. }
-            | Elemwise::Peer { .. }
-            | Elemwise::BitUnpack { .. } => {
+            Elemwise::Select { cond, a, b, y } => {
+                let yt = self.tensor(*y)?;
+                let cb = self.broadcast_operand(*cond, *y, yt.rows, "elemwise.select")?;
+                let ab = self.broadcast_operand(*a, *y, yt.rows, "elemwise.select")?;
+                let bb = self.broadcast_operand(*b, *y, yt.rows, "elemwise.select")?;
+                if self.try_elemwise_primitive(
+                    "elemwise.select",
+                    vec![Some(*cond), Some(*a), Some(*b)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Bool(cb.is_weight),
+                        poem_ir::BoundAttr::Bool(ab.is_weight),
+                        poem_ir::BoundAttr::Bool(bb.is_weight),
+                        poem_ir::BoundAttr::U32(cb.rows),
+                        poem_ir::BoundAttr::U32(cb.width),
+                        poem_ir::BoundAttr::U32(ab.rows),
+                        poem_ir::BoundAttr::U32(ab.width),
+                        poem_ir::BoundAttr::U32(bb.rows),
+                        poem_ir::BoundAttr::U32(bb.width),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                elemwise::pointwise::select_broadcast(self.ctx(), cb, ab, bb, yt)
+            }
+            Elemwise::Reduce {
+                x,
+                op: rop,
+                axis,
+                y,
+            } => {
+                let (name, op_code) = reduce_op_meta(*rop);
+                let (axis_kind, axis_param) = match *axis {
+                    poem_ir::ReduceAxis::Row => (0u32, 0u32),
+                    poem_ir::ReduceAxis::Head(d) => (1u32, d),
+                    poem_ir::ReduceAxis::Stride(s) => (2u32, s),
+                };
+                if self.try_elemwise_primitive(
+                    "elemwise.reduce",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Str(name.to_owned()),
+                        poem_ir::BoundAttr::U32(axis_kind),
+                        poem_ir::BoundAttr::U32(axis_param),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                elemwise::pointwise::reduce_axis(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*y)?,
+                    op_code,
+                    axis_kind,
+                    axis_param,
+                )
+            }
+            Elemwise::Iota { y, .. } => {
+                if self.try_elemwise_primitive(
+                    "elemwise.iota",
+                    vec![],
+                    vec![Some(*y)],
+                    vec![],
+                )? {
+                    return Ok(());
+                }
+                elemwise::pointwise::iota(self.ctx(), self.tensor(*y)?)
+            }
+            Elemwise::Peer { x, at, y } => {
+                if self.try_elemwise_primitive(
+                    "elemwise.peer",
+                    vec![Some(*x), Some(*at)],
+                    vec![Some(*y)],
+                    vec![],
+                )? {
+                    return Ok(());
+                }
+                elemwise::pointwise::peer_gather(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*at)?,
+                    self.tensor(*y)?,
+                )
+            }
+            Elemwise::BitUnpack { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
             Elemwise::RopeAxes {

@@ -700,26 +700,79 @@ def _metal_dt_suffix(dt):
         return "float32"
     return None
 
+def _metal_dt_suffix_all(dt):
+    if dt == dtype.bf16:
+        return "bfloat16"
+    if dt == dtype.f32:
+        return "float32"
+    if dt == dtype.f16:
+        return "float16"
+    return None
+
+def _metal_dt_short(dt):
+    if dt == dtype.f32:
+        return "f32"
+    if dt == dtype.bf16:
+        return "bf16"
+    if dt == dtype.f16:
+        return "f16"
+    return None
+
+def _flat_bounded(n):
+    tg = min(256, n)
+    return [(n + tg - 1) // tg, 1, 1], [tg, 1, 1]
+
+_UNARY_OP_CODES = {
+    "exp": 0,
+    "log": 1,
+    "recip": 2,
+    "sin": 3,
+    "cos": 4,
+    "sqrt": 5,
+    "rsqrt": 6,
+    "tanh": 7,
+    "erf": 8,
+    "floor": 9,
+    "neg": 10,
+    "abs": 11,
+    "sign": 12,
+    "sigmoid": 13,
+    "silu": 14,
+    "gelu": 15,
+    "gelu_tanh": 16,
+}
+
 # P1. elemwise.unary
 def _metal_elemwise_unary(call, dev):
     dt = call.dtype("x")
-    suf = _metal_dt_suffix(dt)
-    if suf == None or call.dtype("y") != dt:
+    if call.dtype("y") != dt:
         return None
     op = call.attr("op", "")
-    if op not in ("silu", "gelu_tanh", "gelu", "tanh", "sqrt", "abs"):
-        return None
     rows = call.rows("y")
     width = call.cols("y")
     if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
         return None
-    g, b = _flat(rows * width)
+    fast_suf = _metal_dt_suffix(dt)
+    if fast_suf != None and op in ("silu", "gelu_tanh", "gelu", "tanh", "sqrt", "abs"):
+        g, b = _flat(rows * width)
+        return launch(
+            source = "pointwise.metal",
+            entry = "act_{}_{}".format(op, fast_suf),
+            grid = g,
+            block = b,
+            args = [IN("x"), OUT("y")],
+        )
+    suf = _metal_dt_suffix_all(dt)
+    if suf == None or op not in _UNARY_OP_CODES:
+        return None
+    total = rows * width
+    g, b = _flat_bounded(total)
     return launch(
         source = "pointwise.metal",
-        entry = "act_{}_{}".format(op, suf),
+        entry = "unary_op_{}".format(suf),
         grid = g,
         block = b,
-        args = [IN("x"), OUT("y")],
+        args = [IN("x"), OUT("y"), total, _UNARY_OP_CODES[op]],
     )
 
 kernel(
@@ -732,66 +785,142 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _metal_elemwise_unary),
         variant(when = {"x.dtype": dtype.f32}, configure = _metal_elemwise_unary),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_elemwise_unary),
     ],
+)
+
+_BINARY_OP_CODES = {
+    "add": 0,
+    "sub": 1,
+    "mul": 2,
+    "div": 3,
+    "mod": 4,
+    "max": 5,
+    "min": 6,
+    "pow": 7,
+    "gt": 8,
+    "ge": 9,
+    "eq": 10,
+    "ne": 11,
+    "lt": 12,
+    "le": 13,
+}
+
+_BINARY_BCAST_DTYPES = (
+    "f32_f32_f32",
+    "bf16_bf16_bf16",
+    "f32_bf16_f32",
+    "bf16_f32_f32",
+    "bf16_bf16_f32",
+    "f32_f32_bf16",
+    "f32_bf16_bf16",
+    "bf16_f32_bf16",
+    "f16_f16_f16",
+    "f32_f16_f32",
+    "f16_f32_f32",
+    "f16_f16_f32",
+    "f32_f32_f16",
 )
 
 # P2. elemwise.binary
 def _metal_elemwise_binary(call, dev):
     op = call.attr("op", "")
+    if op not in _BINARY_OP_CODES:
+        return None
     x_dt = call.dtype("x")
     y_dt = call.dtype("y")
     z_dt = call.dtype("z")
-    x_rows = call.rows("x")
-    x_cols = call.cols("x")
-    y_rows = call.rows("y")
-    y_cols = call.cols("y")
     z_rows = call.rows("z")
     z_cols = call.cols("z")
-    if z_rows <= 0 or z_cols <= 0 or x_rows != z_rows or x_cols != z_cols:
+    if z_rows <= 0 or z_cols <= 0:
+        return None
+    x_is_w = call.attr("x_is_w", False)
+    y_is_w = call.attr("y_is_w", False)
+    xr = call.attr("x_rows_eff", 0)
+    xw = call.attr("x_cols_eff", 0)
+    if xr <= 0:
+        raw_xr = call.rows("x")
+        raw_xw = call.cols("x")
+        xr = 1 if x_is_w else raw_xr
+        xw = (raw_xr * raw_xw) if x_is_w else raw_xw
+    yr = call.attr("y_rows_eff", 0)
+    yw = call.attr("y_cols_eff", 0)
+    if yr <= 0:
+        raw_yr = call.rows("y")
+        raw_yw = call.cols("y")
+        yr = 1 if y_is_w else raw_yr
+        yw = (raw_yr * raw_yw) if y_is_w else raw_yw
+    if xr <= 0 or xw <= 0 or yr <= 0 or yw <= 0:
         return None
 
+    x_full = (xr == z_rows and xw == z_cols)
     same_shape_dtype = (
-        x_dt == z_dt and y_dt == z_dt and y_rows == z_rows and y_cols == z_cols
+        x_full and x_dt == z_dt and y_dt == z_dt and yr == z_rows and yw == z_cols
     )
-    if op == "mul" and not same_shape_dtype:
-        if y_rows == 1 and y_cols == 1 and x_dt == y_dt and x_dt == z_dt:
-            suf = _metal_dt_suffix(z_dt)
-            if suf == None:
-                return None
+    if same_shape_dtype and op in ("add", "mul", "div", "mod"):
+        suf = _metal_dt_suffix(z_dt)
+        if suf != None:
             g, b = _flat(z_rows * z_cols)
             return launch(
                 source = "pointwise.metal",
-                entry = "layer_scalar_mul_{}".format(suf),
+                entry = "binary_{}_{}".format(op, suf),
                 grid = g,
                 block = b,
                 args = [IN("x"), IN("y"), OUT("z")],
             )
-        if y_cols == 1 and (y_rows == 1 or y_rows == z_rows) and y_dt == dtype.f32 and z_dt == dtype.f32:
+    if op == "mul" and x_full and not same_shape_dtype:
+        if yr == 1 and yw == 1 and x_dt == y_dt and x_dt == z_dt:
+            suf = _metal_dt_suffix(z_dt)
+            if suf != None:
+                g, b = _flat(z_rows * z_cols)
+                return launch(
+                    source = "pointwise.metal",
+                    entry = "layer_scalar_mul_{}".format(suf),
+                    grid = g,
+                    block = b,
+                    args = [IN("x"), IN("y"), OUT("z")],
+                )
+        if yw == 1 and (yr == 1 or yr == z_rows) and y_dt == dtype.f32 and z_dt == dtype.f32:
             suf = _metal_dt_suffix(x_dt)
-            if suf == None:
-                return None
-            g, b = _cols(z_cols, z_rows)
-            return launch(
-                source = "pointwise.metal",
-                entry = "binary_mul_row_scalar_{}".format(suf),
-                grid = g,
-                block = b,
-                args = [IN("x"), IN("y"), OUT("z"), i32_val(z_cols), 1 if y_rows > 1 else 0],
-            )
-        return None
+            if suf != None:
+                g, b = _cols(z_cols, z_rows)
+                return launch(
+                    source = "pointwise.metal",
+                    entry = "binary_mul_row_scalar_{}".format(suf),
+                    grid = g,
+                    block = b,
+                    args = [IN("x"), IN("y"), OUT("z"), i32_val(z_cols), 1 if yr > 1 else 0],
+                )
 
-    if not same_shape_dtype or op not in ("add", "mul", "div", "mod"):
+    xs = _metal_dt_short(x_dt)
+    ys = _metal_dt_short(y_dt)
+    zs = _metal_dt_short(z_dt)
+    if xs == None or ys == None or zs == None:
         return None
-    suf = _metal_dt_suffix(z_dt)
-    if suf == None:
+    key = "{}_{}_{}".format(xs, ys, zs)
+    if key not in _BINARY_BCAST_DTYPES:
         return None
-    g, b = _flat(z_rows * z_cols)
+    total = z_rows * z_cols
+    g, b = _flat_bounded(total)
     return launch(
         source = "pointwise.metal",
-        entry = "binary_{}_{}".format(op, suf),
+        entry = "binary_broadcast_{}".format(key),
         grid = g,
         block = b,
-        args = [IN("x"), IN("y"), OUT("z")],
+        args = [
+            IN("x"),
+            IN("y"),
+            OUT("z"),
+            xr,
+            xw,
+            1 if x_is_w else 0,
+            yr,
+            yw,
+            1 if y_is_w else 0,
+            z_cols,
+            total,
+            _BINARY_OP_CODES[op],
+        ],
     )
 
 kernel(
@@ -800,12 +929,35 @@ kernel(
     stage = "pre",
     ins = ["x", "y"],
     outs = ["z"],
-    attrs = ["op"],
+    attrs = ["op", "x_is_w", "y_is_w", "x_rows_eff", "x_cols_eff", "y_rows_eff", "y_cols_eff"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _metal_elemwise_binary),
         variant(when = {"x.dtype": dtype.f32}, configure = _metal_elemwise_binary),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_elemwise_binary),
     ],
 )
+
+_CAST_ENTRIES = {
+    "f32_bf16": "cast_f32_to_bf16",
+    "bf16_f32": "cast_bf16_to_f32",
+    "i32_f32": "cast_i32_to_f32",
+    "f32_i32": "cast_f32_to_i32",
+    "f16_f32": "cast_f16_to_f32",
+    "f32_f16": "cast_f32_to_f16",
+    "bf16_f16": "cast_bf16_to_f16",
+    "f16_bf16": "cast_f16_to_bf16",
+}
+
+def _metal_cast_tag(dt):
+    if dt == dtype.f32:
+        return "f32"
+    if dt == dtype.bf16:
+        return "bf16"
+    if dt == dtype.f16:
+        return "f16"
+    if dt == dtype.i32:
+        return "i32"
+    return None
 
 # P3. elemwise.cast
 def _metal_elemwise_cast(call, dev):
@@ -827,25 +979,21 @@ def _metal_elemwise_cast(call, dev):
             block = b,
             args = [IN("x"), OUT("y"), i32_val(width), i32_val(0), i32_val(width)],
         )
-    if x_dt == dtype.f32 and y_dt == dtype.bf16:
-        g, b = _flat(rows * width)
-        return launch(
-            source = "pointwise.metal",
-            entry = "cast_f32_to_bf16",
-            grid = g,
-            block = b,
-            args = [IN("x"), OUT("y")],
-        )
-    if x_dt == dtype.bf16 and y_dt == dtype.f32:
-        g, b = _flat(rows * width)
-        return launch(
-            source = "pointwise.metal",
-            entry = "cast_bf16_to_f32",
-            grid = g,
-            block = b,
-            args = [IN("x"), OUT("y")],
-        )
-    return None
+    xs = _metal_cast_tag(x_dt)
+    ys = _metal_cast_tag(y_dt)
+    if xs == None or ys == None:
+        return None
+    key = "{}_{}".format(xs, ys)
+    if key not in _CAST_ENTRIES:
+        return None
+    g, b = _flat(rows * width)
+    return launch(
+        source = "pointwise.metal",
+        entry = _CAST_ENTRIES[key],
+        grid = g,
+        block = b,
+        args = [IN("x"), OUT("y")],
+    )
 
 kernel(
     "elemwise.cast",
@@ -857,6 +1005,297 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _metal_elemwise_cast),
         variant(when = {"x.dtype": dtype.f32}, configure = _metal_elemwise_cast),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_elemwise_cast),
+        variant(when = {"x.dtype": dtype.i32}, configure = _metal_elemwise_cast),
+    ],
+)
+
+_SELECT_BCAST_DTYPES = (
+    "f32_f32_f32_f32",
+    "f32_bf16_bf16_bf16",
+    "bf16_bf16_bf16_bf16",
+    "f32_f16_f16_f16",
+    "f16_f16_f16_f16",
+    "f32_f32_bf16_f32",
+    "f32_bf16_f32_f32",
+    "f32_f32_f16_f32",
+    "f32_f16_f32_f32",
+    "bf16_f32_f32_f32",
+)
+
+# P6. elemwise.select
+def _metal_elemwise_select(call, dev):
+    y_dt = call.dtype("y")
+    ys = _metal_dt_short(y_dt)
+    if ys == None:
+        return None
+    y_rows = call.rows("y")
+    y_cols = call.cols("y")
+    if y_rows <= 0 or y_cols <= 0:
+        return None
+    c_dt = call.dtype("cond") if call.has("cond") else y_dt
+    a_dt = call.dtype("a") if call.has("a") else y_dt
+    b_dt = call.dtype("b") if call.has("b") else y_dt
+    cs = _metal_dt_short(c_dt)
+    as_ = _metal_dt_short(a_dt)
+    bs = _metal_dt_short(b_dt)
+    if cs == None or as_ == None or bs == None:
+        return None
+    key = "{}_{}_{}_{}".format(cs, as_, bs, ys)
+    if key not in _SELECT_BCAST_DTYPES:
+        return None
+    c_is_w = call.attr("c_is_w", False)
+    a_is_w = call.attr("a_is_w", False)
+    b_is_w = call.attr("b_is_w", False)
+    cr = call.attr("c_rows_eff", 0)
+    cc = call.attr("c_cols_eff", 0)
+    if cr <= 0:
+        raw_cr = call.rows("cond") if call.has("cond") else y_rows
+        raw_cc = call.cols("cond") if call.has("cond") else y_cols
+        cr = 1 if c_is_w else raw_cr
+        cc = (raw_cr * raw_cc) if c_is_w else raw_cc
+    ar = call.attr("a_rows_eff", 0)
+    ac = call.attr("a_cols_eff", 0)
+    if ar <= 0:
+        raw_ar = call.rows("a") if call.has("a") else y_rows
+        raw_ac = call.cols("a") if call.has("a") else y_cols
+        ar = 1 if a_is_w else raw_ar
+        ac = (raw_ar * raw_ac) if a_is_w else raw_ac
+    br = call.attr("b_rows_eff", 0)
+    bc = call.attr("b_cols_eff", 0)
+    if br <= 0:
+        raw_br = call.rows("b") if call.has("b") else y_rows
+        raw_bc = call.cols("b") if call.has("b") else y_cols
+        br = 1 if b_is_w else raw_br
+        bc = (raw_br * raw_bc) if b_is_w else raw_bc
+    if cr <= 0 or cc <= 0 or ar <= 0 or ac <= 0 or br <= 0 or bc <= 0:
+        return None
+    total = y_rows * y_cols
+    g, b = _flat_bounded(total)
+    return launch(
+        source = "pointwise.metal",
+        entry = "select_broadcast_{}".format(key),
+        grid = g,
+        block = b,
+        args = [
+            IN("cond"),
+            IN("a"),
+            IN("b"),
+            OUT("y"),
+            cr,
+            cc,
+            1 if c_is_w else 0,
+            ar,
+            ac,
+            1 if a_is_w else 0,
+            br,
+            bc,
+            1 if b_is_w else 0,
+            y_cols,
+            total,
+        ],
+    )
+
+kernel(
+    "elemwise.select",
+    target = "metal",
+    stage = "pre",
+    ins = ["cond", "a", "b"],
+    outs = ["y"],
+    attrs = [
+        "c_is_w", "a_is_w", "b_is_w",
+        "c_rows_eff", "c_cols_eff",
+        "a_rows_eff", "a_cols_eff",
+        "b_rows_eff", "b_cols_eff",
+    ],
+    variants = [
+        variant(when = {"y.dtype": dtype.bf16}, configure = _metal_elemwise_select),
+        variant(when = {"y.dtype": dtype.f32}, configure = _metal_elemwise_select),
+        variant(when = {"y.dtype": dtype.f16}, configure = _metal_elemwise_select),
+    ],
+)
+
+_REDUCE_OP_CODES = {
+    "sum": 0,
+    "max": 1,
+    "min": 2,
+}
+
+# P7. elemwise.reduce
+def _metal_elemwise_reduce(call, dev):
+    x_dt = call.dtype("x")
+    y_dt = call.dtype("y")
+    x_rows = call.rows("x")
+    x_cols = call.cols("x")
+    y_rows = call.rows("y")
+    y_cols = call.cols("y")
+    if x_rows <= 0 or x_cols <= 0 or y_rows <= 0 or y_cols <= 0 or x_rows != y_rows:
+        return None
+    op = call.attr("op", "sum")
+    if op not in _REDUCE_OP_CODES:
+        return None
+    axis = call.attr("axis", 1 if x_cols == y_cols else 0)
+    param = call.attr("param", 1 if axis != 0 else 0)
+    if axis == 0:
+        if y_cols != 1:
+            return None
+    elif axis == 1:
+        if param <= 0 or x_cols % param != 0 or y_cols != x_cols // param:
+            return None
+    elif axis == 2:
+        if param <= 0 or x_cols % param != 0 or y_cols != param:
+            return None
+    else:
+        return None
+    if y_dt == dtype.f32:
+        suf = _metal_dt_suffix_all(x_dt)
+        if suf == None:
+            return None
+        entry = "reduce_axis_{}".format(suf)
+    elif x_dt == dtype.bf16 and y_dt == dtype.bf16:
+        entry = "reduce_axis_bfloat16_bf16"
+    else:
+        return None
+    total = y_rows * y_cols
+    g, b = _flat_bounded(total)
+    return launch(
+        source = "pointwise.metal",
+        entry = entry,
+        grid = g,
+        block = b,
+        args = [IN("x"), OUT("y"), x_cols, y_cols, total, _REDUCE_OP_CODES[op], axis, param],
+    )
+
+kernel(
+    "elemwise.reduce",
+    target = "metal",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["op", "axis", "param"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_elemwise_reduce),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_elemwise_reduce),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_elemwise_reduce),
+    ],
+)
+
+# P8. elemwise.fill
+def _metal_elemwise_fill(call, dev):
+    y_dt = call.dtype("y")
+    suf = _metal_dt_suffix_all(y_dt)
+    if suf == None:
+        return None
+    rows = call.rows("y")
+    cols = call.cols("y")
+    if rows <= 0 or cols <= 0:
+        return None
+    val = call.attr("value", 0.0)
+    g, b = _flat(rows * cols)
+    return launch(
+        source = "pointwise.metal",
+        entry = "fill_{}".format(suf),
+        grid = g,
+        block = b,
+        args = [OUT("y"), val],
+    )
+
+kernel(
+    "elemwise.fill",
+    target = "metal",
+    stage = "pre",
+    ins = [],
+    outs = ["y"],
+    attrs = ["value"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _metal_elemwise_fill),
+        variant(when = {"y.dtype": dtype.bf16}, configure = _metal_elemwise_fill),
+        variant(when = {"y.dtype": dtype.f16}, configure = _metal_elemwise_fill),
+    ],
+)
+
+# P9. elemwise.iota
+def _metal_elemwise_iota(call, dev):
+    y_dt = call.dtype("y")
+    suf = _metal_dt_suffix_all(y_dt)
+    if suf == None:
+        return None
+    rows = call.rows("y")
+    cols = call.cols("y")
+    if rows <= 0 or cols <= 0:
+        return None
+    total = rows * cols
+    g, b = _flat_bounded(total)
+    return launch(
+        source = "pointwise.metal",
+        entry = "iota_{}".format(suf),
+        grid = g,
+        block = b,
+        args = [OUT("y"), cols, total],
+    )
+
+kernel(
+    "elemwise.iota",
+    target = "metal",
+    stage = "pre",
+    ins = [],
+    outs = ["y"],
+    attrs = [],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _metal_elemwise_iota),
+        variant(when = {"y.dtype": dtype.bf16}, configure = _metal_elemwise_iota),
+        variant(when = {"y.dtype": dtype.f16}, configure = _metal_elemwise_iota),
+    ],
+)
+
+_PEER_GATHER_DTYPES = (
+    "f32_f32_f32",
+    "bf16_f32_bf16",
+    "bf16_bf16_bf16",
+    "f16_f32_f16",
+)
+
+# P10. elemwise.peer
+def _metal_elemwise_peer(call, dev):
+    x_dt = call.dtype("x")
+    y_dt = call.dtype("y")
+    at_dt = call.dtype("at") if call.has("at") else dtype.f32
+    xs = _metal_dt_short(x_dt)
+    ats = _metal_dt_short(at_dt)
+    ys = _metal_dt_short(y_dt)
+    if xs == None or ats == None or ys == None:
+        return None
+    key = "{}_{}_{}".format(xs, ats, ys)
+    if key not in _PEER_GATHER_DTYPES:
+        return None
+    rows = call.rows("y")
+    out_w = call.cols("y")
+    in_w = call.cols("x")
+    if rows <= 0 or out_w <= 0 or in_w <= 0 or call.rows("x") != rows:
+        return None
+    if call.has("at") and (call.rows("at") != rows or call.cols("at") != out_w):
+        return None
+    total = rows * out_w
+    g, b = _flat_bounded(total)
+    return launch(
+        source = "pointwise.metal",
+        entry = "peer_gather_{}".format(key),
+        grid = g,
+        block = b,
+        args = [IN("x"), IN("at"), OUT("y"), in_w, out_w, total],
+    )
+
+kernel(
+    "elemwise.peer",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "at"],
+    outs = ["y"],
+    attrs = [],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_elemwise_peer),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_elemwise_peer),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_elemwise_peer),
     ],
 )
 

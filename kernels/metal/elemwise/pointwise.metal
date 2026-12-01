@@ -367,11 +367,67 @@ instantiate_clamp(float32, float)
   o[gid] = static_cast<float>(x[gid]);
 }
 
+[[kernel]] void cast_i32_to_f32(
+    const device int* x    [[buffer(0)]],
+    device float* o        [[buffer(1)]],
+    uint gid               [[thread_position_in_grid]]) {
+  o[gid] = static_cast<float>(x[gid]);
+}
+
+[[kernel]] void cast_f32_to_i32(
+    const device float* x  [[buffer(0)]],
+    device int* o          [[buffer(1)]],
+    uint gid               [[thread_position_in_grid]]) {
+  o[gid] = static_cast<int>(x[gid]);
+}
+
+[[kernel]] void cast_f16_to_f32(
+    const device half* x   [[buffer(0)]],
+    device float* o        [[buffer(1)]],
+    uint gid               [[thread_position_in_grid]]) {
+  o[gid] = static_cast<float>(x[gid]);
+}
+
+[[kernel]] void cast_f32_to_f16(
+    const device float* x  [[buffer(0)]],
+    device half* o         [[buffer(1)]],
+    uint gid               [[thread_position_in_grid]]) {
+  o[gid] = static_cast<half>(x[gid]);
+}
+
+[[kernel]] void cast_bf16_to_f16(
+    const device bfloat* x [[buffer(0)]],
+    device half* o         [[buffer(1)]],
+    uint gid               [[thread_position_in_grid]]) {
+  o[gid] = static_cast<half>(static_cast<float>(x[gid]));
+}
+
+[[kernel]] void cast_f16_to_bf16(
+    const device half* x   [[buffer(0)]],
+    device bfloat* o       [[buffer(1)]],
+    uint gid               [[thread_position_in_grid]]) {
+  o[gid] = static_cast<bfloat>(static_cast<float>(x[gid]));
+}
+
 [[kernel]] void fill_float32(
     device float* y              [[buffer(0)]],
     const constant float& value  [[buffer(1)]],
     uint gid                     [[thread_position_in_grid]]) {
   y[gid] = value;
+}
+
+[[kernel]] void fill_bfloat16(
+    device bfloat* y             [[buffer(0)]],
+    const constant float& value  [[buffer(1)]],
+    uint gid                     [[thread_position_in_grid]]) {
+  y[gid] = static_cast<bfloat>(value);
+}
+
+[[kernel]] void fill_float16(
+    device half* y               [[buffer(0)]],
+    const constant float& value  [[buffer(1)]],
+    uint gid                     [[thread_position_in_grid]]) {
+  y[gid] = static_cast<half>(value);
 }
 
 inline int relative_position_bucket(int d, bool bidirectional, int num_buckets, float log_ratio) {
@@ -500,3 +556,316 @@ template <typename T>
 
 instantiate_binary_mul_row_scalar(bfloat16, bfloat)
 instantiate_binary_mul_row_scalar(float32, float)
+
+// ---------------------------------------------------------------------------
+// Complete leaf elemwise floor: general 2D broadcast binary, all 17 unary ops,
+// broadcast select, axis reduce (Row / Head / Stride), iota, and peer gather.
+// ---------------------------------------------------------------------------
+
+inline uint bcast_col(uint col, uint out_w, uint in_w, uint in_is_w) {
+  if (in_w == 1u) return 0u;
+  if (in_w == out_w) return col;
+  if (in_is_w != 0u) return col % in_w;
+  return col / (out_w / in_w);
+}
+
+inline float safe_pow(float a, float b) {
+  if (b == 0.0f) return 1.0f;
+  if (a == 0.0f) {
+    if (b > 0.0f) return 0.0f;
+    if (b < 0.0f) return INFINITY;
+    return NAN;
+  }
+  if (a > 0.0f) return precise::pow(a, b);
+  if (a < 0.0f) {
+    if (floor(b) == b) {
+      const float mag = precise::pow(-a, b);
+      const bool odd = (fabs(b) < 16777216.0f) && ((int(b) & 1) != 0);
+      return odd ? -mag : mag;
+    }
+    return NAN;
+  }
+  return NAN;
+}
+
+// op_code: 0=add, 1=sub, 2=mul, 3=div, 4=mod, 5=max, 6=min, 7=pow,
+//          8=gt, 9=ge, 10=eq, 11=ne, 12=lt, 13=le
+template <typename X, typename Y, typename O>
+[[kernel]] void binary_broadcast(
+    const device X* x              [[buffer(0)]],
+    const device Y* y              [[buffer(1)]],
+    device O* o                    [[buffer(2)]],
+    const constant uint& x_rows    [[buffer(3)]],
+    const constant uint& x_w       [[buffer(4)]],
+    const constant uint& x_is_w    [[buffer(5)]],
+    const constant uint& y_rows    [[buffer(6)]],
+    const constant uint& y_w       [[buffer(7)]],
+    const constant uint& y_is_w    [[buffer(8)]],
+    const constant uint& out_w     [[buffer(9)]],
+    const constant uint& total     [[buffer(10)]],
+    const constant uint& op_code   [[buffer(11)]],
+    uint gid                       [[thread_position_in_grid]]) {
+  if (gid >= total) return;
+  const uint row = gid / out_w;
+  const uint col = gid % out_w;
+  const uint xr = (x_rows == 1u) ? 0u : row;
+  const uint xc = bcast_col(col, out_w, x_w, x_is_w);
+  const uint yr = (y_rows == 1u) ? 0u : row;
+  const uint yc = bcast_col(col, out_w, y_w, y_is_w);
+  const float a = float(x[size_t(xr) * size_t(x_w) + size_t(xc)]);
+  const float b = float(y[size_t(yr) * size_t(y_w) + size_t(yc)]);
+  float r = 0.0f;
+  switch (op_code) {
+    case 0u:  r = a + b; break;
+    case 1u:  r = a - b; break;
+    case 2u:  r = a * b; break;
+    case 3u:  r = a / b; break;
+    case 4u:  r = a - b * floor(a / b); break;
+    case 5u:  r = fmax(a, b); break;
+    case 6u:  r = fmin(a, b); break;
+    case 7u:  r = safe_pow(a, b); break;
+    case 8u:  r = (a > b) ? 1.0f : 0.0f; break;
+    case 9u:  r = (a >= b) ? 1.0f : 0.0f; break;
+    case 10u: r = (a == b) ? 1.0f : 0.0f; break;
+    case 11u: r = (a != b) ? 1.0f : 0.0f; break;
+    case 12u: r = (a < b) ? 1.0f : 0.0f; break;
+    case 13u: r = (a <= b) ? 1.0f : 0.0f; break;
+    default:  break;
+  }
+  o[gid] = static_cast<O>(r);
+}
+
+#define instantiate_binary_broadcast(name, xtype, ytype, otype)        \
+  template [[host_name("binary_broadcast_" #name)]]                    \
+  [[kernel]] void binary_broadcast<xtype, ytype, otype>(               \
+      const device xtype*, const device ytype*, device otype*,         \
+      const constant uint&, const constant uint&, const constant uint&, \
+      const constant uint&, const constant uint&, const constant uint&, \
+      const constant uint&, const constant uint&, const constant uint&, \
+      uint);
+
+instantiate_binary_broadcast(f32_f32_f32, float, float, float)
+instantiate_binary_broadcast(bf16_bf16_bf16, bfloat, bfloat, bfloat)
+instantiate_binary_broadcast(f32_bf16_f32, float, bfloat, float)
+instantiate_binary_broadcast(bf16_f32_f32, bfloat, float, float)
+instantiate_binary_broadcast(bf16_bf16_f32, bfloat, bfloat, float)
+instantiate_binary_broadcast(f32_f32_bf16, float, float, bfloat)
+instantiate_binary_broadcast(f32_bf16_bf16, float, bfloat, bfloat)
+instantiate_binary_broadcast(bf16_f32_bf16, bfloat, float, bfloat)
+instantiate_binary_broadcast(f16_f16_f16, half, half, half)
+instantiate_binary_broadcast(f32_f16_f32, float, half, float)
+instantiate_binary_broadcast(f16_f32_f32, half, float, float)
+instantiate_binary_broadcast(f16_f16_f32, half, half, float)
+instantiate_binary_broadcast(f32_f32_f16, float, float, half)
+
+// op_code: 0=exp, 1=log, 2=recip, 3=sin, 4=cos, 5=sqrt, 6=rsqrt, 7=tanh,
+//          8=erf, 9=floor, 10=neg, 11=abs, 12=sign, 13=sigmoid, 14=silu,
+//          15=gelu, 16=gelu_tanh
+template <typename T>
+[[kernel]] void unary_op(
+    const device T* x             [[buffer(0)]],
+    device T* o                   [[buffer(1)]],
+    const constant uint& total    [[buffer(2)]],
+    const constant uint& op_code  [[buffer(3)]],
+    uint gid                      [[thread_position_in_grid]]) {
+  if (gid >= total) return;
+  const float v = float(x[gid]);
+  float r = v;
+  switch (op_code) {
+    case 0u:  r = precise::exp(v); break;
+    case 1u:  r = precise::log(v); break;
+    case 2u:  r = 1.0f / v; break;
+    case 3u:  r = precise::sin(v); break;
+    case 4u:  r = precise::cos(v); break;
+    case 5u:  r = precise::sqrt(v); break;
+    case 6u:  r = precise::rsqrt(v); break;
+    case 7u:  r = precise::tanh(v); break;
+    case 8u:  r = gelu_erf(v); break;
+    case 9u:  r = floor(v); break;
+    case 10u: r = -v; break;
+    case 11u: r = fabs(v); break;
+    case 12u: r = (v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f); break;
+    case 13u: r = 1.0f / (1.0f + precise::exp(-v)); break;
+    case 14u: r = v / (1.0f + precise::exp(-v)); break;
+    case 15u: r = 0.5f * v * (1.0f + gelu_erf(v * 0.70710678118654752f)); break;
+    case 16u: {
+      constexpr float k = 0.7978845608028654f;
+      const float inner = k * (v + 0.044715f * v * v * v);
+      r = 0.5f * v * (1.0f + precise::tanh(inner));
+      break;
+    }
+    default:  break;
+  }
+  o[gid] = static_cast<T>(r);
+}
+
+#define instantiate_unary_op(name, itype)                              \
+  template [[host_name("unary_op_" #name)]]                            \
+  [[kernel]] void unary_op<itype>(                                     \
+      const device itype*, device itype*, const constant uint&,        \
+      const constant uint&, uint);
+
+instantiate_unary_op(bfloat16, bfloat)
+instantiate_unary_op(float32, float)
+instantiate_unary_op(float16, half)
+
+template <typename C, typename A, typename B, typename O>
+[[kernel]] void select_broadcast(
+    const device C* cond          [[buffer(0)]],
+    const device A* a             [[buffer(1)]],
+    const device B* b             [[buffer(2)]],
+    device O* o                   [[buffer(3)]],
+    const constant uint& c_rows   [[buffer(4)]],
+    const constant uint& c_w      [[buffer(5)]],
+    const constant uint& c_is_w   [[buffer(6)]],
+    const constant uint& a_rows   [[buffer(7)]],
+    const constant uint& a_w      [[buffer(8)]],
+    const constant uint& a_is_w   [[buffer(9)]],
+    const constant uint& b_rows   [[buffer(10)]],
+    const constant uint& b_w      [[buffer(11)]],
+    const constant uint& b_is_w   [[buffer(12)]],
+    const constant uint& out_w    [[buffer(13)]],
+    const constant uint& total    [[buffer(14)]],
+    uint gid                      [[thread_position_in_grid]]) {
+  if (gid >= total) return;
+  const uint row = gid / out_w;
+  const uint col = gid % out_w;
+  const uint cr = (c_rows == 1u) ? 0u : row;
+  const uint cc = bcast_col(col, out_w, c_w, c_is_w);
+  const uint ar = (a_rows == 1u) ? 0u : row;
+  const uint ac = bcast_col(col, out_w, a_w, a_is_w);
+  const uint br = (b_rows == 1u) ? 0u : row;
+  const uint bc = bcast_col(col, out_w, b_w, b_is_w);
+  const float cv = float(cond[size_t(cr) * size_t(c_w) + size_t(cc)]);
+  const float av = float(a[size_t(ar) * size_t(a_w) + size_t(ac)]);
+  const float bv = float(b[size_t(br) * size_t(b_w) + size_t(bc)]);
+  o[gid] = static_cast<O>((cv != 0.0f) ? av : bv);
+}
+
+#define instantiate_select_broadcast(name, ctype, atype, btype, otype) \
+  template [[host_name("select_broadcast_" #name)]]                    \
+  [[kernel]] void select_broadcast<ctype, atype, btype, otype>(        \
+      const device ctype*, const device atype*, const device btype*,   \
+      device otype*,                                                   \
+      const constant uint&, const constant uint&, const constant uint&, \
+      const constant uint&, const constant uint&, const constant uint&, \
+      const constant uint&, const constant uint&, const constant uint&, \
+      const constant uint&, const constant uint&, uint);
+
+instantiate_select_broadcast(f32_f32_f32_f32, float, float, float, float)
+instantiate_select_broadcast(f32_bf16_bf16_bf16, float, bfloat, bfloat, bfloat)
+instantiate_select_broadcast(bf16_bf16_bf16_bf16, bfloat, bfloat, bfloat, bfloat)
+instantiate_select_broadcast(f32_f16_f16_f16, float, half, half, half)
+instantiate_select_broadcast(f16_f16_f16_f16, half, half, half, half)
+instantiate_select_broadcast(f32_f32_bf16_f32, float, float, bfloat, float)
+instantiate_select_broadcast(f32_bf16_f32_f32, float, bfloat, float, float)
+instantiate_select_broadcast(f32_f32_f16_f32, float, float, half, float)
+instantiate_select_broadcast(f32_f16_f32_f32, float, half, float, float)
+instantiate_select_broadcast(bf16_f32_f32_f32, bfloat, float, float, float)
+
+// op_code: 0=Sum, 1=Max, 2=Min
+// axis_kind: 0=Row, 1=Head(param), 2=Stride(param)
+template <typename T, typename O>
+[[kernel]] void reduce_axis(
+    const device T* x               [[buffer(0)]],
+    device O* o                     [[buffer(1)]],
+    const constant uint& in_w       [[buffer(2)]],
+    const constant uint& out_w      [[buffer(3)]],
+    const constant uint& total      [[buffer(4)]],
+    const constant uint& op_code    [[buffer(5)]],
+    const constant uint& axis_kind  [[buffer(6)]],
+    const constant uint& axis_param [[buffer(7)]],
+    uint gid                        [[thread_position_in_grid]]) {
+  if (gid >= total) return;
+  const uint row = gid / out_w;
+  const uint oc = gid % out_w;
+  const size_t base = size_t(row) * size_t(in_w);
+  float acc = (op_code == 0u) ? 0.0f : ((op_code == 1u) ? -INFINITY : INFINITY);
+  if (axis_kind == 0u) {
+    for (uint c = 0u; c < in_w; ++c) {
+      const float v = float(x[base + size_t(c)]);
+      if (op_code == 0u) acc += v;
+      else if (op_code == 1u) acc = fmax(acc, v);
+      else acc = fmin(acc, v);
+    }
+  } else if (axis_kind == 1u) {
+    const uint start = oc * axis_param;
+    for (uint k = 0u; k < axis_param; ++k) {
+      const float v = float(x[base + size_t(start + k)]);
+      if (op_code == 0u) acc += v;
+      else if (op_code == 1u) acc = fmax(acc, v);
+      else acc = fmin(acc, v);
+    }
+  } else {
+    const uint lanes = in_w / axis_param;
+    for (uint m = 0u; m < lanes; ++m) {
+      const float v = float(x[base + size_t(m * axis_param + oc)]);
+      if (op_code == 0u) acc += v;
+      else if (op_code == 1u) acc = fmax(acc, v);
+      else acc = fmin(acc, v);
+    }
+  }
+  o[gid] = static_cast<O>(acc);
+}
+
+#define instantiate_reduce_axis(name, itype, otype)                    \
+  template [[host_name("reduce_axis_" #name)]]                         \
+  [[kernel]] void reduce_axis<itype, otype>(                           \
+      const device itype*, device otype*,                              \
+      const constant uint&, const constant uint&, const constant uint&, \
+      const constant uint&, const constant uint&, const constant uint&, \
+      uint);
+
+instantiate_reduce_axis(float32, float, float)
+instantiate_reduce_axis(bfloat16, bfloat, float)
+instantiate_reduce_axis(float16, half, float)
+instantiate_reduce_axis(bfloat16_bf16, bfloat, bfloat)
+
+template <typename T>
+[[kernel]] void iota(
+    device T* o                   [[buffer(0)]],
+    const constant uint& width    [[buffer(1)]],
+    const constant uint& total    [[buffer(2)]],
+    uint gid                      [[thread_position_in_grid]]) {
+  if (gid >= total) return;
+  o[gid] = static_cast<T>(float(gid % width));
+}
+
+#define instantiate_iota(name, otype)                                  \
+  template [[host_name("iota_" #name)]]                                \
+  [[kernel]] void iota<otype>(                                         \
+      device otype*, const constant uint&, const constant uint&, uint);
+
+instantiate_iota(float32, float)
+instantiate_iota(bfloat16, bfloat)
+instantiate_iota(float16, half)
+
+template <typename X, typename A, typename O>
+[[kernel]] void peer_gather(
+    const device X* x             [[buffer(0)]],
+    const device A* at            [[buffer(1)]],
+    device O* o                   [[buffer(2)]],
+    const constant uint& in_w     [[buffer(3)]],
+    const constant uint& out_w    [[buffer(4)]],
+    const constant uint& total    [[buffer(5)]],
+    uint gid                      [[thread_position_in_grid]]) {
+  if (gid >= total) return;
+  const uint row = gid / out_w;
+  const float raw = float(at[gid]);
+  const float max_idx = float(in_w - 1u);
+  const float clamped_f = fmin(fmax(raw, 0.0f), max_idx);
+  const uint idx = min(uint(clamped_f), in_w - 1u);
+  o[gid] = static_cast<O>(x[size_t(row) * size_t(in_w) + size_t(idx)]);
+}
+
+#define instantiate_peer_gather(name, xtype, atype, otype)             \
+  template [[host_name("peer_gather_" #name)]]                         \
+  [[kernel]] void peer_gather<xtype, atype, otype>(                    \
+      const device xtype*, const device atype*, device otype*,         \
+      const constant uint&, const constant uint&, const constant uint&, \
+      uint);
+
+instantiate_peer_gather(f32_f32_f32, float, float, float)
+instantiate_peer_gather(bf16_f32_bf16, bfloat, float, bfloat)
+instantiate_peer_gather(bf16_bf16_bf16, bfloat, bfloat, bfloat)
+instantiate_peer_gather(f16_f32_f16, half, float, half)
