@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! PIE_INKLING2_ZT=<artifact.zt> PIE_INKLING2_IDS=<ids.json> \
-//! PIE_INKLING2_OUT=<logits.f32> cargo test --release -p engine-cpu \
+//! PIE_INKLING2_OUT=<logits.f32> [PIE_INKLING2_DEPLOYMENT=<row>] cargo test --release -p engine-cpu \
 //!     --test engine_cpu inkling_2 -- --ignored --nocapture
 //! ```
 //!
@@ -44,7 +44,9 @@ fn inkling_2_mini_logits_for_gate_a() {
         serde_json::from_str(&std::fs::read_to_string(std::env::var("PIE_INKLING2_IDS").expect("PIE_INKLING2_IDS")).unwrap())
             .unwrap();
     let out = std::env::var("PIE_INKLING2_OUT").expect("PIE_INKLING2_OUT");
-    let trace = poem_compiler::catalog::deployment(MINI)
+    // The miniature by default; `PIE_INKLING2_DEPLOYMENT` names another.
+    let deployment = std::env::var("PIE_INKLING2_DEPLOYMENT").unwrap_or_else(|_| MINI.to_string());
+    let trace = poem_compiler::catalog::deployment(&deployment)
         .expect("the catalog holds the miniature")
         .trace(Platform::Metal);
     let src = ztensor::Source::open(&zt).expect("open the artifact");

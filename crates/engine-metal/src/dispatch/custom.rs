@@ -41,6 +41,9 @@ pub(crate) fn refuses_symbol(symbol: &str) -> bool {
             | "fused.rmsnorm"
             | "fused.norm_gate"
             | "fused.res_blend"
+            // Inkling 2's, fired by their manifest launches.
+            | "fused.l2_clip"
+            | "fused.message_mix"
     )
 }
 

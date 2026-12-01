@@ -8,6 +8,7 @@ use poem_ir::Ssm;
 
 const FULL: &str = "inkling2-mini-bf16-kv-bf16";
 const MINI: &str = "inkling2-mini-l12-e16-bf16-kv-bf16";
+const MINI_WHOLE: &str = "inkling2-mini-l24-e16-bf16-kv-bf16";
 
 fn trace(deployment: &str, platform: Platform) -> Trace {
     poem_compiler::catalog::deployment(deployment)
@@ -39,7 +40,7 @@ fn the_inkling_2_rows_trace_their_passes() {
     // 24 layers, the 12 of the loop three times: 48 applications; the
     // miniature's 12, its 6 looped: 24. Full layers every sixth, each with
     // two convs of a row's own taps.
-    for (deployment, runs, full_runs) in [(FULL, 48, 8), (MINI, 24, 4)] {
+    for (deployment, runs, full_runs) in [(FULL, 48, 8), (MINI, 24, 4), (MINI_WHOLE, 48, 8)] {
         for platform in [Platform::Cuda, Platform::Metal] {
             let t = trace(deployment, platform);
             assert_eq!(

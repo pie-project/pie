@@ -7,7 +7,9 @@
 # residuals that blend each layer's input from the blocks before it, and the
 # later passes' message gates from the pass before. Its miniature keeps one
 # full-attention layer before the loop and the loop's first six layers, with
-# sixteen experts, reading a prefix of the whole model's checkpoint.
+# sixteen experts, reading a prefix of the whole model's checkpoint; a
+# second keeps every layer (the loop whole, the MXFP8 experts of the last
+# ones) with sixteen experts.
 
 load("//lib/attn.poem", "logit_softcap")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "message_mix", "res_blend", "residual_add")
@@ -66,6 +68,43 @@ SPECS = [
         mini = True,
         layers = 12,
         loop_end = 12,
+        experts = 16,
+        schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "inkling2",
+        vocab = 200058,
+        embed_vocab = 201024,
+        hidden = 2304,
+        heads = 24,
+        kv_heads = 8,
+        head_dim = 128,
+        d_rel = 16,
+        extent = 1024,
+        window = 1024,
+        conv_width = 4,
+        global_every = 6,
+        block = 6,
+        loop_start = 6,
+        passes = 3,
+        gate_rank = 64,
+        top_k = 8,
+        moe_inter = 1152,
+        route_scale = 8.0,
+        gate_cap = 4.0,
+        up_cap = 25.0,
+        qk_clip = 22.627416997969522,
+        rel_clip = 8.0,
+        log_floor = 8192,
+        log_alpha = 0.1,
+        logit_cap = 30.0,
+        norm_eps = 1e-6,
+    ),
+    spec(
+        "inkling2-mini-l24-e16",
+        mini = True,
+        layers = 24,
+        loop_end = 18,
         experts = 16,
         schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
         template = TEMPLATE,
@@ -360,7 +399,10 @@ def model(c, deploy):
 def experts_widened(reads, name, count, factor, rows = None):
     scaled = lambda expr: expr if factor == 1.0 else expr.scale(factor)
     dims = shape(name)
-    cut = lambda expr: expr.slice(0, 0, count) if rows == None else expr.slice(0, 0, count).gather(1, rows)
+    # The first `count` experts: the stored axis whole where it holds no more
+    # (a slice of a whole axis denotes its operand).
+    kept = lambda expr: expr if count == dims[0] else expr.slice(0, 0, count)
+    cut = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
     at = name
     F32 = raw(dtype.f32)
     BF16 = raw(dtype.bf16)
@@ -377,16 +419,26 @@ def experts_widened(reads, name, count, factor, rows = None):
         ])
         den = recip(reads, at + ".denominator", src(name + "_outer_scale_denominator").transmute([1, 1, 1], F32), [1, 1, 1])
         reads.extend([
-            tensor(at + ".amax", scaled(src(name + "_amax").slice(0, 0, count).transmute([count, 1, 1], F32)), F32, shape = [count, 1, 1], internal = True),
+            tensor(at + ".amax", scaled(kept(src(name + "_amax")).transmute([count, 1, 1], F32)), F32, shape = [count, 1, 1], internal = True),
             tensor(at + ".gain", out(at + ".amax").scale_by(den), F32, shape = [count, 1, 1], internal = True),
         ])
         reads.push(tensor(at + ".bf16", out(at + ".blocked").scale_by(out(at + ".gain")), BF16, internal = True))
     else:
+        # One kernel op a tensor (as `mx_widened`): the exponents as e8m0, in
+        # f32, times the factor where it is not one; the codes in f32, scaled,
+        # rounded once.
         reads.extend([
             tensor(at + ".e8m0", cut(exponents(name)), raw(dtype.e8m0), internal = True),
-            tensor(at + ".exps", scaled(out(at + ".e8m0").cast(F32)), F32, internal = True),
+            tensor(at + ".exps_f32", out(at + ".e8m0").cast(F32), F32, internal = True),
+        ])
+        exps = at + ".exps_f32"
+        if factor != 1.0:
+            reads.push(tensor(at + ".exps", out(exps).scale(factor), F32, internal = True))
+            exps = at + ".exps"
+        reads.extend([
             tensor(at + ".f32", cut(src(name)).cast(F32), F32, internal = True),
-            tensor(at + ".bf16", out(at + ".f32").scale_by(out(at + ".exps")), BF16, internal = True),
+            tensor(at + ".scaled", out(at + ".f32").scale_by(out(exps)), F32, internal = True),
+            tensor(at + ".bf16", out(at + ".scaled").cast(BF16), BF16, internal = True),
         ])
     return out(at + ".bf16")
 
@@ -488,8 +540,10 @@ def checkpoints(m):
 
             # The routed experts, the first `n_experts` of the release's.
             f = w.mlp
-            reads.read_expr(f.router, src(n("mlp.gate.weight")).slice(0, 0, n_experts))
-            reads.read_expr(f.bias, src(n("mlp.gate.bias")).slice(0, 0, n_experts))
+            # The first `n_experts` of the release's, slicing only a longer axis.
+            first = lambda leaf: src(n(leaf)) if n_experts == shape(n(leaf))[0] else src(n(leaf)).slice(0, 0, n_experts)
+            reads.read_expr(f.router, first("mlp.gate.weight"))
+            reads.read_expr(f.bias, first("mlp.gate.bias"))
             # Gate and up are stored interleaved row by row: the even rows
             # first, then the odd.
             apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
