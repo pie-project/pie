@@ -378,13 +378,12 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
             )
         });
         let key = format!(
-            "{}|{quant:?}|{:?}|{:?}|{}|{planes:?}|{:?}|{:?}|{:?}|{}|{bias:?}",
+            "{}|{quant:?}|{:?}|{:?}|{}|{planes:?}|{:?}|{:?}|{}|{bias:?}",
             act.0,
             param.dtype,
             &param.shape[1..],
             scales.is_some(),
             node.guard,
-            node.layer,
             rows_of(&trace.values[y.0 as usize].ty),
             cut(param),
         );
@@ -444,12 +443,11 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
         let mut rest = param.shape.clone();
         rest.remove(1);
         let key = format!(
-            "select|{}|{}|{quantized}|{quant:?}|{scaled}|{:?}|{rest:?}|{planes:?}|{:?}|{:?}|{:?}|{}|{bias:?}",
+            "select|{}|{}|{quantized}|{quant:?}|{scaled}|{:?}|{rest:?}|{planes:?}|{:?}|{:?}|{}|{bias:?}",
             x.0,
             routes.0,
             param.dtype,
             node.guard,
-            node.layer,
             rows_of(&trace.values[y.0 as usize].ty),
             cut(param),
         );
@@ -952,11 +950,9 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
                 }
                 let node = &trace.nodes[first];
                 let guard = node.guard.clone();
-                let layer = node.layer;
                 extra.push(Node {
                     op: Operation::Elemwise(Elemwise::Cast { x: y, y: xf }),
                     guard: guard.clone(),
-                    layer,
                 });
                 extra.push(Node {
                     op: Operation::Elemwise(Elemwise::Binary {
@@ -966,12 +962,10 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
                         z: sum,
                     }),
                     guard: guard.clone(),
-                    layer,
                 });
                 extra.push(Node {
                     op: Operation::Elemwise(Elemwise::Cast { x: sum, y: z }),
                     guard,
-                    layer,
                 });
                 z
             }
@@ -979,9 +973,8 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
         };
         match group.form {
             Form::Glu | Form::Split => {
-                let node = &trace.nodes[first];
-                let (guard, layer) = (node.guard.clone(), node.layer);
-                split(&mut trace, &mut extra, y, &group.widths, &ys, &guard, layer);
+                let guard = trace.nodes[first].guard.clone();
+                split(&mut trace, &mut extra, y, &group.widths, &ys, &guard);
             }
             Form::Concat { at } => {
                 if let Operation::Gather(Gather::ConcatCols { y: made, .. }) = &trace.nodes[at].op {
@@ -1024,7 +1017,6 @@ fn split(
     widths: &[u64],
     ys: &[ValueId],
     guard: &poem_ir::Guard,
-    layer: Option<u32>,
 ) {
     let width = |w: u64| u32::try_from(w).unwrap_or(u32::MAX);
     let op = match (widths, ys) {
@@ -1071,15 +1063,13 @@ fn split(
                     right: ys[n],
                 }),
                 guard: guard.clone(),
-                layer,
             });
-            return split(trace, extra, rest, &widths[..n], &ys[..n], guard, layer);
+            return split(trace, extra, rest, &widths[..n], &ys[..n], guard);
         }
     };
     extra.push(Node {
         op: Operation::Gather(op),
         guard: guard.clone(),
-        layer,
     });
 }
 

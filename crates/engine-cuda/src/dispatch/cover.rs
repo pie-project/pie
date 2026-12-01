@@ -68,7 +68,6 @@ impl Run<'_> {
                         self.region(&cover.ins, reads, width, key, &cover.outs)
                     };
                     ran.map_err(crate::error::kernel)?;
-                    self.walked(&nodes[0]);
                     return Ok(true);
                 }
                 #[cfg(not(feature = "rocm"))]
@@ -83,7 +82,6 @@ impl Run<'_> {
                         cache,
                     )
                     .map_err(crate::error::kernel)?;
-                    self.walked(&nodes[0]);
                     return Ok(true);
                 }
                 #[cfg(not(feature = "rocm"))]
@@ -91,7 +89,6 @@ impl Run<'_> {
                     let cache = cand.synth.as_ref().and_then(|s| s.cache);
                     self.epilogue(cover.ins[0], &cover.ins[1..], key, &cover.outs, cache)
                         .map_err(crate::error::kernel)?;
-                    self.walked(&nodes[0]);
                     return Ok(true);
                 }
                 Binding::Pack(_) => {
@@ -99,7 +96,6 @@ impl Run<'_> {
                         && let Some(ran) = packs.try_dispatch(self, cover_id, cand, rows)?
                     {
                         if ran {
-                            self.walked(&nodes[0]);
                             return Ok(true);
                         }
                         continue;

@@ -1186,7 +1186,9 @@ def model(c, deploy):
                 tapped = part if tapped == None else residual_add(part, tapped)
             return (y, tapped)
 
-        y, tapped = inputs.fold_layers(s.layers, (y, None), block)
+        tapped = None
+        for l, layer in enumerate(s.layers):
+            y, tapped = block(l, layer, (y, tapped))
 
         # A trace folded short of the tail (a miniature cut to fewer layers)
         # never split its rows: it reads them out as one without a tail does.

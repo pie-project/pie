@@ -1431,15 +1431,12 @@ def model(c, deploy):
 
         routes = inputs.adapter_routes()
 
-        def step(l, layer, carried):
-            y, fused = carried
+        fused = None
+        for l, layer in enumerate(s.layers):
             y = layer(y, inputs, trunk_inputs, routes)
             if dr != None and l in dflash_cfg.taps:
                 part = dr.fc[dflash_cfg.taps.index(l)](y)
                 fused = part if fused == None else residual_add(part, fused)
-            return (y, fused)
-
-        y, fused = inputs.fold_layers(s.layers, (y, None), step)
 
         x = s.final_norm(y)
         head = s.embed if s.head == None else s.head

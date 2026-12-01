@@ -42,7 +42,7 @@ def model(c, deploy):
         y = ops.gather.embed(inputs.tokens(), s.embed, c.vocab)
         routes = inputs.adapter_routes()
 
-        def block(l, w, y):
+        for w in s.layers:
             x = _rmsnorm(y, w.attn_norm.w, c.eps)
             o = attention_by_hand(x, inputs, plan, mask, positions, scaling, w)
             adapted = fact.has(fact.Adapter)
@@ -50,9 +50,7 @@ def model(c, deploy):
             y = residual_add(o, y)
             x = _rmsnorm(y, w.mlp_norm.w, c.eps)
             f = ops.linear.matmul(glu(ops.linear.matmul(x, w.mlp.gate), gating.swiglu(), up = ops.linear.matmul(x, w.mlp.up)), w.mlp.down)
-            return residual_add(f, y)
-
-        y = inputs.fold_layers(s.layers, y, block)
+            y = residual_add(f, y)
         x = _rmsnorm(y, s.final_norm.w, c.eps)
         x = ops.gather.gather_rows(x, inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.head)

@@ -268,30 +268,25 @@ fn state_elements(trace: &Trace) -> (u64, u32) {
     (elements, u32::try_from(states.len()).unwrap_or(u32::MAX))
 }
 
-/// The dispatches `trace`'s attentions take: one a layer that attends (its
-/// prefill and decode forms one dispatch, whichever a fire takes), one a
-/// node where no layer is stated.
+/// The dispatches `trace`'s attentions take: one per distinct attention site
+/// (deduplicating mutually-exclusive prefill/decode arms that share the same
+/// query tensor `q`).
 fn attn_dispatches(trace: &Trace) -> u32 {
-    let mut layers: Vec<u32> = Vec::new();
-    let mut unlayered = 0u32;
+    let mut seen: Vec<poem_ir::ValueId> = Vec::new();
     for node in &trace.nodes {
-        if !matches!(
-            node.op,
+        let q = match &node.op {
             Operation::Attn(
-                poem_ir::Attn::Paged { .. }
-                    | poem_ir::Attn::Dense { .. }
-                    | poem_ir::Attn::Ragged { .. }
-            )
-        ) {
-            continue;
-        }
-        match node.layer {
-            Some(layer) if !layers.contains(&layer) => layers.push(layer),
-            Some(_) => {}
-            None => unlayered += 1,
+                poem_ir::Attn::Paged { q, .. }
+                | poem_ir::Attn::Dense { q, .. }
+                | poem_ir::Attn::Ragged { q, .. },
+            ) => *q,
+            _ => continue,
+        };
+        if !seen.contains(&q) {
+            seen.push(q);
         }
     }
-    u32::try_from(layers.len()).unwrap_or(u32::MAX) + unlayered
+    u32::try_from(seen.len()).unwrap_or(u32::MAX)
 }
 
 /// The activation bytes a row's per-row ops read and write: each operand

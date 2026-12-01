@@ -180,11 +180,7 @@ impl Keys {
                 format!("{:x}", keys.name(t, producer, id))
             }
         });
-        format!(
-            "{text} when {} layer {:?}",
-            self.rows(&node.guard),
-            node.layer
-        )
+        format!("{text} when {}", self.rows(&node.guard))
     }
 
     /// Every node, the ones touching a cache with how many writes to it
@@ -240,11 +236,8 @@ impl Keys {
                 .values()
                 .map(|v| format!("{:x}", self.names.get(&v).copied().unwrap_or_default()))
                 .collect();
-            *out.entry(format!(
-                "{} {values:?} layer {:?}",
-                output.name, output.layer
-            ))
-            .or_default() += 1;
+            *out.entry(format!("{} {values:?}", output.name))
+                .or_default() += 1;
         }
         out
     }

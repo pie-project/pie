@@ -1,13 +1,10 @@
 //! Taps: a lane's pages read out to host slots while the fire that writes
-//! them runs, a layer's planes at a time. A tapped fire is walked eagerly;
-//! as the walk leaves a layer, everything on the stream before that point has
-//! written the layer's rows, so an event there lets the tap stream copy the
-//! layer's planes out while the next layer computes, and a host callback
-//! behind the copy hands their bytes on.
-//!
-//! A layer's group is told only once the walk has moved past it, and a walk
-//! that comes back to a layer it has left fails the tap: the group already
-//! gone may have missed that layer's rows.
+//! them runs, a group of finished cache rows at a time. A tapped fire is
+//! walked eagerly; as soon as the walk passes the last trace node that
+//! touches a cache row, everything on the stream before that point has
+//! written the row, so an event there lets the tap stream copy those planes
+//! out while subsequent ops compute, and a host callback behind the copy
+//! hands their bytes on.
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
@@ -18,34 +15,26 @@ use poem_ir::{Def, Operands, Trace};
 use crate::device::graph::Event;
 use crate::error::Result;
 
-/// Each cache row's group: the last layer of the nodes that reference it,
-/// since a row is whole once its last writer has run. `None` where the
-/// trace's nodes are not in layer order (a tap then could not know when a
-/// layer is done), or no node references a row.
+/// Each cache row's completion point: the last node index in `trace.nodes`
+/// that references it (`None` if no node references the row). Once the walk
+/// passes that node, the row is whole and safe to copy out.
 #[must_use]
-pub fn row_layers(trace: &Trace) -> Option<Vec<Option<u32>>> {
+pub fn row_last_nodes(trace: &Trace) -> Vec<Option<u32>> {
     let mut rows = vec![None; trace.caches.len()];
-    let mut last = 0u32;
     let mut ids = Vec::new();
-    for node in &trace.nodes {
-        let Some(layer) = node.layer else {
-            continue;
-        };
-        if layer < last {
-            return None;
-        }
-        last = layer;
+    for (at, node) in trace.nodes.iter().enumerate() {
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
         ids.clear();
         node.op.inputs(&mut ids);
         node.op.outputs(&mut ids);
         for id in &ids {
             if let Some(Def::Cache(row)) = trace.values.get(id.0 as usize).map(|decl| &decl.def) {
-                let row = &mut rows[*row as usize];
-                *row = Some(row.map_or(layer, |was: u32| was.max(layer)));
+                let slot = &mut rows[*row as usize];
+                *slot = Some(slot.map_or(at, |was: u32| was.max(at)));
             }
         }
     }
-    Some(rows)
+    rows
 }
 
 /// One group of a fire's taps: the copies for every tapped lane, and for
@@ -53,17 +42,17 @@ pub fn row_layers(trace: &Trace) -> Option<Vec<Option<u32>>> {
 /// page.
 pub struct Group {
     pub index: u32,
-    pub layer: u32,
+    /// Last trace node index that writes/references any cache row in this group.
+    pub last_node: u32,
     pub copies: Vec<(u64, u64, usize)>,
     pub lands: Vec<(u64, Vec<(u64, usize)>)>,
 }
 
-/// A fire's taps as its walk goes: the groups in layer order, the next not
-/// yet issued, and the layer the walk is in.
+/// A fire's taps as its walk goes: the groups in ascending `last_node` order,
+/// and the next group not yet issued.
 pub struct Tapping {
     groups: Vec<Group>,
     next: Cell<usize>,
-    at: Cell<Option<u32>>,
     torn: Cell<bool>,
     main: *mut core::ffi::c_void,
     tap: *mut core::ffi::c_void,
@@ -81,7 +70,6 @@ impl Tapping {
         Self {
             groups,
             next: Cell::new(0),
-            at: Cell::new(None),
             torn: Cell::new(false),
             main,
             tap,
@@ -89,24 +77,13 @@ impl Tapping {
         }
     }
 
-    /// The walk has enqueued a node of `layer`: the layers before it are
-    /// done.
-    pub fn saw(&self, layer: Option<u32>) {
-        let Some(layer) = layer else {
-            return;
-        };
+    /// The walk has completed all nodes strictly before `node_end`: any group
+    /// whose `last_node < node_end` is done and can be copied out now.
+    pub fn reached(&self, node_end: u32) {
         if self.torn.get() {
             return;
         }
-        match self.at.get() {
-            Some(at) if layer < at => {
-                self.fail("the walk came back to a layer it had left");
-                return;
-            }
-            Some(at) if layer > at => self.issue_below(layer),
-            _ => {}
-        }
-        self.at.set(Some(layer));
+        self.issue_below(node_end);
     }
 
     /// The walk is over: every group left is done.
@@ -138,13 +115,13 @@ impl Tapping {
         }
     }
 
-    fn issue_below(&self, layer: u32) {
+    fn issue_below(&self, node_end: u32) {
         while let Some(group) = self.groups.get(self.next.get()) {
-            if group.layer >= layer {
+            if group.last_node >= node_end {
                 return;
             }
             if let Err(error) = self.issue(group) {
-                self.fail(&format!("reading a layer out: {error}"));
+                self.fail(&format!("reading a tap group out: {error}"));
                 return;
             }
             self.next.set(self.next.get() + 1);

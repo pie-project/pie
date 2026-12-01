@@ -165,7 +165,6 @@ impl Build {
         self.trace.outputs.push(Output {
             name: "logits".to_string(),
             value: v,
-            layer: None,
             grid: None,
             planes: Vec::new(),
         });
@@ -176,7 +175,6 @@ impl Build {
         self.trace.nodes.push(Node {
             op,
             guard,
-            layer: None,
         });
     }
 }

@@ -612,18 +612,15 @@ def model(c, deploy):
         streams = hc_expand(narrow, c.streams)
         routes = inputs.adapter_routes()
 
-        streams = inputs.fold_layers(
-            s.layers,
-            streams,
-            lambda l, layer, streams: layer(
+        for l, layer in enumerate(s.layers):
+            streams = layer(
                 streams,
                 inputs,
                 positions,
                 dense,
                 routes,
                 s.layers[l + 1] if l + 1 < len(s.layers) else None,
-            ),
-        )
+            )
 
         # The mean of the `c.streams` streams, each `c.hidden` wide: the unweighted
         # collapse the head reads (a sum would read the final norm's epsilon a

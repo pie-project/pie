@@ -285,8 +285,9 @@ def decoder_layer(l, c, w, kv_dt):
 def model(c, deploy):
     w = roles(deploy, "w", exact = True).w
     head_scale = f32(1.0 / f32(c.mup))
-    has_local = c.layers > 0 and c.global_every > 1
-    has_global = c.layers >= c.global_every
+    n_layers = deploy.layers or c.layers
+    has_local = n_layers > 0 and c.global_every > 1
+    has_global = n_layers >= c.global_every
     geometry = [
         (c.local_kv_heads if has_local else 0, c.window),
         (c.global_kv_heads if has_global else 0, None),
@@ -295,7 +296,7 @@ def model(c, deploy):
     s = struct(
         embed = embed(c.embed_vocab, c.hidden, w),
         embed_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        layers = [decoder_layer(l, c, w, deploy.kv) for l in range(c.layers)],
+        layers = [decoder_layer(l, c, w, deploy.kv) for l in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         unembed = linear(c.hidden, c.vocab, w),
     )
@@ -308,7 +309,8 @@ def model(c, deploy):
         y = s.embed_norm(s.embed(inputs.tokens()))
         routes = inputs.adapter_routes()
 
-        y = inputs.fold_layers(s.layers, y, lambda l, layer, y: layer(y, inputs, geometry, plans, routes))
+        for layer in s.layers:
+            y = layer(y, inputs, geometry, plans, routes)
         x = s.final_norm(y) * head_scale
         x = ops.gather.gather_rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.unembed))

@@ -266,6 +266,7 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
                         sink.tail(node_at >= ctx.tail_start);
                     }
                     if crate::dispatch::DispatchFused::cover(dispatch, trace, cover, ctx.rows)? {
+                        dispatch.reached(cover.span.end);
                         node_at = cover.span.end;
                         continue;
                     }
@@ -300,6 +301,7 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
             }
             if ctx.rows > 0 || runs_bare(node) || received(compiled, node, outs) {
                 dispatch.exec(node)?;
+                dispatch.reached(node_at + 1);
             }
         }
         node_at += 1;

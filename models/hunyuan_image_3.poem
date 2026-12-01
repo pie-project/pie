@@ -245,11 +245,8 @@ def trunk(c, banks, experts, kv_dtype):
         encoded = y.on(~on_canvas)
         y = merge([s.canvas(den), encoded])
 
-        y = all.fold_layers(
-            s.layers,
-            y,
-            lambda l, layer, y: layer(y, l == 0, all, positions, classes, plan_den, plan_ar, mask),
-        )
+        for l, layer in enumerate(s.layers):
+            y = layer(y, l == 0, all, positions, classes, plan_den, plan_ar, mask)
 
         canvas, text = y.on(on_canvas), y.on(~on_canvas)
         output("hidden", canvas)

@@ -58,7 +58,6 @@ fn tower_and_trunk() -> Trace {
         nodes.push(Node {
             op: Operation::Elemwise(poem_ir::Elemwise::Cast { x: chain, y }),
             guard: Guard::Always,
-            layer: None,
         });
         chain = y;
     }
@@ -79,7 +78,6 @@ fn tower_and_trunk() -> Trace {
         outputs: vec![poem_ir::Output {
             name: "logits".to_string(),
             value: chain,
-            layer: None,
             grid: None,
             planes: Vec::new(),
         }],

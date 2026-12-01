@@ -142,13 +142,11 @@ def qwen3_encoder(c, banks, kv_dtype):
         y = s.embed(arm.tokens())
         last = len(s.layers) - 1
 
-        def step(l, layer, y):
+        for l, layer in enumerate(s.layers):
             y = layer(y, arm, plan, positions)
             if l == last:
                 output("hidden", y)
-            return y
-
-        return arm.fold_layers(s.layers, y, step)
+        return y
 
     return module(s, forward)
 
@@ -357,7 +355,10 @@ def denoiser(c, banks):
 
         ctx = s.condition(text.input("context", dtype.bf16, "row", c.text_dim))
         geom = struct(perm = text.row_permutation(), csr = text.lane_indptr(), mask = unmasked())
-        text_rows = s.refine_norm(text.fold_layers(s.refine, ctx, lambda l, b, x: b(x, geom)))
+        x = ctx
+        for b in s.refine:
+            x = b(x, geom)
+        text_rows = s.refine_norm(x)
 
         video_grid, video_tgrid = video.grid(), video.token_grid(c.patch)
         video_rows = s.video_patch(patched(video, "latents", video_grid, video_tgrid))
@@ -365,7 +366,8 @@ def denoiser(c, banks):
         reference_rows = s.video_patch(patched(reference, "reference", reference.grid(), reference.token_grid(c.patch)))
         x = merge([text_rows, video_rows, audio_rows, reference_rows])
 
-        x = arm.fold_layers(s.blocks, x, lambda l, b, x: b(x, sides, lanes, joint, positions))
+        for b in s.blocks:
+            x = b(x, sides, lanes, joint, positions)
 
         final_mod = merge([s.final_adaln(side_i.stemb) for side_i in sides])
         h = modulate(s.final_norm(x), final_mod, lanes, "scale_shift")

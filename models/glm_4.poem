@@ -314,10 +314,11 @@ def model(c, deploy):
     released = [dtype.e4m3tile128a8, dtype.e4m3g128a8, dtype.nvfp4, dtype.nvfp4a4]
     table = dtype.bf16 if proj in released else proj
 
+    n_layers = deploy.layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden, table),
         head = linear(c.hidden, c.vocab, table),
-        layers = [decoder_layer(l, c, proj, experts, mlp_w, state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)) for l in range(c.layers)],
+        layers = [decoder_layer(l, c, proj, experts, mlp_w, state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)) for l in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
 
@@ -325,7 +326,8 @@ def model(c, deploy):
         positions = inputs.positions()
         y = s.embed(inputs.tokens())
         routes = inputs.adapter_routes()
-        y = inputs.fold_layers(s.layers, y, lambda l, layer, y: layer(y, inputs, positions, routes))
+        for layer in s.layers:
+            y = layer(y, inputs, positions, routes)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 

@@ -234,12 +234,11 @@ def model(c, deploy):
         # stream: the attention's, the experts', the next layer's or the head's.
         first = s.layers[0].attn_norm(y)
 
-        def block(l, layer, carried):
+        x = first
+        for l, layer in enumerate(s.layers):
             last = l + 1 == len(s.layers)
             next_norm = s.final_norm.w if last else s.layers[l + 1].attn_norm.w
-            return layer(carried, inputs, positions, windows, routes, next_norm, not last)
-
-        _, x = inputs.fold_layers(s.layers, (y, first), block)
+            y, x = layer((y, x), inputs, positions, windows, routes, next_norm, not last)
         x = ops.gather.gather_rows(x, inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 

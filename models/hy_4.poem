@@ -387,13 +387,14 @@ def model(c, deploy):
     # ("shared"): the first, then every fourth from the second.
     ranks = lambda l: l == 0 or (l - 1) % 4 == 0
 
+    n_layers = deploy.layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden, weights),
         head = linear(c.hidden, c.vocab, weights),
         hc_head = hc_head(c),
         layers = [
             decoder_layer(l, c, proj, weights, experts_dt, latent(), index_keys() if ranks(l) else None)
-            for l in range(c.layers)
+            for l in range(n_layers)
         ],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mtp = mtp_drafter(c, proj, weights, draft, latent(), index_keys()) if draft != None else None,
@@ -404,11 +405,10 @@ def model(c, deploy):
         streams = hc_expand(s.embed(inputs.tokens()), c.streams)
         routes = inputs.adapter_routes()
 
-        streams, _ = inputs.fold_layers(
-            s.layers,
-            (streams, None),
-            lambda l, layer, carried: layer(carried, inputs, positions, routes),
-        )
+        carried = (streams, None)
+        for layer in s.layers:
+            carried = layer(carried, inputs, positions, routes)
+        streams, _ = carried
 
         y = s.hc_head(streams)
         y = ops.gather.gather_rows(y, inputs.readout_rows())

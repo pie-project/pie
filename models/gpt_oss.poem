@@ -377,15 +377,12 @@ def model(c, deploy):
             y = y.on(~block_draft)
         routes = inputs.adapter_routes()
 
-        def step(l, layer, carried):
-            y, tapped = carried
+        tapped = None
+        for l, layer in enumerate(s.layers):
             y = layer(y, inputs, trunk_inputs, positions, routes)
             if dr != None and l in c.dflash.taps:
                 part = dr.fc[c.dflash.taps.index(l)](y)
                 tapped = part if tapped == None else residual_add(part, tapped)
-            return (y, tapped)
-
-        y, tapped = inputs.fold_layers(s.layers, (y, None), step)
 
         x = s.final_norm(y)
         if dr != None:

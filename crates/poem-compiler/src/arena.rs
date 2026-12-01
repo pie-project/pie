@@ -1298,13 +1298,13 @@ fn align(bytes: u64) -> u64 {
     bytes.div_ceil(BIND_ALIGN) * BIND_ALIGN
 }
 
-/// The slots of each output written at several layers, in the order it was
-/// written: one plane, a layer after another. An output whose layers differ
-/// in shape, or share a slot, is left to its slots.
+/// The slots of each output written more than once under the same name, in the
+/// order it was written: one plane, one emission after another. An output whose
+/// emissions differ in shape, or share a slot, is left to its slots.
 fn stacks(trace: &Trace, placements: &[Placement]) -> Vec<Vec<usize>> {
     let mut names: Vec<&str> = Vec::new();
     for output in &trace.outputs {
-        if output.layer.is_some() && !names.contains(&output.name.as_str()) {
+        if !names.contains(&output.name.as_str()) {
             names.push(&output.name);
         }
     }
@@ -1314,7 +1314,7 @@ fn stacks(trace: &Trace, placements: &[Placement]) -> Vec<Vec<usize>> {
             let slots: Vec<usize> = trace
                 .outputs
                 .iter()
-                .filter(|output| output.name == name && output.layer.is_some())
+                .filter(|output| output.name == name)
                 .map(|output| root(placements, output.value).0 as usize)
                 .collect();
             let first = placements.get(*slots.first()?)?;
@@ -1684,7 +1684,6 @@ mod tests {
         b.trace.nodes.push(poem_ir::Node {
             op: poem_ir::ops::Elemwise::Cast { x, y }.into(),
             guard: Guard::Always,
-            layer: None,
         });
         b.out(y);
 
@@ -1739,7 +1738,6 @@ mod tests {
             }
             .into(),
             guard: Guard::Always,
-            layer: Some(0),
         }); // node 1: aliases (z, y)
         let out = b.op(z, 64, Guard::Always); // node 2: consumes z -> out
         b.out(out);

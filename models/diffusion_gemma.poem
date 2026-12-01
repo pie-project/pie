@@ -249,11 +249,8 @@ def model(c, deploy):
         y = s.self_cond(y, s.embed, inputs, denoise)
         routes = inputs.adapter_routes()
 
-        y = inputs.fold_layers(
-            s.layers,
-            y,
-            lambda _l, layer, y: layer(y, inputs, positions, causal, routes),
-        )
+        for layer in s.layers:
+            y = layer(y, inputs, positions, causal, routes)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         logits = logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap)
         output("logits", logits)

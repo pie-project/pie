@@ -339,13 +339,11 @@ def qwen3_encoder(c, banks):
         y = s.embed(arm.tokens())
         last = len(s.layers) - 1
 
-        def step(l, layer, y):
+        for l, layer in enumerate(s.layers):
             y = layer(y, arm, plan, positions)
             if l == last:
                 output("hidden", y)
-            return y
-
-        return arm.fold_layers(s.layers, y, step)
+        return y
 
     return module(s, forward)
 
@@ -538,12 +536,12 @@ def denoiser(c, banks, tap):
         cap = s.cap_embed(s.cap_norm(cap))
         cap = modulate(cap, s.cap_pad_mod(pad), None, "scale_shift")
         ctx_geom = struct(positions = positions.on(~image), perm = ctx.row_permutation(), csr = ctx.lane_indptr(), mask = unmasked())
-        cap = ctx.fold_layers(s.context_refiner, cap, lambda l, b, row: b(row, None, ctx_geom, "")[0])
+        row = cap
+        for b in s.context_refiner:
+            row = b(row, None, ctx_geom, "")[0]
+        cap = row
 
-        # A tap ends the forward at its intermediate; a fold carries
-        # `struct(tapped = ...)` past its rest.
         context = cap if tap else None
-        stop = lambda v: struct(tapped = tapped_velocity(v, context))
         if tap == "latents":
             return tapped_velocity(x, context)
         x = s.x_embed(x)
@@ -553,40 +551,27 @@ def denoiser(c, banks, tap):
         if tap == "x_embed":
             return tapped_velocity(x, context)
 
-        def refiner(l, b, x):
-            if type(x) == "struct":
-                return x
+        for l, b in enumerate(s.noise_refiner):
             mods = adaln(b.ada(temb_img))
             if l == 0 and tap in ["normed0", "scaled0"]:
                 h = b.attn_norm1(x)
                 if tap == "scaled0":
                     h = modulate(h, mods.scale_msa, img_lanes, "scale")
-                return stop(h)
+                return tapped_velocity(h, context)
             x, hit = b(x, (mods, img_lanes), own, tap if l == 0 else "")
             if hit != None:
-                return stop(hit)
+                return tapped_velocity(hit, context)
             if tap == "refiner{}".format(l):
-                return stop(x)
-            return x
-
-        x = img.fold_layers(s.noise_refiner, x, refiner)
-        if type(x) == "struct":
-            return x.tapped
+                return tapped_velocity(x, context)
         if tap == "x_refined":
             return tapped_velocity(x, context)
 
-        def layer(l, b, u):
-            if type(u) == "struct":
-                return u
+        u = merge([x, cap])
+        for l, b in enumerate(s.layers):
             mods = adaln(b.ada(temb))
             u = b(u, (mods, lanes), joint, "")[0]
             if tap == "layer{}".format(l):
-                return struct(tapped = tapped_velocity(u.on(image), u.on(~image)))
-            return u
-
-        u = arm.fold_layers(s.layers, merge([x, cap]), layer)
-        if type(u) == "struct":
-            return u.tapped
+                return tapped_velocity(u.on(image), u.on(~image))
 
         scale = s.final_ada(ops.elemwise.silu(temb)).on(image)
         u = u.on(image)

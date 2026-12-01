@@ -318,7 +318,7 @@ def model(c, deploy):
         x0 = s.embed_norm(s.embed(inputs.tokens()))
         steps = [(s.layers[l], l, p) for l, p in runs]
 
-        def step(_i, run, carried):
+        def step(run, carried):
             layer, l, p = run
             h, blocks, pre, prev = carried
             msgs = None
@@ -339,7 +339,10 @@ def model(c, deploy):
             out = layer(h, blocks, closed, msgs, inputs, p, plans, s.ones)
             return (out, closed, pre, prev)
 
-        h, blocks, _, _ = inputs.fold_layers(steps, (x0, [], None, None), step)
+        carried = (x0, [], None, None)
+        for run in steps:
+            carried = step(run, carried)
+        h, blocks, _, _ = carried
         rows = inputs.readout_rows()
         h = ops.gather.gather_rows(h, rows)
         blocks = [ops.gather.gather_rows(b, rows) for b in blocks]

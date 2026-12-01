@@ -1117,7 +1117,6 @@ mod tests {
                 .map(|op| Node {
                     op,
                     guard: Guard::Always,
-                    layer: None,
                 })
                 .collect(),
             outputs: Vec::new(),
