@@ -1088,6 +1088,32 @@ impl<'c> Run<'c> {
         }
     }
 
+    /// Reads an attention plan as a [`DecodePlan`] for readout-row attention
+    /// (`Dim::Readouts`), whether the enclosing window built a decode or
+    /// prefill slot.
+    pub(crate) fn readout_decode_plan(&self, id: ValueId) -> DecodePlan {
+        match &self.structs[self.struct_at(id)] {
+            Some(StructSlot::Decode(plan)) => *plan,
+            Some(StructSlot::Prefill(plan)) => DecodePlan {
+                kv_len: plan.kv_len,
+                positions: plan.positions,
+                request_of_token: plan.request_of_token,
+                mask: plan.mask,
+                mask_enabled: plan.mask_enabled,
+                mask_stride: plan.mask_stride,
+            },
+            Some(_) => panic!(
+                "value {} holds another plan kind, and this op consumes an attention plan",
+                id.0
+            ),
+            None => panic!(
+                "value {} holds no plan payload; its plan op has not fired, and the \
+                 prepare phase runs first",
+                id.0
+            ),
+        }
+    }
+
     pub(crate) fn prefill_plan(&self, id: ValueId) -> PrefillPlan {
         match &self.structs[self.struct_at(id)] {
             Some(StructSlot::Prefill(plan)) => *plan,
