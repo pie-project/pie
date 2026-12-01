@@ -1439,8 +1439,24 @@ impl ShardGroup {
     pub fn open_channel(&mut self, reg: &ChannelRegistration) -> Result<RegisteredChannel> {
         self.eta_shard_mut().open_channel(reg)
     }
+    pub fn open_channels(
+        &mut self,
+        regs: &[ChannelRegistration],
+    ) -> Result<Vec<RegisteredChannel>> {
+        self.eta_shard_mut().open_channels(regs)
+    }
+    pub fn open_channels_and_bind(
+        &mut self,
+        regs: &[ChannelRegistration],
+        binding: &InstanceBinding,
+    ) -> Result<(Vec<RegisteredChannel>, BoundInstance)> {
+        self.eta_shard_mut().open_channels_and_bind(regs, binding)
+    }
     pub fn close_channel(&mut self, id: ChannelId) -> Result<()> {
         self.eta_shard_mut().close_channel(id)
+    }
+    pub fn close_channels(&mut self, ids: &[ChannelId]) -> Result<()> {
+        self.eta_shard_mut().close_channels(ids)
     }
     pub fn publish_channel(
         &mut self,

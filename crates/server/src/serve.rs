@@ -178,7 +178,30 @@ pub async fn run_with<C: ControlLink>(
     gateways: Vec<String>,
     client_edge: Option<String>,
 ) -> Result<WorkerHandle> {
-    let engine = start_runtime_embedded(cfg, home, control, gateways, client_edge).await?;
+    let engine = start_runtime_embedded(cfg, home, control, gateways, None, client_edge).await?;
+    Ok(WorkerHandle { inner: engine })
+}
+
+pub async fn run_with_inproc<C: ControlLink>(
+    cfg: config::Config,
+    home: &Path,
+    control: C,
+    gateway_addr: String,
+    inproc: (
+        fabric::gateway::WorkerControlServerChannel,
+        fabric::gateway::GatewayInboundClient,
+    ),
+    client_edge: Option<String>,
+) -> Result<WorkerHandle> {
+    let engine = start_runtime_embedded(
+        cfg,
+        home,
+        control,
+        vec![gateway_addr.clone()],
+        Some((gateway_addr, inproc)),
+        client_edge,
+    )
+    .await?;
     Ok(WorkerHandle { inner: engine })
 }
 
@@ -207,6 +230,13 @@ pub async fn start_runtime_embedded<C: ControlLink>(
     home: &Path,
     control: C,
     gateways: Vec<String>,
+    inproc_gateway: Option<(
+        String,
+        (
+            fabric::gateway::WorkerControlServerChannel,
+            fabric::gateway::GatewayInboundClient,
+        ),
+    )>,
     client_edge: Option<String>,
 ) -> Result<RuntimeHandle> {
     let (model, booted, kv_agent) = boot_decode(&user_cfg, home).await?;
@@ -214,6 +244,7 @@ pub async fn start_runtime_embedded<C: ControlLink>(
     let (edge_server, control_tasks, worker_id) = assemble_distributed(
         control,
         &gateways,
+        inproc_gateway,
         Role::Decode,
         model,
         engine_of(&user_cfg),
@@ -322,6 +353,7 @@ async fn assemble_control_and_edge(
             let (edge, control_tasks, worker_id) = assemble_distributed(
                 client.clone(),
                 &gateways,
+                None,
                 role,
                 model,
                 engine_of(user_cfg),
@@ -359,9 +391,17 @@ fn engine_of(cfg: &config::Config) -> String {
     cfg.engine.kind.as_str().to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn assemble_distributed<C: ControlLink>(
     control: C,
     gateways: &[String],
+    inproc_gateway: Option<(
+        String,
+        (
+            fabric::gateway::WorkerControlServerChannel,
+            fabric::gateway::GatewayInboundClient,
+        ),
+    )>,
     role: Role,
     model: String,
     engine: String,
@@ -382,6 +422,12 @@ async fn assemble_distributed<C: ControlLink>(
         .context("registering worker with controller")?;
 
     let mut manager = gateway::GatewayLinkManager::new(worker_id, gateways.to_vec());
+    if let Some((gw_addr, (server_half, gw_client))) = inproc_gateway {
+        let link = gateway::connect_inproc_gateway(server_half, gw_client, worker_id)
+            .await
+            .context("connecting to in-proc gateway")?;
+        manager.insert_inproc(&gw_addr, link);
+    }
     manager
         .dial_pinned()
         .await

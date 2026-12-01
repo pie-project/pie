@@ -32,12 +32,65 @@ pub type VmEvictionHandler = Arc<dyn Fn(PageKind, &[u32]) + Send + Sync>;
 /// Callback invoked whenever `pinned_pages > target_capacity_pages` (active-pin debt).
 pub type VmDebtHandler = Arc<dyn Fn(u32, CapacityUpdate) + Send + Sync>;
 
+/// Compact dense bitset for logical KV page IDs (`O(1)` lookup/insert/remove,
+/// zero per-element hashing or allocation).
+#[derive(Default)]
+struct IdleBitSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl IdleBitSet {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        let idx = (id as usize) >> 6;
+        let mask = 1u64 << (id & 63);
+        if idx >= self.words.len() {
+            self.words.resize(idx + 1, 0);
+        }
+        let w = &mut self.words[idx];
+        if (*w & mask) != 0 {
+            return false;
+        }
+        *w |= mask;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn remove(&mut self, id: u32) -> bool {
+        let idx = (id as usize) >> 6;
+        if idx >= self.words.len() {
+            return false;
+        }
+        let mask = 1u64 << (id & 63);
+        let w = &mut self.words[idx];
+        if (*w & mask) == 0 {
+            return false;
+        }
+        *w &= !mask;
+        self.len -= 1;
+        true
+    }
+
+    #[inline]
+    fn contains(&self, id: u32) -> bool {
+        let idx = (id as usize) >> 6;
+        idx < self.words.len() && (self.words[idx] & (1u64 << (id & 63))) != 0
+    }
+}
+
 #[derive(Default)]
 struct VmState {
     /// Causally ordered, adjacently coalesced mutations waiting for flush.
     ops: Vec<ShardMutation>,
     /// Logical KV pages currently unpinned (`Droppable` or `Preserve`) in the shard's `VmPool`.
-    idle_unpinned_kv: HashSet<u32>,
+    idle_unpinned_kv: IdleBitSet,
     last_applied_budget: Option<(Option<u64>, f32)>,
     eviction_handler: Option<VmEvictionHandler>,
     debt_handler: Option<VmDebtHandler>,
@@ -144,7 +197,7 @@ impl VmTracker {
     fn remove_idle_kv(&self, s: &mut VmState, kind: PageKind, ids: &[u32]) {
         if kind == PageKind::Kv {
             for &id in ids {
-                s.idle_unpinned_kv.remove(&id);
+                s.idle_unpinned_kv.remove(id);
             }
             if s.idle_unpinned_kv.is_empty() {
                 self.has_idle_unpinned.store(false, Ordering::Release);
@@ -380,7 +433,7 @@ impl VmTracker {
             return Ok(());
         }
 
-        let (queued_ops, re_pinned, prev_budget_gen, prev_applied_budget, budget_update) = {
+        let (mut queued_ops, mut re_pinned, prev_budget_gen, prev_applied_budget, budget_update) = {
             let mut s = self.state.lock().unwrap();
             self.has_pending.store(false, Ordering::Release);
             let ops = std::mem::take(&mut s.ops);
@@ -393,13 +446,13 @@ impl VmTracker {
                     for lane in &step.lanes {
                         for (_, pages) in &lane.tables {
                             for &page in pages {
-                                if s.idle_unpinned_kv.remove(&page) {
+                                if s.idle_unpinned_kv.remove(page) {
                                     re_pin.push(page);
                                 }
                             }
                         }
                         for &page in &lane.reserve {
-                            if s.idle_unpinned_kv.remove(&page) {
+                            if s.idle_unpinned_kv.remove(page) {
                                 re_pin.push(page);
                             }
                         }
@@ -428,12 +481,86 @@ impl VmTracker {
             (ops, re_pin, prev_gen, prev_applied, budget_mut)
         };
 
+        // Cancel redundant unflushed `UnpinPages(Kv, Droppable)` + `PinPages(Kv)`
+        // pairs for back-to-back prefix-cache hits: if a page's droppable unpin
+        // never left the worker, it is still pinned on the shard, so dropping
+        // both the unpin and the re-pin avoids touching the shard's LRU at all.
+        if !re_pinned.is_empty() && !queued_ops.is_empty() {
+            let mut cancelable = IdleBitSet::default();
+            for &p in &re_pinned {
+                cancelable.insert(p);
+            }
+            let mut cancelled = IdleBitSet::default();
+            for op in queued_ops.iter_mut().rev() {
+                if cancelable.is_empty() {
+                    break;
+                }
+                match op {
+                    ShardMutation::UnpinPages {
+                        kind: PageKind::Kv,
+                        pages,
+                        mode: UnpinMode::Droppable,
+                    } => {
+                        pages.retain(|&p| {
+                            if cancelable.remove(p) {
+                                cancelled.insert(p);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    ShardMutation::UnpinPages {
+                        kind: PageKind::Kv,
+                        pages,
+                        mode: UnpinMode::Preserve,
+                    }
+                    | ShardMutation::AllocPages {
+                        kind: PageKind::Kv,
+                        pages,
+                    }
+                    | ShardMutation::FreePages {
+                        kind: PageKind::Kv,
+                        pages,
+                    }
+                    | ShardMutation::PinPages {
+                        kind: PageKind::Kv,
+                        pages,
+                    } => {
+                        for &p in pages.iter() {
+                            cancelable.remove(p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !cancelled.is_empty() {
+                queued_ops.retain(|op| {
+                    !matches!(
+                        op,
+                        ShardMutation::UnpinPages {
+                            kind: PageKind::Kv,
+                            pages,
+                            mode: UnpinMode::Droppable,
+                        } if pages.is_empty()
+                    )
+                });
+                re_pinned.retain(|&p| !cancelled.contains(p));
+            }
+        }
+
+        let mut mutations = Vec::with_capacity(
+            queued_ops.len()
+                + usize::from(!re_pinned.is_empty())
+                + usize::from(need_ensure)
+                + usize::from(budget_update.is_some()),
+        );
         let saved_ops = if !queued_ops.is_empty() {
             queued_ops.clone()
         } else {
             Vec::new()
         };
-        let mut mutations = queued_ops;
+        mutations.extend(queued_ops);
         if !re_pinned.is_empty() {
             mutations.push(ShardMutation::PinPages {
                 kind: PageKind::Kv,
@@ -975,5 +1102,56 @@ mod tests {
         assert_eq!(tracker.budget_updates(), after_lease + 1);
 
         budgets::withdraw();
+    }
+
+    #[test]
+    fn flush_before_fire_cancels_unflushed_droppable_unpin_against_prefix_hit() {
+        let _lock = crate::policy::budgets::TEST_LOCK.lock();
+        crate::policy::budgets::withdraw();
+        let tracker = VmTracker::new(64);
+        let (mut engine, _, seen) = open_mock_vm_group(false);
+        let empty = FrameSubmission { steps: Vec::new() };
+        tracker.flush_before_fire(&mut engine, &empty).unwrap();
+        seen.lock().unwrap().clear();
+
+        // Simulate pages 1..=4 already allocated on shard, then released as
+        // Droppable by a finished request and immediately reused (1..=3) by the
+        // next prefix-hit request before any flush occurred.
+        tracker.note_unpin(PageKind::Kv, &[1, 2, 3, 4], UnpinMode::Droppable);
+        let mut lane = Lane::default();
+        lane.tables
+            .push((::engine::chunk::ShapeId(0), vec![1, 2, 3]));
+        let sub = FrameSubmission {
+            steps: vec![Step {
+                lanes: vec![lane],
+                ..Step::default()
+            }],
+        };
+
+        tracker
+            .flush_before_fire(&mut engine, &sub)
+            .expect("flush with cancelled droppable unpins");
+        let ops = seen.lock().unwrap();
+        assert_eq!(
+            *ops,
+            vec![ShardMutation::UnpinPages {
+                kind: PageKind::Kv,
+                pages: vec![4],
+                mode: UnpinMode::Droppable,
+            }],
+            "pages 1..=3 should cancel out of both UnpinPages and PinPages"
+        );
+        drop(ops);
+        seen.lock().unwrap().clear();
+
+        // When all pages hit again, no shard RPC is emitted at all.
+        tracker.note_unpin(PageKind::Kv, &[1, 2, 3], UnpinMode::Droppable);
+        tracker
+            .flush_before_fire(&mut engine, &sub)
+            .expect("fully cancelled flush");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "fully cancelled prefix hit must emit zero shard mutations"
+        );
     }
 }

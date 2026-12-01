@@ -292,7 +292,7 @@ struct Launch {
     state: GatewayState,
     identity: Identity,
     inferlet: String,
-    input: Value,
+    input: Arc<Value>,
     props: Props,
     session: Option<String>,
     want_model: Option<String>,
@@ -307,17 +307,21 @@ impl Launch {
         &self,
         continuation: Option<Value>,
     ) -> Result<(SessionHandle, TokenRx), SessionError> {
-        let mut input = self.input.clone();
-        if let Some(continuation) = continuation {
-            input["continuation"] = continuation;
-        }
+        let input_str = match continuation {
+            Some(continuation) => {
+                let mut input = (*self.input).clone();
+                input["continuation"] = continuation;
+                input.to_string()
+            }
+            None => self.input.to_string(),
+        };
         // Each frame the session passes on is kept as it goes, so a turn
         // moved while running goes on after exactly what the client has.
-        let (kept, base) = (self.kept.clone(), self.input.clone());
+        let (kept, base) = (self.kept.clone(), Arc::clone(&self.input));
         let resume = Resume(Arc::new(move |value: &str| {
             let mut kept = kept.lock().unwrap();
             kept.note(value);
-            let mut input = base.clone();
+            let mut input = (*base).clone();
             input["continuation"] = kept.continuation()?;
             Some(input.to_string())
         }));
@@ -325,7 +329,7 @@ impl Launch {
             message: ClientMessage::LaunchProcess {
                 corr_id: CORR,
                 inferlet: self.inferlet.clone(),
-                input: input.to_string(),
+                input: input_str,
                 capture_outputs: true,
                 props: self.props.clone(),
                 session: self.session.clone(),
@@ -436,13 +440,13 @@ async fn relay(
         // `continuable`: frames name what they cover, which this relay
         // keeps and takes off ([`Kept`]); a program launched any other way
         // sends its frames plain.
-        input: json!({
+        input: Arc::new(json!({
             "path": uri.path(),
             "query": query,
             "body": body,
             "time": unix_now(),
             "continuable": true,
-        }),
+        })),
         props,
         session: headers
             .get(SESSION_HEADER)
@@ -525,14 +529,20 @@ async fn relay(
 }
 
 fn body_response(value: &str) -> Response {
-    match serde_json::from_str::<Value>(value) {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(_) => (
+    if serde_json::from_str::<serde::de::IgnoredAny>(value).is_ok() {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            value.to_string(),
+        )
+            .into_response()
+    } else {
+        (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
             value.to_string(),
         )
-            .into_response(),
+            .into_response()
     }
 }
 

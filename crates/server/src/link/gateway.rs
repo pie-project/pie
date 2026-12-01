@@ -6,7 +6,7 @@ use client::{ClientMessage, ServerMessage};
 use fabric::control::GatewayEndpoint;
 use fabric::gateway::{
     Accepted, Control, GatewayInboundClient, LINK_MAX_FRAME_BYTES, Priority, Request, Tokens,
-    WorkerControl, connect_gateway_link, dispatch_codec,
+    WorkerControl, WorkerControlServerChannel, connect_gateway_link, dispatch_codec,
 };
 use futures::StreamExt;
 use ids::{ReqId, SessionId, TenantId, WorkerId};
@@ -94,6 +94,39 @@ pub async fn connect_gateway(addr: &str, worker_id: WorkerId) -> Result<GatewayL
     })
 }
 
+/// Connects to an in-process gateway over `tarpc`'s unbounded memory channels
+/// (zero TCP syscalls, zero MessagePack framing, identical lifecycle).
+pub async fn connect_inproc_gateway(
+    server_half: WorkerControlServerChannel,
+    gateway: GatewayInboundClient,
+    worker_id: WorkerId,
+) -> Result<GatewayLink> {
+    gateway
+        .register(tarpc::context::current(), worker_id)
+        .await
+        .context("registering worker with in-proc gateway")?;
+    tracing::info!(%worker_id, "worker registered with in-proc gateway");
+
+    let alive_task = tokio::spawn(keep_alive(gateway.clone(), worker_id));
+    let server = WorkerControlServer {
+        worker_id,
+        gateway,
+        sessions: Arc::new(SessionRegistry::default()),
+    };
+    let serve_task = tokio::spawn(
+        BaseChannel::with_defaults(server_half)
+            .execute(server.serve())
+            .for_each_concurrent(None, |req| async move {
+                tokio::spawn(req);
+            }),
+    );
+
+    Ok(GatewayLink {
+        serve_task,
+        alive_task,
+    })
+}
+
 /// How often a link to a gateway is checked.
 const ALIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -126,6 +159,12 @@ impl GatewayLinkManager {
             pinned: pinned.iter().map(|a| canonical_addr(a)).collect(),
             links: HashMap::new(),
         }
+    }
+
+    pub fn insert_inproc(&mut self, addr: &str, link: GatewayLink) {
+        let key = canonical_addr(addr);
+        self.pinned.insert(key.clone());
+        self.links.insert(key, link);
     }
 
     pub async fn dial_pinned(&mut self) -> Result<()> {
@@ -613,7 +652,7 @@ async fn session_driver(
 
 async fn message_router(client_id: ClientId, routes: Arc<Mutex<TurnRoutes>>) {
     loop {
-        let msgs = match runtime::server::recv_messages(client_id, 200, 64).await {
+        let msgs = match runtime::server::recv_messages(client_id, u64::MAX, 64).await {
             Ok(msgs) => msgs,
             Err(e) => {
                 if runtime::server::session_closed(client_id) {

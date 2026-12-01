@@ -713,11 +713,93 @@ impl Shard {
         apply_expect!(self, ShardMutation::OpenChannel(reg.clone()), ApplyResult::RegisteredChannel(c) => c)
     }
 
+    pub fn open_channels(
+        &mut self,
+        regs: &[ChannelRegistration],
+    ) -> Result<Vec<RegisteredChannel>> {
+        if regs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.supports_channels() {
+            return Err(Error::unsupported(self.kind_static, "register_channel"));
+        }
+        let mutations = regs
+            .iter()
+            .cloned()
+            .map(ShardMutation::OpenChannel)
+            .collect();
+        let ack = self.apply(mutations)?;
+        let mut out = Vec::with_capacity(regs.len());
+        for res in ack.results {
+            match res {
+                ApplyResult::RegisteredChannel(c) => out.push(c),
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "unexpected ApplyResult for OpenChannel batch: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn open_channels_and_bind(
+        &mut self,
+        regs: &[ChannelRegistration],
+        binding: &InstanceBinding,
+    ) -> Result<(Vec<RegisteredChannel>, BoundInstance)> {
+        if !regs.is_empty() && !self.supports_channels() {
+            return Err(Error::unsupported(self.kind_static, "register_channel"));
+        }
+        if !self.supports_programs() {
+            return Err(Error::unsupported(self.kind_static, "bind_instance"));
+        }
+        let mut mutations = Vec::with_capacity(regs.len() + 1);
+        for reg in regs {
+            mutations.push(ShardMutation::OpenChannel(reg.clone()));
+        }
+        mutations.push(ShardMutation::BindInstance(binding.clone()));
+        let ack = self.apply(mutations)?;
+        let mut channels = Vec::with_capacity(regs.len());
+        let mut bound = None;
+        for res in ack.results {
+            match res {
+                ApplyResult::RegisteredChannel(c) => channels.push(c),
+                ApplyResult::BoundInstance(b) => bound = Some(b),
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "unexpected ApplyResult for OpenChannel+BindInstance batch: {other:?}"
+                    )));
+                }
+            }
+        }
+        let bound = bound.ok_or_else(|| {
+            Error::Invalid("missing BoundInstance in OpenChannel+BindInstance batch".into())
+        })?;
+        Ok((channels, bound))
+    }
+
     pub fn close_channel(&mut self, id: ChannelId) -> Result<()> {
         if !self.supports_channels() {
             return Err(Error::unsupported(self.kind_static, "close_channel"));
         }
         apply_unit!(self, ShardMutation::CloseChannel(id))
+    }
+
+    pub fn close_channels(&mut self, ids: &[ChannelId]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if !self.supports_channels() {
+            return Err(Error::unsupported(self.kind_static, "close_channel"));
+        }
+        let mutations = ids
+            .iter()
+            .copied()
+            .map(ShardMutation::CloseChannel)
+            .collect();
+        let _ = self.apply(mutations)?;
+        Ok(())
     }
 
     pub fn publish_channel(

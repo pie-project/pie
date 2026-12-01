@@ -199,11 +199,15 @@ pub async fn run_standalone(
     let worker_addr = gw.worker_addr;
     let gateway_sessions = gw.state.sessions.clone();
 
-    let worker = crate::run_with(
+    let ((gw_srv, gw_wc), (wk_srv, wk_gw)) = fabric::gateway::inproc_gateway_link();
+    let _inproc_gw_task = gw.attach_inproc(gw_srv, gw_wc);
+
+    let worker = crate::serve::run_with_inproc(
         worker,
         home,
         control,
-        vec![format!("tcp://{worker_addr}")],
+        format!("tcp://{worker_addr}"),
+        (wk_srv, wk_gw),
         Some(format!("ws://{listen_addr}")),
     )
     .await

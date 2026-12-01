@@ -1084,6 +1084,8 @@ impl Process {
         let mut instantiate_us = 0u64;
         let context_register_us = 0u64;
         let mut wasm_run_us = 0u64;
+        let has_handles = lease.is_some();
+        let mut store_to_drop = None;
         let result: Result<String, String> = async {
             let instantiate_start = Instant::now();
             let output = if capture_outputs {
@@ -1164,7 +1166,7 @@ impl Process {
                 %program, %process_id, instantiate_us, wasm_run_us,
                 "guest returned"
             );
-            drop(store);
+            store_to_drop = Some(store);
             result
         }
         .await;
@@ -1191,13 +1193,25 @@ impl Process {
             "guest finished"
         );
 
-        if !restart_requested(process_id)
-            && let Some(tx) = result_tx.lock().unwrap().take()
-        {
+        let restarted = restart_requested(process_id);
+        if !restarted && let Some(tx) = result_tx.lock().unwrap().take() {
             let _ = tx.send(result.clone());
         }
 
-        send_terminate(process_id, result, true, By::Host);
+        // For normal requests (no handle settlement, no KV-reclaim restart),
+        // queue termination and response delivery before dropping the wasmtime
+        // store so teardown (~100 us) stays off the client response path.
+        if !has_handles && !restarted {
+            send_terminate(process_id, result, true, By::Host);
+            if let Some(store) = store_to_drop {
+                crate::rt::spawn(async move {
+                    drop(store);
+                });
+            }
+        } else {
+            drop(store_to_drop);
+            send_terminate(process_id, result, true, By::Host);
+        }
     }
 
     fn restart(&mut self) -> bool {
