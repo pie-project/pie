@@ -1444,6 +1444,76 @@ mod tests {
                         call.attrs.insert("d_rel".into(), BoundAttr::U32(32));
                         call.attrs.insert("extent".into(), BoundAttr::U32(64));
                     }
+                    "linear.matmul_kquant" => {
+                        set_slot(&mut call, "act", Dtype::Bf16, 4, 256);
+                        set_slot(&mut call, "w", Dtype::U8, 128, 144);
+                        set_slot(&mut call, "y", Dtype::Bf16, 4, 128);
+                    }
+                    "linear.matmul_fp8_gemv" => {
+                        set_slot(&mut call, "act", Dtype::Bf16, 2, 1024);
+                        set_slot(&mut call, "w", Dtype::E4m3, 128, 1024);
+                        set_slot(&mut call, "scales", Dtype::U8, 128, 8);
+                        set_slot(&mut call, "y", Dtype::Bf16, 2, 128);
+                        call.attrs.insert("gran".into(), BoundAttr::U32(128));
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                        call.tuning
+                            .insert("gemm_fp8_gemv_until".into(), BoundAttr::U32(4));
+                    }
+                    "linear.matmul_affine" => {
+                        set_slot(&mut call, "act", Dtype::Bf16, 4, 256);
+                        set_slot(&mut call, "w", Dtype::U8, 128, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 4, 128);
+                        call.attrs.insert("tiled".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("bits".into(), BoundAttr::U32(4));
+                        call.attrs.insert("group".into(), BoundAttr::U32(64));
+                        call.attrs
+                            .insert("offset_kind".into(), BoundAttr::Str("post".into()));
+                        call.attrs
+                            .insert("factor_f16".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("has_biases".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("use_dense".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("logits".into(), BoundAttr::Bool(false));
+                    }
+                    "linear.matmul_nvfp4" => {
+                        set_slot(&mut call, "act", Dtype::Bf16, 4, 256);
+                        set_slot(&mut call, "w", Dtype::Nvfp4, 128, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 4, 128);
+                        call.attrs.insert("logits".into(), BoundAttr::Bool(false));
+                    }
+                    "linear.matmul_fp8_w8a16" => {
+                        set_slot(&mut call, "act", Dtype::Bf16, 8, 512);
+                        set_slot(&mut call, "w", Dtype::E4m3, 128, 512);
+                        set_slot(&mut call, "scales", Dtype::U8, 128, 4);
+                        set_slot(&mut call, "y", Dtype::Bf16, 8, 128);
+                        call.attrs.insert("gran".into(), BoundAttr::U32(128));
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                    }
+                    "linear.lora_correct" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 8, 256);
+                        set_slot(&mut call, "bank_a", Dtype::Bf16, 4, 16 * 256);
+                        set_slot(&mut call, "bank_b", Dtype::Bf16, 4, 128 * 16);
+                        set_slot(&mut call, "routes", Dtype::I32, 8, 1);
+                        set_slot(&mut call, "y_out", Dtype::Bf16, 8, 128);
+                        call.attrs.insert("seg_count".into(), BoundAttr::U32(0));
+                        call.attrs.insert("seg_cap".into(), BoundAttr::U32(0));
+                        call.attrs.insert("seg_max_rows".into(), BoundAttr::U32(0));
+                    }
+                    "linear.moe_select_quant" => {
+                        call.dtypes.remove("bias");
+                        call.rows.remove("bias");
+                        call.cols.remove("bias");
+                        set_slot(&mut call, "x", Dtype::Bf16, 4, 256);
+                        set_slot(&mut call, "bank", Dtype::U8, 8, 128 * 128);
+                        set_slot(&mut call, "routes", Dtype::I32, 4, 2);
+                        set_slot(&mut call, "y", Dtype::Bf16, 8, 128);
+                        call.attrs
+                            .insert("kind".into(), BoundAttr::Str("mxfp4".into()));
+                        call.attrs.insert("bits".into(), BoundAttr::U32(0));
+                        call.attrs.insert("group".into(), BoundAttr::U32(0));
+                        call.attrs.insert("tabled".into(), BoundAttr::Bool(false));
+                    }
                     "fused.res_blend" => {
                         for slot in ["prefix", "norm", "proj", "b0"] {
                             set_slot(&mut call, slot, Dtype::Bf16, 16, 128);
@@ -1900,6 +1970,8 @@ mod tests {
                     | LaunchArg::ExpertTable { .. }
                     | LaunchArg::TmaMap { .. }
                     | LaunchArg::ScratchPtr
+                    | LaunchArg::ScratchPtrOffset(_)
+                    | LaunchArg::ExtraPtr
                     | LaunchArg::ZeroedScratchPtr
                     | LaunchArg::NullPtr => storage += 1,
                     LaunchArg::StateRows { .. } => scalar_bytes += 56,
@@ -3876,5 +3948,515 @@ kernel(
             "::pie::elemwise::rel_bias<::pie::bf16>",
             false,
         );
+
+        let dev_sm90 = DevSnapshot {
+            sm_major: 9,
+            sm_minor: 0,
+            sm_count: 132,
+            max_smem: 232448,
+            max_smem_optin: 232448,
+            ..dev.clone()
+        };
+        let dev_sm100 = DevSnapshot {
+            sm_major: 10,
+            sm_minor: 0,
+            sm_count: 148,
+            max_smem: 232448,
+            max_smem_optin: 232448,
+            ..dev.clone()
+        };
+        let assert_plan_abi = |sym: &str,
+                               call: &CallSnapshot,
+                               d: &DevSnapshot,
+                               exp_entries: &[Option<&str>]| {
+            let plan = eval_configure_variants(get_cfg(sym), call, d)
+                .unwrap_or_else(|e| panic!("{sym} errored: {e}"))
+                .unwrap_or_else(|| panic!("{sym} unexpectedly declined"));
+            assert_eq!(
+                plan.passes.len(),
+                exp_entries.len(),
+                "{sym} pass count mismatch"
+            );
+            for (pass, exp) in plan.passes.iter().zip(exp_entries.iter()) {
+                match (pass, exp) {
+                    (PassOp::Launch(lp), Some(exp_entry)) => {
+                        assert_eq!(lp.entry, *exp_entry, "{sym} entry mismatch");
+                        let src = builtin_kernel_source(&lp.source).unwrap_or_else(|| {
+                            panic!("{sym} missing embedded source `{}`", lp.source)
+                        });
+                        let base = lp
+                            .entry
+                            .split('<')
+                            .next()
+                            .unwrap_or(&lp.entry)
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&lp.entry);
+                        let param_cnt = abi_check::cuda_or_hip_param_count(src, base)
+                            .unwrap_or_else(|| {
+                                panic!("{sym} could not parse `{base}` in `{}`", lp.source)
+                            });
+                        assert_eq!(
+                            lp.args.len(),
+                            param_cnt,
+                            "{sym} `{}` arg count mismatch vs `{}`",
+                            lp.entry,
+                            lp.source
+                        );
+                    }
+                    (PassOp::BlasGemm(_), None) => {}
+                    other => panic!("{sym} unexpected pass shape: {other:?}"),
+                }
+            }
+            plan
+        };
+
+        // 9. linear.matmul F32 HC project (tile, split+fold, scalar)
+        let mut hc_tile = CallSnapshot {
+            symbol: "linear.matmul".into(),
+            bucket_rows: 128,
+            ..Default::default()
+        };
+        set_slot(&mut hc_tile, "act", Dtype::F32, 128, 2048);
+        set_slot(&mut hc_tile, "w", Dtype::F32, 24, 2048);
+        set_slot(&mut hc_tile, "y", Dtype::F32, 128, 24);
+        hc_tile.attrs.insert("logits".into(), BoundAttr::Bool(false));
+        hc_tile
+            .attrs
+            .insert("aligned16".into(), BoundAttr::Bool(true));
+        hc_tile.tuning.insert("hc_tile".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "linear.matmul",
+            &hc_tile,
+            &dev,
+            &[
+                Some("::pie::elemwise::hc_project_tile<64, 4, 64, 2>"),
+                Some("::pie::elemwise::hc_project_fold"),
+            ],
+        );
+        let mut hc_split = CallSnapshot {
+            symbol: "linear.matmul".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut hc_split, "act", Dtype::F32, 8, 1024);
+        set_slot(&mut hc_split, "w", Dtype::F32, 24, 1024);
+        set_slot(&mut hc_split, "y", Dtype::F32, 8, 24);
+        hc_split.attrs.insert("logits".into(), BoundAttr::Bool(false));
+        hc_split
+            .attrs
+            .insert("aligned16".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "linear.matmul",
+            &hc_split,
+            &dev,
+            &[
+                Some("::pie::elemwise::hc_project_split<4, 3>"),
+                Some("::pie::elemwise::hc_project_fold"),
+            ],
+        );
+        let mut hc_scalar = CallSnapshot {
+            symbol: "linear.matmul".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut hc_scalar, "act", Dtype::F32, 8, 102);
+        set_slot(&mut hc_scalar, "w", Dtype::F32, 24, 102);
+        set_slot(&mut hc_scalar, "y", Dtype::F32, 8, 24);
+        hc_scalar
+            .attrs
+            .insert("logits".into(), BoundAttr::Bool(false));
+        assert_plan_abi(
+            "linear.matmul",
+            &hc_scalar,
+            &dev,
+            &[Some("::pie::elemwise::hc_project<256>")],
+        );
+
+        // 10. linear.matmul_grouped extensions (GEMV, FP8 MMA, wide FP8 dequant -> cuBLAS)
+        let mut mg_gemv = mg.clone();
+        mg_gemv
+            .attrs
+            .insert("aligned16".into(), BoundAttr::Bool(true));
+        mg_gemv.attrs.insert("fp8".into(), BoundAttr::Bool(false));
+        mg_gemv
+            .tuning
+            .insert("grouped_gemv".into(), BoundAttr::Bool(true));
+        assert_launch(
+            "linear.matmul_grouped",
+            &mg_gemv,
+            "::pie::linear::gemv_bf16_grouped_kernel<::pie::i32(4)>",
+            false,
+        );
+        let mut mg_fp8_narrow = CallSnapshot {
+            symbol: "linear.matmul_grouped".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut mg_fp8_narrow, "x", Dtype::Bf16, 4, 4 * 512);
+        set_slot(&mut mg_fp8_narrow, "w", Dtype::Bf16, 4 * 128, 512);
+        set_slot(&mut mg_fp8_narrow, "y", Dtype::Bf16, 4, 4 * 128);
+        mg_fp8_narrow.attrs.insert("groups".into(), BoundAttr::U32(4));
+        mg_fp8_narrow
+            .attrs
+            .insert("aligned16".into(), BoundAttr::Bool(false));
+        mg_fp8_narrow
+            .attrs
+            .insert("fp8".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "linear.matmul_grouped",
+            &mg_fp8_narrow,
+            &dev,
+            &[Some(
+                "::pie::linear::grouped_mma_fp8b128<::pie::i32(4), ::pie::i32(4), ::pie::i32(2)>",
+            )],
+        );
+        let mut mg_fp8_wide = mg_fp8_narrow.clone();
+        mg_fp8_wide.bucket_rows = 32;
+        set_slot(&mut mg_fp8_wide, "x", Dtype::Bf16, 32, 4 * 512);
+        set_slot(&mut mg_fp8_wide, "y", Dtype::Bf16, 32, 4 * 128);
+        assert_plan_abi(
+            "linear.matmul_grouped",
+            &mg_fp8_wide,
+            &dev,
+            &[Some("::pie::linear::dequantize_fp8b128"), None],
+        );
+
+        // 11. linear.matmul_kquant (all 5 schemes)
+        for (row_bytes, name) in [
+            (84u32, "matmul_q2k"),
+            (110, "matmul_q3k"),
+            (144, "matmul_q4k"),
+            (176, "matmul_q5k"),
+            (210, "matmul_q6k"),
+        ] {
+            let mut kq = CallSnapshot {
+                symbol: "linear.matmul_kquant".into(),
+                bucket_rows: 4,
+                ..Default::default()
+            };
+            set_slot(&mut kq, "act", Dtype::Bf16, 4, 256);
+            set_slot(&mut kq, "w", Dtype::U8, 128, row_bytes);
+            set_slot(&mut kq, "y", Dtype::Bf16, 4, 128);
+            assert_launch(
+                "linear.matmul_kquant",
+                &kq,
+                &format!("::pie::linear::{name}<::pie::bf16, ::pie::i32(4)>"),
+                false,
+            );
+        }
+
+        // 12. linear.matmul_fp8_gemv (gran=128 and gran=32)
+        for (gran, suffix) in [(128u32, ""), (32, ", 32")] {
+            let mut fg = CallSnapshot {
+                symbol: "linear.matmul_fp8_gemv".into(),
+                bucket_rows: 2,
+                ..Default::default()
+            };
+            set_slot(&mut fg, "act", Dtype::Bf16, 2, 1024);
+            set_slot(&mut fg, "w", Dtype::E4m3, 256, 1024);
+            set_slot(&mut fg, "scales", Dtype::U8, 256, 1024 / gran);
+            set_slot(&mut fg, "y", Dtype::Bf16, 2, 256);
+            fg.attrs.insert("gran".into(), BoundAttr::U32(gran));
+            fg.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+            fg.tuning
+                .insert("gemm_fp8_gemv_until".into(), BoundAttr::U32(4));
+            fg.tuning.insert("pdl".into(), BoundAttr::Bool(true));
+            assert_launch(
+                "linear.matmul_fp8_gemv",
+                &fg,
+                &format!("::pie::linear::fp8_block_gemv<8, 4, 2{suffix}>"),
+                true,
+            );
+        }
+
+        // 13. linear.matmul_affine (tiled GEMM, tiled GEMV, tiled GEMV-MMA, row-major GEMV, w4a16 MMA, dequant->cuBLAS)
+        let affine_base = |m: u32, tiled: bool, use_dense: bool| {
+            let mut c = CallSnapshot {
+                symbol: "linear.matmul_affine".into(),
+                bucket_rows: m,
+                ..Default::default()
+            };
+            set_slot(&mut c, "act", Dtype::Bf16, m, 256);
+            set_slot(&mut c, "w", Dtype::U8, 128, 128);
+            set_slot(&mut c, "y", Dtype::Bf16, m, 128);
+            c.attrs.insert("tiled".into(), BoundAttr::Bool(tiled));
+            c.attrs.insert("bits".into(), BoundAttr::U32(4));
+            c.attrs.insert("group".into(), BoundAttr::U32(64));
+            c.attrs
+                .insert("offset_kind".into(), BoundAttr::Str("post".into()));
+            c.attrs.insert("factor_f16".into(), BoundAttr::Bool(false));
+            c.attrs.insert("has_biases".into(), BoundAttr::Bool(true));
+            c.attrs
+                .insert("use_dense".into(), BoundAttr::Bool(use_dense));
+            c.attrs.insert("logits".into(), BoundAttr::Bool(false));
+            c
+        };
+        assert_plan_abi(
+            "linear.matmul_affine",
+            &affine_base(32, true, false),
+            &dev,
+            &[Some(
+                "::pie::linear::matmul_affine_tiled<::pie::bf16, ::pie::i32(4), ::pie::i32(64), ::pie::i32(32), ::pie::i32(128), ::pie::i32(256), ::pie::i32(4)>",
+            )],
+        );
+        assert_plan_abi(
+            "linear.matmul_affine",
+            &affine_base(1, true, false),
+            &dev,
+            &[Some(
+                "::pie::linear::gemv_affine_tiled<::pie::bf16, ::pie::i32(4), ::pie::i32(64), ::pie::i32(1), ::pie::i32(1), ::pie::i32(32)>",
+            )],
+        );
+        assert_plan_abi(
+            "linear.matmul_affine",
+            &affine_base(4, true, false),
+            &dev,
+            &[Some(
+                "::pie::linear::gemv_affine_tiled_mma<::pie::bf16, ::pie::i32(4), ::pie::i32(64), ::pie::i32(8), ::pie::i32(1), ::pie::i32(32)>",
+            )],
+        );
+        assert_plan_abi(
+            "linear.matmul_affine",
+            &affine_base(4, false, false),
+            &dev,
+            &[Some(
+                "::pie::linear::matmul_affine<::pie::bf16, ::pie::bf16, ::pie::i32(4), ::pie::linear::kOffPost, ::pie::i32(64), ::pie::i32(4)>",
+            )],
+        );
+        let mut aff_mma = affine_base(4, false, false);
+        aff_mma.tuning.insert("affine_mma".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "linear.matmul_affine",
+            &aff_mma,
+            &dev,
+            &[Some("::pie::linear::affine_w4a16_mma<1, 4, 1, 8, 2, 3>")],
+        );
+        assert_plan_abi(
+            "linear.matmul_affine",
+            &affine_base(32, false, true),
+            &dev,
+            &[
+                Some(
+                    "::pie::linear::dequant_affine<::pie::bf16, ::pie::i32(4), ::pie::linear::kOffPost, ::pie::i32(64)>",
+                ),
+                None,
+            ],
+        );
+
+        // 14. linear.matmul_nvfp4 (narrow SM89, narrow SM100 cvt, wide 2-pass dequant->cuBLAS)
+        let mut nv_narrow = CallSnapshot {
+            symbol: "linear.matmul_nvfp4".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut nv_narrow, "act", Dtype::Bf16, 4, 256);
+        set_slot(&mut nv_narrow, "w", Dtype::Nvfp4, 128, 128);
+        set_slot(&mut nv_narrow, "y", Dtype::Bf16, 4, 128);
+        nv_narrow.attrs.insert("logits".into(), BoundAttr::Bool(false));
+        assert_plan_abi(
+            "linear.matmul_nvfp4",
+            &nv_narrow,
+            &dev,
+            &[Some("::pie::linear::moe_matmul_select_nvfp4<::pie::bf16, ::pie::i32(4)>")],
+        );
+        let mut nv_cvt = nv_narrow.clone();
+        nv_cvt.tuning.insert("mxfp4_cvt".into(), BoundAttr::Bool(true));
+        let p_nv_cvt = assert_plan_abi(
+            "linear.matmul_nvfp4",
+            &nv_cvt,
+            &dev_sm100,
+            &[Some("::pie::linear::moe_matmul_select_nvfp4_cvt<::pie::bf16, 4>")],
+        );
+        assert!(matches!(&p_nv_cvt.passes[0], PassOp::Launch(lp) if lp.arch_accelerated));
+        let mut nv_wide = nv_narrow.clone();
+        nv_wide.bucket_rows = 32;
+        set_slot(&mut nv_wide, "act", Dtype::Bf16, 32, 256);
+        set_slot(&mut nv_wide, "y", Dtype::Bf16, 32, 128);
+        assert_plan_abi(
+            "linear.matmul_nvfp4",
+            &nv_wide,
+            &dev,
+            &[Some("::pie::linear::dequant_nvfp4<::pie::bf16>"), None],
+        );
+
+        // 15. linear.matmul_fp8_w8a16 (MMA, tiled GEMM+fold, widen+cuBLAS, SM90 WGMMA)
+        let w8_base = |m: u32, n: u32, k: u32| {
+            let mut c = CallSnapshot {
+                symbol: "linear.matmul_fp8_w8a16".into(),
+                bucket_rows: m,
+                ..Default::default()
+            };
+            set_slot(&mut c, "act", Dtype::Bf16, m, k);
+            set_slot(&mut c, "w", Dtype::E4m3, n, k);
+            set_slot(&mut c, "scales", Dtype::U8, n, k / 128);
+            set_slot(&mut c, "y", Dtype::Bf16, m, n);
+            c.attrs.insert("gran".into(), BoundAttr::U32(128));
+            c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+            c
+        };
+        assert_plan_abi(
+            "linear.matmul_fp8_w8a16",
+            &w8_base(8, 256, 512),
+            &dev,
+            &[Some("::pie::linear::fp8_w8a16_mma<1, 2, 1, 8, 4, 128>")],
+        );
+        assert_plan_abi(
+            "linear.matmul_fp8_w8a16",
+            &w8_base(48, 256, 512),
+            &dev,
+            &[
+                Some("::pie::linear::fp8_w8a16_gemm<64, 4, 128>"),
+                Some("::pie::linear::fp8_w8a16_fold"),
+            ],
+        );
+        assert_plan_abi(
+            "linear.matmul_fp8_w8a16",
+            &w8_base(128, 256, 512),
+            &dev,
+            &[Some("::pie::linear::fp8_atoms_to_bf16<128>"), None],
+        );
+        let p_wgmma = assert_plan_abi(
+            "linear.matmul_fp8_w8a16",
+            &w8_base(32, 256, 512),
+            &dev_sm90,
+            &[
+                Some("::pie::linear::fp8_w8a16_wgmma<128, 3, 64>"),
+                Some("::pie::linear::fp8_w8a16_fold"),
+            ],
+        );
+        assert!(matches!(&p_wgmma.passes[0], PassOp::Launch(lp) if lp.arch_accelerated));
+
+        // 16. linear.lora_correct (unsegmented and segmented)
+        let mut lc_unseg = CallSnapshot {
+            symbol: "linear.lora_correct".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut lc_unseg, "x", Dtype::Bf16, 8, 256);
+        set_slot(&mut lc_unseg, "bank_a", Dtype::Bf16, 4, 16 * 256);
+        set_slot(&mut lc_unseg, "bank_b", Dtype::Bf16, 4, 128 * 16);
+        set_slot(&mut lc_unseg, "routes", Dtype::I32, 8, 1);
+        set_slot(&mut lc_unseg, "y_out", Dtype::Bf16, 8, 128);
+        lc_unseg.attrs.insert("seg_count".into(), BoundAttr::U32(0));
+        lc_unseg.attrs.insert("seg_cap".into(), BoundAttr::U32(0));
+        lc_unseg
+            .attrs
+            .insert("seg_max_rows".into(), BoundAttr::U32(0));
+        assert_plan_abi(
+            "linear.lora_correct",
+            &lc_unseg,
+            &dev,
+            &[
+                Some("::pie::linear::moe_matmul_select_gemv_by_route<::pie::bf16, 4>"),
+                Some("::pie::linear::lora_combine<::pie::bf16>"),
+            ],
+        );
+        let mut lc_seg = lc_unseg.clone();
+        lc_seg.attrs.insert("seg_count".into(), BoundAttr::U32(2));
+        lc_seg.attrs.insert("seg_cap".into(), BoundAttr::U32(4));
+        lc_seg
+            .attrs
+            .insert("seg_max_rows".into(), BoundAttr::U32(4));
+        assert_plan_abi(
+            "linear.lora_correct",
+            &lc_seg,
+            &dev,
+            &[
+                Some("::pie::linear::lora_project<::pie::bf16>"),
+                Some("::pie::linear::lora_combine<::pie::bf16>"),
+            ],
+        );
+
+        // 17. linear.moe_select_quant (MXFP4, NVFP4, MLXU4, SM100 cvt, BF16 MMA, SM90 BF16 WGMMA)
+        let mut mq_mx = CallSnapshot {
+            symbol: "linear.moe_select_quant".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut mq_mx, "x", Dtype::Bf16, 4, 256);
+        set_slot(&mut mq_mx, "bank", Dtype::U8, 8, 128 * 128);
+        set_slot(&mut mq_mx, "routes", Dtype::I32, 4, 2);
+        set_slot(&mut mq_mx, "y", Dtype::Bf16, 8, 128);
+        mq_mx
+            .attrs
+            .insert("kind".into(), BoundAttr::Str("mxfp4".into()));
+        mq_mx.attrs.insert("bits".into(), BoundAttr::U32(0));
+        mq_mx.attrs.insert("group".into(), BoundAttr::U32(0));
+        mq_mx.attrs.insert("tabled".into(), BoundAttr::Bool(false));
+        assert_plan_abi(
+            "linear.moe_select_quant",
+            &mq_mx,
+            &dev,
+            &[Some("::pie::linear::moe_matmul_select_mxfp4<::pie::bf16, ::pie::i32(4)>")],
+        );
+        let mut mq_mx_cvt = mq_mx.clone();
+        mq_mx_cvt
+            .tuning
+            .insert("mxfp4_cvt".into(), BoundAttr::Bool(true));
+        let p_mx_cvt = assert_plan_abi(
+            "linear.moe_select_quant",
+            &mq_mx_cvt,
+            &dev_sm100,
+            &[Some("::pie::linear::moe_matmul_select_mxfp4_cvt<::pie::bf16, 4>")],
+        );
+        assert!(matches!(&p_mx_cvt.passes[0], PassOp::Launch(lp) if lp.arch_accelerated));
+
+        let mut mq_nv = mq_mx.clone();
+        set_slot(&mut mq_nv, "bank", Dtype::Nvfp4, 8, 128 * 128);
+        mq_nv
+            .attrs
+            .insert("kind".into(), BoundAttr::Str("nvfp4".into()));
+        assert_plan_abi(
+            "linear.moe_select_quant",
+            &mq_nv,
+            &dev,
+            &[Some("::pie::linear::moe_matmul_select_nvfp4<::pie::bf16, ::pie::i32(4)>")],
+        );
+
+        let mut mq_mlxu4 = mq_mx.clone();
+        mq_mlxu4
+            .attrs
+            .insert("kind".into(), BoundAttr::Str("mlxu4".into()));
+        mq_mlxu4.attrs.insert("bits".into(), BoundAttr::U32(4));
+        mq_mlxu4.attrs.insert("group".into(), BoundAttr::U32(64));
+        assert_plan_abi(
+            "linear.moe_select_quant",
+            &mq_mlxu4,
+            &dev,
+            &[Some(
+                "::pie::linear::moe_matmul_select_mlxu4<::pie::bf16, ::pie::i32(4), ::pie::i32(64), ::pie::i32(4)>",
+            )],
+        );
+
+        let mut mq_bf16_mma = mq_mx.clone();
+        set_slot(&mut mq_bf16_mma, "bank", Dtype::Bf16, 8, 128 * 256);
+        mq_bf16_mma
+            .attrs
+            .insert("kind".into(), BoundAttr::Str("bf16_mma".into()));
+        assert_plan_abi(
+            "linear.moe_select_quant",
+            &mq_bf16_mma,
+            &dev,
+            &[
+                Some("::pie::linear::moe_route_order_scan"),
+                Some("::pie::linear::moe_select_bf16_mma<1>"),
+            ],
+        );
+
+        let mut mq_bf16_wg = mq_bf16_mma.clone();
+        mq_bf16_wg
+            .attrs
+            .insert("kind".into(), BoundAttr::Str("bf16_wgmma".into()));
+        let p_wg = assert_plan_abi(
+            "linear.moe_select_quant",
+            &mq_bf16_wg,
+            &dev_sm90,
+            &[
+                Some("::pie::linear::moe_route_order_scan"),
+                Some("::pie::linear::moe_select_bf16_wgmma<16, 2>"),
+            ],
+        );
+        assert!(matches!(&p_wg.passes[1], PassOp::Launch(lp) if lp.arch_accelerated));
     }
 }

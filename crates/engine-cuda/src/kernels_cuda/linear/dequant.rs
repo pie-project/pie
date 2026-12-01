@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/linear/dequant.cu`
+//! (owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.matmul_affine` / `linear.matmul_nvfp4`).
+//!
 //! Quantized planes widened to bf16 (`linear/dequant.cu`) and the dense
 //! products that read them: the affine planes, and NVFP4's.
 

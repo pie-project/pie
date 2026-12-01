@@ -2864,11 +2864,40 @@ impl<'c> Run<'c> {
         }
     }
 
+    /// Codes device pointer for a weight or bank value (`WeightRow::Planes` or
+    /// `WeightRow::Dense`/`Ordered`), or `0` when absent.
+    #[cfg(feature = "device")]
+    pub(crate) fn weight_codes_ptr(&self, id: ValueId) -> u64 {
+        let Some(Def::Weight(w) | Def::Bank(w)) = self.values.get(id.0 as usize).map(|v| &v.def)
+        else {
+            return 0;
+        };
+        match self.weights.0.get(*w as usize).copied().flatten() {
+            Some(WeightRow::Planes { codes, .. }) => codes.ptr,
+            Some(WeightRow::Dense(h) | WeightRow::Ordered(h)) => self.cut(id, h).ptr,
+            None => 0,
+        }
+    }
+
+    /// Codes tensor metadata `(dtype, rows, width)` for a split-plane weight or
+    /// bank value (`WeightRow::Planes`), or `None` when not split-plane.
+    #[cfg(feature = "device")]
+    pub(crate) fn weight_plane_meta(&self, id: ValueId) -> Option<(poem_ir::Dtype, u32, u32)> {
+        let (Def::Weight(w) | Def::Bank(w)) = self.values.get(id.0 as usize)?.def else {
+            return None;
+        };
+        match self.weights.0.get(w as usize).copied().flatten() {
+            Some(WeightRow::Planes { codes, .. }) => Some((codes.dtype, codes.rows, codes.width)),
+            _ => None,
+        }
+    }
+
     /// Auxiliary device pointer (`index`: 0 = scales, 1 = biases) for a
-    /// quantized weight value, or `0` when absent.
+    /// quantized weight or bank value, or `0` when absent.
     #[cfg(feature = "device")]
     pub(crate) fn weight_aux_ptr(&self, id: ValueId, index: u8) -> u64 {
-        let Some(Def::Weight(w)) = self.values.get(id.0 as usize).map(|v| &v.def) else {
+        let Some(Def::Weight(w) | Def::Bank(w)) = self.values.get(id.0 as usize).map(|v| &v.def)
+        else {
             return 0;
         };
         match self.weights.0.get(*w as usize).and_then(Option::as_ref) {
@@ -2877,6 +2906,12 @@ impl<'c> Run<'c> {
                 1 => biases.map_or(0, |b| b.ptr),
                 _ => 0,
             },
+            #[cfg(feature = "cuda")]
+            Some(WeightRow::Dense(_)) if index == 0 => self
+                .weights
+                .1
+                .get(&(*w as usize))
+                .map_or(0, |(_, atoms)| atoms.ptr),
             _ => 0,
         }
     }

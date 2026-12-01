@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/linear/w8a16_{sm80,sm90}.cu`
+//! (owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.matmul_fp8_w8a16` / `linear.matmul_affine`).
+//!
 //! Block-FP8 projections against bf16 activations (W8A16) where no FP8 tensor
 //! core is (`linear/w8a16.cuh`), the codes widened in registers on mma.sync:
 //! a decode's few rows GEMV-shaped, a wider fire's as a tiled GEMM; a

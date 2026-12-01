@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and skeleton GEMV helpers for `kernels/cuda/linear/gemv.cu`
+//! (grouped GEMV owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.matmul_grouped`).
+
 use crate::kernels_cuda::error::Error;
 
 use crate::kernels_cuda::jit::{ArgValue, Ctx, Fire, Kernel, Launch, aligned16, kernel, refuse};

@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/linear/moe/select_fp4_*.cu`
+//! (per-route MXFP4/NVFP4/MLXU4 owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.moe_select_quant`).
+
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{

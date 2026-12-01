@@ -1,3 +1,5 @@
+//! Host-only: cuBLASLt block-FP8 and MXFP8 GEMM wrapper.
+//!
 //! Block-FP8 projections (128x128-block e4m3 codes, their ue8m0 exponents
 //! laid in atoms) against the rows quantized to e4m3 in 1x128 blocks (W8A8)
 //! on cuBLASLt's block-scaled FP8 GEMM (`BLK128x128_32F` A scales,

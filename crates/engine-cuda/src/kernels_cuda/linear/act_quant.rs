@@ -1,3 +1,5 @@
+//! Host-only: SM100+ activation quantization and tcgen05 GEMM/MoE host launcher (`linear/act_quant.cu`).
+//!
 //! Activations quantized for a low-precision product (`linear/act_quant.cuh`):
 //! NVFP4 (e2m1 under an e4m3 scale a 16, under the weight's static global
 //! `1 / input_scale`) or e4m3 under a ue8m0 scale a `gran` (DeepSeek's

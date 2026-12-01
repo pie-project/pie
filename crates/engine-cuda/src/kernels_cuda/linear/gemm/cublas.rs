@@ -1,3 +1,5 @@
+//! Host-only: cuBLAS/cuBLASLt dense BF16 GEMM wrapper (invoked via `blas_gemm(...)` in `.poem`).
+
 #![allow(clippy::too_many_arguments)]
 #![allow(unsafe_code)]
 

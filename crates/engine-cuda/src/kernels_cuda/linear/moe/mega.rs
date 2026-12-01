@@ -1,3 +1,5 @@
+//! Host-only: SM100+ persistent mega-MoE tcgen05 host launcher (`linear/moe/mega_sm100.cu`).
+//!
 //! The mega-MoE on tcgen05 (`linear/moe/mega_sm100.cu`): a routed MLP's
 //! gate-up product, GLU, down product and route fold in one persistent
 //! launch, a CTA an SM. Two forms: DeepSeek-V4's W4A8 experts (MXFP4 banks

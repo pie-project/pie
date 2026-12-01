@@ -169,6 +169,8 @@ pub(crate) struct PrimitiveMeta {
     pub(crate) grid_bases: [u32; 2],
     pub(crate) unwindowed: bool,
     pub(crate) extra_key: u64,
+    pub(crate) extra_ptr: u64,
+    pub(crate) kv_slab: Option<(u64, u64, u64, i64)>,
     pub(crate) live_rows: u32,
 }
 
@@ -1375,7 +1377,7 @@ impl LoadedPacks {
                 spec_idx,
                 bucket_rows,
                 fan,
-                shape_hash: hash_primitive_call(run, call, meta.kv_cache),
+                shape_hash: hash_primitive_call(run, call, meta.kv_cache, meta.kv_slab),
                 extra_key: meta.extra_key,
             };
             let cached = self
@@ -1387,8 +1389,14 @@ impl LoadedPacks {
                 Some(p) => p,
                 None => {
                     let slots = self.slots.get(&call.symbol);
-                    let call_snap =
+                    let mut call_snap =
                         build_call_snapshot_from_run(run, call, slots, bucket_rows, fan);
+                    if let Some((_, _, _, stride)) = meta.kv_slab {
+                        call_snap.attrs.insert(
+                            "kv_slab_stride".into(),
+                            BoundAttr::I32(i32::try_from(stride).unwrap_or(0)),
+                        );
+                    }
                     let dev_snap = dev_snapshot(&self.device);
                     let computed = match poem::star::pattern::eval_configure_variants(
                         cfg,
@@ -2335,7 +2343,7 @@ impl LoadedPacks {
                 0
             };
             let mode_hash = if kv_info.is_some() {
-                hash_primitive_call(run, call, kv_slot_vid)
+                hash_primitive_call(run, call, kv_slot_vid, None)
                     ^ (u64::from(is_decode_opt.unwrap_or(false)) << 1)
                     ^ (u64::from(mask_bits_ptr != 0) << 2)
                     ^ (u64::from(max_lanes) << 8)
@@ -2665,7 +2673,11 @@ impl LoadedPacks {
                         if is_dense_kind && b_vid.is_some_and(|v| !run.is_dense_weight(v)) {
                             return Ok(false);
                         }
-                        let (scratch_ptr, scratch_bytes) = run.cover_scratch(cover_id);
+                        let (scratch_ptr, scratch_bytes) = if scratch_override_ptr != 0 {
+                            (scratch_override_ptr, plan.scratch_bytes)
+                        } else {
+                            run.cover_scratch(cover_id)
+                        };
                         let resolve_tensor =
                             |name: &str,
                              is_out: bool,
@@ -2697,8 +2709,12 @@ impl LoadedPacks {
                                 }
                                 Some(run.tensor(vid))
                             };
+                        let b_rows = match bg.kind {
+                            BlasGemmKind::StridedBatched { batch } => bg.n.saturating_mul(batch),
+                            _ => bg.n,
+                        };
                         let Some(b_t) =
-                            resolve_tensor(&bg.b, false, bg.n, bg.k, dtype::Dtype::Bf16)
+                            resolve_tensor(&bg.b, false, b_rows, bg.k, dtype::Dtype::Bf16)
                         else {
                             return Ok(false);
                         };
@@ -3904,6 +3920,7 @@ fn populate_tuning_snapshot(
             ("mxfp4_grouped", t.mxfp4_grouped),
             ("mxfp4_wmma", t.mxfp4_wmma),
             ("mxfp4_cvt", t.mxfp4_cvt),
+            ("mxfp4_select_lean", t.mxfp4_select_lean),
             ("prefill_tc5", t.prefill_tc5),
             ("prefill_wide_sliding", t.prefill_wide_sliding),
             ("decode_gqa", t.decode_gqa),
@@ -3956,6 +3973,10 @@ fn populate_tuning_snapshot(
             ("moe_tc5_from", t.moe_tc5_from),
             ("mxfp4_mma_from", t.mxfp4_mma_from),
             ("mxfp4_mma_until", t.mxfp4_mma_until),
+            ("mxfp4_mma_per_from", t.mxfp4_mma_per_from),
+            ("mxfp4_grouped_reuse", t.mxfp4_grouped_reuse),
+            ("nvfp4_mma_from", t.nvfp4_mma_from),
+            ("nvfp4_mma_until", t.nvfp4_mma_until),
             ("moe_mega_until", t.moe_mega_until),
             ("moe_mega_bf16_from", t.moe_mega_bf16_from),
             ("qkv_rows_from", t.qkv_rows_from),
@@ -4064,6 +4085,11 @@ fn build_call_snapshot_from_run(
                 (t.rows, t.width)
             };
             snap.dtypes.insert(name.clone(), t.dtype);
+            snap.rows.insert(name.clone(), rows);
+            snap.cols.insert(name.clone(), cols);
+            snap.strides.insert(name, cols);
+        } else if let Some((dt, rows, cols)) = run.weight_plane_meta(*vid) {
+            snap.dtypes.insert(name.clone(), dt);
             snap.rows.insert(name.clone(), rows);
             snap.cols.insert(name.clone(), cols);
             snap.strides.insert(name, cols);
@@ -4649,7 +4675,12 @@ impl core::hash::Hasher for FnvHasher {
 }
 
 #[cfg(feature = "device")]
-fn hash_primitive_call(run: &Run<'_>, call: &BoundCall, kv_cache: Option<ValueId>) -> u64 {
+fn hash_primitive_call(
+    run: &Run<'_>,
+    call: &BoundCall,
+    kv_cache: Option<ValueId>,
+    kv_slab: Option<(u64, u64, u64, i64)>,
+) -> u64 {
     use core::hash::{Hash, Hasher};
     let mut h = FnvHasher(0xcbf2_9ce4_8422_2325);
     call.alt.hash(&mut h);
@@ -4667,6 +4698,10 @@ fn hash_primitive_call(run: &Run<'_>, call: &BoundCall, kv_cache: Option<ValueId
                         (t.rows, t.width)
                     };
                     t.dtype.hash(&mut h);
+                    rows.hash(&mut h);
+                    cols.hash(&mut h);
+                } else if let Some((dt, rows, cols)) = run.weight_plane_meta(*vid) {
+                    dt.hash(&mut h);
                     rows.hash(&mut h);
                     cols.hash(&mut h);
                 } else if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
@@ -4744,6 +4779,10 @@ fn hash_primitive_call(run: &Run<'_>, call: &BoundCall, kv_cache: Option<ValueId
         pool.keys.dtype.hash(&mut h);
         pool.keys.width.hash(&mut h);
         pool.values.dtype.hash(&mut h);
+    }
+    if let Some((_, _, _, stride)) = kv_slab {
+        1u8.hash(&mut h);
+        stride.hash(&mut h);
     }
     h.finish()
 }
@@ -4898,6 +4937,13 @@ fn eval_launch_arg(
                 pack.push_u64(0);
                 return Ok(PatchParam::Fixed8(0u64.to_le_bytes()));
             };
+            if !run.resolvable(vid) {
+                let ptr = run.weight_codes_ptr(vid);
+                if ptr != 0 {
+                    pack.push_u64(ptr);
+                    return Ok(PatchParam::Fixed8(ptr.to_le_bytes()));
+                }
+            }
             if *offset_by_window && !lane_shaped && stage_ptr == 0 {
                 let t = run.fire_wide(vid);
                 let bpe = poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(2);
@@ -4936,6 +4982,9 @@ fn eval_launch_arg(
                         9 => pool.bf16_values.ptr,
                         10 => pool.env_min.ptr,
                         11 => pool.env_max.ptr,
+                        12 => meta.kv_slab.map_or(0, |s| s.0),
+                        13 => meta.kv_slab.map_or(0, |s| s.1),
+                        14 => meta.kv_slab.map_or(0, |s| s.2),
                         _ => 0,
                     }
                 } else if let Some(pool) =
@@ -5151,6 +5200,15 @@ fn eval_launch_arg(
         LaunchArg::ScratchPtr => {
             pack.push_u64(scratch_ptr);
             Ok(PatchParam::Fixed8(scratch_ptr.to_le_bytes()))
+        }
+        LaunchArg::ScratchPtrOffset(off) => {
+            let ptr = scratch_ptr.wrapping_add(*off);
+            pack.push_u64(ptr);
+            Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
+        }
+        LaunchArg::ExtraPtr => {
+            pack.push_u64(meta.extra_ptr);
+            Ok(PatchParam::Fixed8(meta.extra_ptr.to_le_bytes()))
         }
         LaunchArg::ZeroedScratchPtr => {
             pack.push_u64(zeroed_ptr);

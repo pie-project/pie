@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for FP8 MoE/grouped selects
+//! (grouped BF16/FP8 owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.matmul_grouped`).
+
 #![allow(unsafe_code)]
 #[cfg(feature = "cuda")]
 use super::*;

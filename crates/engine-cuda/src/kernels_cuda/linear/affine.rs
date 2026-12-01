@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/linear/affine.cu`
+//! (owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.matmul_affine`).
+//!
 //! Affine-quantized projections (`linear/affine.cu`): codes, per-group scales
 //! and offsets, read at bf16. `tiled` is the repacked 4-bit tile and its
 //! matvec; the decode-then-gemm forms are `dequant`'s.

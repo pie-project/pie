@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/linear/gemv_fp8.cu`
+//! (owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.matmul_fp8_gemv`).
+//!
 //! The block-fp8 matvec over bf16 rows (`linear/gemv_fp8.cu`).
 
 use dtype::Dtype;

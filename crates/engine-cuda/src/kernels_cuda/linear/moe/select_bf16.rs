@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and roofline helpers for `kernels/cuda/linear/moe/select_{sm80,sm90}.cu`
+//! (BF16 MMA/WGMMA selects owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.moe_select_quant`).
+
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, kernel, nonzero, stated};

@@ -246,6 +246,10 @@ pub enum LaunchArg {
     },
     /// Ephemeral Arena scratch pointer for this cover (`SCRATCH`).
     ScratchPtr,
+    /// Ephemeral Arena scratch pointer plus a constant byte offset (`SCRATCH_AT(offset)`).
+    ScratchPtrOffset(u64),
+    /// Extra side-channel device pointer from `PrimitiveMeta::extra_ptr` (`EXTRA_PTR`).
+    ExtraPtr,
     /// Persistent zeroed slab pointer for this cover (`ZEROED_SCRATCH`).
     ZeroedScratchPtr,
     /// Null device pointer (`0u64`).

@@ -1,3 +1,5 @@
+//! Host-only: SM100+ tcgen05 TMA tensor-map encoder and persistent GEMM host launcher.
+//!
 //! Native datacenter-Blackwell GEMMs: one persistent tcgen05 kernel
 //! (`linear/tc5.cuh`) specialized per kind and tile at JIT time, fed by
 //! TMA tensor maps encoded here. `y[m][n] = alpha * sum_k act[m][k] * w[n][k]`

@@ -794,6 +794,7 @@ fn unpack_launch_args<'v>(args: NoneOr<UnpackList<Star<'v>>>) -> anyhow::Result<
                         "__SEQ_KV_META__" => Ok(LaunchArg::SeqKvMeta),
                         "__STEP_PLAN__" => Ok(LaunchArg::StepPlan),
                         "__SCRATCH__" => Ok(LaunchArg::ScratchPtr),
+                        "__EXTRA_PTR__" => Ok(LaunchArg::ExtraPtr),
                         "__ZEROED_SCRATCH__" => Ok(LaunchArg::ZeroedScratchPtr),
                         "__LIVE_ROWS__" => Ok(LaunchArg::LiveRows),
                         "__BUCKET_ROWS__" => Ok(LaunchArg::BucketRows),
@@ -1061,6 +1062,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
     const SEQ_KV_META: &str = "__SEQ_KV_META__";
     const STEP_PLAN: &str = "__STEP_PLAN__";
     const SCRATCH: &str = "__SCRATCH__";
+    const EXTRA_PTR: &str = "__EXTRA_PTR__";
     const ZEROED_SCRATCH: &str = "__ZEROED_SCRATCH__";
     const LIVE_ROWS: &str = "__LIVE_ROWS__";
     const BUCKET_ROWS_ARG: &str = "__BUCKET_ROWS__";
@@ -1196,6 +1198,14 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         }))
     }
     #[allow(non_snake_case)]
+    fn SCRATCH_AT<'v>(
+        #[starlark(require = pos)] offset: Star<'v>,
+    ) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::ScratchPtrOffset(unpack_u64(
+            offset,
+        )?)))
+    }
+    #[allow(non_snake_case)]
     fn STRIDE(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
         Ok(LaunchArgValue(LaunchArg::Stride {
             slot: slot.to_owned(),
@@ -1269,8 +1279,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
     fn f32_val(#[starlark(require = pos)] v: UnpackFloat) -> anyhow::Result<LaunchArgValue> {
         Ok(LaunchArgValue(LaunchArg::ConstF32(v.0 as f32)))
     }
-    fn u64_val(#[starlark(require = pos)] v: i32) -> anyhow::Result<LaunchArgValue> {
-        Ok(LaunchArgValue(LaunchArg::ConstU64(u64::try_from(v)?)))
+    fn u64_val<'v>(#[starlark(require = pos)] v: Star<'v>) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::ConstU64(unpack_u64(v)?)))
     }
 
     // ---- Concrete v6 Tier-1 launch / plan / blas_gemm / variant / kernel constructors ----

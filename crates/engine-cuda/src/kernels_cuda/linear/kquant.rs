@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/linear/kquant.cu`
+//! (owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.matmul_kquant`).
+
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 

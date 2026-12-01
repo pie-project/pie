@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/linear/lora.cu`
+//! (owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.lora_correct`).
+
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 

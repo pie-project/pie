@@ -228,20 +228,16 @@ impl Run<'_> {
                 let mut y_t = self.tensor(*y);
                 if self.dense_weight(*w) {
                     let weight = self.tensor(*w);
-                    let is_hc = y_t.dtype == Dtype::F32
-                        && weight.dtype == Dtype::F32
-                        && (1..=crate::kernels_cuda::elemwise::hc::MAX_HC_MULT).any(|m| {
-                            weight.rows == 2 * m + m * m
-                                || weight.rows == 2 * m
-                                || weight.rows == m
-                        });
-                    if !is_hc
-                        && y_t.rows > 0
+                    let aligned16 = act_t.ptr.is_multiple_of(16) && weight.ptr.is_multiple_of(16);
+                    if y_t.rows > 0
                         && self.try_linear_primitive(
                             "linear.matmul",
                             vec![Some(*act), Some(*w)],
                             vec![Some(*y)],
-                            vec![poem_ir::BoundAttr::Bool(false)],
+                            vec![
+                                poem_ir::BoundAttr::Bool(false),
+                                poem_ir::BoundAttr::Bool(aligned16),
+                            ],
                             crate::plugins::PrimitiveMeta::default(),
                         )?
                     {
@@ -281,7 +277,10 @@ impl Run<'_> {
                         "linear.matmul",
                         vec![Some(*act), Some(*w)],
                         vec![Some(*y)],
-                        vec![poem_ir::BoundAttr::Bool(false)],
+                        vec![
+                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(false),
+                        ],
                         crate::plugins::PrimitiveMeta::default(),
                     )?
                 {
@@ -318,7 +317,10 @@ impl Run<'_> {
                         "linear.matmul",
                         vec![Some(*act), Some(*w)],
                         vec![Some(*y)],
-                        vec![poem_ir::BoundAttr::Bool(false)],
+                        vec![
+                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(false),
+                        ],
                         crate::plugins::PrimitiveMeta::default(),
                     )?
                 {
@@ -326,15 +328,23 @@ impl Run<'_> {
                 }
                 match self.maybe_tiled_planes(*w) {
                     Some((codes, scales, biases)) => {
-                        let act = self.tensor(*act);
-                        let entry = if act.rows >= self.ctx().tuning().qmm_gemm_from() {
+                        let act_t = self.tensor(*act);
+                        let y_t = self.tensor(*y);
+                        if y_t.rows > 0
+                            && self.try_tiled_affine_primitive(
+                                *act, *w, *y, act_t, codes, scales, biases, false,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                        let entry = if act_t.rows >= self.ctx().tuning().qmm_gemm_from() {
                             linear::affine::tiled::matmul
                         } else {
                             linear::affine::tiled::matmul_gemv
                         };
                         entry(
                             self.ctx(),
-                            act,
+                            act_t,
                             codes,
                             scales,
                             biases,
@@ -360,7 +370,10 @@ impl Run<'_> {
                         "linear.matmul",
                         vec![Some(*act), Some(*w)],
                         vec![Some(*y)],
-                        vec![poem_ir::BoundAttr::Bool(true)],
+                        vec![
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(false),
+                        ],
                         crate::plugins::PrimitiveMeta::default(),
                     )?
                 {
@@ -368,15 +381,23 @@ impl Run<'_> {
                 }
                 match self.maybe_tiled_planes(*w) {
                     Some((codes, scales, biases)) => {
-                        let act = self.tensor(*act);
-                        let entry = if act.rows >= self.ctx().tuning().qmm_gemm_from() {
+                        let act_t = self.tensor(*act);
+                        let y_t = self.tensor(*y);
+                        if y_t.rows > 0
+                            && self.try_tiled_affine_primitive(
+                                *act, *w, *y, act_t, codes, scales, biases, true,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                        let entry = if act_t.rows >= self.ctx().tuning().qmm_gemm_from() {
                             linear::affine::tiled::lm_head
                         } else {
                             linear::affine::tiled::lm_head_gemv
                         };
                         entry(
                             self.ctx(),
-                            act,
+                            act_t,
                             codes,
                             scales,
                             biases,
@@ -801,8 +822,24 @@ impl Run<'_> {
                 // rows run on it; a prefill's on its bf16 again, via a scratch for cuBLAS.
                 #[cfg(feature = "cuda")]
                 if let Some((codes, atoms)) = self.fp8_grouped_plane(*w) {
+                    let (x_id, y_id) = (*x, *y);
                     let (x, mut out) = (self.tensor(*x), self.tensor(*y));
                     if out.rows <= linear::moe::GROUPED_FP8_ROWS {
+                        if out.rows > 0
+                            && self.try_linear_primitive(
+                                "linear.matmul_grouped",
+                                vec![Some(x_id), Some(*w)],
+                                vec![Some(y_id)],
+                                vec![
+                                    poem_ir::BoundAttr::U32(*groups),
+                                    poem_ir::BoundAttr::Bool(false),
+                                    poem_ir::BoundAttr::Bool(true),
+                                ],
+                                crate::plugins::PrimitiveMeta::default(),
+                            )?
+                        {
+                            return Ok(());
+                        }
                         return linear::moe::matmul_grouped_fp8(
                             self.ctx(),
                             x,
@@ -844,6 +881,21 @@ impl Run<'_> {
                             },
                             &mut yr,
                         );
+                    }
+                    if out.rows > 0
+                        && self.try_linear_primitive(
+                            "linear.matmul_grouped",
+                            vec![Some(x_id), Some(*w)],
+                            vec![Some(y_id)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*groups),
+                                poem_ir::BoundAttr::Bool(false),
+                                poem_ir::BoundAttr::Bool(true),
+                            ],
+                            crate::plugins::PrimitiveMeta::default(),
+                        )?
+                    {
+                        return Ok(());
                     }
                     let bytes = codes.rows as usize * codes.width as usize * 2;
                     let plane = self.ctx().scratch_stream(OP, FP8_PLANE_BF16, bytes)? as u64;
@@ -914,15 +966,22 @@ impl Run<'_> {
                         && y.dtype == Dtype::Bf16
                         && y.rows > 0
                         && self.tensor(*w).dtype == Dtype::Bf16
-                        && self.try_linear_primitive(
+                    {
+                        let aligned16 = x.ptr.is_multiple_of(16)
+                            && self.tensor(*w).ptr.is_multiple_of(16);
+                        if self.try_linear_primitive(
                             "linear.matmul_grouped",
                             vec![Some(x_id), Some(*w)],
                             vec![Some(y_id)],
-                            vec![poem_ir::BoundAttr::U32(groups_nz)],
+                            vec![
+                                poem_ir::BoundAttr::U32(groups_nz),
+                                poem_ir::BoundAttr::Bool(aligned16),
+                                poem_ir::BoundAttr::Bool(false),
+                            ],
                             crate::plugins::PrimitiveMeta::default(),
-                        )?
-                    {
-                        return Ok(());
+                        )? {
+                            return Ok(());
+                        }
                     }
                     let (bank, _) = bank_of(self)?;
                     if bank.dtype == Dtype::Bf16 && x.dtype == Dtype::Bf16 && y.dtype == Dtype::Bf16
@@ -1000,22 +1059,49 @@ impl Run<'_> {
                             routes_t.rows,
                             route_count,
                         )
-                        && matches!(
-                            linear::moe::cheapest(self.ctx(), x_t, bank_t, routes_t, &y_t, experts),
-                            Ok(linear::moe::Leg::Gemv)
-                        )
-                        && self.try_linear_primitive(
-                            "linear.moe_select",
-                            vec![Some(*x), Some(*bank), Some(*routes)],
-                            vec![Some(*y)],
-                            vec![],
-                            crate::plugins::PrimitiveMeta {
-                                expert_bank: Some(*bank),
-                                ..Default::default()
-                            },
-                        )?
                     {
-                        return Ok(());
+                        match linear::moe::cheapest(self.ctx(), x_t, bank_t, routes_t, &y_t, experts)
+                        {
+                            Ok(linear::moe::Leg::Gemv)
+                                if self.try_linear_primitive(
+                                    "linear.moe_select",
+                                    vec![Some(*x), Some(*bank), Some(*routes)],
+                                    vec![Some(*y)],
+                                    vec![],
+                                    crate::plugins::PrimitiveMeta {
+                                        expert_bank: Some(*bank),
+                                        ..Default::default()
+                                    },
+                                )? =>
+                            {
+                                return Ok(());
+                            }
+                            Ok(linear::moe::Leg::Mma) => {
+                                let kind = if linear::moe::wgmma_takes(y_t.width, experts) {
+                                    "bf16_wgmma"
+                                } else {
+                                    "bf16_mma"
+                                };
+                                if self.try_linear_primitive(
+                                    "linear.moe_select_quant",
+                                    vec![Some(*x), Some(*bank), Some(*routes), None],
+                                    vec![Some(*y)],
+                                    vec![
+                                        poem_ir::BoundAttr::Str(kind.to_owned()),
+                                        poem_ir::BoundAttr::U32(0),
+                                        poem_ir::BoundAttr::U32(0),
+                                        poem_ir::BoundAttr::Bool(experts.streams()),
+                                    ],
+                                    crate::plugins::PrimitiveMeta {
+                                        expert_bank: Some(*bank),
+                                        ..Default::default()
+                                    },
+                                )? {
+                                    return Ok(());
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 linear::moe::matmul_select(
@@ -1044,14 +1130,27 @@ impl Run<'_> {
                 if let table = self.bank_table(*bank)
                     && table.tabled()
                 {
+                    let routes_t = self.tensor(*routes);
                     if table.streams() {
                         linear::moe::note_routes(
                             self.ctx(),
                             "linear.moe_select",
-                            self.tensor(*routes),
+                            routes_t,
                             codes.rows,
                             table.hits,
                         )?;
+                    }
+                    if self.try_mxfp4_select_primitive(
+                        *x,
+                        *bank,
+                        *routes,
+                        Some(*bias),
+                        *y,
+                        codes,
+                        scales,
+                        table,
+                    )? {
+                        return Ok(());
                     }
                     return linear::moe::matmul_select_bias(
                         self.ctx(),
@@ -1059,7 +1158,7 @@ impl Run<'_> {
                         codes,
                         scales,
                         self.tensor(*bias),
-                        self.tensor(*routes),
+                        routes_t,
                         &mut self.tensor(*y),
                         GroupSeat::RESIDENT,
                         table,
@@ -1096,6 +1195,21 @@ impl Run<'_> {
                     "the biased select is the mxfp4 gate/up leg's; an affine bank's \
                      zero points ride the quant twin"
                 );
+                #[cfg(feature = "cuda")]
+                if !crate::device::alloc::is_host_pointer(codes.ptr)
+                    && self.try_mxfp4_select_primitive(
+                        *x,
+                        *bank,
+                        *routes,
+                        Some(*bias),
+                        *y,
+                        codes,
+                        scales,
+                        linear::moe::ExpertTable::RESIDENT,
+                    )?
+                {
+                    return Ok(());
+                }
                 linear::moe::matmul_select_bias(
                     self.ctx(),
                     self.tensor(*x),
@@ -1117,10 +1231,7 @@ impl Run<'_> {
                 quantized: true,
                 quant: None,
                 ..
-            } => {
-                let x = self.tensor(*x);
-                self.select_quant(x, *bank, *routes, *y)
-            }
+            } => self.select_quant(*x, *bank, *routes, *y),
             Linear::MoeSelect {
                 x,
                 bank,
@@ -1174,28 +1285,59 @@ impl Run<'_> {
                 routes,
                 y: _,
                 y_out,
-            } => linear::lora::correct(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*bank_a),
-                self.tensor(*bank_b),
-                self.tensor(*routes),
-                &mut self.tensor(*y_out),
-                self.segments(),
-            ),
+            } => {
+                let segments = self.segments();
+                if let Some(seg) = segments
+                    && seg.count == 0
+                {
+                    return Ok(());
+                }
+                let (seg_count, seg_cap, seg_max_rows, extra_ptr) = match segments {
+                    Some(seg) => (seg.count, seg.cap, seg.max_rows, seg.list.ptr),
+                    None => (0, 0, 0, 0),
+                };
+                if self.tensor(*x).rows > 0
+                    && self.try_linear_primitive(
+                        "linear.lora_correct",
+                        vec![Some(*x), Some(*bank_a), Some(*bank_b), Some(*routes)],
+                        vec![Some(*y_out)],
+                        vec![
+                            poem_ir::BoundAttr::U32(seg_count),
+                            poem_ir::BoundAttr::U32(seg_cap),
+                            poem_ir::BoundAttr::U32(seg_max_rows),
+                        ],
+                        crate::plugins::PrimitiveMeta {
+                            extra_ptr,
+                            ..Default::default()
+                        },
+                    )?
+                {
+                    return Ok(());
+                }
+                linear::lora::correct(
+                    self.ctx(),
+                    self.tensor(*x),
+                    self.tensor(*bank_a),
+                    self.tensor(*bank_b),
+                    self.tensor(*routes),
+                    &mut self.tensor(*y_out),
+                    segments,
+                )
+            }
         }
     }
 
     /// A quantized bank's select of `x`.
     fn select_quant(
         &mut self,
-        x: Tensor,
+        x_id: ValueId,
         bank: ValueId,
-        routes: ValueId,
+        routes_id: ValueId,
         y: ValueId,
     ) -> Result<(), crate::kernels_cuda::Error> {
+        let x = self.tensor(x_id);
         let (codes, scales, biases) = self.planes(bank);
-        let routes = self.tensor(routes);
+        let routes = self.tensor(routes_id);
         // A wide fire on an MXFP4 bank's bf16 copy (`kernel.moe.mxfp4_bf16_from`).
         #[cfg(feature = "cuda")]
         if biases.is_none()
@@ -1234,6 +1376,19 @@ impl Run<'_> {
             }
             if codes.dtype == Dtype::Nvfp4 {
                 let tensor_scales = tensor_scales("linear.moe_select", biases)?;
+                #[cfg(feature = "cuda")]
+                if self.try_nvfp4_select_primitive(
+                    x_id,
+                    bank,
+                    routes_id,
+                    y,
+                    codes,
+                    scales,
+                    tensor_scales,
+                    table,
+                )? {
+                    return Ok(());
+                }
                 return linear::moe::select_nvfp4(
                     self.ctx(),
                     x,
@@ -1245,6 +1400,23 @@ impl Run<'_> {
                     GroupSeat::RESIDENT,
                     table,
                 );
+            }
+            #[cfg(feature = "cuda")]
+            match biases {
+                None => {
+                    if self.try_mxfp4_select_primitive(
+                        x_id, bank, routes_id, None, y, codes, scales, table,
+                    )? {
+                        return Ok(());
+                    }
+                }
+                Some(b) => {
+                    if self.try_mlxu4_select_primitive(
+                        x_id, bank, routes_id, y, codes, scales, b, table,
+                    )? {
+                        return Ok(());
+                    }
+                }
             }
             return linear::moe::matmul_select_quant(
                 self.ctx(),
@@ -1260,6 +1432,21 @@ impl Run<'_> {
         }
         if codes.dtype == Dtype::Nvfp4 {
             let tensor_scales = tensor_scales("linear.moe_select", biases)?;
+            #[cfg(feature = "cuda")]
+            if !crate::device::alloc::is_host_pointer(codes.ptr)
+                && self.try_nvfp4_select_primitive(
+                    x_id,
+                    bank,
+                    routes_id,
+                    y,
+                    codes,
+                    scales,
+                    tensor_scales,
+                    linear::moe::ExpertTable::RESIDENT,
+                )?
+            {
+                return Ok(());
+            }
             let (codes, scales, tensor_scales, routes) =
                 match self.staged_experts(codes, scales, Some(tensor_scales), routes)? {
                     Some((codes, scales, Some(tensor_scales), routes)) => {
@@ -1278,6 +1465,39 @@ impl Run<'_> {
                 GroupSeat::RESIDENT,
                 linear::moe::ExpertTable::RESIDENT,
             );
+        }
+        #[cfg(feature = "cuda")]
+        if !crate::device::alloc::is_host_pointer(codes.ptr) {
+            match biases {
+                None => {
+                    if self.try_mxfp4_select_primitive(
+                        x_id,
+                        bank,
+                        routes_id,
+                        None,
+                        y,
+                        codes,
+                        scales,
+                        linear::moe::ExpertTable::RESIDENT,
+                    )? {
+                        return Ok(());
+                    }
+                }
+                Some(b) => {
+                    if self.try_mlxu4_select_primitive(
+                        x_id,
+                        bank,
+                        routes_id,
+                        y,
+                        codes,
+                        scales,
+                        b,
+                        linear::moe::ExpertTable::RESIDENT,
+                    )? {
+                        return Ok(());
+                    }
+                }
+            }
         }
         let (codes, scales, biases, routes) = self
             .staged_experts(codes, scales, biases, routes)?
@@ -1659,6 +1879,7 @@ impl Run<'_> {
         let (codes, scales, _) = self.planes(bank);
         match codes.dtype {
             Dtype::Nvfp4 | Dtype::Mxfp4 | Dtype::U8 => {
+                let x_id = x;
                 let x = self.tensor(x);
                 // A wide fire on the bank's bf16 copy (`kernel.moe.mxfp4_bf16_from`), W4A16 as below.
                 if let Some(copy) = self.mxfp4_bf16_bank(bank)
@@ -1696,7 +1917,7 @@ impl Run<'_> {
                         );
                     }
                 }
-                self.select_quant(x, bank, routes, y)
+                self.select_quant(x_id, bank, routes, y)
             }
             // A block-FP8 release's experts, their factors laid as ue8m0
             // exponents a weight row a 128 at load (`lay_tile_banks`), or an
@@ -1788,8 +2009,10 @@ impl Run<'_> {
         if atoms.dtype != Dtype::U8 {
             return Err(unlaid(op));
         }
+        let act_id = act;
         let act = self.tensor(act);
         let mut out = self.tensor(y);
+        let aligned16 = codes.ptr.is_multiple_of(16) && act.ptr.is_multiple_of(16);
         // A batch's rows of an MXFP8 plane quantized 1x32 as the checkpoint
         // declares them, on cuBLASLt's MXFP8 GEMM where it has one (sm_120).
         if act.rows > linear::w8a16::MMA_UNTIL
@@ -1833,6 +2056,20 @@ impl Run<'_> {
         // A decode's few rows over 128- or 32-wide blocks as the GEMV over bf16
         // rows (`kernel.gemm.fp8_gemv_until`), as the tcgen05 path takes them.
         if matches!(block, 32 | 128)
+            && self.try_linear_primitive(
+                "linear.matmul_fp8_gemv",
+                vec![Some(act_id), Some(w), Some(block_scales)],
+                vec![Some(y)],
+                vec![
+                    poem_ir::BoundAttr::U32(block),
+                    poem_ir::BoundAttr::Bool(aligned16),
+                ],
+                crate::plugins::PrimitiveMeta::default(),
+            )?
+        {
+            return Ok(());
+        }
+        if matches!(block, 32 | 128)
             && gemv_fp8::fp8_block_gemv(self.ctx(), act, codes.ptr, atoms.ptr, block, &mut out)?
         {
             return Ok(());
@@ -1861,6 +2098,21 @@ impl Run<'_> {
             && linear::gemm::cublas_lt_fp8::rows_share_blocks(op, atoms.ptr, out.width, k)?
         {
             return linear::moe::matmul_fp8_w8a8(self.ctx(), act, codes.ptr, atoms.ptr, &mut out);
+        }
+        if matches!(block, 32 | 128)
+            && act.rows > 0
+            && self.try_linear_primitive(
+                "linear.matmul_fp8_w8a16",
+                vec![Some(act_id), Some(w), Some(block_scales)],
+                vec![Some(y)],
+                vec![
+                    poem_ir::BoundAttr::U32(block),
+                    poem_ir::BoundAttr::Bool(aligned16),
+                ],
+                crate::plugins::PrimitiveMeta::default(),
+            )?
+        {
+            return Ok(());
         }
         if linear::w8a16::matmul(self.ctx(), op, act, codes.ptr, atoms.ptr, block, &mut out)? {
             return Ok(());
@@ -1939,6 +2191,19 @@ impl Run<'_> {
             }
             // Else a GEMV over the activations as they are, where the profile says
             // (`kernel.gemm.fp8_gemv_until`): ahead of the tcgen05 GEMM even on held codes.
+            let aligned16 = codes.ptr.is_multiple_of(16) && act.ptr.is_multiple_of(16);
+            if self.try_linear_primitive(
+                "linear.matmul_fp8_gemv",
+                vec![Some(act_id), Some(w), Some(block_scales)],
+                vec![Some(y)],
+                vec![
+                    poem_ir::BoundAttr::U32(128),
+                    poem_ir::BoundAttr::Bool(aligned16),
+                ],
+                crate::plugins::PrimitiveMeta::default(),
+            )? {
+                return Ok(());
+            }
             if gemv_fp8::fp8_block_gemv(self.ctx(), act, codes.ptr, atoms.ptr, 128, &mut out)? {
                 return Ok(());
             }
@@ -1983,28 +2248,38 @@ impl Run<'_> {
         }
         match self.maybe_planes(*w) {
             Some((codes, scales, biases)) if codes.dtype == Dtype::Nvfp4 => {
+                let ts = tensor_scales("linear.matmul", biases)?;
+                if self.try_nvfp4_primitive(*act, *w, *y, codes, scales, ts, false)? {
+                    return Ok(());
+                }
                 linear::dequant::nvfp4_matmul(
                     self.ctx(),
                     "linear.matmul",
                     self.tensor(*act),
                     codes,
                     scales,
-                    tensor_scales("linear.matmul", biases)?,
+                    ts,
                     &mut self.tensor(*y),
                     GroupSeat::RESIDENT,
                 )
             }
             Some((codes, scales, biases)) => {
-                let act = self.tensor(*act);
-                let held = self.decoded_tile_holds(self.tensor(*y).width, act.width);
-                let entry = if act.rows >= self.ctx().tuning().qmm_gemm_from() && held {
+                let act_t = self.tensor(*act);
+                let held = self.decoded_tile_holds(self.tensor(*y).width, act_t.width);
+                let use_dense = act_t.rows >= self.ctx().tuning().qmm_gemm_from() && held;
+                if self.try_row_major_affine_primitive(
+                    *act, *w, *y, act_t, codes, scales, biases, use_dense, false,
+                )? {
+                    return Ok(());
+                }
+                let entry = if use_dense {
                     linear::dequant::matmul_via_dense
                 } else {
                     linear::affine::matmul
                 };
                 entry(
                     self.ctx(),
-                    act,
+                    act_t,
                     codes,
                     scales,
                     OffsetKind::Post,
@@ -2015,12 +2290,25 @@ impl Run<'_> {
                 )
             }
             None => match self.maybe_stored(*w) {
-                Some(block) => linear::kquant::matmul(
-                    self.ctx(),
-                    self.tensor(*act),
-                    block,
-                    &mut self.tensor(*y),
-                ),
+                Some(block) => {
+                    if self.tensor(*y).rows > 0
+                        && self.try_linear_primitive(
+                            "linear.matmul_kquant",
+                            vec![Some(*act), Some(*w)],
+                            vec![Some(*y)],
+                            vec![],
+                            crate::plugins::PrimitiveMeta::default(),
+                        )?
+                    {
+                        return Ok(());
+                    }
+                    linear::kquant::matmul(
+                        self.ctx(),
+                        self.tensor(*act),
+                        block,
+                        &mut self.tensor(*y),
+                    )
+                }
                 None => linear::gemm::matmul(
                     self.ctx(),
                     self.tensor(*act),
@@ -2042,28 +2330,38 @@ impl Run<'_> {
         }
         match self.maybe_planes(*w) {
             Some((codes, scales, biases)) if codes.dtype == Dtype::Nvfp4 => {
+                let ts = tensor_scales("linear.matmul", biases)?;
+                if self.try_nvfp4_primitive(*act, *w, *y, codes, scales, ts, true)? {
+                    return Ok(());
+                }
                 linear::dequant::nvfp4_matmul(
                     self.ctx(),
                     "linear.matmul",
                     self.tensor(*act),
                     codes,
                     scales,
-                    tensor_scales("linear.matmul", biases)?,
+                    ts,
                     &mut self.tensor(*y),
                     GroupSeat::RESIDENT,
                 )
             }
             Some((codes, scales, biases)) => {
-                let act = self.tensor(*act);
-                let held = self.decoded_tile_holds(self.tensor(*y).width, act.width);
-                let entry = if act.rows >= self.ctx().tuning().qmm_gemm_from() && held {
+                let act_t = self.tensor(*act);
+                let held = self.decoded_tile_holds(self.tensor(*y).width, act_t.width);
+                let use_dense = act_t.rows >= self.ctx().tuning().qmm_gemm_from() && held;
+                if self.try_row_major_affine_primitive(
+                    *act, *w, *y, act_t, codes, scales, biases, use_dense, true,
+                )? {
+                    return Ok(());
+                }
+                let entry = if use_dense {
                     linear::dequant::lm_head_via_dense
                 } else {
                     linear::affine::lm_head
                 };
                 entry(
                     self.ctx(),
-                    act,
+                    act_t,
                     codes,
                     scales,
                     OffsetKind::Post,
@@ -2074,12 +2372,25 @@ impl Run<'_> {
                 )
             }
             None => match self.maybe_stored(*w) {
-                Some(block) => linear::kquant::lm_head(
-                    self.ctx(),
-                    self.tensor(*act),
-                    block,
-                    &mut self.tensor(*y),
-                ),
+                Some(block) => {
+                    if self.tensor(*y).rows > 0
+                        && self.try_linear_primitive(
+                            "linear.matmul_kquant",
+                            vec![Some(*act), Some(*w)],
+                            vec![Some(*y)],
+                            vec![],
+                            crate::plugins::PrimitiveMeta::default(),
+                        )?
+                    {
+                        return Ok(());
+                    }
+                    linear::kquant::lm_head(
+                        self.ctx(),
+                        self.tensor(*act),
+                        block,
+                        &mut self.tensor(*y),
+                    )
+                }
                 None => linear::gemm::lm_head(
                     self.ctx(),
                     self.tensor(*act),
@@ -2088,6 +2399,377 @@ impl Run<'_> {
                 ),
             },
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_tiled_affine_primitive(
+        &mut self,
+        act: ValueId,
+        w: ValueId,
+        y: ValueId,
+        act_t: Tensor,
+        codes: Tensor,
+        scales: Tensor,
+        biases: Tensor,
+        logits: bool,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let k = act_t.width;
+        if scales.width == 0
+            || !scales.width.is_multiple_of(2)
+            || biases.width != scales.width
+            || scales.rows != codes.rows
+            || biases.rows != codes.rows
+        {
+            return Ok(false);
+        }
+        let groups = scales.width / 2;
+        if groups == 0 || !k.is_multiple_of(groups) {
+            return Ok(false);
+        }
+        let group = k / groups;
+        self.try_linear_primitive(
+            "linear.matmul_affine",
+            vec![Some(act), Some(w)],
+            vec![Some(y)],
+            vec![
+                poem_ir::BoundAttr::Bool(true),
+                poem_ir::BoundAttr::U32(4),
+                poem_ir::BoundAttr::U32(group),
+                poem_ir::BoundAttr::Str("post".to_owned()),
+                poem_ir::BoundAttr::Bool(false),
+                poem_ir::BoundAttr::Bool(true),
+                poem_ir::BoundAttr::Bool(false),
+                poem_ir::BoundAttr::Bool(logits),
+            ],
+            crate::plugins::PrimitiveMeta::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_row_major_affine_primitive(
+        &mut self,
+        act: ValueId,
+        w: ValueId,
+        y: ValueId,
+        act_t: Tensor,
+        codes: Tensor,
+        scales: Tensor,
+        biases: Option<Tensor>,
+        use_dense: bool,
+        logits: bool,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let y_t = self.tensor(y);
+        let k = act_t.width;
+        if y_t.rows == 0 || k == 0 || scales.width == 0 || !scales.width.is_multiple_of(2) {
+            return Ok(false);
+        }
+        let Some(b) = biases else {
+            return Ok(false);
+        };
+        if b.width != scales.width {
+            return Ok(false);
+        }
+        let groups = scales.width / 2;
+        if groups == 0 || !k.is_multiple_of(groups) {
+            return Ok(false);
+        }
+        let group = k / groups;
+        let bits: u32 = if codes.width == k {
+            8
+        } else if codes.width.saturating_mul(2) == k {
+            4
+        } else if codes.width.saturating_mul(4) == k {
+            2
+        } else {
+            return Ok(false);
+        };
+        self.try_linear_primitive(
+            "linear.matmul_affine",
+            vec![Some(act), Some(w)],
+            vec![Some(y)],
+            vec![
+                poem_ir::BoundAttr::Bool(false),
+                poem_ir::BoundAttr::U32(bits),
+                poem_ir::BoundAttr::U32(group),
+                poem_ir::BoundAttr::Str("post".to_owned()),
+                poem_ir::BoundAttr::Bool(false),
+                poem_ir::BoundAttr::Bool(true),
+                poem_ir::BoundAttr::Bool(use_dense),
+                poem_ir::BoundAttr::Bool(logits),
+            ],
+            crate::plugins::PrimitiveMeta::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_nvfp4_primitive(
+        &mut self,
+        act: ValueId,
+        w: ValueId,
+        y: ValueId,
+        codes: Tensor,
+        scales: Tensor,
+        tensor_scales: Tensor,
+        logits: bool,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let act_t = self.tensor(act);
+        let y_t = self.tensor(y);
+        let (n, k) = (y_t.width, act_t.width);
+        if y_t.rows == 0 || n == 0 || k == 0 || !k.is_multiple_of(32) {
+            return Ok(false);
+        }
+        let fold_w = |p: Tensor| {
+            if p.rows == n && n > 1 {
+                u64::from(p.rows) * u64::from(p.width)
+            } else {
+                u64::from(p.width)
+            }
+        };
+        if fold_w(codes) != u64::from(n) * u64::from(k / 2)
+            || fold_w(scales) != u64::from(n) * u64::from(k / 16)
+            || fold_w(tensor_scales) != u64::from(n) * 4
+            || scales.rows != codes.rows
+            || tensor_scales.rows != codes.rows
+        {
+            return Ok(false);
+        }
+        self.try_linear_primitive(
+            "linear.matmul_nvfp4",
+            vec![Some(act), Some(w)],
+            vec![Some(y)],
+            vec![poem_ir::BoundAttr::Bool(logits)],
+            crate::plugins::PrimitiveMeta::default(),
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_mxfp4_select_primitive(
+        &mut self,
+        x: ValueId,
+        bank: ValueId,
+        routes: ValueId,
+        bias: Option<ValueId>,
+        y: ValueId,
+        codes: Tensor,
+        scales: Tensor,
+        table: linear::moe::ExpertTable,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let x_t = self.tensor(x);
+        let routes_t = self.tensor(routes);
+        let y_t = self.tensor(y);
+        let Ok(fan) = linear::moe::selected("linear.moe_select", x_t, routes_t, &y_t) else {
+            return Ok(false);
+        };
+        if fan.route_count == 0 || codes.dtype != Dtype::U8 || scales.dtype != Dtype::U8 {
+            return Ok(false);
+        }
+        if linear::moe::mxfp4_mma_worth(
+            self.ctx(),
+            x_t,
+            &y_t,
+            GroupSeat::RESIDENT,
+            &fan,
+            codes.rows,
+            table,
+        ) {
+            return Ok(false);
+        }
+        if !table.tabled()
+            && linear::moe::tc5_worth(
+                self.ctx(),
+                x_t,
+                (Dtype::Bf16, codes.rows),
+                &y_t,
+                linear::moe::ExpertTable::RESIDENT,
+                routes_t.rows,
+                fan.route_count,
+            )
+        {
+            return Ok(false);
+        }
+        let experts = codes.rows.clamp(1, linear::moe::EXPERT_CAP);
+        let tuning = self.ctx().tuning();
+        if tuning.mxfp4_grouped()
+            && fan.route_count > tuning.mxfp4_grouped_reuse().saturating_mul(experts)
+        {
+            return Ok(false);
+        }
+        self.try_linear_primitive(
+            "linear.moe_select_quant",
+            vec![Some(x), Some(bank), Some(routes), bias],
+            vec![Some(y)],
+            vec![
+                poem_ir::BoundAttr::Str("mxfp4".to_owned()),
+                poem_ir::BoundAttr::U32(0),
+                poem_ir::BoundAttr::U32(0),
+                poem_ir::BoundAttr::Bool(table.streams()),
+            ],
+            crate::plugins::PrimitiveMeta {
+                expert_bank: Some(bank),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_nvfp4_select_primitive(
+        &mut self,
+        x: ValueId,
+        bank: ValueId,
+        routes: ValueId,
+        y: ValueId,
+        codes: Tensor,
+        scales: Tensor,
+        tensor_scales: Tensor,
+        table: linear::moe::ExpertTable,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let x_t = self.tensor(x);
+        let routes_t = self.tensor(routes);
+        let y_t = self.tensor(y);
+        let Ok(fan) = linear::moe::selected("linear.moe_select", x_t, routes_t, &y_t) else {
+            return Ok(false);
+        };
+        if fan.route_count == 0
+            || linear::dequant::planes(
+                "linear.moe_select",
+                codes,
+                scales,
+                tensor_scales,
+                y_t.width,
+                x_t.width,
+            )
+            .is_err()
+        {
+            return Ok(false);
+        }
+        if linear::moe::nvfp4_mma_worth(self.ctx(), x_t, &y_t, table, &fan) {
+            return Ok(false);
+        }
+        if !table.tabled()
+            && x_t.width.is_multiple_of(64)
+            && linear::moe::tc5_worth(
+                self.ctx(),
+                x_t,
+                (Dtype::Bf16, codes.rows),
+                &y_t,
+                linear::moe::ExpertTable::RESIDENT,
+                routes_t.rows,
+                fan.route_count,
+            )
+        {
+            return Ok(false);
+        }
+        let experts = codes.rows.clamp(1, linear::moe::EXPERT_CAP);
+        let tuning = self.ctx().tuning();
+        if x_t.dtype == Dtype::Bf16
+            && x_t.width.is_multiple_of(128)
+            && tuning.mxfp4_grouped()
+            && fan.route_count > tuning.mxfp4_grouped_reuse().saturating_mul(experts)
+        {
+            return Ok(false);
+        }
+        self.try_linear_primitive(
+            "linear.moe_select_quant",
+            vec![Some(x), Some(bank), Some(routes), None],
+            vec![Some(y)],
+            vec![
+                poem_ir::BoundAttr::Str("nvfp4".to_owned()),
+                poem_ir::BoundAttr::U32(0),
+                poem_ir::BoundAttr::U32(0),
+                poem_ir::BoundAttr::Bool(table.streams()),
+            ],
+            crate::plugins::PrimitiveMeta {
+                expert_bank: Some(bank),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_mlxu4_select_primitive(
+        &mut self,
+        x: ValueId,
+        bank: ValueId,
+        routes: ValueId,
+        y: ValueId,
+        codes: Tensor,
+        scales: Tensor,
+        biases: Tensor,
+        table: linear::moe::ExpertTable,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let x_t = self.tensor(x);
+        let routes_t = self.tensor(routes);
+        let y_t = self.tensor(y);
+        let Ok(fan) = linear::moe::selected("linear.moe_select", x_t, routes_t, &y_t) else {
+            return Ok(false);
+        };
+        if fan.route_count == 0
+            || codes.dtype != Dtype::U8
+            || scales.dtype != Dtype::U8
+            || biases.dtype != Dtype::U8
+        {
+            return Ok(false);
+        }
+        if !table.tabled()
+            && linear::moe::affine_u4_group(x_t, codes, scales, y_t.width).is_some()
+            && linear::moe::tc5_worth(
+                self.ctx(),
+                x_t,
+                (Dtype::Bf16, codes.rows),
+                &y_t,
+                linear::moe::ExpertTable::RESIDENT,
+                routes_t.rows,
+                fan.route_count,
+            )
+        {
+            return Ok(false);
+        }
+        let tuning = self.ctx().tuning();
+        if tuning.affine_grouped() && fan.route_count >= tuning.affine_grouped_from() {
+            return Ok(false);
+        }
+        let elems = u64::from(x_t.width) * u64::from(y_t.width);
+        let code_bits = u64::from(codes.width) * 8;
+        let bits: u32 = if code_bits == elems * 8 {
+            8
+        } else if code_bits == elems * 4 {
+            4
+        } else if code_bits == elems * 2 {
+            2
+        } else {
+            return Ok(false);
+        };
+        let factor_bytes = u64::from(scales.width);
+        let denom = 2 * u64::from(y_t.width);
+        if denom == 0 || factor_bytes == 0 || !factor_bytes.is_multiple_of(denom) {
+            return Ok(false);
+        }
+        let groups_per_row = factor_bytes / denom;
+        if groups_per_row == 0 || !u64::from(x_t.width).is_multiple_of(groups_per_row) {
+            return Ok(false);
+        }
+        let group = u32::try_from(u64::from(x_t.width) / groups_per_row).unwrap_or(0);
+        if !matches!(group, 32 | 64 | 128) || !group.is_multiple_of(32 / bits) {
+            return Ok(false);
+        }
+        self.try_linear_primitive(
+            "linear.moe_select_quant",
+            vec![Some(x), Some(bank), Some(routes), None],
+            vec![Some(y)],
+            vec![
+                poem_ir::BoundAttr::Str("mlxu4".to_owned()),
+                poem_ir::BoundAttr::U32(bits),
+                poem_ir::BoundAttr::U32(group),
+                poem_ir::BoundAttr::Bool(table.streams()),
+            ],
+            crate::plugins::PrimitiveMeta {
+                expert_bank: Some(bank),
+                ..Default::default()
+            },
+        )
     }
 }
 
