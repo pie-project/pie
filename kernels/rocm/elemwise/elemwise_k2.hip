@@ -589,7 +589,9 @@ extern "C" __global__ void pie_glu_bf16(
     const pie::bf16* ur = is_packed ? (packed + r * (2u * inter) + inter) : (up + r * inter);
     pie::bf16* orow = y + r * inter;
     const float row_w = (weights != nullptr) ? weights[r] : 1.0f;
-    for (uint32_t c = threadIdx.x; c < inter; c += blockDim.x) {
+    // A row's columns stride over the grid's y blocks: a decode row of a
+    // wide MLP spreads across the CUs instead of one block walking it.
+    for (uint32_t c = blockIdx.y * blockDim.x + threadIdx.x; c < inter; c += gridDim.y * blockDim.x) {
         float g = pie::to_f32(gr[c]);
         float u = pie::to_f32(ur[c]);
         if (has_limit) {

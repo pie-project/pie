@@ -29,6 +29,55 @@ kernel(
     variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_matmul_bias_bf16)],
 )
 
+# A decode product (one to four rows) on the skinny kernel with its epilogue
+# in the store: `epi` 2 (GEGLU over a packed [gate | up] bank of 2N rows) or
+# 3 (softcap), as `kernels_rocm/linear/gemv.rs` `skinny` launched them on
+# main. None past four rows, a ragged K or rows the LDS cannot stage, where
+# the caller's own plan (hipBLASLt plus its epilogue) stands.
+def _rocm_skinny_epi(call, dev, epi, out, n, cap):
+    m = call.bucket_rows
+    k = call.cols("act")
+    if m <= 0 or m > 4 or k <= 0 or n <= 0 or k % 8 != 0 or k > 8192:
+        return None
+    glu = epi == 2
+    cus = max(dev.sm_count, 1)
+    yt, unrl, waves, block_waves, grid, act_global = _rocm_skinny_plan(m, 2 * n if glu else n, k, glu, cus)
+    if act_global:
+        return None
+    return launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, {}, false>".format(m, yt, unrl, epi),
+        grid = [grid, 1, 1],
+        block = [64, block_waves, 1],
+        shared_mem_bytes = m * k * 2,
+        args = [
+            IN("w", offset = False),
+            IN("act"),
+            OUT(out),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            k,
+            min(waves, block_waves),
+            cap,
+            1,
+            1,
+        ],
+    )
+
+def _rocm_matmul_geglu_bf16(call, dev):
+    if call.attr("quant") != None or not call.has("w") or call.dtype("w") != dtype.bf16:
+        return None
+    return _rocm_skinny_epi(call, dev, 2, "y", call.cols("y"), 0.0)
+
+kernel(
+    "fused.matmul_glu",
+    target = "rocm",
+    form = "geglu_tanh",
+    stage = "pre",
+    variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_matmul_geglu_bf16)],
+)
+
 def _rocm_matmul_softcap_bf16(call, dev):
     if call.attr("quant") != None or not call.has("w") or call.dtype("w") != dtype.bf16:
         return None
@@ -36,6 +85,10 @@ def _rocm_matmul_softcap_bf16(call, dev):
     k = call.cols("act")
     n = call.cols("y_out")
     cap = call.attr("cap", 30.0)
+    if call.dtype("y_out") == dtype.bf16:
+        skinny = _rocm_skinny_epi(call, dev, 3, "y_out", n, cap)
+        if skinny != None:
+            return skinny
     return plan(passes = [
         blas_gemm("act", "w", "y_out", m, n, k),
         launch(
