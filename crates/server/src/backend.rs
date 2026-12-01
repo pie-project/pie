@@ -797,7 +797,7 @@ fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
-#[cfg(any(feature = "net", test))]
+#[cfg(feature = "net")]
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -994,7 +994,7 @@ fn cap_loopback_vram(
 /// CUDA ranks share a discrete card, so each keeps the fixed 8 GiB. Metal
 /// ranks share one unified pool, so each takes its share of the capacity the
 /// device states.
-#[cfg(any(feature = "net", test))]
+#[cfg(feature = "net")]
 fn loopback_rank_default_budget(
     platform: poem_ir::Platform,
     local_ranks: u32,
@@ -1011,7 +1011,7 @@ fn loopback_rank_default_budget(
 
 /// The unified memory the GPU states it can hold: the operator's wired
 /// limit if set, else Metal's recommended working set. `None` off Metal.
-#[cfg(any(feature = "net", test))]
+#[cfg(feature = "net")]
 fn unified_device_capacity(platform: poem_ir::Platform) -> Option<u64> {
     if platform != poem_ir::Platform::Metal {
         return None;
@@ -1124,6 +1124,7 @@ fn stage_view_of(addr: &str, endpoint: &str, auto: bool) -> String {
     }
 }
 
+#[cfg(feature = "net")]
 #[allow(clippy::too_many_arguments)]
 fn push_pp_edge_channels(
     channels: &mut Vec<comm::CommChannelConfig>,
@@ -3018,6 +3019,7 @@ mod topology_tests {
     /// Metal loopback ranks with no stated budget split the device's unified
     /// capacity; CUDA ranks keep the 8 GiB share of a discrete card. An 8B
     /// Metal rank's 8.9 GB of weights fits the share on a 48 GiB device.
+    #[cfg(feature = "net")]
     #[test]
     fn metal_loopback_ranks_split_the_unified_capacity_cuda_keeps_8_gib() {
         use poem_ir::Platform::{Cuda, Metal};
@@ -3056,6 +3058,7 @@ mod topology_tests {
         assert_eq!(unstated.device.budget, Some(24 * gib));
     }
 
+    #[cfg(feature = "net")]
     #[test]
     fn cap_loopback_vram_partitions_shared_gpu_kv_without_starving_siblings() {
         let mut unbudgeted = engine::Residency::default();
