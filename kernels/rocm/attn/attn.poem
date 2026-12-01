@@ -108,6 +108,13 @@ def _rocm_paged_attn(call, dev):
         # (head_dim 64 / 512) keeps its MFMA path.
         if (hd == 128 or hd == 256) and call.bucket_rows * group < _ROCM_PREFILL_SPLIT_ROWS:
             return None
+        # A masked head-512 prefill (Gemma 4's global layers) on the wide MFMA
+        # kernel holds 256 VGPRs and spills 20-28 B/lane at 512 threads, so the
+        # boot refused it after compiling it. Decline: the built-in
+        # `paged_prefill_wide_masked<512>` (main's; the same body, its rows as
+        # kernel arguments) serves it at 0 scratch.
+        if hd == 512 and has_mask:
+            return None
         eff_lanes = min(max_lanes, call.bucket_rows)
         max_work_items = max(1, (call.bucket_rows * group + 127) // 128 + eff_lanes)
         plan_bytes = 16 + max_work_items * 13 + 16
