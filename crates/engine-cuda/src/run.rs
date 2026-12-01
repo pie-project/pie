@@ -2145,14 +2145,20 @@ impl<'c> Run<'c> {
     }
 
     /// The kernel the load generated for the region of `body` over rows
-    /// `width` wide.
+    /// `width` wide, its parameters read as `forms` says and landing in
+    /// `outs` as their planes store them.
     pub(crate) fn region_kernel(
         &self,
         body: u64,
         width: u32,
         forms: &[crate::kernels_cuda::synth::In],
+        outs: &[ValueId],
     ) -> Option<crate::kernels_cuda::synth::Synthesized> {
-        self.regions.get(body, width, forms)
+        let results: Vec<crate::kernels_cuda::synth::Out> = outs
+            .iter()
+            .map(|&v| crate::kernels_cuda::synth::Out::Rows(self.tensor(v).dtype))
+            .collect();
+        self.regions.get(body, width, forms, &results)
     }
 
     pub(crate) fn lane_shaped(&self, id: ValueId) -> bool {
