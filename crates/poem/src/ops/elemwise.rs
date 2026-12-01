@@ -25,7 +25,11 @@ pub fn silu_scaled(s: f32, x: &Value) -> Value {
     let k = fill(x, s);
     let scaled = mul(x, &k);
     let act = unary(&scaled, poem_ir::UnaryOp::Silu);
-    if dt == Dtype::F32 { act } else { cast(&act, dt) }
+    if dt == Dtype::F32 {
+        act
+    } else {
+        cast(&act, dt)
+    }
 }
 
 pub fn scale(s: &Weight, x: &Value) -> Value {

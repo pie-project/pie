@@ -1,0 +1,2506 @@
+//! A poem trace's forward on the host, one row at a time: what a rank of
+//! a group computes, the collectives among ranks run through an in-memory
+//! [`Exchange`]. It serves one lane a step and holds its keys and values by
+//! position; it runs the ops a plain MoE trunk is written in (embedding,
+//! norms, products, rotary, paged attention and its score capture over its
+//! own lane, routed experts, an expert-parallel dispatch and combine, a
+//! tensor-parallel sum and gather) and refuses the rest.
+//!
+//! A stream step ([`Forward::stream`]) runs several lanes at once, each its own
+//! request word: a diffusion transformer's denoise, its lanes attending each other.
+//!
+//! Each value is f32 on the host, rounded to bf16 where the trace types it
+//! so. A row's result depends only on that row (and, in attention, on its
+//! lane's earlier rows), never on which other rows a step or a rank holds:
+//! one rank holding every expert and `N` ranks holding a part each answer
+//! the same bits, which is what [`Forward`] is for.
+//!
+//! A tensor-parallel rank holds its share of each weight the trace cuts, as
+//! the import reads it (each segment's part along the cut axis, a group of
+//! ranks in a row holding a part alike); a sum adds the ranks' terms in rank
+//! order and a gather lays their shares of each row side by side.
+//!
+//! A dispatch follows `Collective::Dispatch`: every rank's tokens, `T` the
+//! most any rank brings, land on the ranks holding their routes (by the
+//! engine's uniform placement, a replica picked by source rank, token and
+//! route), `ep * T` rows in source rank then token order, padded with NaN
+//! rows whose routes are -1. A combine sends each landed route's row back
+//! to its token; a route nothing returns stays NaN.
+
+use std::sync::Arc;
+
+use engine::placement::Placement;
+use poem_ir::{
+    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, Guard, Linear, Operands,
+    Operation, ParamSource, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty,
+    ValueId,
+};
+
+pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
+pub use stream::{Captured, StreamLane, StreamStep};
+
+mod stream;
+
+/// A value as the forward holds it: rows of `width` elements.
+#[derive(Clone, Debug)]
+enum Held {
+    Floats {
+        rows: usize,
+        width: usize,
+        /// Shared: a run's values start as the weights' (a clone is a pointer, not a copy).
+        v: std::sync::Arc<Vec<f32>>,
+    },
+    Ints {
+        rows: usize,
+        width: usize,
+        v: Vec<i32>,
+    },
+    /// A plan or a cache handle: read by nothing here.
+    Opaque,
+}
+
+/// A float value's view.
+struct Rows<'a> {
+    rows: usize,
+    width: usize,
+    v: &'a [f32],
+}
+
+/// What a row of paged attention reads beyond its causal keys: the last
+/// `window` keys alone, and a relative bias table (`[rows, heads * extent]`)
+/// with its extent and log scale.
+struct Reach {
+    window: Option<usize>,
+    rel: Option<(Vec<f32>, poem_ir::Relative)>,
+}
+
+impl Rows<'_> {
+    fn row(&self, r: usize) -> &[f32] {
+        &self.v[r * self.width..(r + 1) * self.width]
+    }
+}
+
+/// An int value's view.
+struct Ints<'a> {
+    rows: usize,
+    width: usize,
+    v: &'a [i32],
+}
+
+/// One lane's keys and values for one cache, by position.
+#[derive(Default)]
+struct Lane {
+    k: Vec<Option<Vec<f32>>>,
+    v: Vec<Option<Vec<f32>>>,
+    /// A short conv's state (`ssm.short_conv`): its last rows, oldest first.
+    hist: Vec<f32>,
+}
+
+/// A layer's placement: the dispatch's table (`stride` i32 an expert) and
+/// the experts each rank's slots hold.
+#[derive(Clone)]
+struct Placed {
+    table: Vec<i32>,
+    stride: usize,
+    held: Vec<u32>,
+}
+
+/// A param a tensor-parallel group cuts: its share's `shape` on a rank,
+/// the `axis` cut, the `segments` of the share along it, and the ways the
+/// ranks cut each segment (a group of ranks in a row holding a part alike
+/// where there are fewer parts than ranks).
+struct Cut<'a> {
+    shape: &'a [u64],
+    axis: usize,
+    segments: &'a [u64],
+    parts: &'a [u64],
+}
+
+impl Cut<'_> {
+    /// The elements of the whole param.
+    fn whole(&self) -> usize {
+        let extent: u64 = (self.segments.iter().zip(self.parts))
+            .map(|(s, p)| s * p)
+            .sum();
+        let rest: u64 = (self.shape.iter().enumerate())
+            .filter(|(i, _)| *i != self.axis)
+            .map(|(_, d)| d)
+            .product();
+        (extent * rest) as usize
+    }
+
+    /// Rank `rank`'s share of the whole param `whole`, as the import reads
+    /// it: each segment's part along the axis, in order.
+    fn share(&self, whole: &[f32], rank: usize, world: usize) -> Vec<f32> {
+        let outer: u64 = self.shape[..self.axis].iter().product();
+        let inner = self.shape[self.axis + 1..].iter().product::<u64>() as usize;
+        let extent: u64 = (self.segments.iter().zip(self.parts))
+            .map(|(s, p)| s * p)
+            .sum();
+        let mut out = Vec::with_capacity(whole.len() / world.max(1));
+        for o in 0..outer {
+            let mut at = o * extent;
+            for (s, p) in self.segments.iter().zip(self.parts) {
+                let piece = rank as u64 * p / world as u64;
+                let from = (at + piece * s) as usize * inner;
+                out.extend_from_slice(&whole[from..from + *s as usize * inner]);
+                at += s * p;
+            }
+        }
+        out
+    }
+}
+
+/// This rank's part of a group.
+pub struct Group {
+    pub rank: usize,
+    pub exchange: Arc<Exchange>,
+}
+
+/// One rank's forward of `trace`, its weights read at construction.
+pub struct Forward {
+    trace: Trace,
+    group: Option<Group>,
+    mesh: Option<MeshComm>,
+    weights: Vec<Option<Held>>,
+    lanes: Vec<Lane>,
+    placed: std::collections::BTreeMap<u32, Placed>,
+    /// Synthesized `poem-loop` row regions referenced by `Fused::Region` ops.
+    regions: std::collections::BTreeMap<u64, poem_loop::Region>,
+    /// The keys a lane of the load may hold and its kv page size
+    /// ([`Forward::at_context`]): what a score capture's row is a mass a
+    /// key, or a page, of.
+    context: Option<(u32, u32)>,
+    /// Values consumed directly by `Collective::AllReduce`: keep full f32
+    /// partial sums until after reduction so TP=N matches TP=1 bf16 rounding.
+    pre_allreduce: Vec<bool>,
+}
+
+fn bf16(x: f32) -> f32 {
+    if x.is_nan() {
+        return x;
+    }
+    let bits = x.to_bits();
+    let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+    f32::from_bits(rounded & 0xffff_0000)
+}
+
+/// A plane as the ops read it: a convolution kernel's `[C_out, c_in, taps]` relabelled taps
+/// major, as every engine lays it at load.
+pub(crate) fn laid(layout: poem_ir::ParamLayout, v: Vec<f32>) -> Vec<f32> {
+    let poem_ir::ParamLayout::ConvTapsMajor { c_in, taps } = layout else {
+        return v;
+    };
+    let (c_in, taps) = (c_in as usize, taps as usize);
+    let pitch = c_in * taps;
+    if pitch == 0 || !v.len().is_multiple_of(pitch) {
+        return v;
+    }
+    let mut out = vec![0.0; v.len()];
+    for (row, o) in v.chunks(pitch).zip(out.chunks_mut(pitch)) {
+        for c in 0..c_in {
+            for t in 0..taps {
+                o[t * c_in + c] = row[c * taps + t];
+            }
+        }
+    }
+    out
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum::<f64>()
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    dot_f64(a, b) as f32
+}
+
+/// A value's elements a row: its shape past the first axis.
+fn width(ty: &Ty) -> usize {
+    match ty {
+        Ty::Tensor { shape, .. } => (shape.iter().skip(1))
+            .map(|d| match d {
+                Dim::Const(n) => *n as usize,
+                _ => 1,
+            })
+            .product(),
+        Ty::Struct(_) => 0,
+    }
+}
+
+impl Forward {
+    /// Resets per-sequence KV/recurrent state in place while retaining shared weights.
+    pub fn reset_state(&mut self) {
+        for lane in &mut self.lanes {
+            *lane = Lane::default();
+        }
+    }
+
+    /// Creates a new `Forward` slot sharing the exact same immutable `Arc` weights
+    /// with fresh empty KV/recurrent state (zero weight re-allocation).
+    #[must_use]
+    pub fn fork_empty_state(&self) -> Self {
+        let lanes = (0..self.trace.caches.len())
+            .map(|_| Lane::default())
+            .collect();
+        Self {
+            trace: self.trace.clone(),
+            group: self.group.as_ref().map(|g| Group {
+                rank: g.rank,
+                exchange: Arc::clone(&g.exchange),
+            }),
+            mesh: self.mesh.clone(),
+            weights: self.weights.clone(),
+            lanes,
+            placed: self.placed.clone(),
+            context: self.context,
+            pre_allreduce: self.pre_allreduce.clone(),
+            regions: self.regions.clone(),
+        }
+    }
+
+    /// Returns the number of contiguous cached token positions held in the first KV cache.
+    #[must_use]
+    pub fn kv_len(&self) -> usize {
+        self.lanes
+            .iter()
+            .find(|l| !l.k.is_empty())
+            .map_or(0, |l| l.k.len())
+    }
+
+    /// Exports one logical KV (+ hybrid recurrent) page at `page_idx` (`page_idx * page_size ..`)
+    /// in the canonical [`state::ShardLayout`] byte format used by `Shard -> Pool -> Shard`
+    /// resharding (`PageAxisOrder::Nhd`/`Hnd`, dense f32 or bf16, plus recurrent `hist`).
+    #[must_use]
+    pub fn export_kv_page(
+        &self,
+        page_idx: usize,
+        page_size: u32,
+        layout: &state::ShardLayout,
+    ) -> Vec<u8> {
+        let mut sorted = layout.layers.clone();
+        sorted.sort_by_key(|l| l.layer);
+        let page_tokens = page_size as usize;
+        let base_pos = page_idx * page_tokens;
+        let mut out = Vec::new();
+        for layer in &sorted {
+            let Some(lane) = self.lanes.get(layer.layer as usize) else {
+                continue;
+            };
+            let dtype_bits = match layer.encoding {
+                state::ElementEncoding::Dense { dtype_bits } => dtype_bits,
+                state::ElementEncoding::BlockScaled(_) => 16,
+            };
+            let push_val = |dst: &mut Vec<u8>, val: f32| match dtype_bits {
+                32 => dst.extend_from_slice(&val.to_le_bytes()),
+                _ => {
+                    let b = (bf16(val).to_bits() >> 16) as u16;
+                    dst.extend_from_slice(&b.to_le_bytes());
+                }
+            };
+            match layer.kind {
+                state::LayerKind::Recurrent { state_bytes } => {
+                    let elem_bytes = (dtype_bits / 8).max(1) as usize;
+                    let want_elems = (state_bytes as usize) / elem_bytes;
+                    let start_len = out.len();
+                    for i in 0..want_elems {
+                        let v = lane.hist.get(i).copied().unwrap_or(0.0);
+                        push_val(&mut out, v);
+                    }
+                    let written = out.len() - start_len;
+                    if written < state_bytes as usize {
+                        out.resize(start_len + state_bytes as usize, 0);
+                    }
+                }
+                state::LayerKind::FullKv
+                | state::LayerKind::WindowedKv { .. }
+                | state::LayerKind::Latent { .. } => {
+                    let planes = layer.planes as usize;
+                    let heads = layer.heads.local_heads() as usize;
+                    let hd = layer.head_dim as usize;
+                    for plane in 0..planes {
+                        let src_plane = if plane == 0 { &lane.k } else { &lane.v };
+                        match layer.axis_order {
+                            state::PageAxisOrder::Nhd => {
+                                for tok in 0..page_tokens {
+                                    let row =
+                                        src_plane.get(base_pos + tok).and_then(Option::as_deref);
+                                    for h in 0..heads {
+                                        for d in 0..hd {
+                                            let idx = h * hd + d;
+                                            let v = row
+                                                .and_then(|r| r.get(idx))
+                                                .copied()
+                                                .unwrap_or(0.0);
+                                            push_val(&mut out, v);
+                                        }
+                                    }
+                                }
+                            }
+                            state::PageAxisOrder::Hnd => {
+                                for h in 0..heads {
+                                    for tok in 0..page_tokens {
+                                        let row = src_plane
+                                            .get(base_pos + tok)
+                                            .and_then(Option::as_deref);
+                                        for d in 0..hd {
+                                            let idx = h * hd + d;
+                                            let v = row
+                                                .and_then(|r| r.get(idx))
+                                                .copied()
+                                                .unwrap_or(0.0);
+                                            push_val(&mut out, v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Imports one canonical [`state::ShardLayout`] KV (+ hybrid recurrent) page into
+    /// `self.lanes` at token positions `page_idx * page_size .. (page_idx + 1) * page_size`.
+    pub fn import_kv_page(
+        &mut self,
+        page_idx: usize,
+        page_size: u32,
+        layout: &state::ShardLayout,
+        bytes: &[u8],
+    ) {
+        let mut sorted = layout.layers.clone();
+        sorted.sort_by_key(|l| l.layer);
+        let page_tokens = page_size as usize;
+        let base_pos = page_idx * page_tokens;
+        let mut cursor = 0usize;
+        for layer in &sorted {
+            let Some(lane) = self.lanes.get_mut(layer.layer as usize) else {
+                continue;
+            };
+            let dtype_bits = match layer.encoding {
+                state::ElementEncoding::Dense { dtype_bits } => dtype_bits,
+                state::ElementEncoding::BlockScaled(_) => 16,
+            };
+            let elem_bytes = (dtype_bits / 8).max(1) as usize;
+            let read_val = |cur: &mut usize| -> f32 {
+                if *cur + elem_bytes > bytes.len() {
+                    return 0.0;
+                }
+                let slice = &bytes[*cur..*cur + elem_bytes];
+                *cur += elem_bytes;
+                match dtype_bits {
+                    32 => f32::from_le_bytes(slice.try_into().unwrap_or([0; 4])),
+                    _ => {
+                        let bits = u16::from_le_bytes(slice.try_into().unwrap_or([0; 2]));
+                        f32::from_bits(u32::from(bits) << 16)
+                    }
+                }
+            };
+            match layer.kind {
+                state::LayerKind::Recurrent { state_bytes } => {
+                    let want_elems = (state_bytes as usize) / elem_bytes;
+                    let start = cursor;
+                    lane.hist.clear();
+                    lane.hist.reserve(want_elems);
+                    for _ in 0..want_elems {
+                        lane.hist.push(read_val(&mut cursor));
+                    }
+                    cursor = start + state_bytes as usize;
+                }
+                state::LayerKind::FullKv
+                | state::LayerKind::WindowedKv { .. }
+                | state::LayerKind::Latent { .. } => {
+                    let planes = layer.planes as usize;
+                    let heads = layer.heads.local_heads() as usize;
+                    let hd = layer.head_dim as usize;
+                    let row_width = heads * hd;
+                    let end_pos = base_pos + page_tokens;
+                    if lane.k.len() < end_pos {
+                        lane.k.resize(end_pos, None);
+                    }
+                    if planes > 1 && lane.v.len() < end_pos {
+                        lane.v.resize(end_pos, None);
+                    }
+                    for plane in 0..planes {
+                        let dst_plane = if plane == 0 { &mut lane.k } else { &mut lane.v };
+                        for tok in 0..page_tokens {
+                            let slot = &mut dst_plane[base_pos + tok];
+                            if slot.as_ref().is_none_or(|v| v.len() != row_width) {
+                                *slot = Some(vec![0.0f32; row_width]);
+                            }
+                        }
+                        match layer.axis_order {
+                            state::PageAxisOrder::Nhd => {
+                                for tok in 0..page_tokens {
+                                    let row = dst_plane[base_pos + tok].as_mut().unwrap();
+                                    for h in 0..heads {
+                                        for d in 0..hd {
+                                            row[h * hd + d] = read_val(&mut cursor);
+                                        }
+                                    }
+                                }
+                            }
+                            state::PageAxisOrder::Hnd => {
+                                for h in 0..heads {
+                                    for tok in 0..page_tokens {
+                                        let row = dst_plane[base_pos + tok].as_mut().unwrap();
+                                        for d in 0..hd {
+                                            row[h * hd + d] = read_val(&mut cursor);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `trace` as rank `group.rank` runs it, or alone without a group.
+    /// `plane(name, elements)` is a checkpoint plane's values, whole: a
+    /// rank keeps the experts its slots hold of a bank the group spreads.
+    /// Registered planes (adapters) are zero.
+    pub fn new(
+        trace: Trace,
+        group: Option<Group>,
+        plane: &dyn Fn(&str, usize) -> Vec<f32>,
+    ) -> Result<Forward, String> {
+        let world = group.as_ref().map_or(1, |g| g.exchange.world());
+        let rank = group.as_ref().map_or(0, |g| g.rank);
+        Self::build(trace, group, None, rank, world, rank, world, plane)
+    }
+
+    /// `trace` as one rank inside a `PP x TP x EP` [`MeshComm`] grid. Each
+    /// collective carries an opaque [`poem_ir::CommId`] channel; routing among
+    /// TP, EP, and PP P2P exchanges follows the [`Collective`] variant
+    /// (`is_tp_reduce`, `is_expert_exchange`, `is_p2p`) and `mesh` bindings.
+    pub fn with_mesh(
+        trace: Trace,
+        mesh: MeshComm,
+        plane: &dyn Fn(&str, usize) -> Vec<f32>,
+    ) -> Result<Forward, String> {
+        let (tp_rank, tp_world, ep_rank, ep_world) =
+            (mesh.tp_rank, mesh.tp_world, mesh.ep_rank, mesh.ep_world);
+        Self::build(
+            trace,
+            None,
+            Some(mesh),
+            tp_rank,
+            tp_world,
+            ep_rank,
+            ep_world,
+            plane,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        trace: Trace,
+        group: Option<Group>,
+        mesh: Option<MeshComm>,
+        tp_rank: usize,
+        tp_world: usize,
+        ep_rank: usize,
+        ep_world: usize,
+        plane: &dyn Fn(&str, usize) -> Vec<f32>,
+    ) -> Result<Forward, String> {
+        let mut placed = std::collections::BTreeMap::new();
+        for node in &trace.nodes {
+            if let Operation::Collective(Collective::Dispatch {
+                ep,
+                experts,
+                slots,
+                layer,
+                ..
+            }) = node.op
+            {
+                if ep as usize != ep_world {
+                    return Err(format!(
+                        "a dispatch over {ep} ranks in a group of {ep_world}"
+                    ));
+                }
+                placed
+                    .entry(layer)
+                    .or_insert(Self::place(experts, ep, slots)?);
+            }
+        }
+        let mut weights = vec![None; trace.values.len()];
+        for (id, decl) in trace.values.iter().enumerate() {
+            let Def::Weight(p) = decl.def else {
+                continue;
+            };
+            let param = &trace.params[p as usize];
+            let rows = *param.shape.first().unwrap_or(&1) as usize;
+            let each: usize = param.shape.iter().skip(1).product::<u64>() as usize;
+            let v = match (param.source, param.experts) {
+                (ParamSource::Registered, _) => vec![0.0; rows * each],
+                (ParamSource::Checkpoint, None) => match &param.shard {
+                    Split::Cut {
+                        axis,
+                        segments,
+                        heads,
+                    } if tp_world > 1 => {
+                        let parts = (0..segments.len())
+                            .map(|i| Split::parts(heads.get(i).copied(), tp_world as u64))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|why| format!("`{}`: {why}", param.name))?;
+                        let cut = Cut {
+                            shape: &param.shape,
+                            axis: *axis as usize,
+                            segments,
+                            parts: &parts,
+                        };
+                        cut.share(&plane(&param.name, cut.whole()), tp_rank, tp_world)
+                    }
+                    _ => plane(&param.name, rows * each),
+                },
+                (ParamSource::Checkpoint, Some(cut)) => {
+                    // Support BOTH EP-only and simultaneous EP + TP on expert banks!
+                    let expert_slice_vals: Vec<f32> = match &param.shard {
+                        Split::Cut {
+                            axis,
+                            segments,
+                            heads,
+                        } if tp_world > 1 => {
+                            let parts = (0..segments.len())
+                                .map(|i| Split::parts(heads.get(i).copied(), tp_world as u64))
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|why| format!("`{}`: {why}", param.name))?;
+                            // Whole bank has `cut.experts` on axis 0 and full TP width on `*axis`.
+                            let mut whole_bank_shape = param.shape.clone();
+                            whole_bank_shape[0] = u64::from(cut.experts);
+                            let tp_cut = Cut {
+                                shape: &whole_bank_shape,
+                                axis: *axis as usize,
+                                segments,
+                                parts: &parts,
+                            };
+                            let whole = plane(&param.name, tp_cut.whole());
+                            tp_cut.share(&whole, tp_rank, tp_world)
+                        }
+                        _ => plane(&param.name, cut.experts as usize * each),
+                    };
+                    let held = &placed
+                        .get(&cut.layer)
+                        .ok_or_else(|| format!("`{}`: no dispatch places its layer", param.name))?
+                        .held;
+                    (0..cut.slots as usize)
+                        .flat_map(|s| {
+                            let e = held[ep_rank * cut.slots as usize + s] as usize;
+                            expert_slice_vals[e * each..(e + 1) * each].iter().copied()
+                        })
+                        .collect()
+                }
+            };
+            if v.len() != rows * each {
+                return Err(format!(
+                    "`{}`: {} values for {rows} x {each}",
+                    param.name,
+                    v.len()
+                ));
+            }
+            weights[id] = Some(Held::Floats {
+                rows,
+                width: each,
+                v: std::sync::Arc::new(laid(param.layout, v.into_iter().map(bf16).collect())),
+            });
+        }
+        let mut pre_allreduce = vec![false; trace.values.len()];
+        for node in &trace.nodes {
+            if let Operation::Collective(Collective::AllReduce { buf, .. }) = node.op
+                && let Some(slot) = pre_allreduce.get_mut(buf.0 as usize)
+            {
+                *slot = true;
+            }
+        }
+        // Propagate backwards across passthrough nodes (`LoraCorrect`, `Merge`)
+        // so the matmul feeding an AllReduce keeps full f32 partial sums until
+        // after the reduction.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for node in &trace.nodes {
+                if let Operation::Linear(Linear::LoraCorrect { y, y_out, .. }) = node.op
+                    && pre_allreduce
+                        .get(y_out.0 as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    && let Some(slot) = pre_allreduce.get_mut(y.0 as usize)
+                    && !*slot
+                {
+                    *slot = true;
+                    changed = true;
+                }
+            }
+            for (id, decl) in trace.values.iter().enumerate() {
+                if pre_allreduce[id]
+                    && let Def::Merge(arms) = &decl.def
+                {
+                    for &(arm, _) in arms {
+                        if let Some(slot) = pre_allreduce.get_mut(arm.0 as usize)
+                            && !*slot
+                        {
+                            *slot = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let lanes = (0..trace.caches.len()).map(|_| Lane::default()).collect();
+        Ok(Forward {
+            trace,
+            group,
+            mesh,
+            weights,
+            lanes,
+            placed,
+            regions: std::collections::BTreeMap::new(),
+            context: None,
+            pre_allreduce,
+        })
+    }
+
+    /// Attach synthesized `poem-loop` row regions so `Fused::Region` ops run
+    /// through [`poem_loop::interp::eval`].
+    #[must_use]
+    pub fn with_regions(
+        mut self,
+        regions: std::collections::BTreeMap<u64, poem_loop::Region>,
+    ) -> Forward {
+        self.regions = regions;
+        self
+    }
+
+    /// This forward as a load of `context` keys a lane, in pages of
+    /// `page_size`, runs it: what a score capture's row is a mass a key, or
+    /// a page, of.
+    #[must_use]
+    pub fn at_context(mut self, context: u32, page_size: u32) -> Forward {
+        self.context = Some((context, page_size));
+        self
+    }
+
+    /// A forward of `trace` holding no weights, for the host's part of a step a device runs
+    /// ([`Forward::stream_values`]). A node that reads a weight errs.
+    #[must_use]
+    pub fn host(trace: Trace) -> Forward {
+        let pre_allreduce = vec![false; trace.values.len()];
+        let weights = vec![None; trace.values.len()];
+        let lanes = (0..trace.caches.len()).map(|_| Lane::default()).collect();
+        Forward {
+            trace,
+            group: None,
+            mesh: None,
+            weights,
+            lanes,
+            placed: std::collections::BTreeMap::new(),
+            regions: std::collections::BTreeMap::new(),
+            context: None,
+            pre_allreduce,
+        }
+    }
+
+    /// The engine's uniform placement of `experts` over `ranks` ranks of
+    /// `slots` (expert-parallel `EpRank::new`'s).
+    fn place(experts: u32, ranks: u32, slots: u32) -> Result<Placed, String> {
+        let placement =
+            Placement::uniform(experts, ranks, slots).map_err(|why| format!("{why:?}"))?;
+        let stride = Placement::stride_for(ranks * slots - experts + 1);
+        Ok(Placed {
+            table: placement.table(stride),
+            stride: stride as usize,
+            held: placement.held,
+        })
+    }
+
+    /// One step of this rank's lane: `tokens` at positions from `start`,
+    /// the trace's arms chosen by `word`. Returns every output the word's
+    /// arms write, in the order the trace first names them.
+    pub fn step(&mut self, tokens: &[u32], start: u32, word: u64) -> Result<Vec<Output>, String> {
+        let n = tokens.len();
+        let positions: Vec<i32> = (0..n).map(|t| (start as usize + t) as i32).collect();
+        let mut vals: Vec<Option<Held>> = self.weights.clone();
+        for (id, decl) in self.trace.values.iter().enumerate() {
+            let held = match &decl.def {
+                Def::Input(RuntimeInput::Tokens) => Held::Ints {
+                    rows: n,
+                    width: 1,
+                    v: tokens.iter().map(|&t| t as i32).collect(),
+                },
+                Def::Input(RuntimeInput::Positions) => Held::Ints {
+                    rows: n,
+                    width: 1,
+                    v: positions.clone(),
+                },
+                Def::Input(RuntimeInput::AdapterRoutes) => Held::Ints {
+                    rows: n,
+                    width: 1,
+                    v: vec![-1; n],
+                },
+                Def::Input(RuntimeInput::ReadoutRows) => Held::Ints {
+                    rows: usize::from(n > 0),
+                    width: 1,
+                    v: if n > 0 {
+                        vec![n as i32 - 1]
+                    } else {
+                        Vec::new()
+                    },
+                },
+                Def::Input(RuntimeInput::Mask | RuntimeInput::Geometry { .. }) | Def::Cache(_) => {
+                    Held::Opaque
+                }
+                Def::Input(other) => return Err(format!("no input {other:?} here")),
+                _ => continue,
+            };
+            vals[id] = Some(held);
+        }
+        let mut run = Run {
+            trace: &self.trace,
+            vals,
+            word,
+            positions: &positions,
+            lanes: &mut self.lanes,
+            group: self.group.as_ref(),
+            mesh: self.mesh.as_ref(),
+            placed: &self.placed,
+            regions: &self.regions,
+            context: self.context,
+            pre_allreduce: &self.pre_allreduce,
+            f64_partials: std::collections::HashMap::new(),
+            rows: None,
+        };
+        let mut aliases = Vec::new();
+        let mut at = 0usize;
+        while at < self.trace.nodes.len() {
+            // Check for a top-level SynthRegion Cover starting at `at`.
+            if let Some(cover) = self.trace.covers.iter().find(|c| {
+                c.span.start as usize == at
+                    && !self.trace.covers.iter().any(|outer| {
+                        outer.span != c.span
+                            && outer.span.start <= c.span.start
+                            && c.span.end <= outer.span.end
+                    })
+            }) && let Some(cand) = cover
+                .candidates
+                .iter()
+                .find(|c| matches!(c.binding, Binding::SynthRegion(_)))
+                && let Binding::SynthRegion(key) = cand.binding
+                && self.trace.nodes[at].guard.holds(word)
+            {
+                let (reads, width) = cand
+                    .synth
+                    .as_ref()
+                    .map_or((&[][..], 0u32), |s| (s.reads.as_slice(), s.width));
+                run.fused_region(&cover.ins, reads, width, key, &cover.outs)
+                    .map_err(|why| {
+                        format!("cover {}..{}: {why}", cover.span.start, cover.span.end)
+                    })?;
+                at = cover.span.end as usize;
+                continue;
+            }
+            let node = &self.trace.nodes[at];
+            if !node.guard.holds(word) {
+                // An op the word skips leaves what it writes in place as
+                // it found it.
+                aliases.clear();
+                node.op.aliases(&mut aliases);
+                for &(out, into) in &aliases {
+                    let kept = run.held(into).ok().cloned();
+                    run.vals[out.0 as usize] = kept;
+                    if let Ok(resolved) = run.resolve(into)
+                        && let Some(p) = run.f64_partials.get(&resolved).cloned()
+                    {
+                        run.f64_partials.insert(out, p);
+                    }
+                }
+                at += 1;
+                continue;
+            }
+            run.op(&node.op)
+                .map_err(|why| format!("node {at}: {why}"))?;
+            at += 1;
+        }
+        let mut outs: Vec<Output> = Vec::new();
+        for output in &self.trace.outputs {
+            let written = match &self.trace.values[output.value.0 as usize].def {
+                Def::Op(node) => self.trace.nodes[*node as usize].guard.holds(word),
+                Def::Merge(arms) => arms.iter().any(|(_, guard)| guard.holds(word)),
+                _ => false,
+            };
+            if !written {
+                continue;
+            }
+            let (rows, width, values) = match run.held(output.value)? {
+                Held::Floats { rows, width, v } => (*rows, *width, Values::F32(v.as_ref().clone())),
+                Held::Ints { rows, width, v } => (*rows, *width, Values::I32(v.clone())),
+                Held::Opaque => return Err(format!("output `{}` holds no rows", output.name)),
+            };
+            match outs.iter_mut().find(|out| out.name == output.name) {
+                Some(out) => {
+                    if (out.rows, out.width) != (rows, width) {
+                        return Err(format!(
+                            "output `{}` is written at its layers in different shapes",
+                            output.name
+                        ));
+                    }
+                    out.layers = out.layers.max(1) + 1;
+                    match (&mut out.values, values) {
+                        (Values::F32(all), Values::F32(v)) => all.extend(v),
+                        (Values::I32(all), Values::I32(v)) => all.extend(v),
+                        _ => {
+                            return Err(format!(
+                                "output `{}` is written at its layers in different dtypes",
+                                output.name
+                            ));
+                        }
+                    }
+                }
+                None => outs.push(Output {
+                    name: output.name.clone(),
+                    layers: 0,
+                    rows,
+                    width,
+                    values,
+                }),
+            }
+        }
+        Ok(outs)
+    }
+}
+
+/// What a step reads out under `name`: `rows` of `width` a layer, stacked
+/// `layers` deep when it is written per layer (0 when it is not).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub name: String,
+    pub layers: u32,
+    pub rows: usize,
+    pub width: usize,
+    pub values: Values,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Values {
+    F32(Vec<f32>),
+    I32(Vec<i32>),
+}
+
+struct Run<'a> {
+    trace: &'a Trace,
+    vals: Vec<Option<Held>>,
+    word: u64,
+    positions: &'a [i32],
+    lanes: &'a mut Vec<Lane>,
+    group: Option<&'a Group>,
+    mesh: Option<&'a MeshComm>,
+    placed: &'a std::collections::BTreeMap<u32, Placed>,
+    regions: &'a std::collections::BTreeMap<u64, poem_loop::Region>,
+    context: Option<(u32, u32)>,
+    pre_allreduce: &'a [bool],
+    f64_partials: std::collections::HashMap<ValueId, Vec<f64>>,
+    /// A stream step's lanes ([`Forward::stream`]): each row's lane, the merges made ahead.
+    rows: Option<&'a stream::RowLanes>,
+}
+
+impl Run<'_> {
+    /// The value `id` reads as: a merge's arm the word takes.
+    fn resolve(&self, mut id: ValueId) -> Result<ValueId, String> {
+        if self.rows.is_some() {
+            // a stream step's merges are made row by row ahead of their readers
+            return Ok(id);
+        }
+        while let Def::Merge(arms) = &self.trace.values[id.0 as usize].def {
+            id = (arms.iter())
+                .find(|(_, g): &&(ValueId, Guard)| g.holds(self.word))
+                .map(|(v, _)| *v)
+                .ok_or_else(|| format!("no arm of value {} holds", id.0))?;
+        }
+        Ok(id)
+    }
+
+    fn held(&self, id: ValueId) -> Result<&Held, String> {
+        let at = self.resolve(id)?;
+        self.vals[at.0 as usize]
+            .as_ref()
+            .ok_or_else(|| format!("value {} is read before it is made", at.0))
+    }
+
+    fn floats(&self, id: ValueId) -> Result<Rows<'_>, String> {
+        match self.held(id)? {
+            Held::Floats { rows, width, v } => Ok(Rows {
+                rows: *rows,
+                width: *width,
+                v: v.as_slice(),
+            }),
+            _ => Err(format!("value {} is not floats", id.0)),
+        }
+    }
+
+    fn ints(&self, id: ValueId) -> Result<Ints<'_>, String> {
+        match self.held(id)? {
+            Held::Ints { rows, width, v } => Ok(Ints {
+                rows: *rows,
+                width: *width,
+                v,
+            }),
+            _ => Err(format!("value {} is not ints", id.0)),
+        }
+    }
+
+    fn opt_floats(&self, id: Option<ValueId>) -> Result<Option<Rows<'_>>, String> {
+        id.map(|v| self.floats(v)).transpose()
+    }
+
+    /// Lands `v` (`rows` of the value's width) as value `id`, rounded to
+    /// bf16 where the trace types it so.
+    fn put(&mut self, id: ValueId, rows: usize, v: Vec<f32>) -> Result<(), String> {
+        let ty = &self.trace.values[id.0 as usize].ty;
+        let width = v.len().checked_div(rows).unwrap_or_else(|| width(ty));
+        if v.len() != rows * width {
+            return Err(format!(
+                "value {}: {} values for {rows} rows",
+                id.0,
+                v.len()
+            ));
+        }
+        let keep_f32 = self
+            .pre_allreduce
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false);
+        let v = match ty {
+            Ty::Tensor {
+                dtype: Dtype::Bf16, ..
+            } if !keep_f32 => v.into_iter().map(bf16).collect(),
+            _ => v,
+        };
+        self.vals[id.0 as usize] = Some(Held::Floats {
+            rows,
+            width,
+            v: std::sync::Arc::new(v),
+        });
+        Ok(())
+    }
+
+    fn put_ints(&mut self, id: ValueId, rows: usize, width: usize, v: Vec<i32>) {
+        self.vals[id.0 as usize] = Some(Held::Ints { rows, width, v });
+    }
+
+    fn op(&mut self, op: &Operation) -> Result<(), String> {
+        match op {
+            Operation::Attn(op) => self.attn(op),
+            Operation::Elemwise(op) => self.elemwise(op),
+            Operation::Gather(op) => self.gather(op),
+            Operation::Linear(op) => self.linear(op),
+            Operation::Collective(op) => self.collective(op),
+            Operation::Conv(op) => self.conv(op),
+            Operation::Ssm(op) => self.ssm(op),
+            other => Err(format!("`{}` has no host forward", Operands::name(other))),
+        }
+    }
+
+    fn fused_region(
+        &mut self,
+        ins: &[ValueId],
+        reads: &[RegionRead],
+        region_width: u32,
+        key: u64,
+        outs: &[ValueId],
+    ) -> Result<(), String> {
+        let region = self.regions.get(&key).ok_or_else(|| {
+            format!("`fused.region` {key:016x} has no registered poem-loop Region")
+        })?;
+        let w = region_width as usize;
+        if w == 0 || region.width != region_width {
+            return Err(format!(
+                "`fused.region` {key:016x} width mismatch: op={region_width}, region={}",
+                region.width
+            ));
+        }
+        if ins.len() != region.params.len() {
+            return Err(format!(
+                "`fused.region` {key:016x}: {} inputs for {} region params",
+                ins.len(),
+                region.params.len()
+            ));
+        }
+        if outs.len() != region.results.len() {
+            return Err(format!(
+                "`fused.region` {key:016x}: {} outputs for {} region results",
+                outs.len(),
+                region.results.len()
+            ));
+        }
+        let row_width = outs
+            .first()
+            .map(|out| width(&self.trace.values[out.0 as usize].ty))
+            .unwrap_or(w);
+        if row_width == 0 || !row_width.is_multiple_of(w) {
+            return Err(format!(
+                "`fused.region` {key:016x}: output width {row_width} is not a multiple of {w}"
+            ));
+        }
+        let parts = row_width / w;
+        let rows = ins
+            .iter()
+            .enumerate()
+            .find_map(|(k, &v)| {
+                let read = reads.get(k).copied().unwrap_or_default();
+                if read.by.is_some() {
+                    return None;
+                }
+                let resolved = self.resolve(v).ok()?;
+                if matches!(self.trace.values[resolved.0 as usize].def, Def::Weight(_)) {
+                    return None;
+                }
+                match self.held(v).ok()? {
+                    Held::Floats { rows, .. } | Held::Ints { rows, .. } => Some(*rows),
+                    Held::Opaque => None,
+                }
+            })
+            .unwrap_or(self.positions.len());
+
+        let mut out_bufs: Vec<Vec<f32>> = (0..outs.len())
+            .map(|_| vec![0.0f32; rows * row_width])
+            .collect();
+        let mut args = Vec::with_capacity(ins.len());
+
+        for r in 0..rows {
+            for p in 0..parts {
+                args.clear();
+                for (k, (&v, &shape)) in ins.iter().zip(&region.params).enumerate() {
+                    let read = reads.get(k).copied().unwrap_or_default();
+                    let from = read.from as usize;
+                    match shape {
+                        poem_loop::Shape::Scalar => {
+                            let val = match self.held(v)? {
+                                Held::Floats {
+                                    rows: hr,
+                                    width: hw,
+                                    v: fv,
+                                } => {
+                                    if *hr == 1 && *hw == 1 {
+                                        fv[0]
+                                    } else if *hr >= rows && *hw == 1 {
+                                        fv[r]
+                                    } else {
+                                        return Err(format!(
+                                            "`fused.region` scalar input {} has shape {hr}x{hw}",
+                                            v.0
+                                        ));
+                                    }
+                                }
+                                Held::Ints {
+                                    rows: hr,
+                                    width: hw,
+                                    v: iv,
+                                } =>
+                                {
+                                    #[allow(clippy::cast_precision_loss)]
+                                    if *hr == 1 && *hw == 1 {
+                                        iv[0] as f32
+                                    } else if *hr >= rows && *hw == 1 {
+                                        iv[r] as f32
+                                    } else {
+                                        return Err(format!(
+                                            "`fused.region` scalar int input {} has shape {hr}x{hw}",
+                                            v.0
+                                        ));
+                                    }
+                                }
+                                Held::Opaque => {
+                                    return Err(format!("`fused.region` input {} is opaque", v.0));
+                                }
+                            };
+                            args.push(poem_loop::interp::Arg::Scalar(val));
+                        }
+                        poem_loop::Shape::Row => {
+                            let src_row = if let Some(by_idx) = read.by {
+                                let by_val = ins.get(by_idx as usize).copied().ok_or_else(|| {
+                                    format!(
+                                        "`fused.region` param {k} references invalid by index {by_idx}"
+                                    )
+                                })?;
+                                let idx = self.ints(by_val)?;
+                                let picked = idx.v.get(r).copied().ok_or_else(|| {
+                                    format!("`fused.region` gather index out of bounds at row {r}")
+                                })?;
+                                usize::try_from(picked).map_err(|_| {
+                                    format!(
+                                        "`fused.region` negative gather index {picked} at row {r}"
+                                    )
+                                })?
+                            } else {
+                                r
+                            };
+                            let t = self.floats(v)?;
+                            let row_idx = if read.by.is_none() && t.rows == 1 {
+                                0
+                            } else {
+                                src_row
+                            };
+                            if row_idx >= t.rows {
+                                return Err(format!(
+                                    "`fused.region` input {} row {row_idx} out of bounds ({})",
+                                    v.0, t.rows
+                                ));
+                            }
+                            let col = if from + (p + 1) * w <= t.width {
+                                from + p * w
+                            } else {
+                                from
+                            };
+                            if col + w > t.width {
+                                return Err(format!(
+                                    "`fused.region` input {} width {} too narrow for {col}..{}",
+                                    v.0,
+                                    t.width,
+                                    col + w
+                                ));
+                            }
+                            let base = row_idx * t.width + col;
+                            args.push(poem_loop::interp::Arg::Row(t.v[base..base + w].to_vec()));
+                        }
+                        other => {
+                            return Err(format!(
+                                "`fused.region` unsupported parameter shape {other:?}"
+                            ));
+                        }
+                    }
+                }
+                let results = poem_loop::interp::eval(region, &args)
+                    .map_err(|why| format!("`fused.region` {key:016x}: {why}"))?;
+                for (o, res) in results.into_iter().enumerate() {
+                    let dst = r * row_width + p * w;
+                    out_bufs[o][dst..dst + w].copy_from_slice(&res);
+                }
+            }
+        }
+        for (&out, buf) in outs.iter().zip(out_bufs) {
+            self.put(out, rows, buf)?;
+        }
+        Ok(())
+    }
+
+    /// A recurrent mixer: a short causal conv (`ssm.causal_conv1d` with `ConvOut::Residual`),
+    /// each channel over its last `conv_width` rows, no activation, its input added back
+    /// (`conv(x) + x`, as every engine's); a row at position 0 starts from a cleared state.
+    fn ssm(&mut self, op: &Ssm) -> Result<(), String> {
+        match *op {
+            Ssm::CausalConv1d {
+                x,
+                weight,
+                bias: None,
+                state,
+                coeff,
+                conv_width,
+                dilation: 1,
+                epilogue: poem_ir::ConvOut::Residual,
+                y,
+            } => {
+                let Def::Cache(c) = self.trace.values[state.0 as usize].def else {
+                    return Err("a short conv over no state".into());
+                };
+                let (xs, w) = (self.floats(x)?, self.floats(weight)?);
+                let (taps, ch) = (conv_width as usize, xs.width);
+                if w.v.len() != ch * taps {
+                    return Err(format!(
+                        "a short conv's taps: {} values for {ch} x {taps}",
+                        w.v.len()
+                    ));
+                }
+                // A row's own taps, a run of `taps` for each equal run of
+                // channels, added to the weight's.
+                let own = match coeff {
+                    Some(coeff) => {
+                        let k = self.floats(coeff)?;
+                        let groups = k.width / taps;
+                        if k.rows != xs.rows
+                            || groups == 0
+                            || !k.width.is_multiple_of(taps)
+                            || !ch.is_multiple_of(groups)
+                        {
+                            return Err(format!(
+                                "a short conv's own taps: {} wide for {ch} channels of {taps} taps",
+                                k.width
+                            ));
+                        }
+                        Some((k.v.to_vec(), groups))
+                    }
+                    None => None,
+                };
+                let (rows, xv, wv) = (xs.rows, xs.v.to_vec(), w.v.to_vec());
+                let lane = &mut self.lanes[c as usize];
+                let held = (taps - 1) * ch;
+                let mut out = Vec::with_capacity(rows * ch);
+                for r in 0..rows {
+                    if self.positions[r] == 0 || lane.hist.len() != held {
+                        lane.hist = vec![0.0; held];
+                    }
+                    let xr = &xv[r * ch..(r + 1) * ch];
+                    for i in 0..ch {
+                        let tap = |j: usize| match &own {
+                            Some((k, groups)) => {
+                                let g = i / (ch / groups);
+                                wv[i * taps + j] + k[(r * groups + g) * taps + j]
+                            }
+                            None => wv[i * taps + j],
+                        };
+                        let mut acc = tap(taps - 1) * xr[i];
+                        for j in 0..taps - 1 {
+                            acc += tap(j) * lane.hist[j * ch + i];
+                        }
+                        out.push(acc + xr[i]);
+                    }
+                    lane.hist.drain(..ch.min(held));
+                    lane.hist.extend_from_slice(&xr[..ch.min(held)]);
+                }
+                self.put(y, rows, out)
+            }
+            ref other => Err(format!("`{}` has no host forward", Operands::name(other))),
+        }
+    }
+
+    fn attn(&mut self, op: &Attn) -> Result<(), String> {
+        match *op {
+            Attn::Plan { plan, .. } => {
+                self.vals[plan.0 as usize] = Some(Held::Opaque);
+                Ok(())
+            }
+            Attn::KvAppend {
+                k,
+                v: Some(v),
+                cache,
+                ..
+            } => {
+                let Def::Cache(c) = self.trace.values[cache.0 as usize].def else {
+                    return Err("a kv append into no cache".into());
+                };
+                let (keys, values) = (self.floats(k)?, self.floats(v)?);
+                let rows: Vec<_> = (0..keys.rows)
+                    .map(|t| (keys.row(t).to_vec(), values.row(t).to_vec()))
+                    .collect();
+                let lane = &mut self.lanes[c as usize];
+                for (t, (k, v)) in rows.into_iter().enumerate() {
+                    let p = self.positions[t] as usize;
+                    if lane.k.len() <= p {
+                        lane.k.resize(p + 1, None);
+                        lane.v.resize(p + 1, None);
+                    }
+                    lane.k[p] = Some(k);
+                    lane.v[p] = Some(v);
+                }
+                Ok(())
+            }
+            // A step's lane states no attention mask (`step` takes none): the
+            // fire's masks, where an arm reads them, are every lane's "none".
+            Attn::Paged {
+                q,
+                cache,
+                mask: _,
+                selection: None,
+                bias,
+                floor: None,
+                window,
+                head_dim,
+                causal: true,
+                sm_scale,
+                selected: None,
+                rel,
+                o,
+                lse,
+                ..
+            } => {
+                let reach = Reach {
+                    window: window.map(|w| w as usize),
+                    rel: match (bias, rel) {
+                        (Some(b), Some(rel)) => Some((self.floats(b)?.v.to_vec(), rel)),
+                        (None, None) => None,
+                        _ => return Err("a relative bias without its extent".into()),
+                    },
+                };
+                self.attend(q, cache, head_dim as usize, sm_scale, &reach, o, lse)
+            }
+            Attn::ScoreCapture {
+                q,
+                cache,
+                head_dim,
+                q_heads,
+                sm_scale,
+                observe,
+                into,
+                scores,
+                ..
+            } => self.capture(
+                q,
+                cache,
+                head_dim as usize,
+                q_heads,
+                sm_scale,
+                observe,
+                into,
+                scores,
+            ),
+            Attn::ScorePages { keys, pages } => self.score_pages(keys, pages),
+            Attn::Paged { mask: Some(_), .. } => {
+                Err("a custom mask, which this forward does not read".into())
+            }
+            _ => self.attn_more(op),
+        }
+    }
+
+    /// Each row's query against its lane's keys up to its position (the last
+    /// `window` of them, itself included, where stated), each score plus its
+    /// row's relative bias at the key's distance below `extent` and the sum
+    /// times the log scale `1 + alpha · ln(n / floor)` past `floor` keys.
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        &mut self,
+        q: ValueId,
+        cache: ValueId,
+        hd: usize,
+        scale: f32,
+        reach: &Reach,
+        o: ValueId,
+        lse: Option<ValueId>,
+    ) -> Result<(), String> {
+        let Def::Cache(c) = self.trace.values[cache.0 as usize].def else {
+            return Err("attention over no cache".into());
+        };
+        let q = self.floats(q)?;
+        let lane = &self.lanes[c as usize];
+        let heads = q.width / hd;
+        let kv_heads = (lane.k.iter().flatten().next()).map_or(1, |k| k.len() / hd);
+        let group = heads / kv_heads.max(1);
+        let mut out = vec![0.0; q.rows * q.width];
+        let mut lses = vec![0.0; q.rows * heads];
+        for t in 0..q.rows {
+            let p = self.positions[t] as usize;
+            for h in 0..heads {
+                let qh = &q.row(t)[h * hd..(h + 1) * hd];
+                let kh = h / group;
+                let first = reach.window.map_or(0, |w| (p + 1).saturating_sub(w));
+                let tau = match &reach.rel {
+                    Some((_, rel)) if rel.log_alpha != 0.0 && rel.log_floor != 0 => {
+                        let ratio = (p + 1) as f32 / rel.log_floor as f32;
+                        if ratio > 1.0 {
+                            1.0 + rel.log_alpha * ratio.ln()
+                        } else {
+                            1.0
+                        }
+                    }
+                    _ => 1.0,
+                };
+                let mut scores = Vec::with_capacity(p + 1 - first);
+                for at in first..=p {
+                    let k = lane.k.get(at).and_then(Option::as_ref);
+                    let k = k.ok_or_else(|| format!("no key at position {at}"))?;
+                    let mut sc = dot(qh, &k[kh * hd..(kh + 1) * hd]) * scale;
+                    if let Some((table, rel)) = &reach.rel {
+                        let (d, extent) = (p - at, rel.extent as usize);
+                        if d < extent {
+                            sc += table[(t * heads + h) * extent + d];
+                        }
+                    }
+                    scores.push(sc * tau);
+                }
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f32 = scores.iter().map(|s| (s - max).exp()).sum();
+                let row = &mut out[t * q.width + h * hd..][..hd];
+                for (i, s) in scores.iter().enumerate() {
+                    let at = first + i;
+                    let w = (s - max).exp() / sum;
+                    let v = lane.v[at].as_ref().ok_or("a key without its value")?;
+                    for (o, v) in row.iter_mut().zip(&v[kh * hd..(kh + 1) * hd]) {
+                        *o += w * v;
+                    }
+                }
+                lses[t * heads + h] = max + sum.ln();
+            }
+        }
+        let rows = q.rows;
+        self.put(o, rows, out)?;
+        if let Some(lse) = lse {
+            self.put(lse, rows, lses)?;
+        }
+        Ok(())
+    }
+
+    /// The lane's attention mass a key of its load's context, averaged over
+    /// its last `observe` rows and over the model's `q_heads` query heads
+    /// (this rank's heads attended, each a `1 / q_heads` share), added to
+    /// `into`'s row, or to a zeroed one: one row for the lane (it captures;
+    /// this forward runs one lane).
+    #[allow(clippy::too_many_arguments)]
+    fn capture(
+        &mut self,
+        q: ValueId,
+        cache: ValueId,
+        hd: usize,
+        q_heads: u32,
+        scale: f32,
+        observe: u32,
+        into: Option<ValueId>,
+        scores: ValueId,
+    ) -> Result<(), String> {
+        let (context, _) = self.context.ok_or(
+            "a score capture is a mass a key of the load's context, and this forward was \
+             given no context (`Forward::at_context`)",
+        )?;
+        let Def::Cache(c) = self.trace.values[cache.0 as usize].def else {
+            return Err("a score capture over no cache".into());
+        };
+        let context = context as usize;
+        let mut out = match into {
+            Some(into) => {
+                let prior = self.floats(into)?;
+                if prior.v.len() != context {
+                    return Err(format!(
+                        "the row a score capture adds into holds {} keys, and the context {context}",
+                        prior.v.len()
+                    ));
+                }
+                prior.v.to_vec()
+            }
+            None => vec![0.0; context],
+        };
+        let q = self.floats(q)?;
+        let lane = &self.lanes[c as usize];
+        let heads = q.width / hd;
+        let kv_heads = (lane.k.iter().flatten().next()).map_or(1, |k| k.len() / hd);
+        let group = heads / kv_heads.max(1);
+        let observed = (observe as usize).min(q.rows);
+        let share = 1.0 / (observed as f32 * q_heads as f32);
+        #[allow(
+            clippy::needless_range_loop,
+            reason = "the index addresses more than one table"
+        )]
+        for t in q.rows - observed..q.rows {
+            let p = self.positions[t] as usize;
+            for h in 0..heads {
+                let qh = &q.row(t)[h * hd..(h + 1) * hd];
+                let kh = h / group;
+                let mut s = Vec::with_capacity(p + 1);
+                for at in 0..=p {
+                    let k = lane.k.get(at).and_then(Option::as_ref);
+                    let k = k.ok_or_else(|| format!("no key at position {at}"))?;
+                    s.push(dot(qh, &k[kh * hd..(kh + 1) * hd]) * scale);
+                }
+                let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f32 = s.iter().map(|s| (s - max).exp()).sum();
+                for (at, s) in s.iter().enumerate().take(context) {
+                    out[at] += (s - max).exp() / sum * share;
+                }
+            }
+        }
+        let lanes = usize::from(q.rows > 0);
+        out.truncate(lanes * context);
+        self.put(scores, lanes, out)
+    }
+
+    /// The lane's key row `keys` summed a kv page of its load's.
+    fn score_pages(&mut self, keys: ValueId, pages: ValueId) -> Result<(), String> {
+        let (_, page_size) = self.context.ok_or(
+            "a page's score sums the load's pages, and this forward was given no page size \
+             (`Forward::at_context`)",
+        )?;
+        let keys = self.floats(keys)?;
+        let rows = keys.rows;
+        let summed: Vec<f32> = keys
+            .v
+            .chunks(page_size.max(1) as usize)
+            .map(|page| page.iter().sum())
+            .collect();
+        self.put(pages, rows, summed)
+    }
+
+    fn elemwise(&mut self, op: &Elemwise) -> Result<(), String> {
+        match *op {
+            Elemwise::Rope {
+                q,
+                k,
+                positions,
+                head_dim,
+                theta,
+                turn,
+                freqs: None,
+                q_out,
+                k_out,
+            } => {
+                let hd = head_dim as usize;
+                let (pairs, span) = match turn {
+                    Turn::Partial { rotary_dim, span } => (rotary_dim as usize / 2, span as usize),
+                    Turn::Full { interleaved: false } => (hd / 2, hd / 2),
+                    other => return Err(format!("a rotary turn {other:?}")),
+                };
+                let pos = self.ints(positions)?.v.to_vec();
+                let turned = |rows: &Rows<'_>| {
+                    let mut v = rows.v.to_vec();
+                    for (t, &p) in pos.iter().enumerate().take(rows.rows) {
+                        for head in 0..rows.width / hd {
+                            let at = t * rows.width + head * hd;
+                            for i in 0..pairs {
+                                let inv = theta.powf(-(i as f32) / span as f32);
+                                let (sin, cos) = (p as f32 * inv).sin_cos();
+                                let (a, b) = (v[at + i], v[at + i + span]);
+                                v[at + i] = a * cos - b * sin;
+                                v[at + i + span] = b * cos + a * sin;
+                            }
+                        }
+                    }
+                    (rows.rows, v)
+                };
+                let (rows, qv) = turned(&self.floats(q)?);
+                let kv = k.map(|k| self.floats(k).map(|k| turned(&k))).transpose()?;
+                self.put(q_out, rows, qv)?;
+                if let (Some((rows, kv)), Some(k_out)) = (kv, k_out) {
+                    self.put(k_out, rows, kv)?;
+                }
+                Ok(())
+            }
+            _ => self.elemwise_more(op),
+        }
+    }
+
+    fn gather(&mut self, op: &Gather) -> Result<(), String> {
+        match op {
+            Gather::Slice {
+                x,
+                offset,
+                width,
+                y,
+            } => {
+                let a = self.floats(*x)?;
+                let (off, w) = (*offset as usize, *width as usize);
+                if off + w > a.width {
+                    return Err(format!(
+                        "gather.slice {off}..{} exceeds width {}",
+                        off + w,
+                        a.width
+                    ));
+                }
+                let mut out = Vec::with_capacity(a.rows * w);
+                for t in 0..a.rows {
+                    out.extend_from_slice(&a.row(t)[off..off + w]);
+                }
+                let rows = a.rows;
+                return self.put(*y, rows, out);
+            }
+            Gather::Transpose { x, dims, perm, y } => {
+                let a = self.floats(*x)?;
+                let rank = dims.len();
+                let mut in_strides = vec![1usize; rank];
+                for i in (0..rank.saturating_sub(1)).rev() {
+                    in_strides[i] = in_strides[i + 1] * dims[i + 1] as usize;
+                }
+                let out_dims: Vec<usize> = perm
+                    .iter()
+                    .map(|&p| dims[usize::from(p)] as usize)
+                    .collect();
+                let out_strides: Vec<usize> =
+                    perm.iter().map(|&p| in_strides[usize::from(p)]).collect();
+                let width = a.width;
+                let mut out = Vec::with_capacity(a.rows * width);
+                for t in 0..a.rows {
+                    let row = a.row(t);
+                    for i in 0..width {
+                        let mut rem = i;
+                        let mut src_i = 0usize;
+                        for ax in (0..rank).rev() {
+                            let coord = rem % out_dims[ax];
+                            rem /= out_dims[ax];
+                            src_i += coord * out_strides[ax];
+                        }
+                        out.push(row[src_i]);
+                    }
+                }
+                let rows = a.rows;
+                return self.put(*y, rows, out);
+            }
+            Gather::CodebookLut { indices, table, y } => {
+                let idx = self.floats(*indices)?;
+                let lut = self.floats(*table)?;
+                let n = lut.v.len();
+                let out: Vec<f32> = idx
+                    .v
+                    .iter()
+                    .map(|&v| lut.v[(v as usize).min(n.saturating_sub(1))])
+                    .collect();
+                let rows = idx.rows;
+                return self.put(*y, rows, out);
+            }
+            Gather::SplitCols { x, widths, outs } => {
+                let p = self.floats(*x)?;
+                let sum: usize = widths.iter().map(|&w| w as usize).sum();
+                if p.width != sum || widths.len() != outs.len() {
+                    return Err(format!(
+                        "a {} wide row cannot split into {:?}",
+                        p.width, widths
+                    ));
+                }
+                let rows = p.rows;
+                let mut parts: Vec<Vec<f32>> = widths
+                    .iter()
+                    .map(|&w| Vec::with_capacity(rows * w as usize))
+                    .collect();
+                for t in 0..rows {
+                    let row = p.row(t);
+                    let mut off = 0usize;
+                    for (i, &w) in widths.iter().enumerate() {
+                        let w = w as usize;
+                        parts[i].extend_from_slice(&row[off..off + w]);
+                        off += w;
+                    }
+                }
+                for (&out, data) in outs.iter().zip(parts) {
+                    self.put(out, rows, data)?;
+                }
+                return Ok(());
+            }
+            Gather::SplitHeads {
+                x,
+                heads,
+                left_dim,
+                right_dim,
+                left,
+                right,
+            } => {
+                let p = self.floats(*x)?;
+                let (h, ld, rd) = (*heads as usize, *left_dim as usize, *right_dim as usize);
+                let stride = ld + rd;
+                if p.width != h * stride {
+                    return Err(format!(
+                        "a {} wide row cannot split into {h} heads of ({ld}, {rd})",
+                        p.width
+                    ));
+                }
+                let (mut ls, mut rs) = (
+                    Vec::with_capacity(p.rows * h * ld),
+                    Vec::with_capacity(p.rows * h * rd),
+                );
+                for unit in p.v.chunks(stride) {
+                    ls.extend_from_slice(&unit[..ld]);
+                    rs.extend_from_slice(&unit[ld..]);
+                }
+                let rows = p.rows;
+                self.put(*left, rows, ls)?;
+                return self.put(*right, rows, rs);
+            }
+            _ => {}
+        }
+        match *op {
+            Gather::Embed {
+                ids,
+                weights: None,
+                table,
+                scales: None,
+                vocab,
+                concat: false,
+                y,
+            } => {
+                // A table of fewer rows than the vocabulary is this rank's
+                // band of it, the bands in rank order: a token another band
+                // holds looks up zeros, the ranks' rows summed after.
+                let rank = self
+                    .mesh
+                    .map(|m| m.tp_rank)
+                    .or_else(|| self.group.map(|g| g.rank))
+                    .unwrap_or(0);
+                let (ids, table) = (self.ints(ids)?, self.floats(table)?);
+                let first = if table.rows < vocab as usize {
+                    rank * table.rows
+                } else {
+                    0
+                };
+                let mut out = Vec::with_capacity(ids.rows * table.width);
+                for &id in ids.v {
+                    let id = usize::try_from(id).map_err(|_| "a negative token id")?;
+                    if id >= vocab as usize {
+                        return Err(format!("token {id} past the vocabulary"));
+                    }
+                    match id.checked_sub(first).filter(|at| *at < table.rows) {
+                        Some(at) => out.extend_from_slice(table.row(at)),
+                        None => out.extend(std::iter::repeat_n(0.0, table.width)),
+                    }
+                }
+                let rows = ids.rows;
+                self.put(y, rows, out)
+            }
+            Gather::Rows { x, rows, y } => {
+                let (xs, picks) = (self.floats(x)?, self.ints(rows)?);
+                let mut out = Vec::with_capacity(picks.rows * xs.width);
+                for &r in picks.v {
+                    out.extend_from_slice(xs.row(r as usize));
+                }
+                let rows = picks.rows;
+                self.put(y, rows, out)
+            }
+            _ => self.gather_more(op),
+        }
+    }
+
+    fn linear(&mut self, op: &Linear) -> Result<(), String> {
+        match *op {
+            Linear::Matmul {
+                act,
+                w,
+                input_scales: None,
+                scales: None,
+                quant: None,
+                y,
+                ..
+            } => {
+                let (a, w) = (self.floats(act)?, self.floats(w)?);
+                if a.width != w.width {
+                    return Err(format!("a product of {} by {}", a.width, w.width));
+                }
+                let keep_f64 = self
+                    .pre_allreduce
+                    .get(y.0 as usize)
+                    .copied()
+                    .unwrap_or(false);
+                let rows = a.rows;
+                if keep_f64 {
+                    let mut out64 = Vec::with_capacity(rows * w.rows);
+                    let mut out32 = Vec::with_capacity(rows * w.rows);
+                    for t in 0..rows {
+                        for o in 0..w.rows {
+                            let s = dot_f64(a.row(t), w.row(o));
+                            out64.push(s);
+                            out32.push(s as f32);
+                        }
+                    }
+                    self.f64_partials.insert(y, out64);
+                    self.put(y, rows, out32)
+                } else {
+                    let mut out = Vec::with_capacity(rows * w.rows);
+                    for t in 0..rows {
+                        out.extend((0..w.rows).map(|o| dot(a.row(t), w.row(o))));
+                    }
+                    self.put(y, rows, out)
+                }
+            }
+            // bias[row, h, d] = Σ_j r[row, h, j] · proj[j, d], f32.
+            Linear::RelBias {
+                x,
+                w,
+                heads,
+                d_rel,
+                extent,
+                y,
+            } => {
+                let (r, w) = (self.floats(x)?, self.floats(w)?);
+                let (heads, d_rel, extent) = (heads as usize, d_rel as usize, extent as usize);
+                if r.width != heads * d_rel || w.v.len() != d_rel * extent {
+                    return Err(format!(
+                        "a relative bias of {} features a row over {} profile values",
+                        r.width,
+                        w.v.len()
+                    ));
+                }
+                let mut out = vec![0.0f32; r.rows * heads * extent];
+                for t in 0..r.rows {
+                    for h in 0..heads {
+                        let rr = &r.row(t)[h * d_rel..(h + 1) * d_rel];
+                        let dst = &mut out[(t * heads + h) * extent..][..extent];
+                        for (j, &rj) in rr.iter().enumerate() {
+                            for (o, &pj) in dst.iter_mut().zip(&w.v[j * extent..(j + 1) * extent]) {
+                                *o += rj * pj;
+                            }
+                        }
+                    }
+                }
+                let rows = r.rows;
+                self.put(y, rows, out)
+            }
+            Linear::BatchedMatmul {
+                act,
+                w,
+                heads,
+                k,
+                n,
+                w_transposed,
+                y,
+            } => {
+                let (a, wb) = (self.floats(act)?, self.floats(w)?);
+                let (h_cnt, k_len, n_len) = (heads as usize, k as usize, n as usize);
+                if a.width != h_cnt * k_len {
+                    return Err(format!(
+                        "batched_matmul act width {} != heads {h_cnt} * k {k_len}",
+                        a.width
+                    ));
+                }
+                let mut out = Vec::with_capacity(a.rows * h_cnt * n_len);
+                for t in 0..a.rows {
+                    let a_row = a.row(t);
+                    for h in 0..h_cnt {
+                        let a_h = &a_row[h * k_len..(h + 1) * k_len];
+                        let w_head_base = h * n_len * k_len;
+                        for o in 0..n_len {
+                            let mut acc = 0.0f32;
+                            for ki in 0..k_len {
+                                let w_val = if w_transposed {
+                                    wb.v[w_head_base + o * k_len + ki]
+                                } else {
+                                    wb.v[w_head_base + ki * n_len + o]
+                                };
+                                acc += a_h[ki] * w_val;
+                            }
+                            out.push(acc);
+                        }
+                    }
+                }
+                let rows = a.rows;
+                self.put(y, rows, out)
+            }
+            Linear::LoraCorrect {
+                routes, y, y_out, ..
+            } => {
+                if self.ints(routes)?.v.iter().any(|&r| r >= 0) {
+                    return Err("an adapter's correction, which this forward does not run".into());
+                }
+                let resolved = self.resolve(y)?;
+                if let Some(p) = self.f64_partials.get(&resolved).cloned() {
+                    self.f64_partials.insert(y_out, p);
+                }
+                let ys = self.floats(y)?;
+                let (rows, v) = (ys.rows, ys.v.to_vec());
+                self.put(y_out, rows, v)
+            }
+            Linear::MoeRoute {
+                ids: None,
+                table: None,
+                logits,
+                bias: None,
+                scale: None,
+                hint: None,
+                experts,
+                top_k,
+                score: RouteScore::Softmax,
+                routes,
+                weights,
+            } => {
+                let l = self.floats(logits)?;
+                let (e, k) = (experts as usize, top_k as usize);
+                let (mut picks, mut ws) = (Vec::new(), Vec::new());
+                for t in 0..l.rows {
+                    let mut row = l.row(t)[..e].to_vec();
+                    let mut best = Vec::with_capacity(k);
+                    for _ in 0..k {
+                        let (at, v) = (row.iter().copied().enumerate()).fold(
+                            (usize::MAX, f32::NEG_INFINITY),
+                            |b, (i, v)| {
+                                if v > b.1 { (i, v) } else { b }
+                            },
+                        );
+                        row[at] = f32::NEG_INFINITY;
+                        best.push((at, v));
+                    }
+                    let max = best[0].1;
+                    let sum: f32 = best.iter().map(|(_, v)| (v - max).exp()).sum();
+                    for (at, v) in best {
+                        picks.push(at as i32);
+                        ws.push((v - max).exp() / sum);
+                    }
+                }
+                let rows = l.rows;
+                self.put_ints(routes, rows, k, picks);
+                self.put(weights, rows, ws)
+            }
+            // Sigmoid scores, the pick by them plus the bias where given, the
+            // picked scores the weights (renormalized where stated), scaled.
+            Linear::MoeRoute {
+                ids: None,
+                table: None,
+                logits,
+                bias,
+                scale: None,
+                hint: None,
+                experts,
+                top_k,
+                score:
+                    RouteScore::Sigmoid {
+                        renormalize,
+                        scaling,
+                    },
+                routes,
+                weights,
+            } => {
+                let l = self.floats(logits)?;
+                let bias = self.opt_floats(bias)?.map(|b| b.v.to_vec());
+                let (e, k) = (experts as usize, top_k as usize);
+                let (mut picks, mut ws) = (Vec::new(), Vec::new());
+                for t in 0..l.rows {
+                    let scores: Vec<f32> = l.row(t)[..e].iter().map(|v| sigmoid(*v)).collect();
+                    let mut keyed: Vec<f32> = (scores.iter().enumerate())
+                        .map(|(i, s)| s + bias.as_ref().map_or(0.0, |b| b[i]))
+                        .collect();
+                    let mut best = Vec::with_capacity(k);
+                    for _ in 0..k {
+                        let (at, _) = (keyed.iter().copied().enumerate()).fold(
+                            (usize::MAX, f32::NEG_INFINITY),
+                            |b, (i, v)| {
+                                if v > b.1 { (i, v) } else { b }
+                            },
+                        );
+                        keyed[at] = f32::NEG_INFINITY;
+                        best.push(at);
+                    }
+                    let sum: f32 = best.iter().map(|at| scores[*at]).sum();
+                    for at in best {
+                        let w = if renormalize {
+                            scores[at] / sum
+                        } else {
+                            scores[at]
+                        };
+                        picks.push(at as i32);
+                        ws.push(w * scaling);
+                    }
+                }
+                let rows = l.rows;
+                self.put_ints(routes, rows, k, picks);
+                self.put(weights, rows, ws)
+            }
+            // Sigmoid scores, the top-k routed experts picked by them plus
+            // the bias where given, then the `sink` experts past them always
+            // taken; every weight the expert's score, times
+            // `scaling · scale / (Σ + 1e-20)` (`moe_topk_sigmoid_sink`).
+            Linear::MoeRoute {
+                ids: None,
+                table: None,
+                logits,
+                bias,
+                scale,
+                hint: None,
+                experts,
+                top_k,
+                score: RouteScore::SigmoidSink { sink, scaling },
+                routes,
+                weights,
+            } => {
+                let l = self.floats(logits)?;
+                let bias = self.opt_floats(bias)?.map(|b| b.v.to_vec());
+                let gain = self.opt_floats(scale)?.map_or(1.0, |g| g.v[0]);
+                let (e, k, s) = (experts as usize, top_k as usize, sink as usize);
+                if l.width != e + s {
+                    return Err(format!(
+                        "the router's row is {} wide, not {e} routed and {s} sink experts",
+                        l.width
+                    ));
+                }
+                let (mut picks, mut ws) = (Vec::new(), Vec::new());
+                for t in 0..l.rows {
+                    let scores: Vec<f32> = l.row(t).iter().map(|v| sigmoid(*v)).collect();
+                    let mut keyed: Vec<f32> = (scores[..e].iter().enumerate())
+                        .map(|(i, s)| s + bias.as_ref().map_or(0.0, |b| b[i]))
+                        .collect();
+                    let mut taken = Vec::with_capacity(k + s);
+                    for _ in 0..k {
+                        let (at, _) = (keyed.iter().copied().enumerate()).fold(
+                            (usize::MAX, f32::NEG_INFINITY),
+                            |b, (i, v)| {
+                                if v > b.1 { (i, v) } else { b }
+                            },
+                        );
+                        keyed[at] = f32::NEG_INFINITY;
+                        taken.push(at);
+                    }
+                    taken.extend(e..e + s);
+                    let sum: f32 = taken.iter().map(|at| scores[*at]).sum();
+                    let factor = scaling * gain / (sum + 1e-20);
+                    for at in taken {
+                        picks.push(at as i32);
+                        ws.push(scores[at] * factor);
+                    }
+                }
+                let rows = l.rows;
+                self.put_ints(routes, rows, k + s, picks);
+                self.put(weights, rows, ws)
+            }
+            Linear::MoeSelect {
+                x,
+                bank,
+                bias: None,
+                routes,
+                input_scales: None,
+                quantized: false,
+                quant: None,
+                y,
+            } => {
+                let (xs, bank, r) = (self.floats(x)?, self.floats(bank)?, self.ints(routes)?);
+                let count = r.rows * r.width;
+                let by_token = if xs.rows == count {
+                    false
+                } else if xs.rows == r.rows {
+                    true
+                } else {
+                    return Err(format!(
+                        "a select of {} rows over {} routes of {} tokens",
+                        xs.rows, count, r.rows
+                    ));
+                };
+                let n = bank.width / xs.width.max(1);
+                let mut out = vec![0.0; count * n];
+                for (route, &e) in r.v.iter().enumerate() {
+                    let Ok(e) = usize::try_from(e) else {
+                        continue;
+                    };
+                    if e >= bank.rows {
+                        return Err(format!("route to expert {e} of {}", bank.rows));
+                    }
+                    let row = xs.row(if by_token { route / r.width } else { route });
+                    let plane = bank.row(e);
+                    for (o, w) in out[route * n..(route + 1) * n]
+                        .iter_mut()
+                        .zip(plane.chunks(xs.width))
+                    {
+                        *o = dot(row, w);
+                    }
+                }
+                self.put(y, count, out)
+            }
+            Linear::MoeCombine {
+                routed,
+                weights: Some(weights),
+                shared: None,
+                y,
+            } => {
+                let (r, w) = (self.floats(routed)?, self.floats(weights)?);
+                let k = w.width;
+                let mut out = vec![0.0; w.rows * r.width];
+                for t in 0..w.rows {
+                    let o = &mut out[t * r.width..(t + 1) * r.width];
+                    for j in 0..k {
+                        let wt = w.v[t * k + j];
+                        for (o, v) in o.iter_mut().zip(r.row(t * k + j)) {
+                            *o += wt * v;
+                        }
+                    }
+                }
+                let rows = w.rows;
+                self.put(y, rows, out)
+            }
+            _ => Err(format!("`{}` has no host forward", Operands::name(op))),
+        }
+    }
+
+    fn collective_endpoint(
+        &self,
+        comm: poem_ir::CommId,
+    ) -> Result<(usize, &Arc<Exchange>), String> {
+        if let Some(mesh) = self.mesh
+            && let Some(ep) = mesh.collective(comm)
+        {
+            return Ok(ep);
+        }
+        if let Some(group) = self.group {
+            return Ok((group.rank, &group.exchange));
+        }
+        Err(format!(
+            "a collective on {comm:?} with no bound group or mesh communicator"
+        ))
+    }
+
+    fn collective(&mut self, op: &Collective) -> Result<(), String> {
+        match *op {
+            // Point-to-point pipeline send across stages.
+            Collective::Send { x, comm, tag, .. } => {
+                let mesh = self
+                    .mesh
+                    .ok_or_else(|| format!("Collective::Send on {comm:?} has no bound mesh"))?;
+                let payload = match self.held(x)? {
+                    Held::Floats { rows, width, v } => P2pPayload::Floats {
+                        rows: *rows,
+                        width: *width,
+                        v: v.as_ref().clone(),
+                    },
+                    Held::Ints { rows, width, v } => P2pPayload::Ints {
+                        rows: *rows,
+                        width: *width,
+                        v: v.clone(),
+                    },
+                    Held::Opaque => {
+                        return Err(format!("Collective::Send cannot send opaque value {}", x.0));
+                    }
+                };
+                mesh.send_p2p(comm, tag, payload)
+            }
+            // Point-to-point pipeline receive from upstream stage.
+            Collective::Recv { comm, tag, y, .. } => {
+                let mesh = self
+                    .mesh
+                    .ok_or_else(|| format!("Collective::Recv on {comm:?} has no bound mesh"))?;
+                match mesh.recv_p2p(comm, tag)? {
+                    P2pPayload::Floats { rows, width: _, v } => self.put(y, rows, v),
+                    P2pPayload::Ints { rows, width, v } => {
+                        self.put_ints(y, rows, width, v);
+                        Ok(())
+                    }
+                }
+            }
+            // A sum's terms added in rank order, so every rank lands the
+            // same bits.
+            Collective::AllReduce { buf, buf_out, comm } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some((_, client)) = self.mesh.and_then(|m| m.remote_collective(comm)) {
+                    use comm::{CollectiveBackend, ReduceOp};
+                    let held = self.floats(buf)?;
+                    let rows = held.rows;
+                    let mut data = held.v.to_vec();
+                    client
+                        .lock()
+                        .map_err(|_| "remote collective mutex poisoned".to_string())?
+                        .all_reduce_f32(comm, ReduceOp::Sum, &mut data)
+                        .map_err(|e| format!("remote AllReduce on {comm:?}: {e}"))?;
+                    return self.put(buf_out, rows, data);
+                }
+                let (rank, exchange) = self.collective_endpoint(comm)?;
+                let resolved = self.resolve(buf)?;
+                let held = self.floats(buf)?;
+                let rows = held.rows;
+                let mine64 = self
+                    .f64_partials
+                    .get(&resolved)
+                    .cloned()
+                    .unwrap_or_else(|| held.v.iter().map(|&x| f64::from(x)).collect());
+                let all = exchange.all(rank, Post::Floats64 { rows, v: mine64 });
+                let len = match &*all[0] {
+                    Post::Floats64 { v, .. } => v.len(),
+                    _ => return Err("a peer posted no f64 rows to AllReduce".into()),
+                };
+                let mut sum = vec![0.0f64; len];
+                for post in &all {
+                    let Post::Floats64 { v, .. } = &**post else {
+                        return Err("a peer posted no rows to a sum".into());
+                    };
+                    if v.len() != sum.len() {
+                        return Err("the ranks' terms differ in size".into());
+                    }
+                    for (s, &v) in sum.iter_mut().zip(v) {
+                        *s += v;
+                    }
+                }
+                let reduced: Vec<f32> = sum.into_iter().map(|s| s as f32).collect();
+                self.put(buf_out, rows, reduced)
+            }
+            // Each row the ranks' shares of it side by side, in rank order.
+            Collective::AllGather { x, y, comm } => {
+                let (rank, exchange) = self.collective_endpoint(comm)?;
+                let held = self.floats(x)?;
+                let (rows, width, mine) = (held.rows, held.width, held.v.to_vec());
+                let all = exchange.all(rank, Post::Floats { rows, v: mine });
+                let mut out = Vec::with_capacity(rows * width * all.len());
+                for t in 0..rows {
+                    for post in &all {
+                        let Post::Floats { v, .. } = &**post else {
+                            return Err("a peer posted no rows to a gather".into());
+                        };
+                        out.extend_from_slice(&v[t * width..(t + 1) * width]);
+                    }
+                }
+                self.put(y, rows, out)
+            }
+            Collective::Dispatch {
+                x,
+                routes,
+                weights,
+                top_k,
+                layer,
+                slots,
+                comm,
+                rows,
+                local,
+                row_weights,
+                origin,
+                counts,
+                ..
+            } => {
+                let (rank, exchange) = self.collective_endpoint(comm)?;
+                let xs = self.floats(x)?;
+                let r = self.ints(routes)?;
+                let w = self.opt_floats(weights)?;
+                let k = top_k as usize;
+                if r.width != k || r.rows != xs.rows {
+                    return Err("routes are not [rows, top_k]".into());
+                }
+                let post = Post::Tokens {
+                    rows: xs.rows,
+                    x: xs.v.to_vec(),
+                    routes: r.v.to_vec(),
+                    weights: w.map_or(Vec::new(), |w| w.v.to_vec()),
+                };
+                let all = exchange.all(rank, post);
+                let place = self
+                    .placed
+                    .get(&layer)
+                    .ok_or("a dispatch of no placement")?;
+                let slots = slots as usize;
+                let tokens = (all.iter())
+                    .map(|p| match &**p {
+                        Post::Tokens { rows, .. } => *rows,
+                        Post::Outputs { .. } | Post::Floats { .. } | Post::Floats64 { .. } => 0,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let cap = all.len() * tokens;
+                let width = xs.width;
+                let mut land = Vec::with_capacity(cap * width);
+                let mut slot_of = Vec::with_capacity(cap * k);
+                let mut landed_w = Vec::with_capacity(cap * k);
+                let mut from = Vec::with_capacity(cap);
+                let mut tally = vec![0i32; slots];
+                for (s, post) in all.iter().enumerate() {
+                    let Post::Tokens {
+                        rows: n,
+                        x,
+                        routes,
+                        weights,
+                    } = &**post
+                    else {
+                        return Err(format!("rank {s} fired another collective"));
+                    };
+                    for t in 0..*n {
+                        let here: Vec<i32> = (0..k)
+                            .map(|j| {
+                                let e = routes[t * k + j];
+                                if e < 0 {
+                                    return -1;
+                                }
+                                let row = &place.table[e as usize * place.stride..];
+                                let replica = (s + t * k + j) % row[0] as usize;
+                                let p = row[1 + replica] as usize;
+                                if p / slots == rank {
+                                    (p % slots) as i32
+                                } else {
+                                    -1
+                                }
+                            })
+                            .collect();
+                        if here.iter().all(|&l| l < 0) {
+                            continue;
+                        }
+                        land.extend_from_slice(&x[t * width..(t + 1) * width]);
+                        for (j, &l) in here.iter().enumerate() {
+                            if l >= 0 {
+                                tally[l as usize] += 1;
+                            }
+                            let wt = weights.get(t * k + j).copied().unwrap_or(0.0);
+                            landed_w.push(if l >= 0 { wt } else { 0.0 });
+                        }
+                        slot_of.extend(here);
+                        from.push((s * tokens + t) as i32);
+                    }
+                }
+                land.resize(cap * width, f32::NAN);
+                slot_of.resize(cap * k, -1);
+                landed_w.resize(cap * k, 0.0);
+                from.resize(cap, -1);
+                self.put(rows, cap, land)?;
+                self.put_ints(local, cap, k, slot_of);
+                if let Some(rw) = row_weights {
+                    self.put(rw, cap, landed_w)?;
+                }
+                self.put_ints(origin, cap, 1, from);
+                self.put_ints(counts, slots, 1, tally);
+                Ok(())
+            }
+            Collective::Combine {
+                y,
+                origin,
+                local,
+                top_k,
+                comm,
+                routed,
+                ..
+            } => {
+                let (rank, exchange) = self.collective_endpoint(comm)?;
+                let ys = self.floats(y)?;
+                let k = top_k as usize;
+                let post = Post::Outputs {
+                    y: ys.v.to_vec(),
+                    origin: self.ints(origin)?.v.to_vec(),
+                    local: self.ints(local)?.v.to_vec(),
+                };
+                let width = ys.width;
+                let all = exchange.all(rank, post);
+                let cap = match &*all[rank] {
+                    Post::Outputs { origin, .. } => origin.len(),
+                    Post::Tokens { .. } | Post::Floats { .. } | Post::Floats64 { .. } => 0,
+                };
+                let tokens = cap / all.len();
+                // This rank's tokens, `tokens` the most any rank brought:
+                // its rows are read off the origins every rank returns.
+                let mine = self.positions.len();
+                if mine > tokens {
+                    return Err(format!(
+                        "{mine} tokens past the {tokens} a dispatch carried"
+                    ));
+                }
+                let mut out = vec![f32::NAN; mine * k * width];
+                for (d, post) in all.iter().enumerate() {
+                    let Post::Outputs { y, origin, local } = &**post else {
+                        return Err(format!("rank {d} fired another collective"));
+                    };
+                    for (i, &o) in origin.iter().enumerate() {
+                        if o < 0 || o as usize / tokens != rank {
+                            continue;
+                        }
+                        let t = o as usize % tokens;
+                        for j in 0..k {
+                            if local[i * k + j] < 0 {
+                                continue;
+                            }
+                            let src = &y[(i * k + j) * width..(i * k + j + 1) * width];
+                            out[(t * k + j) * width..(t * k + j + 1) * width].copy_from_slice(src);
+                        }
+                    }
+                }
+                self.put(routed, mine * k, out)
+            }
+            _ => Err(format!("`{}` has no host forward", Operands::name(op))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poem_ir::{Output as IrOutput, Param, ParamLayout, ParamPlacement, UnaryOp};
+
+    #[test]
+    fn fused_region_runs_through_poem_loop_interpreter() {
+        // Build a minimal trace: Embed -> Act(Silu) -> Softcap so chain::fold produces a Fused::Region.
+        let mut trace = Trace {
+            name: "cpu_region_test".into(),
+            platform: poem_ir::Platform::Cuda,
+            params: Vec::new(),
+            caches: Vec::new(),
+            values: Vec::new(),
+            nodes: Vec::new(),
+            outputs: Vec::new(),
+            drafter: None,
+            facts: poem_ir::Facts::default(),
+            inputs: Vec::new(),
+            covers: Vec::new(),
+            cover_hints: Vec::new(),
+            banks: Vec::new(),
+            ragged_axes: Vec::new(),
+        };
+        let w = 8u64;
+        trace.params.push(Param {
+            name: "embed".into(),
+            shape: vec![4, w],
+            dtype: Dtype::Bf16,
+            source: ParamSource::Checkpoint,
+            shard: Split::Replicated,
+            layout: ParamLayout::Natural,
+            placement: ParamPlacement::Device,
+            experts: None,
+        });
+        let push_val =
+            |trace: &mut Trace, def: Def, rows: Dim, cols: u64, dtype: Dtype| -> ValueId {
+                let id = ValueId(trace.values.len() as u32);
+                trace.values.push(poem_ir::ValueDecl {
+                    def,
+                    ty: Ty::Tensor {
+                        shape: vec![rows, Dim::Const(cols)],
+                        dtype,
+                    },
+                });
+                id
+            };
+        let ids = push_val(
+            &mut trace,
+            Def::Input(RuntimeInput::Tokens),
+            Dim::Tokens,
+            1,
+            Dtype::I32,
+        );
+        let table = push_val(&mut trace, Def::Weight(0), Dim::Const(4), w, Dtype::Bf16);
+        let e = push_val(&mut trace, Def::Op(0), Dim::Tokens, w, Dtype::Bf16);
+        trace.nodes.push(poem_ir::Node {
+            op: Operation::Gather(Gather::Embed {
+                ids,
+                weights: None,
+                table,
+                scales: None,
+                vocab: 4,
+                concat: false,
+                y: e,
+            }),
+            guard: Guard::Always,
+        });
+        let a = push_val(&mut trace, Def::Op(1), Dim::Tokens, w, Dtype::Bf16);
+        trace.nodes.push(poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Unary {
+                x: e,
+                op: UnaryOp::Silu,
+                y: a,
+            }),
+            guard: Guard::Always,
+        });
+        let y = push_val(&mut trace, Def::Op(2), Dim::Tokens, w, Dtype::Bf16);
+        trace.nodes.push(poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Binary {
+                x: a,
+                y: e,
+                op: poem_ir::BinaryOp::Add,
+                z: y,
+            }),
+            guard: Guard::Always,
+        });
+        trace.outputs.push(IrOutput {
+            name: "out".into(),
+            value: y,
+            grid: None,
+            planes: Vec::new(),
+        });
+
+        let weights = |_name: &str, n: usize| -> Vec<f32> {
+            (0..n).map(|i| ((i as f32) - 12.0) * 0.125).collect()
+        };
+
+        let mut unfused = Forward::new(trace.clone(), None, &weights).expect("unfused forward");
+        let want = unfused.step(&[0, 2, 3], 0, 0).expect("unfused step");
+
+        let (folded_trace, regions) =
+            poem_compiler::fuse::cover::annotate_chains(trace, &|_region, _ins, _outs| true);
+        assert!(
+            folded_trace.covers.iter().any(|c| c
+                .candidates
+                .iter()
+                .any(|cand| matches!(cand.binding, Binding::SynthRegion(_)))),
+            "expected annotate_chains to produce a Binding::SynthRegion cover"
+        );
+        let mut folded = Forward::new(folded_trace, None, &weights)
+            .expect("folded forward")
+            .with_regions(regions);
+        let got = folded.step(&[0, 2, 3], 0, 0).expect("folded step");
+
+        assert_eq!(got.len(), want.len());
+        match (&got[0].values, &want[0].values) {
+            (Values::F32(g), Values::F32(w)) => {
+                assert_eq!(g.len(), w.len());
+                for (i, (gv, wv)) in g.iter().zip(w).enumerate() {
+                    assert!(
+                        (gv - wv).abs() <= 1e-2,
+                        "mismatch at {i}: got {gv}, want {wv}"
+                    );
+                }
+            }
+            other => panic!("unexpected output values: {other:?}"),
+        }
+    }
+}

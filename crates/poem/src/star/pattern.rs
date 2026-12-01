@@ -702,7 +702,10 @@ fn unpack_tma_dims3<'v>(v: Star<'v>, default_z: u32) -> anyhow::Result<[u32; 3]>
     } else if let Some(list) = starlark::values::list::ListRef::from_value(v) {
         list.content()
     } else {
-        anyhow::bail!("TMA dims/box_dims must be a 2- or 3-element list/tuple, got {}", v.get_type());
+        anyhow::bail!(
+            "TMA dims/box_dims must be a 2- or 3-element list/tuple, got {}",
+            v.get_type()
+        );
     };
     match items.len() {
         2 => Ok([unpack_u32(items[0])?, unpack_u32(items[1])?, default_z]),
@@ -1309,8 +1312,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = 0)] plan_bytes: i64,
     ) -> anyhow::Result<LaunchPassValue> {
         let smem_u32 = u32::try_from(if smem > 0 { smem } else { shared_mem_bytes }).unwrap_or(0);
-        let cluster_u32 =
-            u32::try_from(cluster).map_err(|_| anyhow::anyhow!("launch: negative cluster {cluster}"))?;
+        let cluster_u32 = u32::try_from(cluster)
+            .map_err(|_| anyhow::anyhow!("launch: negative cluster {cluster}"))?;
         let tg_mem = match threadgroup_mem {
             NoneOr::None => Vec::new(),
             NoneOr::Other(list) => list

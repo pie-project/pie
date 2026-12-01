@@ -21,7 +21,7 @@ class ServerTest {
     fun runsAPythonInferletInProcess(): Unit = runBlocking {
         val model = System.getenv("PIE_MODEL").orEmpty()
         assumeTrue(model.isNotEmpty(), "PIE_MODEL is not set")
-        val quickstart = File("../../../examples/quickstart-py/main.py")
+        val quickstart = File("../../../inferlets/quickstart-py/main.py")
         val server = PieServer.start(
             model = File(model),
             home = Files.createTempDirectory("pie").toFile(),

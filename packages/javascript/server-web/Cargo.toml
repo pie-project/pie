@@ -16,7 +16,7 @@ path = "rust/lib.rs"
 [dependencies]
 runtime = { path = "../../../crates/runtime" }
 server = { path = "../../../crates/server", default-features = false, features = ["wgpu"] }
-engine-wgpu = { path = "../../../crates/engine-wgpu", features = ["wgpu"] }
+backend-wgpu = { path = "../../../crates/backend-wgpu", features = ["wgpu"] }
 ztensor = { workspace = true }
 web-std = { path = "../../../crates/web-std" }
 anyhow = "1.0"

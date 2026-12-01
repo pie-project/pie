@@ -456,7 +456,7 @@ fn artifact_name(path: &Path) -> String {
               would be a parameter list with a name"
 )]
 #[cfg_attr(
-    not(feature = "engine-cuda"),
+    not(feature = "backend-cuda"),
     allow(
         unused_variables,
         unreachable_code,
@@ -505,12 +505,12 @@ fn create_engine_group(
 }
 
 fn embedded_opts_for_device(base_opts: &EngineOptions, device: String) -> EngineOptions {
-    #[cfg(not(feature = "engine-cuda"))]
+    #[cfg(not(feature = "backend-cuda"))]
     let _ = &device;
 
     #[allow(unreachable_patterns)]
     match base_opts {
-        #[cfg(feature = "engine-cuda")]
+        #[cfg(feature = "backend-cuda")]
         EngineOptions::Cuda(opts) => {
             let mut opts = opts.clone();
             opts.device = device;
@@ -521,7 +521,7 @@ fn embedded_opts_for_device(base_opts: &EngineOptions, device: String) -> Engine
 }
 
 fn apply_embedded_verbose(options: &mut EngineOptions, verbose: bool) {
-    #[cfg(feature = "engine-cuda")]
+    #[cfg(feature = "backend-cuda")]
     #[allow(
         irrefutable_let_patterns,
         reason = "`EngineOptions` has one variant in a CUDA-only build"
@@ -530,7 +530,7 @@ fn apply_embedded_verbose(options: &mut EngineOptions, verbose: bool) {
         opts.verbose = verbose;
     }
 
-    #[cfg(not(feature = "engine-cuda"))]
+    #[cfg(not(feature = "backend-cuda"))]
     let _ = (options, verbose);
 }
 

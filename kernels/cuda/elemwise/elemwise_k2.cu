@@ -2,7 +2,7 @@
  * Pie CUDA Phase K2 Single-Pass Elementwise, Norm, Activation & Merge Kernels
  * (`kernels/cuda/elemwise/elemwise_k2.cu`).
  *
- * Standalone v6 Tier-1 CUDA source runtime-JIT'd by `engine-cuda::jit::compile_nvrtc`
+ * Standalone v6 Tier-1 CUDA source runtime-JIT'd by `backend-cuda::jit::compile_nvrtc`
  * against `pie_layout.cuh` and `device.cuh`. Every kernel accepts `const pie::PieWindow* win`
  * so CUDA Graph capture & moving-window replay work without recompilation.
  */

@@ -4,11 +4,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-WASM_CRATES=(pie-browser runtime engine-wgpu engine-gpu kernels-slang web-std wasmtime-web
+WASM_CRATES=(pie-browser runtime backend-wgpu backend-gpu kernels-slang web-std wasmtime-web
   checkpoint ztensor ztensor-compat tokenizer grammar chat-template
   pie-poem-ir pie-poem pie-poem-compiler engine shard pie-poem-exec pie-eta-ir pie-eta-dsl eta-compiler
   eta-exec waker ids pie-dtype)
-NATIVE_CRATES=(pie-browser runtime engine-wgpu kernels-slang web-std wasmtime-web)
+NATIVE_CRATES=(pie-browser runtime backend-wgpu kernels-slang web-std wasmtime-web)
 
 pkgs() { for c in "$@"; do printf -- '-p %s ' "$c"; done; }
 
@@ -19,7 +19,7 @@ echo "== wasm32: clippy"
 # The tab's lint: the workspace's, plus std's clocks, which panic there.
 export CLIPPY_CONF_DIR="$PWD/scripts/clippy-wasm32"
 CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
-  $(pkgs "${WASM_CRATES[@]}") --features engine-wgpu/wgpu -- -D warnings
+  $(pkgs "${WASM_CRATES[@]}") --features backend-wgpu/wgpu -- -D warnings
 # Crates whose default feature enables `net` (excluded on wasm32):
 CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
   -p pie-client --no-default-features -- -D warnings
@@ -29,8 +29,8 @@ CARGO_TARGET_DIR=target-wasm cargo clippy --target wasm32-unknown-unknown \
 unset CLIPPY_CONF_DIR
 
 echo "== native, wgpu feature: clippy + tests"
-cargo clippy $(pkgs "${NATIVE_CRATES[@]}") --features engine-wgpu/wgpu -- -D warnings
-cargo test -q $(pkgs "${NATIVE_CRATES[@]}") --features engine-wgpu/wgpu
+cargo clippy $(pkgs "${NATIVE_CRATES[@]}") --features backend-wgpu/wgpu -- -D warnings
+cargo test -q $(pkgs "${NATIVE_CRATES[@]}") --features backend-wgpu/wgpu
 
 echo "== javascript"
 for f in packages/javascript/server-web/src/*.mjs tests/browser/*.mjs tests/browser/tools/*.mjs; do

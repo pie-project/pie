@@ -518,7 +518,11 @@ fn a_projection_cut_into_two_halves_lands_as_one_fused_op() {
     });
     assert_eq!(
         ops(&fuse(t, &["fused.matmul_split_rows"])),
-        ["fused.matmul_split_rows", "elemwise.unary", "elemwise.unary"]
+        [
+            "fused.matmul_split_rows",
+            "elemwise.unary",
+            "elemwise.unary"
+        ]
     );
 }
 
@@ -1062,7 +1066,11 @@ fn a_matmul_and_the_split_of_its_row_fold_into_one_op() {
     );
     assert_eq!(
         ops(&fused),
-        ["fused.matmul_split_rows", "elemwise.unary", "elemwise.unary"]
+        [
+            "fused.matmul_split_rows",
+            "elemwise.unary",
+            "elemwise.unary"
+        ]
     );
 }
 
@@ -1103,7 +1111,10 @@ fn an_mhc_norm_read_elsewhere_stays_written() {
         "normed read elsewhere must not fuse: {:?}",
         ops(&fused)
     );
-    assert_eq!(ops(&fused).last().map(String::as_str), Some("elemwise.unary"));
+    assert_eq!(
+        ops(&fused).last().map(String::as_str),
+        Some("elemwise.unary")
+    );
 }
 
 /// One gated-delta decode step (one key head, two value heads of 128), the

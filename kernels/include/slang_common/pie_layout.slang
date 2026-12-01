@@ -1,9 +1,9 @@
 // Pie Vulkan / WebGPU Physical Memory Layout ABI Contract
 // (`kernels/include/slang_common/pie_layout.slang`).
 //
-// Shared contract between `crates/engine-gpu` (`engine-vulkan`, `engine-wgpu`)
+// Shared contract between `crates/backend-gpu` (`backend-vulkan`, `backend-wgpu`)
 // and `kernels/vulkan/` + `kernels/wgpu/` Slang shaders.
-// Verified against `crates/engine-gpu/src/layout_abi.rs`.
+// Verified against `crates/backend-gpu/src/layout_abi.rs`.
 
 #pragma once
 
@@ -37,7 +37,7 @@ struct PieSeqKvMeta {
     uint flags;
 };
 
-// Sliding-ring KV page descriptor for `engine-gpu` windowed attention.
+// Sliding-ring KV page descriptor for `backend-gpu` windowed attention.
 // Size: 32 bytes, alignment: 4 bytes.
 struct PieKvRingMeta {
     uint seg_words;

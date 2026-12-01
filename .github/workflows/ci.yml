@@ -44,7 +44,7 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --no-deps --all-targets $(bash scripts/ci/members.sh pie-server-node pie-server-py) -- -D warnings
       - name: cargo clippy (CUDA crate, cuda feature)
-        run: cargo clippy --no-deps --all-targets -p engine-cuda --features cuda -- -D warnings
+        run: cargo clippy --no-deps --all-targets -p backend-cuda --features cuda -- -D warnings
       - name: cargo clippy (servers, no engine)
         run: cargo clippy --no-deps --all-targets -p pie-server-node -p pie-server-py --no-default-features -- -D warnings
       # The server an app embeds: no gateway or controller links.
@@ -52,7 +52,7 @@ jobs:
         run: cargo clippy --no-deps --all-targets -p server --no-default-features -- -D warnings
 
   apple:
-    name: "apple: engine-metal clippy + libpie for iOS"
+    name: "apple: backend-metal clippy + libpie for iOS"
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -60,10 +60,10 @@ jobs:
         with:
           cache-key: ${{ runner.os }}-apple
       - run: rustup target add aarch64-apple-ios
-      # engine-metal's device half is `cfg(target_vendor = "apple")`, and its
+      # backend-metal's device half is `cfg(target_vendor = "apple")`, and its
       # C dependencies build only against an Apple SDK.
-      - name: cargo clippy (engine-metal)
-        run: cargo clippy --no-deps --all-targets -p engine-metal -- -D warnings
+      - name: cargo clippy (backend-metal)
+        run: cargo clippy --no-deps --all-targets -p backend-metal -- -D warnings
       - name: cargo check (libpie for iOS)
         run: cargo check -p pie-c --target aarch64-apple-ios
 
@@ -96,19 +96,19 @@ jobs:
       # `--all-targets` so benches and `tests/*.rs` that stopped compiling
       # are red here rather than nowhere.
       - name: cargo build (all targets)
-        run: cargo build --workspace --all-targets --exclude pie-server-py --exclude pie-server-node --exclude engine-cuda
+        run: cargo build --workspace --all-targets --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda
       # nextest runs the test binaries side by side, where `cargo test` runs
       # them one after another. It tests the package set the build above
       # built, so it links what is already compiled rather than unifying
       # features anew. inferlet holds the workspace's one doctest.
-      # Left out: engine-xla's a_masked_prompt_runs_the_ladders_programs lays
+      # Left out: backend-xla's a_masked_prompt_runs_the_ladders_programs lays
       # every ladder program of a 0.8B hybrid over a dry device, 14.7 GB
       # resident at its peak, past what a 16 GB runner holds beside the other
       # binaries (it lost the runner); the TPU gate runs it.
       - name: cargo test
         run: |
-          cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude engine-cuda --no-fail-fast \
-            -E 'not (package(engine-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
+          cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --no-fail-fast \
+            -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
           cargo test --doc -p inferlet
       # The C library from C: its header compiles warning-free, its version
       # matches the library's, and a refused boot reports why.
@@ -116,15 +116,15 @@ jobs:
         run: |
           cc -Wall -Wextra -Werror packages/c/test/smoke.c -Ipackages/c/include -Ltarget/debug -lpie -o target/pie-c-smoke
           LD_LIBRARY_PATH=target/debug target/pie-c-smoke
-      # Both halves of engine-cuda build without a toolkit: cudarc loads the
+      # Both halves of backend-cuda build without a toolkit: cudarc loads the
       # driver at run time and the device tests skip without a card. Without
       # the feature only the library's own tests differ (the runtimeless
       # paths); the integration tests are the same, so they only compile.
-      - name: cargo test (engine-cuda, with and without the cuda feature)
+      - name: cargo test (backend-cuda, with and without the cuda feature)
         run: |
-          cargo nextest run -p engine-cuda --features cuda --no-fail-fast
-          cargo nextest run -p engine-cuda --lib
-          cargo check -p engine-cuda --tests
+          cargo nextest run -p backend-cuda --features cuda --no-fail-fast
+          cargo nextest run -p backend-cuda --lib
+          cargo check -p backend-cuda --tests
       - name: audits
         run: |
           python3 scripts/mod-reachability-audit.py
@@ -181,10 +181,10 @@ jobs:
           python -c "from pie import _engine; from pie.config import Config; print(Config().to_toml())"
           python -c "import asyncio, pie.server as s; asyncio.run(s.Server(s.Config()).__aenter__())" 2>&1 | grep -q 'config' && echo "a bad config is refused"
 
-  # `examples` is its own workspace, so `cargo build --workspace` never
+  # `inferlets` is its own workspace, so `cargo build --workspace` never
   # touches the inferlet library's only consumers.
-  examples:
-    name: "examples: wasm32-wasip3"
+  inferlets:
+    name: "inferlets: wasm32-wasip3"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -194,12 +194,12 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            examples/target
-          key: ${{ runner.os }}-examples-${{ hashFiles('examples/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-examples-
+            inferlets/target
+          key: ${{ runner.os }}-inferlets-${{ hashFiles('inferlets/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-inferlets-
       # The workspace's cargo config targets wasm32-wasip3.
       - run: cargo check
-        working-directory: examples
+        working-directory: inferlets
         env:
           RUSTFLAGS: -D warnings
 
@@ -320,8 +320,8 @@ jobs:
         run: ./scripts/browser-check.sh
       - name: kernels through Tint
         run: |
-          cargo run -q -p engine-gpu --features wgsl --example dump_wgsl -- crates/engine-gpu/tools/wgsl
-          node tests/browser/tools/headless.mjs . crates/engine-gpu/tools/wgsl-check.html --timeout 900000
+          cargo run -q -p backend-gpu --features wgsl --example dump_wgsl -- crates/backend-gpu/tools/wgsl
+          node tests/browser/tools/headless.mjs . crates/backend-gpu/tools/wgsl-check.html --timeout 900000
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
       # The tab boots a random-weight miniature on SwiftShader; the artifact
@@ -439,13 +439,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv && df -h /workspace
-      - run: cargo test -p engine-cuda --features cuda --no-run --all-targets
-      # The device tests: engine-cuda's compile under its cuda feature and skip
+      - run: cargo test -p backend-cuda --features cuda --no-run --all-targets
+      # The device tests: backend-cuda's compile under its cuda feature and skip
       # on a machine without a card. The ignored ones need imported artifacts
       # and golden dumps this pod does not hold.
       # One test at a time, as when each was its own binary: a few toggle an
       # engine knob through the environment, and they share one card.
-      - run: cargo test --no-fail-fast -p engine-cuda --features cuda -- --test-threads=1
+      - run: cargo test --no-fail-fast -p backend-cuda --features cuda -- --test-threads=1
       - run: bash scripts/ci/cuda-e2e.sh
       - name: no CUDA shared library is linked
         run: |

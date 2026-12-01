@@ -11,6 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use backend_cpu::exchange::MeshComm;
 use backend_cpu::{CpuBackend, WeightFn};
 use checkpoint::slice_recipe::SliceRecipe;
 use common::{
@@ -18,7 +19,6 @@ use common::{
     w_cut,
 };
 use engine::wire::{ShardCoord, ShardHandshake, ShardLoadPlan};
-use engine_cpu::exchange::MeshComm;
 use poem::{
     Dtype, ForwardHybrid, Input, ParamSource, Platform, Split, StateRows, Trace, Weight, ops,
 };

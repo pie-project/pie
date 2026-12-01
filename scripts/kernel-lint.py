@@ -18,7 +18,7 @@ The checks, the ones the rest of the convention leans on:
   * kernels-slang: every unit sits in one of the convention's groups and
     has its host module at the mirrored path; every `pie:instantiate` entry
     is named by host code (kernels-slang's `src/`, an engine's dispatch, or
-    engine-vulkan's device code);
+    backend-vulkan's device code);
     every entry and unit the host names exists; every host module has its
     test at the mirrored path in each engine's tests.
 
@@ -50,13 +50,13 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 CRATES = {
     "kernels-cuda": (
         "kernels/cuda",
-        "crates/engine-cuda/src/kernels_cuda",
-        ["crates/engine-cuda/src", "kernels/cuda"],
+        "crates/backend-cuda/src/kernels_cuda",
+        ["crates/backend-cuda/src", "kernels/cuda"],
     ),
     "kernels-rocm": (
         "kernels/rocm",
-        "crates/engine-cuda/src/kernels_rocm",
-        ["crates/engine-cuda/src", "kernels/rocm"],
+        "crates/backend-cuda/src/kernels_rocm",
+        ["crates/backend-cuda/src", "kernels/rocm"],
     ),
 }
 
@@ -66,8 +66,8 @@ METAL = {
     "kernels-metal": (
         "kernels/metal",
         [
-            "crates/engine-metal/src",
-            "crates/engine-metal/tests",
+            "crates/backend-metal/src",
+            "crates/backend-metal/tests",
             "kernels/metal",
         ],
     ),
@@ -391,9 +391,9 @@ GROUPS = {
     "runtime",
 }
 SLANG_TREE = "kernels/include/slang_common"
-SLANG_SRC = "crates/engine-gpu/src/kernels_slang"
-SLANG_HOSTS = [SLANG_SRC, "crates/engine-gpu/src/dispatch", "crates/engine-vulkan/src"]
-SLANG_TESTS = ["crates/engine-gpu/suite"]
+SLANG_SRC = "crates/backend-gpu/src/kernels_slang"
+SLANG_HOSTS = [SLANG_SRC, "crates/backend-gpu/src/dispatch", "crates/backend-vulkan/src"]
+SLANG_TESTS = ["crates/backend-gpu/suite"]
 SLANG_INSTANTIATE = re.compile(r"(?m)^\s*// pie:instantiate (\w+)")
 SLANG_UNIT = re.compile(r'"([a-z_0-9/]+\.slang)"')
 SLANG_ENTRY = re.compile(
@@ -481,7 +481,7 @@ def slang_checks():
 
 
 # kernels-cuda's host mirror (conventions.md section 7).
-MIRROR = ("kernels/cuda", "crates/engine-cuda/src/kernels_cuda")
+MIRROR = ("kernels/cuda", "crates/backend-cuda/src/kernels_cuda")
 MIRROR_GROUPS = ["attn", "collective", "conv", "elemwise", "gather", "linear", "runtime",
                  "sampling", "ssm"]
 TIER = re.compile(r"_sm\d+a?$")

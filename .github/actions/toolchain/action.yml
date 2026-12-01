@@ -60,7 +60,7 @@ runs:
           *)     tar xzf "${RUNNER_TEMP}/${asset}" -C "${RUNNER_TEMP}/slang"; echo "PIE_SLANGC=${RUNNER_TEMP}/slang/bin/slangc" >> "$GITHUB_ENV" ;;
         esac
 
-    # The toolkit must match the CUDA 13 ABI engine-cuda's cudarc line pins.
+    # The toolkit must match the CUDA 13 ABI backend-cuda's cudarc line pins.
     - if: runner.os == 'Windows' && contains(inputs.features, 'cuda')
       uses: Jimver/cuda-toolkit@v0.2.35
       with:

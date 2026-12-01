@@ -297,6 +297,98 @@ template <typename L>
 instantiate_router_sigmoid_biased(router_topk_sigmoid_biased, bfloat)
 instantiate_router_sigmoid_biased(router_topk_sigmoid_biased_float32, float)
 
+// Sigmoid top-k over the first `n_experts` of a row of `n_experts + sink`
+// scores, picked by the score plus `correction` where `biased`, then the
+// `sink` experts past them always taken; every weight is its expert's score
+// times `scaling * gain / (sum + 1e-20)`, the gain `global_scale[0]` where
+// `scaled` (Inkling's `moe_topk_sigmoid_sink`). One threadgroup a row.
+[[kernel]] void router_topk_sigmoid_sink(
+    const device bfloat* logits    [[buffer(0)]],
+    const device float* correction [[buffer(1)]],
+    const device float* global_scale [[buffer(2)]],
+    device int* expert_ids         [[buffer(3)]],
+    device float* expert_weights   [[buffer(4)]],
+    const constant uint& n_experts         [[buffer(5)]],
+    const constant uint& experts_per_token [[buffer(6)]],
+    const constant uint& sink              [[buffer(7)]],
+    const constant float& scaling          [[buffer(8)]],
+    const constant uint& biased            [[buffer(9)]],
+    const constant uint& scaled            [[buffer(10)]],
+    uint3 lid3    [[thread_position_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint3 tgsize  [[threads_per_threadgroup]],
+    uint3 tgid    [[threadgroup_position_in_grid]]) {
+  const uint lid = lid3.x;
+  const uint n = n_experts;
+  const uint k = min(experts_per_token, kRouterMaxTopK);
+  const uint picks = min(k, n);
+  const uint width = k + sink;
+  const uint n_simd = min((tgsize.x + 31u) / 32u, kRouterMaxSimdgroups);
+  constexpr float NEG_INF = -3.0e38f;
+
+  const uint row = tgid.y;
+  logits += size_t(row) * size_t(n + sink);
+  expert_ids += size_t(row) * size_t(width);
+  expert_weights += size_t(row) * size_t(width);
+
+  float v = NEG_INF;
+  if (lid < n) {
+    v = router_sigmoid(float(logits[lid])) + (biased != 0u ? correction[lid] : 0.0f);
+  }
+
+  threadgroup float part_v[kRouterMaxSimdgroups];
+  threadgroup uint part_i[kRouterMaxSimdgroups];
+  threadgroup uint winner_of_round;
+
+  for (uint r = 0; r < picks; ++r) {
+    const float m = simd_max(v);
+    const uint w = simd_min(v == m ? lid : 0xFFFFFFFFu);
+    if (simd_lid == 0) {
+      part_v[simd_gid] = m;
+      part_i[simd_gid] = w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+      float best = NEG_INF;
+      uint best_i = 0u;
+      for (uint sg = 0; sg < n_simd; ++sg) {
+        if (part_v[sg] > best) {
+          best = part_v[sg];
+          best_i = part_i[sg];
+        }
+      }
+      expert_ids[r] = int(best_i);
+      winner_of_round = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == winner_of_round) v = NEG_INF;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (lid == 0) {
+    float sum = 0.0f;
+    for (uint r = 0; r < picks; ++r) {
+      const float w = router_sigmoid(float(logits[uint(expert_ids[r])]));
+      expert_weights[r] = w;
+      sum += w;
+    }
+    for (uint r = picks; r < k; ++r) {
+      expert_ids[r] = 0;
+      expert_weights[r] = 0.0f;
+    }
+    for (uint j = 0; j < sink; ++j) {
+      const float w = router_sigmoid(float(logits[n + j]));
+      expert_ids[k + j] = int(n + j);
+      expert_weights[k + j] = w;
+      sum += w;
+    }
+    const float gain = scaled != 0u ? global_scale[0] : 1.0f;
+    const float factor = scaling * gain / (sum + 1e-20f);
+    for (uint r = 0; r < width; ++r) expert_weights[r] *= factor;
+  }
+}
+
 inline float sqrt_softplus(float x) {
   const float sp = x > 20.0f ? x : metal::log(1.0f + metal::exp(x));
   return metal::sqrt(max(sp, 0.0f));

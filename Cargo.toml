@@ -18,7 +18,6 @@ members = [
     "crates/ids",
     "crates/state",
     "crates/comm",
-    "crates/engine-cpu",
     "crates/backend-cpu",
     "crates/dtype",
     "crates/profile",
@@ -46,20 +45,19 @@ members = [
 
     "crates/poem-ir",
     "crates/poem-ir-macros",
-    "crates/comm",
     "crates/poem",
     "crates/poem-compiler",
-    "crates/pie-kernel-abi",
+    "crates/kernel-abi",
     "crates/chat-template",
     "crates/media",
     "crates/poem-loop",
-    "crates/engine-cuda",
-    "crates/engine-metal",
-    "crates/engine-gpu",
-    "crates/engine-vulkan",
-    "crates/engine-wgpu",
-    "crates/engine-xla",
-    "crates/engine-cerebras",
+    "crates/backend-cuda",
+    "crates/backend-metal",
+    "crates/backend-gpu",
+    "crates/backend-vulkan",
+    "crates/backend-wgpu",
+    "crates/backend-xla",
+    "crates/backend-cerebras",
     "crates/web-std",
     "packages/javascript/server-web",
     "packages/c",
@@ -86,7 +84,6 @@ default-members = [
     "crates/ids",
     "crates/state",
     "crates/comm",
-    "crates/engine-cpu",
     "crates/backend-cpu",
     "crates/dtype",
     "crates/profile",
@@ -98,18 +95,17 @@ default-members = [
     "crates/eta-exec",
     "crates/poem-ir",
     "crates/poem-ir-macros",
-    "crates/comm",
     "crates/poem",
     "crates/poem-compiler",
-    "crates/pie-kernel-abi",
+    "crates/kernel-abi",
     "crates/checkpoint",
     "crates/ztensor",
     "crates/ztensor-compat",
-    "crates/engine-gpu",
-    "crates/engine-vulkan",
-    "crates/engine-wgpu",
-    "crates/engine-xla",
-    "crates/engine-cerebras",
+    "crates/backend-gpu",
+    "crates/backend-vulkan",
+    "crates/backend-wgpu",
+    "crates/backend-xla",
+    "crates/backend-cerebras",
     "crates/eta-ir",
     "crates/eta-dsl",
     "crates/eta-compiler",
@@ -118,7 +114,7 @@ default-members = [
     "packages/javascript/server",
 ]
 exclude = [
-    "examples",
+    "inferlets",
     "crates/builtins/inferlets",
     "crates/builtins/policies",
     ".claude",
@@ -156,10 +152,10 @@ path = "src/bin/pie-pool.rs"
 
 [features]
 default = []
-cuda = ["engine-cuda", "server/cuda", "tune/cuda"]
-rocm = ["engine-cuda", "server/rocm", "tune/rocm"]
-# engine-cuda is built in, under `cuda` or `rocm`.
-engine-cuda = ["server/engine-cuda", "tune/engine-cuda"]
+cuda = ["backend-cuda", "server/cuda", "tune/cuda"]
+rocm = ["backend-cuda", "server/rocm", "tune/rocm"]
+# backend-cuda is built in, under `cuda` or `rocm`.
+backend-cuda = ["server/backend-cuda", "tune/backend-cuda"]
 metal = ["server/metal", "tune/metal"]
 vulkan = ["server/vulkan", "tune/vulkan"]
 wgpu = ["server/wgpu", "tune/wgpu"]
@@ -192,7 +188,7 @@ poem = { package = "pie-poem", path = "crates/poem" }
 poem-ir = { package = "pie-poem-ir", path = "crates/poem-ir" }
 poem-compiler = { package = "pie-poem-compiler", path = "crates/poem-compiler" }
 poem-exec = { package = "pie-poem-exec", path = "crates/poem-exec" }
-pie-kernel-abi = { path = "crates/pie-kernel-abi" }
+pie-kernel-abi = { path = "crates/kernel-abi" }
 checkpoint = { path = "crates/checkpoint" }
 ztensor = { workspace = true }
 tokenizer = { path = "crates/tokenizer" }

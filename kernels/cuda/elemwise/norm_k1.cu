@@ -2,7 +2,7 @@
  * Pie CUDA Vectorized RMSNorm (`kernels/cuda/elemwise/norm.cu`).
  *
  * Migrated from `crates/kernels-cuda` to standalone v6 Tier-1 CUDA source
- * runtime-JIT'd by `engine-cuda::jit::compile_nvrtc` against `pie_layout.cuh`
+ * runtime-JIT'd by `backend-cuda::jit::compile_nvrtc` against `pie_layout.cuh`
  * and `device.cuh`. Supports:
  * - Standard scale (`plus_one = 0`, `has_weight = 1`)
  * - Gemma-style `(1 + w)` scale (`plus_one = 1`, `has_weight = 1`)

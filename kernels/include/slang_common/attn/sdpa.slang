@@ -11,7 +11,7 @@
 // (the baseline, reduced through workgroup memory) each walk a share of the
 // keys with an online softmax and fold at the end. The subgroup tier reads a
 // bf16 value a lane and the mask a byte at a time as 16- and 8-bit storage
-// (the same bytes as the packed words), one load a dim: engine-vulkan's
+// (the same bytes as the packed words), one load a dim: backend-vulkan's
 // decode, kept as it was measured.
 // Variants: the row's base-2 LSE (`PIE_LSE`); the keys a block selection
 // names (`PIE_SELECTED`); one of `splits` key ranges a workgroup, landing f32

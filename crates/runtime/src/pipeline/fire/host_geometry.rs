@@ -25,11 +25,11 @@
 //!
 //! | engine          | mask (stated at)                                            | lacks                         |
 //! |-----------------|-------------------------------------------------------------|-------------------------------|
-//! | cuda (and ROCm) | device geometry + attn_mask + fold (engine-cuda `api.rs`)    | embed_indptr                  |
-//! | metal           | device geometry + attn_mask + fold (engine-metal `api.rs`)   | embed_indptr                  |
-//! | xla             | device geometry + attn_mask + fold (engine-xla `api.rs`)     | embed_indptr                  |
+//! | cuda (and ROCm) | device geometry + attn_mask + fold (backend-cuda `api.rs`)    | embed_indptr                  |
+//! | metal           | device geometry + attn_mask + fold (backend-metal `api.rs`)   | embed_indptr                  |
+//! | xla             | device geometry + attn_mask + fold (backend-xla `api.rs`)     | embed_indptr                  |
 //! | vulkan, wgpu    | device geometry + attn_mask + fold (their `Host::ports`)     | embed_indptr                  |
-//! | cerebras        | device geometry (engine-cerebras `spatial/engine/mod.rs`)    | attn_mask, fold, embed_indptr |
+//! | cerebras        | device geometry (backend-cerebras `spatial/engine/mod.rs`)    | attn_mask, fold, embed_indptr |
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,10 +1,10 @@
 /*
  * Pie CUDA Physical Memory Layout ABI Contract (`kernels/cuda/include/pie_layout.cuh`).
  *
- * Shared contract between `crates/engine-cuda` (host memory allocator, KV pool,
+ * Shared contract between `crates/backend-cuda` (host memory allocator, KV pool,
  * window staging, tile packing) and `kernels/cuda/` device kernels.
  * Exact byte sizes and field offsets are verified against Rust `#[repr(C)]`
- * counterparts in `crates/engine-cuda/src/layout_abi.rs`.
+ * counterparts in `crates/backend-cuda/src/layout_abi.rs`.
  */
 
 #pragma once
