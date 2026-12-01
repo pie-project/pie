@@ -183,6 +183,20 @@ pub fn run_teacher_forced<R: TestRunner + ?Sized>(
     use engine::fire::{KvDelta, Lane, Readout, Step};
 
     let stated = &loaded.caps.steps;
+    // The stated set's digest: a load states it from profile, budget and
+    // model alone, so runs of one gate print one digest.
+    {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for shape in &stated.shapes.shapes {
+            for b in shape.to_string().bytes() {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        eprintln!(
+            "stated set: {} shapes, digest {hash:016x}",
+            stated.shapes.shapes.len()
+        );
+    }
     let decode_word = loaded
         .caps
         .facts
@@ -224,10 +238,22 @@ pub fn run_teacher_forced<R: TestRunner + ?Sized>(
             ..Step::default()
         };
         let comp = engine::StepComposition::of(&step.lanes);
-        let shape = stated
-            .shapes
-            .fire_shape(&comp)
-            .unwrap_or_else(|e| panic!("no rung for {comp}: {e}"));
+        let shape = stated.shapes.fire_shape(&comp).unwrap_or_else(|e| {
+            // Every shape the load stated, to tell a missing class or rung
+            // from a lattice that moved between runs.
+            let all: Vec<String> = stated
+                .shapes
+                .shapes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("  [{i}] {s}"))
+                .collect();
+            panic!(
+                "no rung for {comp}: {e}\nthe load stated {} shapes:\n{}",
+                all.len(),
+                all.join("\n")
+            )
+        });
         assert!(
             !stated.eager.contains(&shape.id),
             "step {comp} matched eager rung {}",
