@@ -648,8 +648,6 @@ impl Grouped {
                 ),
             ));
         }
-        let stride = u32::try_from(plan.channel_bindings.len())
-            .map_err(|_| Fault::program("program::launch", "more channels than a u32 can count"))?;
         let binding_bytes: Vec<u8> = (0..GROUPED_LANES)
             .flat_map(|_| plan.channel_bindings.iter().copied())
             .flat_map(u32::to_le_bytes)
@@ -713,15 +711,16 @@ impl Grouped {
                 format!("this fire's scratch does not fit: {why}"),
             )
         })?;
+        // Zero descriptor, parameter, and channel strides share each table across lanes.
         let base = GroupLayout {
             lane_count: GROUPED_LANES,
-            value_count: u32::try_from(plan.value_types.len()).unwrap_or(u32::MAX),
+            value_count: 0,
             scratch_stride: lane_word(LANE_SCRATCH, scratch_layout.total)?,
             temporary_offset: lane_word(LANE_TEMPORARY, scratch_layout.temporary)?,
             vocab: 0,
-            reserved0: stride,
+            reserved0: 0,
             reserved1: 1,
-            reserved2: u32::try_from(plan.ops.len()).unwrap_or(u32::MAX),
+            reserved2: 0,
         };
         let mut layout_words = Vec::with_capacity(plan.fused.len());
         let mut layouts = Vec::with_capacity(plan.fused.len());
@@ -2207,7 +2206,7 @@ pub struct Batch {
     layout_words: Vec<GroupLayout>,
     rows_per_lane: u32,
     /// What [`Batch::lay`] writes again wherever the batch is laid: the
-    /// template's tables, a copy a lane where they are per lane.
+    /// template's tables, shared by every lane.
     descriptor_bytes: Vec<u8>,
     param_bytes: Vec<u8>,
     offset_bytes: Vec<u8>,
@@ -2235,10 +2234,10 @@ fn batch_pieces(
         LaneShape::of(lanes, channel_slots)
             .bytes()
             .unwrap_or(u64::MAX),
-        (descriptor * lanes64).max(4),
-        (param * lanes64).max(4),
+        descriptor.max(4),
+        param.max(4),
         offset.max(4),
-        (binding * lanes64).max(4),
+        binding.max(4),
         (lanes64 * u64::from(channel_slots)).max(1),
         lanes64 * size_of::<u32>() as u64,
         LaneScratch::bytes(lanes),
@@ -2430,15 +2429,9 @@ impl Batch {
                 flags: 0,
             }),
         )?;
-        for lane in 0..u64::from(self.lanes) {
-            let descriptor = self.descriptor_bytes.len() as u64;
-            self.descriptors
-                .write(lane * descriptor, &self.descriptor_bytes)?;
-            let param = self.param_bytes.len() as u64;
-            self.params.write(lane * param, &self.param_bytes)?;
-            let binding = self.binding_bytes.len() as u64;
-            self.bindings.write(lane * binding, &self.binding_bytes)?;
-        }
+        self.descriptors.write(0, &self.descriptor_bytes)?;
+        self.params.write(0, &self.param_bytes)?;
+        self.bindings.write(0, &self.binding_bytes)?;
         self.offsets.write(0, &self.offset_bytes)?;
         let index_bytes: Vec<u8> = (0..self.lanes).flat_map(u32::to_le_bytes).collect();
         self.lane_indices.write(0, &index_bytes)?;
@@ -2715,17 +2708,17 @@ impl Batch {
             return Ok(());
         };
         let value_count = template.descriptor_table.len();
-        let params_per_lane = words.reserved2 as usize;
+        let param_count = self.param_bytes.len() / size_of::<OpParams>();
         let mut descriptors = vec![0u8; value_count * size_of::<ValueDesc>()];
         self.descriptors.read(0, &mut descriptors)?;
-        let mut params = vec![0u8; params_per_lane * size_of::<OpParams>()];
+        let mut params = vec![0u8; self.param_bytes.len()];
         self.params.read(0, &mut params)?;
         let mut offsets = vec![0u8; value_count * 4];
         self.offsets.read(0, &mut offsets)?;
         let mut bytes = Vec::new();
         for word in [
             value_count as u32,
-            params_per_lane as u32,
+            param_count as u32,
             self.key.scratch_stride,
             self.key.temporary_offset,
         ] {
