@@ -1215,8 +1215,10 @@ impl Shell {
                     took >> 20,
                 );
             }
+            let total = crate::store::device_memory().map_or(u64::MAX, |(_, total)| total);
             match super::measured::conclude(
                 record,
+                total,
                 self.bodies_from_record,
                 // Whole only where nothing walks eagerly by statement.
                 matches!(seal, Seal::Complete) && stated.is_empty(),
