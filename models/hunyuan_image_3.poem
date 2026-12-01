@@ -5,7 +5,7 @@
 # The canvas rides the language model's KV lane, so the guest states its rows
 # and every row's `positions` itself; no token grid is read.
 
-load("//lib/elemwise.poem", "modulate", "residual_add")
+load("//lib/elemwise.poem", "modulate", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 
@@ -206,7 +206,7 @@ def canvas_embed(c, banks):
         lanes = arm.request_of_token()
 
         t = arm.input("timestep", dtype.f32, "lane", 1)
-        freqs = ops.elemwise.sinusoid(t, c.t_freq_dim, 10000.0, True, 1.0)
+        freqs = sinusoid(t, c.t_freq_dim, 10000.0, True, 1.0)
         doubled = s.timestep_emb(freqs)
 
         spread = s.ones(flag)

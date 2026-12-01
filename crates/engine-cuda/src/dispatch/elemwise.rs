@@ -427,22 +427,6 @@ impl Run<'_> {
                 let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
                 elemwise::pointwise::silu_scaled(self.ctx(), *s, &mut dst)
             }
-            Elemwise::Sinusoid {
-                t,
-                dim,
-                max_period,
-                flip_sin_cos,
-                scale,
-                y,
-            } => elemwise::posenc::sinusoid(
-                self.ctx(),
-                self.tensor(*t),
-                *dim,
-                *max_period,
-                *flip_sin_cos,
-                *scale,
-                &mut self.tensor(*y),
-            ),
             Elemwise::RelativeBucketBias {
                 embedding,
                 max_len,

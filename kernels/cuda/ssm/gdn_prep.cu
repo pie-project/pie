@@ -42,7 +42,7 @@ __global__ void repeat_heads_f32(
 }
 
 template <class T, int BLOCK>
-__global__ void gdn_prep_qk_norm(
+__device__ __forceinline__ void gdn_prep_qk_norm_impl(
     const T* __restrict__ qkv_post,
     float* __restrict__ q_out,
     float* __restrict__ k_out,
@@ -95,6 +95,18 @@ __global__ void gdn_prep_qk_norm(
     }
 }
 
+template <class T, int BLOCK>
+__global__ void gdn_prep_qk_norm(
+    const T* __restrict__ qkv_post,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    int K_h, int K_d, int conv_dim,
+    float q_scale,
+    const u32* __restrict__ win)
+{
+    gdn_prep_qk_norm_impl<T, BLOCK>(qkv_post, q_out, k_out, K_h, K_d, conv_dim, q_scale, win);
+}
+
 template <class T>
 __global__ void gdn_prep_ba_gates(
     const T* __restrict__ ba,
@@ -125,7 +137,7 @@ __global__ void gdn_prep_ba_gates(
 }
 
 template <class T, int BLOCK>
-__global__ void gdn_prep_v_gates(
+__device__ __forceinline__ void gdn_prep_v_gates_impl(
     const T* __restrict__ qkv_post,
     const float* __restrict__ gates,
     float* __restrict__ v_out,
@@ -157,4 +169,56 @@ __global__ void gdn_prep_v_gates(
     }
 }
 
+template <class T, int BLOCK>
+__global__ void gdn_prep_v_gates(
+    const T* __restrict__ qkv_post,
+    const float* __restrict__ gates,
+    float* __restrict__ v_out,
+    float* __restrict__ g_log_out,
+    float* __restrict__ beta_out,
+    int K_h, int V_h, int K_d, int V_d, int conv_dim,
+    const u32* __restrict__ win)
+{
+    gdn_prep_v_gates_impl<T, BLOCK>(
+        qkv_post, gates, v_out, g_log_out, beta_out, K_h, V_h, K_d, V_d, conv_dim, win);
+}
+
+}
+
+extern "C" __global__ void pie_gdn_prep_qk_norm(
+    const ::pie::bf16* __restrict__ qkv_post,
+    unsigned char* __restrict__ scratch,
+    int off_q,
+    int off_k,
+    int K_h,
+    int K_d,
+    int conv_dim,
+    float q_scale,
+    const ::pie::u32* __restrict__ win)
+{
+    float* q_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_q));
+    float* k_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_k));
+    ::pie::ssm::gdn_prep_qk_norm_impl<::pie::bf16, 128>(
+        qkv_post, q_out, k_out, K_h, K_d, conv_dim, q_scale, win);
+}
+
+extern "C" __global__ void pie_gdn_prep_v_gates(
+    const ::pie::bf16* __restrict__ qkv_post,
+    const float* __restrict__ gates,
+    unsigned char* __restrict__ scratch,
+    int off_v,
+    int off_g,
+    int off_b,
+    int K_h,
+    int V_h,
+    int K_d,
+    int V_d,
+    int conv_dim,
+    const ::pie::u32* __restrict__ win)
+{
+    float* v_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_v));
+    float* g_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_g));
+    float* b_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_b));
+    ::pie::ssm::gdn_prep_v_gates_impl<::pie::bf16, 128>(
+        qkv_post, gates, v_out, g_out, b_out, K_h, V_h, K_d, V_d, conv_dim, win);
 }

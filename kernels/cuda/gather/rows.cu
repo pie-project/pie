@@ -440,4 +440,90 @@ __global__ void transpose_row(
     }
 }
 
+template <class T>
+__global__ void split_heads(
+    const T* __restrict__ src,
+    T* __restrict__ left,
+    T* __restrict__ right,
+    int rows,
+    int heads,
+    int left_dim,
+    int right_dim,
+    const u32* __restrict__ win)
+{
+    const int per = left_dim + right_dim;
+    const long long total = static_cast<long long>(rows) * heads * per;
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int d = static_cast<int>(i % per);
+    const long long hn = i / per;
+    const int h = static_cast<int>(hn % heads);
+    const long long n = hn / heads;
+    if (win != nullptr && n >= static_cast<long long>(win[0])) return;
+    const long long n_row = win != nullptr ? n + static_cast<long long>(win[1]) : n;
+    const long long head = n_row * heads + h;
+    const T v = src[head * per + d];
+    if (d < left_dim) {
+        left[head * left_dim + d] = v;
+    } else {
+        right[head * right_dim + (d - left_dim)] = v;
+    }
+}
+
+template <class T>
+__global__ void split_heads_vec8(
+    const T* __restrict__ src,
+    T* __restrict__ left,
+    T* __restrict__ right,
+    int rows,
+    int heads,
+    int left_dim,
+    int right_dim,
+    const u32* __restrict__ win)
+{
+    static_assert(sizeof(T) == 2, "eight columns are one 16-byte run");
+    pdl_wait();
+    pdl_launch();
+    const int per = (left_dim + right_dim) / 8;
+    const long long total = static_cast<long long>(rows) * heads * per;
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int d = static_cast<int>(i % per) * 8;
+    const long long hn = i / per;
+    const int h = static_cast<int>(hn % heads);
+    const long long n = hn / heads;
+    if (win != nullptr && n >= static_cast<long long>(win[0])) return;
+    const long long n_row = win != nullptr ? n + static_cast<long long>(win[1]) : n;
+    const long long head = n_row * heads + h;
+    const uint4 v = *reinterpret_cast<const uint4*>(src + head * (left_dim + right_dim) + d);
+    if (d < left_dim) {
+        *reinterpret_cast<uint4*>(left + head * left_dim + d) = v;
+    } else {
+        *reinterpret_cast<uint4*>(right + head * right_dim + (d - left_dim)) = v;
+    }
+}
+
+template <class T>
+__global__ void concat_repeat(
+    const T* __restrict__ x,
+    T* __restrict__ y,
+    int rows,
+    int fan,
+    int width,
+    const u32* __restrict__ win)
+{
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long total = static_cast<long long>(rows) * width;
+    if (i >= total) return;
+    const int r = static_cast<int>(i / width);
+    const int c = static_cast<int>(i - static_cast<long long>(r) * width);
+    if (win != nullptr && r >= static_cast<int>(win[0])) return;
+    const long long row = win != nullptr ? r + static_cast<int>(win[1]) : r;
+    const T v = x[row * width + c];
+    T* out = y + row * fan * width + c;
+    for (int k = 0; k < fan; ++k) {
+        out[static_cast<long long>(k) * width] = v;
+    }
+}
+
 }

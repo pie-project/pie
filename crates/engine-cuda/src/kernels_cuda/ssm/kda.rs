@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and RS-carried/fold helpers for `kernels/cuda/ssm/kda.cu`
+//! (owned on CUDA by `kernels/cuda/ssm/ssm.poem`).
+
 use super::*;
 use crate::kernels_cuda::jit::kernel;
 use crate::kernels_cuda::ssm::kda_chunk::kda_chunked_mma;

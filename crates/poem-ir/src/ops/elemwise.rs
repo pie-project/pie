@@ -80,16 +80,6 @@ pub enum Elemwise {
         #[output(alias = k)]
         k_out: Option<ValueId>,
     },
-    Sinusoid {
-        #[input(F32)]
-        t: ValueId,
-        dim: u32,
-        max_period: f32,
-        flip_sin_cos: bool,
-        scale: f32,
-        #[output(F32)]
-        y: ValueId,
-    },
     RelativeBucketBias {
         #[input]
         embedding: ValueId,
@@ -1313,5 +1303,100 @@ pub fn decode_rmsnorm_gated_prefix(nodes: &[crate::Node]) -> Option<(usize, Rmsn
 #[must_use]
 pub fn decode_rmsnorm_gated(nodes: &[crate::Node]) -> Option<RmsnormGatedMatch> {
     let (len, m) = decode_rmsnorm_gated_prefix(nodes)?;
+    (len == nodes.len()).then_some(m)
+}
+
+/// Decoded pure-math `sinusoid` span (`models/lib/elemwise.poem::sinusoid`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SinusoidMatch {
+    pub t: ValueId,
+    pub dim: u32,
+    pub max_period: f32,
+    pub flip_sin_cos: bool,
+    pub scale: f32,
+    pub y: ValueId,
+}
+
+/// Decodes a 17-node pure-math `sinusoid` prefix.
+#[must_use]
+pub fn decode_sinusoid_prefix(nodes: &[crate::Node]) -> Option<(usize, SinusoidMatch)> {
+    use crate::Operation;
+    if nodes.len() < 17 {
+        return None;
+    }
+    let [
+        crate::Node { op: Operation::Elemwise(Elemwise::Iota { like: t, width: dim, y: cols }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l0, width: 1, value: half0, y: half_f1 }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: mx, y: my, op: BinaryOp::Mod, z: idx }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l1, width: 1, value: half1, y: half_f2 }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: gx, y: gy, op: BinaryOp::Ge, z: upper }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l2, width: 1, value: max_period, y: mp }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: lx, op: UnaryOp::Log, y: log_p }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l3, width: 1, y: neg_inv_half, .. }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m0x, y: m0y, op: BinaryOp::Mul, z: neg_log_period }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m1x, y: m1y, op: BinaryOp::Mul, z: exp_arg }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: ex, op: UnaryOp::Exp, y: freq }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m2x, y: m2y, op: BinaryOp::Mul, z: prod }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l4, width: 1, value: scale, y: scale_v }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m3x, y: m3y, op: BinaryOp::Mul, z: angle }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: sx, op: UnaryOp::Sin, y: s }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: cx, op: UnaryOp::Cos, y: c }), .. },
+        crate::Node { op: Operation::Elemwise(Elemwise::Select { cond, a, b, y }), .. },
+    ] = &nodes[0..17]
+    else {
+        return None;
+    };
+    let expected_half = (*dim / 2) as f32;
+    if l0 != cols
+        || mx != cols
+        || my != half_f1
+        || l1 != cols
+        || gx != cols
+        || gy != half_f2
+        || (*half0 - expected_half).abs() > 1e-4
+        || (*half1 - expected_half).abs() > 1e-4
+        || l2 != t
+        || lx != mp
+        || l3 != log_p
+        || m0x != log_p
+        || m0y != neg_inv_half
+        || m1x != idx
+        || m1y != neg_log_period
+        || ex != exp_arg
+        || m2x != freq
+        || m2y != t
+        || l4 != prod
+        || m3x != prod
+        || m3y != scale_v
+        || sx != angle
+        || cx != angle
+        || cond != upper
+    {
+        return None;
+    }
+    let flip_sin_cos = if a == s && b == c {
+        true
+    } else if a == c && b == s {
+        false
+    } else {
+        return None;
+    };
+    Some((
+        17,
+        SinusoidMatch {
+            t: *t,
+            dim: *dim,
+            max_period: *max_period,
+            flip_sin_cos,
+            scale: *scale,
+            y: *y,
+        },
+    ))
+}
+
+/// Decodes an exact pure-math `sinusoid` span.
+#[must_use]
+pub fn decode_sinusoid(nodes: &[crate::Node]) -> Option<SinusoidMatch> {
+    let (len, m) = decode_sinusoid_prefix(nodes)?;
     (len == nodes.len()).then_some(m)
 }

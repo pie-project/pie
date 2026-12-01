@@ -121,27 +121,6 @@ impl Run<'_> {
             Elemwise::Rope { freqs: Some(_), .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
-            Elemwise::Sinusoid {
-                t,
-                dim,
-                max_period,
-                flip_sin_cos,
-                scale,
-                y,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let t_v = l.read(self.tensor(*t))?;
-                let o_y = self.tensor(*y);
-                let v = elemwise::act::sinusoid(
-                    l.f(),
-                    t_v,
-                    *dim,
-                    *max_period,
-                    *flip_sin_cos,
-                    *scale,
-                    o_y.landing(),
-                )?;
-                l.land(o_y, v)
-            }),
             Elemwise::RelativeBucketBias {
                 embedding,
                 max_len,

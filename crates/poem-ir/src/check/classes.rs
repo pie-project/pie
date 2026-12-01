@@ -486,22 +486,10 @@ fn writes_cache(op: &Operation) -> bool {
             | Attn::Voxel { .. }
             | Attn::ScoreCapture { .. }
             | Attn::ScorePages { .. }
-            | Attn::Sink { .. }
             | Attn::MlaPlan { .. }
             | Attn::MlaAbsorbQ { .. }
             | Attn::MlaAbsorbOut { .. }
-            | Attn::MlaDecode {
-                selection: None, ..
-            }
-            | Attn::MlaPrefill {
-                selection: None, ..
-            }
-            | Attn::MlaDecode {
-                selection: Some(_), ..
-            }
-            | Attn::MlaPrefill {
-                selection: Some(_), ..
-            }
+            | Attn::MlaPaged { .. }
             | Attn::KvEnds { .. }
             | Attn::WindowSink { .. }
             | Attn::IndexTopk { .. }

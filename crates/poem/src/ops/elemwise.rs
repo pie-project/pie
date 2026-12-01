@@ -5,6 +5,7 @@ pub use super::compat::elemwise::{
     ModulateForm, add_bias, copy, gated_residual_add, hadamard, hadamard_plain, hadamard_signed,
     hc_collapse, hc_expand, hc_fold, hc_gates, hc_project, hc_rmsnorm_f32, layernorm_no_scale,
     modulate, residual_add, rmsnorm, rmsnorm_no_scale, rmsnorm_per_head, rmsnorm_per_head_plus_one,
+    sinusoid,
 };
 pub use poem_ir::ops::elemwise::Yarn;
 
@@ -118,29 +119,6 @@ pub fn rope(
         &ins,
     );
     (q_out, k_out)
-}
-
-pub fn sinusoid(t: &Value, dim: u32, max_period: f32, flip_sin_cos: bool, scale: f32) -> Value {
-    let r = t.rec();
-    assert_eq!(t.width(), 1, "a timestep is one scalar per row");
-    assert_eq!(t.dtype(), Dtype::F32, "timesteps are fp32");
-    assert!(
-        dim > 0 && dim.is_multiple_of(2),
-        "a sinusoid of {dim} has no equal halves"
-    );
-    let y = r.fresh(tensor(t.rows(), dim, Dtype::F32));
-    r.push(
-        Elemwise::Sinusoid {
-            t: t.id(),
-            dim,
-            max_period,
-            flip_sin_cos,
-            scale,
-            y: y.id(),
-        },
-        &[t],
-    );
-    y
 }
 
 pub fn relative_bucket_bias(

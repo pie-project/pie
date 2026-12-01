@@ -332,6 +332,7 @@ struct Body<'r, 't> {
     /// The input of the last phase where it is a matvec (a matvec of the same input joins it).
     matvec_of: Option<ValueId>,
     glu: Option<GluAct>,
+    skip_until: usize,
 }
 
 impl Body<'_, '_> {
@@ -559,6 +560,17 @@ impl Body<'_, '_> {
     }
 
     fn node(&mut self, at: usize) -> R<()> {
+        if at < self.skip_until {
+            return Ok(());
+        }
+        if let Some((len, sm)) = poem_ir::decode_sink_prefix(&self.r.trace.nodes[at..]) {
+            let ins = [sm.o, sm.lse, sm.sink];
+            let outs = [sm.o_out];
+            let op = self.op("attn.sink", &ins, &outs);
+            let acts = self.acts(&ins);
+            self.skip_until = at + len;
+            return self.mixer(op, None, &acts, &outs);
+        }
         if self.glu.is_none()
             && let Some((_, m)) =
                 poem_ir::decode_glu_prefix(&self.r.trace.nodes[at..], &self.r.trace.values)
@@ -664,7 +676,7 @@ impl Body<'_, '_> {
                 };
                 self.mixer(op, Some(kind), &acts, &outs)
             }
-            Operation::Attn(Attn::KvAppend { .. } | Attn::Sink { .. })
+            Operation::Attn(Attn::KvAppend { .. })
             | Operation::Ssm(Ssm::CausalConv1d {
                 epilogue: poem_ir::ConvOut::Silu,
                 ..
@@ -788,6 +800,7 @@ pub fn lower(
             cast: HashSet::new(),
             matvec_of: None,
             glu: None,
+            skip_until: 0,
         })
         .collect();
     let (mut prologue, mut epilogue, mut head) = (Vec::new(), Vec::new(), None);

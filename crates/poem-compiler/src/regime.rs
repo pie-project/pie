@@ -85,7 +85,8 @@ pub fn default_token_regime_splits() -> Vec<poem_ir::RegimeSplit> {
         "attn.pool_boundary",
         "attn.plan",
         "attn.paged",
-        "attn.sink",
+        "attn.mla_plan",
+        "attn.mla_paged",
     ];
     OPS.iter()
         .map(|&op_name| RegimeSplit {
@@ -252,13 +253,11 @@ pub fn desugar_regime_splits(
     let is_unsplit_mla_lse = |op: &poem_ir::Operation| {
         matches!(
             op,
-            poem_ir::Operation::Attn(
-                poem_ir::Attn::Paged {
-                    lse: Some(_),
-                    head_dim,
-                    ..
-                } | poem_ir::Attn::Sink { head_dim, .. }
-            ) if *head_dim > 256
+            poem_ir::Operation::Attn(poem_ir::Attn::Paged {
+                lse: Some(_),
+                head_dim,
+                ..
+            }) if *head_dim > 256
         )
     };
     let unsplit_plans: BTreeSet<ValueId> = old_nodes
@@ -274,7 +273,91 @@ pub fn desugar_regime_splits(
         })
         .collect();
 
-    for mut node in old_nodes {
+    let mut old_idx = 0usize;
+    while old_idx < old_nodes.len() {
+        // Pure-math `sink(o, lse, sink_w, head_dim)` span following a regime-split
+        // `Attn::Paged` / `Attn::MlaPaged`: split the 12-node span per arm so each
+        // arm reads its own `(o_arm, lse_arm)` directly and stays eligible for
+        // `fused.lse_sink` cover matching.
+        if let Some((sink_len, sm)) = poem_ir::decode_sink_prefix(&old_nodes[old_idx..])
+            && let (Def::Merge(o_arms), Def::Merge(lse_arms)) = (
+                trace.values[sm.o.0 as usize].def.clone(),
+                trace.values[sm.lse.0 as usize].def.clone(),
+            )
+            && o_arms.len() >= 2
+            && o_arms.len() == lse_arms.len()
+            && o_arms
+                .iter()
+                .zip(&lse_arms)
+                .all(|((_, og), (_, lg))| og == lg)
+        {
+            let start = new_nodes.len() as u32;
+            let base_guard = old_nodes[old_idx].guard.clone();
+            let mut orig_span_outs: Vec<ValueId> = Vec::with_capacity(sink_len);
+            for sub in &old_nodes[old_idx..old_idx + sink_len] {
+                sub.op.outputs(&mut orig_span_outs);
+            }
+            let mut arm_outs_by_orig: HashMap<ValueId, Vec<(ValueId, Guard)>> =
+                orig_span_outs
+                    .iter()
+                    .map(|&v| (v, Vec::with_capacity(o_arms.len())))
+                    .collect();
+            for ((o_arm, arm_g), (lse_arm, _)) in o_arms.into_iter().zip(lse_arms) {
+                let eff_guard = Guard::and(base_guard.clone(), arm_g);
+                let mut val_map: HashMap<ValueId, ValueId> = HashMap::with_capacity(sink_len + 2);
+                val_map.insert(sm.o, o_arm);
+                val_map.insert(sm.lse, lse_arm);
+                for sub in &old_nodes[old_idx..old_idx + sink_len] {
+                    let sub_idx = new_nodes.len() as u32;
+                    let mut sub_outs = Vec::new();
+                    sub.op.outputs(&mut sub_outs);
+                    for orig_out in sub_outs {
+                        let fresh = ValueId(trace.values.len() as u32);
+                        let ty = trace.values[orig_out.0 as usize].ty.clone();
+                        trace.values.push(ValueDecl {
+                            def: Def::Op(sub_idx),
+                            ty,
+                        });
+                        val_map.insert(orig_out, fresh);
+                        if let Some(list) = arm_outs_by_orig.get_mut(&orig_out) {
+                            list.push((fresh, eff_guard.clone()));
+                        }
+                    }
+                    let arm_op = crate::tree::remap(&sub.op, &|id| {
+                        if let Some(&mapped) = val_map.get(&id) {
+                            return mapped;
+                        }
+                        if let Some(arms) = struct_arms.get(&id)
+                            && let Some((arm_v, _)) = arms.iter().find(|(_, ag)| eff_guard.implies(ag))
+                        {
+                            return *arm_v;
+                        }
+                        id
+                    });
+                    new_nodes.push(Node {
+                        op: arm_op,
+                        guard: eff_guard.clone(),
+                    });
+                    report.arm_nodes_created += 1;
+                }
+            }
+            for orig_out in orig_span_outs {
+                if let Some(arms) = arm_outs_by_orig.remove(&orig_out) {
+                    trace.values[orig_out.0 as usize].def = Def::Merge(arms);
+                }
+            }
+            report.merges_created += 1;
+            report.expanded_nodes += 1;
+            let end = new_nodes.len() as u32;
+            for _ in 0..sink_len {
+                old_to_new.push(start..end);
+            }
+            old_idx += sink_len;
+            continue;
+        }
+
+        let mut node = old_nodes[old_idx].clone();
+        old_idx += 1;
         let start = new_nodes.len() as u32;
         let skip_unsplit = is_unsplit_mla_lse(&node.op)
             || matches!(

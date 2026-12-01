@@ -75,20 +75,15 @@ fn a_lane_vector_is_embedded_per_lane_and_broadcast_per_row() {
         "no kv row, and the lane map was still readable"
     );
 
-    let sinusoid = trace
-        .nodes
-        .iter()
-        .find_map(|node| match &node.op {
-            Operation::Elemwise(Elemwise::Sinusoid { t, y, dim, .. }) => Some((*t, *y, *dim)),
-            _ => None,
-        })
+    let sinusoid = (0..trace.nodes.len())
+        .find_map(|i| poem_ir::decode_sinusoid_prefix(&trace.nodes[i..]).map(|(_, m)| m))
         .expect("the timestep is embedded");
-    assert_eq!(ty(&trace, sinusoid.0), tensor(Dim::Lanes, 1, Dtype::F32));
+    assert_eq!(ty(&trace, sinusoid.t), tensor(Dim::Lanes, 1, Dtype::F32));
     assert_eq!(
-        ty(&trace, sinusoid.1),
+        ty(&trace, sinusoid.y),
         tensor(Dim::Lanes, u64::from(FREQ), Dtype::F32)
     );
-    assert_eq!(sinusoid.2, FREQ);
+    assert_eq!(sinusoid.dim, FREQ);
 
     let modulate = trace
         .nodes

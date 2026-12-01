@@ -58,9 +58,8 @@ const AFFINE: [&str; 1] = ["elemwise.cast"];
 /// The weights an op reads one row a head or channel of the shares it
 /// follows, cut along their rows with them; any other weight a per-head op
 /// reads (a head norm's, one row for every head) is whole.
-const PER_HEAD: [(&str, &str); 13] = [
+const PER_HEAD: [(&str, &str); 12] = [
     ("linear.matmul_grouped", "w"),
-    ("attn.sink", "sink"),
     ("attn.window_sink", "sink"),
     ("attn.mla_absorb_q", "kv_b"),
     ("attn.mla_absorb_out", "kv_b"),

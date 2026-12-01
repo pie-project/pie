@@ -1248,8 +1248,7 @@ pub fn is_slice_anchor(op: &poem_ir::Operation) -> bool {
                 | poem_ir::Attn::PagedReadout { .. }
                 | poem_ir::Attn::Ragged { .. }
                 | poem_ir::Attn::Voxel { .. }
-                | poem_ir::Attn::MlaDecode { .. }
-                | poem_ir::Attn::MlaPrefill { .. }
+                | poem_ir::Attn::MlaPaged { .. }
         ) | poem_ir::Operation::Ssm(
             poem_ir::Ssm::GatedDelta { .. }
                 | poem_ir::Ssm::Kda { .. }

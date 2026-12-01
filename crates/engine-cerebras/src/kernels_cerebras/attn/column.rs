@@ -28,12 +28,7 @@ impl Kernel for Attention {
     }
 
     fn ops(&self) -> &'static [&'static str] {
-        &[
-            "attn.ragged",
-            "attn.paged",
-            "attn.kv_append",
-            "attn.sink",
-        ]
+        &["attn.ragged", "attn.paged", "attn.kv_append"]
     }
 
     fn sources(&self) -> &'static [Source] {
@@ -141,23 +136,21 @@ impl UnitKernel for Attention {
                 let sink = match lse {
                     None => None,
                     Some(l) => {
-                        let sn = nodes
+                        let (sn, len, sink_w) = nodes
                             .iter()
                             .copied()
-                            .find(|&n| {
-                                matches!(&trace.nodes[n as usize].op,
-                                Operation::Attn(Attn::Sink { o: so, lse: sl, .. })
-                                    if so == o && sl == l)
+                            .find_map(|n| {
+                                let (len, sm) =
+                                    poem_ir::decode_sink_prefix(&trace.nodes[n as usize..])?;
+                                (sm.o == *o && sm.lse == *l).then_some((n, len, sm.sink))
                             })
                             .ok_or_else(|| {
                                 refuse(at, "attn.paged's log-sum-exp is read by no sink".into())
                             })?;
-                        let Operation::Attn(Attn::Sink { sink, .. }) = &trace.nodes[sn as usize].op
-                        else {
-                            unreachable!()
-                        };
-                        skip.insert(sn);
-                        Some(*sink)
+                        for k in 0..len as u32 {
+                            skip.insert(sn + k);
+                        }
+                        Some(sink_w)
                     }
                 };
                 let Some(&(_, k, v)) = appended.iter().find(|(c, _, _)| c == cache) else {

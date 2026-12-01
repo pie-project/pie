@@ -9,6 +9,7 @@ load(
     "gated_residual_add",
     "modulate",
     "residual_add",
+    "sinusoid",
 )
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", conv_3d = "conv3d")
@@ -239,7 +240,7 @@ def denoiser(c, banks):
         cg = struct(perm = ctx_arm.row_permutation(), csr = ctx_arm.group_indptr())
 
         t = vid_arm.input("timestep", dtype.f32, "lane", 1)
-        temb, h_t = s.time_embed(ops.elemwise.sinusoid(t, c.freq_dim, 10000.0, True, 1.0))
+        temb, h_t = s.time_embed(sinusoid(t, c.freq_dim, 10000.0, True, 1.0))
         proj = s.time_proj(ops.elemwise.silu(temb))
         head_mod = add_bias(s.head_table, s.head_proj(h_t))
 

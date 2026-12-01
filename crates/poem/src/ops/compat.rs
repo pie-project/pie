@@ -9,9 +9,9 @@
 pub(crate) mod elemwise {
     use crate::declare::Weight;
     use crate::ops::elemwise::{
-        add, cast, div, fill, floor, ge, iota, mod_, mul, peer, reduce, reduce_max_head,
-        reduce_sum, reduce_sum_head, reduce_sum_stride, rsqrt, select, sigmoid, sub, tanh,
-        weight_val,
+        add, cast, cos, div, exp, fill, floor, ge, iota, log, mod_, mul, peer, reduce,
+        reduce_max_head, reduce_sum, reduce_sum_head, reduce_sum_stride, rsqrt, select, sigmoid,
+        sin, sub, tanh, weight_val,
     };
     use crate::record::Value;
     use poem_ir::{Dim, Dtype, NormAxis};
@@ -436,6 +436,43 @@ pub(crate) mod elemwise {
         let sv = weight_val(x, signs);
         hadamard(x, block, Some(&sv))
     }
+
+    pub fn sinusoid(
+        t: &Value,
+        dim: u32,
+        max_period: f32,
+        flip_sin_cos: bool,
+        scale: f32,
+    ) -> Value {
+        assert_eq!(t.width(), 1, "a timestep is one scalar per row");
+        assert_eq!(t.dtype(), Dtype::F32, "timesteps are fp32");
+        assert!(
+            dim > 0 && dim.is_multiple_of(2),
+            "a sinusoid of {dim} has no equal halves"
+        );
+        let half = dim / 2;
+        let cols = iota(t, dim);
+        let half_f1 = fill(&cols, half as f32);
+        let idx = mod_(&cols, &half_f1);
+        let half_f2 = fill(&cols, half as f32);
+        let upper = ge(&cols, &half_f2);
+        let mp = fill(t, max_period);
+        let log_p = log(&mp);
+        let neg_inv_half = fill(&log_p, -1.0 / (half as f32));
+        let neg_log_period = mul(&log_p, &neg_inv_half);
+        let exp_arg = mul(&idx, &neg_log_period);
+        let freq = exp(&exp_arg);
+        let prod = mul(&freq, t);
+        let scale_v = fill(&prod, scale);
+        let angle = mul(&prod, &scale_v);
+        let s = sin(&angle);
+        let c = cos(&angle);
+        if flip_sin_cos {
+            select(&upper, &s, &c)
+        } else {
+            select(&upper, &c, &s)
+        }
+    }
 }
 
 pub(crate) mod linear {
@@ -523,9 +560,26 @@ pub(crate) mod attn {
     use crate::declare::Weight;
     use crate::fact::Predicate;
     use crate::forward::Input;
-    use crate::ops::attn::{capture_scores, paged, plan, sink};
+    use crate::ops::attn::{capture_scores, paged, plan};
     use crate::record::Value;
     use poem_ir::Dtype;
+
+    pub fn sink(o: &Value, lse: &Value, sink_w: &Weight, head_dim: u32) -> Value {
+        let _ = head_dim;
+        let big = crate::ops::elemwise::fill(lse, 3.0e38);
+        let abs_lse = crate::ops::elemwise::abs(lse);
+        let finite = crate::ops::elemwise::lt(&abs_lse, &big);
+        let ln2 = crate::ops::elemwise::fill(lse, std::f32::consts::LN_2);
+        let lse_nat = crate::ops::elemwise::mul(lse, &ln2);
+        let sw = crate::ops::elemwise::weight_val(lse, sink_w);
+        let diff = crate::ops::elemwise::sub(&lse_nat, &sw);
+        let sig = crate::ops::elemwise::sigmoid(&diff);
+        let one = crate::ops::elemwise::fill(lse, 1.0);
+        let r = crate::ops::elemwise::select(&finite, &sig, &one);
+        let of = crate::ops::elemwise::cast(o, Dtype::F32);
+        let scaled = crate::ops::elemwise::mul(&of, &r);
+        crate::ops::elemwise::cast(&scaled, o.dtype())
+    }
 
     pub fn merge_lse(
         o1: &Value,

@@ -250,7 +250,7 @@ def attention(c, proj, latent_dt, kv, ix = None):
         else:
             q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.partial(rope_dim))
 
-        # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_prefill -> mla_absorb_out`
+        # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_paged -> mla_absorb_out`
         # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
         ops.attn.mla_plan(inputs, c.heads, c.kv_lora_rank)
         q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)

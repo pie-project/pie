@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/gather/embed.cu`
+//! (owned on CUDA by `kernels/cuda/gather/gather.poem`).
+
 #![allow(unsafe_code)]
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{

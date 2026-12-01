@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/gather/pixels.cu`
+//! (owned on CUDA by `kernels/cuda/gather/gather.poem`).
+
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 

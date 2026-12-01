@@ -267,7 +267,11 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                     y.heads = Some((*q_heads, *kv_heads, *head_dim));
                 }
             }
-            Operation::Attn(Attn::Sink { .. }) => y.sink = true,
+            Operation::Elemwise(Elemwise::Fill { .. })
+                if poem_ir::decode_sink_prefix(&trace.nodes[at..]).is_some() =>
+            {
+                y.sink = true;
+            }
             Operation::Ssm(Ssm::GatedDelta {
                 k_heads,
                 v_heads,
@@ -311,9 +315,15 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                     _ => v,
                 };
                 let is_attn = |v: ValueId| {
+                    let u = unwrap_cast(v);
+                    if matches!(maker(trace, u), Some(Operation::Attn(Attn::Paged { .. }))) {
+                        return true;
+                    }
                     matches!(
-                        maker(trace, unwrap_cast(v)),
-                        Some(Operation::Attn(Attn::Paged { .. } | Attn::Sink { .. }))
+                        trace.values.get(u.0 as usize).map(|d| &d.def),
+                        Some(Def::Op(n)) if *n >= 11
+                            && poem_ir::decode_sink_prefix(&trace.nodes[*n as usize - 11..])
+                                .is_some_and(|(_, sm)| sm.o_out == u)
                     )
                 };
                 let is_sig = |v: ValueId| {

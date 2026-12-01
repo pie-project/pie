@@ -362,8 +362,7 @@ impl Trace {
                     | Attn::Dense { q, .. }
                     | Attn::PagedReadout { q, .. }
                     | Attn::Ragged { q, .. }
-                    | Attn::MlaDecode { q, .. }
-                    | Attn::MlaPrefill { q, .. },
+                    | Attn::MlaPaged { q, .. },
                 ) => (0u8, *q),
                 Operation::Ssm(Ssm::GatedDelta { qkv, .. }) => (1u8, *qkv),
                 Operation::Ssm(Ssm::Kda { mixed, .. }) => (2u8, *mixed),

@@ -191,18 +191,10 @@ fn the_readings_state_their_streams_readouts_and_sinusoids() {
             Some(vec!["context".into(), "latents".into(), "reference".into()]),
             "{deployment}"
         );
-        let mut sinusoids: Vec<(u32, f32, bool, f32)> = plan
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.op {
-                Operation::Elemwise(Elemwise::Sinusoid {
-                    dim,
-                    max_period,
-                    flip_sin_cos,
-                    scale,
-                    ..
-                }) => Some((*dim, *max_period, *flip_sin_cos, *scale)),
-                _ => None,
+        let mut sinusoids: Vec<(u32, f32, bool, f32)> = (0..plan.nodes.len())
+            .filter_map(|i| {
+                poem_ir::decode_sinusoid_prefix(&plan.nodes[i..])
+                    .map(|(_, m)| (m.dim, m.max_period, m.flip_sin_cos, m.scale))
             })
             .collect();
         sinusoids.sort_by(|a, b| a.3.total_cmp(&b.3));

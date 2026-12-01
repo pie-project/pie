@@ -1,6 +1,6 @@
 # Shared algebraic fusion patterns for Attention, RoPE, MLA, Pool, and Indexers.
 
-load("//lib/attn.poem", "index_layernorm_rope", "index_rope", "merge_lse")
+load("//lib/attn.poem", "index_layernorm_rope", "index_rope", "merge_lse", "sink")
 load(
     "//lib/norm.poem",
     "rmsnorm",
@@ -419,7 +419,7 @@ def _pat_pool_attention(selected, rotated, floored):
         mo, mlse = merge_lse(o, lse, po, plse, heads, d)
         p.name("mo", mo)
         p.name("mlse", mlse)
-        out = ops.attn.sink(mo, mlse, p.weight("sink", [W]), d)
+        out = sink(mo, mlse, p.weight("sink", [1]), d)
         if rotated:
             p.free("interleaved")
             p.free("inverse")
@@ -518,7 +518,7 @@ def _pat_lse_sink(masked):
         )
         p.name("o", o)
         p.name("lse", lse)
-        out = ops.attn.sink(o, lse, p.weight("sink", [W]), d)
+        out = sink(o, lse, p.weight("sink", [1]), d)
         p.export("o_out", out)
     return trace
 
@@ -574,7 +574,7 @@ def _pat_mla_prefill_expanded(split):
         plan = p.mla_plan("plan")
         pages = p.cache("pages")
         p.free("window")
-        scored = ops.attn.mla_prefill(
+        scored = ops.attn.mla_paged(
             q, plan, q_pe, pages, heads, rank, p.f32("sm_scale"), None, False, None
         )
         p.name("scored", scored)

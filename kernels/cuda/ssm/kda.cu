@@ -5,7 +5,7 @@
 namespace pie::ssm {
 
 template <class ElemT>
-__global__ void kda_gate_beta(
+__device__ __forceinline__ void kda_gate_beta_impl(
     const ElemT* __restrict__ raw_g,
     const ElemT* __restrict__ raw_beta,
     const float* __restrict__ A_log,
@@ -47,11 +47,27 @@ __global__ void kda_gate_beta(
     }
 }
 
+template <class ElemT>
+__global__ void kda_gate_beta(
+    const ElemT* __restrict__ raw_g,
+    const ElemT* __restrict__ raw_beta,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ gate_out,
+    float* __restrict__ beta_out,
+    int T, int H, int D,
+    float lower_bound,
+    const u32* __restrict__ win)
+{
+    kda_gate_beta_impl<ElemT>(
+        raw_g, raw_beta, A_log, dt_bias, gate_out, beta_out, T, H, D, lower_bound, win);
+}
+
 // `kda_gate_beta` a row a block: each thread four channels of the
 // row's heads at once, the same values (each channel's gate as that kernel
 // forms it, each head's beta).
 template <class ElemT>
-__global__ void kda_gate_beta_rows(
+__device__ __forceinline__ void kda_gate_beta_rows_impl(
     const ElemT* __restrict__ raw_g,
     const ElemT* __restrict__ raw_beta,
     const float* __restrict__ A_log,
@@ -98,13 +114,29 @@ __global__ void kda_gate_beta_rows(
     }
 }
 
+template <class ElemT>
+__global__ void kda_gate_beta_rows(
+    const ElemT* __restrict__ raw_g,
+    const ElemT* __restrict__ raw_beta,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ gate_out,
+    float* __restrict__ beta_out,
+    int T, int H, int D,
+    float lower_bound,
+    const u32* __restrict__ win)
+{
+    kda_gate_beta_rows_impl<ElemT>(
+        raw_g, raw_beta, A_log, dt_bias, gate_out, beta_out, T, H, D, lower_bound, win);
+}
+
 // `kda_qkv_prep` a warp a head: block (row, plane, z) takes heads
 // z * BLOCK / 32 .. +BLOCK / 32, each warp its head's sum of squares (folded
 // across its lanes) and the head's normalized values, no shared memory
 // between: a decode's row over the card rather than one block a plane.
 // `width` whole `head_dim`s.
 template <class ElemT, int BLOCK>
-__global__ void kda_qkv_prep_heads(
+__device__ __forceinline__ void kda_qkv_prep_heads_impl(
     const ElemT* __restrict__ mixed,
     float* __restrict__ q_out,
     float* __restrict__ k_out,
@@ -141,7 +173,19 @@ __global__ void kda_qkv_prep_heads(
 }
 
 template <class ElemT, int BLOCK>
-__global__ void kda_qkv_prep(
+__global__ void kda_qkv_prep_heads(
+    const ElemT* __restrict__ mixed,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    int width, int head_dim, float eps,
+    const u32* __restrict__ win)
+{
+    kda_qkv_prep_heads_impl<ElemT, BLOCK>(mixed, q_out, k_out, v_out, width, head_dim, eps, win);
+}
+
+template <class ElemT, int BLOCK>
+__device__ __forceinline__ void kda_qkv_prep_impl(
     const ElemT* __restrict__ mixed,
     float* __restrict__ q_out,
     float* __restrict__ k_out,
@@ -190,6 +234,18 @@ __global__ void kda_qkv_prep(
         const float inv = rsqrtf(sums[(i / head_dim) % kMaxHeads] + eps);
         dst[i] = Elem<ElemT>::to_f32(src[i]) * inv * q_scale;
     }
+}
+
+template <class ElemT, int BLOCK>
+__global__ void kda_qkv_prep(
+    const ElemT* __restrict__ mixed,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    int width, int head_dim, float eps,
+    const u32* __restrict__ win)
+{
+    kda_qkv_prep_impl<ElemT, BLOCK>(mixed, q_out, k_out, v_out, width, head_dim, eps, win);
 }
 
 // The KDA scan walks its `D x D` head state in place, so a row that does not
@@ -882,7 +938,7 @@ __device__ __forceinline__ void kda_step_rows(float* st, const float* sq, const 
     }
 }
 
-__global__ void kda_step(
+__device__ __forceinline__ void kda_step_impl(
     const float* __restrict__ q_norm,
     const float* __restrict__ k_norm,
     const float* __restrict__ v,
@@ -986,7 +1042,24 @@ __global__ void kda_step(
     }
 }
 
-__global__ void kda_chunked(
+__global__ void kda_step(
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ v,
+    const float* __restrict__ gate,
+    const float* __restrict__ beta,
+    StateRows rows,
+    float* __restrict__ out,
+    int H, int D,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    float* __restrict__ work,
+    const u32* __restrict__ win)
+{
+    kda_step_impl(q_norm, k_norm, v, gate, beta, rows, out, H, D, write_state, write_state_mask, work, win);
+}
+
+__device__ __forceinline__ void kda_chunked_impl(
     const float* __restrict__ q_norm,
     const float* __restrict__ k_norm,
     const float* __restrict__ v,
@@ -1080,6 +1153,28 @@ __global__ void kda_chunked(
     }
 }
 
+__global__ void kda_chunked(
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ v,
+    const float* __restrict__ gate,
+    const float* __restrict__ beta,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    float* __restrict__ out,
+    int H, int D,
+    bool write_state,
+    const int* __restrict__ commit_len,
+    const u8* __restrict__ write_state_mask,
+    const int* __restrict__ begin_at,
+    float* __restrict__ work,
+    const u32* __restrict__ win)
+{
+    kda_chunked_impl(
+        q_norm, k_norm, v, gate, beta, rows, qo_indptr, out,
+        H, D, write_state, commit_len, write_state_mask, begin_at, work, win);
+}
+
 // A beam group's fold of its KDA state: its fold rows
 // (forget rows, keys and `u`: planes 0, 2 and 3, through the representative
 // lane's pages) folded in order, `M <- M diag(alpha) + u k^T` as a decode
@@ -1156,4 +1251,110 @@ __global__ void kda_fold(
     }
 }
 
+}
+
+extern "C" __global__ void pie_kda_qkv_prep_heads(
+    const ::pie::bf16* __restrict__ mixed,
+    unsigned char* __restrict__ scratch,
+    int off_q, int off_k, int off_v,
+    int width, int head_dim, float eps,
+    const ::pie::u32* __restrict__ win)
+{
+    float* q_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_q));
+    float* k_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_k));
+    float* v_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_v));
+    ::pie::ssm::kda_qkv_prep_heads_impl<::pie::bf16, 128>(
+        mixed, q_out, k_out, v_out, width, head_dim, eps, win);
+}
+
+extern "C" __global__ void pie_kda_qkv_prep(
+    const ::pie::bf16* __restrict__ mixed,
+    unsigned char* __restrict__ scratch,
+    int off_q, int off_k, int off_v,
+    int width, int head_dim, float eps,
+    const ::pie::u32* __restrict__ win)
+{
+    float* q_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_q));
+    float* k_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_k));
+    float* v_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_v));
+    ::pie::ssm::kda_qkv_prep_impl<::pie::bf16, 128>(
+        mixed, q_out, k_out, v_out, width, head_dim, eps, win);
+}
+
+extern "C" __global__ void pie_kda_gate_beta_rows(
+    const ::pie::bf16* __restrict__ raw_g,
+    const ::pie::bf16* __restrict__ raw_beta,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    unsigned char* __restrict__ scratch,
+    int off_gate, int off_beta,
+    int T, int H, int D,
+    float lower_bound,
+    const ::pie::u32* __restrict__ win)
+{
+    float* gate_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_gate));
+    float* beta_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_beta));
+    ::pie::ssm::kda_gate_beta_rows_impl<::pie::bf16>(
+        raw_g, raw_beta, A_log, dt_bias, gate_out, beta_out, T, H, D, lower_bound, win);
+}
+
+extern "C" __global__ void pie_kda_gate_beta(
+    const ::pie::bf16* __restrict__ raw_g,
+    const ::pie::bf16* __restrict__ raw_beta,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    unsigned char* __restrict__ scratch,
+    int off_gate, int off_beta,
+    int T, int H, int D,
+    float lower_bound,
+    const ::pie::u32* __restrict__ win)
+{
+    float* gate_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_gate));
+    float* beta_out = reinterpret_cast<float*>(scratch + static_cast<long long>(off_beta));
+    ::pie::ssm::kda_gate_beta_impl<::pie::bf16>(
+        raw_g, raw_beta, A_log, dt_bias, gate_out, beta_out, T, H, D, lower_bound, win);
+}
+
+extern "C" __global__ void pie_kda_step(
+    unsigned char* __restrict__ scratch,
+    int off_q, int off_k, int off_v, int off_gate, int off_beta, int off_work,
+    ::pie::StateRows rows,
+    float* __restrict__ out,
+    int H, int D,
+    int write_state,
+    const ::pie::u32* __restrict__ win)
+{
+    const float* q_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_q));
+    const float* k_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_k));
+    const float* v = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_v));
+    const float* gate = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_gate));
+    const float* beta = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_beta));
+    float* work = off_work >= 0
+        ? reinterpret_cast<float*>(scratch + static_cast<long long>(off_work))
+        : nullptr;
+    ::pie::ssm::kda_step_impl(
+        q_norm, k_norm, v, gate, beta, rows, out, H, D, write_state != 0, nullptr, work, win);
+}
+
+extern "C" __global__ void pie_kda_chunked(
+    unsigned char* __restrict__ scratch,
+    int off_q, int off_k, int off_v, int off_gate, int off_beta, int off_work,
+    ::pie::StateRows rows,
+    const ::pie::u32* __restrict__ qo_indptr,
+    float* __restrict__ out,
+    int H, int D,
+    int write_state,
+    const ::pie::u32* __restrict__ win)
+{
+    const float* q_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_q));
+    const float* k_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_k));
+    const float* v = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_v));
+    const float* gate = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_gate));
+    const float* beta = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_beta));
+    float* work = off_work >= 0
+        ? reinterpret_cast<float*>(scratch + static_cast<long long>(off_work))
+        : nullptr;
+    ::pie::ssm::kda_chunked_impl(
+        q_norm, k_norm, v, gate, beta, rows, qo_indptr, out,
+        H, D, write_state != 0, nullptr, nullptr, nullptr, work, win);
 }

@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/gather/rows.cu`
+//! (owned on CUDA by `kernels/cuda/gather/gather.poem`).
+
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
     Arg, ArgValue, Ctx, Fire, Launch, aligned16, dtype_dispatch, kernel, nonzero, refuse, stated,

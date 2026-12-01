@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use poem_compiler::fuse::chain::{self, Chain};
 use poem_ir::{
-    Attn, Def, Dim, Dtype, Gather, InputAxis, Linear, Operands, Operation, RuntimeInput, Trace, Ty,
-    ValueId,
+    Def, Dim, Dtype, Elemwise, Gather, InputAxis, Linear, Operands, Operation, RuntimeInput, Trace,
+    Ty, ValueId,
 };
 
 type R<T> = Result<T, String>;
@@ -500,7 +500,15 @@ impl Reader<'_> {
             // (a layer's columns of a stacked value: a per-layer embedding's projection)
             Operation::Gather(Gather::Slice { x, offset, .. }) => up(*x, *offset),
             // (a sink's output is its attention's, the sink folded into the Attend)
-            Operation::Attn(Attn::Sink { o, .. }) => up(*o, 0),
+            Operation::Elemwise(Elemwise::Cast { .. })
+                if *n >= 11
+                    && poem_ir::decode_sink_prefix(&self.trace.nodes[*n as usize - 11..])
+                        .is_some_and(|(_, sm)| sm.o_out == v) =>
+            {
+                let (_, sm) = poem_ir::decode_sink_prefix(&self.trace.nodes[*n as usize - 11..])
+                    .expect("sink prefix matched");
+                up(sm.o, 0)
+            }
             // (an adapter's correction: its product, no adapter on the wafer)
             Operation::Linear(Linear::LoraCorrect { y, .. }) => up(*y, 0),
             _ => Cols {

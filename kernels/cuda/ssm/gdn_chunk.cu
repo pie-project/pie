@@ -80,7 +80,7 @@ __global__ void gdn_chunked(
 }
 
 template <typename StateT, bool KLast>
-__global__ void gdn_chunked_warp_tiled(
+__device__ __forceinline__ void gdn_chunked_warp_tiled_impl(
     const float* __restrict__ q_norm_kh,
     const float* __restrict__ k_norm_kh,
     const float* __restrict__ v,
@@ -194,8 +194,30 @@ __global__ void gdn_chunked_warp_tiled(
     }
 }
 
+template <typename StateT, bool KLast>
+__global__ void gdn_chunked_warp_tiled(
+    const float* __restrict__ q_norm_kh,
+    const float* __restrict__ k_norm_kh,
+    const float* __restrict__ v,
+    const float* __restrict__ g_log,
+    const float* __restrict__ beta,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    float*       __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d,
+    bool write_state,
+    const int* __restrict__ commit_len,
+    const u8* __restrict__ write_state_mask,
+    const int* __restrict__ begin_at,
+    const u32* __restrict__ win)
+{
+    gdn_chunked_warp_tiled_impl<StateT, KLast>(
+        q_norm_kh, k_norm_kh, v, g_log, beta, rows, qo_indptr, out,
+        K_h, V_h, K_d, V_d, write_state, commit_len, write_state_mask, begin_at, win);
+}
+
 template <typename StateT, int BV, int BK_MAX>
-__global__ void gdn_chunked_fla(
+__device__ __forceinline__ void gdn_chunked_fla_impl(
     const float* __restrict__ q_norm,
     const float* __restrict__ k_norm,
     const float* __restrict__ v,
@@ -352,4 +374,81 @@ __global__ void gdn_chunked_fla(
     }
 }
 
+template <typename StateT, int BV, int BK_MAX>
+__global__ void gdn_chunked_fla(
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ v,
+    const float* __restrict__ g_log,
+    const float* __restrict__ beta,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    float*       __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d,
+    bool write_state,
+    const int* __restrict__ commit_len,
+    const u8* __restrict__ write_state_mask,
+    const int* __restrict__ begin_at,
+    bool fused_decay,
+    const int* __restrict__ snap,
+    const int* __restrict__ snap_rows,
+    const int* __restrict__ snap_slots,
+    const u32* __restrict__ win)
+{
+    gdn_chunked_fla_impl<StateT, BV, BK_MAX>(
+        q_norm, k_norm, v, g_log, beta, rows, qo_indptr, out,
+        K_h, V_h, K_d, V_d, write_state, commit_len, write_state_mask, begin_at,
+        fused_decay, snap, snap_rows, snap_slots, win);
+}
+
+}
+
+extern "C" __global__ void pie_gdn_chunked_warp_tiled(
+    const unsigned char* __restrict__ scratch,
+    int off_q, int off_k, int off_v, int off_g, int off_b,
+    ::pie::StateRows rows,
+    const ::pie::u32* __restrict__ qo_indptr,
+    float* __restrict__ out,
+    int off_wide_out,
+    int K_h, int V_h, int K_d, int V_d,
+    int write_state,
+    const ::pie::u32* __restrict__ win)
+{
+    const float* q_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_q));
+    const float* k_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_k));
+    const float* v = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_v));
+    const float* g_log = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_g));
+    const float* beta = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_b));
+    float* dst = off_wide_out >= 0
+        ? reinterpret_cast<float*>(const_cast<unsigned char*>(scratch) + static_cast<long long>(off_wide_out))
+        : out;
+    ::pie::ssm::gdn_chunked_warp_tiled_impl<::pie::ssm::state_bf16, false>(
+        q_norm, k_norm, v, g_log, beta, rows, qo_indptr, dst,
+        K_h, V_h, K_d, V_d, write_state != 0, nullptr, nullptr, nullptr, win);
+}
+
+extern "C" __global__ void pie_gdn_chunked_fla(
+    const unsigned char* __restrict__ scratch,
+    int off_q, int off_k, int off_v, int off_g, int off_b,
+    ::pie::StateRows rows,
+    const ::pie::u32* __restrict__ qo_indptr,
+    float* __restrict__ out,
+    int off_wide_out,
+    int K_h, int V_h, int K_d, int V_d,
+    int write_state,
+    int fused_decay,
+    const ::pie::u32* __restrict__ win)
+{
+    const float* q_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_q));
+    const float* k_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_k));
+    const float* v = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_v));
+    const float* g_log = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_g));
+    const float* beta = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_b));
+    float* dst = off_wide_out >= 0
+        ? reinterpret_cast<float*>(const_cast<unsigned char*>(scratch) + static_cast<long long>(off_wide_out))
+        : out;
+    ::pie::ssm::gdn_chunked_fla_impl<::pie::ssm::state_bf16, 128, 128>(
+        q_norm, k_norm, v, g_log, beta, rows, qo_indptr, dst,
+        K_h, V_h, K_d, V_d, write_state != 0, nullptr, nullptr, nullptr,
+        fused_decay != 0, nullptr, nullptr, nullptr, win);
 }

@@ -11,6 +11,99 @@ impl DispatchSsm for Run<'_> {
 }
 
 impl Run<'_> {
+    #[cfg(not(feature = "rocm"))]
+    fn try_ssm_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<ValueId>>,
+        outs: Vec<Option<ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+        meta: crate::plugins::PrimitiveMeta,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let Some(packs) = self.loaded_packs() else {
+            return Ok(false);
+        };
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs
+            .try_dispatch_primitive(self, &call, meta)
+            .map_err(|e| crate::kernels_cuda::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            })
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    fn plain_state(pool: &crate::kernels_cuda::RecurrentPool) -> bool {
+        pool.write_state_mask.is_absent()
+            && pool.commit_len.is_absent()
+            && pool.begin_at.is_absent()
+            && pool.snapshots.count == 0
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    #[allow(clippy::too_many_arguments)]
+    fn try_causal_conv1d_primitive(
+        &mut self,
+        x: ValueId,
+        weight: ValueId,
+        bias: Option<ValueId>,
+        state: ValueId,
+        conv_width: u32,
+        dilation: u32,
+        residual: bool,
+        chunked: bool,
+        lanes: u32,
+        pool: &crate::kernels_cuda::RecurrentPool,
+        y: ValueId,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        if !Self::plain_state(pool) || pool.conv_slab.dtype != dtype::Dtype::Bf16 {
+            return Ok(false);
+        }
+        let xt = self.tensor(x);
+        let wt = self.tensor(weight);
+        let yt = self.tensor(y);
+        if xt.width == 0 {
+            return Ok(false);
+        }
+        let vec8_ok = pool
+            .rows("ssm.causal_conv1d", pool.conv_slab, pool.conv_stride, xt.width)
+            .ok()
+            .is_some_and(|r| r.keeps(8) && r.atoms().is_multiple_of(8))
+            && [xt.ptr, yt.ptr, wt.ptr, pool.conv_slab.ptr]
+                .iter()
+                .all(|p| p % 16 == 0)
+            && (chunked || bias.is_none_or(|b| self.tensor(b).ptr.is_multiple_of(16)));
+        self.try_ssm_primitive(
+            "ssm.causal_conv1d",
+            vec![Some(x), Some(weight), bias, Some(state)],
+            vec![Some(y)],
+            vec![
+                poem_ir::BoundAttr::U32(conv_width),
+                poem_ir::BoundAttr::U32(dilation),
+                poem_ir::BoundAttr::Bool(residual),
+                poem_ir::BoundAttr::Bool(chunked),
+                poem_ir::BoundAttr::U32(lanes),
+                poem_ir::BoundAttr::U32(xt.width),
+                poem_ir::BoundAttr::Bool(pool.write_state),
+                poem_ir::BoundAttr::Bool(vec8_ok),
+            ],
+            crate::plugins::PrimitiveMeta {
+                state_cache: Some(state),
+                ragged_slot: chunked.then_some(x),
+                ..Default::default()
+            },
+        )
+    }
+
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Ssm::CausalConv1d {
@@ -35,12 +128,29 @@ impl Run<'_> {
                             *y,
                         );
                     }
+                    let pool = one_token(self.recurrent_absolute(*state));
+                    #[cfg(not(feature = "rocm"))]
+                    if self.try_causal_conv1d_primitive(
+                        *x,
+                        *weight,
+                        *bias,
+                        *state,
+                        *conv_width,
+                        *dilation,
+                        false,
+                        false,
+                        0,
+                        &pool,
+                        *y,
+                    )? {
+                        return Ok(());
+                    }
                     return crate::kernels_cuda::ssm::causal_conv1d(
                         self.ctx(),
                         self.tensor(*x),
                         self.tensor(*weight),
                         bias.map(|b| self.tensor(b)),
-                        &one_token(self.recurrent_absolute(*state)),
+                        &pool,
                         *conv_width,
                         *dilation,
                         &mut self.tensor(*y),
@@ -60,6 +170,33 @@ impl Run<'_> {
                 }
                 self.rs_move("ssm.causal_conv1d", *x, self.tensor(*x))?;
                 let tail = self.recurrent_tail_absolute(*state);
+                #[cfg(not(feature = "rocm"))]
+                if tail.is_none() {
+                    let r_lanes = self.ragged_lanes(*x);
+                    let r_q = self.ragged_q(*x);
+                    if r_lanes.indptr.ptr == r_q.indptr.ptr
+                        && r_lanes.indptr.dtype == dtype::Dtype::I32
+                        && let Some(lanes) = r_lanes.indptr.rows.checked_sub(1)
+                        && lanes > 0
+                    {
+                        let pool = self.recurrent_absolute(*state);
+                        if self.try_causal_conv1d_primitive(
+                            *x,
+                            *weight,
+                            *bias,
+                            *state,
+                            *conv_width,
+                            *dilation,
+                            false,
+                            true,
+                            lanes,
+                            &pool,
+                            *y,
+                        )? {
+                            return Ok(());
+                        }
+                    }
+                }
                 crate::kernels_cuda::ssm::causal_conv1d_chunked(
                     self.ctx(),
                     self.ragged_lanes(*x),
@@ -93,17 +230,61 @@ impl Run<'_> {
                 y,
             } => {
                 if self.is_step_window() {
+                    let pool = one_token(self.recurrent_absolute(*state));
+                    #[cfg(not(feature = "rocm"))]
+                    if self.try_causal_conv1d_primitive(
+                        *x,
+                        *weight,
+                        None,
+                        *state,
+                        *conv_width,
+                        1,
+                        true,
+                        false,
+                        0,
+                        &pool,
+                        *y,
+                    )? {
+                        return Ok(());
+                    }
                     return crate::kernels_cuda::ssm::short_conv(
                         self.ctx(),
                         self.tensor(*x),
                         self.tensor(*weight),
-                        &one_token(self.recurrent_absolute(*state)),
+                        &pool,
                         *conv_width,
                         &mut self.tensor(*y),
                     );
                 }
                 self.rs_move("ssm.causal_conv1d", *x, self.tensor(*x))?;
                 let tail = self.recurrent_tail_absolute(*state);
+                #[cfg(not(feature = "rocm"))]
+                if tail.is_none() {
+                    let r_lanes = self.ragged_lanes(*x);
+                    let r_q = self.ragged_q(*x);
+                    if r_lanes.indptr.ptr == r_q.indptr.ptr
+                        && r_lanes.indptr.dtype == dtype::Dtype::I32
+                        && let Some(lanes) = r_lanes.indptr.rows.checked_sub(1)
+                        && lanes > 0
+                    {
+                        let pool = self.recurrent_absolute(*state);
+                        if self.try_causal_conv1d_primitive(
+                            *x,
+                            *weight,
+                            None,
+                            *state,
+                            *conv_width,
+                            1,
+                            true,
+                            true,
+                            lanes,
+                            &pool,
+                            *y,
+                        )? {
+                            return Ok(());
+                        }
+                    }
+                }
                 crate::kernels_cuda::ssm::short_conv_chunked(
                     self.ctx(),
                     self.ragged_lanes(*x),
@@ -157,12 +338,55 @@ impl Run<'_> {
                             *qkv, *gates, gated, *state, *k_heads, *v_heads, *k_dim, *v_dim, *y,
                         );
                     }
+                    let pool = one_token(self.recurrent_absolute(*state));
+                    #[cfg(not(feature = "rocm"))]
+                    if Self::plain_state(&pool)
+                        && pool.slab.dtype == dtype::Dtype::Bf16
+                        && *k_dim > 0
+                        && *v_heads > 0
+                    {
+                        let qkv_t = self.tensor(*qkv);
+                        let yt = self.tensor(*y);
+                        let fused_ok = pool
+                            .rows("ssm.gated_delta", pool.slab, pool.slot_stride_elems, *v_heads)
+                            .ok()
+                            .is_some_and(|r| r.keeps(8))
+                            && [qkv_t.ptr, yt.ptr, pool.slab.ptr]
+                                .iter()
+                                .all(|p| p % 16 == 0);
+                        #[allow(clippy::cast_precision_loss)]
+                        let q_scale = (*k_dim as f32).sqrt().recip();
+                        if self.try_ssm_primitive(
+                            "ssm.gated_delta",
+                            vec![Some(*qkv), Some(*gates), Some(*state)],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*k_heads),
+                                poem_ir::BoundAttr::U32(*v_heads),
+                                poem_ir::BoundAttr::U32(*k_dim),
+                                poem_ir::BoundAttr::U32(*v_dim),
+                                poem_ir::BoundAttr::F32(q_scale),
+                                poem_ir::BoundAttr::Bool(false),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::Bool(pool.write_state),
+                                poem_ir::BoundAttr::Bool(pool.fused_decay),
+                                poem_ir::BoundAttr::Bool(fused_ok),
+                                poem_ir::BoundAttr::Bool(false),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                state_cache: Some(*state),
+                                ..Default::default()
+                            },
+                        )? {
+                            return Ok(());
+                        }
+                    }
                     return crate::kernels_cuda::ssm::gated_delta(
                         self.ctx(),
                         self.tensor(*qkv),
                         self.tensor(*z),
                         self.tensor(*gates),
-                        &one_token(self.recurrent_absolute(*state)),
+                        &pool,
                         *k_heads,
                         *v_heads,
                         *k_dim,
@@ -188,6 +412,56 @@ impl Run<'_> {
                     self.rs_move("ssm.gated_delta", ba, self.tensor(ba))?;
                 }
                 let tail = self.recurrent_tail_absolute(*state);
+                #[cfg(not(feature = "rocm"))]
+                if tail.is_none() && self.rs_planes().is_none() && *k_dim > 0 && *v_heads > 0 {
+                    let r_lanes = self.ragged_lanes(*qkv);
+                    let r_q = self.ragged_q(*qkv);
+                    if r_lanes.indptr.ptr == r_q.indptr.ptr
+                        && r_lanes.indptr.dtype == dtype::Dtype::I32
+                        && let Some(lanes) = r_lanes.indptr.rows.checked_sub(1)
+                        && lanes > 0
+                    {
+                        let pool = self.recurrent_absolute(*state);
+                        if Self::plain_state(&pool) && pool.slab.dtype == dtype::Dtype::Bf16 {
+                            let qkv_t = self.tensor(*qkv);
+                            let yt = self.tensor(*y);
+                            let fla_aligned = pool
+                                .rows("ssm.gated_delta", pool.slab, pool.slot_stride_elems, *v_heads)
+                                .ok()
+                                .is_some_and(|r| r.keeps(8))
+                                && [qkv_t.ptr, yt.ptr, pool.slab.ptr]
+                                    .iter()
+                                    .all(|p| p % 16 == 0);
+                            #[allow(clippy::cast_precision_loss)]
+                            let q_scale = (*k_dim as f32).sqrt().recip();
+                            if self.try_ssm_primitive(
+                                "ssm.gated_delta",
+                                vec![Some(*qkv), Some(*gates), Some(*state)],
+                                vec![Some(*y)],
+                                vec![
+                                    poem_ir::BoundAttr::U32(*k_heads),
+                                    poem_ir::BoundAttr::U32(*v_heads),
+                                    poem_ir::BoundAttr::U32(*k_dim),
+                                    poem_ir::BoundAttr::U32(*v_dim),
+                                    poem_ir::BoundAttr::F32(q_scale),
+                                    poem_ir::BoundAttr::Bool(true),
+                                    poem_ir::BoundAttr::U32(lanes),
+                                    poem_ir::BoundAttr::Bool(pool.write_state),
+                                    poem_ir::BoundAttr::Bool(pool.fused_decay),
+                                    poem_ir::BoundAttr::Bool(false),
+                                    poem_ir::BoundAttr::Bool(fla_aligned),
+                                ],
+                                crate::plugins::PrimitiveMeta {
+                                    state_cache: Some(*state),
+                                    ragged_slot: Some(*qkv),
+                                    ..Default::default()
+                                },
+                            )? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 crate::kernels_cuda::ssm::gated_delta_chunked(
                     self.ctx(),
                     self.ragged_lanes(*qkv),
@@ -253,6 +527,38 @@ impl Run<'_> {
                             *y,
                         );
                     }
+                    let pool = one_token(self.recurrent(*state));
+                    #[cfg(not(feature = "rocm"))]
+                    if Self::plain_state(&pool)
+                        && pool.slab.dtype == dtype::Dtype::F32
+                        && self.try_ssm_primitive(
+                            "ssm.kda",
+                            vec![
+                                Some(*mixed),
+                                Some(*f),
+                                Some(*b),
+                                Some(*dt_bias),
+                                Some(*a_log),
+                                Some(*state),
+                            ],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*heads),
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::F32(*norm_eps),
+                                poem_ir::BoundAttr::F32(*gate_floor),
+                                poem_ir::BoundAttr::Bool(false),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::Bool(pool.write_state),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                state_cache: Some(*state),
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
                     return crate::kernels_cuda::ssm::kda(
                         self.ctx(),
                         self.tensor(*mixed),
@@ -260,7 +566,7 @@ impl Run<'_> {
                         self.tensor(*b),
                         self.tensor(*dt_bias),
                         self.tensor(*a_log),
-                        &one_token(self.recurrent(*state)),
+                        &pool,
                         *heads,
                         *head_dim,
                         *norm_eps,
@@ -287,6 +593,49 @@ impl Run<'_> {
                 self.rs_move("ssm.kda", *f, self.tensor(*f))?;
                 self.rs_move("ssm.kda", *b, self.tensor(*b))?;
                 let tail = self.recurrent_tail_absolute(*state);
+                #[cfg(not(feature = "rocm"))]
+                if tail.is_none() && self.rs_planes().is_none() {
+                    let r_lanes = self.ragged_lanes(*mixed);
+                    let r_q = self.ragged_q(*mixed);
+                    if r_lanes.indptr.ptr == r_q.indptr.ptr
+                        && r_lanes.indptr.dtype == dtype::Dtype::I32
+                        && let Some(lanes) = r_lanes.indptr.rows.checked_sub(1)
+                        && lanes > 0
+                    {
+                        let pool = self.recurrent_absolute(*state);
+                        if Self::plain_state(&pool)
+                            && pool.slab.dtype == dtype::Dtype::F32
+                            && self.try_ssm_primitive(
+                                "ssm.kda",
+                                vec![
+                                    Some(*mixed),
+                                    Some(*f),
+                                    Some(*b),
+                                    Some(*dt_bias),
+                                    Some(*a_log),
+                                    Some(*state),
+                                ],
+                                vec![Some(*y)],
+                                vec![
+                                    poem_ir::BoundAttr::U32(*heads),
+                                    poem_ir::BoundAttr::U32(*head_dim),
+                                    poem_ir::BoundAttr::F32(*norm_eps),
+                                    poem_ir::BoundAttr::F32(*gate_floor),
+                                    poem_ir::BoundAttr::Bool(true),
+                                    poem_ir::BoundAttr::U32(lanes),
+                                    poem_ir::BoundAttr::Bool(pool.write_state),
+                                ],
+                                crate::plugins::PrimitiveMeta {
+                                    state_cache: Some(*state),
+                                    ragged_slot: Some(*mixed),
+                                    ..Default::default()
+                                },
+                            )?
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
                 crate::kernels_cuda::ssm::kda_chunked(
                     self.ctx(),
                     self.ragged_lanes(*mixed),
@@ -370,24 +719,103 @@ impl Run<'_> {
                 }
                 self.rs_move("ssm.mamba2", *dt, self.tensor(*dt))?;
                 let dt_id = *dt;
-                let (dt, z) = (self.tensor(*dt), self.tensor(*z));
+                let (dt_t, z_t) = (self.tensor(*dt), self.tensor(*z));
                 if !chunked {
+                    let pool = one_token(self.recurrent(*state));
+                    #[cfg(not(feature = "rocm"))]
+                    if Self::plain_state(&pool)
+                        && pool.slab.dtype == dtype::Dtype::F32
+                        && self.try_ssm_primitive(
+                            "ssm.mamba2",
+                            vec![
+                                Some(*xbc),
+                                Some(*dt),
+                                Some(*z),
+                                Some(*a_log),
+                                Some(*dt_bias),
+                                Some(*d),
+                                Some(*norm),
+                                Some(*state),
+                            ],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*heads),
+                                poem_ir::BoundAttr::U32(*groups),
+                                poem_ir::BoundAttr::U32(*state_dim),
+                                poem_ir::BoundAttr::F32(*eps),
+                                poem_ir::BoundAttr::Bool(false),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::Bool(pool.write_state),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                state_cache: Some(*state),
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
                     return crate::kernels_cuda::ssm::mamba2(
                         self.ctx(),
                         self.tensor(*xbc),
-                        dt,
-                        z,
+                        dt_t,
+                        z_t,
                         m,
-                        &one_token(self.recurrent(*state)),
+                        &pool,
                         *state_dim,
                         &mut self.tensor(*y),
                     );
                 }
+                #[cfg(not(feature = "rocm"))]
+                if self.recurrent_tail_absolute(*state).is_none() && self.rs_planes().is_none() {
+                    let r_lanes = self.ragged_lanes(*xbc);
+                    let r_q = self.ragged_q(*xbc);
+                    if r_lanes.indptr.ptr == r_q.indptr.ptr
+                        && r_lanes.indptr.dtype == dtype::Dtype::I32
+                        && let Some(lanes) = r_lanes.indptr.rows.checked_sub(1)
+                        && lanes > 0
+                    {
+                        let pool = self.recurrent_absolute(*state);
+                        if Self::plain_state(&pool)
+                            && pool.slab.dtype == dtype::Dtype::F32
+                            && self.try_ssm_primitive(
+                                "ssm.mamba2",
+                                vec![
+                                    Some(*xbc),
+                                    Some(*dt),
+                                    Some(*z),
+                                    Some(*a_log),
+                                    Some(*dt_bias),
+                                    Some(*d),
+                                    Some(*norm),
+                                    Some(*state),
+                                ],
+                                vec![Some(*y)],
+                                vec![
+                                    poem_ir::BoundAttr::U32(*heads),
+                                    poem_ir::BoundAttr::U32(*groups),
+                                    poem_ir::BoundAttr::U32(*state_dim),
+                                    poem_ir::BoundAttr::F32(*eps),
+                                    poem_ir::BoundAttr::Bool(true),
+                                    poem_ir::BoundAttr::U32(lanes),
+                                    poem_ir::BoundAttr::Bool(pool.write_state),
+                                ],
+                                crate::plugins::PrimitiveMeta {
+                                    state_cache: Some(*state),
+                                    ragged_slot: Some(*xbc),
+                                    ..Default::default()
+                                },
+                            )?
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
                 crate::kernels_cuda::ssm::mamba2_chunked(
                     self.ctx(),
                     self.ragged_lanes(*xbc),
-                    dt,
-                    z,
+                    dt_t,
+                    z_t,
                     m,
                     &self.recurrent_absolute(*state),
                     self.recurrent_tail_absolute(*state).as_ref(),
@@ -412,16 +840,45 @@ impl Run<'_> {
                 taps,
                 group,
                 y,
-            } => crate::kernels_cuda::ssm::dyn_conv(
-                self.ctx(),
-                self.ragged(*x),
-                self.tensor(*coeff),
-                self.tensor(*base),
-                *side,
-                *taps,
-                *group,
-                &mut self.tensor(*y),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let r_win = self.ragged(*x);
+                    let r_q = self.ragged_q(*x);
+                    if r_win.indptr.ptr == r_q.indptr.ptr
+                        && r_win.indptr.dtype == dtype::Dtype::I32
+                        && let Some(lanes) = r_win.indptr.rows.checked_sub(1)
+                        && lanes > 0
+                        && self.try_ssm_primitive(
+                            "ssm.dyn_conv",
+                            vec![Some(*x), Some(*coeff), Some(*base)],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*side),
+                                poem_ir::BoundAttr::U32(*taps),
+                                poem_ir::BoundAttr::U32(*group),
+                                poem_ir::BoundAttr::U32(lanes),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                ragged_slot: Some(*x),
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                crate::kernels_cuda::ssm::dyn_conv(
+                    self.ctx(),
+                    self.ragged(*x),
+                    self.tensor(*coeff),
+                    self.tensor(*base),
+                    *side,
+                    *taps,
+                    *group,
+                    &mut self.tensor(*y),
+                )
+            }
         }
     }
 }

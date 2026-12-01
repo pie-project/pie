@@ -234,18 +234,10 @@ fn every_row_traces_on_every_platform_with_the_caches_and_readouts_it_states() {
 fn the_readings_state_their_readouts_and_the_sinusoid() {
     for deployment in ROWS {
         let plan = trace(deployment, Platform::Cuda);
-        let sinusoids: Vec<(u32, f32, bool, f32)> = plan
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.op {
-                Operation::Elemwise(Elemwise::Sinusoid {
-                    dim,
-                    max_period,
-                    flip_sin_cos,
-                    scale,
-                    ..
-                }) => Some((*dim, *max_period, *flip_sin_cos, *scale)),
-                _ => None,
+        let sinusoids: Vec<(u32, f32, bool, f32)> = (0..plan.nodes.len())
+            .filter_map(|i| {
+                poem_ir::decode_sinusoid_prefix(&plan.nodes[i..])
+                    .map(|(_, m)| (m.dim, m.max_period, m.flip_sin_cos, m.scale))
             })
             .collect();
         assert_eq!(

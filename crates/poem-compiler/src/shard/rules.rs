@@ -129,7 +129,6 @@ fn heads(name: &str) -> Option<Heads> {
         "linear.matmul_grouped" => Heads::of(&["x", "routes"], &["groups"]),
         "linear.batched_matmul" => Heads::of(&["act"], &["heads"]),
         "attn.ragged" => Heads::of(&["q", "k", "v"], &[KV_HEADS]).kv(&["k", "v"]),
-        "attn.sink" => Heads::of(&["o", "lse"], &[]),
         // A window over a cache every head reads, each head with its sink.
         "attn.window_sink" => Heads::of(&["q"], &[]).cache(Cache::SplitOrWhole),
         "attn.pool_lse" => Heads::of(&["q"], &["heads"]),
@@ -139,7 +138,7 @@ fn heads(name: &str) -> Option<Heads> {
             .kv(&["k", "v"]),
         "attn.mla_absorb_q" => Heads::of(&["q_nope"], &["heads"]),
         "attn.mla_absorb_out" => Heads::of(&["latent"], &["heads"]),
-        "attn.mla_decode" | "attn.mla_prefill" => Heads::of(&["q", "q_pe"], &["heads"]),
+        "attn.mla_paged" => Heads::of(&["q", "q_pe"], &["heads"]),
         "ssm.causal_conv1d" => Heads::of(&["x"], &[]).cache(Cache::Split),
         // Each head's run of `x` against the one table every head reads.
         "linear.rel_bias" => Heads::of(&["x"], &["heads"]),

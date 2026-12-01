@@ -606,33 +606,6 @@ impl Run<'_> {
 
     pub(super) fn elemwise_more(&mut self, op: &Elemwise) -> Result<(), String> {
         match *op {
-            Elemwise::Sinusoid {
-                t,
-                dim,
-                max_period,
-                flip_sin_cos,
-                scale,
-                y,
-            } => {
-                let ts = self.floats(t)?;
-                let (dim, half) = (dim as usize, dim as usize / 2);
-                let mut out = Vec::with_capacity(ts.rows * dim);
-                for r in 0..ts.rows {
-                    let t = ts.v[r * ts.width];
-                    let angles: Vec<f32> = (0..half)
-                        .map(|i| scale * (t * (-max_period.ln() * i as f32 / half as f32).exp()))
-                        .collect();
-                    let mut row: Vec<f32> = angles.iter().map(|a| a.sin()).collect();
-                    row.extend(angles.iter().map(|a| a.cos()));
-                    if flip_sin_cos {
-                        row.rotate_left(half);
-                    }
-                    row.resize(dim, 0.0);
-                    out.extend(row);
-                }
-                let rows = ts.rows;
-                self.put(y, rows, out)
-            }
             Elemwise::Binary { x, y, op, z } => {
                 let x_is_w = matches!(
                     self.trace.values[self.resolve(x)?.0 as usize].def,

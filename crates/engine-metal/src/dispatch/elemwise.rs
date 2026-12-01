@@ -54,22 +54,6 @@ impl Run<'_> {
             Elemwise::Rope { freqs: Some(_), .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
-            Elemwise::Sinusoid {
-                t,
-                dim,
-                max_period,
-                flip_sin_cos,
-                scale,
-                y,
-            } => elemwise::sinusoid::sinusoid(
-                self.ctx(),
-                self.tensor(*t)?,
-                *dim,
-                *max_period,
-                *flip_sin_cos,
-                *scale,
-                self.tensor(*y)?,
-            ),
             Elemwise::Act {
                 x,
                 x_out: _,

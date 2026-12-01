@@ -1377,7 +1377,7 @@ fn try_bind_builtin(
         }
         "fused.mla_prefill_expanded" => {
             let window = match m.op("scored") {
-                Operation::Attn(Attn::MlaPrefill { window, .. }) => *window,
+                Operation::Attn(Attn::MlaPaged { window, .. }) => *window,
                 _ => None,
             };
             build(

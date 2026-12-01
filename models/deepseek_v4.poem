@@ -3,7 +3,7 @@
 # miniature; V4-Pro and its five-layer, sixteen-expert miniature; and the
 # small V4 base.
 
-load("//lib/attn.poem", "merge_lse")
+load("//lib/attn.poem", "merge_lse", "sink")
 load("//lib/elemwise.poem", "ple_gate", "residual_add")
 load(
     "//lib/hyper.poem",
@@ -798,7 +798,7 @@ def attention(
             )
 
         if window_sink == None:
-            o = ops.attn.sink(o, lse, s.sink, c.head_dim)
+            o = sink(o, lse, s.sink, c.head_dim)
         o = rotate(o, pos, inverse = True)
 
         if o_groups > 1:

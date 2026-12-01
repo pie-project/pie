@@ -20,22 +20,6 @@ impl<B: Backend> Run<'_, B> {
             Elemwise::Rope { freqs: Some(_), .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
-            Elemwise::Sinusoid {
-                t,
-                dim,
-                max_period,
-                flip_sin_cos,
-                scale,
-                y,
-            } => crate::kernels_slang::elemwise::posenc::sinusoid(
-                self.ctx,
-                self.tensor(*t),
-                *dim,
-                *max_period,
-                *flip_sin_cos,
-                *scale,
-                self.tensor(*y),
-            ),
             Elemwise::Act {
                 x,
                 x_out: _,

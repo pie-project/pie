@@ -611,22 +611,6 @@ impl Run<'_> {
                     &mut self.tensor(*lse),
                 )
             }
-            Attn::Sink {
-                o,
-                lse,
-                sink,
-                head_dim,
-                o_out,
-            } => {
-                let mut dst = self.inplace_target("attn.sink", *o, *o_out)?;
-                attn::merge::sink(
-                    self.ctx(),
-                    &mut dst,
-                    self.tensor(*lse),
-                    self.tensor(*sink),
-                    *head_dim,
-                )
-            }
             Attn::KvAppend {
                 k,
                 v: Some(v),
@@ -705,8 +689,7 @@ impl Run<'_> {
                     };
                     matches!(
                         op,
-                        Attn::MlaDecode { plan: read, selection: None, .. }
-                            | Attn::MlaPrefill { plan: read, selection: None, .. }
+                        Attn::MlaPaged { plan: read, selection: None, .. }
                         if read == plan
                     )
                 });
@@ -776,7 +759,7 @@ impl Run<'_> {
                 self.tensor(*write_page),
                 self.tensor(*write_offset),
             ),
-            Attn::MlaDecode {
+            Attn::MlaPaged {
                 q,
                 plan,
                 q_pe,
@@ -788,45 +771,38 @@ impl Run<'_> {
                 o,
                 lse,
                 selection: None,
-            } => mla::attention_decode(
-                self.ctx(),
-                self.ragged(*q),
-                self.mla_plan(*plan),
-                self.tensor(*q_pe),
-                &self.pool(*cache),
-                *heads,
-                *kv_lora_rank,
-                *sm_scale,
-                *window,
-                &mut self.tensor(*o),
-                lse.map(|lse| self.tensor(lse)).as_mut(),
-            ),
-            Attn::MlaPrefill {
-                q,
-                plan,
-                q_pe,
-                cache,
-                window,
-                heads,
-                kv_lora_rank,
-                sm_scale,
-                o,
-                lse,
-                selection: None,
-            } => mla::attention_prefill(
-                self.ctx(),
-                self.ragged(*q),
-                self.mla_plan(*plan),
-                self.tensor(*q_pe),
-                &self.pool(*cache),
-                *heads,
-                *kv_lora_rank,
-                *sm_scale,
-                *window,
-                &mut self.tensor(*o),
-                lse.map(|lse| self.tensor(lse)).as_mut(),
-            ),
-            Attn::MlaDecode {
+            } => {
+                if self.is_step_window() {
+                    mla::attention_decode(
+                        self.ctx(),
+                        self.ragged(*q),
+                        self.mla_plan(*plan),
+                        self.tensor(*q_pe),
+                        &self.pool(*cache),
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        *window,
+                        &mut self.tensor(*o),
+                        lse.map(|lse| self.tensor(lse)).as_mut(),
+                    )
+                } else {
+                    mla::attention_prefill(
+                        self.ctx(),
+                        self.ragged(*q),
+                        self.mla_plan(*plan),
+                        self.tensor(*q_pe),
+                        &self.pool(*cache),
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        *window,
+                        &mut self.tensor(*o),
+                        lse.map(|lse| self.tensor(lse)).as_mut(),
+                    )
+                }
+            }
+            Attn::MlaPaged {
                 q,
                 plan,
                 q_pe,
@@ -838,44 +814,37 @@ impl Run<'_> {
                 o,
                 lse,
                 window: None,
-            } => mla::attention_decode_selected(
-                self.ctx(),
-                self.ragged_lanes(*q),
-                self.mla_plan(*plan),
-                self.tensor(*q_pe),
-                self.tensor(*selection),
-                &self.pool(*cache),
-                *heads,
-                *kv_lora_rank,
-                *sm_scale,
-                &mut self.tensor(*o),
-                lse.map(|lse| self.tensor(lse)).as_mut(),
-            ),
-            Attn::MlaPrefill {
-                q,
-                plan,
-                q_pe,
-                selection: Some(selection),
-                cache,
-                heads,
-                kv_lora_rank,
-                sm_scale,
-                o,
-                lse,
-                window: None,
-            } => mla::attention_prefill_selected(
-                self.ctx(),
-                self.ragged_lanes(*q),
-                self.mla_plan(*plan),
-                self.tensor(*q_pe),
-                self.tensor(*selection),
-                &self.pool(*cache),
-                *heads,
-                *kv_lora_rank,
-                *sm_scale,
-                &mut self.tensor(*o),
-                lse.map(|lse| self.tensor(lse)).as_mut(),
-            ),
+            } => {
+                if self.is_step_window() {
+                    mla::attention_decode_selected(
+                        self.ctx(),
+                        self.ragged_lanes(*q),
+                        self.mla_plan(*plan),
+                        self.tensor(*q_pe),
+                        self.tensor(*selection),
+                        &self.pool(*cache),
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                        lse.map(|lse| self.tensor(lse)).as_mut(),
+                    )
+                } else {
+                    mla::attention_prefill_selected(
+                        self.ctx(),
+                        self.ragged_lanes(*q),
+                        self.mla_plan(*plan),
+                        self.tensor(*q_pe),
+                        self.tensor(*selection),
+                        &self.pool(*cache),
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        &mut self.tensor(*o),
+                        lse.map(|lse| self.tensor(lse)).as_mut(),
+                    )
+                }
+            }
             Attn::ReplayFloor {
                 positions,
                 state,
@@ -1292,8 +1261,7 @@ impl Run<'_> {
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
             Attn::Paged { .. }
-            | Attn::MlaDecode { .. }
-            | Attn::MlaPrefill { .. }
+            | Attn::MlaPaged { .. }
             | Attn::PoolLse { .. }
             | Attn::PagedReadout { .. } => Err(crate::kernels_cuda::Error::Unsupported {
                 op: poem_ir::Operands::name(op),

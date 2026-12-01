@@ -7,7 +7,7 @@ namespace pie::ssm {
 constexpr int gqa_smem_bv = 128;
 
 template <typename StateT, bool KLast>
-__global__ void gdn_step(
+__device__ __forceinline__ void gdn_step_impl(
     const float* __restrict__ q_norm_kh,
     const float* __restrict__ k_norm_kh,
     const float* __restrict__ v,
@@ -82,8 +82,26 @@ __global__ void gdn_step(
     }
 }
 
+template <typename StateT, bool KLast>
+__global__ void gdn_step(
+    const float* __restrict__ q_norm_kh,
+    const float* __restrict__ k_norm_kh,
+    const float* __restrict__ v,
+    const float* __restrict__ g_log,
+    const float* __restrict__ beta,
+    StateRows rows,
+    float*       __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    const u32* __restrict__ win)
+{
+    gdn_step_impl<StateT, KLast>(
+        q_norm_kh, k_norm_kh, v, g_log, beta, rows, out, K_h, V_h, K_d, V_d, write_state, write_state_mask, win);
+}
+
 template <int BV>
-__global__ void gdn_step_smem(
+__device__ __forceinline__ void gdn_step_smem_impl(
     const float* __restrict__ q_norm_kh,
     const float* __restrict__ k_norm_kh,
     const float* __restrict__ v,
@@ -188,6 +206,24 @@ __global__ void gdn_step_smem(
         uint4* __restrict__ dst = reinterpret_cast<uint4*>(state);
         for (int i = threadIdx.x; i < n_vec; i += BV) dst[i] = src[i];
     }
+}
+
+template <int BV>
+__global__ void gdn_step_smem(
+    const float* __restrict__ q_norm_kh,
+    const float* __restrict__ k_norm_kh,
+    const float* __restrict__ v,
+    const float* __restrict__ g_log,
+    const float* __restrict__ beta,
+    StateRows rows,
+    float*       __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    const u32* __restrict__ win)
+{
+    gdn_step_smem_impl<BV>(
+        q_norm_kh, k_norm_kh, v, g_log, beta, rows, out, K_h, V_h, K_d, V_d, write_state, write_state_mask, win);
 }
 
 // One decode step of the gated delta rule, streamed: a warp owns a 16-wide
@@ -1320,4 +1356,40 @@ __global__ void __launch_bounds__(256) gdn_fold(
     }
 }
 
+}
+
+extern "C" __global__ void pie_gdn_step(
+    const unsigned char* __restrict__ scratch,
+    int off_q, int off_k, int off_v, int off_g, int off_b,
+    ::pie::StateRows rows,
+    float* __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d,
+    int write_state,
+    const ::pie::u32* __restrict__ win)
+{
+    const float* q_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_q));
+    const float* k_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_k));
+    const float* v = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_v));
+    const float* g_log = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_g));
+    const float* beta = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_b));
+    ::pie::ssm::gdn_step_impl<::pie::ssm::state_bf16, false>(
+        q_norm, k_norm, v, g_log, beta, rows, out, K_h, V_h, K_d, V_d, write_state != 0, nullptr, win);
+}
+
+extern "C" __global__ void pie_gdn_step_smem(
+    const unsigned char* __restrict__ scratch,
+    int off_q, int off_k, int off_v, int off_g, int off_b,
+    ::pie::StateRows rows,
+    float* __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d,
+    int write_state,
+    const ::pie::u32* __restrict__ win)
+{
+    const float* q_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_q));
+    const float* k_norm = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_k));
+    const float* v = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_v));
+    const float* g_log = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_g));
+    const float* beta = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_b));
+    ::pie::ssm::gdn_step_smem_impl<::pie::ssm::gqa_smem_bv>(
+        q_norm, k_norm, v, g_log, beta, rows, out, K_h, V_h, K_d, V_d, write_state != 0, nullptr, win);
 }

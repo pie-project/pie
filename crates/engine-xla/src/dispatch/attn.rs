@@ -36,17 +36,13 @@ impl Run<'_> {
         // A latent attention through a selection of every key its rows see
         // reads their causal range: the unselected walk (blocked for a
         // prompt), not a gather of each row's list.
-        if let Attn::MlaDecode {
-            selection: Some(s), ..
-        }
-        | Attn::MlaPrefill {
+        if let Attn::MlaPaged {
             selection: Some(s), ..
         } = op
             && self.full_selections.contains(&(*s, 1))
         {
             let mut op = op.clone();
-            if let Attn::MlaDecode { selection, .. } | Attn::MlaPrefill { selection, .. } = &mut op
-            {
+            if let Attn::MlaPaged { selection, .. } = &mut op {
                 *selection = None;
             }
             return self.attention(&op);
@@ -661,19 +657,6 @@ impl Run<'_> {
                 )?;
                 crate::lower::attn::attend_fresh(self.ctx(), call, pool, self.fresh(*cache))
             }
-            Attn::Sink {
-                o,
-                lse,
-                sink,
-                head_dim,
-                o_out: _,
-            } => crate::lower::attn::sink(
-                self.ctx(),
-                self.tensor(*o),
-                self.tensor(*lse),
-                self.tensor(*sink),
-                *head_dim,
-            ),
             Attn::KvAppend {
                 k,
                 v: Some(v),
@@ -788,17 +771,12 @@ impl Run<'_> {
                 self.tensor(*write_offset),
             ),
 
-            Attn::MlaDecode {
-                window: Some(_),
-                selection: None,
-                ..
-            }
-            | Attn::MlaPrefill {
+            Attn::MlaPaged {
                 window: Some(_),
                 selection: None,
                 ..
             } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
-            Attn::MlaDecode {
+            Attn::MlaPaged {
                 q,
                 plan: _,
                 q_pe,
@@ -815,54 +793,29 @@ impl Run<'_> {
                     let fire = self.bindings();
                     (fire.cache_rows, fire.tables.request_of_token)
                 };
-                let call = attn::mla::attention_decode(
-                    self.tensor(*q),
-                    self.tensor(*q_pe),
-                    self.cut_rows(positions),
-                    self.cut_rows(request_of_token),
-                    *heads,
-                    *kv_lora_rank,
-                    *sm_scale,
-                    self.tensor(*o),
-                );
-                // the per-head log-sum-exp a sink rescales by, where asked
-                match lse {
-                    Some(lse) => crate::lower::attn::mla::flash_lse(
-                        self.ctx(),
-                        call,
-                        *self.pool(*cache),
-                        self.tensor(*lse),
-                    ),
-                    None => crate::lower::attn::mla::flash(self.ctx(), call, *self.pool(*cache)),
-                }
-            }
-            Attn::MlaPrefill {
-                q,
-                plan: _,
-                q_pe,
-                cache,
-                window: None,
-                heads,
-                kv_lora_rank,
-                sm_scale,
-                o,
-                lse,
-                selection: None,
-            } => {
-                let (positions, request_of_token) = {
-                    let fire = self.bindings();
-                    (fire.cache_rows, fire.tables.request_of_token)
+                let call = if self.is_step_window() {
+                    attn::mla::attention_decode(
+                        self.tensor(*q),
+                        self.tensor(*q_pe),
+                        self.cut_rows(positions),
+                        self.cut_rows(request_of_token),
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        self.tensor(*o),
+                    )
+                } else {
+                    attn::mla::attention_prefill(
+                        self.ragged(*q),
+                        self.tensor(*q_pe),
+                        self.cut_rows(positions),
+                        self.cut_rows(request_of_token),
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        self.tensor(*o),
+                    )
                 };
-                let call = attn::mla::attention_prefill(
-                    self.ragged(*q),
-                    self.tensor(*q_pe),
-                    self.cut_rows(positions),
-                    self.cut_rows(request_of_token),
-                    *heads,
-                    *kv_lora_rank,
-                    *sm_scale,
-                    self.tensor(*o),
-                );
                 // the per-head log-sum-exp a sink rescales by, where asked
                 match lse {
                     Some(lse) => crate::lower::attn::mla::flash_lse(
@@ -874,7 +827,7 @@ impl Run<'_> {
                     None => crate::lower::attn::mla::flash(self.ctx(), call, *self.pool(*cache)),
                 }
             }
-            Attn::MlaDecode {
+            Attn::MlaPaged {
                 q,
                 plan: _,
                 q_pe,
@@ -891,56 +844,31 @@ impl Run<'_> {
                     let fire = self.bindings();
                     (fire.cache_rows, fire.tables.request_of_token)
                 };
-                let call = attn::mla::attention_decode_selected(
-                    self.tensor(*q),
-                    self.tensor(*q_pe),
-                    self.tensor(*selection),
-                    self.cut_rows(positions),
-                    self.cut_rows(request_of_token),
-                    *heads,
-                    *kv_lora_rank,
-                    *sm_scale,
-                    self.tensor(*o),
-                );
-                // the per-head log-sum-exp a sink rescales by, where asked
-                match lse {
-                    Some(lse) => crate::lower::attn::mla::flash_lse(
-                        self.ctx(),
-                        call,
-                        *self.pool(*cache),
-                        self.tensor(*lse),
-                    ),
-                    None => crate::lower::attn::mla::flash(self.ctx(), call, *self.pool(*cache)),
-                }
-            }
-            Attn::MlaPrefill {
-                q,
-                plan: _,
-                q_pe,
-                selection: Some(selection),
-                cache,
-                heads,
-                kv_lora_rank,
-                sm_scale,
-                o,
-                lse,
-                window: None,
-            } => {
-                let (positions, request_of_token) = {
-                    let fire = self.bindings();
-                    (fire.cache_rows, fire.tables.request_of_token)
+                let call = if self.is_step_window() {
+                    attn::mla::attention_decode_selected(
+                        self.tensor(*q),
+                        self.tensor(*q_pe),
+                        self.tensor(*selection),
+                        self.cut_rows(positions),
+                        self.cut_rows(request_of_token),
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        self.tensor(*o),
+                    )
+                } else {
+                    attn::mla::attention_prefill_selected(
+                        self.ragged(*q),
+                        self.tensor(*q_pe),
+                        self.tensor(*selection),
+                        self.cut_rows(positions),
+                        self.cut_rows(request_of_token),
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        self.tensor(*o),
+                    )
                 };
-                let call = attn::mla::attention_prefill_selected(
-                    self.ragged(*q),
-                    self.tensor(*q_pe),
-                    self.tensor(*selection),
-                    self.cut_rows(positions),
-                    self.cut_rows(request_of_token),
-                    *heads,
-                    *kv_lora_rank,
-                    *sm_scale,
-                    self.tensor(*o),
-                );
                 // the per-head log-sum-exp a sink rescales by, where asked
                 match lse {
                     Some(lse) => crate::lower::attn::mla::flash_lse(
@@ -1222,8 +1150,7 @@ impl Run<'_> {
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
             Attn::Paged { .. }
-            | Attn::MlaDecode { .. }
-            | Attn::MlaPrefill { .. }
+            | Attn::MlaPaged { .. }
             | Attn::PoolLse { .. }
             | Attn::PagedReadout { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
         }

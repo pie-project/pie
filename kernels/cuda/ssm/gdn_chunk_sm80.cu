@@ -7,7 +7,7 @@ namespace pie::ssm {
 // a bf16 output and the walk could not land one itself: a block a row and
 // span of `blockDim.x` runs of four (a few rows' fire is otherwise a few
 // blocks walking a long row), the staged window's rows only.
-__global__ void gdn_narrow_rows(
+__device__ __forceinline__ void gdn_narrow_rows_impl(
     const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int width,
     const u32* __restrict__ win)
 {
@@ -34,6 +34,13 @@ __global__ void gdn_narrow_rows(
     }
 }
 
+__global__ void gdn_narrow_rows(
+    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int width,
+    const u32* __restrict__ win)
+{
+    gdn_narrow_rows_impl(src, dst, width, win);
+}
+
 // The chunk-parallel half of the chunked gated delta rule: one block per
 // (chunk, value head) normalizes its chunk's key rows, scans the decay
 // within the chunk, inverts `I + A` with `A = tril(beta_i k_i . k_j
@@ -42,7 +49,7 @@ __global__ void gdn_narrow_rows(
 // causal scores `P = tril(q_i . k_j exp(G_i - G_j))`, beside the normalized
 // queries and keys (written once per key head) and the decay's running sum.
 template <int BK, int BV>
-__global__ void __launch_bounds__(256) gdn_chunk_prep(
+__device__ __forceinline__ void gdn_chunk_prep_impl(
     const bf16* __restrict__ qkv_post,
     const float* __restrict__ gates,
     StateRows rows,
@@ -358,6 +365,32 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep(
     }
 }
 
+template <int BK, int BV>
+__global__ void __launch_bounds__(256) gdn_chunk_prep(
+    const bf16* __restrict__ qkv_post,
+    const float* __restrict__ gates,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    const int* __restrict__ commit_len,
+    const int* __restrict__ begin_at,
+    float* __restrict__ gcum,
+    bf16* __restrict__ qn_out,
+    bf16* __restrict__ kn_out,
+    bf16* __restrict__ w_out,
+    bf16* __restrict__ u_out,
+    bf16* __restrict__ p_out,
+    int lanes, int K_h, int V_h, int conv_dim,
+    float q_scale,
+    const int* __restrict__ snap,
+    const int* __restrict__ snap_rows,
+    const u32* __restrict__ win)
+{
+    gdn_chunk_prep_impl<BK, BV>(
+        qkv_post, gates, rows, qo_indptr, commit_len, begin_at,
+        gcum, qn_out, kn_out, w_out, u_out, p_out,
+        lanes, K_h, V_h, conv_dim, q_scale, snap, snap_rows, win);
+}
+
 // The sequential half: one block per (request, value head, `BV` values)
 // walks the request's chunks with the `BK x BV` state in f32 accumulators,
 // landing `q_i S + P v_new` (`v_new = u - w S`) and folding
@@ -367,7 +400,7 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep(
 // and value columns two over the eight warps; each next-chunk operand
 // streams in as soon as its buffer frees, so two blocks fit an SM.
 template <int BV>
-__global__ void __launch_bounds__(256) gdn_chunk_scan(
+__device__ __forceinline__ void gdn_chunk_scan_impl(
     const float* __restrict__ decay,
     const bf16* __restrict__ qn,
     const bf16* __restrict__ kn,
@@ -687,6 +720,32 @@ __global__ void __launch_bounds__(256) gdn_chunk_scan(
             }
         }
     }
+}
+
+template <int BV>
+__global__ void __launch_bounds__(256) gdn_chunk_scan(
+    const float* __restrict__ decay,
+    const bf16* __restrict__ qn,
+    const bf16* __restrict__ kn,
+    const bf16* __restrict__ w,
+    const bf16* __restrict__ u,
+    const bf16* __restrict__ pm,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    const int* __restrict__ commit_len,
+    const int* __restrict__ begin_at,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    float* __restrict__ out,
+    int lanes, int K_h, int V_h,
+    const int* __restrict__ snap,
+    const int* __restrict__ snap_rows,
+    const int* __restrict__ snap_slots,
+    const u32* __restrict__ win)
+{
+    gdn_chunk_scan_impl<BV>(
+        decay, qn, kn, w, u, pm, rows, qo_indptr, commit_len, begin_at,
+        write_state, write_state_mask, out, lanes, K_h, V_h, snap, snap_rows, snap_slots, win);
 }
 
 // The chunked rule in three wmma launches, for a card whose blocks cannot
@@ -1079,4 +1138,88 @@ __global__ void __launch_bounds__(256) gdn_chunk_o(
     }
 }
 
+}
+
+extern "C" __global__ void pie_gdn_narrow_rows(
+    const unsigned char* __restrict__ scratch,
+    int off_wide_out,
+    __nv_bfloat16* __restrict__ dst,
+    int width,
+    const ::pie::u32* __restrict__ win)
+{
+    const float* src = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_wide_out));
+    ::pie::ssm::gdn_narrow_rows_impl(src, dst, width, win);
+}
+
+extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_prep(
+    const ::pie::bf16* __restrict__ qkv_post,
+    const float* __restrict__ gates,
+    ::pie::StateRows rows,
+    const ::pie::u32* __restrict__ qo_indptr,
+    unsigned char* __restrict__ scratch,
+    int off_gcum, int off_qn, int off_kn, int off_w, int off_u, int off_pm,
+    int lanes, int K_h, int V_h, int conv_dim,
+    float q_scale,
+    const ::pie::u32* __restrict__ win)
+{
+    float* gcum = reinterpret_cast<float*>(scratch + static_cast<long long>(off_gcum));
+    ::pie::bf16* qn_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_qn));
+    ::pie::bf16* kn_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_kn));
+    ::pie::bf16* w_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_w));
+    ::pie::bf16* u_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_u));
+    ::pie::bf16* p_out = reinterpret_cast<::pie::bf16*>(scratch + static_cast<long long>(off_pm));
+    ::pie::ssm::gdn_chunk_prep_impl<128, 128>(
+        qkv_post, gates, rows, qo_indptr, nullptr, nullptr,
+        gcum, qn_out, kn_out, w_out, u_out, p_out,
+        lanes, K_h, V_h, conv_dim, q_scale, nullptr, nullptr, win);
+}
+
+extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_scan_bv64(
+    const unsigned char* __restrict__ scratch,
+    int off_gcum, int off_qn, int off_kn, int off_w, int off_u, int off_pm,
+    ::pie::StateRows rows,
+    const ::pie::u32* __restrict__ qo_indptr,
+    int write_state,
+    float* __restrict__ out,
+    int off_wide_out,
+    int lanes, int K_h, int V_h,
+    const ::pie::u32* __restrict__ win)
+{
+    const float* decay = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_gcum));
+    const ::pie::bf16* qn = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_qn));
+    const ::pie::bf16* kn = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_kn));
+    const ::pie::bf16* w = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_w));
+    const ::pie::bf16* u = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_u));
+    const ::pie::bf16* pm = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_pm));
+    float* dst = off_wide_out >= 0
+        ? reinterpret_cast<float*>(const_cast<unsigned char*>(scratch) + static_cast<long long>(off_wide_out))
+        : out;
+    ::pie::ssm::gdn_chunk_scan_impl<64>(
+        decay, qn, kn, w, u, pm, rows, qo_indptr, nullptr, nullptr,
+        write_state != 0, nullptr, dst, lanes, K_h, V_h, nullptr, nullptr, nullptr, win);
+}
+
+extern "C" __global__ __launch_bounds__(256) void pie_gdn_chunk_scan_bv32(
+    const unsigned char* __restrict__ scratch,
+    int off_gcum, int off_qn, int off_kn, int off_w, int off_u, int off_pm,
+    ::pie::StateRows rows,
+    const ::pie::u32* __restrict__ qo_indptr,
+    int write_state,
+    float* __restrict__ out,
+    int off_wide_out,
+    int lanes, int K_h, int V_h,
+    const ::pie::u32* __restrict__ win)
+{
+    const float* decay = reinterpret_cast<const float*>(scratch + static_cast<long long>(off_gcum));
+    const ::pie::bf16* qn = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_qn));
+    const ::pie::bf16* kn = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_kn));
+    const ::pie::bf16* w = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_w));
+    const ::pie::bf16* u = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_u));
+    const ::pie::bf16* pm = reinterpret_cast<const ::pie::bf16*>(scratch + static_cast<long long>(off_pm));
+    float* dst = off_wide_out >= 0
+        ? reinterpret_cast<float*>(const_cast<unsigned char*>(scratch) + static_cast<long long>(off_wide_out))
+        : out;
+    ::pie::ssm::gdn_chunk_scan_impl<32>(
+        decay, qn, kn, w, u, pm, rows, qo_indptr, nullptr, nullptr,
+        write_state != 0, nullptr, dst, lanes, K_h, V_h, nullptr, nullptr, nullptr, win);
 }

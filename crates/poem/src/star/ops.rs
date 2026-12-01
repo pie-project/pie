@@ -134,21 +134,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
-        name: "sink",
-        params: &["o", "lse", "sink", "head_dim"],
-        call: |a, heap| {
-            let o: Value = a.next()?;
-            let lse: Value = a.next()?;
-            let sink: Weight = a.next()?;
-            let head_dim: u32 = a.next()?;
-            result(
-                heap,
-                dsl("attn.sink", || ops::attn::sink(&o, &lse, &sink, head_dim))?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
         name: "kv_ends",
         params: &["request_of_token", "pages"],
         call: |a, heap| {
@@ -320,7 +305,7 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
-        name: "mla_decode",
+        name: "mla_paged",
         params: &[
             "q",
             "plan",
@@ -346,53 +331,8 @@ pub(crate) static OPS: &[Op] = &[
             let selection: Option<Value> = a.next()?;
             result(
                 heap,
-                dsl("attn.mla_decode", || {
-                    ops::attn::mla_decode(
-                        &q,
-                        &plan,
-                        &q_pe,
-                        pages,
-                        heads,
-                        kv_lora_rank,
-                        sm_scale,
-                        window,
-                        lse.unwrap_or(false),
-                        selection.as_ref(),
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
-        name: "mla_prefill",
-        params: &[
-            "q",
-            "plan",
-            "q_pe",
-            "pages",
-            "heads",
-            "kv_lora_rank",
-            "sm_scale",
-            "window",
-            "lse",
-            "selection",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let plan: Value = a.next()?;
-            let q_pe: Value = a.next()?;
-            let pages: ValueId = a.next()?;
-            let heads: u32 = a.next()?;
-            let kv_lora_rank: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            let window: Option<u32> = a.next()?;
-            let lse: Option<bool> = a.next()?;
-            let selection: Option<Value> = a.next()?;
-            result(
-                heap,
-                dsl("attn.mla_prefill", || {
-                    ops::attn::mla_prefill(
+                dsl("attn.mla_paged", || {
+                    ops::attn::mla_paged(
                         &q,
                         &plan,
                         &q_pe,
@@ -1086,24 +1026,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("elemwise.rope", || {
                     ops::elemwise::rope(&q, &positions, head_dim, theta, turn, k.as_ref(), scaling)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "elemwise",
-        name: "sinusoid",
-        params: &["t", "dim", "max_period", "flip_sin_cos", "scale"],
-        call: |a, heap| {
-            let t: Value = a.next()?;
-            let dim: u32 = a.next()?;
-            let max_period: f32 = a.next()?;
-            let flip_sin_cos: bool = a.next()?;
-            let scale: f32 = a.next()?;
-            result(
-                heap,
-                dsl("elemwise.sinusoid", || {
-                    ops::elemwise::sinusoid(&t, dim, max_period, flip_sin_cos, scale)
                 })?,
             )
         },

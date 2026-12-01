@@ -332,20 +332,12 @@ def mla_mixer(c, weights, kv):
         )
         ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
 
-        def arm(qn, qp, lane_inputs):
-            # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_prefill -> mla_absorb_out`
-            # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
-            ops.attn.mla_plan(lane_inputs, c.mla_heads, c.kv_lora_rank)
-            q = ops.attn.mla_absorb_q(qn, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
-            scored = attend_mla(q, qp, lane_inputs, s.kv, c.mla_heads, c.kv_lora_rank, sm_scale)
-            return ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
-
-        one = fact.single_token()
-        pre = ~one
-        o = merge([
-            arm(q_nope.on(one), q_pe.on(one), inputs.on(one)),
-            arm(q_nope.on(pre), q_pe.on(pre), inputs.on(pre)),
-        ])
+        # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_paged -> mla_absorb_out`
+        # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
+        ops.attn.mla_plan(inputs, c.mla_heads, c.kv_lora_rank)
+        q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+        scored = attend_mla(q, q_pe, inputs, s.kv, c.mla_heads, c.kv_lora_rank, sm_scale)
+        o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
         o = gate_sigmoid_mul(o, s.gate(x))
         return s.o_proj(o)
 
@@ -524,9 +516,7 @@ def model(c, deploy):
     def forward(s, inputs):
         # a slice of KDA layers alone (kimik3-tiny) has no latent cache to plan
         if has_mla:
-            one = fact.single_token()
-            ops.attn.mla_plan(inputs.on(one), c.mla_heads, c.kv_lora_rank)
-            ops.attn.mla_plan(inputs.on(~one), c.mla_heads, c.kv_lora_rank)
+            ops.attn.mla_plan(inputs, c.mla_heads, c.kv_lora_rank)
         y = s.embed(inputs.tokens())
         routes = inputs.adapter_routes()
 

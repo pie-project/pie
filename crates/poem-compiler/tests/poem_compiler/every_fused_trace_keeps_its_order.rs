@@ -89,7 +89,7 @@ fn catalog_models_fold_their_patterns_on_every_layer() {
         ),
         (
             "kimik3-l4-bf16-mxfp4a8-kv-bf16",
-            "attn.mla_prefill",
+            "attn.mla_paged",
             &["fused.mla_prefill_expanded"][..],
             "fused.mla_prefill_expanded",
         ),

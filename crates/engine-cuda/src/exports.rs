@@ -163,8 +163,7 @@ pub(crate) fn group_masked_classes(trace: &Trace, compiled: &CompiledModel) -> p
                 poem_ir::Attn::Paged { .. }
                     | poem_ir::Attn::KvAppend { .. }
                     | poem_ir::Attn::MlaKvAppend { .. }
-                    | poem_ir::Attn::MlaDecode { .. }
-                    | poem_ir::Attn::MlaPrefill { .. }
+                    | poem_ir::Attn::MlaPaged { .. }
             )
         )
     });

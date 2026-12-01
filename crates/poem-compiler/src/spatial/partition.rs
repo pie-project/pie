@@ -36,8 +36,7 @@ pub fn is_mixer(op: &Operation) -> bool {
                 | Attn::Dense { .. }
                 | Attn::PagedReadout { .. }
                 | Attn::Ragged { .. }
-                | Attn::MlaDecode { .. }
-                | Attn::MlaPrefill { .. },
+                | Attn::MlaPaged { .. },
         ) | Operation::Ssm(Ssm::GatedDelta { .. } | Ssm::Kda { .. } | Ssm::Mamba2 { .. })
     )
 }

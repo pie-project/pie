@@ -445,19 +445,6 @@ impl Run<'_> {
                 self.requests()?,
                 self.tuning(),
             ),
-            Attn::Sink {
-                o,
-                lse,
-                sink,
-                head_dim,
-                o_out: _,
-            } => attn::sink(
-                self.ctx(),
-                self.tensor(*o)?,
-                self.tensor(*lse)?,
-                self.tensor(*sink)?,
-                *head_dim,
-            ),
             Attn::KvAppend {
                 k,
                 v: Some(v),
@@ -556,27 +543,17 @@ impl Run<'_> {
                 self.tensor(*write_offset)?,
             ),
             // The per-head log-sum-exp a sink rescales by is landed for a selection alone.
-            Attn::MlaDecode {
-                lse: Some(_),
-                selection: None,
-                ..
-            }
-            | Attn::MlaPrefill {
+            Attn::MlaPaged {
                 lse: Some(_),
                 selection: None,
                 ..
             } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
-            Attn::MlaDecode {
-                window: Some(_),
-                selection: None,
-                ..
-            }
-            | Attn::MlaPrefill {
+            Attn::MlaPaged {
                 window: Some(_),
                 selection: None,
                 ..
             } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
-            Attn::MlaDecode {
+            Attn::MlaPaged {
                 q,
                 plan: _,
                 q_pe,
@@ -593,50 +570,35 @@ impl Run<'_> {
                     let fire = self.bindings();
                     (fire.positions, fire.tables.request_of_token)
                 };
-                attn::mla::attention_decode(
-                    self.ctx(),
-                    self.tensor(*q)?,
-                    self.tensor(*q_pe)?,
-                    self.pool(*cache)?,
-                    self.cut_rows(positions)?,
-                    self.cut_rows(request_of_token)?,
-                    *heads,
-                    *kv_lora_rank,
-                    *sm_scale,
-                    self.tensor(*o)?,
-                )
+                if self.is_step_window() {
+                    attn::mla::attention_decode(
+                        self.ctx(),
+                        self.tensor(*q)?,
+                        self.tensor(*q_pe)?,
+                        self.pool(*cache)?,
+                        self.cut_rows(positions)?,
+                        self.cut_rows(request_of_token)?,
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        self.tensor(*o)?,
+                    )
+                } else {
+                    attn::mla::attention_prefill(
+                        self.ctx(),
+                        self.ragged(*q)?,
+                        self.tensor(*q_pe)?,
+                        self.pool(*cache)?,
+                        self.cut_rows(positions)?,
+                        self.cut_rows(request_of_token)?,
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        self.tensor(*o)?,
+                    )
+                }
             }
-            Attn::MlaPrefill {
-                q,
-                plan: _,
-                q_pe,
-                cache,
-                window: None,
-                heads,
-                kv_lora_rank,
-                sm_scale,
-                o,
-                lse: _,
-                selection: None,
-            } => {
-                let (positions, request_of_token) = {
-                    let fire = self.bindings();
-                    (fire.positions, fire.tables.request_of_token)
-                };
-                attn::mla::attention_prefill(
-                    self.ctx(),
-                    self.ragged(*q)?,
-                    self.tensor(*q_pe)?,
-                    self.pool(*cache)?,
-                    self.cut_rows(positions)?,
-                    self.cut_rows(request_of_token)?,
-                    *heads,
-                    *kv_lora_rank,
-                    *sm_scale,
-                    self.tensor(*o)?,
-                )
-            }
-            Attn::MlaDecode {
+            Attn::MlaPaged {
                 q,
                 plan: _,
                 q_pe,
@@ -653,52 +615,37 @@ impl Run<'_> {
                     let fire = self.bindings();
                     (fire.positions, fire.tables.request_of_token)
                 };
-                attn::mla::attention_decode_selected(
-                    self.ctx(),
-                    self.tensor(*q)?,
-                    self.tensor(*q_pe)?,
-                    self.tensor(*selection)?,
-                    self.pool(*cache)?,
-                    self.cut_rows(positions)?,
-                    self.cut_rows(request_of_token)?,
-                    *heads,
-                    *kv_lora_rank,
-                    *sm_scale,
-                    self.tensor(*o)?,
-                    lse.map(|lse| self.tensor(lse)).transpose()?,
-                )
-            }
-            Attn::MlaPrefill {
-                q,
-                plan: _,
-                q_pe,
-                selection: Some(selection),
-                cache,
-                heads,
-                kv_lora_rank,
-                sm_scale,
-                o,
-                lse,
-                window: None,
-            } => {
-                let (positions, request_of_token) = {
-                    let fire = self.bindings();
-                    (fire.positions, fire.tables.request_of_token)
-                };
-                attn::mla::attention_prefill_selected(
-                    self.ctx(),
-                    self.ragged(*q)?,
-                    self.tensor(*q_pe)?,
-                    self.tensor(*selection)?,
-                    self.pool(*cache)?,
-                    self.cut_rows(positions)?,
-                    self.cut_rows(request_of_token)?,
-                    *heads,
-                    *kv_lora_rank,
-                    *sm_scale,
-                    self.tensor(*o)?,
-                    lse.map(|lse| self.tensor(lse)).transpose()?,
-                )
+                if self.is_step_window() {
+                    attn::mla::attention_decode_selected(
+                        self.ctx(),
+                        self.tensor(*q)?,
+                        self.tensor(*q_pe)?,
+                        self.tensor(*selection)?,
+                        self.pool(*cache)?,
+                        self.cut_rows(positions)?,
+                        self.cut_rows(request_of_token)?,
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        self.tensor(*o)?,
+                        lse.map(|lse| self.tensor(lse)).transpose()?,
+                    )
+                } else {
+                    attn::mla::attention_prefill_selected(
+                        self.ctx(),
+                        self.ragged(*q)?,
+                        self.tensor(*q_pe)?,
+                        self.tensor(*selection)?,
+                        self.pool(*cache)?,
+                        self.cut_rows(positions)?,
+                        self.cut_rows(request_of_token)?,
+                        *heads,
+                        *kv_lora_rank,
+                        *sm_scale,
+                        self.tensor(*o)?,
+                        lse.map(|lse| self.tensor(lse)).transpose()?,
+                    )
+                }
             }
 
             Attn::Paged {
@@ -1031,8 +978,7 @@ impl Run<'_> {
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
             Attn::Paged { .. }
-            | Attn::MlaDecode { .. }
-            | Attn::MlaPrefill { .. }
+            | Attn::MlaPaged { .. }
             | Attn::PoolLse { .. }
             | Attn::PagedReadout { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
         }

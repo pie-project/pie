@@ -28,9 +28,9 @@ fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
     for row in rows {
         for platform in PLATFORMS {
             let trace = row.trace(platform);
-            let sinks = count(&trace, |op| {
-                matches!(op, Operation::Attn(Attn::Sink { .. }))
-            });
+            let sinks = (0..trace.nodes.len())
+                .filter(|&i| poem_ir::decode_sink_prefix(&trace.nodes[i..]).is_some())
+                .count();
             let paged = count(&trace, |op| {
                 matches!(
                     op,

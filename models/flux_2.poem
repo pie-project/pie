@@ -1,7 +1,7 @@
 # FLUX.2 [klein] 4B, with its Qwen3 text encoder and its VAE, and a miniature
 # of its transformer alone.
 
-load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add")
+load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "layernorm_no_scale", "standardize")
@@ -289,10 +289,10 @@ def denoiser(c, banks):
             return struct(attn_ss = a_ss, attn_gate = a_gate, mlp_ss = m_ss, mlp_gate = m_gate)
 
         t = arm.input("timestep", dtype.f32, "lane", 1)
-        temb = s.t_embed(ops.elemwise.sinusoid(t, 256, 10000.0, True, 1.0))
+        temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0))
         if s.g_embed != None:
             g = arm.input("guidance", dtype.f32, "lane", 1)
-            gemb = s.g_embed(ops.elemwise.sinusoid(g, 256, 10000.0, True, 1000.0))
+            gemb = s.g_embed(sinusoid(g, 256, 10000.0, True, 1000.0))
             temb = ops.elemwise.add(temb, gemb)
         stemb = ops.elemwise.silu(temb)
         mod_txt = adaln_double(s.mod_txt(stemb).on(text))

@@ -1,4 +1,5 @@
-//! KDA in sixteen-token chunks on the tensor cores (`ssm/kda_chunk_sm80.cu`).
+//! Host-only: KDA in sixteen-token chunks on the tensor cores (`ssm/kda_chunk_sm80.cu`),
+//! fallback launcher (owned on CUDA by `kernels/cuda/ssm/ssm.poem`).
 
 use super::*;
 use crate::kernels_cuda::jit::kernel;

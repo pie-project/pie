@@ -1,6 +1,6 @@
 use super::conv::{expect_grid, expect_voxels};
 use super::*;
-pub use super::compat::attn::{attend, logit_softcap, merge_lse};
+pub use super::compat::attn::{attend, logit_softcap, merge_lse, sink};
 use crate::forward::Input;
 use poem_ir::{Blocks, Relative, VoxelSegment};
 
@@ -75,11 +75,12 @@ fn relative(
 /// Each row's per-head log-sum-exp beside its output, where asked for.
 fn lse_of(q: &Value, head_dim: u32, lse: bool) -> Option<Value> {
     lse.then(|| {
-        q.rec().fresh(tensor(
-            q.rows(),
-            q.width() / u64::from(head_dim),
-            Dtype::F32,
-        ))
+        let w = if q.rec().is_pattern() && q.width() < u64::from(head_dim) {
+            1
+        } else {
+            q.width() / u64::from(head_dim)
+        };
+        q.rec().fresh(tensor(q.rows(), w, Dtype::F32))
     })
 }
 
@@ -156,22 +157,6 @@ pub fn replay_floor(positions: &Value, state: ValueId, mark: bool) -> Value {
         &[positions],
     );
     floor
-}
-
-pub fn sink(o: &Value, lse: &Value, sink: &Weight, head_dim: u32) -> Value {
-    let r = o.rec();
-    let o_out = r.fresh(o.ty().clone());
-    r.push(
-        Attn::Sink {
-            o: o.id(),
-            lse: lse.id(),
-            sink: r.weight(sink),
-            head_dim,
-            o_out: o_out.id(),
-        },
-        &[o, lse],
-    );
-    o_out
 }
 
 /// Each row's key and value written to `pages` at its page and offset;
@@ -347,146 +332,44 @@ pub fn mla_kv_append(
     );
 }
 
-/// The scores of a latent attention, and with `with_lse` the base-2
-/// log-sum-exp of each row's heads beside them.
+/// Unified absorbed MLA paged attention: each row's query (`q` absorbed, `q_pe`
+/// its rotated part) against its lane's latent rows, or those `selection` picks;
+/// with `lse`, each row's per-head log-sum-exp beside its output.
 #[allow(clippy::too_many_arguments)]
-fn mla_scored(
+pub fn mla_paged(
     q: &Value,
     plan: &Value,
     q_pe: &Value,
-    selection: Option<&Value>,
     pages: ValueId,
     heads: u32,
     kv_lora_rank: u32,
     sm_scale: f32,
-    decode: bool,
-    with_lse: bool,
     window: Option<u32>,
+    lse: bool,
+    selection: Option<&Value>,
 ) -> (Value, Option<Value>) {
     let r = q.rec();
     let width = u64::from(heads) * u64::from(kv_lora_rank);
     let o = r.fresh(tensor(q.rows(), width, q.dtype()));
-    let lse = with_lse.then(|| r.fresh(tensor(q.rows(), heads, Dtype::F32)));
-    let (q_id, plan_id, q_pe_id, o_id) = (q.id(), plan.id(), q_pe.id(), o.id());
-    let lse_id = lse.as_ref().map(Value::id);
-    let op = match (selection, decode) {
-        (None, true) => Attn::MlaDecode {
-            q: q_id,
-            plan: plan_id,
-            q_pe: q_pe_id,
-            cache: pages,
-            window,
-            heads,
-            kv_lora_rank,
-            sm_scale,
-            o: o_id,
-            lse: lse_id,
-            selection: None,
-        },
-        (None, false) => Attn::MlaPrefill {
-            q: q_id,
-            plan: plan_id,
-            q_pe: q_pe_id,
-            cache: pages,
-            window,
-            heads,
-            kv_lora_rank,
-            sm_scale,
-            o: o_id,
-            lse: lse_id,
-            selection: None,
-        },
-        (Some(selection), true) => Attn::MlaDecode {
-            q: q_id,
-            plan: plan_id,
-            q_pe: q_pe_id,
-            selection: Some(selection.id()),
-            cache: pages,
-            heads,
-            kv_lora_rank,
-            sm_scale,
-            o: o_id,
-            lse: lse_id,
-            window: None,
-        },
-        (Some(selection), false) => Attn::MlaPrefill {
-            q: q_id,
-            plan: plan_id,
-            q_pe: q_pe_id,
-            selection: Some(selection.id()),
-            cache: pages,
-            heads,
-            kv_lora_rank,
-            sm_scale,
-            o: o_id,
-            lse: lse_id,
-            window: None,
-        },
+    let lse_val = lse.then(|| r.fresh(tensor(q.rows(), heads, Dtype::F32)));
+    let eff_window = if selection.is_some() { None } else { window };
+    let op = Attn::MlaPaged {
+        q: q.id(),
+        plan: plan.id(),
+        q_pe: q_pe.id(),
+        selection: selection.map(Value::id),
+        cache: pages,
+        window: eff_window,
+        heads,
+        kv_lora_rank,
+        sm_scale,
+        o: o.id(),
+        lse: lse_val.as_ref().map(Value::id),
     };
     let mut deps = vec![q, plan, q_pe];
     deps.extend(selection);
     r.push(op, &deps);
-    (o, lse)
-}
-
-/// One token's latent attention a row: its query (`q` absorbed, `q_pe` its
-/// rotated part) against its lane's latent rows, or those `selection` picks;
-/// with `lse`, each row's per-head log-sum-exp beside its output.
-#[allow(clippy::too_many_arguments)]
-pub fn mla_decode(
-    q: &Value,
-    plan: &Value,
-    q_pe: &Value,
-    pages: ValueId,
-    heads: u32,
-    kv_lora_rank: u32,
-    sm_scale: f32,
-    window: Option<u32>,
-    lse: bool,
-    selection: Option<&Value>,
-) -> (Value, Option<Value>) {
-    mla_scored(
-        q,
-        plan,
-        q_pe,
-        selection,
-        pages,
-        heads,
-        kv_lora_rank,
-        sm_scale,
-        true,
-        lse,
-        window,
-    )
-}
-
-/// A prompt's latent attention, as [`mla_decode`]'s causally over its rows.
-#[allow(clippy::too_many_arguments)]
-pub fn mla_prefill(
-    q: &Value,
-    plan: &Value,
-    q_pe: &Value,
-    pages: ValueId,
-    heads: u32,
-    kv_lora_rank: u32,
-    sm_scale: f32,
-    window: Option<u32>,
-    lse: bool,
-    selection: Option<&Value>,
-) -> (Value, Option<Value>) {
-    mla_scored(
-        q,
-        plan,
-        q_pe,
-        selection,
-        pages,
-        heads,
-        kv_lora_rank,
-        sm_scale,
-        false,
-        lse,
-        window,
-    )
+    (o, lse_val)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -686,7 +569,12 @@ pub fn pool_lse(
     );
     let r = q.rec();
     let o = r.fresh(q.ty().clone());
-    let lse = r.fresh(tensor(q.rows(), heads, Dtype::F32));
+    let lse_w = if r.is_pattern() && crate::pattern::Attr::is_u32_sentinel(heads) {
+        1u64
+    } else {
+        u64::from(heads)
+    };
+    let lse = r.fresh(tensor(q.rows(), lse_w, Dtype::F32));
     let mut ins = vec![q, positions, request_of_token];
     ins.extend(selection);
     r.push(

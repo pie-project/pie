@@ -1,7 +1,7 @@
 # Z-Image Turbo, with its Qwen3 text encoder and its VAE, and a miniature of
 # its diffusion transformer alone.
 
-load("//lib/elemwise.poem", "add_bias", "clamp", "gated_residual_add", "modulate", "residual_add")
+load("//lib/elemwise.poem", "add_bias", "clamp", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "standardize")
 
@@ -517,7 +517,7 @@ def denoiser(c, banks, tap):
         # makes the value the scale owns, the scale halving it back.
         t = arm.input("timestep", dtype.f32, "lane", 1)
         u = add_bias(s.t_flip, ops.elemwise.mul_scalar(-0.5, ops.elemwise.add(t, t)))
-        temb = ops.elemwise.sinusoid(u, c.t_freq_dim, 10000.0, True, 1.0)
+        temb = sinusoid(u, c.t_freq_dim, 10000.0, True, 1.0)
         temb = s.t_mlp1(ops.elemwise.silu(s.t_mlp0(temb)))
 
         img_lanes = lanes.on(image)

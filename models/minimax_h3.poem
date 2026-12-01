@@ -2,7 +2,7 @@
 # Qwen3-VL text encoder it reads captions through; and its miniature, which
 # carries no text encoder.
 
-load("//lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add")
+load("//lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 
@@ -342,7 +342,7 @@ def denoiser(c, banks):
 
         def side(rows, stream):
             t = column(rows.input("timestep", dtype.f32, "lane", timestep_slots), slot[stream], timestep_slots)
-            e = ops.elemwise.sinusoid(t, c.t_freq, 10000.0, True, 1.0)
+            e = sinusoid(t, c.t_freq, 10000.0, True, 1.0)
             e = s.t_out(ops.elemwise.silu(s.t_in(e)))
             return struct(stream = stream, stemb = ops.elemwise.silu(e))
 

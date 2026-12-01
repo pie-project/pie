@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and tests for `kernels/cuda/ssm/dyn_conv.cu`
+//! (owned on CUDA by `kernels/cuda/ssm/ssm.poem`).
+
 use dtype::Dtype;
 
 use crate::kernels_cuda::error::Error;

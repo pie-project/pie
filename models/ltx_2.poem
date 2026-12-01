@@ -10,6 +10,7 @@ load(
     "gated_residual_add",
     "modulate",
     "residual_add",
+    "sinusoid",
 )
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
@@ -244,7 +245,7 @@ def stream_head(channels, dim, banks):
     )
 
     def forward(s, t):
-        sin = ops.elemwise.sinusoid(t, 256, 10000.0, True, 1.0)
+        sin = sinusoid(t, 256, 10000.0, True, 1.0)
         proj9, hidden = s.adaln(sin)
         av_ss, _ = s.av_ss(sin)
         av_gate, _ = s.av_gate(sin)
@@ -374,8 +375,8 @@ def denoiser(c, banks):
 
         mods_v = s.video(vid.input("timestep", dtype.f32, "lane", 1))
         mods_a = s.audio(aud.input("timestep", dtype.f32, "lane", 1))
-        prompt_v, _ = s.prompt(ops.elemwise.sinusoid(ctx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
-        prompt_a, _ = s.audio_prompt(ops.elemwise.sinusoid(actx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
+        prompt_v, _ = s.prompt(sinusoid(ctx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
+        prompt_a, _ = s.audio_prompt(sinusoid(actx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
 
         v_lat = vid.input("latents", dtype.bf16, "voxel", c.channels)
         a_lat = aud.input("latents", dtype.bf16, "voxel", c.channels)

@@ -126,3 +126,22 @@ def hadamard_plain(x, block):
 def hadamard_signed(x, block, signs):
     """Randomized Hadamard `H · (S · x)` with ±1 sign diagonal weight `signs`."""
     return hadamard(x, block, x.weight(signs))
+
+def sinusoid(t, dim, max_period, flip_sin_cos, scale = 1.0):
+    """Sinusoidal timestep embedding `[rows, dim]` f32 (`cos`/`sin` halves)."""
+    if t.width() != 1:
+        fail("sinusoid: expected scalar timestep per row, got width {}".format(t.width()))
+    if t.dtype() != dtype.f32:
+        fail("sinusoid: expected f32 timestep, got {}".format(t.dtype()))
+    if dim <= 0 or dim % 2 != 0:
+        fail("sinusoid: dim {} must be positive and even".format(dim))
+    half = dim // 2
+    cols = t.iota(dim)
+    idx = cols % half
+    upper = cols.ge(half)
+    neg_log_period = t.fill(max_period).log() * (-1.0 / half)
+    freq = (idx * neg_log_period).exp()
+    angle = (freq * t) * scale
+    s = angle.sin()
+    c = angle.cos()
+    return upper.select(s, c) if flip_sin_cos else upper.select(c, s)

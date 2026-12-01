@@ -450,15 +450,12 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
         let fused = fuse(layer(selected, true), &kernels);
         assert_eq!(ops(&fused), ["fused.pool_attention", "elemwise.act"]);
         let slice = fused.first_cover_nodes();
-        assert_eq!(slice.len(), 34);
+        assert_eq!(slice.len(), 45);
         assert_eq!(
-            (
-                slice[0].op.name(),
-                slice[1].op.name(),
-                slice[33].op.name(),
-            ),
-            ("attn.paged", "attn.pool_lse", "attn.sink")
+            (slice[0].op.name(), slice[1].op.name()),
+            ("attn.paged", "attn.pool_lse")
         );
+        assert!(poem_ir::decode_sink(&slice[33..]).is_some());
         assert!(
             matches!(slice[1].op, poem_ir::Operation::Attn(poem_ir::Attn::PoolLse { selection, .. }) if selection.is_some() == selected),
             "the pool reads a selection exactly when the layer selects"
@@ -496,10 +493,7 @@ fn a_sink_folds_onto_the_attention_whose_log_sum_exp_it_reads() {
         assert_eq!(ops(&fused), ["fused.lse_sink", "elemwise.act"]);
         let slice = fused.first_cover_nodes();
         assert_eq!(slice[0].op.name(), "attn.paged");
-        assert!(matches!(
-            slice[1].op,
-            poem_ir::Operation::Attn(poem_ir::Attn::Sink { head_dim: 64, .. })
-        ));
+        assert!(poem_ir::decode_sink(&slice[1..]).is_some());
         let apart = sinked(window, true);
         assert_eq!(
             ops(&fuse(apart.clone(), &["fused.lse_sink"])),

@@ -24,6 +24,14 @@ def merge_lse(o1, lse1, o2, lse2, heads, head_dim):
     lse = f2.select(f1.select(lm, lse2), lse1)
     return (o, lse)
 
+def sink(o, lse, sink_w, head_dim):
+    """Rescales attention output `o` by per-head learned sink logits `sink_w`."""
+    big = lse.fill(3.0e38)
+    finite = lse.abs().lt(big)
+    diff = lse * lse.fill(_LN_2) - lse.weight(sink_w)
+    r = finite.select(diff.sigmoid(), lse.fill(1.0))
+    return (o.cast(dtype.f32) * r).cast(o.dtype())
+
 def logit_softcap(x, cap):
     """Softcaps logits via `cap * tanh(x / cap)`."""
     return ops.elemwise.mul_scalar(cap, ops.elemwise.mul_scalar(1.0 / cap, x).tanh())
@@ -74,7 +82,7 @@ def _paged_sunk(q, p, pages, window, head_dim, kv_heads, sm_scale, sinks, mask, 
     )
     if use_lse:
         o, lse = res
-        return ops.attn.sink(o, lse, sinks, head_dim)
+        return sink(o, lse, sinks, head_dim)
     return res
 
 def attend(
@@ -136,54 +144,19 @@ def attend_mla(
         selection = None,
         sinks = None,
         prefill_only = False):
-    """Absorbed MLA paged attention over single-token decode and multi-token prefill arms."""
+    """Unified absorbed MLA paged attention (backend/regime chooses decode vs. prefill)."""
     pages = inputs.kv(kv)
     if selection == None and sinks != None:
         fail("attend_mla: sinks require a selection")
     eff_window = None if selection != None else window
-
-    def run_arm(decode, qa, qpa, la, sa):
-        p = ops.attn.mla_plan(la, heads, kv_lora_rank)
-        if decode:
-            return ops.attn.mla_decode(
-                qa, p, qpa, pages, heads, kv_lora_rank, sm_scale,
-                window = eff_window,
-                lse = sinks != None,
-                selection = sa,
-            )
-        return ops.attn.mla_prefill(
-            qa, p, qpa, pages, heads, kv_lora_rank, sm_scale,
-            window = eff_window,
-            lse = sinks != None,
-            selection = sa,
-        )
-
-    arms = []
-    if prefill_only:
-        arms.append(run_arm(False, q, q_pe, inputs, selection))
-    else:
-        one = fact.single_token()
-        pre = ~one
-        if q.possible(one):
-            arms.append(run_arm(
-                True,
-                q.on(one),
-                q_pe.on(one),
-                inputs.on(one),
-                selection.on(one) if selection != None else None,
-            ))
-        if q.possible(pre):
-            arms.append(run_arm(
-                False,
-                q.on(pre),
-                q_pe.on(pre),
-                inputs.on(pre),
-                selection.on(pre) if selection != None else None,
-            ))
+    p = ops.attn.mla_plan(inputs, heads, kv_lora_rank)
+    res = ops.attn.mla_paged(
+        q, p, q_pe, pages, heads, kv_lora_rank, sm_scale,
+        window = eff_window,
+        lse = sinks != None,
+        selection = selection,
+    )
     if sinks != None:
-        outs = [a[0] for a in arms]
-        lses = [a[1] for a in arms]
-        scored = outs[0] if len(outs) == 1 else merge(outs)
-        lse = lses[0] if len(lses) == 1 else merge(lses)
-        return ops.attn.sink(scored, lse, sinks, kv_lora_rank)
-    return arms[0] if len(arms) == 1 else merge(arms)
+        scored, lse = res
+        return sink(scored, lse, sinks, kv_lora_rank)
+    return res

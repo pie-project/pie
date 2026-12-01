@@ -286,32 +286,10 @@ fn latents(op: &Operation) -> Option<LatentReader> {
         return None;
     };
     match op {
-        Attn::MlaDecode {
+        Attn::MlaPaged {
             plan,
             heads,
             kv_lora_rank,
-            selection: None,
-            ..
-        }
-        | Attn::MlaPrefill {
-            plan,
-            heads,
-            kv_lora_rank,
-            selection: None,
-            ..
-        }
-        | Attn::MlaDecode {
-            plan,
-            heads,
-            kv_lora_rank,
-            selection: Some(_),
-            ..
-        }
-        | Attn::MlaPrefill {
-            plan,
-            heads,
-            kv_lora_rank,
-            selection: Some(_),
             ..
         } => Some(LatentReader {
             plan: *plan,

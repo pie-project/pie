@@ -557,20 +557,12 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
                 }
             }
             // a latent attention reads its latent and rotated dims whole
-            Operation::Attn(
-                Attn::MlaDecode {
-                    cache,
-                    window,
-                    kv_lora_rank,
-                    ..
-                }
-                | Attn::MlaPrefill {
-                    cache,
-                    window,
-                    kv_lora_rank,
-                    ..
-                },
-            ) => {
+            Operation::Attn(Attn::MlaPaged {
+                cache,
+                window,
+                kv_lora_rank,
+                ..
+            }) => {
                 if let Some(i) = row(*cache) {
                     out[i].window(&name(i), *window)?;
                     out[i].latent(&name(i), *kv_lora_rank)?;

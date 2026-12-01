@@ -358,4 +358,238 @@ __global__ void embed_weighted(
     }
 }
 
+template <class T>
+__device__ __forceinline__ void embed_concat_e4m3_impl(
+    const int* __restrict__ ids,
+    const u8* __restrict__ codes,
+    const float* __restrict__ scale,
+    T* __restrict__ y,
+    int rows,
+    int heads,
+    int width,
+    int vocab,
+    const u32* __restrict__ win)
+{
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)rows * heads * width;
+    if (i >= total) return;
+
+    const int w = (int)(i % width);
+    const long long rh = i / width;
+    const int h = (int)(rh % heads);
+    const long long r = rh / heads;
+
+    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
+
+    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
+    const long long at = (row * heads + h) * (long long)width + w;
+
+    const int id = ids[row * heads + h];
+    y[at] = (id < 0 || id >= vocab)
+        ? Elem<T>::from_f32(0.f)
+        : Elem<T>::from_f32(e4m3_value(codes[(long long)id * width + w]) * scale[0]);
+}
+
+template <class T>
+__device__ __forceinline__ void embed_concat_e4m3_vec16_impl(
+    const int* __restrict__ ids,
+    const u8* __restrict__ codes,
+    const float* __restrict__ scale,
+    T* __restrict__ y,
+    int rows,
+    int heads,
+    int width,
+    int vocab,
+    const u32* __restrict__ win)
+{
+    const int runs = width / 16;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)rows * heads * runs;
+    if (i >= total) return;
+
+    const int c = (int)(i % runs);
+    const long long rh = i / runs;
+    const int h = (int)(rh % heads);
+    const long long r = rh / heads;
+
+    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
+
+    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
+    T* out = y + (row * heads + h) * (long long)width + c * 16;
+
+    const int id = ids[row * heads + h];
+    if (id < 0 || id >= vocab) {
+#pragma unroll
+        for (int k = 0; k < 16; ++k) out[k] = Elem<T>::from_f32(0.f);
+        return;
+    }
+    const uint4 run = *reinterpret_cast<const uint4*>(codes + (long long)id * width + c * 16);
+    const u8* b = reinterpret_cast<const u8*>(&run);
+    const float s = scale[0];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) out[k] = Elem<T>::from_f32(e4m3_value(b[k]) * s);
+}
+
+template <class T>
+__device__ __forceinline__ void embed_mlx_affine_impl(
+    const int* __restrict__ ids,
+    const u8* __restrict__ codes,
+    const u8* __restrict__ scales,
+    const u8* __restrict__ biases,
+    T* __restrict__ y,
+    int rows,
+    int heads,
+    int width,
+    int group,
+    int vocab,
+    int offset,
+    int is_u8,
+    const u32* __restrict__ win)
+{
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)rows * heads * width;
+    if (i >= total) return;
+
+    const int w = (int)(i % width);
+    const long long rh = i / width;
+    const int h = (int)(rh % heads);
+    const long long r = rh / heads;
+
+    if (win != nullptr && r >= static_cast<long long>(win[0])) return;
+
+    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
+    const long long at = (row * heads + h) * (long long)width + w;
+
+    const int id = ids[row * heads + h] - offset;
+    if (id < 0 || id >= vocab) {
+        y[at] = Elem<T>::from_f32(0.f);
+        return;
+    }
+
+    float code;
+    if (is_u8) {
+        code = (float)codes[(long long)id * width + w];
+    } else {
+        const u8 byte = codes[(long long)id * (width / 2) + w / 2];
+        code = (float)((w & 1) ? (byte >> 4) : (byte & 0xF));
+    }
+    const long long fx = (long long)id * (width / group) + w / group;
+    const bf16* s16 = reinterpret_cast<const bf16*>(scales);
+    const bf16* b16 = reinterpret_cast<const bf16*>(biases);
+    const float v = code * Elem<bf16>::to_f32(s16[fx]) + Elem<bf16>::to_f32(b16[fx]);
+    y[at] = Elem<T>::from_f32(v);
+}
+
+}
+
+extern "C" __global__ void pie_embed_concat_e4m3_bf16(
+    const int* __restrict__ ids,
+    unsigned int codes_lo,
+    unsigned int codes_hi,
+    const float* __restrict__ scale,
+    ::pie::bf16* __restrict__ y,
+    int rows,
+    int heads,
+    int width,
+    int vocab,
+    const ::pie::u32* __restrict__ win)
+{
+    const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
+        (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
+    ::pie::gather::embed_concat_e4m3_impl<::pie::bf16>(ids, codes, scale, y, rows, heads, width, vocab, win);
+}
+
+extern "C" __global__ void pie_embed_concat_e4m3_f16(
+    const int* __restrict__ ids,
+    unsigned int codes_lo,
+    unsigned int codes_hi,
+    const float* __restrict__ scale,
+    ::pie::f16* __restrict__ y,
+    int rows,
+    int heads,
+    int width,
+    int vocab,
+    const ::pie::u32* __restrict__ win)
+{
+    const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
+        (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
+    ::pie::gather::embed_concat_e4m3_impl<::pie::f16>(ids, codes, scale, y, rows, heads, width, vocab, win);
+}
+
+extern "C" __global__ void pie_embed_concat_e4m3_vec16_bf16(
+    const int* __restrict__ ids,
+    unsigned int codes_lo,
+    unsigned int codes_hi,
+    const float* __restrict__ scale,
+    ::pie::bf16* __restrict__ y,
+    int rows,
+    int heads,
+    int width,
+    int vocab,
+    const ::pie::u32* __restrict__ win)
+{
+    const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
+        (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
+    ::pie::gather::embed_concat_e4m3_vec16_impl<::pie::bf16>(ids, codes, scale, y, rows, heads, width, vocab, win);
+}
+
+extern "C" __global__ void pie_embed_concat_e4m3_vec16_f16(
+    const int* __restrict__ ids,
+    unsigned int codes_lo,
+    unsigned int codes_hi,
+    const float* __restrict__ scale,
+    ::pie::f16* __restrict__ y,
+    int rows,
+    int heads,
+    int width,
+    int vocab,
+    const ::pie::u32* __restrict__ win)
+{
+    const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
+        (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
+    ::pie::gather::embed_concat_e4m3_vec16_impl<::pie::f16>(ids, codes, scale, y, rows, heads, width, vocab, win);
+}
+
+extern "C" __global__ void pie_embed_mlx_affine_bf16(
+    const int* __restrict__ ids,
+    unsigned int codes_lo,
+    unsigned int codes_hi,
+    const ::pie::u8* __restrict__ scales,
+    const ::pie::u8* __restrict__ biases,
+    ::pie::bf16* __restrict__ y,
+    int rows,
+    int heads,
+    int width,
+    int group,
+    int vocab,
+    int offset,
+    int is_u8,
+    const ::pie::u32* __restrict__ win)
+{
+    const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
+        (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
+    ::pie::gather::embed_mlx_affine_impl<::pie::bf16>(
+        ids, codes, scales, biases, y, rows, heads, width, group, vocab, offset, is_u8, win);
+}
+
+extern "C" __global__ void pie_embed_mlx_affine_f16(
+    const int* __restrict__ ids,
+    unsigned int codes_lo,
+    unsigned int codes_hi,
+    const ::pie::u8* __restrict__ scales,
+    const ::pie::u8* __restrict__ biases,
+    ::pie::f16* __restrict__ y,
+    int rows,
+    int heads,
+    int width,
+    int group,
+    int vocab,
+    int offset,
+    int is_u8,
+    const ::pie::u32* __restrict__ win)
+{
+    const ::pie::u8* codes = reinterpret_cast<const ::pie::u8*>(
+        (static_cast<unsigned long long>(codes_hi) << 32) | static_cast<unsigned long long>(codes_lo));
+    ::pie::gather::embed_mlx_affine_impl<::pie::f16>(
+        ids, codes, scales, biases, y, rows, heads, width, group, vocab, offset, is_u8, win);
 }

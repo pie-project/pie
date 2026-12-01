@@ -919,6 +919,240 @@ mod tests {
                         set_slot(&mut call, "y", Dtype::F32, 16, 6);
                         call.attrs.insert("axis".into(), BoundAttr::U32(0));
                     }
+                    "gather.split_heads" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "left", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "right", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("heads".into(), BoundAttr::U32(2));
+                        call.attrs.insert("left_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("right_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                    }
+                    "gather.split_cols" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 384);
+                        set_slot(&mut call, "o0", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "o1", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "o2", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                    }
+                    "gather.split_qkv_padded" => {
+                        set_slot(&mut call, "packed", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "k", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "v", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("q_heads".into(), BoundAttr::U32(2));
+                        call.attrs.insert("kv_heads".into(), BoundAttr::U32(1));
+                        call.attrs.insert("qk_width".into(), BoundAttr::U32(64));
+                        call.attrs.insert("v_width".into(), BoundAttr::U32(64));
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                    }
+                    "gather.concat_cols" => {
+                        set_slot(&mut call, "x0", Dtype::Bf16, 16, 64);
+                        set_slot(&mut call, "x1", Dtype::Bf16, 16, 64);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("repeat".into(), BoundAttr::U32(0));
+                        call.attrs.insert("base_byte_off".into(), BoundAttr::U32(0));
+                        call.attrs.insert("align_mask".into(), BoundAttr::U32(3));
+                    }
+                    "gather.rows" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 32, 128);
+                        set_slot(&mut call, "rows", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("wide_x".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("aligned4".into(), BoundAttr::Bool(true));
+                    }
+                    "gather.slice" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 64);
+                        call.attrs.insert("offset".into(), BoundAttr::U32(0));
+                        call.attrs.insert("width".into(), BoundAttr::U32(64));
+                    }
+                    "gather.transpose" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        for (k, v) in [
+                            ("d0", 1i32),
+                            ("d1", 1),
+                            ("d2", 8),
+                            ("d3", 16),
+                            ("s0", 0),
+                            ("s1", 0),
+                            ("s2", 1),
+                            ("s3", 8),
+                        ] {
+                            call.attrs.insert(k.into(), BoundAttr::I32(v));
+                        }
+                    }
+                    "gather.scatter_live_rows" => {
+                        set_slot(&mut call, "src", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "routes", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "y", Dtype::Bf16, 32, 128);
+                    }
+                    "gather.pack_rows" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 32, 128);
+                        set_slot(&mut call, "perm", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("aligned4".into(), BoundAttr::Bool(true));
+                    }
+                    "gather.unpack_rows" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "perm", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "y", Dtype::Bf16, 32, 128);
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("aligned4".into(), BoundAttr::Bool(true));
+                    }
+                    "gather.group_rows" => {
+                        set_slot(&mut call, "csr", Dtype::I32, 5, 1);
+                        set_slot(&mut call, "groups", Dtype::I32, 4, 1);
+                        set_slot(&mut call, "lanes", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "y", Dtype::F32, 16, 1);
+                    }
+                    "gather.group_first" => {
+                        set_slot(&mut call, "x", Dtype::F32, 8, 4);
+                        set_slot(&mut call, "csr", Dtype::I32, 5, 1);
+                        set_slot(&mut call, "groups", Dtype::I32, 4, 1);
+                        set_slot(&mut call, "lanes", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "y", Dtype::F32, 16, 4);
+                    }
+                    "gather.pool_rows" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 4, 128);
+                        call.attrs.insert("side".into(), BoundAttr::U32(2));
+                    }
+                    "gather.merge_rows" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 4, 512);
+                        call.attrs.insert("side".into(), BoundAttr::U32(2));
+                    }
+                    "gather.pixels" => {
+                        set_slot(&mut call, "x", Dtype::U8, 16, 12);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 24);
+                        call.attrs.insert("patch".into(), BoundAttr::U32(2));
+                        call.attrs.insert("order".into(), BoundAttr::U32(0));
+                        call.attrs.insert("temporal".into(), BoundAttr::U32(2));
+                        call.attrs.insert("mean0".into(), BoundAttr::F32(0.5));
+                        call.attrs.insert("mean1".into(), BoundAttr::F32(0.5));
+                        call.attrs.insert("mean2".into(), BoundAttr::F32(0.5));
+                        call.attrs.insert("std0".into(), BoundAttr::F32(0.5));
+                        call.attrs.insert("std1".into(), BoundAttr::F32(0.5));
+                        call.attrs.insert("std2".into(), BoundAttr::F32(0.5));
+                    }
+                    "gather.grid_taps" => {
+                        set_slot(&mut call, "positions", Dtype::I32, 16, 3);
+                        set_slot(&mut call, "grids", Dtype::I32, 2, 3);
+                        set_slot(&mut call, "segments", Dtype::I32, 3, 1);
+                        set_slot(&mut call, "ids", Dtype::I32, 16, 4);
+                        set_slot(&mut call, "weights", Dtype::F32, 16, 4);
+                        call.attrs.insert("bilinear".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("side".into(), BoundAttr::U32(16));
+                    }
+                    "gather.embed" => {
+                        set_slot(&mut call, "ids", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "table", Dtype::Bf16, 128, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("mode".into(), BoundAttr::U32(0));
+                        call.attrs.insert("vocab".into(), BoundAttr::U32(128));
+                        call.attrs.insert("concat".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("vocab_offset".into(), BoundAttr::U32(0));
+                        call.attrs.insert("band".into(), BoundAttr::U32(0));
+                        call.attrs.insert("group".into(), BoundAttr::U32(0));
+                        call.attrs.insert("code_bits".into(), BoundAttr::U32(0));
+                        call.attrs.insert("codes_lo".into(), BoundAttr::U32(0));
+                        call.attrs.insert("codes_hi".into(), BoundAttr::U32(0));
+                    }
+                    "gather.ngram_ids" => {
+                        set_slot(&mut call, "ids", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "state", Dtype::I32, 4, 2);
+                        set_slot(&mut call, "ngram_ids", Dtype::I32, 16, 8);
+                        call.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("lanes".into(), BoundAttr::U32(0));
+                        call.attrs.insert("ngram".into(), BoundAttr::U32(3));
+                        call.attrs.insert("heads".into(), BoundAttr::U32(8));
+                        call.attrs.insert("heads_per_ngram".into(), BoundAttr::U32(4));
+                        call.attrs.insert("eos".into(), BoundAttr::U32(0));
+                        call.attrs.insert("atoms".into(), BoundAttr::U32(1));
+                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+                    }
+                    "ssm.dyn_conv" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 64);
+                        set_slot(&mut call, "coeff", Dtype::Bf16, 16, 64);
+                        set_slot(&mut call, "base", Dtype::Bf16, 8, 64);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 64);
+                        call.attrs.insert("side".into(), BoundAttr::U32(0));
+                        call.attrs.insert("taps".into(), BoundAttr::U32(4));
+                        call.attrs.insert("group".into(), BoundAttr::U32(8));
+                        call.attrs.insert("lanes".into(), BoundAttr::U32(2));
+                    }
+                    "ssm.causal_conv1d" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "weight", Dtype::Bf16, 128, 4);
+                        set_slot(&mut call, "bias", Dtype::Bf16, 1, 128);
+                        set_slot(&mut call, "state", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("conv_width".into(), BoundAttr::U32(4));
+                        call.attrs.insert("dilation".into(), BoundAttr::U32(1));
+                        call.attrs.insert("residual".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("lanes".into(), BoundAttr::U32(0));
+                        call.attrs.insert("atoms".into(), BoundAttr::U32(128));
+                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("vec8_ok".into(), BoundAttr::Bool(true));
+                    }
+                    "ssm.gated_delta" => {
+                        set_slot(&mut call, "qkv", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "gates", Dtype::F32, 16, 4);
+                        set_slot(&mut call, "state", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "y", Dtype::F32, 16, 256);
+                        call.attrs.insert("k_heads".into(), BoundAttr::U32(1));
+                        call.attrs.insert("v_heads".into(), BoundAttr::U32(2));
+                        call.attrs.insert("k_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("v_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("q_scale".into(), BoundAttr::F32(0.08838835));
+                        call.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("lanes".into(), BoundAttr::U32(0));
+                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("fused_decay".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("fused_ok".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("fla_aligned".into(), BoundAttr::Bool(true));
+                    }
+                    "ssm.kda" => {
+                        set_slot(&mut call, "mixed", Dtype::Bf16, 16, 768);
+                        set_slot(&mut call, "f", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "b", Dtype::Bf16, 16, 2);
+                        set_slot(&mut call, "dt_bias", Dtype::F32, 1, 256);
+                        set_slot(&mut call, "a_log", Dtype::F32, 1, 2);
+                        set_slot(&mut call, "state", Dtype::F32, 16, 128);
+                        set_slot(&mut call, "y", Dtype::F32, 16, 256);
+                        call.attrs.insert("heads".into(), BoundAttr::U32(2));
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
+                        call.attrs.insert("gate_floor".into(), BoundAttr::F32(0.0));
+                        call.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("lanes".into(), BoundAttr::U32(0));
+                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+                    }
+                    "ssm.mamba2" => {
+                        set_slot(&mut call, "xbc", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "dt", Dtype::Bf16, 16, 4);
+                        set_slot(&mut call, "z", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "a_log", Dtype::F32, 1, 4);
+                        set_slot(&mut call, "dt_bias", Dtype::F32, 1, 4);
+                        set_slot(&mut call, "d", Dtype::F32, 1, 4);
+                        set_slot(&mut call, "norm", Dtype::Bf16, 1, 256);
+                        set_slot(&mut call, "state", Dtype::F32, 16, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 256);
+                        call.attrs.insert("heads".into(), BoundAttr::U32(4));
+                        call.attrs.insert("groups".into(), BoundAttr::U32(1));
+                        call.attrs.insert("state_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
+                        call.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("lanes".into(), BoundAttr::U32(0));
+                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+                    }
                     _ => {}
                 }
 

@@ -428,6 +428,7 @@ pub fn lower_with(
         cast: std::collections::HashSet::new(),
         matvec_of: None,
         glu: None,
+        skip_until: 0,
     };
 
     // each row node's stage, the stages in order; the lane vectors once
@@ -688,7 +689,7 @@ mod tests {
             "Rr13 I1 Rr1 I2 Rr5 Cr Mr1"
         );
         // the timestep's and guidance's embeddings, the modulations: once a step
-        assert!(p.lanes.has("elemwise.sinusoid"));
+        assert!(p.lanes.has("elemwise.iota"));
         let hosts: Vec<(&str, HostKind)> = p.host.iter().map(|h| (h.op.op, h.kind)).collect();
         assert_eq!(
             hosts,
