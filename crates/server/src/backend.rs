@@ -1103,6 +1103,27 @@ fn to_compiler_stage_cut(cut: &crate::config::PpStageCut) -> poem_compiler::proj
 }
 
 #[cfg(feature = "net")]
+/// The coordinator address a stage at `endpoint` dials: `addr` (the one
+/// address the coordinator advertises) with its host replaced by this host's
+/// address on the route to that stage, where the address was derived rather
+/// than set (`auto`). Hosts joined by point-to-point links (a Thunderbolt
+/// ring: one subnet a cable) reach the coordinator only at the address on
+/// their own link, so one advertised address cannot serve every stage; the
+/// coordinator binds the unspecified address and each stage is handed the
+/// address it routes to.
+fn stage_view_of(addr: &str, endpoint: &str, auto: bool) -> String {
+    if !auto || endpoint == "local" || is_loopback_endpoint(endpoint) {
+        return addr.to_string();
+    }
+    let Ok(sa) = addr.parse::<std::net::SocketAddr>() else {
+        return addr.to_string();
+    };
+    match derive_outbound_ip_for(endpoint) {
+        Ok(ip) => std::net::SocketAddr::new(ip, sa.port()).to_string(),
+        Err(_) => addr.to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_pp_edge_channels(
     channels: &mut Vec<comm::CommChannelConfig>,
@@ -2015,6 +2036,14 @@ pub(crate) fn create_gpu_pp_shard_group(
     let mut edge_coords = Vec::new();
     let mut edge_addrs = Vec::new();
     let mut port_offset = 0u16;
+    // The advertised host was derived (no advertise or bind address set):
+    // each remote stage is handed this host's address on its own route.
+    let per_stage_advertise = !use_p2p
+        && !all_loopback
+        && env_socket_addr("PIE_PP_COMM_ADVERTISE").is_none()
+        && env_nonempty("PIE_COMM_ADVERTISE_HOST").is_none()
+        && env_socket_addr("PIE_PP_COMM_BIND")
+            .is_none_or(|sa| sa.ip().is_unspecified() || sa.ip().is_loopback());
     let (pp_bind, pp_adv) = if use_p2p {
         (None, None)
     } else {
@@ -2360,6 +2389,8 @@ pub(crate) fn create_gpu_pp_shard_group(
                     ));
                 }
             } else {
+                let endpoint = &stage_endpoints[s as usize][t as usize];
+                let view = |addr: &str| stage_view_of(addr, endpoint, per_stage_advertise);
                 if let Some((tp_transport, tp_addr)) = &stage_tp_comms[s as usize] {
                     comm_cfg.channels.push(CommChannelConfig {
                         id: CommId::DEFAULT_TP,
@@ -2367,19 +2398,20 @@ pub(crate) fn create_gpu_pp_shard_group(
                         transport: *tp_transport,
                         world_size: tp_s,
                         local_rank: t,
-                        peers: all_other_peers(tp_s, t, tp_addr),
+                        peers: all_other_peers(tp_s, t, &view(tp_addr)),
                         auth: auth.clone(),
                         topology: comm::CommTopology::Star,
                         listen_addr: None,
                     });
                 }
+                let stage_edge_addrs: Vec<String> = edge_addrs.iter().map(|a| view(a)).collect();
                 push_pp_edge_channels(
                     &mut comm_cfg.channels,
                     s,
                     pp,
                     t,
                     &tp_per_stage,
-                    &edge_addrs,
+                    &stage_edge_addrs,
                     pp_transport,
                     &auth,
                 );
@@ -2388,7 +2420,7 @@ pub(crate) fn create_gpu_pp_shard_group(
                         &mut comm_cfg.channels,
                         pp,
                         s,
-                        all_other_peers(pp, s, ov_addr),
+                        all_other_peers(pp, s, &view(ov_addr)),
                         CommTransportKind::CudaIpc,
                         &auth,
                     );

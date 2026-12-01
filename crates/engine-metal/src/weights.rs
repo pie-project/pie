@@ -1266,6 +1266,21 @@ fn warm(
                 .map_err(|why| Some(why.to_string()))?,
         );
     }
+    // Dense weights live on the device: the windows join the frame queue's
+    // residency set now, so the system wires their pages at load rather
+    // than the IOGPU mapping thread faulting them in under a fire.
+    let window_bytes: u64 = files.iter().map(Buffer::bytes).sum();
+    let held = device
+        .hold_resident(files.iter().map(Buffer::slab), true)
+        .map_err(|why| Some(why.to_string()))?;
+    tracing::info!(
+        windows = files.len(),
+        bytes = window_bytes,
+        artifact_bytes = map.len(),
+        held,
+        "engine-metal: weight windows mapped{}",
+        if held { " and held resident" } else { "" }
+    );
     // Each plane kept apart is bound to no memory until a fire would read
     // it in place: a window of its own is opened then
     // (`Weights::open_filed`); a slot is filled from the file.
