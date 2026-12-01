@@ -253,7 +253,20 @@ impl LoadedGpuPacks {
                 return Ok(false);
             };
 
-            let bucket_rows = rows.max(1);
+            let fan = gpu_call_fan(run, call);
+            let tensor_rows = call
+                .outs
+                .iter()
+                .chain(call.ins.iter())
+                .flatten()
+                .next()
+                .map(|&vid| run.tensor(vid).rows);
+            if tensor_rows == Some(0) {
+                return Ok(false);
+            }
+            let bucket_rows = tensor_rows
+                .map(|r| (r / fan).max(1))
+                .unwrap_or_else(|| rows.max(1));
             let slots = self.slots.get(&call.symbol);
             let find_in = |name: &str| {
                 let idx = slots
@@ -362,6 +375,23 @@ impl LoadedGpuPacks {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn gpu_call_fan<B: crate::backend::GpuApi>(
+    run: &crate::run::Run<'_, B>,
+    call: &poem_ir::BoundCall,
+) -> u32 {
+    let Some(out) = call.outs.iter().flatten().next() else {
+        return 1;
+    };
+    match run.values().get(out.0 as usize).map(|decl| &decl.ty) {
+        Some(poem_ir::Ty::Tensor { shape, .. }) => match shape.first() {
+            Some(poem_ir::Dim::TokensTimes(k)) => (*k).max(1),
+            _ => 1,
+        },
+        _ => 1,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
@@ -371,7 +401,7 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
     let mut snap = poem::star::pattern::CallSnapshot {
         symbol: call.symbol.clone(),
         bucket_rows: bucket_rows.max(1),
-        fan: 1,
+        fan: gpu_call_fan(run, call),
         ..Default::default()
     };
     for (idx, opt_vid) in call.ins.iter().enumerate() {

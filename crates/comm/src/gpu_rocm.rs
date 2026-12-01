@@ -1514,6 +1514,8 @@ mod tests {
             local_rank: 2,
             peers: Vec::new(),
             auth: CommAuth::None,
+            topology: crate::CommTopology::Star,
+            listen_addr: None,
         };
         assert!(matches!(
             RcclTransport::open(&bad, None, 0),

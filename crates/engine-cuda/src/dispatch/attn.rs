@@ -422,7 +422,11 @@ impl Run<'_> {
                     {
                         let q_heads = q_t.width / *head_dim;
                         let span = self.window().span();
-                        let live_rows = if span.rows > 0 { span.rows } else { q_t.rows };
+                        let live_rows = if !self.lane_shaped(*q) && span.rows > 0 {
+                            span.rows
+                        } else {
+                            q_t.rows
+                        };
                         let max_lanes = self
                             .fire_lanes()
                             .max(span.lanes)

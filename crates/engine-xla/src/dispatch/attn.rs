@@ -175,11 +175,16 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } if self.is_decode_plan(*plan) => {
+            } if self.is_decode_plan(*plan) || self.reads_out(*q) => {
                 let pool = *self.pool(*cache);
+                let decoded = if self.is_decode_plan(*plan) {
+                    *self.decode_plan(*plan)
+                } else {
+                    self.readout_decode_plan(*plan)
+                };
                 let call = attn::decode(
                     self.tensor(*q),
-                    self.decode_plan(*plan),
+                    &decoded,
                     *window,
                     *head_dim,
                     *sm_scale,

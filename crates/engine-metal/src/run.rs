@@ -2542,6 +2542,37 @@ impl<'c> Run<'c> {
         })
     }
 
+    /// Whether every `attn.paged` reading `plan` queries `Dim::Readouts` rows
+    /// (e.g. Gemma 4's shared-KV readout tail). Such a plan always builds a
+    /// decode slot so multi-token prefills still route through
+    /// [`Self::readout_plan`] rather than token-0 prefill positions.
+    pub(crate) fn plan_is_readout(&self, plan: ValueId) -> bool {
+        let mut any = false;
+        for node in self.nodes {
+            match &node.op {
+                poem_ir::Operation::Attn(poem_ir::Attn::ScoreCapture { plan: p, .. })
+                    if *p == plan =>
+                {
+                    return false;
+                }
+                poem_ir::Operation::Attn(poem_ir::Attn::Paged {
+                    q,
+                    plan: p,
+                    causal,
+                    floor,
+                    ..
+                }) if *p == plan => {
+                    if !*causal || floor.is_some() || !self.reads_out(*q) {
+                        return false;
+                    }
+                    any = true;
+                }
+                _ => {}
+            }
+        }
+        any
+    }
+
     pub(crate) fn decode_plan(&self, id: ValueId) -> Ran<&DecodePlan> {
         Ok(match &self.structs[self.struct_at(id)] {
             Some(StructSlot::Decode(plan)) => plan,
@@ -2565,7 +2596,23 @@ impl<'c> Run<'c> {
     /// attends as the token it reads out, its position, lane and mask flag
     /// those of that token, over this window's readouts.
     pub(crate) fn readout_plan(&self, id: ValueId) -> Ran<DecodePlan> {
-        let plan = *self.decode_plan(id)?;
+        let (mask, mask_stride) = match &self.structs[self.struct_at(id)] {
+            Some(StructSlot::Decode(plan)) => (plan.mask, plan.mask_stride),
+            Some(StructSlot::Prefill(plan)) => (plan.mask, plan.mask_stride),
+            Some(_) => {
+                return Err(run_fault(format!(
+                    "value {} holds another plan kind, and this op consumes an attention plan",
+                    id.0
+                )));
+            }
+            None => {
+                return Err(run_fault(format!(
+                    "value {} holds no plan payload; its plan op has not fired, and the \
+                 prepare phase runs first",
+                    id.0
+                )));
+            }
+        };
         let window = self.window()?;
         assert!(
             window.gathered.is_none(),
@@ -2581,8 +2628,9 @@ impl<'c> Run<'c> {
         Ok(DecodePlan {
             positions: self.slice(t.readout_positions, skip, keep)?,
             request_of_token: self.slice(t.readout_request_of_token, skip, keep)?,
+            mask,
             mask_enabled: self.slice(t.readout_mask_enabled, skip, keep)?,
-            ..plan
+            mask_stride,
         })
     }
 

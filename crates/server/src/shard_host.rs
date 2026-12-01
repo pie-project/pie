@@ -26,6 +26,10 @@ pub struct ShardHostConfig {
     pub abort_grace: Duration,
     pub exit_on_fatal_disconnect: bool,
     pub home: PathBuf,
+    /// Optional base TCP port advertised for direct P2P communicators (`--comm-port`).
+    pub data_port: Option<u16>,
+    /// Optional interface IPs advertised to peers (`--comm-advertise`, repeatable).
+    pub comm_advertise: Vec<String>,
 }
 
 /// Starts a [`ShardServer`] serving the requested backend over authenticated TLS 1.3.
@@ -151,6 +155,8 @@ pub fn start(cfg: ShardHostConfig) -> Result<ShardServer> {
     let mut srv_cfg = RemoteServerConfig::new(auth_token);
     srv_cfg.abort_grace = cfg.abort_grace;
     srv_cfg.exit_on_fatal_disconnect = cfg.exit_on_fatal_disconnect;
+    srv_cfg.data_port = cfg.data_port;
+    srv_cfg.comm_advertise = cfg.comm_advertise;
 
     ShardServer::bind(cfg.listen, factory, srv_cfg).map_err(anyhow::Error::from)
 }

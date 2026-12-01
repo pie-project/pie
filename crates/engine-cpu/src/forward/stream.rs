@@ -637,19 +637,20 @@ impl Run<'_> {
                 self.put(y, rows, out)
             }
             Elemwise::Binary { x, y, op, z } => {
-                // A weight, or a value of no runtime axis computed from one
-                // (a weight cast to f32), broadcasts over the rows.
-                let weightlike = |id: ValueId| -> Result<bool, String> {
-                    let at = self.resolve(id)?.0 as usize;
-                    Ok(matches!(self.trace.values[at].def, Def::Weight(_))
+                let is_const_row = |id: ValueId| -> Result<bool, String> {
+                    let decl = &self.trace.values[self.resolve(id)?.0 as usize];
+                    Ok(matches!(decl.def, Def::Weight(_))
                         || matches!(
-                            &self.trace.values[id.0 as usize].ty,
+                            &decl.ty,
                             Ty::Tensor { shape, .. }
-                                if shape.len() == 1 && matches!(shape[0], Dim::Const(_))
+                                if matches!(
+                                    shape.as_slice(),
+                                    [Dim::Const(_)] | [Dim::Const(1), Dim::Const(_)]
+                                )
                         ))
                 };
-                let x_is_w = weightlike(x)?;
-                let y_is_w = weightlike(y)?;
+                let x_is_w = is_const_row(x)?;
+                let y_is_w = is_const_row(y)?;
                 let (xs, ys) = (self.floats(x)?, self.floats(y)?);
                 let (xr, xw) = if x_is_w {
                     (1, xs.v.len())

@@ -414,6 +414,27 @@ impl Shard {
     pub fn kind(&self) -> &'static str {
         self.kind_static
     }
+
+    /// Optional base TCP data port advertised by a remote shard for direct P2P
+    /// / stage-local communicators.
+    #[must_use]
+    pub fn data_port(&self) -> Option<u16> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Transport::Remote(client) = &*self.transport.lock().unwrap() {
+            return client.data_port();
+        }
+        None
+    }
+
+    /// Optional interface IPs advertised by a remote shard (`--comm-advertise`).
+    #[must_use]
+    pub fn comm_advertise(&self) -> Vec<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Transport::Remote(client) = &*self.transport.lock().unwrap() {
+            return client.comm_advertise().to_vec();
+        }
+        Vec::new()
+    }
     #[must_use]
     pub fn device_facts(&self) -> Option<&DeviceFacts> {
         self.facts.as_ref().and_then(|f| f.device_facts.as_ref())

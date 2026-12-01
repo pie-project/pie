@@ -53,28 +53,74 @@ pub(crate) fn load_model_engines(
             advise_cerebras_frames(&user_cfg.runtime);
         }
 
+        let cluster_topo = match &e.topology_file {
+            Some(path) => Some(crate::topology::ClusterTopology::load(path)?),
+            None => None,
+        };
+        let effective_pp_shards: Vec<String> = if !e.pp_shards.is_empty() {
+            e.pp_shards.clone()
+        } else if let Some(topo) = &cluster_topo
+            && topo.stages.len() > 1
+        {
+            topo.pp_shards()
+        } else {
+            Vec::new()
+        };
+        let effective_tp_shards: Vec<String> = if !e.tp_shards.is_empty() {
+            e.tp_shards.clone()
+        } else if let Some(topo) = &cluster_topo
+            && topo.stages.len() == 1
+            && topo.stages[0].members.len() > 1
+        {
+            topo.stages[0]
+                .members
+                .iter()
+                .map(|m| topo.nodes[m].shard.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let world_size = e.device.len();
-        let tp_degree = if !e.tp_shards.is_empty() {
-            e.tp_shards.len()
+        let tp_degree = if !effective_tp_shards.is_empty() {
+            effective_tp_shards.len()
         } else if e.tensor_parallel_size == 0 {
             world_size
         } else {
             e.tensor_parallel_size as usize
         };
-        let pp_degree = e.effective_pp_degree();
-        let tp_per_stage = e.effective_tp_per_stage(tp_degree as u32)?;
-        let stage_cut = e.pp_stage_cut()?;
+        let pp_degree = if !effective_pp_shards.is_empty() {
+            effective_pp_shards.len()
+        } else {
+            e.effective_pp_degree()
+        };
+        let tp_per_stage = if !effective_pp_shards.is_empty() && e.pp_shards.is_empty() {
+            crate::config::parse_pp_stage_shards(&effective_pp_shards)?
+                .iter()
+                .map(|g| u32::try_from(g.len()).context("stage TP fits u32"))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            e.effective_tp_per_stage(tp_degree as u32)?
+        };
+        let stage_cut = if !e.pp_cuts.is_empty() || !e.pp_weights.is_empty() {
+            e.pp_stage_cut()?
+        } else if let Some(topo) = &cluster_topo {
+            topo.stage_cut()?
+        } else {
+            e.pp_stage_cut()?
+        };
         let max_stage_tp = tp_per_stage.iter().copied().max().unwrap_or(1) as usize;
         #[cfg(feature = "net")]
         let is_cpu = flavor == Flavor::Cpu;
         #[cfg(not(feature = "net"))]
         let is_cpu = false;
-        let topology = if is_cpu || !e.tp_shards.is_empty() || !e.pp_shards.is_empty() {
-            vec![vec![0]]
-        } else {
-            crate::backend::calculate_topology(world_size, tp_degree)
-                .with_context(|| format!("model {:?} topology", m.name))?
-        };
+        let topology =
+            if is_cpu || !effective_tp_shards.is_empty() || !effective_pp_shards.is_empty() {
+                vec![vec![0]]
+            } else {
+                crate::backend::calculate_topology(world_size, tp_degree)
+                    .with_context(|| format!("model {:?} topology", m.name))?
+            };
 
         #[allow(unreachable_patterns)]
         if tp_degree > 1 || max_stage_tp > 1 {
@@ -82,11 +128,11 @@ pub(crate) fn load_model_engines(
                 #[cfg(feature = "net")]
                 Flavor::Cpu => {}
                 #[cfg(feature = "net")]
-                _ if !e.tp_shards.is_empty() || !e.pp_shards.is_empty() => {}
+                _ if !effective_tp_shards.is_empty() || !effective_pp_shards.is_empty() => {}
                 _ => anyhow::bail!(
                     "model {:?}: tensor_parallel_size={max_stage_tp} uses the distributed \
-                     ShardGroup path (pass `--tp-shards` or `+`-grouped `--pp-shards`, or \
-                     `--engine cpu`)",
+                     ShardGroup path (pass `--tp-shards`, `+`-grouped `--pp-shards`, `--topology`, \
+                     or `--engine cpu`)",
                     m.name,
                 ),
             }
@@ -97,16 +143,16 @@ pub(crate) fn load_model_engines(
                 #[cfg(feature = "net")]
                 Flavor::Cpu => {}
                 #[cfg(feature = "net")]
-                _ if !e.pp_shards.is_empty() => {}
+                _ if !effective_pp_shards.is_empty() => {}
                 _ => anyhow::bail!(
-                    "model {:?}: pipeline_parallel_size={pp_degree} requires `--pp-shards` \
-                     for GPU backends (or `--engine cpu`)",
+                    "model {:?}: pipeline_parallel_size={pp_degree} requires `--pp-shards` or \
+                     `--topology` for GPU backends (or `--engine cpu`)",
                     m.name,
                 ),
             }
         }
         #[cfg(not(feature = "net"))]
-        let _ = (&tp_per_stage, &stage_cut);
+        let _ = (&tp_per_stage, &stage_cut, &cluster_topo);
 
         let mut embedded_base_opts = crate::backend::build_options(e, flavor)?;
         apply_embedded_verbose(&mut embedded_base_opts, user_cfg.server.verbose);
@@ -144,7 +190,7 @@ pub(crate) fn load_model_engines(
                     pp_degree,
                     &tp_per_stage,
                     &stage_cut,
-                    &e.pp_shards,
+                    &effective_pp_shards,
                     e.auth_token_file.as_deref(),
                     u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
                     residency,
@@ -154,14 +200,16 @@ pub(crate) fn load_model_engines(
                 continue;
             }
             #[cfg(feature = "net")]
-            if pp_degree > 1 && !e.pp_shards.is_empty() {
+            if pp_degree > 1 && !effective_pp_shards.is_empty() {
                 group_engines.push(crate::backend::create_gpu_pp_shard_group(
                     &embedded_base_opts,
                     &snapshot_dir,
                     home,
                     group_idx,
-                    &e.pp_shards,
+                    &effective_pp_shards,
                     &stage_cut,
+                    e.pp_topology,
+                    cluster_topo.as_ref(),
                     e.auth_token_file.as_deref(),
                     u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
                     residency,
@@ -172,13 +220,15 @@ pub(crate) fn load_model_engines(
                 continue;
             }
             #[cfg(feature = "net")]
-            if tp_degree > 1 && !e.tp_shards.is_empty() {
+            if tp_degree > 1 && !effective_tp_shards.is_empty() {
                 group_engines.push(crate::backend::create_gpu_tp_shard_group(
                     &embedded_base_opts,
                     &snapshot_dir,
                     home,
                     group_idx,
-                    &e.tp_shards,
+                    &effective_tp_shards,
+                    e.pp_topology,
+                    cluster_topo.as_ref(),
                     e.auth_token_file.as_deref(),
                     u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
                     residency,

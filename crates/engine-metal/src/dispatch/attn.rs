@@ -117,7 +117,9 @@ impl Run<'_> {
                 }
                 let fire = self.bindings();
                 let (positions, t) = (fire.positions, fire.tables);
-                if self.is_step_window() && !self.plan_needs_prefill(*plan) {
+                if (self.is_step_window() && !self.plan_needs_prefill(*plan))
+                    || self.plan_is_readout(*plan)
+                {
                     let kv_len = self.tensor(*kv_len)?;
                     let built = attn::plan_decode(
                         self.ctx(),
@@ -164,23 +166,25 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } if self.is_decode_plan(*plan) => attn::arbiter::decode_with_scratch(
-                self.ctx(),
-                self.tuning(),
-                self.tensor(*q)?,
-                &if self.reads_out(*q) {
-                    self.readout_plan(*plan)?
-                } else {
-                    *self.decode_plan(*plan)?
-                },
-                self.pool(*cache)?,
-                *window,
-                *head_dim,
-                *sm_scale,
-                self.tensor(*o)?,
-                self.requests()?,
-                &|rows, width| self.partials_for(rows, width),
-            ),
+            } if self.is_decode_plan(*plan) || self.reads_out(*q) => {
+                attn::arbiter::decode_with_scratch(
+                    self.ctx(),
+                    self.tuning(),
+                    self.tensor(*q)?,
+                    &if self.reads_out(*q) {
+                        self.readout_plan(*plan)?
+                    } else {
+                        *self.decode_plan(*plan)?
+                    },
+                    self.pool(*cache)?,
+                    *window,
+                    *head_dim,
+                    *sm_scale,
+                    self.tensor(*o)?,
+                    self.requests()?,
+                    &|rows, width| self.partials_for(rows, width),
+                )
+            }
             Attn::Paged {
                 q,
                 plan,

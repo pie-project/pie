@@ -714,7 +714,7 @@ impl Pools {
         let unbacked = if settled {
             0
         } else {
-            self.chunks.activation_unheld_bytes()
+            self.chunks.activation_unbacked_bytes()
         };
         let layout = self.chunks.layout();
         let chunk = layout.chunk_bytes;

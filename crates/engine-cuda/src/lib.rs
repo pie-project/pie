@@ -411,6 +411,8 @@ mod tests {
             max_smem_optin: 65536,
             ipc_p2p: false,
             max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
         };
         let deployments = [
             "qwen3-0.6b-bf16-kv-bf16",

@@ -55,6 +55,8 @@ pub fn metal_dev_snapshot() -> DevSnapshot {
         max_smem_optin: 32 * 1024,
         ipc_p2p: false,
         max_storage_buffers: 31,
+        launch_ns: None,
+        cached_gbps: None,
     }
 }
 
@@ -135,7 +137,19 @@ impl LoadedMetalPacks {
             return Ok(false);
         }
 
-        let bucket_rows = rows.max(1);
+        let fan = call_fan(run, call);
+        let tensor_rows = call
+            .outs
+            .iter()
+            .chain(call.ins.iter())
+            .flatten()
+            .find_map(|&vid| run.tensor(vid).ok().map(|t| t.rows));
+        if tensor_rows == Some(0) {
+            return Ok(false);
+        }
+        let bucket_rows = tensor_rows
+            .map(|r| (r / fan).max(1))
+            .unwrap_or_else(|| rows.max(1));
         let cache_key = plan_key(run, call, spec_idx, bucket_rows);
         let cached = self
             .plans
@@ -175,6 +189,9 @@ impl LoadedMetalPacks {
             ) else {
                 continue;
             };
+            if !run.resolvable(out_v) {
+                return Ok(false);
+            }
             let src = run.tensor(in_v).map_err(crate::error::kernel)?;
             let dst = run.tensor(out_v).map_err(crate::error::kernel)?;
             if !run.same_rows(src, dst) {

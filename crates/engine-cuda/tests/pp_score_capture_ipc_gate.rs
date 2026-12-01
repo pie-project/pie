@@ -397,8 +397,11 @@ fn open_pp_gpu_comm(stage: u32, addr: &str) -> Arc<GpuComm> {
             node_id: "coord".into(),
             address: addr.to_string(),
             device_ordinal: None,
+            trunks: Vec::new(),
         }],
         auth: CommAuth::None,
+        topology: comm::CommTopology::Star,
+        listen_addr: None,
     });
     Arc::new(GpuComm::open(&cfg, None, 0).expect("open PP CudaIpc comm"))
 }

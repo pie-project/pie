@@ -175,6 +175,21 @@ impl Chunks {
         (u64::from(self.act) * chunk).saturating_sub(self.range.held(u64::from(self.total) * chunk))
     }
 
+    /// What backing the activation's span still takes of the card: on a
+    /// range mapped on demand, its bytes in no backed unit
+    /// ([`Range::unbacked_in`]), since a span held off a unit's edge backs
+    /// the rest of its units too, which no later hold takes of the card
+    /// again; else [`Chunks::activation_unheld_bytes`].
+    #[must_use]
+    pub fn activation_unbacked_bytes(&self) -> u64 {
+        if !crate::device::elastic::mapped_on_demand() {
+            return self.activation_unheld_bytes();
+        }
+        let chunk = self.layout.chunk_bytes;
+        self.range
+            .unbacked_in(u64::from(self.total) * chunk, u64::from(self.act) * chunk)
+    }
+
     /// The bytes of the activation's span held backed, wherever in it: the
     /// arena's prefix, the carves laid at its end, the workspaces and the
     /// staged runs.

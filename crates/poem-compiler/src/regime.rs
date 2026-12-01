@@ -243,10 +243,12 @@ pub fn desugar_regime_splits(
     let old_nodes = std::mem::take(&mut trace.nodes);
     let mut old_to_new: Vec<std::ops::Range<u32>> = Vec::with_capacity(old_nodes.len());
 
-    // Plans consumed by `Attn::ScoreCapture` (which is not regime-split) or
+    // Plans consumed by `Attn::ScoreCapture` (which is not regime-split),
     // wide-head MLA `Attn::Paged` (`lse: Some(_)` + `head_dim > 256`, which
     // fuses into `fused.pool_attention` / `fused.lse_sink` and runs prefill
-    // plans across both decode and prefill) must remain unsplit.
+    // plans across both decode and prefill), or readout-row `Attn::Paged`
+    // (`Dim::Readouts` queries, e.g. Gemma 4's shared-KV tail, which always
+    // attend as decode readouts regardless of `lane.tokens`) must remain unsplit.
     let is_unsplit_mla_lse = |op: &poem_ir::Operation| {
         matches!(
             op,
@@ -259,12 +261,23 @@ pub fn desugar_regime_splits(
             ) if *head_dim > 256
         )
     };
+    let is_readout_paged = |op: &poem_ir::Operation, values: &[ValueDecl]| {
+        matches!(
+            op,
+            poem_ir::Operation::Attn(poem_ir::Attn::Paged { q, .. })
+                if matches!(
+                    values.get(q.0 as usize).map(|v| &v.ty),
+                    Some(poem_ir::Ty::Tensor { shape, .. })
+                        if shape.first() == Some(&poem_ir::Dim::Readouts)
+                )
+        )
+    };
     let unsplit_plans: BTreeSet<ValueId> = old_nodes
         .iter()
         .filter_map(|n| match &n.op {
             poem_ir::Operation::Attn(poem_ir::Attn::ScoreCapture { plan, .. }) => Some(*plan),
             poem_ir::Operation::Attn(poem_ir::Attn::Paged { plan, .. })
-                if is_unsplit_mla_lse(&n.op) =>
+                if is_unsplit_mla_lse(&n.op) || is_readout_paged(&n.op, &trace.values) =>
             {
                 Some(*plan)
             }
@@ -275,6 +288,7 @@ pub fn desugar_regime_splits(
     for mut node in old_nodes {
         let start = new_nodes.len() as u32;
         let skip_unsplit = is_unsplit_mla_lse(&node.op)
+            || is_readout_paged(&node.op, &trace.values)
             || matches!(
                 &node.op,
                 poem_ir::Operation::Attn(poem_ir::Attn::Plan { plan, .. })
@@ -692,5 +706,70 @@ mod tests {
             decode_map.bytes,
             compiled.arena.bytes
         );
+    }
+
+    #[test]
+    fn readout_paged_attention_and_its_plan_stay_unsplit() {
+        let mut trace = crate::catalog::deployment("gemma4-e2b-bf16-kv-bf16")
+            .expect("gemma4-e2b-bf16-kv-bf16 in catalog")
+            .trace(poem_ir::Platform::Metal);
+        desugar_with_defaults(&mut trace, &[]).expect("desugar succeeds");
+
+        let single_bit = trace
+            .facts
+            .table
+            .iter()
+            .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken))
+            .expect("SingleToken fact registered for token-row attention");
+        let single_guard = Guard::Fact(single_bit as u8);
+        let prefill_guard = !single_guard.clone();
+
+        let mut readout_paged = 0usize;
+        let mut readout_plans = BTreeSet::new();
+        let mut token_paged_split = 0usize;
+        for node in &trace.nodes {
+            if let poem_ir::Operation::Attn(poem_ir::Attn::Paged { q, plan, .. }) = &node.op {
+                let is_readout = matches!(
+                    trace.values.get(q.0 as usize).map(|v| &v.ty),
+                    Some(poem_ir::Ty::Tensor { shape, .. })
+                        if shape.first() == Some(&poem_ir::Dim::Readouts)
+                );
+                if is_readout {
+                    readout_paged += 1;
+                    readout_plans.insert(*plan);
+                    assert!(
+                        !node.guard.implies(&single_guard) && !node.guard.implies(&prefill_guard),
+                        "readout-row attn.paged must not be split on SingleToken: {:?}",
+                        node.guard
+                    );
+                } else if node.guard.implies(&single_guard) || node.guard.implies(&prefill_guard) {
+                    token_paged_split += 1;
+                }
+            }
+        }
+        assert_eq!(
+            readout_paged, 20,
+            "gemma4-e2b Metal trace has 20 shared-KV readout-tail layers"
+        );
+        assert_eq!(
+            readout_plans.len(),
+            2,
+            "gemma4-e2b Metal trace has 2 unsplit readout plans (local + global)"
+        );
+        assert!(
+            token_paged_split > 0,
+            "non-readout token-row attn.paged must still regime-split on SingleToken"
+        );
+        for node in &trace.nodes {
+            if let poem_ir::Operation::Attn(poem_ir::Attn::Plan { plan, .. }) = &node.op
+                && readout_plans.contains(plan)
+            {
+                assert!(
+                    !node.guard.implies(&single_guard) && !node.guard.implies(&prefill_guard),
+                    "readout attn.plan {plan:?} must not be split on SingleToken: {:?}",
+                    node.guard
+                );
+            }
+        }
     }
 }

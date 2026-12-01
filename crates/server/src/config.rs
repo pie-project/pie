@@ -847,10 +847,17 @@ pub struct EngineConfig {
     /// `TP x PP` meshes (auto-derived from `'+'` groups when `pp_shards` is set).
     #[serde(default)]
     pub pp_tp: Vec<u32>,
-    /// Optional explicit per-rank TP shard endpoints (`--tp-shards local,127.0.0.1:9100`).
+    /// Explicit per-rank TP shard endpoints (`--tp-shards local,127.0.0.1:9100`).
     /// Enables multi-process TP over `comm` UDS+SHM (including single-GPU multi-process verification).
     #[serde(default)]
     pub tp_shards: Vec<String>,
+    /// Collective / P2P fabric topology mode (`auto`, `star`, `full-mesh`, `ring`).
+    #[serde(default)]
+    pub pp_topology: crate::topology::PpTopologyKind,
+    /// Optional path to a `cluster.toml` physical topology graph (`--topology <PATH>`)
+    /// describing `[[nodes]]`, multi-trunk `[[links]]`, and heterogeneous `[[stages]]`.
+    #[serde(default)]
+    pub topology_file: Option<PathBuf>,
     /// Bearer token file authenticating remote `Shard::connect` and cross-process `comm` links.
     #[serde(default)]
     pub auth_token_file: Option<PathBuf>,
