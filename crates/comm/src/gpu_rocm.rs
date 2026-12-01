@@ -1065,6 +1065,64 @@ impl HipIpcTransport {
         Ok(())
     }
 
+    /// Broadcasts `bytes` from `root` to all peers using the 16 MiB
+    /// `STAGE_BYTES` slab (for 1-to-N `PpEdge` activation fan-out, zero host
+    /// sync, HIP Graph capturable).
+    pub(super) fn broadcast_stage(
+        &self,
+        root: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
+        if root >= self.world {
+            return Err(CommError::RankOutOfRange {
+                rank: root,
+                world: self.world,
+            });
+        }
+        if self.world <= 1 || bytes == 0 {
+            return Ok(());
+        }
+        let mut off = 0usize;
+        while off < bytes {
+            let chunk = (bytes - off).min(STAGE_BYTES);
+            if self.rank == root {
+                memcpy_d2d_async(
+                    self.peer_ptrs[root as usize],
+                    ptr + off as u64,
+                    chunk,
+                    stream,
+                )?;
+                for p in 0..self.world {
+                    if p != root {
+                        stream_write_u32(stream, self.flag_addr(p, OFF_READY, root), 1)?;
+                    }
+                }
+                for p in 0..self.world {
+                    if p != root {
+                        let done = self.flag_addr(root, OFF_DONE, p);
+                        stream_wait_u32_eq(stream, done, 1)?;
+                        stream_write_u32(stream, done, 0)?;
+                    }
+                }
+            } else {
+                let ready = self.flag_addr(self.rank, OFF_READY, root);
+                stream_wait_u32_eq(stream, ready, 1)?;
+                stream_write_u32(stream, ready, 0)?;
+                memcpy_d2d_async(
+                    ptr + off as u64,
+                    self.peer_ptrs[root as usize],
+                    chunk,
+                    stream,
+                )?;
+                stream_write_u32(stream, self.flag_addr(root, OFF_DONE, self.rank), 1)?;
+            }
+            off += chunk;
+        }
+        Ok(())
+    }
+
     pub(super) fn send(
         &self,
         dst_rank: u32,
@@ -1423,6 +1481,16 @@ impl RcclTransport {
                 stream as usize as *mut c_void,
             )
         })
+    }
+
+    pub(super) fn broadcast_stage(
+        &self,
+        root: u32,
+        ptr: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> CommResult<()> {
+        self.broadcast(root, ptr, bytes, stream)
     }
 
     pub(super) fn send(

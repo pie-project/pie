@@ -5,7 +5,27 @@
 #![allow(unsafe_code)]
 
 use std::io;
+use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+/// Enables OS-level `SO_KEEPALIVE` on a long-lived control-plane TCP socket so
+/// abrupt peer host/process loss surfaces as EOF/ECONNRESET without relying on
+/// application-level wall-clock wait timeouts.
+pub(crate) fn enable_tcp_keepalive(stream: &TcpStream) {
+    let fd = stream.as_raw_fd();
+    let one: libc::c_int = 1;
+    // SAFETY: `fd` is a live TCP socket owned by `stream`, and `one` is a valid
+    // stack `c_int` matching `sizeof(c_int)` for `SOL_SOCKET`/`SO_KEEPALIVE`.
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&raw const one).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

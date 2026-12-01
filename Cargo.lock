@@ -761,9 +761,13 @@ dependencies = [
 name = "comm"
 version = "0.6.0"
 dependencies = [
+ "cc",
+ "crc32fast",
  "cudarc",
  "libc",
  "libloading 0.9.0",
+ "objc2",
+ "objc2-metal",
  "pie-poem-ir",
  "rmp-serde",
  "serde",
