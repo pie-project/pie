@@ -1,3 +1,5 @@
+//! Host-only: SM100 tcgen05 FP4 sparse indexer logits launcher (`attn/index/logits_fp4_sm100.cu`).
+//!
 //! The sparse indexer's logits over FP4 keys on tcgen05's block-scaled MMA
 //! (`attn/index/logits_fp4_sm100.cu`).
 

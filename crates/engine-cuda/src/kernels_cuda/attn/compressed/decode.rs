@@ -1,3 +1,7 @@
+//! Host-only: fallback launcher and row-format helpers for
+//! `kernels/cuda/attn/compressed/decode.cu` (`attn.window_sink` owned on CUDA
+//! by `kernels/cuda/attn/attn.poem`).
+//!
 //! DeepSeek-V4's attention at decode widths in one launch
 //! (`attn/compressed/decode.cu`): a row's sliding window of the shared key/value
 //! plane, its compressed rows (all it sees, or the ones an indexer picked),

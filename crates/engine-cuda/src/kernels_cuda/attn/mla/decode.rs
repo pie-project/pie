@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and FA2 MLA helpers for `kernels/cuda/attn/mla/decode_sm80.cu`
+//! (non-FA2 paged MLA owned on CUDA by `kernels/cuda/attn/attn.poem`).
+//!
 //! The paged latent attention on mma.sync (`attn/mla/decode_sm80.cu`): the
 //! naive arm a block a row and the FlashAttention-2 arm.
 

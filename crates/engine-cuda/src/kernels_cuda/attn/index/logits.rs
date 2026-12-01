@@ -1,3 +1,5 @@
+//! Host-only: SM100 tcgen05 sparse indexer logits launcher (`attn/index/logits_sm100.cu`).
+//!
 //! The sparse indexer's logits on tcgen05 (`attn/index/logits_sm100.cu`).
 
 use crate::kernels_cuda::error::Error;

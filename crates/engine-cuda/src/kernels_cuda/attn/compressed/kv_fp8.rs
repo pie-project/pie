@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/attn/compressed/kv_fp8.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+//!
 //! A compressed pool's fp8 rows (`attn/compressed/kv_fp8.cu`): the append
 //! and the entry store.
 

@@ -1,3 +1,5 @@
+//! Host-only: SM100 tcgen05 sparse MLA launcher (`kernels/cuda/attn/mla/sparse_sm100.cu`).
+//!
 //! The selected attention a block a row on tcgen05 (`attn/mla_sparse.cuh`).
 #![allow(unsafe_code)]
 pub(super) const SPARSE_SM100: &str = "attn/mla/sparse_sm100.cu";

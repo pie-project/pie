@@ -26,7 +26,7 @@ impl DispatchAttn for Run<'_> {
 }
 
 impl Run<'_> {
-    #[cfg(not(feature = "rocm"))]
+    #[cfg(feature = "device")]
     fn try_attn_primitive(
         &mut self,
         op: &'static str,
@@ -120,7 +120,7 @@ impl Run<'_> {
                 sm_scale,
                 o,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let q_t = self.tensor(*q);
                     let k_t = self.tensor(*k);
@@ -309,7 +309,7 @@ impl Run<'_> {
                 rel: None,
                 lse: None,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 if window.is_none() {
                     let q_rag = self.ragged_q(*q);
                     let sel_t = self.tensor(*selection);
@@ -670,7 +670,7 @@ impl Run<'_> {
                 sm_scale,
                 o,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let q_t = self.tensor(*q);
                     let seg_t = self.tensor(*segments);
@@ -898,7 +898,7 @@ impl Run<'_> {
                 write_page,
                 write_offset,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let k_rag = self.ragged_lanes(*k);
                     let pool = self.pool(*cache);
@@ -950,6 +950,40 @@ impl Run<'_> {
                 write_offset,
             } => {
                 let pool = self.pool(*cache);
+                #[cfg(feature = "device")]
+                {
+                    let p_rag = self.ragged_lanes(*plane);
+                    let indptr_ok = !pool.has_envelopes
+                        || pool.layout != 0
+                        || !attn::kv::native_bf16(&pool)
+                        || (p_rag.indptr.dtype == dtype::Dtype::I32 && p_rag.indptr.rows > 1);
+                    if p_rag.data.rows > 0
+                        && indptr_ok
+                        && self.try_attn_primitive(
+                            "attn.kv_append",
+                            vec![
+                                Some(*plane),
+                                None,
+                                Some(*cache),
+                                Some(*write_page),
+                                Some(*write_offset),
+                            ],
+                            vec![],
+                            vec![
+                                poem_ir::BoundAttr::U32(p_rag.data.rows),
+                                poem_ir::BoundAttr::U32(p_rag.indptr.rows.saturating_sub(1)),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*cache),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: p_rag.data.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 if attn::compressed::decode::ds_rows(&pool) {
                     // DeepSeek's quantized rows, quantized on the way in.
                     attn::compressed::kv_fp8::append(
@@ -960,40 +994,6 @@ impl Run<'_> {
                         self.tensor(*write_offset),
                     )
                 } else {
-                    #[cfg(not(feature = "rocm"))]
-                    {
-                        let p_rag = self.ragged_lanes(*plane);
-                        let indptr_ok = !pool.has_envelopes
-                            || pool.layout != 0
-                            || !attn::kv::native_bf16(&pool)
-                            || (p_rag.indptr.dtype == dtype::Dtype::I32 && p_rag.indptr.rows > 1);
-                        if p_rag.data.rows > 0
-                            && indptr_ok
-                            && self.try_attn_primitive(
-                                "attn.kv_append",
-                                vec![
-                                    Some(*plane),
-                                    None,
-                                    Some(*cache),
-                                    Some(*write_page),
-                                    Some(*write_offset),
-                                ],
-                                vec![],
-                                vec![
-                                    poem_ir::BoundAttr::U32(p_rag.data.rows),
-                                    poem_ir::BoundAttr::U32(p_rag.indptr.rows.saturating_sub(1)),
-                                ],
-                                crate::plugins::PrimitiveMeta {
-                                    kv_cache: Some(*cache),
-                                    kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
-                                    live_rows: p_rag.data.rows,
-                                    ..Default::default()
-                                },
-                            )?
-                        {
-                            return Ok(());
-                        }
-                    }
                     attn::kv_append_shared(
                         self.ctx(),
                         self.ragged_lanes(*plane),
@@ -1103,7 +1103,7 @@ impl Run<'_> {
                 write_page,
                 write_offset,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let ckv_rag = self.ragged(*kv_c);
                     if ckv_rag.data.rows > 0
@@ -1150,6 +1150,38 @@ impl Run<'_> {
                 lse,
                 selection: None,
             } => {
+                #[cfg(feature = "device")]
+                {
+                    let q_rag = self.ragged(*q);
+                    let o_t = self.tensor(*o);
+                    let causal = !self.is_step_window();
+                    if o_t.rows > 0
+                        && q_rag.indptr.dtype == dtype::Dtype::I32
+                        && q_rag.indptr.rows > 1
+                        && self.try_attn_primitive(
+                            "attn.mla_paged",
+                            vec![Some(*q), Some(*q_pe), Some(*cache), None],
+                            vec![Some(*o), *lse],
+                            vec![
+                                poem_ir::BoundAttr::U32(*heads),
+                                poem_ir::BoundAttr::U32(*kv_lora_rank),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::Bool(causal),
+                                poem_ir::BoundAttr::U32(window.unwrap_or(0)),
+                                poem_ir::BoundAttr::U32(o_t.rows),
+                                poem_ir::BoundAttr::U32(q_rag.indptr.rows - 1),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*cache),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: o_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 if self.is_step_window() {
                     mla::attention_decode(
                         self.ctx(),
@@ -1193,6 +1225,38 @@ impl Run<'_> {
                 lse,
                 window: None,
             } => {
+                #[cfg(feature = "device")]
+                {
+                    let q_rag = self.ragged_lanes(*q);
+                    let o_t = self.tensor(*o);
+                    let causal = !self.is_step_window();
+                    if o_t.rows > 0
+                        && q_rag.indptr.dtype == dtype::Dtype::I32
+                        && q_rag.indptr.rows > 1
+                        && self.try_attn_primitive(
+                            "attn.mla_paged",
+                            vec![Some(*q), Some(*q_pe), Some(*cache), Some(*selection)],
+                            vec![Some(*o), *lse],
+                            vec![
+                                poem_ir::BoundAttr::U32(*heads),
+                                poem_ir::BoundAttr::U32(*kv_lora_rank),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::Bool(causal),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(o_t.rows),
+                                poem_ir::BoundAttr::U32(q_rag.indptr.rows - 1),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*cache),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: o_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 if self.is_step_window() {
                     mla::attention_decode_selected(
                         self.ctx(),
@@ -1229,7 +1293,7 @@ impl Run<'_> {
                 mark,
                 floor,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let pos_rag = self.ragged_lanes(*positions);
                     let lanes = pos_rag.indptr.rows.saturating_sub(1);
@@ -1275,7 +1339,7 @@ impl Run<'_> {
                             op: "attn.kv_ends",
                             detail: "a cache over gathered seats".to_string(),
                         })?;
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let req_t = self.tensor(*request_of_token);
                     let ends_t = self.tensor(*ends);
@@ -1325,6 +1389,37 @@ impl Run<'_> {
                             op: OP,
                             detail: "a window over gathered seats".to_string(),
                         })?;
+                #[cfg(feature = "device")]
+                {
+                    let o_t = self.tensor(*o);
+                    if o_t.rows > 0
+                        && self.try_attn_primitive(
+                            OP,
+                            vec![
+                                Some(*q),
+                                Some(*positions),
+                                Some(*request_of_token),
+                                Some(*cache),
+                                Some(*sink),
+                            ],
+                            vec![Some(*o)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*window),
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::U32(o_t.rows),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*cache),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Whole,
+                                live_rows: o_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 let q = self.tensor(*q);
                 crate::kernels_cuda::attn::compressed::decode::decode(
                     self.ctx(),
@@ -1353,17 +1448,50 @@ impl Run<'_> {
                 ratio,
                 score: IndexScore::Pooled,
                 selection,
-            } => index::topk(
-                self.ctx(),
-                self.ragged_lanes(*q),
-                weights.map(|w| self.tensor(w)),
-                &self.pool(*keys),
-                *heads,
-                *head_dim,
-                *top_k,
-                *ratio,
-                &mut self.tensor(*selection),
-            ),
+            } => {
+                #[cfg(feature = "device")]
+                {
+                    let q_rag = self.ragged_lanes(*q);
+                    let sel_t = self.tensor(*selection);
+                    if sel_t.rows > 0
+                        && q_rag.indptr.dtype == dtype::Dtype::I32
+                        && q_rag.indptr.rows > 1
+                        && self.try_attn_primitive(
+                            "attn.index_topk",
+                            vec![Some(*q), *weights, Some(*keys)],
+                            vec![Some(*selection)],
+                            vec![
+                                poem_ir::BoundAttr::Str("pooled".into()),
+                                poem_ir::BoundAttr::U32(*heads),
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::U32(*top_k),
+                                poem_ir::BoundAttr::U32(*ratio),
+                                poem_ir::BoundAttr::U32(sel_t.rows),
+                                poem_ir::BoundAttr::U32(q_rag.indptr.rows - 1),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*keys),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: sel_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                index::topk(
+                    self.ctx(),
+                    self.ragged_lanes(*q),
+                    weights.map(|w| self.tensor(w)),
+                    &self.pool(*keys),
+                    *heads,
+                    *head_dim,
+                    *top_k,
+                    *ratio,
+                    &mut self.tensor(*selection),
+                )
+            }
             Attn::IndexTopk {
                 q,
                 weights,
@@ -1401,6 +1529,37 @@ impl Run<'_> {
                         op: "attn.index_topk",
                     });
                 }
+                #[cfg(feature = "device")]
+                {
+                    let q_rag = self.ragged_lanes(*q);
+                    let sel_t = self.tensor(*selection);
+                    if sel_t.rows > 0
+                        && q_rag.indptr.dtype == dtype::Dtype::I32
+                        && q_rag.indptr.rows > 1
+                        && self.try_attn_primitive(
+                            "attn.index_topk",
+                            vec![Some(*q), None, Some(*keys)],
+                            vec![Some(*selection)],
+                            vec![
+                                poem_ir::BoundAttr::Str("block_max".into()),
+                                poem_ir::BoundAttr::U32(*heads),
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::U32(*top_k),
+                                poem_ir::BoundAttr::U32(*ratio),
+                                poem_ir::BoundAttr::U32(sel_t.rows),
+                                poem_ir::BoundAttr::U32(q_rag.indptr.rows - 1),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*keys),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: sel_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 index::topk_block_max(
                     self.ctx(),
                     self.ragged_lanes(*q),
@@ -1418,7 +1577,7 @@ impl Run<'_> {
                 write_page,
                 write_offset,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let k_rag = self.ragged(*k);
                     if k_rag.data.rows > 0
@@ -1459,7 +1618,7 @@ impl Run<'_> {
                 ratio,
                 entries,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let bp_t = self.tensor(*boundary_pos);
                     if bp_t.rows > 0
@@ -1501,7 +1660,7 @@ impl Run<'_> {
                 boundary_req,
                 boundary_rope,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let is_step = self.is_step_window();
                     let bp_t = self.tensor(*boundary_pos);
@@ -1562,6 +1721,40 @@ impl Run<'_> {
                 entries,
             } => {
                 let slabs = self.slabs(*pages);
+                #[cfg(feature = "device")]
+                {
+                    let bp_t = self.tensor(*boundary_pos);
+                    let ape_t = ape.map_or(slabs.ape, |id| self.tensor(id));
+                    let ape_width = if ape_t.is_absent() { 0 } else { ape_t.width };
+                    if bp_t.rows > 0
+                        && self.try_attn_primitive(
+                            "attn.pool_gather",
+                            vec![Some(*boundary_pos), Some(*boundary_req), Some(*pages), *ape],
+                            vec![Some(*entries)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::U32(*ratio),
+                                poem_ir::BoundAttr::U32(bp_t.rows),
+                                poem_ir::BoundAttr::U32(slabs.state_kv.width),
+                                poem_ir::BoundAttr::U32(ape_width),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*pages),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                kv_slab: Some((
+                                    slabs.state_kv.ptr,
+                                    slabs.state_score.ptr,
+                                    slabs.ape.ptr,
+                                    slabs.stride,
+                                )),
+                                live_rows: bp_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 pool::gather(
                     self.ctx(),
                     self.tensor(*boundary_pos),
@@ -1586,6 +1779,44 @@ impl Run<'_> {
                 ratio,
             } => {
                 let slabs = self.slabs(*pages);
+                #[cfg(feature = "device")]
+                {
+                    let kv_t = self.tensor(*kv);
+                    if kv_t.rows > 0
+                        && slabs.state_score.width == slabs.state_kv.width
+                        && self.try_attn_primitive(
+                            "attn.pool_state_write",
+                            vec![
+                                Some(*kv),
+                                Some(*score),
+                                Some(*pages),
+                                Some(*write_page),
+                                Some(*write_offset),
+                            ],
+                            vec![],
+                            vec![
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::U32(*ratio),
+                                poem_ir::BoundAttr::U32(kv_t.rows),
+                                poem_ir::BoundAttr::U32(slabs.state_kv.width),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*pages),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                kv_slab: Some((
+                                    slabs.state_kv.ptr,
+                                    slabs.state_score.ptr,
+                                    slabs.ape.ptr,
+                                    slabs.stride,
+                                )),
+                                live_rows: kv_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 pool::state_write(
                     self.ctx(),
                     self.tensor(*kv),
@@ -1609,6 +1840,31 @@ impl Run<'_> {
                 write_offset,
             } => {
                 let pool = self.pool(*into);
+                #[cfg(feature = "device")]
+                {
+                    let ent_t = self.tensor(*entries);
+                    if ent_t.rows > 0
+                        && self.try_attn_primitive(
+                            "attn.pool_kv_append",
+                            vec![
+                                Some(*entries),
+                                Some(*boundary_pos),
+                                Some(*boundary_req),
+                                Some(*into),
+                            ],
+                            vec![],
+                            vec![poem_ir::BoundAttr::U32(ent_t.rows)],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*into),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: ent_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 if attn::compressed::decode::ds_rows(&pool) {
                     attn::compressed::kv_fp8::store_entries(
                         self.ctx(),
@@ -1627,31 +1883,6 @@ impl Run<'_> {
                         &pool,
                     )
                 } else {
-                    #[cfg(not(feature = "rocm"))]
-                    {
-                        let ent_t = self.tensor(*entries);
-                        if ent_t.rows > 0
-                            && self.try_attn_primitive(
-                                "attn.pool_kv_append",
-                                vec![
-                                    Some(*entries),
-                                    Some(*boundary_pos),
-                                    Some(*boundary_req),
-                                    Some(*into),
-                                ],
-                                vec![],
-                                vec![poem_ir::BoundAttr::U32(ent_t.rows)],
-                                crate::plugins::PrimitiveMeta {
-                                    kv_cache: Some(*into),
-                                    kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
-                                    live_rows: ent_t.rows,
-                                    ..Default::default()
-                                },
-                            )?
-                        {
-                            return Ok(());
-                        }
-                    }
                     pool::kv_append(
                         self.ctx(),
                         self.tensor(*entries),
@@ -1677,7 +1908,7 @@ impl Run<'_> {
                 selection: None,
                 top_k: None,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let o_t = self.tensor(*o);
                     if o_t.rows > 0
@@ -1738,7 +1969,7 @@ impl Run<'_> {
                 o,
                 lse,
             } => {
-                #[cfg(not(feature = "rocm"))]
+                #[cfg(feature = "device")]
                 {
                     let o_t = self.tensor(*o);
                     if o_t.rows > 0

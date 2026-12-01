@@ -1382,6 +1382,263 @@ mod tests {
                         call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 4 * 128));
                         call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 4 * 128));
                     }
+                    "attn.pool_state_write" => {
+                        set_slot(&mut call, "kv", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "score", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "write_page", Dtype::U32, 16, 1);
+                        set_slot(&mut call, "write_offset", Dtype::U32, 16, 1);
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(512));
+                        call.attrs.insert("ratio".into(), BoundAttr::U32(4));
+                        call.attrs.insert("rows".into(), BoundAttr::U32(16));
+                        call.attrs.insert("state_pitch".into(), BoundAttr::U32(512));
+                        call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
+                    }
+                    "attn.pool_gather" => {
+                        set_slot(&mut call, "boundary_pos", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "boundary_req", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "ape", Dtype::F32, 4, 512);
+                        set_slot(&mut call, "entries", Dtype::Bf16, 16, 512);
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(512));
+                        call.attrs.insert("ratio".into(), BoundAttr::U32(4));
+                        call.attrs.insert("rows".into(), BoundAttr::U32(16));
+                        call.attrs.insert("state_pitch".into(), BoundAttr::U32(512));
+                        call.attrs.insert("ape_width".into(), BoundAttr::U32(512));
+                        call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
+                    }
+                    "attn.index_topk" => {
+                        call.dtypes.remove("weights");
+                        call.rows.remove("weights");
+                        call.cols.remove("weights");
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 16 * 128);
+                        set_slot(&mut call, "selection", Dtype::I32, 16, 64);
+                        call.attrs.insert("score_kind".into(), BoundAttr::Str("pooled".into()));
+                        call.attrs.insert("heads".into(), BoundAttr::U32(16));
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("top_k".into(), BoundAttr::U32(64));
+                        call.attrs.insert("ratio".into(), BoundAttr::U32(4));
+                        call.attrs.insert("rows".into(), BoundAttr::U32(16));
+                        call.attrs.insert("num_requests".into(), BoundAttr::U32(2));
+                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
+                        call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+                        call.attrs.insert("kv_max_pages_per_request".into(), BoundAttr::U32(64));
+                    }
+                    "fused.index_rope" => {
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 16 * 128);
+                        set_slot(&mut call, "positions", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "q_out", Dtype::Bf16, 16, 16 * 128);
+                        call.attrs.insert("heads".into(), BoundAttr::U32(16));
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("rope_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+                    }
+                    "fused.index_layernorm_rope" => {
+                        set_slot(&mut call, "k", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "positions", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "weight", Dtype::Bf16, 1, 128);
+                        set_slot(&mut call, "bias", Dtype::Bf16, 1, 128);
+                        set_slot(&mut call, "k_out", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("rope_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+                    }
+                    "attn.mla_paged" => {
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 64 * 512);
+                        set_slot(&mut call, "q_pe", Dtype::Bf16, 16, 64 * 64);
+                        set_slot(&mut call, "selection", Dtype::I32, 16, 128);
+                        set_slot(&mut call, "o", Dtype::Bf16, 16, 64 * 512);
+                        set_slot(&mut call, "lse", Dtype::F32, 16, 64);
+                        call.attrs.insert("heads".into(), BoundAttr::U32(64));
+                        call.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+                        call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+                        call.attrs.insert("causal".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("window".into(), BoundAttr::U32(0));
+                        call.attrs.insert("o_rows".into(), BoundAttr::U32(16));
+                        call.attrs.insert("num_requests".into(), BoundAttr::U32(2));
+                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+                        call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+                        call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
+                    }
+                    "fused.qkv_fused_qknorm_rope_vnorm_write" => {
+                        set_slot(&mut call, "packed", Dtype::Bf16, 16, (8 + 2 * 2) * 128);
+                        set_slot(&mut call, "positions", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "write_page", Dtype::U32, 16, 1);
+                        set_slot(&mut call, "write_offset", Dtype::U32, 16, 1);
+                        set_slot(&mut call, "q_norm", Dtype::Bf16, 1, 128);
+                        set_slot(&mut call, "k_norm", Dtype::Bf16, 1, 128);
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 8 * 128);
+                        call.attrs.insert("form".into(), BoundAttr::Str("weighted_v".into()));
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("q_width".into(), BoundAttr::U32(8 * 128));
+                        call.attrs.insert("kv_width".into(), BoundAttr::U32(2 * 128));
+                        call.attrs.insert("rope_kind".into(), BoundAttr::Str("full".into()));
+                        call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+                        call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("kv_cells".into(), BoundAttr::U32(256));
+                        call.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 2 * 128));
+                        call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 2 * 128));
+                    }
+                    "attn.window_sink" => {
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 64 * 512);
+                        set_slot(&mut call, "positions", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "request_of_token", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "sink", Dtype::F32, 1, 64);
+                        set_slot(&mut call, "o", Dtype::Bf16, 16, 64 * 512);
+                        call.attrs.insert("window".into(), BoundAttr::U32(512));
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(512));
+                        call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.04419417));
+                        call.attrs.insert("o_rows".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(512));
+                        call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+                    }
+                    "fused.hc_gates" => {
+                        set_slot(&mut call, "mixes", Dtype::F32, 16, 24);
+                        set_slot(&mut call, "streams", Dtype::Bf16, 16, 4 * 256);
+                        set_slot(&mut call, "scale", Dtype::F32, 1, 3);
+                        set_slot(&mut call, "base", Dtype::F32, 1, 24);
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "post", Dtype::F32, 16, 4);
+                        set_slot(&mut call, "comb", Dtype::F32, 16, 16);
+                        call.attrs.insert("independent".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("streams".into(), BoundAttr::U32(4));
+                        call.attrs.insert("gate_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("alpha".into(), BoundAttr::F32(2.0));
+                        call.attrs.insert("sinkhorn".into(), BoundAttr::U32(20));
+                    }
+                    "fused.hc_gates_norm" => {
+                        set_slot(&mut call, "mixes", Dtype::F32, 16, 24);
+                        set_slot(&mut call, "streams", Dtype::Bf16, 16, 4 * 256);
+                        set_slot(&mut call, "scale", Dtype::F32, 1, 3);
+                        set_slot(&mut call, "base", Dtype::F32, 1, 24);
+                        set_slot(&mut call, "weight", Dtype::Bf16, 1, 256);
+                        set_slot(&mut call, "post", Dtype::F32, 16, 4);
+                        set_slot(&mut call, "comb", Dtype::F32, 16, 16);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 256);
+                        call.attrs.insert("streams".into(), BoundAttr::U32(4));
+                        call.attrs.insert("gate_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("alpha".into(), BoundAttr::F32(2.0));
+                        call.attrs.insert("sinkhorn".into(), BoundAttr::U32(20));
+                        call.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
+                    }
+                    "fused.hc_fold" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "streams", Dtype::Bf16, 16, 4 * 256);
+                        set_slot(&mut call, "post_mix", Dtype::F32, 16, 4);
+                        set_slot(&mut call, "comb_mix", Dtype::F32, 16, 16);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 4 * 256);
+                    }
+                    "fused.hc_collapse" => {
+                        set_slot(&mut call, "mixes", Dtype::F32, 16, 4);
+                        set_slot(&mut call, "streams", Dtype::Bf16, 16, 4 * 256);
+                        set_slot(&mut call, "scale", Dtype::F32, 1, 1);
+                        set_slot(&mut call, "base", Dtype::F32, 1, 4);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 256);
+                        call.attrs.insert("streams".into(), BoundAttr::U32(4));
+                        call.attrs.insert("hc_eps".into(), BoundAttr::F32(1e-6));
+                    }
+                    "fused.hc_prenorm_project" => {
+                        set_slot(&mut call, "streams", Dtype::Bf16, 16, 4 * 256);
+                        set_slot(&mut call, "weight", Dtype::F32, 24, 4 * 256);
+                        set_slot(&mut call, "mixes", Dtype::F32, 16, 24);
+                        call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("streams".into(), BoundAttr::U32(4));
+                    }
+                    "fused.hc_pre" => {
+                        set_slot(&mut call, "streams", Dtype::Bf16, 16, 4 * 256);
+                        set_slot(&mut call, "plane", Dtype::F32, 24, 4 * 256);
+                        set_slot(&mut call, "scale", Dtype::F32, 1, 3);
+                        set_slot(&mut call, "base", Dtype::F32, 1, 24);
+                        set_slot(&mut call, "weight", Dtype::Bf16, 1, 256);
+                        set_slot(&mut call, "post", Dtype::F32, 16, 4);
+                        set_slot(&mut call, "comb", Dtype::F32, 16, 16);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 256);
+                        call.attrs.insert("mix_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("streams".into(), BoundAttr::U32(4));
+                        call.attrs.insert("gate_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("alpha".into(), BoundAttr::F32(2.0));
+                        call.attrs.insert("sinkhorn".into(), BoundAttr::U32(20));
+                        call.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
+                    }
+                    "fused.norm_gate" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "scale", Dtype::Bf16, 1, 512);
+                        set_slot(&mut call, "res", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "gate", Dtype::F32, 1, 512);
+                        set_slot(&mut call, "next_weight", Dtype::Bf16, 1, 512);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "z", Dtype::Bf16, 16, 512);
+                        call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("temperature".into(), BoundAttr::F32(1.0));
+                        call.attrs.insert("next_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("next_plus_one".into(), BoundAttr::Bool(false));
+                    }
+                    "fused.norm_rope" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 4 * 128);
+                        set_slot(&mut call, "positions", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "weight", Dtype::Bf16, 1, 128);
+                        set_slot(&mut call, "q_out", Dtype::Bf16, 16, 4 * 128);
+                        call.attrs.insert("rotated".into(), BoundAttr::Str("last".into()));
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+                        call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("interleaved".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("inverse".into(), BoundAttr::Bool(false));
+                        call.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
+                    }
+                    "fused.norm_rope_last_append" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "weight", Dtype::Bf16, 1, 512);
+                        set_slot(&mut call, "positions", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "write_page", Dtype::U32, 16, 1);
+                        set_slot(&mut call, "write_offset", Dtype::U32, 16, 1);
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(512));
+                        call.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+                        call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("interleaved".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("inverse".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(584));
+                        call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
+                        call.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
+                    }
+                    "fused.norm_rope_pair" => {
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 64 * 512);
+                        set_slot(&mut call, "kv", Dtype::Bf16, 16, 512);
+                        set_slot(&mut call, "weight", Dtype::Bf16, 1, 512);
+                        set_slot(&mut call, "positions", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "write_page", Dtype::U32, 16, 1);
+                        set_slot(&mut call, "write_offset", Dtype::U32, 16, 1);
+                        set_slot(&mut call, "q_out", Dtype::Bf16, 16, 64 * 512);
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(512));
+                        call.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+                        call.attrs.insert("q_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("kv_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("interleaved".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("inverse".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(584));
+                        call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
+                        call.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
+                    }
                     "linear.matmul" => {
                         set_slot(&mut call, "act", Dtype::Bf16, 16, 256);
                         set_slot(&mut call, "w", Dtype::Bf16, 128, 256);
@@ -4458,5 +4715,773 @@ kernel(
             ],
         );
         assert!(matches!(&p_wg.passes[1], PassOp::Launch(lp) if lp.arch_accelerated));
+    }
+
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    #[test]
+    fn cuda_step4_attn_and_elemwise_covers_match_cuda_abi() {
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        use poem_ir::{BoundAttr, Dtype, KernelImpl, PassOp};
+
+        let specs = builtin_specs("cuda");
+        let dev = DevSnapshot {
+            target: "cuda".into(),
+            sm_major: 8,
+            sm_minor: 9,
+            sm_count: 142,
+            max_smem: 49152,
+            max_smem_optin: 101376,
+            ipc_p2p: true,
+            max_storage_buffers: 16,
+            ..DevSnapshot::default()
+        };
+        let dev_sm90 = DevSnapshot {
+            sm_major: 9,
+            sm_minor: 0,
+            sm_count: 132,
+            max_smem_optin: 232448,
+            ..dev.clone()
+        };
+        let get_cfg = |sym: &str| {
+            let s = specs.iter().find(|s| s.symbol == sym).expect(sym);
+            let KernelImpl::PoemConfigure(cfg) = &s.impl_ else {
+                panic!("{sym} must be PoemConfigure");
+            };
+            cfg
+        };
+        let set_slot = |c: &mut CallSnapshot, name: &str, dt: Dtype, rows: u32, cols: u32| {
+            c.dtypes.insert(name.into(), dt);
+            c.rows.insert(name.into(), rows);
+            c.cols.insert(name.into(), cols);
+            c.strides.insert(name.into(), cols);
+        };
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+        let assert_plan_abi = |sym: &str,
+                               call: &CallSnapshot,
+                               d: &DevSnapshot,
+                               expected_entries: &[Option<&str>]| {
+            let plan = eval_configure_variants(get_cfg(sym), call, d)
+                .unwrap_or_else(|e| panic!("{sym} configure error: {e}"))
+                .unwrap_or_else(|| panic!("{sym} declined unexpectedly"));
+            assert_eq!(
+                plan.passes.len(),
+                expected_entries.len(),
+                "{sym} pass count mismatch"
+            );
+            for (i, (pass, exp)) in plan.passes.iter().zip(expected_entries).enumerate() {
+                let PassOp::Launch(lp) = pass else {
+                    panic!("{sym} pass {i} must be Launch");
+                };
+                if let Some(exp_entry) = exp {
+                    assert_eq!(lp.entry, *exp_entry, "{sym} pass {i} entry mismatch");
+                }
+                let src_path = repo_root.join("kernels").join(&lp.source);
+                let src = std::fs::read_to_string(&src_path)
+                    .unwrap_or_else(|e| panic!("cannot read {}: {e}", src_path.display()));
+                let bare = lp
+                    .entry
+                    .split('<')
+                    .next()
+                    .unwrap()
+                    .rsplit("::")
+                    .next()
+                    .unwrap();
+                let needle = format!(" {bare}(");
+                let start = src
+                    .find(&needle)
+                    .unwrap_or_else(|| panic!("{bare} not found in {}", src_path.display()));
+                let after = &src[start + needle.len()..];
+                let end = after.find(')').expect("closing paren for kernel params");
+                let param_list = &after[..end];
+                let expected_params = if param_list.trim().is_empty() {
+                    0
+                } else {
+                    param_list.split(',').count()
+                };
+                assert_eq!(
+                    lp.args.len(),
+                    expected_params,
+                    "{sym} pass {i} ({}) arg count {} != CUDA param count {}",
+                    lp.entry,
+                    lp.args.len(),
+                    expected_params
+                );
+            }
+            plan
+        };
+
+        // 1. attn.kv_append DS FP8/MX8/NV4 formats
+        for (fmt, bytes) in [(1u32, 584u32), (2, 528), (3, 288)] {
+            let mut c = CallSnapshot {
+                symbol: "attn.kv_append".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "k", Dtype::Bf16, 16, 512);
+            set_slot(&mut c, "write_page", Dtype::U32, 16, 1);
+            set_slot(&mut c, "write_offset", Dtype::U32, 16, 1);
+            c.attrs.insert("k_rows".into(), BoundAttr::U32(16));
+            c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
+            c.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+            c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+            c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(bytes));
+            c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+            c.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * bytes));
+            let expected = format!("::pie::attn::compressed::rows_append<{fmt}>");
+            assert_plan_abi("attn.kv_append", &c, &dev, &[Some(expected.as_str())]);
+        }
+
+        // 2. attn.pool_kv_append DS rows + FP4 index keys
+        let mut pkv_ds = CallSnapshot {
+            symbol: "attn.pool_kv_append".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut pkv_ds, "entries", Dtype::Bf16, 16, 512);
+        set_slot(&mut pkv_ds, "boundary_pos", Dtype::I32, 16, 1);
+        set_slot(&mut pkv_ds, "boundary_req", Dtype::I32, 16, 1);
+        pkv_ds.attrs.insert("rows".into(), BoundAttr::U32(16));
+        pkv_ds.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+        pkv_ds.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        pkv_ds.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(146)); // 584 / 4
+        pkv_ds.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        pkv_ds.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 146));
+        assert_plan_abi(
+            "attn.pool_kv_append",
+            &pkv_ds,
+            &dev,
+            &[Some("::pie::attn::compressed::rows_store_entries<1>")],
+        );
+
+        let mut pkv_fp4 = pkv_ds.clone();
+        set_slot(&mut pkv_fp4, "entries", Dtype::Bf16, 16, 128);
+        pkv_fp4.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(17)); // 68 / 4
+        pkv_fp4.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 17));
+        assert_plan_abi(
+            "attn.pool_kv_append",
+            &pkv_fp4,
+            &dev,
+            &[Some("::pie::attn::index::index_store_fp4")],
+        );
+
+        // 3. attn.pool_state_write & attn.pool_gather (paged + vec)
+        let mut psw = CallSnapshot {
+            symbol: "attn.pool_state_write".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut psw, "kv", Dtype::Bf16, 16, 512);
+        set_slot(&mut psw, "score", Dtype::Bf16, 16, 512);
+        set_slot(&mut psw, "write_page", Dtype::U32, 16, 1);
+        set_slot(&mut psw, "write_offset", Dtype::U32, 16, 1);
+        psw.attrs.insert("head_dim".into(), BoundAttr::U32(512));
+        psw.attrs.insert("ratio".into(), BoundAttr::U32(4));
+        psw.attrs.insert("rows".into(), BoundAttr::U32(16));
+        psw.attrs.insert("state_pitch".into(), BoundAttr::U32(512));
+        psw.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        psw.attrs.insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
+        assert_plan_abi(
+            "attn.pool_state_write",
+            &psw,
+            &dev,
+            &[Some("::pie::attn::compressed::pool_state_write<::pie::bf16>")],
+        );
+
+        let mut pg = CallSnapshot {
+            symbol: "attn.pool_gather".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut pg, "boundary_pos", Dtype::I32, 16, 1);
+        set_slot(&mut pg, "boundary_req", Dtype::I32, 16, 1);
+        set_slot(&mut pg, "entries", Dtype::Bf16, 16, 512);
+        pg.attrs.insert("head_dim".into(), BoundAttr::U32(512));
+        pg.attrs.insert("ratio".into(), BoundAttr::U32(4));
+        pg.attrs.insert("rows".into(), BoundAttr::U32(16));
+        pg.attrs.insert("state_pitch".into(), BoundAttr::U32(512));
+        pg.attrs.insert("ape_width".into(), BoundAttr::U32(0));
+        pg.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        pg.attrs.insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
+        assert_plan_abi(
+            "attn.pool_gather",
+            &pg,
+            &dev,
+            &[Some("::pie::attn::compressed::pool_gather_paged<::pie::bf16>")],
+        );
+        let mut pg_vec = pg.clone();
+        pg_vec.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "attn.pool_gather",
+            &pg_vec,
+            &dev,
+            &[Some("::pie::attn::compressed::pool_gather_vec<::pie::bf16>")],
+        );
+
+        // 4. attn.index_topk (block_max, pooled scalar, pooled MMA)
+        let mut it_bm = CallSnapshot {
+            symbol: "attn.index_topk".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut it_bm, "q", Dtype::Bf16, 16, 4 * 128);
+        set_slot(&mut it_bm, "selection", Dtype::I32, 16, 4 * 32);
+        it_bm.attrs.insert("score_kind".into(), BoundAttr::Str("block_max".into()));
+        it_bm.attrs.insert("heads".into(), BoundAttr::U32(4));
+        it_bm.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        it_bm.attrs.insert("top_k".into(), BoundAttr::U32(32));
+        it_bm.attrs.insert("ratio".into(), BoundAttr::U32(16));
+        it_bm.attrs.insert("rows".into(), BoundAttr::U32(16));
+        it_bm.attrs.insert("num_requests".into(), BoundAttr::U32(2));
+        it_bm.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        it_bm.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        it_bm.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
+        it_bm.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        it_bm.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+        it_bm.attrs.insert("kv_max_pages_per_request".into(), BoundAttr::U32(64));
+        assert_plan_abi(
+            "attn.index_topk",
+            &it_bm,
+            &dev,
+            &[Some("::pie::attn::index::index_topk_block_max<::pie::bf16>")],
+        );
+
+        let mut it_pool = it_bm.clone();
+        set_slot(&mut it_pool, "q", Dtype::Bf16, 16, 64 * 128);
+        set_slot(&mut it_pool, "weights", Dtype::Bf16, 16, 64);
+        set_slot(&mut it_pool, "selection", Dtype::I32, 16, 64);
+        it_pool.attrs.insert("score_kind".into(), BoundAttr::Str("pooled".into()));
+        it_pool.attrs.insert("heads".into(), BoundAttr::U32(64));
+        it_pool.attrs.insert("top_k".into(), BoundAttr::U32(64));
+        it_pool.attrs.insert("ratio".into(), BoundAttr::U32(4));
+        assert_plan_abi(
+            "attn.index_topk",
+            &it_pool,
+            &dev,
+            &[Some("::pie::attn::index::index_topk_paged<::pie::bf16, false>")],
+        );
+        let mut it_mma = it_pool.clone();
+        it_mma.tuning.insert("index_mma".into(), BoundAttr::Bool(true));
+        it_mma.tuning.insert("index_radix".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "attn.index_topk",
+            &it_mma,
+            &dev,
+            &[Some("::pie::attn::index::index_topk_paged_mma<::pie::bf16, 4, true, false>")],
+        );
+
+        // 5. fused.index_rope & fused.index_layernorm_rope (default + rows_vec)
+        let mut ir = CallSnapshot {
+            symbol: "fused.index_rope".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut ir, "q", Dtype::Bf16, 16, 64 * 128);
+        set_slot(&mut ir, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut ir, "q_out", Dtype::Bf16, 16, 64 * 128);
+        ir.attrs.insert("0".into(), BoundAttr::U32(64));
+        ir.attrs.insert("1".into(), BoundAttr::U32(128));
+        ir.attrs.insert("2".into(), BoundAttr::U32(64));
+        ir.attrs.insert("3".into(), BoundAttr::F32(10000.0));
+        assert_plan_abi(
+            "fused.index_rope",
+            &ir,
+            &dev,
+            &[Some("::pie::attn::index::index_q_rope<::pie::bf16>")],
+        );
+        ir.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.index_rope",
+            &ir,
+            &dev,
+            &[Some("::pie::attn::index::index_q_rope_pairs<::pie::bf16>")],
+        );
+
+        let mut ikr = CallSnapshot {
+            symbol: "fused.index_layernorm_rope".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut ikr, "k", Dtype::Bf16, 16, 128);
+        set_slot(&mut ikr, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut ikr, "weight", Dtype::Bf16, 1, 128);
+        set_slot(&mut ikr, "bias", Dtype::Bf16, 1, 128);
+        set_slot(&mut ikr, "k_out", Dtype::Bf16, 16, 128);
+        ikr.attrs.insert("0".into(), BoundAttr::F32(1e-6));
+        ikr.attrs.insert("1".into(), BoundAttr::U32(64));
+        ikr.attrs.insert("2".into(), BoundAttr::F32(10000.0));
+        assert_plan_abi(
+            "fused.index_layernorm_rope",
+            &ikr,
+            &dev,
+            &[Some("::pie::attn::index::index_knorm_rope<::pie::bf16>")],
+        );
+        ikr.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.index_layernorm_rope",
+            &ikr,
+            &dev,
+            &[Some("::pie::attn::index::index_knorm_rope_warp<::pie::bf16>")],
+        );
+
+        // 6. attn.mla_paged (SM80 MMA + fold, SM90 WGMMA + fold, naive windowed)
+        let mut mla = CallSnapshot {
+            symbol: "attn.mla_paged".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut mla, "q", Dtype::Bf16, 4, 64 * 512);
+        set_slot(&mut mla, "q_pe", Dtype::Bf16, 4, 64 * 64);
+        set_slot(&mut mla, "selection", Dtype::I32, 4, 256);
+        set_slot(&mut mla, "o", Dtype::Bf16, 4, 64 * 512);
+        set_slot(&mut mla, "lse", Dtype::F32, 4, 64);
+        mla.attrs.insert("heads".into(), BoundAttr::U32(64));
+        mla.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+        mla.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+        mla.attrs.insert("causal".into(), BoundAttr::Bool(false));
+        mla.attrs.insert("window".into(), BoundAttr::U32(0));
+        mla.attrs.insert("o_rows".into(), BoundAttr::U32(4));
+        mla.attrs.insert("num_requests".into(), BoundAttr::U32(4));
+        mla.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        mla.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        mla.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+        mla.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
+        let p_mla_mma = assert_plan_abi(
+            "attn.mla_paged",
+            &mla,
+            &dev,
+            &[
+                Some("::pie::attn::mla::mla_naive::mma_detail::mla_mma_paged_kernel<64>"),
+                Some("::pie::attn::mla::mla_naive::mma_detail::mla_mma_fold"),
+            ],
+        );
+        assert!(p_mla_mma.scratch_bytes > 0);
+
+        let mut mla_wg = mla.clone();
+        mla_wg.tuning.insert("mla_wgmma".into(), BoundAttr::Bool(true));
+        let p_mla_wg = assert_plan_abi(
+            "attn.mla_paged",
+            &mla_wg,
+            &dev_sm90,
+            &[
+                Some("::pie::attn::mla::wg::mla_wgmma_paged_kernel"),
+                Some("::pie::attn::mla::mla_naive::mma_detail::mla_mma_fold"),
+            ],
+        );
+        assert!(matches!(&p_mla_wg.passes[0], PassOp::Launch(lp) if lp.arch_accelerated));
+
+        let mut mla_naive = mla.clone();
+        mla_naive.dtypes.remove("selection");
+        mla_naive.rows.remove("selection");
+        mla_naive.cols.remove("selection");
+        mla_naive.attrs.insert("window".into(), BoundAttr::U32(512));
+        assert_plan_abi(
+            "attn.mla_paged",
+            &mla_naive,
+            &dev,
+            &[Some("::pie::attn::mla::mla_naive::mla_naive_paged_kernel<16>")],
+        );
+
+        // 7. fused.qkv_fused_qknorm_rope_vnorm_write (warp + rows + fallback)
+        let mut qkv = CallSnapshot {
+            symbol: "fused.qkv_fused_qknorm_rope_vnorm_write".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut qkv, "packed", Dtype::Bf16, 16, (8 + 2 * 2) * 128);
+        set_slot(&mut qkv, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut qkv, "write_page", Dtype::U32, 16, 1);
+        set_slot(&mut qkv, "write_offset", Dtype::U32, 16, 1);
+        set_slot(&mut qkv, "q_norm", Dtype::Bf16, 1, 128);
+        set_slot(&mut qkv, "k_norm", Dtype::Bf16, 1, 128);
+        set_slot(&mut qkv, "q", Dtype::Bf16, 16, 8 * 128);
+        qkv.attrs.insert("form".into(), BoundAttr::Str("weighted_v".into()));
+        qkv.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        qkv.attrs.insert("q_width".into(), BoundAttr::U32(8 * 128));
+        qkv.attrs.insert("kv_width".into(), BoundAttr::U32(2 * 128));
+        qkv.attrs.insert("rope_kind".into(), BoundAttr::Str("full".into()));
+        qkv.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+        qkv.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+        qkv.attrs.insert("kv_cells".into(), BoundAttr::U32(256));
+        qkv.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
+        qkv.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        qkv.attrs.insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
+        qkv.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        qkv.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 2 * 128));
+        qkv.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 2 * 128));
+        assert_plan_abi(
+            "fused.qkv_fused_qknorm_rope_vnorm_write",
+            &qkv,
+            &dev,
+            &[Some(
+                "::pie::attn::qkv_decode_qk_norm_rope_vnorm_write_kv_warp<::pie::i32(128), false>",
+            )],
+        );
+        let mut qkv_rows = qkv.clone();
+        qkv_rows.bucket_rows = 128;
+        assert_plan_abi(
+            "fused.qkv_fused_qknorm_rope_vnorm_write",
+            &qkv_rows,
+            &dev,
+            &[Some(
+                "::pie::attn::qkv_qk_norm_rope_vnorm_write_kv_rows<::pie::i32(128), ::pie::i32(8)>",
+            )],
+        );
+        let mut qkv_fb = qkv.clone();
+        set_slot(&mut qkv_fb, "packed", Dtype::Bf16, 16, (8 + 2 * 2) * 512);
+        set_slot(&mut qkv_fb, "q", Dtype::Bf16, 16, 8 * 512);
+        qkv_fb.attrs.insert("head_dim".into(), BoundAttr::U32(512));
+        qkv_fb.attrs.insert("q_width".into(), BoundAttr::U32(8 * 512));
+        qkv_fb.attrs.insert("kv_width".into(), BoundAttr::U32(2 * 512));
+        assert_plan_abi(
+            "fused.qkv_fused_qknorm_rope_vnorm_write",
+            &qkv_fb,
+            &dev,
+            &[Some("::pie::attn::qkv_decode_qk_norm_rope_vnorm_write_kv<128, false>")],
+        );
+
+        // 8. attn.window_sink (BF16 + DS FP8 on SM90)
+        let mut ws = CallSnapshot {
+            symbol: "attn.window_sink".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut ws, "q", Dtype::Bf16, 4, 64 * 512);
+        set_slot(&mut ws, "positions", Dtype::I32, 4, 1);
+        set_slot(&mut ws, "request_of_token", Dtype::I32, 4, 1);
+        set_slot(&mut ws, "sink", Dtype::F32, 1, 64);
+        set_slot(&mut ws, "o", Dtype::Bf16, 4, 64 * 512);
+        ws.attrs.insert("window".into(), BoundAttr::U32(512));
+        ws.attrs.insert("head_dim".into(), BoundAttr::U32(512));
+        ws.attrs.insert("sm_scale".into(), BoundAttr::F32(0.04419417));
+        ws.attrs.insert("o_rows".into(), BoundAttr::U32(4));
+        ws.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        ws.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        ws.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(512));
+        ws.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        ws.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+        assert_plan_abi(
+            "attn.window_sink",
+            &ws,
+            &dev,
+            &[Some("::pie::attn::compressed::decode_flat<512, float, 1, 0, 0>")],
+        );
+        let mut ws_fp8 = ws.clone();
+        ws_fp8.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+        ws_fp8.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(584));
+        ws_fp8.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
+        assert_plan_abi(
+            "attn.window_sink",
+            &ws_fp8,
+            &dev_sm90,
+            &[Some("::pie::attn::compressed::decode_flat<512, float, 8, 1, 1>")],
+        );
+
+        // 9. fused.hc_gates (warp, split, independent), hc_gates_norm, hc_fold (scalar, vec8, rows4), hc_collapse
+        let mut hg = CallSnapshot {
+            symbol: "fused.hc_gates".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut hg, "mixes", Dtype::F32, 16, 24);
+        set_slot(&mut hg, "streams", Dtype::Bf16, 16, 4 * 512);
+        set_slot(&mut hg, "scale", Dtype::F32, 1, 3);
+        set_slot(&mut hg, "base", Dtype::F32, 1, 24);
+        set_slot(&mut hg, "x", Dtype::Bf16, 16, 512);
+        set_slot(&mut hg, "post", Dtype::F32, 16, 4);
+        set_slot(&mut hg, "comb", Dtype::F32, 16, 16);
+        hg.attrs.insert("0".into(), BoundAttr::Bool(false));
+        hg.attrs.insert("1".into(), BoundAttr::U32(4));
+        hg.attrs.insert("2".into(), BoundAttr::F32(1e-6));
+        hg.attrs.insert("3".into(), BoundAttr::F32(2.0));
+        hg.attrs.insert("4".into(), BoundAttr::U32(20));
+        assert_plan_abi(
+            "fused.hc_gates",
+            &hg,
+            &dev,
+            &[Some("::pie::elemwise::hc_gates_warp<::pie::bf16, 256>")],
+        );
+        let mut hg_split = hg.clone();
+        hg_split.tuning.insert("hc_tile".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.hc_gates",
+            &hg_split,
+            &dev,
+            &[Some("::pie::elemwise::hc_gates_split<::pie::bf16, 256>")],
+        );
+        let mut hg_ind = hg.clone();
+        set_slot(&mut hg_ind, "mixes", Dtype::F32, 16, 8);
+        hg_ind.attrs.insert("0".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.hc_gates",
+            &hg_ind,
+            &dev,
+            &[Some("::pie::elemwise::hc_gates<::pie::bf16, 256>")],
+        );
+
+        let mut hgn = CallSnapshot {
+            symbol: "fused.hc_gates_norm".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut hgn, "mixes", Dtype::F32, 16, 24);
+        set_slot(&mut hgn, "streams", Dtype::Bf16, 16, 4 * 1024);
+        set_slot(&mut hgn, "scale", Dtype::F32, 1, 3);
+        set_slot(&mut hgn, "base", Dtype::F32, 1, 24);
+        set_slot(&mut hgn, "weight", Dtype::Bf16, 1, 1024);
+        set_slot(&mut hgn, "post", Dtype::F32, 16, 4);
+        set_slot(&mut hgn, "comb", Dtype::F32, 16, 16);
+        set_slot(&mut hgn, "y", Dtype::Bf16, 16, 1024);
+        hgn.attrs.insert("0".into(), BoundAttr::U32(4));
+        hgn.attrs.insert("1".into(), BoundAttr::F32(1e-6));
+        hgn.attrs.insert("2".into(), BoundAttr::F32(2.0));
+        hgn.attrs.insert("3".into(), BoundAttr::U32(20));
+        hgn.attrs.insert("4".into(), BoundAttr::F32(1e-5));
+        assert_plan_abi(
+            "fused.hc_gates_norm",
+            &hgn,
+            &dev,
+            &[Some("::pie::elemwise::hc_gates_norm<::pie::bf16, 4, false, 1024, false>")],
+        );
+
+        let mut hf = CallSnapshot {
+            symbol: "fused.hc_fold".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut hf, "x", Dtype::Bf16, 16, 512);
+        set_slot(&mut hf, "streams", Dtype::Bf16, 16, 4 * 512);
+        set_slot(&mut hf, "post_mix", Dtype::F32, 16, 4);
+        set_slot(&mut hf, "comb_mix", Dtype::F32, 16, 16);
+        set_slot(&mut hf, "y", Dtype::Bf16, 16, 4 * 512);
+        assert_plan_abi(
+            "fused.hc_fold",
+            &hf,
+            &dev,
+            &[Some("::pie::elemwise::hc_fold<::pie::bf16>")],
+        );
+        let mut hf_v8 = hf.clone();
+        hf_v8.tuning.insert("hc_tile".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.hc_fold",
+            &hf_v8,
+            &dev,
+            &[Some("::pie::elemwise::hc_fold_vec8<::pie::bf16>")],
+        );
+        let mut hf_r4 = hf.clone();
+        hf_r4.bucket_rows = 256;
+        hf_r4.tuning.insert("hc_mma".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.hc_fold",
+            &hf_r4,
+            &dev,
+            &[Some("::pie::elemwise::hc_fold_rows4<::pie::bf16>")],
+        );
+
+        let mut hcol = CallSnapshot {
+            symbol: "fused.hc_collapse".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut hcol, "mixes", Dtype::F32, 16, 4);
+        set_slot(&mut hcol, "streams", Dtype::Bf16, 16, 4 * 512);
+        set_slot(&mut hcol, "scale", Dtype::F32, 1, 1);
+        set_slot(&mut hcol, "base", Dtype::F32, 1, 4);
+        set_slot(&mut hcol, "y", Dtype::Bf16, 16, 512);
+        hcol.attrs.insert("0".into(), BoundAttr::U32(4));
+        hcol.attrs.insert("1".into(), BoundAttr::F32(1e-6));
+        assert_plan_abi(
+            "fused.hc_collapse",
+            &hcol,
+            &dev,
+            &[Some("::pie::elemwise::hc_head_postprocess<::pie::bf16, 256>")],
+        );
+
+        // 10. fused.hc_prenorm_project (tile+fold, MMA+fold) & fused.hc_pre
+        let mut hpp = CallSnapshot {
+            symbol: "fused.hc_prenorm_project".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut hpp, "streams", Dtype::Bf16, 8, 4 * 1024);
+        set_slot(&mut hpp, "weight", Dtype::F32, 24, 4 * 1024);
+        set_slot(&mut hpp, "mixes", Dtype::F32, 8, 24);
+        hpp.attrs.insert("0".into(), BoundAttr::F32(1e-6));
+        hpp.attrs.insert("1".into(), BoundAttr::U32(4));
+        assert_plan_abi(
+            "fused.hc_prenorm_project",
+            &hpp,
+            &dev,
+            &[
+                Some("::pie::elemwise::hc_prenorm_project_tile<32, 8, 64, 2>"),
+                Some("::pie::elemwise::hc_prenorm_project_fold"),
+            ],
+        );
+        let mut hpp_mma = hpp.clone();
+        hpp_mma.bucket_rows = 256;
+        hpp_mma.tuning.insert("hc_mma".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.hc_prenorm_project",
+            &hpp_mma,
+            &dev,
+            &[
+                Some("::pie::elemwise::hc_fn_split"),
+                Some("::pie::elemwise::hc_prenorm_project_mma_t<2, 8>"),
+                Some("::pie::elemwise::hc_prenorm_project_fold_rows"),
+            ],
+        );
+
+        let mut hpre = CallSnapshot {
+            symbol: "fused.hc_pre".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut hpre, "streams", Dtype::Bf16, 8, 4 * 1024);
+        set_slot(&mut hpre, "plane", Dtype::F32, 24, 4 * 1024);
+        set_slot(&mut hpre, "scale", Dtype::F32, 1, 3);
+        set_slot(&mut hpre, "base", Dtype::F32, 1, 24);
+        set_slot(&mut hpre, "weight", Dtype::Bf16, 1, 1024);
+        set_slot(&mut hpre, "post", Dtype::F32, 8, 4);
+        set_slot(&mut hpre, "comb", Dtype::F32, 8, 16);
+        set_slot(&mut hpre, "y", Dtype::Bf16, 8, 1024);
+        hpre.attrs.insert("0".into(), BoundAttr::F32(1e-6));
+        hpre.attrs.insert("1".into(), BoundAttr::U32(4));
+        hpre.attrs.insert("2".into(), BoundAttr::F32(1e-6));
+        hpre.attrs.insert("3".into(), BoundAttr::F32(2.0));
+        hpre.attrs.insert("4".into(), BoundAttr::U32(20));
+        hpre.attrs.insert("5".into(), BoundAttr::F32(1e-5));
+        assert_plan_abi(
+            "fused.hc_pre",
+            &hpre,
+            &dev,
+            &[
+                Some("::pie::elemwise::hc_prenorm_project_tile<32, 8, 64, 2>"),
+                Some("::pie::elemwise::hc_gates_norm<::pie::bf16, 4, true, 1024, false>"),
+            ],
+        );
+
+        // 11. fused.norm_gate (short + long walk)
+        let mut ng = CallSnapshot {
+            symbol: "fused.norm_gate".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut ng, "x", Dtype::Bf16, 16, 512);
+        set_slot(&mut ng, "scale", Dtype::Bf16, 1, 512);
+        set_slot(&mut ng, "res", Dtype::Bf16, 16, 512);
+        set_slot(&mut ng, "gate", Dtype::F32, 1, 512);
+        set_slot(&mut ng, "next_weight", Dtype::Bf16, 1, 512);
+        set_slot(&mut ng, "y", Dtype::Bf16, 16, 512);
+        set_slot(&mut ng, "z", Dtype::Bf16, 16, 512);
+        ng.attrs.insert("0".into(), BoundAttr::F32(1e-6));
+        ng.attrs.insert("1".into(), BoundAttr::F32(1.0));
+        ng.attrs.insert("2".into(), BoundAttr::F32(1e-6));
+        ng.attrs.insert("3".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.norm_gate",
+            &ng,
+            &dev,
+            &[Some("::pie::elemwise::norm_gate<::pie::bf16, 64, true>")],
+        );
+        let mut ng_long = ng.clone();
+        ng_long.bucket_rows = 8192;
+        assert_plan_abi(
+            "fused.norm_gate",
+            &ng_long,
+            &dev,
+            &[Some("::pie::elemwise::norm_gate_rows<::pie::bf16, 64, true, 16>")],
+        );
+
+        // 12. fused.norm_rope (with YaRN), fused.norm_rope_last_append, fused.norm_rope_pair
+        let mut nr = CallSnapshot {
+            symbol: "fused.norm_rope".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut nr, "x", Dtype::Bf16, 16, 4 * 128);
+        set_slot(&mut nr, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut nr, "weight", Dtype::Bf16, 1, 128);
+        set_slot(&mut nr, "q_out", Dtype::Bf16, 16, 4 * 128);
+        nr.attrs.insert("0".into(), BoundAttr::Str("last".into()));
+        nr.attrs.insert("1".into(), BoundAttr::U32(128));
+        nr.attrs.insert("2".into(), BoundAttr::U32(64));
+        nr.attrs.insert("4".into(), BoundAttr::F32(10000.0));
+        nr.attrs.insert("5".into(), BoundAttr::F32(1e-6));
+        nr.attrs.insert("6".into(), BoundAttr::Bool(true));
+        nr.attrs.insert("7".into(), BoundAttr::Bool(false));
+        nr.attrs.insert("8".into(), BoundAttr::F32(40.0));
+        nr.attrs.insert("9".into(), BoundAttr::F32(32.0));
+        nr.attrs.insert("10".into(), BoundAttr::F32(1.0));
+        nr.attrs.insert("11".into(), BoundAttr::U32(4096));
+        nr.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.norm_rope",
+            &nr,
+            &dev,
+            &[Some("::pie::elemwise::norm_rope_last<4, true, false>")],
+        );
+
+        let mut nrla = CallSnapshot {
+            symbol: "fused.norm_rope_last_append".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut nrla, "x", Dtype::Bf16, 16, 512);
+        set_slot(&mut nrla, "weight", Dtype::Bf16, 1, 512);
+        set_slot(&mut nrla, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut nrla, "write_page", Dtype::U32, 16, 1);
+        set_slot(&mut nrla, "write_offset", Dtype::U32, 16, 1);
+        nrla.attrs.insert("0".into(), BoundAttr::U32(512));
+        nrla.attrs.insert("1".into(), BoundAttr::U32(64));
+        nrla.attrs.insert("2".into(), BoundAttr::F32(10000.0));
+        nrla.attrs.insert("3".into(), BoundAttr::F32(1e-6));
+        nrla.attrs.insert("4".into(), BoundAttr::Bool(true));
+        nrla.attrs.insert("5".into(), BoundAttr::Bool(false));
+        nrla.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+        nrla.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        nrla.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(584));
+        nrla.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        nrla.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
+        nrla.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.norm_rope_last_append",
+            &nrla,
+            &dev,
+            &[Some("::pie::elemwise::norm_rope_last<16, true, true>")],
+        );
+
+        let mut nrp = CallSnapshot {
+            symbol: "fused.norm_rope_pair".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut nrp, "q", Dtype::Bf16, 16, 64 * 512);
+        set_slot(&mut nrp, "kv", Dtype::Bf16, 16, 512);
+        set_slot(&mut nrp, "weight", Dtype::Bf16, 1, 512);
+        set_slot(&mut nrp, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut nrp, "write_page", Dtype::U32, 16, 1);
+        set_slot(&mut nrp, "write_offset", Dtype::U32, 16, 1);
+        set_slot(&mut nrp, "q_out", Dtype::Bf16, 16, 64 * 512);
+        nrp.attrs.insert("0".into(), BoundAttr::U32(512));
+        nrp.attrs.insert("1".into(), BoundAttr::U32(64));
+        nrp.attrs.insert("2".into(), BoundAttr::F32(10000.0));
+        nrp.attrs.insert("3".into(), BoundAttr::F32(1e-6));
+        nrp.attrs.insert("4".into(), BoundAttr::F32(1e-6));
+        nrp.attrs.insert("5".into(), BoundAttr::Bool(true));
+        nrp.attrs.insert("6".into(), BoundAttr::Bool(false));
+        nrp.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+        nrp.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        nrp.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(584));
+        nrp.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        nrp.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
+        nrp.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
+        assert_plan_abi(
+            "fused.norm_rope_pair",
+            &nrp,
+            &dev,
+            &[Some("::pie::elemwise::norm_rope_pair<16, true>")],
+        );
     }
 }

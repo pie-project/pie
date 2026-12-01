@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/elemwise/modulate.cu`
+//! (owned on CUDA by `kernels/cuda/elemwise/elemwise.poem`).
+
 use super::norm::Next;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{

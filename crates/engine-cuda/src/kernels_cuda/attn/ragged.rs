@@ -1,3 +1,5 @@
+//! Host-only: FlashAttention-2 ragged prefill launcher and parameter packing.
+
 use crate::kernels_cuda::attn::fa2::abi::{
     PrefillRaggedBiasParams, PrefillRaggedParams, UintFastdiv, sm_scale_or_default,
 };

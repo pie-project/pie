@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and SM100 seam helper for `kernels/cuda/elemwise/hc.cu`
+//! (owned on CUDA by `kernels/cuda/elemwise/elemwise.poem`).
+
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 

@@ -144,7 +144,7 @@ __device__ __forceinline__ void stage_raw(std::uint8_t* plane, long long slot, i
 }
 
 template <int D, class SinkT, int R, int WF, int PF>
-__global__ __launch_bounds__(kThreads, 1) void decode(
+__device__ __forceinline__ void decode_impl(
     const bf16* __restrict__ q,
     const void* __restrict__ win_keys,
     const u32* __restrict__ win_indices,
@@ -551,6 +551,44 @@ __global__ __launch_bounds__(kThreads, 1) void decode(
         // No block leaves while another still reads its shared memory.
         sync_ranks();
     }
+}
+
+template <int D, class SinkT, int R, int WF, int PF>
+__global__ __launch_bounds__(kThreads, 1) void decode(
+    const bf16* __restrict__ q, const void* __restrict__ win_keys,
+    const u32* __restrict__ win_indices, const u32* __restrict__ win_indptr,
+    long long win_stride, int win_page_size, long long win_page_stride, int window,
+    const void* __restrict__ pool_keys, const u32* __restrict__ pool_indices,
+    const u32* __restrict__ pool_indptr, long long pool_stride, int pool_page_size,
+    long long pool_page_stride, int ratio, const i32* __restrict__ selection, int top_k,
+    const i32* __restrict__ positions, const i32* __restrict__ req_of_token,
+    const i32* __restrict__ floors, const SinkT* __restrict__ sinks, bf16* __restrict__ o,
+    float scale, Turn turn, int pool_compact, const u32* __restrict__ win)
+{
+    decode_impl<D, SinkT, R, WF, PF>(
+        q, win_keys, win_indices, win_indptr, win_stride, win_page_size, win_page_stride, window,
+        pool_keys, pool_indices, pool_indptr, pool_stride, pool_page_size, pool_page_stride, ratio,
+        selection, top_k, positions, req_of_token, floors, sinks, o, scale, turn, pool_compact, win);
+}
+
+template <int D, class SinkT, int R, int WF, int PF>
+__global__ __launch_bounds__(kThreads, 1) void decode_flat(
+    const bf16* __restrict__ q, const void* __restrict__ win_keys,
+    const u32* __restrict__ win_indices, const u32* __restrict__ win_indptr,
+    long long win_stride, int win_page_size, long long win_page_stride, int window,
+    const void* __restrict__ pool_keys, const u32* __restrict__ pool_indices,
+    const u32* __restrict__ pool_indptr, long long pool_stride, int pool_page_size,
+    long long pool_page_stride, int ratio, const i32* __restrict__ selection, int top_k,
+    const i32* __restrict__ positions, const i32* __restrict__ req_of_token,
+    const i32* __restrict__ floors, const SinkT* __restrict__ sinks, bf16* __restrict__ o,
+    float scale, int turn_dim, float turn_theta, float turn_factor, float turn_low, float turn_high,
+    int pool_compact, const u32* __restrict__ win)
+{
+    const Turn turn{turn_dim, turn_theta, turn_factor, turn_low, turn_high};
+    decode_impl<D, SinkT, R, WF, PF>(
+        q, win_keys, win_indices, win_indptr, win_stride, win_page_size, win_page_stride, window,
+        pool_keys, pool_indices, pool_indptr, pool_stride, pool_page_size, pool_page_stride, ratio,
+        selection, top_k, positions, req_of_token, floors, sinks, o, scale, turn, pool_compact, win);
 }
 
 }  // namespace pie::attn::compressed

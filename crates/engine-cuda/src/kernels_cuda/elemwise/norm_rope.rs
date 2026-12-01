@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/elemwise/norm_rope.cu`
+//! (owned on CUDA by `kernels/cuda/elemwise/elemwise.poem`).
+
 #![allow(clippy::too_many_arguments)]
 
 use super::rope::{Yarn, partial_last, ramp_bounds};

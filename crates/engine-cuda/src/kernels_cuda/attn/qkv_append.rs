@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/attn/qkv_append.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 

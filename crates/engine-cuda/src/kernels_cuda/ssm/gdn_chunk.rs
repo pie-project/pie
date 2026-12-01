@@ -1,3 +1,5 @@
+//! Host-only: chunked Gated Delta Net host launcher (`ssm/gdn_chunk.cu`).
+
 use super::*;
 use crate::kernels_cuda::jit::kernel;
 

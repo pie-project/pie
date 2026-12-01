@@ -1,3 +1,5 @@
+//! Host-only: SM100 tcgen05 compressed prefill launcher (`attn/compressed/prefill_sm100.cu`).
+//!
 //! DeepSeek-V4's attention at prefill widths on tcgen05, a block a row
 //! (`attn/compressed/sparse_sm100.cuh`): the window, the compressed pool (every visible
 //! entry or those an index selected), their merge and the sinks in one pass,

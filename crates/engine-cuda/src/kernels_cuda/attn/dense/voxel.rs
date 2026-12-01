@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/attn/dense/voxel.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
     Arg, Ctx, Fire, Launch, aligned16, count, dtype_dispatch, kernel, refuse, stated,

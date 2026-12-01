@@ -1,3 +1,5 @@
+//! Host-only: cluster top-k selection helper (`attn/index/select.cu`).
+//!
 //! A scored index's ranking with a row's keys spread over a cluster of CTAs
 //! (`attn/index/select.cu`): the radix select's picks in its order, for a
 //! decode's few long rows. Arch-generic: clusters where the chip has them

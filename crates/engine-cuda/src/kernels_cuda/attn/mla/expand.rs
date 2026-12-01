@@ -1,3 +1,5 @@
+//! Host-only: MLA expanded-head prefill launcher (`kernels/cuda/attn/mla/expand.cu`).
+//!
 //! MLA prefill over expanded heads (`attn/mla/expand.cu`): the latents
 //! widened through kv_b, then dense attention.
 

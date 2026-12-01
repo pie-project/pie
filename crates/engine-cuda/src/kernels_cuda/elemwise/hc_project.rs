@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/elemwise/hc_project.cu`
+//! (owned on CUDA by `kernels/cuda/elemwise/elemwise.poem`).
+
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 

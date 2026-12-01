@@ -1,3 +1,5 @@
+//! Host-only: quantized KV page dequantizer launcher (`attn/kv_dequant.cu`).
+//!
 //! A quantized pool's live pages widened to bf16 before attention
 //! (`attn/kv_dequant.cu`).
 
