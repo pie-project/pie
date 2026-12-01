@@ -752,7 +752,8 @@ fn literal(s: &str) -> Option<String> {
             continue;
         }
         match chars.next()? {
-            '\n' => {
+            // A CRLF checkout puts `\r\n` after a continuation's `\`.
+            '\n' | '\r' => {
                 while chars.peek().is_some_and(|c| c.is_whitespace()) {
                     chars.next();
                 }
