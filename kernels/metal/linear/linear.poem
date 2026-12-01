@@ -30,6 +30,14 @@ kernel(
     variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _metal_matmul_bias_bf16)],
 )
 
+# The widest threadgroup, at most 256, that divides `n`: a kernel of one
+# thread per element bounds no index, so its lanes are exactly `n`.
+def _lanes_tg(n):
+    for t in [256, 128, 64, 32, 16, 8, 4, 2]:
+        if n % t == 0:
+            return t
+    return 1
+
 def _metal_matmul_softcap_bf16(call, dev):
     if call.attr("quant") != None or call.dtype("w") != dtype.bf16:
         return None
@@ -41,11 +49,12 @@ def _metal_matmul_softcap_bf16(call, dev):
     cap = call.attr("cap", 30.0)
     return plan(passes = [
         blas_gemm("act", "w", "y_out", m, n, k),
+        # A thread a logit, unbounded: exactly `m * n` lanes.
         launch(
             source = "../attn/logit_softcap.metal",
             entry = "logit_softcap_bfloat16",
-            grid = [m, 1, 1],
-            block = [_tg(n), 1, 1],
+            grid = [m * n // _lanes_tg(m * n), 1, 1],
+            block = [_lanes_tg(m * n), 1, 1],
             args = [OUT("y_out"), OUT("y_out"), cap],
         ),
     ])
