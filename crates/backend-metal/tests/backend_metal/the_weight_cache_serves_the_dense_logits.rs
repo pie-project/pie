@@ -491,6 +491,16 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4() {
     quantized("dsv41-flash-mini-bf16-mxfp4-kv-bf16", WeightKind::Expert);
 }
 
+/// MXFP4 experts as released beside u4g64 projections (widened from the
+/// release's fp8), the Engram tables MXFP8 rows.
+#[test]
+#[ignore = "Metal has no broadcast elemwise Lt (f32 [r, k] < [r, 1]) since the IR vocab batches; as the bf16-mxfp4 mini"]
+fn a_mixtures_released_experts_and_mxfp8_tables_serve_the_whole_logits() {
+    let _device = crate::device_alone();
+    quantized("dsv41-flash-mini-u4g64-mxfp4-kv-bf16", WeightKind::Expert);
+    quantized("dsv41-flash-mini-u4g64-mxfp4-kv-bf16", WeightKind::Rows);
+}
+
 /// Affine 4-bit per-layer tables, their rows a block at a time.
 #[test]
 fn quantized_per_layer_tables_serve_the_whole_logits() {

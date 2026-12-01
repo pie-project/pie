@@ -151,6 +151,7 @@ impl Run<'_> {
                     poem_ir::UnaryOp::Gelu { tanh: false } => Some("gelu"),
                     poem_ir::UnaryOp::Tanh => Some("tanh"),
                     poem_ir::UnaryOp::Sqrt => Some("sqrt"),
+                    poem_ir::UnaryOp::Abs => Some("abs"),
                     _ => None,
                 };
                 if let Some(name) = op_name
@@ -178,6 +179,7 @@ impl Run<'_> {
                     }
                     poem_ir::UnaryOp::Tanh => elemwise::pointwise::tanh(self.ctx(), xt, yt),
                     poem_ir::UnaryOp::Sqrt => elemwise::pointwise::sqrt(self.ctx(), xt, yt),
+                    poem_ir::UnaryOp::Abs => elemwise::pointwise::abs(self.ctx(), xt, yt),
                     _ => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
                 }
             }
