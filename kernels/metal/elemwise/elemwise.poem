@@ -5,11 +5,20 @@
 def _tg(width):
     return 128 if width <= 512 else 256
 
+# The widest threadgroup, at most 256, that divides `n`: a kernel of one
+# thread per element bounds no index, so its lanes are exactly `n`.
+def _div_tg(n):
+    for t in [256, 128, 64, 32, 16, 8, 4, 2]:
+        if n % t == 0:
+            return t
+    return 1
+
 # 1. fused.rmsnorm
 def _metal_rmsnorm_bf16(call, dev):
     w = call.cols("x")
     axis_kind = call.attr("axis", "row")
-    gd = call.attr("group_dim")
+    # `per_head` and `grouped` norm each `head_dim`-wide run of the row.
+    gd = call.attr("head_dim", call.attr("group_dim"))
     axis_size = w if (axis_kind == "row" or gd == None) else gd
     if axis_size <= 0 or w % axis_size != 0:
         return None
@@ -389,24 +398,24 @@ def _metal_glu_bf16(call, dev):
             return launch(
                 source = "../linear/glu_packed.metal",
                 entry = "packed_swiglu_bfloat16",
-                grid = [call.bucket_rows * call.fan, 1, 1],
-                block = [_tg(inter), 1, 1],
+                grid = [inter // _div_tg(inter), call.bucket_rows * call.fan, 1],
+                block = [_div_tg(inter), 1, 1],
                 args = [IN("packed"), OUT("y"), inter],
             )
         if act == "geglu_tanh" and lim == None:
             return launch(
                 source = "../linear/glu_packed.metal",
                 entry = "packed_geglu_tanh_bfloat16",
-                grid = [call.bucket_rows * call.fan, 1, 1],
-                block = [_tg(inter), 1, 1],
+                grid = [inter // _div_tg(inter), call.bucket_rows * call.fan, 1],
+                block = [_div_tg(inter), 1, 1],
                 args = [IN("packed"), OUT("y"), inter],
             )
         if act == "situ":
             return launch(
                 source = "../linear/glu_packed.metal",
                 entry = "packed_situ_bfloat16",
-                grid = [call.bucket_rows * call.fan, 1, 1],
-                block = [_tg(inter), 1, 1],
+                grid = [inter // _div_tg(inter), call.bucket_rows * call.fan, 1],
+                block = [_div_tg(inter), 1, 1],
                 args = [IN("packed"), OUT("y"), inter, call.attr("param", 2.0), call.attr("up_cap", 0.0)],
             )
         return None
@@ -414,8 +423,8 @@ def _metal_glu_bf16(call, dev):
         return launch(
             source = "../linear/glu_split.metal",
             entry = "geglu_tanh_bfloat16",
-            grid = [call.bucket_rows * call.fan, 1, 1],
-            block = [_tg(inter), 1, 1],
+            grid = [inter * call.bucket_rows * call.fan // _div_tg(inter), 1, 1],
+            block = [_div_tg(inter), 1, 1],
             args = [IN("gate"), IN("up"), OUT("y")],
         )
     return None

@@ -15,7 +15,7 @@ use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
 use poem_exec::KernelError;
 use poem_ir::{
     Binding, BoundAttr, BoundCall, ConcreteLaunchPlan, KernelImpl, KernelSpec, LaunchArg,
-    LaunchPass, PassOp, PatternSpec, Realization, ValueId,
+    LaunchPass, PassOp, PatternSpec, PoemConfigureSpec, Realization, ValueId,
 };
 
 use crate::kernels_metal::encode::{ArgValue, Fire};
@@ -62,7 +62,9 @@ pub fn metal_dev_snapshot() -> DevSnapshot {
 pub struct LoadedMetalPacks {
     specs: Vec<KernelSpec>,
     slots: HashMap<String, SlotNames>,
-    plans: Mutex<HashMap<(usize, u32), Option<ConcreteLaunchPlan>>>,
+    /// Plans by [`plan_key`]: one per call site's shapes and attributes, never
+    /// one per spec (two norms of one symbol run different plans).
+    plans: Mutex<HashMap<u64, Option<ConcreteLaunchPlan>>>,
     dev: DevSnapshot,
 }
 
@@ -127,7 +129,7 @@ impl LoadedMetalPacks {
         };
 
         let bucket_rows = rows.max(1);
-        let cache_key = (spec_idx, bucket_rows);
+        let cache_key = plan_key(run, call, spec_idx, bucket_rows);
         let cached = self
             .plans
             .lock()
@@ -138,12 +140,13 @@ impl LoadedMetalPacks {
             None => {
                 let slots = self.slots.get(&call.symbol);
                 let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows)?;
-                let computed = eval_configure_variants(cfg, &call_snap, &self.dev).map_err(|e| {
-                    KernelError::Backend {
-                        op: "metal_poem_configure",
-                        detail: format!("configure() failed for `{}`: {e}", call.symbol),
-                    }
-                })?;
+                let computed =
+                    eval_configure_variants(cfg, &call_snap, &self.dev).map_err(|e| {
+                        KernelError::Backend {
+                            op: "metal_poem_configure",
+                            detail: format!("configure() failed for `{}`: {e}", call.symbol),
+                        }
+                    })?;
                 if let Ok(mut g) = self.plans.lock() {
                     g.insert(cache_key, computed.clone());
                 }
@@ -153,24 +156,25 @@ impl LoadedMetalPacks {
         let Some(plan) = plan_opt else {
             return Ok(false);
         };
-        self.execute_plan(run, call, &plan, bucket_rows)
+        self.execute_plan(run, call, cfg, &plan, bucket_rows)
     }
 
     fn execute_plan(
         &self,
         run: &mut Run<'_>,
         call: &BoundCall,
+        cfg: &PoemConfigureSpec,
         plan: &ConcreteLaunchPlan,
         live_rows: u32,
     ) -> Result<bool, KernelError> {
         let slots = self.slots.get(&call.symbol);
         if let Some(prep) = &plan.step_prepare {
-            self.fire_pass(run, call, slots, &prep.pass, live_rows)?;
+            self.fire_pass(run, call, cfg, slots, &prep.pass, live_rows)?;
         }
         for op in &plan.passes {
             match op {
                 PassOp::Launch(pass) => {
-                    self.fire_pass(run, call, slots, pass, live_rows)?;
+                    self.fire_pass(run, call, cfg, slots, pass, live_rows)?;
                 }
                 PassOp::BlasGemm(bg) => {
                     let (Some(a_id), Some(b_id), Some(out_id)) = (
@@ -201,11 +205,13 @@ impl LoadedMetalPacks {
         &self,
         run: &mut Run<'_>,
         call: &BoundCall,
+        cfg: &PoemConfigureSpec,
         slots: Option<&SlotNames>,
         pass: &LaunchPass,
         live_rows: u32,
     ) -> Result<(), KernelError> {
-        let fire = launch_pass_to_metal_fire(pass);
+        let mut fire = launch_pass_to_metal_fire(pass);
+        fire.file = intern_static(&metal_source_key(cfg, &pass.source));
         let mut args = Vec::with_capacity(pass.args.len());
         for arg in &pass.args {
             args.push(eval_metal_arg(arg, run, call, slots, live_rows)?);
@@ -214,6 +220,10 @@ impl LoadedMetalPacks {
         run.settled(r).map_err(crate::error::kernel)
     }
 }
+
+/// Function-constant pairs as a launch states them, and as interned.
+type Constants = Vec<(u32, crate::kernels_metal::encode::FunctionConst)>;
+type Interned = &'static [(u32, crate::kernels_metal::encode::FunctionConst)];
 
 /// Interns a Metal `[[function_constant(n)]]` list into a deduplicated `'static` slice.
 fn intern_constants(
@@ -236,17 +246,27 @@ fn intern_constants(
             (idx, fc)
         })
         .collect();
-    static TABLE: std::sync::OnceLock<
-        Mutex<HashMap<Vec<(u32, FunctionConst)>, &'static [(u32, FunctionConst)]>>,
-    > = std::sync::OnceLock::new();
+    static TABLE: std::sync::OnceLock<Mutex<HashMap<Constants, Interned>>> =
+        std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = table.lock().expect("the function-constant table's lock");
     if let Some(&existing) = guard.get(&converted) {
         return existing;
     }
     let leaked: &'static [(u32, FunctionConst)] = Box::leak(converted.clone().into_boxed_slice());
     guard.insert(converted, leaked);
     leaked
+}
+
+/// The key [`crate::kernels_metal::resolve`] knows a manifest's `source` by:
+/// its path under `kernels/metal/` (`"elemwise/norm.metal"`).
+#[must_use]
+pub fn metal_source_key(cfg: &PoemConfigureSpec, source: &str) -> String {
+    let key = cfg.source_key(source);
+    match key.strip_prefix("metal/") {
+        Some(rest) => rest.to_owned(),
+        None => key,
+    }
 }
 
 /// Converts a materialized [`LaunchPass`] into a Metal [`Fire`] descriptor
@@ -429,6 +449,41 @@ fn build_call_snapshot_from_run(
     Ok(snap)
 }
 
+/// What `configure(call, dev)` reads of a call, hashed: the spec, the bucket,
+/// each operand's id, width (or rows, for a column), and dtype, and every
+/// attribute. Every input of [`build_call_snapshot_from_run`] is in it, so a
+/// cached plan is the plan this call would configure.
+fn plan_key(run: &Run<'_>, call: &BoundCall, spec_idx: usize, bucket_rows: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spec_idx.hash(&mut h);
+    bucket_rows.hash(&mut h);
+    call.symbol.hash(&mut h);
+    for vid in call.ins.iter().chain(call.outs.iter()) {
+        vid.hash(&mut h);
+        if let Some(t) = vid.and_then(|vid| run.tensor(vid).ok()) {
+            let cols = if t.width == 1 && t.rows > 1 {
+                t.rows
+            } else {
+                t.width
+            };
+            cols.hash(&mut h);
+            t.dtype.hash(&mut h);
+        }
+    }
+    for attr in &call.attrs {
+        match attr {
+            BoundAttr::None => 0u8.hash(&mut h),
+            BoundAttr::Bool(v) => (1u8, *v).hash(&mut h),
+            BoundAttr::U32(v) => (2u8, *v).hash(&mut h),
+            BoundAttr::I32(v) => (3u8, *v).hash(&mut h),
+            BoundAttr::F32(v) => (4u8, v.to_bits()).hash(&mut h),
+            BoundAttr::Str(v) => (5u8, v).hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
 fn find_in_slot(call: &BoundCall, slots: Option<&SlotNames>, name: &str) -> Option<ValueId> {
     let idx = slots
         .and_then(|s| s.ins.iter().position(|n| n == name))
@@ -462,6 +517,40 @@ fn find_attr<'a>(
 mod tests {
     use super::*;
     use poem_ir::Dtype;
+
+    /// Every `.metal` file a built-in Metal manifest names (as `source = ...`
+    /// or bound to a name first) resolves, with its includes, through the key
+    /// a launch fires it by: Linux CI only compiles this crate, so a manifest
+    /// naming a file the crate does not ship fails here, not at boot.
+    #[test]
+    fn every_metal_manifest_source_resolves() {
+        let packs = LoadedMetalPacks::builtin();
+        let mut named = 0;
+        let mut missing = Vec::new();
+        for spec in &packs.specs {
+            let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+                continue;
+            };
+            for source in cfg
+                .manifest_source
+                .split('"')
+                .skip(1)
+                .step_by(2)
+                .filter(|s| s.ends_with(".metal"))
+            {
+                named += 1;
+                let key = metal_source_key(cfg, source);
+                if let Err(file) = crate::kernels_metal::resolve(&key) {
+                    missing.push(format!(
+                        "{} names `{source}` (key `{key}`): `{file}` is not shipped",
+                        cfg.manifest_path
+                    ));
+                }
+            }
+        }
+        assert!(named > 0, "no Metal manifest names a source");
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
 
     #[test]
     fn metal_poem_configure_specs_lower_to_metal_fire_with_threadgroup_and_constants() {
@@ -504,9 +593,9 @@ mod tests {
         let mut custom = first.clone();
         custom.threadgroup_mem = vec![16384, 512];
         custom.constants = vec![
-            (0, poem_ir::MetalConst::U32(128)),
-            (1, poem_ir::MetalConst::U32(4)),
-            (2, poem_ir::MetalConst::Bool(true)),
+            (0, poem_ir::ConstantValue::U32(128)),
+            (1, poem_ir::ConstantValue::U32(4)),
+            (2, poem_ir::ConstantValue::Bool(true)),
         ];
         let custom_fire = launch_pass_to_metal_fire(&custom);
         assert_eq!(custom_fire.threadgroup_bytes, 16384 + 512);
