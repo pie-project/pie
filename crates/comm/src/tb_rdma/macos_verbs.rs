@@ -58,16 +58,9 @@ unsafe extern "C" {
         remote_psn: u32,
         port_num: u32,
     ) -> i32;
-    fn pie_rdma_post_recv_zero_sge(handle: *mut c_void, wr_id: u64) -> i32;
-    fn pie_rdma_post_write_with_imm(
-        handle: *mut c_void,
-        wr_id: u64,
-        local_offset: u64,
-        len: u32,
-        remote_addr: u64,
-        remote_rkey: u32,
-        imm_data: u32,
-    ) -> i32;
+    fn pie_rdma_post_recv(handle: *mut c_void, wr_id: u64, offset: u64, len: u32) -> i32;
+    fn pie_rdma_post_send(handle: *mut c_void, wr_id: u64, offset: u64, len: u32) -> i32;
+    fn pie_rdma_read_send_buf(handle: *mut c_void, offset: u64, dst: *mut u8, len: u64) -> i32;
     fn pie_rdma_poll_cq(handle: *mut c_void, out_wc: *mut PieRdmaWc, max_wc: u32) -> i32;
     fn pie_rdma_write_send_buf(handle: *mut c_void, offset: u64, src: *const u8, len: u64) -> i32;
     fn pie_rdma_read_recv_buf(handle: *mut c_void, offset: u64, dst: *mut u8, len: u64) -> i32;
@@ -210,40 +203,24 @@ impl VerbsEndpoint for MacosVerbsEndpoint {
         Ok(())
     }
 
-    fn post_recv_zero_sge(&self, wr_id: u64) -> CommResult<()> {
+    fn post_recv(&self, wr_id: u64, offset: usize, len: usize) -> CommResult<()> {
+        let len = u32::try_from(len)
+            .map_err(|_| CommError::Transport("tb_rdma recv len exceeds u32".into()))?;
         let guard = self.handle.lock().unwrap();
-        let rc = unsafe { pie_rdma_post_recv_zero_sge(guard.0, wr_id) };
+        let rc = unsafe { pie_rdma_post_recv(guard.0, wr_id, offset as u64, len) };
         if rc != 0 {
-            return Err(map_err("post_recv_zero_sge", rc));
+            return Err(map_err("post_recv", rc));
         }
         Ok(())
     }
 
-    fn post_write_with_imm(
-        &self,
-        wr_id: u64,
-        local_offset: usize,
-        len: usize,
-        remote_addr: u64,
-        remote_rkey: u32,
-        imm_data: u32,
-    ) -> CommResult<()> {
-        let len_u32 = u32::try_from(len)
-            .map_err(|_| CommError::Transport("tb_rdma write len exceeds u32".into()))?;
+    fn post_send(&self, wr_id: u64, offset: usize, len: usize) -> CommResult<()> {
+        let len = u32::try_from(len)
+            .map_err(|_| CommError::Transport("tb_rdma send len exceeds u32".into()))?;
         let guard = self.handle.lock().unwrap();
-        let rc = unsafe {
-            pie_rdma_post_write_with_imm(
-                guard.0,
-                wr_id,
-                local_offset as u64,
-                len_u32,
-                remote_addr,
-                remote_rkey,
-                imm_data,
-            )
-        };
+        let rc = unsafe { pie_rdma_post_send(guard.0, wr_id, offset as u64, len) };
         if rc != 0 {
-            return Err(map_err("post_write_with_imm", rc));
+            return Err(map_err("post_send", rc));
         }
         Ok(())
     }
@@ -260,8 +237,8 @@ impl VerbsEndpoint for MacosVerbsEndpoint {
                 wr_id: wc.wr_id,
                 status: wc.status,
                 opcode: match wc.opcode {
-                    1 => WcOpcode::RdmaWrite,
-                    2 => WcOpcode::RecvRdmaWithImm,
+                    1 => WcOpcode::Send,
+                    2 => WcOpcode::Recv,
                     _ => WcOpcode::Other,
                 },
                 byte_len: wc.byte_len,
@@ -289,6 +266,17 @@ impl VerbsEndpoint for MacosVerbsEndpoint {
         };
         if rc != 0 {
             return Err(map_err("read_recv_buf", rc));
+        }
+        Ok(())
+    }
+
+    fn read_send_buf(&self, offset: usize, dst: &mut [u8]) -> CommResult<()> {
+        let guard = self.handle.lock().unwrap();
+        let rc = unsafe {
+            pie_rdma_read_send_buf(guard.0, offset as u64, dst.as_mut_ptr(), dst.len() as u64)
+        };
+        if rc != 0 {
+            return Err(map_err("read_send_buf", rc));
         }
         Ok(())
     }

@@ -27,7 +27,7 @@ typedef struct {
 typedef struct {
     uint64_t wr_id;
     int32_t status;    // 0 = SUCCESS, non-zero = ibv_wc_status
-    uint32_t opcode;   // 1 = RDMA_WRITE, 2 = RECV_RDMA_WITH_IMM, 0 = other
+    uint32_t opcode;   // 1 = SEND, 2 = RECV, 0 = other
     uint32_t byte_len;
     uint32_t imm_data; // host byte order
 } PieRdmaWc;
@@ -369,48 +369,47 @@ int32_t pie_rdma_connect_uc(
     return PIE_RDMA_OK;
 }
 
-int32_t pie_rdma_post_recv_zero_sge(void *raw_handle, uint64_t wr_id) {
-    if (!raw_handle) return PIE_RDMA_ERR_UNAVAILABLE;
-    PieRdmaHandle *h = (PieRdmaHandle *)raw_handle;
-    struct ibv_recv_wr wr;
-    memset(&wr, 0, sizeof(wr));
-    wr.wr_id = wr_id;
-    wr.sg_list = NULL;
-    wr.num_sge = 0;
-    struct ibv_recv_wr *bad = NULL;
-    return ibv_post_recv(h->qp, &wr, &bad) == 0 ? PIE_RDMA_OK : PIE_RDMA_ERR_POST;
-}
+// macOS TB5 RDMA delivers only two-sided SEND/RECV (one-sided RDMA_WRITE
+// completes locally but never lands; RDMA_WRITE_WITH_IMM never completes).
 
-int32_t pie_rdma_post_write_with_imm(
-    void *raw_handle,
-    uint64_t wr_id,
-    uint64_t local_offset,
-    uint32_t len,
-    uint64_t remote_addr,
-    uint32_t remote_rkey,
-    uint32_t imm_data
-) {
+int32_t pie_rdma_post_recv(void *raw_handle, uint64_t wr_id, uint64_t offset, uint32_t len) {
     if (!raw_handle) return PIE_RDMA_ERR_UNAVAILABLE;
     PieRdmaHandle *h = (PieRdmaHandle *)raw_handle;
-    if (local_offset > h->send_len || (uint64_t)len > h->send_len - local_offset) {
+    if (offset > h->recv_len || (uint64_t)len > h->recv_len - offset) {
         return PIE_RDMA_ERR_BOUNDS;
     }
     struct ibv_sge sge;
     memset(&sge, 0, sizeof(sge));
-    sge.addr = (uint64_t)(uintptr_t)(h->send_buf + local_offset);
+    sge.addr = (uint64_t)(uintptr_t)(h->recv_buf + offset);
+    sge.length = len;
+    sge.lkey = h->recv_mr->lkey;
+    struct ibv_recv_wr wr;
+    memset(&wr, 0, sizeof(wr));
+    wr.wr_id = wr_id;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    struct ibv_recv_wr *bad = NULL;
+    return ibv_post_recv(h->qp, &wr, &bad) == 0 ? PIE_RDMA_OK : PIE_RDMA_ERR_POST;
+}
+
+int32_t pie_rdma_post_send(void *raw_handle, uint64_t wr_id, uint64_t offset, uint32_t len) {
+    if (!raw_handle) return PIE_RDMA_ERR_UNAVAILABLE;
+    PieRdmaHandle *h = (PieRdmaHandle *)raw_handle;
+    if (offset > h->send_len || (uint64_t)len > h->send_len - offset) {
+        return PIE_RDMA_ERR_BOUNDS;
+    }
+    struct ibv_sge sge;
+    memset(&sge, 0, sizeof(sge));
+    sge.addr = (uint64_t)(uintptr_t)(h->send_buf + offset);
     sge.length = len;
     sge.lkey = h->send_mr->lkey;
-
     struct ibv_send_wr wr;
     memset(&wr, 0, sizeof(wr));
     wr.wr_id = wr_id;
-    wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+    wr.opcode = IBV_WR_SEND;
     wr.send_flags = IBV_SEND_SIGNALED;
-    wr.imm_data = htonl(imm_data);
-    wr.sg_list = len > 0 ? &sge : NULL;
-    wr.num_sge = len > 0 ? 1 : 0;
-    wr.wr.rdma.remote_addr = remote_addr;
-    wr.wr.rdma.rkey = remote_rkey;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
     struct ibv_send_wr *bad = NULL;
     return ibv_post_send(h->qp, &wr, &bad) == 0 ? PIE_RDMA_OK : PIE_RDMA_ERR_POST;
 }
@@ -425,9 +424,9 @@ int32_t pie_rdma_poll_cq(void *raw_handle, PieRdmaWc *out_wc, uint32_t max_wc) {
     for (int i = 0; i < n; i++) {
         out_wc[i].wr_id = raw[i].wr_id;
         out_wc[i].status = (int32_t)raw[i].status;
-        if (raw[i].opcode == IBV_WC_RDMA_WRITE) {
+        if (raw[i].opcode == IBV_WC_SEND) {
             out_wc[i].opcode = 1;
-        } else if (raw[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+        } else if (raw[i].opcode == IBV_WC_RECV) {
             out_wc[i].opcode = 2;
         } else {
             out_wc[i].opcode = 0;
@@ -443,6 +442,14 @@ int32_t pie_rdma_write_send_buf(void *raw_handle, uint64_t offset, const uint8_t
     PieRdmaHandle *h = (PieRdmaHandle *)raw_handle;
     if (offset > h->send_len || len > h->send_len - offset) return PIE_RDMA_ERR_BOUNDS;
     if (len > 0 && src) memcpy(h->send_buf + offset, src, (size_t)len);
+    return PIE_RDMA_OK;
+}
+
+int32_t pie_rdma_read_send_buf(void *raw_handle, uint64_t offset, uint8_t *dst, uint64_t len) {
+    if (!raw_handle) return PIE_RDMA_ERR_UNAVAILABLE;
+    PieRdmaHandle *h = (PieRdmaHandle *)raw_handle;
+    if (offset > h->send_len || len > h->send_len - offset) return PIE_RDMA_ERR_BOUNDS;
+    if (len > 0 && dst) memcpy(dst, h->send_buf + offset, (size_t)len);
     return PIE_RDMA_OK;
 }
 
@@ -480,16 +487,16 @@ int32_t pie_rdma_connect_uc(
     (void)remote_psn; (void)port_num;
     return PIE_RDMA_ERR_UNAVAILABLE;
 }
-int32_t pie_rdma_post_recv_zero_sge(void *raw_handle, uint64_t wr_id) {
-    (void)raw_handle; (void)wr_id;
+int32_t pie_rdma_post_recv(void *raw_handle, uint64_t wr_id, uint64_t offset, uint32_t len) {
+    (void)raw_handle; (void)wr_id; (void)offset; (void)len;
     return PIE_RDMA_ERR_UNAVAILABLE;
 }
-int32_t pie_rdma_post_write_with_imm(
-    void *raw_handle, uint64_t wr_id, uint64_t local_offset, uint32_t len,
-    uint64_t remote_addr, uint32_t remote_rkey, uint32_t imm_data
-) {
-    (void)raw_handle; (void)wr_id; (void)local_offset; (void)len;
-    (void)remote_addr; (void)remote_rkey; (void)imm_data;
+int32_t pie_rdma_post_send(void *raw_handle, uint64_t wr_id, uint64_t offset, uint32_t len) {
+    (void)raw_handle; (void)wr_id; (void)offset; (void)len;
+    return PIE_RDMA_ERR_UNAVAILABLE;
+}
+int32_t pie_rdma_read_send_buf(void *raw_handle, uint64_t offset, uint8_t *dst, uint64_t len) {
+    (void)raw_handle; (void)offset; (void)dst; (void)len;
     return PIE_RDMA_ERR_UNAVAILABLE;
 }
 int32_t pie_rdma_poll_cq(void *raw_handle, PieRdmaWc *out_wc, uint32_t max_wc) {

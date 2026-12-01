@@ -3,9 +3,16 @@
 //! Grounded in 3× M5 Max hardware measurements (`TB5_RDMA_FACTS.md`):
 //! - UC QP only (`IBV_QPT_UC`), `max_sge = 1`, `active_mtu = 4096`, LID-only.
 //! - Per-device limits: `max_qp = 3`, `max_cq = 6`, `max_pd = 6`, `page_size_cap = 16 KiB`.
-//! - Posted receives must stay `<= 2 MiB / QP`; we post zero-SGE recvs (`0 B`)
-//!   and transfer every payload + credit ACK via `IBV_WR_RDMA_WRITE_WITH_IMM`
-//!   into 16 KiB-aligned double-buffered registered staging MRs.
+//! - Only two-sided `SEND`/`RECV` works: a one-sided `RDMA_WRITE` completes
+//!   locally but never lands, `RDMA_WRITE_WITH_IMM` never completes, and MRs
+//!   report `rkey = 0`. Every payload chunk and credit update is therefore a
+//!   UC `IBV_WR_SEND` into receiver-posted 1-SGE slots of a 16 KiB-aligned
+//!   registered staging MR.
+//! - Posted receives must stay `<= 2 MiB / QP` (default 64 slots x 32 KiB).
+//! - A `SEND` must span exactly as many 4 KiB MTU packets as the receive SGE
+//!   it lands in, else the receiver completes with `IBV_WC_LOC_LEN_ERR`; and a
+//!   `SEND` always lands in the receive at the head of the FIFO queue. So all
+//!   receive slots share one size and every message is padded to it.
 //! - Out-of-band authenticated TCP control stream exchanges `TbRdmaPeerEntry`
 //!   during bootstrap and handles UC packet-loss recovery/abort + peer-death
 //!   liveness detection into Pie's fatal-fault path.
@@ -19,7 +26,7 @@ mod macos_verbs;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -35,20 +42,28 @@ pub const MAX_CQ_PER_DEVICE: usize = 6;
 pub const MAX_PD_PER_DEVICE: usize = 6;
 pub const MAX_SGE: usize = 1;
 pub const PAGE_ALIGN_BYTES: usize = 16 * 1024;
+/// Path MTU (`IBV_MTU_4096`). A UC `SEND` only completes into a receive whose
+/// SGE spans the same number of MTU packets (`len > sge_len - UC_MTU_BYTES`);
+/// otherwise the receiver gets `IBV_WC_LOC_LEN_ERR` and its QP errors out.
+pub const UC_MTU_BYTES: usize = 4096;
 pub const MAX_POSTED_RECV_BYTES_PER_QP: usize = 2 * 1024 * 1024;
-pub const DEFAULT_STAGING_SLOTS: u8 = 2;
-pub const DEFAULT_SLOT_BYTES: usize = 4 * 1024 * 1024;
-pub const MIN_SLOT_BYTES: usize = 64 * 1024;
-pub const RX_DEPTH: u32 = 64;
+pub const MIN_STAGING_SLOTS: u8 = 2;
+pub const MAX_STAGING_SLOTS: u8 = 64;
+pub const DEFAULT_STAGING_SLOTS: u8 = 64;
+pub const DEFAULT_SLOT_BYTES: usize = 32 * 1024;
+pub const MIN_SLOT_BYTES: usize = 16 * 1024;
 pub const CQ_DEPTH: u32 = 256;
 pub const MAX_SEND_WR: u32 = 64;
 pub const DEFAULT_PORT_NUM: u32 = 1;
 
-const SLOT_MAGIC: u32 = 0x5049_5244; // "PIRD"
-const SLOT_HEADER_BYTES: usize = 32;
+const MSG_MAGIC: u32 = 0x5049_5253; // "PIRS"
+const MSG_HEADER_BYTES: usize = 48;
+const RECV_WR_TAG: u64 = 1 << 63;
 const MAX_TB_RDMA_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_SOFT_LOSS_TIMEOUT: Duration = Duration::from_millis(50);
 const CTRL_IO_TIMEOUT: Duration = Duration::from_millis(200);
+const STARVE_REQUEST_AFTER: Duration = Duration::from_millis(2);
+const SPIN_FOR: Duration = Duration::from_micros(200);
 
 /// Optional external 16 KiB-aligned shared staging buffer (e.g. `engine-metal`'s
 /// shared `[MTLBuffer contents]`) registered directly with `ibv_reg_mr` for zero-copy.
@@ -88,18 +103,19 @@ impl ExternalStaging {
 
 /// Tuning knobs for a [`TbRdmaChannel`] (exposed for tests and hardware probing).
 ///
-/// No waiter ever gives up on a wall-clock timeout: `soft_loss_timeout` is a
-/// sender-only retransmit trigger for an already-posted UC chunk whose
-/// `CREDIT_ACK` has not returned, never a liveness timeout. Peer death is
-/// detected exclusively via CQ error completions, TCP control EOF/reset
-/// (`SO_KEEPALIVE`), or explicit `Abort`.
+/// No waiter ever gives up on a wall-clock timeout: `soft_loss_timeout` only
+/// paces receiver `LossNack`s (and starved-sender credit requests) over TCP,
+/// never a liveness timeout. Peer death is detected exclusively via CQ error
+/// completions, TCP control EOF/reset (`SO_KEEPALIVE`), or explicit `Abort`.
 #[derive(Debug, Clone)]
 pub struct TbRdmaOptions {
-    /// Target size per double-buffered landing slot (16 KiB-aligned; probed down if MR caps it).
+    /// Bytes per receive slot, and the wire size of every message (padded; see
+    /// [`UC_MTU_BYTES`]). 16 KiB-aligned, capped so `num_slots * slot_bytes <= 2 MiB`,
+    /// halved if MR registration fails.
     pub slot_bytes: usize,
-    /// Number of ping-pong landing slots (`1..=2`).
+    /// Posted receive slots per QP (`2..=64`); also the UC credit window.
     pub num_slots: u8,
-    /// Sender-only delay before retransmitting an unacknowledged UC chunk via TCP control.
+    /// Minimum spacing of repeated `LossNack`s / credit requests over TCP control.
     pub soft_loss_timeout: Duration,
     /// If `true`, UC packet loss aborts the channel immediately instead of TCP fallback retransmit.
     pub abort_on_loss: bool,
@@ -134,8 +150,8 @@ pub struct LocalEndpointInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WcOpcode {
-    RdmaWrite,
-    RecvRdmaWithImm,
+    Send,
+    Recv,
     Other,
 }
 
@@ -175,19 +191,32 @@ pub trait VerbsEndpoint: Send + Sync {
         remote_psn: u32,
         port_num: u32,
     ) -> CommResult<()>;
-    fn post_recv_zero_sge(&self, wr_id: u64) -> CommResult<()>;
-    fn post_write_with_imm(
+    /// Posts one receive WR whose single SGE covers `len` bytes of the recv MR at `offset`.
+    fn post_recv(&self, wr_id: u64, offset: usize, len: usize) -> CommResult<()>;
+    /// Posts a signaled UC `IBV_WR_SEND` of `len` bytes from the send MR at `offset`.
+    fn post_send(&self, wr_id: u64, offset: usize, len: usize) -> CommResult<()>;
+    /// One-sided `RDMA_WRITE(_WITH_IMM)`: macOS TB5 RDMA completes a write
+    /// locally but never lands it (and never completes `WITH_IMM`), so no
+    /// driver implements it; kept so tests pin that hardware behaviour.
+    fn post_rdma_write_with_imm(
         &self,
-        wr_id: u64,
-        local_offset: usize,
-        len: usize,
-        remote_addr: u64,
-        remote_rkey: u32,
-        imm_data: u32,
-    ) -> CommResult<()>;
+        _wr_id: u64,
+        _local_offset: usize,
+        _len: usize,
+        _remote_addr: u64,
+        _remote_rkey: u32,
+        _imm_data: u32,
+    ) -> CommResult<()> {
+        Err(CommError::Unsupported(
+            "macOS TB5 RDMA delivers only two-sided SEND/RECV; one-sided RDMA_WRITE / \
+             RDMA_WRITE_WITH_IMM never land"
+                .into(),
+        ))
+    }
     fn poll_cq(&self, out: &mut Vec<WcEntry>) -> CommResult<usize>;
     fn write_send_buf(&self, offset: usize, src: &[u8]) -> CommResult<()>;
     fn read_recv_buf(&self, offset: usize, dst: &mut [u8]) -> CommResult<()>;
+    fn read_send_buf(&self, offset: usize, dst: &mut [u8]) -> CommResult<()>;
 }
 
 /// Returns whether real macOS TB5 RDMA (`/usr/lib/librdma.dylib`) is available on this host.
@@ -330,111 +359,77 @@ pub fn validate_posted_recv_budget(rx_depth: u32, recv_msg_bytes: usize) -> Comm
     if total > MAX_POSTED_RECV_BYTES_PER_QP {
         return Err(CommError::InvalidConfig(format!(
             "tb_rdma posted recv footprint {total} bytes (rx_depth={rx_depth} * {recv_msg_bytes} B) \
-             exceeds macOS TB5 limit of {MAX_POSTED_RECV_BYTES_PER_QP} bytes/QP; use zero-SGE recvs \
-             with RDMA_WRITE_WITH_IMM"
+             exceeds macOS TB5 limit of {MAX_POSTED_RECV_BYTES_PER_QP} bytes/QP; use fewer or smaller \
+             receive slots"
         )));
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Wire codecs: 32-bit imm_data, 32-byte landing header, IEEE CRC32, TCP ctrl
+// Wire codecs: 48-byte message header, IEEE CRC32, TCP ctrl frames
 // ---------------------------------------------------------------------------
 
+const KIND_DATA: u32 = 0;
+const KIND_CREDIT: u32 = 1;
+
+/// Every UC `SEND` (data chunk or pure credit update) starts with this header.
+///
+/// `credits` is the sender's cumulative count of receive slots it has freed
+/// for the peer (wrapping-free `u64`), so every message piggy-backs flow
+/// control and a lost or reordered update is superseded by the next one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ImmKind {
-    DataChunk = 0,
-    CreditAck = 1,
-    Abort = 2,
-}
-
-const IMM_SEQ_MASK: u32 = 0x0FFF_FFFF;
-
-fn encode_imm(kind: ImmKind, slot: u8, seq: u64) -> u32 {
-    let k = (kind as u32) << 30;
-    let s = (u32::from(slot) & 0x3) << 28;
-    let q = (seq as u32) & IMM_SEQ_MASK;
-    k | s | q
-}
-
-fn decode_imm(imm: u32) -> (ImmKind, u8, u32) {
-    let kind = match imm >> 30 {
-        0 => ImmKind::DataChunk,
-        1 => ImmKind::CreditAck,
-        _ => ImmKind::Abort,
-    };
-    let slot = ((imm >> 28) & 0x3) as u8;
-    let seq_low = imm & IMM_SEQ_MASK;
-    (kind, slot, seq_low)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SlotHeader {
+struct MsgHeader {
+    kind: u32,
     tag: u32,
-    seq: u64,
     total_len: u32,
+    seq: u64,
     chunk_len: u32,
     crc32: u32,
-    flags: u32,
+    credits: u64,
 }
 
-impl SlotHeader {
-    fn encode(&self) -> [u8; SLOT_HEADER_BYTES] {
-        let mut out = [0u8; SLOT_HEADER_BYTES];
-        out[0..4].copy_from_slice(&SLOT_MAGIC.to_le_bytes());
-        out[4..8].copy_from_slice(&self.tag.to_le_bytes());
-        out[8..16].copy_from_slice(&self.seq.to_le_bytes());
-        out[16..20].copy_from_slice(&self.total_len.to_le_bytes());
-        out[20..24].copy_from_slice(&self.chunk_len.to_le_bytes());
-        out[24..28].copy_from_slice(&self.crc32.to_le_bytes());
-        out[28..32].copy_from_slice(&self.flags.to_le_bytes());
+impl MsgHeader {
+    fn encode(&self) -> [u8; MSG_HEADER_BYTES] {
+        let mut out = [0u8; MSG_HEADER_BYTES];
+        out[0..4].copy_from_slice(&MSG_MAGIC.to_le_bytes());
+        out[4..8].copy_from_slice(&self.kind.to_le_bytes());
+        out[8..12].copy_from_slice(&self.tag.to_le_bytes());
+        out[12..16].copy_from_slice(&self.total_len.to_le_bytes());
+        out[16..24].copy_from_slice(&self.seq.to_le_bytes());
+        out[24..28].copy_from_slice(&self.chunk_len.to_le_bytes());
+        out[28..32].copy_from_slice(&self.crc32.to_le_bytes());
+        out[32..40].copy_from_slice(&self.credits.to_le_bytes());
         out
     }
 
-    fn decode(raw: &[u8; SLOT_HEADER_BYTES]) -> CommResult<Self> {
-        let magic = u32::from_le_bytes(raw[0..4].try_into().unwrap());
-        if magic != SLOT_MAGIC {
-            return Err(CommError::Transport(format!(
-                "tb_rdma corrupt landing header magic {magic:#x} (expected {SLOT_MAGIC:#x})"
-            )));
+    fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < MSG_HEADER_BYTES {
+            return None;
         }
-        Ok(Self {
-            tag: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
-            seq: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
-            total_len: u32::from_le_bytes(raw[16..20].try_into().unwrap()),
-            chunk_len: u32::from_le_bytes(raw[20..24].try_into().unwrap()),
-            crc32: u32::from_le_bytes(raw[24..28].try_into().unwrap()),
-            flags: u32::from_le_bytes(raw[28..32].try_into().unwrap()),
+        let u32_at = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+        if u32_at(0) != MSG_MAGIC {
+            return None;
+        }
+        let kind = u32_at(4);
+        if kind != KIND_DATA && kind != KIND_CREDIT {
+            return None;
+        }
+        Some(Self {
+            kind,
+            tag: u32_at(8),
+            total_len: u32_at(12),
+            seq: u64_at(16),
+            chunk_len: u32_at(24),
+            crc32: u32_at(28),
+            credits: u64_at(32),
         })
     }
 }
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut t = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        t[i] = c;
-        i += 1;
-    }
-    t
-};
-
 fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c = CRC32_TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
-    }
-    !c
+    crc32fast::hash(data)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,19 +441,20 @@ struct TbRdmaBootstrap {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum CtrlFrame {
+    /// Receiver is missing `seq` (gap observed, CRC mismatch, or stalled wait).
     LossNack {
         seq: u64,
     },
-    FallbackChunk {
-        tag: u32,
-        seq: u64,
-        total_len: u32,
-        data: Vec<u8>,
+    /// Sender retransmit of one whole wire message (header + chunk) over TCP.
+    Fallback {
+        wire: Vec<u8>,
     },
-    CreditAck {
-        slot: u8,
-        seq: u64,
+    /// Cumulative credit update when no UC credit is left to carry it.
+    Credit {
+        credits: u64,
     },
+    /// Starved sender asks the peer to poll and report its credits over TCP.
+    CreditRequest,
     Abort {
         reason: String,
     },
@@ -475,9 +471,35 @@ fn write_ctrl_frame(stream: &mut TcpStream, frame: &CtrlFrame) -> CommResult<()>
         .map_err(|e| CommError::Disconnected(format!("tb_rdma ctrl write: {e}")))
 }
 
+/// Fills `buf`; a read timeout before the first byte is returned to the
+/// caller (idle poll), but once a frame has started it is read to the end so
+/// a timeout can never desynchronise the framing.
+fn read_full(stream: &mut TcpStream, buf: &mut [u8], mut started: bool) -> std::io::Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        match stream.read(&mut buf[got..]) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                got += n;
+                started = true;
+            }
+            Err(e)
+                if started
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn read_ctrl_frame(stream: &mut TcpStream) -> std::io::Result<CtrlFrame> {
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
+    read_full(stream, &mut len_buf, false)?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_TB_RDMA_FRAME_BYTES + 4096 {
         return Err(std::io::Error::new(
@@ -486,7 +508,7 @@ fn read_ctrl_frame(stream: &mut TcpStream) -> std::io::Result<CtrlFrame> {
         ));
     }
     let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload)?;
+    read_full(stream, &mut payload, true)?;
     rmp_serde::from_slice(&payload)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
@@ -521,39 +543,98 @@ fn read_bootstrap(stream: &mut TcpStream) -> CommResult<TbRdmaBootstrap> {
 }
 
 // ---------------------------------------------------------------------------
-// Full-duplex CQ mailbox + TbRdmaChannel
+// Credit-based UC SEND/RECV channel
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct CqState {
-    send_done: VecDeque<u64>,
-    rx_data: VecDeque<(u8, u32)>,
-    rx_acks: VecDeque<(u8, u32)>,
-    rx_fallback: BTreeMap<u64, (u32, u32, Vec<u8>)>,
-    nack_requests: VecDeque<u64>,
+enum RxBody {
+    /// Landed by UC `SEND` in receive slot `idx` (reposted once consumed).
+    Slot(u32),
+    /// Chunk bytes delivered by a TCP `Fallback` retransmit.
+    Bytes(Vec<u8>),
+}
+
+struct RxItem {
+    hdr: MsgHeader,
+    body: RxBody,
+}
+
+struct LinkState {
+    /// Next sequence number to assign to an outgoing message (data or credit).
+    tx_next_seq: u64,
+    /// Peer's cumulative freed receive slots (from piggy-backed headers / TCP).
+    tx_peer_credits: u64,
+    tx_inflight_wr: usize,
+    tx_next_wr: u64,
+    /// Next sequence number to deliver in order.
+    rx_next_seq: u64,
+    rx_arrived: BTreeMap<u64, RxItem>,
+    rx_ready: VecDeque<RxItem>,
+    /// Cumulative receive slots freed for the peer, and how many it was told about.
+    rx_freed: u64,
+    rx_advertised: u64,
+    /// Data slots freed since the last advertisement (only these trigger a
+    /// credit message, so credit messages never answer each other).
+    rx_unadv_data: u64,
+    rx_progress_at: Instant,
+    rx_nack: Option<(u64, Instant)>,
     fatal: Option<String>,
 }
 
-#[derive(Clone)]
-struct InFlightChunk {
-    seq: u64,
-    tag: u32,
-    total_len: u32,
-    data: Vec<u8>,
+/// Where a received chunk is copied.
+enum Dst<'a> {
+    Vec(&'a mut Vec<u8>),
+    Slice(&'a mut [u8], usize),
 }
 
-struct SendState {
-    next_seq: u64,
-    next_wr_id: u64,
-    /// Cached payload chunks currently unacknowledged per slot (for TCP fallback on UC loss).
-    in_flight: Vec<Option<InFlightChunk>>,
+impl Dst<'_> {
+    fn region(&mut self, total_len: usize, n: usize) -> CommResult<&mut [u8]> {
+        match self {
+            Dst::Vec(v) => {
+                if v.is_empty() {
+                    v.reserve_exact(total_len);
+                }
+                let start = v.len();
+                v.resize(start + n, 0);
+                Ok(&mut v[start..])
+            }
+            Dst::Slice(buf, off) => {
+                if total_len != buf.len() || *off + n > buf.len() {
+                    return Err(CommError::SizeMismatch {
+                        expected: buf.len() as u64,
+                        actual: total_len.max(*off + n) as u64,
+                    });
+                }
+                let start = *off;
+                *off += n;
+                Ok(&mut buf[start..start + n])
+            }
+        }
+    }
+
+    fn filled(&self) -> usize {
+        match self {
+            Dst::Vec(v) => v.len(),
+            Dst::Slice(_, off) => *off,
+        }
+    }
 }
 
-struct RecvState {
-    next_seq: u64,
-}
-
-/// One full-duplex Thunderbolt 5 UC RDMA link (1 PD / 1 CQ / 1 UC QP + 1 TCP control channel).
+/// One full-duplex Thunderbolt 5 UC link (1 PD / 1 CQ / 1 UC QP + 1 TCP control channel).
+///
+/// macOS TB5 RDMA delivers only two-sided `SEND`/`RECV` (one-sided
+/// `RDMA_WRITE` completes locally but never lands; `RDMA_WRITE_WITH_IMM`
+/// never completes), so every byte travels as a UC `SEND` into one of
+/// `num_slots` receiver-posted 1-SGE slots of `slot_bytes` each, with the
+/// total posted-receive footprint held at `<= 2 MiB` per QP.
+///
+/// Flow control is credit based: a sender may have at most `num_slots`
+/// messages the peer has not yet freed, and every header carries the
+/// sender's cumulative freed-slot count. A pure credit message goes out once
+/// `num_slots / 2` freed slots are unadvertised, over TCP if no UC credit is
+/// left. UC drops are recovered by receiver `LossNack`s (sequence gap, CRC
+/// mismatch, or a stalled wait) answered by a TCP retransmit straight from
+/// the sender's still-held send slot. Peer death surfaces only via a CQ error
+/// or TCP control EOF / `Abort`; no waiter gives up on a timer.
 pub struct TbRdmaChannel {
     peer_rank: u32,
     endpoint: Box<dyn VerbsEndpoint>,
@@ -562,12 +643,11 @@ pub struct TbRdmaChannel {
     num_slots: u8,
     weight: u16,
     opts: TbRdmaOptions,
-    cq: Mutex<CqState>,
-    cq_cv: Condvar,
-    send: Mutex<SendState>,
-    recv: Mutex<RecvState>,
+    st: Mutex<LinkState>,
+    cv: Condvar,
+    send_lock: Mutex<()>,
+    recv_lock: Mutex<()>,
     ctrl_writer: Mutex<TcpStream>,
-    next_recv_wr_id: AtomicU64,
     shutdown: AtomicBool,
     ctrl_thread: Mutex<Option<JoinHandle<()>>>,
     _lease: DeviceLease,
@@ -580,68 +660,69 @@ fn probe_open_endpoint(
     rdma_device: &str,
     opts: &TbRdmaOptions,
 ) -> CommResult<(Box<dyn VerbsEndpoint>, usize, u8)> {
-    let num_slots = opts.num_slots.clamp(1, 2);
+    // Fit the window into the 2 MiB posted-receive budget at the requested slot size.
+    let fit = (MAX_POSTED_RECV_BYTES_PER_QP / opts.slot_bytes.max(MIN_SLOT_BYTES)).clamp(
+        usize::from(MIN_STAGING_SLOTS),
+        usize::from(MAX_STAGING_SLOTS),
+    );
+    let num_slots = opts
+        .num_slots
+        .clamp(MIN_STAGING_SLOTS, MAX_STAGING_SLOTS)
+        .min(fit as u8);
+    let slots = usize::from(num_slots);
+    let open = |send_bytes: usize, recv_bytes: usize, ext: Option<ExternalStaging>| {
+        let psn = PSN_COUNTER.fetch_add(137, Ordering::Relaxed) & 0x00FF_FFFF;
+        driver.open_endpoint(
+            rdma_device,
+            DEFAULT_PORT_NUM,
+            CQ_DEPTH,
+            MAX_SEND_WR,
+            u32::from(num_slots),
+            send_bytes,
+            recv_bytes,
+            ext,
+            psn,
+        )
+    };
     if let Some(ext) = opts.external_staging {
         ext.validate()?;
-        let usable = ext.send_len.min(ext.recv_len);
-        let slot_bytes = (usable / usize::from(num_slots)) & !(PAGE_ALIGN_BYTES - 1);
+        let usable = ext
+            .send_len
+            .min(ext.recv_len)
+            .min(MAX_POSTED_RECV_BYTES_PER_QP);
+        let slot_bytes = (usable / slots) & !(PAGE_ALIGN_BYTES - 1);
         if slot_bytes < MIN_SLOT_BYTES {
             return Err(CommError::InvalidConfig(
                 "tb_rdma external staging too small for requested slot count".into(),
             ));
         }
-        let psn = PSN_COUNTER.fetch_add(137, Ordering::Relaxed) & 0x00FF_FFFF;
-        let ep = driver.open_endpoint(
-            rdma_device,
-            DEFAULT_PORT_NUM,
-            CQ_DEPTH,
-            MAX_SEND_WR,
-            RX_DEPTH,
-            ext.send_len,
-            ext.recv_len,
-            Some(ext),
-            psn,
-        )?;
+        let ep = open(ext.send_len, ext.recv_len, Some(ext))?;
         return Ok((ep, slot_bytes, num_slots));
     }
 
-    // Dynamically probe staging slot sizes (requested -> 2 MiB -> 1 MiB -> 256 KiB -> 64 KiB)
-    // aligned to 16 KiB `page_size_cap`.
-    let aligned_req = opts
+    // Largest 16 KiB-aligned slot keeping `num_slots * slot_bytes <= 2 MiB`,
+    // halving on MR registration failure down to 64 KiB.
+    let cap = (MAX_POSTED_RECV_BYTES_PER_QP / slots) & !(PAGE_ALIGN_BYTES - 1);
+    let mut slot_bytes = opts
         .slot_bytes
-        .max(MIN_SLOT_BYTES)
+        .clamp(MIN_SLOT_BYTES, cap.max(MIN_SLOT_BYTES))
         .div_ceil(PAGE_ALIGN_BYTES)
         * PAGE_ALIGN_BYTES;
-    let mut candidates = vec![aligned_req];
-    for fallback in [2 * 1024 * 1024, 1024 * 1024, 256 * 1024, MIN_SLOT_BYTES] {
-        if fallback < aligned_req {
-            candidates.push(fallback);
-        }
-    }
     let mut last_err = None;
-    for slot_bytes in candidates {
-        let total = slot_bytes * usize::from(num_slots);
-        let psn = PSN_COUNTER.fetch_add(137, Ordering::Relaxed) & 0x00FF_FFFF;
-        match driver.open_endpoint(
-            rdma_device,
-            DEFAULT_PORT_NUM,
-            CQ_DEPTH,
-            MAX_SEND_WR,
-            RX_DEPTH,
-            total,
-            total,
-            None,
-            psn,
-        ) {
+    while slot_bytes >= MIN_SLOT_BYTES {
+        let total = slot_bytes * slots;
+        validate_posted_recv_budget(u32::from(num_slots), slot_bytes)?;
+        match open(total, total, None) {
             Ok(ep) => return Ok((ep, slot_bytes, num_slots)),
             Err(e) => last_err = Some(e),
         }
+        slot_bytes = (slot_bytes / 2) & !(PAGE_ALIGN_BYTES - 1);
     }
     Err(last_err.unwrap_or_else(|| CommError::Transport("tb_rdma staging MR probe failed".into())))
 }
 
 impl TbRdmaChannel {
-    /// Bootstraps a UC RDMA link over an already-authenticated P2P TCP stream.
+    /// Bootstraps a UC link over an already-authenticated P2P TCP stream.
     #[allow(clippy::too_many_arguments)]
     pub fn connect_over_tcp(
         driver: &Arc<dyn VerbsDriver>,
@@ -652,9 +733,6 @@ impl TbRdmaChannel {
         ctrl_stream: TcpStream,
         opts: TbRdmaOptions,
     ) -> CommResult<Arc<Self>> {
-        // Zero-SGE posted recvs carry 0 B footprint, always <= 2 MiB/QP.
-        validate_posted_recv_budget(RX_DEPTH, 0)?;
-
         let lease = budget.acquire(rdma_device, 1, 1, 1)?;
         let (endpoint, local_slot_bytes, local_slots) =
             probe_open_endpoint(driver.as_ref(), rdma_device, &opts)?;
@@ -667,9 +745,6 @@ impl TbRdmaChannel {
                 remote_lid: info.lid,
                 remote_qpn: info.qpn,
                 remote_psn: info.psn,
-                remote_rkey: info.recv_rkey,
-                remote_landing_addr: info.recv_addr,
-                remote_landing_len: info.recv_len,
             },
             slot_bytes: local_slot_bytes as u32,
             num_slots: local_slots,
@@ -693,14 +768,19 @@ impl TbRdmaChannel {
             Ok(r)
         })?;
 
+        // Both ends must agree on slot geometry: a SEND larger than the
+        // peer's posted slot is silently dropped by UC.
         let slot_bytes =
             (local_slot_bytes.min(remote_boot.slot_bytes as usize)) & !(PAGE_ALIGN_BYTES - 1);
-        let num_slots = local_slots.min(remote_boot.num_slots).max(1);
+        let num_slots = local_slots
+            .min(remote_boot.num_slots)
+            .max(MIN_STAGING_SLOTS);
         if slot_bytes < MIN_SLOT_BYTES {
             return Err(CommError::InvalidConfig(format!(
                 "negotiated tb_rdma slot_bytes={slot_bytes} < {MIN_SLOT_BYTES}"
             )));
         }
+        validate_posted_recv_budget(u32::from(num_slots), slot_bytes)?;
 
         // Transition INIT -> RTR -> RTS (UC QP, MTU 4096, LID-only).
         endpoint.connect_uc(
@@ -710,12 +790,16 @@ impl TbRdmaChannel {
             DEFAULT_PORT_NUM,
         )?;
 
-        // Pre-post zero-SGE recv WRs before signalling READY to peer.
-        for wr_id in 1..=u64::from(RX_DEPTH) {
-            endpoint.post_recv_zero_sge(wr_id)?;
+        // Post every receive slot before signalling READY to the peer.
+        for idx in 0..u32::from(num_slots) {
+            endpoint.post_recv(
+                RECV_WR_TAG | u64::from(idx),
+                idx as usize * slot_bytes,
+                slot_bytes,
+            )?;
         }
 
-        // Exchange 1-byte READY barrier over TCP so neither side writes before peer is in RTS + RX posted.
+        // 1-byte READY barrier so neither side SENDs before the peer is in RTS with RX posted.
         let mut barrier_w = boot_reader
             .try_clone()
             .map_err(|e| CommError::Transport(format!("clone tb_rdma barrier stream: {e}")))?;
@@ -751,22 +835,32 @@ impl TbRdmaChannel {
             num_slots,
             weight: weight.max(1),
             opts,
-            cq: Mutex::new(CqState::default()),
-            cq_cv: Condvar::new(),
-            send: Mutex::new(SendState {
-                next_seq: 1,
-                next_wr_id: 1,
-                in_flight: vec![None; usize::from(num_slots)],
+            st: Mutex::new(LinkState {
+                tx_next_seq: 1,
+                tx_peer_credits: 0,
+                tx_inflight_wr: 0,
+                tx_next_wr: 1,
+                rx_next_seq: 1,
+                rx_arrived: BTreeMap::new(),
+                rx_ready: VecDeque::new(),
+                rx_freed: 0,
+                rx_advertised: 0,
+                rx_unadv_data: 0,
+                rx_progress_at: Instant::now(),
+                rx_nack: None,
+                fatal: None,
             }),
-            recv: Mutex::new(RecvState { next_seq: 1 }),
+            cv: Condvar::new(),
+            send_lock: Mutex::new(()),
+            recv_lock: Mutex::new(()),
             ctrl_writer: Mutex::new(ctrl_writer),
-            next_recv_wr_id: AtomicU64::new(u64::from(RX_DEPTH) + 1),
             shutdown: AtomicBool::new(false),
             ctrl_thread: Mutex::new(None),
             _lease: lease,
         });
 
-        // Spawn background TCP control watcher for UC LossNack, TCP fallback chunks, and peer-death EOF.
+        // Background TCP control watcher: NACK retransmits, fallback chunks,
+        // credit updates, and peer-death EOF.
         let chan_weak = Arc::downgrade(&chan);
         let handle = std::thread::Builder::new()
             .name(format!("pie-tb-rdma-ctrl-p{peer_rank}"))
@@ -818,47 +912,54 @@ impl TbRdmaChannel {
         self.slot_bytes
     }
 
+    #[must_use]
+    pub fn num_slots(&self) -> u8 {
+        self.num_slots
+    }
+
+    fn slots(&self) -> u64 {
+        u64::from(self.num_slots)
+    }
+
     fn max_chunk_payload(&self) -> usize {
-        self.slot_bytes.saturating_sub(SLOT_HEADER_BYTES)
+        self.slot_bytes - MSG_HEADER_BYTES
+    }
+
+    /// UC credits left: peer receive slots not holding an unfreed message of ours.
+    fn credits_left(&self, st: &LinkState) -> u64 {
+        let outstanding = (st.tx_next_seq - 1).saturating_sub(st.tx_peer_credits);
+        self.slots().saturating_sub(outstanding)
+    }
+
+    /// Data keeps one credit in reserve for a credit update when there are enough slots.
+    fn data_credit_floor(&self) -> u64 {
+        if self.num_slots >= 4 { 2 } else { 1 }
     }
 
     fn mark_fatal(&self, reason: String) {
-        let mut st = self.cq.lock().unwrap();
+        let mut st = self.st.lock().unwrap();
         if st.fatal.is_none() {
             st.fatal = Some(reason);
         }
-        self.cq_cv.notify_all();
+        self.cv.notify_all();
     }
 
-    fn handle_ctrl_frame(&self, frame: CtrlFrame) {
-        match frame {
-            CtrlFrame::LossNack { seq } => {
-                let mut st = self.cq.lock().unwrap();
-                st.nack_requests.push_back(seq);
-                self.cq_cv.notify_all();
-            }
-            CtrlFrame::FallbackChunk {
-                tag,
-                seq,
-                total_len,
-                data,
-            } => {
-                let mut st = self.cq.lock().unwrap();
-                st.rx_fallback.insert(seq, (tag, total_len, data));
-                self.cq_cv.notify_all();
-            }
-            CtrlFrame::CreditAck { slot, seq } => {
-                let mut st = self.cq.lock().unwrap();
-                st.rx_acks.push_back((slot, (seq as u32) & IMM_SEQ_MASK));
-                self.cq_cv.notify_all();
-            }
-            CtrlFrame::Abort { reason } => {
-                self.mark_fatal(format!(
-                    "tb_rdma peer {} aborted link: {reason}",
-                    self.peer_rank
-                ));
-            }
+    fn abort(&self, st: &mut LinkState, reason: String) -> CommError {
+        if st.fatal.is_none() {
+            st.fatal = Some(reason.clone());
         }
+        let _ = self.send_ctrl(&CtrlFrame::Abort {
+            reason: reason.clone(),
+        });
+        self.cv.notify_all();
+        CommError::Transport(reason)
+    }
+
+    fn check_fatal(st: &LinkState) -> CommResult<()> {
+        if let Some(reason) = &st.fatal {
+            return Err(CommError::Disconnected(reason.clone()));
+        }
+        Ok(())
     }
 
     fn send_ctrl(&self, frame: &CtrlFrame) -> CommResult<()> {
@@ -866,436 +967,448 @@ impl TbRdmaChannel {
         write_ctrl_frame(&mut w, frame)
     }
 
-    /// Drains ready CQ entries into the shared mailbox and reposts zero-SGE recvs.
-    fn poll_cq_into_mailbox(&self, st: &mut CqState) -> CommResult<usize> {
-        let mut batch = Vec::with_capacity(16);
+    fn repost(&self, idx: u32) -> CommResult<()> {
+        self.endpoint.post_recv(
+            RECV_WR_TAG | u64::from(idx),
+            idx as usize * self.slot_bytes,
+            self.slot_bytes,
+        )
+    }
+
+    fn note_peer_credits(st: &mut LinkState, credits: u64) {
+        if credits > st.tx_peer_credits {
+            st.tx_peer_credits = credits;
+        }
+    }
+
+    fn handle_ctrl_frame(&self, frame: CtrlFrame) {
+        let mut st = self.st.lock().unwrap();
+        let res = match frame {
+            CtrlFrame::LossNack { seq } => self.retransmit(&mut st, seq),
+            CtrlFrame::Fallback { wire } => self.on_fallback(&mut st, wire),
+            CtrlFrame::Credit { credits } => {
+                Self::note_peer_credits(&mut st, credits);
+                Ok(())
+            }
+            CtrlFrame::CreditRequest => self.progress(&mut st).and_then(|()| {
+                st.rx_advertised = st.rx_freed;
+                st.rx_unadv_data = 0;
+                self.send_ctrl(&CtrlFrame::Credit {
+                    credits: st.rx_freed,
+                })
+            }),
+            CtrlFrame::Abort { reason } => {
+                if st.fatal.is_none() {
+                    st.fatal = Some(format!(
+                        "tb_rdma peer {} aborted link: {reason}",
+                        self.peer_rank
+                    ));
+                }
+                Ok(())
+            }
+        };
+        if let Err(e) = res
+            && st.fatal.is_none()
+        {
+            st.fatal = Some(format!("tb_rdma peer {} control: {e}", self.peer_rank));
+        }
+        self.cv.notify_all();
+    }
+
+    /// Answers a `LossNack` by resending `seq` over TCP from its send slot,
+    /// which cannot have been reused: reuse needs the peer to free `seq` first.
+    fn retransmit(&self, st: &mut LinkState, seq: u64) -> CommResult<()> {
+        if seq >= st.tx_next_seq || seq <= st.tx_peer_credits {
+            return Ok(()); // not sent yet (slow sender) or already consumed
+        }
+        if self.opts.abort_on_loss {
+            return Err(self.abort(
+                st,
+                format!("UC packet loss on seq={seq} (abort_on_loss=true)"),
+            ));
+        }
+        let off = (seq % self.slots()) as usize * self.slot_bytes;
+        let mut raw = [0u8; MSG_HEADER_BYTES];
+        self.endpoint.read_send_buf(off, &mut raw)?;
+        let Some(hdr) = MsgHeader::decode(&raw).filter(|h| h.seq == seq) else {
+            return Err(CommError::Transport(format!(
+                "tb_rdma send slot for seq={seq} no longer holds it"
+            )));
+        };
+        let mut wire = vec![0u8; MSG_HEADER_BYTES + hdr.chunk_len as usize];
+        self.endpoint.read_send_buf(off, &mut wire)?;
+        self.send_ctrl(&CtrlFrame::Fallback { wire })
+    }
+
+    fn on_fallback(&self, st: &mut LinkState, wire: Vec<u8>) -> CommResult<()> {
+        let Some(hdr) = MsgHeader::decode(&wire)
+            .filter(|h| wire.len() == MSG_HEADER_BYTES + h.chunk_len as usize)
+        else {
+            return Err(CommError::Transport(
+                "tb_rdma malformed fallback frame".into(),
+            ));
+        };
+        Self::note_peer_credits(st, hdr.credits);
+        let item = RxItem {
+            hdr,
+            body: RxBody::Bytes(wire[MSG_HEADER_BYTES..].to_vec()),
+        };
+        if hdr.seq >= st.rx_next_seq && !st.rx_arrived.contains_key(&hdr.seq) {
+            st.rx_arrived.insert(hdr.seq, item);
+            st.rx_progress_at = Instant::now();
+        }
+        self.deliver(st)
+    }
+
+    /// Reaps CQ entries: send completions, and landed receive slots by seq.
+    fn poll_once(&self, st: &mut LinkState) -> CommResult<usize> {
+        let mut batch = Vec::with_capacity(32);
         let n = self.endpoint.poll_cq(&mut batch)?;
         for wc in batch {
             if wc.status != 0 {
-                let msg = format!(
-                    "tb_rdma peer {} CQ completion error status={} opcode={:?} wr_id={}",
-                    self.peer_rank, wc.status, wc.opcode, wc.wr_id
-                );
                 if st.fatal.is_none() {
-                    st.fatal = Some(msg);
+                    st.fatal = Some(format!(
+                        "tb_rdma peer {} CQ completion error status={} opcode={:?} wr_id={:#x}",
+                        self.peer_rank, wc.status, wc.opcode, wc.wr_id
+                    ));
                 }
-                self.cq_cv.notify_all();
                 continue;
             }
-            match wc.opcode {
-                WcOpcode::RdmaWrite => {
-                    st.send_done.push_back(wc.wr_id);
-                    self.cq_cv.notify_all();
+            if wc.wr_id & RECV_WR_TAG == 0 {
+                st.tx_inflight_wr = st.tx_inflight_wr.saturating_sub(1);
+                continue;
+            }
+            let idx = (wc.wr_id & 0xFFFF) as u32;
+            let byte_len = wc.byte_len as usize;
+            let mut raw = [0u8; MSG_HEADER_BYTES];
+            if byte_len >= MSG_HEADER_BYTES {
+                self.endpoint
+                    .read_recv_buf(idx as usize * self.slot_bytes, &mut raw)?;
+            }
+            let hdr = MsgHeader::decode(&raw)
+                .filter(|h| MSG_HEADER_BYTES + h.chunk_len as usize <= byte_len);
+            let Some(hdr) = hdr else {
+                // Runt or corrupt header: drop it; a gap or stall NACK recovers.
+                self.repost(idx)?;
+                if self.opts.abort_on_loss {
+                    return Err(self.abort(st, "tb_rdma corrupt UC header".into()));
                 }
-                WcOpcode::RecvRdmaWithImm => {
-                    let wr_id = self.next_recv_wr_id.fetch_add(1, Ordering::Relaxed);
-                    let _ = self.endpoint.post_recv_zero_sge(wr_id);
-                    let (kind, slot, seq_low) = decode_imm(wc.imm_data);
-                    match kind {
-                        ImmKind::DataChunk => st.rx_data.push_back((slot, seq_low)),
-                        ImmKind::CreditAck => st.rx_acks.push_back((slot, seq_low)),
-                        ImmKind::Abort => {
-                            if st.fatal.is_none() {
-                                st.fatal = Some(format!(
-                                    "tb_rdma peer {} signalled immediate ABORT",
-                                    self.peer_rank
-                                ));
-                            }
-                        }
+                continue;
+            };
+            Self::note_peer_credits(st, hdr.credits);
+            if hdr.seq < st.rx_next_seq || st.rx_arrived.contains_key(&hdr.seq) {
+                self.repost(idx)?; // duplicate of something already delivered
+                continue;
+            }
+            // Verify the payload as it lands: a corrupt chunk is handled as a
+            // drop, so a seq is either undelivered (and resendable from the
+            // sender's slot) or delivered intact, never in between.
+            if hdr.chunk_len > 0 {
+                let mut body = vec![0u8; hdr.chunk_len as usize];
+                self.endpoint
+                    .read_recv_buf(idx as usize * self.slot_bytes + MSG_HEADER_BYTES, &mut body)?;
+                if crc32_ieee(&body) != hdr.crc32 {
+                    self.repost(idx)?;
+                    if self.opts.abort_on_loss {
+                        return Err(self.abort(
+                            st,
+                            format!(
+                                "tb_rdma CRC mismatch on seq={} (abort_on_loss=true)",
+                                hdr.seq
+                            ),
+                        ));
                     }
-                    self.cq_cv.notify_all();
+                    let seq = st.rx_next_seq;
+                    self.nack(st, seq)?;
+                    continue;
                 }
-                WcOpcode::Other => {}
+            }
+            {
+                st.rx_arrived.insert(
+                    hdr.seq,
+                    RxItem {
+                        hdr,
+                        body: RxBody::Slot(idx),
+                    },
+                );
+                st.rx_progress_at = Instant::now();
             }
         }
         Ok(n)
     }
 
-    fn check_fatal(st: &CqState) -> CommResult<()> {
-        if let Some(reason) = &st.fatal {
-            return Err(CommError::Disconnected(reason.clone()));
+    /// Delivers arrivals in seq order; credit messages free their slot at once.
+    fn deliver(&self, st: &mut LinkState) -> CommResult<()> {
+        while let Some(item) = st.rx_arrived.remove(&st.rx_next_seq) {
+            st.rx_next_seq += 1;
+            if item.hdr.kind == KIND_CREDIT {
+                if let RxBody::Slot(idx) = item.body {
+                    self.repost(idx)?;
+                }
+                st.rx_freed += 1;
+            } else {
+                st.rx_ready.push_back(item);
+            }
         }
+        if !st.rx_arrived.is_empty() {
+            // Later seq landed while `rx_next_seq` did not: UC dropped it.
+            if self.opts.abort_on_loss {
+                let seq = st.rx_next_seq;
+                return Err(self.abort(
+                    st,
+                    format!("UC packet loss on seq={seq} (abort_on_loss=true)"),
+                ));
+            }
+            self.nack(st, st.rx_next_seq)?;
+        }
+        self.maybe_send_credit(st)
+    }
+
+    fn progress(&self, st: &mut LinkState) -> CommResult<()> {
+        self.poll_once(st)?;
+        self.deliver(st)?;
+        self.cv.notify_all();
         Ok(())
     }
 
-    /// Waits for local SQ completion of `wr_id` without a wall-clock timeout:
-    /// only a CQ error, TCP control EOF/reset, or explicit Abort terminates the wait.
-    fn wait_for_send_wr(&self, wr_id: u64) -> CommResult<()> {
-        loop {
-            let mut st = self.cq.lock().unwrap();
-            let _ = self.poll_cq_into_mailbox(&mut st)?;
-            Self::check_fatal(&st)?;
-            if let Some(pos) = st.send_done.iter().position(|&id| id == wr_id) {
-                st.send_done.remove(pos);
-                return Ok(());
-            }
-            let (guard, _) = self
-                .cq_cv
-                .wait_timeout(st, Duration::from_micros(50))
-                .unwrap();
-            drop(guard);
-        }
-    }
-
-    fn retransmit_slot_via_tcp(
-        &self,
-        send_state: &SendState,
-        st: &mut CqState,
-        seq: u64,
-    ) -> CommResult<()> {
-        let slot_idx = (seq as usize) % usize::from(self.num_slots);
-        if self.opts.abort_on_loss {
-            let reason = format!("UC packet loss on seq={seq} (abort_on_loss=true)");
-            let _ = self.send_ctrl(&CtrlFrame::Abort {
-                reason: reason.clone(),
-            });
-            st.fatal = Some(reason.clone());
-            self.cq_cv.notify_all();
-            return Err(CommError::Transport(reason));
-        }
-        if let Some(chunk) = &send_state.in_flight[slot_idx]
-            && chunk.seq == seq
+    /// Sends `LossNack(seq)` at most once per `soft_loss_timeout`.
+    fn nack(&self, st: &mut LinkState, seq: u64) -> CommResult<()> {
+        let now = Instant::now();
+        if let Some((last, at)) = st.rx_nack
+            && last == seq
+            && now.duration_since(at) < self.opts.soft_loss_timeout
         {
-            let frame = CtrlFrame::FallbackChunk {
-                tag: chunk.tag,
-                seq,
-                total_len: chunk.total_len,
-                data: chunk.data.clone(),
-            };
-            self.send_ctrl(&frame)?;
+            return Ok(());
+        }
+        st.rx_nack = Some((seq, now));
+        self.send_ctrl(&CtrlFrame::LossNack { seq })
+    }
+
+    fn maybe_send_credit(&self, st: &mut LinkState) -> CommResult<()> {
+        let unadvertised = st.rx_freed - st.rx_advertised;
+        if st.rx_unadv_data == 0 || unadvertised < (self.slots() / 2).max(1) {
+            return Ok(());
+        }
+        if self.credits_left(st) >= 1 {
+            self.post_msg(st, KIND_CREDIT, 0, 0, &[], 0)?;
+        } else {
+            st.rx_advertised = st.rx_freed;
+            st.rx_unadv_data = 0;
+            self.send_ctrl(&CtrlFrame::Credit {
+                credits: st.rx_freed,
+            })?;
         }
         Ok(())
     }
 
-    fn service_nacks(&self, send_state: &SendState, st: &mut CqState) -> CommResult<()> {
-        while let Some(seq) = st.nack_requests.pop_front() {
-            self.retransmit_slot_via_tcp(send_state, st, seq)?;
-        }
-        Ok(())
-    }
-
-    /// Waits for `CREDIT_ACK(expected_slot, expected_seq)` without ever giving up
-    /// on a wall-clock timer (a slow live peer, e.g. 32B prefill, is never killed).
-    ///
-    /// `soft_loss_timeout` is strictly a **sender-side retransmit trigger**: if
-    /// the posted UC chunk's ACK has not returned after `soft_loss_timeout`, the
-    /// sender retransmits the chunk once over the reliable TCP control channel
-    /// (receiver deduplicates by `seq`) and continues waiting until ACK or fatal fault.
-    fn wait_for_credit_ack(
+    /// Writes one message into send slot `seq % num_slots` and posts it as a UC `SEND`.
+    /// Caller guarantees a credit, which also guarantees that slot is free.
+    fn post_msg(
         &self,
-        send_state: &mut SendState,
-        expected_slot: u8,
-        expected_seq: u64,
+        st: &mut LinkState,
+        kind: u32,
+        tag: u32,
+        total_len: u32,
+        chunk: &[u8],
+        crc32: u32,
     ) -> CommResult<()> {
-        let retransmit_at = Instant::now() + self.opts.soft_loss_timeout;
-        let expected_low = (expected_seq as u32) & IMM_SEQ_MASK;
-        let mut retransmitted = false;
-        loop {
-            let mut st = self.cq.lock().unwrap();
-            let _ = self.poll_cq_into_mailbox(&mut st)?;
-            Self::check_fatal(&st)?;
-            self.service_nacks(send_state, &mut st)?;
-            if let Some(pos) = st
-                .rx_acks
-                .iter()
-                .position(|&(slot, seq_low)| slot == expected_slot && seq_low == expected_low)
-            {
-                st.rx_acks.remove(pos);
-                send_state.in_flight[usize::from(expected_slot)] = None;
-                return Ok(());
+        while st.tx_inflight_wr + 1 >= MAX_SEND_WR as usize {
+            self.poll_once(st)?;
+            Self::check_fatal(st)?;
+        }
+        let seq = st.tx_next_seq;
+        st.tx_next_seq += 1;
+        let off = (seq % self.slots()) as usize * self.slot_bytes;
+        let hdr = MsgHeader {
+            kind,
+            tag,
+            total_len,
+            seq,
+            chunk_len: chunk.len() as u32,
+            crc32,
+            credits: st.rx_freed,
+        };
+        st.rx_advertised = st.rx_freed;
+        st.rx_unadv_data = 0;
+        self.endpoint.write_send_buf(off, &hdr.encode())?;
+        if !chunk.is_empty() {
+            self.endpoint
+                .write_send_buf(off + MSG_HEADER_BYTES, chunk)?;
+        }
+        let wr_id = st.tx_next_wr;
+        st.tx_next_wr += 1;
+        // Pad to the full slot: the peer's receive SGE is `slot_bytes` and a
+        // shorter multi-packet SEND would complete there with LOC_LEN_ERR.
+        self.endpoint.post_send(wr_id, off, self.slot_bytes)?;
+        st.tx_inflight_wr += 1;
+        Ok(())
+    }
+
+    /// Releases the state lock briefly: spins for the first `SPIN_FOR`, then sleeps on the condvar.
+    fn pause<'a>(
+        &'a self,
+        st: std::sync::MutexGuard<'a, LinkState>,
+        since: Instant,
+    ) -> std::sync::MutexGuard<'a, LinkState> {
+        if since.elapsed() < SPIN_FOR {
+            drop(st);
+            for _ in 0..64 {
+                std::hint::spin_loop();
             }
-            if !retransmitted && Instant::now() >= retransmit_at {
-                retransmitted = true;
-                self.retransmit_slot_via_tcp(send_state, &mut st, expected_seq)?;
-            }
-            let (guard, _) = self
-                .cq_cv
+            self.st.lock().unwrap()
+        } else {
+            self.cv
                 .wait_timeout(st, Duration::from_micros(50))
-                .unwrap();
-            drop(guard);
+                .unwrap()
+                .0
         }
     }
 
-    /// Sends an arbitrary byte payload (`0..=MAX_TB_RDMA_FRAME_BYTES`) in slot-sized
-    /// `IBV_WR_RDMA_WRITE_WITH_IMM` chunks with ping-pong double-buffered credits.
+    /// Sends a byte payload (`0..=MAX_TB_RDMA_FRAME_BYTES`) as slot-sized UC `SEND` chunks.
+    ///
+    /// Returns once every chunk is posted; the send slots keep each chunk
+    /// until the peer frees it, which is what a loss retransmit reads from.
     pub fn send_payload(&self, tag: u32, data: &[u8]) -> CommResult<()> {
-        let total_len = u32::try_from(data.len())
-            .map_err(|_| CommError::Transport("tb_rdma payload exceeds u32".into()))?;
-        let max_chunk = self.max_chunk_payload();
-        let mut send_state = self.send.lock().unwrap();
-
-        let mut offset = 0usize;
-        let mut sent_any = false;
-        while offset < data.len() || !sent_any {
-            sent_any = true;
-            let end = (offset + max_chunk).min(data.len());
-            let chunk = &data[offset..end];
-            let seq = send_state.next_seq;
-            send_state.next_seq += 1;
-            let slot = (seq % u64::from(self.num_slots)) as u8;
-
-            // If this slot still holds a prior unacknowledged chunk (double-buffering full),
-            // wait for its credit ACK before reusing the remote landing slot.
-            if let Some(prev_seq) = send_state.in_flight[usize::from(slot)]
-                .as_ref()
-                .map(|c| c.seq)
-            {
-                self.wait_for_credit_ack(&mut send_state, slot, prev_seq)?;
-            }
-
-            let hdr = SlotHeader {
-                tag,
-                seq,
-                total_len,
-                chunk_len: chunk.len() as u32,
-                crc32: crc32_ieee(chunk),
-                flags: 0,
-            };
-            let slot_offset = usize::from(slot) * self.slot_bytes;
-            let wire_len = SLOT_HEADER_BYTES + chunk.len();
-            self.endpoint.write_send_buf(slot_offset, &hdr.encode())?;
-            if !chunk.is_empty() {
-                self.endpoint
-                    .write_send_buf(slot_offset + SLOT_HEADER_BYTES, chunk)?;
-            }
-
-            // Cache chunk for TCP fallback retransmission if UC drops a packet.
-            send_state.in_flight[usize::from(slot)] = Some(InFlightChunk {
-                seq,
-                tag,
-                total_len,
-                data: chunk.to_vec(),
-            });
-
-            let wr_id = send_state.next_wr_id;
-            send_state.next_wr_id += 1;
-            let remote_addr = self.remote.remote_landing_addr + slot_offset as u64;
-            let imm = encode_imm(ImmKind::DataChunk, slot, seq);
-            self.endpoint.post_write_with_imm(
-                wr_id,
-                slot_offset,
-                wire_len,
-                remote_addr,
-                self.remote.remote_rkey,
-                imm,
-            )?;
-            self.wait_for_send_wr(wr_id)?;
-
-            offset = end;
+        if data.len() > MAX_TB_RDMA_FRAME_BYTES {
+            return Err(CommError::Transport(format!(
+                "tb_rdma payload {} exceeds limit",
+                data.len()
+            )));
         }
-
-        // Wait for all remaining in-flight slots of this message in ascending `seq`
-        // order so head-of-line UC packet loss (e.g. seq=1 in slot 1 while seq=2
-        // sits in slot 0) is always retransmitted and acknowledged first.
-        let mut pending: Vec<(u64, u8)> = send_state
-            .in_flight
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| slot.as_ref().map(|c| (c.seq, idx as u8)))
-            .collect();
-        pending.sort_unstable_by_key(|&(seq, _)| seq);
-        for (pending_seq, slot_idx) in pending {
-            self.wait_for_credit_ack(&mut send_state, slot_idx, pending_seq)?;
+        let total_len = data.len() as u32;
+        let _serial = self.send_lock.lock().unwrap();
+        let max_chunk = self.max_chunk_payload();
+        let empty: [&[u8]; 1] = [&[]];
+        let chunks: Box<dyn Iterator<Item = &[u8]>> = if data.is_empty() {
+            Box::new(empty.into_iter())
+        } else {
+            Box::new(data.chunks(max_chunk))
+        };
+        for chunk in chunks {
+            let crc = crc32_ieee(chunk);
+            let mut st = self.st.lock().unwrap();
+            let since = Instant::now();
+            let mut asked: Option<Instant> = None;
+            loop {
+                self.progress(&mut st)?;
+                Self::check_fatal(&st)?;
+                if self.credits_left(&st) >= self.data_credit_floor() {
+                    break;
+                }
+                // Starved: the peer may hold credits it has no reason to send.
+                if since.elapsed() >= STARVE_REQUEST_AFTER
+                    && asked.is_none_or(|t| t.elapsed() >= self.opts.soft_loss_timeout)
+                {
+                    asked = Some(Instant::now());
+                    self.send_ctrl(&CtrlFrame::CreditRequest)?;
+                }
+                st = self.pause(st, since);
+            }
+            self.post_msg(&mut st, KIND_DATA, tag, total_len, chunk, crc)?;
         }
         Ok(())
     }
 
-    fn send_credit_ack(&self, slot: u8, seq: u64, send_via_tcp: bool) -> CommResult<()> {
-        if send_via_tcp {
-            return self.send_ctrl(&CtrlFrame::CreditAck { slot, seq });
-        }
-        let remote_addr =
-            self.remote.remote_landing_addr + (usize::from(slot) * self.slot_bytes) as u64;
-        let imm = encode_imm(ImmKind::CreditAck, slot, seq);
-        // Zero-byte RDMA_WRITE_WITH_IMM (~7.5 µs RTT) carries credit ACK without touching send buf.
-        let wr_id = (1u64 << 62) | (seq & 0x3FFF_FFFF_FFFF_FFFF);
-        self.endpoint.post_write_with_imm(
-            wr_id,
-            0,
-            0,
-            remote_addr,
-            self.remote.remote_rkey,
-            imm,
-        )?;
-        self.wait_for_send_wr(wr_id)
-    }
-
-    /// Waits for chunk `expected_seq` with **ZERO wall-clock timer**: upstream
-    /// may legitimately take tens of seconds (e.g. 32B prefill) before sending.
-    ///
-    /// Deduplicates stale `seq < expected_seq` completions/fallbacks cleanly
-    /// (silently re-ACKing them so sender-side retransmits are 100% idempotent)
-    /// and emits `LossNack` ONLY upon actively observing a CRC/header-corrupt slot.
-    fn recv_one_chunk(&self, expected_tag: u32, expected_seq: u64) -> CommResult<(usize, Vec<u8>)> {
-        let expected_slot = (expected_seq % u64::from(self.num_slots)) as u8;
-        let expected_low = (expected_seq as u32) & IMM_SEQ_MASK;
-        let mut nack_sent = false;
-
-        loop {
-            let mut st = self.cq.lock().unwrap();
-            let _ = self.poll_cq_into_mailbox(&mut st)?;
+    /// Receives the next data chunk (with **no** wall-clock give-up: an
+    /// upstream 32B prefill may legitimately take tens of seconds) into
+    /// `dst`, returning the message's `total_len`.
+    fn recv_chunk(&self, expected_tag: u32, dst: &mut Dst<'_>) -> CommResult<usize> {
+        let mut st = self.st.lock().unwrap();
+        let since = Instant::now();
+        let item = loop {
+            self.progress(&mut st)?;
             Self::check_fatal(&st)?;
-
-            // Discard & re-ACK any stale duplicate fallback chunks with `seq < expected_seq`.
-            let stale_fallbacks: Vec<u64> = st
-                .rx_fallback
-                .keys()
-                .copied()
-                .filter(|&s| s < expected_seq)
-                .collect();
-            for stale_seq in stale_fallbacks {
-                st.rx_fallback.remove(&stale_seq);
-                let stale_slot = (stale_seq % u64::from(self.num_slots)) as u8;
-                let _ = self.send_ctrl(&CtrlFrame::CreditAck {
-                    slot: stale_slot,
-                    seq: stale_seq,
-                });
+            if let Some(item) = st.rx_ready.pop_front() {
+                break item;
             }
-
-            // Discard any stale duplicate RDMA `rx_data` notifications from an already-consumed seq.
-            let mut stale_rdma = Vec::new();
-            st.rx_data.retain(|&(slot, seq_low)| {
-                let diff = expected_low.wrapping_sub(seq_low) & IMM_SEQ_MASK;
-                let is_stale = diff > 0 && diff < (IMM_SEQ_MASK / 2);
-                if is_stale {
-                    stale_rdma.push((slot, expected_seq.saturating_sub(u64::from(diff))));
-                    false
-                } else {
-                    true
-                }
-            });
-            if !stale_rdma.is_empty() {
-                drop(st);
-                for (slot, seq) in stale_rdma {
-                    let _ = self.send_credit_ack(slot, seq, true);
-                }
-                continue;
+            // Nothing deliverable: a tail drop is indistinguishable from a
+            // slow peer, so keep asking (cheap, never fatal).
+            if st.rx_progress_at.elapsed() >= self.opts.soft_loss_timeout {
+                let seq = st.rx_next_seq;
+                self.nack(&mut st, seq)?;
             }
+            st = self.pause(st, since);
+        };
+        drop(st);
 
-            // 1. Check out-of-band TCP fallback delivery (from sender retransmit or CRC NACK).
-            if let Some((tag, total_len, data)) = st.rx_fallback.remove(&expected_seq) {
-                // Also drop any matching RDMA completion already queued for this same seq.
-                st.rx_data
-                    .retain(|&(slot, seq_low)| !(slot == expected_slot && seq_low == expected_low));
-                drop(st);
-                if tag != expected_tag {
-                    return Err(CommError::Transport(format!(
-                        "tb_rdma fallback tag mismatch: expected {expected_tag:#x}, got {tag:#x}"
-                    )));
-                }
-                self.send_credit_ack(expected_slot, expected_seq, true)?;
-                return Ok((total_len as usize, data));
-            }
-
-            // 2. Check fast-path UC RDMA_WRITE_WITH_IMM landing completion.
-            if let Some(pos) = st
-                .rx_data
-                .iter()
-                .position(|&(slot, seq_low)| slot == expected_slot && seq_low == expected_low)
-            {
-                st.rx_data.remove(pos);
-                drop(st);
-                let slot_offset = usize::from(expected_slot) * self.slot_bytes;
-                let mut hdr_raw = [0u8; SLOT_HEADER_BYTES];
-                self.endpoint.read_recv_buf(slot_offset, &mut hdr_raw)?;
-                let mut parsed = None;
-                if let Ok(h) = SlotHeader::decode(&hdr_raw)
-                    && h.seq == expected_seq
-                    && h.tag == expected_tag
-                    && (h.chunk_len as usize) <= self.max_chunk_payload()
-                {
-                    let mut data = vec![0u8; h.chunk_len as usize];
-                    if !data.is_empty() {
-                        self.endpoint
-                            .read_recv_buf(slot_offset + SLOT_HEADER_BYTES, &mut data)?;
-                    }
-                    if crc32_ieee(&data) == h.crc32 {
-                        parsed = Some((h.total_len as usize, data));
-                    }
-                }
-                if let Some((total_len, data)) = parsed {
-                    self.send_credit_ack(expected_slot, expected_seq, false)?;
-                    return Ok((total_len, data));
-                }
-                if self.opts.abort_on_loss {
-                    let reason = format!(
-                        "tb_rdma CRC/header corruption on seq={expected_seq} (abort_on_loss=true)"
-                    );
-                    let _ = self.send_ctrl(&CtrlFrame::Abort {
-                        reason: reason.clone(),
-                    });
-                    self.mark_fatal(reason.clone());
-                    return Err(CommError::Transport(reason));
-                }
-                if !nack_sent {
-                    nack_sent = true;
-                    self.send_ctrl(&CtrlFrame::LossNack { seq: expected_seq })?;
-                }
-                continue;
-            }
-
-            let (guard, _) = self
-                .cq_cv
-                .wait_timeout(st, Duration::from_micros(50))
-                .unwrap();
-            drop(guard);
+        let hdr = item.hdr;
+        if hdr.tag != expected_tag {
+            return Err(CommError::Transport(format!(
+                "tb_rdma tag mismatch on seq={}: expected {expected_tag:#x}, got {:#x}",
+                hdr.seq, hdr.tag
+            )));
         }
+        let total_len = hdr.total_len as usize;
+        let n = hdr.chunk_len as usize;
+        let region = dst.region(total_len, n)?;
+        let slot = match item.body {
+            RxBody::Bytes(bytes) => {
+                region.copy_from_slice(&bytes);
+                None
+            }
+            RxBody::Slot(idx) => {
+                if n > 0 {
+                    self.endpoint
+                        .read_recv_buf(idx as usize * self.slot_bytes + MSG_HEADER_BYTES, region)?;
+                }
+                Some(idx)
+            }
+        };
+        let mut st = self.st.lock().unwrap();
+        if let Some(idx) = slot {
+            self.repost(idx)?;
+        }
+        st.rx_freed += 1;
+        st.rx_unadv_data += 1;
+        self.maybe_send_credit(&mut st)?;
+        self.cv.notify_all();
+        Ok(total_len)
     }
 
-    /// Receives a framed message (`0..=MAX_TB_RDMA_FRAME_BYTES`) across 1..N chunks.
-    pub fn recv_payload(&self, expected_tag: u32) -> CommResult<Vec<u8>> {
-        let mut recv_state = self.recv.lock().unwrap();
-        let first_seq = recv_state.next_seq;
-        recv_state.next_seq += 1;
-        let (total_len, first) = self.recv_one_chunk(expected_tag, first_seq)?;
+    fn recv_message(&self, expected_tag: u32, dst: &mut Dst<'_>) -> CommResult<()> {
+        let _serial = self.recv_lock.lock().unwrap();
+        let total_len = self.recv_chunk(expected_tag, dst)?;
         if total_len > MAX_TB_RDMA_FRAME_BYTES {
             return Err(CommError::Transport(format!(
                 "tb_rdma total_len {total_len} exceeds limit"
             )));
         }
-        if first.len() == total_len {
-            return Ok(first);
-        }
-        if first.len() > total_len {
-            return Err(CommError::SizeMismatch {
-                expected: total_len as u64,
-                actual: first.len() as u64,
-            });
-        }
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(&first);
-        while out.len() < total_len {
-            let seq = recv_state.next_seq;
-            recv_state.next_seq += 1;
-            let (chunk_total, chunk) = self.recv_one_chunk(expected_tag, seq)?;
-            if chunk_total != total_len || out.len() + chunk.len() > total_len {
+        while dst.filled() < total_len {
+            let t = self.recv_chunk(expected_tag, dst)?;
+            if t != total_len {
                 return Err(CommError::SizeMismatch {
                     expected: total_len as u64,
-                    actual: (out.len() + chunk.len()) as u64,
+                    actual: t as u64,
                 });
             }
-            out.extend_from_slice(&chunk);
         }
+        if dst.filled() != total_len {
+            return Err(CommError::SizeMismatch {
+                expected: total_len as u64,
+                actual: dst.filled() as u64,
+            });
+        }
+        Ok(())
+    }
+
+    /// Receives a framed message (`0..=MAX_TB_RDMA_FRAME_BYTES`) across 1..N chunks.
+    pub fn recv_payload(&self, expected_tag: u32) -> CommResult<Vec<u8>> {
+        let mut out = Vec::new();
+        self.recv_message(expected_tag, &mut Dst::Vec(&mut out))?;
         Ok(out)
     }
 
+    /// Receives a message whose length must equal `dst.len()`, copying each
+    /// chunk straight from its landing slot into `dst`.
     pub fn recv_payload_into(&self, expected_tag: u32, dst: &mut [u8]) -> CommResult<()> {
-        let got = self.recv_payload(expected_tag)?;
-        if got.len() != dst.len() {
-            return Err(CommError::SizeMismatch {
-                expected: dst.len() as u64,
-                actual: got.len() as u64,
-            });
-        }
-        dst.copy_from_slice(&got);
-        Ok(())
+        self.recv_message(expected_tag, &mut Dst::Slice(dst, 0))
     }
 }
 
 impl Drop for TbRdmaChannel {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        self.cq_cv.notify_all();
+        self.cv.notify_all();
         if let Ok(mut guard) = self.ctrl_thread.lock()
             && let Some(handle) = guard.take()
         {
@@ -1525,26 +1638,31 @@ pub fn connect_trunks_over_tcp(
 pub mod mock {
     use super::*;
 
+    struct PostedRecv {
+        wr_id: u64,
+        offset: usize,
+        len: usize,
+    }
+
     struct MockQp {
         send_buf: Vec<u8>,
         recv_buf: Vec<u8>,
-        recv_base_addr: u64,
-        recv_rkey: u32,
-        posted_recvs: VecDeque<u64>,
+        posted_recvs: VecDeque<PostedRecv>,
         cq: VecDeque<WcEntry>,
         connected_remote_qpn: Option<u32>,
-        drop_next_writes: usize,
-        corrupt_next_write: bool,
+        drop_next_sends: usize,
+        corrupt_next_send: bool,
     }
 
     #[derive(Default)]
     struct FabricInner {
         next_qpn: u32,
-        next_addr: u64,
         qps: BTreeMap<u32, Arc<Mutex<MockQp>>>,
     }
 
-    /// Shared in-memory mock RDMA fabric connecting simulated macOS TB5 endpoints.
+    /// Shared in-memory UC fabric with macOS TB5 semantics: two-sided
+    /// `SEND`/`RECV` only, `<= 2 MiB` posted receives per QP, and a `SEND`
+    /// with no posted receive (or one too small) silently dropped.
     #[derive(Default)]
     pub struct MockUcFabric {
         inner: Mutex<FabricInner>,
@@ -1556,34 +1674,37 @@ pub mod mock {
             Arc::new(Self {
                 inner: Mutex::new(FabricInner {
                     next_qpn: 100,
-                    next_addr: 0x1000_0000,
                     qps: BTreeMap::new(),
                 }),
             })
         }
 
-        /// Drops the next `count` outgoing `RDMA_WRITE_WITH_IMM` packets from `src_qpn`
-        /// (simulating silent UC packet loss; local SQ completion still succeeds!).
-        pub fn drop_next_writes(&self, src_qpn: u32, count: usize) {
-            if let Some(qp) = self.inner.lock().unwrap().qps.get(&src_qpn).cloned() {
-                qp.lock().unwrap().drop_next_writes += count;
+        fn qp(&self, qpn: u32) -> Option<Arc<Mutex<MockQp>>> {
+            self.inner.lock().unwrap().qps.get(&qpn).cloned()
+        }
+
+        /// Drops the next `count` outgoing `SEND`s from `src_qpn` on the wire
+        /// (silent UC loss: the local send completion still succeeds).
+        pub fn drop_next_sends(&self, src_qpn: u32, count: usize) {
+            if let Some(qp) = self.qp(src_qpn) {
+                qp.lock().unwrap().drop_next_sends += count;
             }
         }
 
-        /// Flips a payload byte on the next outgoing `RDMA_WRITE_WITH_IMM` from `src_qpn`.
-        pub fn corrupt_next_write(&self, src_qpn: u32) {
-            if let Some(qp) = self.inner.lock().unwrap().qps.get(&src_qpn).cloned() {
-                qp.lock().unwrap().corrupt_next_write = true;
+        /// Flips the first payload byte of the next outgoing `SEND` from `src_qpn` that carries data.
+        pub fn corrupt_next_send(&self, src_qpn: u32) {
+            if let Some(qp) = self.qp(src_qpn) {
+                qp.lock().unwrap().corrupt_next_send = true;
             }
         }
 
         /// Injects a fatal non-zero `ibv_wc_status` into `qpn`'s CQ (simulating peer death).
         pub fn inject_cq_error(&self, qpn: u32, status: i32) {
-            if let Some(qp) = self.inner.lock().unwrap().qps.get(&qpn).cloned() {
+            if let Some(qp) = self.qp(qpn) {
                 qp.lock().unwrap().cq.push_back(WcEntry {
                     wr_id: 0xDEAD,
                     status,
-                    opcode: WcOpcode::RdmaWrite,
+                    opcode: WcOpcode::Send,
                     byte_len: 0,
                     imm_data: 0,
                 });
@@ -1637,19 +1758,14 @@ pub mod mock {
             let mut inner = self.fabric.inner.lock().unwrap();
             let qpn = inner.next_qpn;
             inner.next_qpn += 1;
-            let recv_base_addr = inner.next_addr;
-            inner.next_addr += (recv_bytes as u64).next_multiple_of(PAGE_ALIGN_BYTES as u64);
-            let recv_rkey = 0xBEEF_0000 ^ qpn;
             let qp = Arc::new(Mutex::new(MockQp {
                 send_buf: vec![0u8; send_bytes],
                 recv_buf: vec![0u8; recv_bytes],
-                recv_base_addr,
-                recv_rkey,
                 posted_recvs: VecDeque::new(),
                 cq: VecDeque::new(),
                 connected_remote_qpn: None,
-                drop_next_writes: 0,
-                corrupt_next_write: false,
+                drop_next_sends: 0,
+                corrupt_next_send: false,
             }));
             inner.qps.insert(qpn, Arc::clone(&qp));
             let info = LocalEndpointInfo {
@@ -1657,8 +1773,8 @@ pub mod mock {
                 lid: (qpn & 0xFFFF) as u16,
                 qpn,
                 psn: local_psn & 0x00FF_FFFF,
-                recv_rkey,
-                recv_addr: recv_base_addr,
+                recv_rkey: 0, // macOS TB5 MRs report rkey = 0
+                recv_addr: 0,
                 recv_len: recv_bytes as u64,
                 send_len: send_bytes as u64,
             };
@@ -1686,107 +1802,101 @@ pub mod mock {
             Ok(())
         }
 
-        fn post_recv_zero_sge(&self, wr_id: u64) -> CommResult<()> {
-            self.qp.lock().unwrap().posted_recvs.push_back(wr_id);
+        fn post_recv(&self, wr_id: u64, offset: usize, len: usize) -> CommResult<()> {
+            let mut qp = self.qp.lock().unwrap();
+            if offset.saturating_add(len) > qp.recv_buf.len() {
+                return Err(CommError::Transport(
+                    "mock post_recv SGE out of bounds".into(),
+                ));
+            }
+            let posted: usize = qp.posted_recvs.iter().map(|r| r.len).sum();
+            if posted + len > MAX_POSTED_RECV_BYTES_PER_QP {
+                return Err(CommError::InvalidConfig(format!(
+                    "mock UC QP posted receives {} B exceed the macOS TB5 limit of \
+                     {MAX_POSTED_RECV_BYTES_PER_QP} B",
+                    posted + len
+                )));
+            }
+            qp.posted_recvs.push_back(PostedRecv { wr_id, offset, len });
             Ok(())
         }
 
-        fn post_write_with_imm(
-            &self,
-            wr_id: u64,
-            local_offset: usize,
-            len: usize,
-            remote_addr: u64,
-            remote_rkey: u32,
-            imm_data: u32,
-        ) -> CommResult<()> {
-            let (remote_qpn, payload, dropped, corrupt) = {
+        fn post_send(&self, wr_id: u64, offset: usize, len: usize) -> CommResult<()> {
+            let (remote_qpn, mut payload, dropped, corrupt) = {
                 let mut local = self.qp.lock().unwrap();
                 let Some(rqpn) = local.connected_remote_qpn else {
                     return Err(CommError::Transport("mock UC QP not connected".into()));
                 };
-                if local_offset.saturating_add(len) > local.send_buf.len() {
+                if offset.saturating_add(len) > local.send_buf.len() {
                     return Err(CommError::Transport(
                         "mock UC send offset out of bounds".into(),
                     ));
                 }
-                let mut bytes = local.send_buf[local_offset..local_offset + len].to_vec();
-                let dropped = if local.drop_next_writes > 0 {
-                    local.drop_next_writes -= 1;
-                    true
-                } else {
-                    false
-                };
-                let corrupt =
-                    if !dropped && local.corrupt_next_write && bytes.len() > SLOT_HEADER_BYTES {
-                        local.corrupt_next_write = false;
-                        bytes[SLOT_HEADER_BYTES] ^= 0xFF;
-                        true
-                    } else {
-                        false
-                    };
-                // UC local send completion succeeds even if the wire packet is dropped!
+                let bytes = local.send_buf[offset..offset + len].to_vec();
+                let dropped = local.drop_next_sends > 0;
+                if dropped {
+                    local.drop_next_sends -= 1;
+                }
+                let corrupt = !dropped && local.corrupt_next_send && len > MSG_HEADER_BYTES;
+                if corrupt {
+                    local.corrupt_next_send = false;
+                }
+                // UC local send completion succeeds even if the wire packet is dropped.
                 local.cq.push_back(WcEntry {
                     wr_id,
                     status: 0,
-                    opcode: WcOpcode::RdmaWrite,
+                    opcode: WcOpcode::Send,
                     byte_len: len as u32,
                     imm_data: 0,
                 });
                 (rqpn, bytes, dropped, corrupt)
             };
-            let _ = corrupt;
+            if corrupt {
+                payload[MSG_HEADER_BYTES] ^= 0xFF;
+            }
             if dropped {
                 return Ok(());
             }
-            let Some(remote_qp) = self
-                .fabric
-                .inner
-                .lock()
-                .unwrap()
-                .qps
-                .get(&remote_qpn)
-                .cloned()
-            else {
+            let Some(remote_qp) = self.fabric.qp(remote_qpn) else {
                 return Ok(());
             };
             let mut rem = remote_qp.lock().unwrap();
-            if rem.recv_rkey != remote_rkey {
+            // UC has no RNR retry: a SEND with no posted receive, or one larger
+            // than the receive's SGE, is dropped and leaves the receive posted.
+            let Some(front) = rem.posted_recvs.front() else {
+                return Ok(());
+            };
+            if len > front.len {
+                return Ok(());
+            }
+            let recv = rem.posted_recvs.pop_front().unwrap();
+            // macOS TB5: a multi-packet SEND must span as many MTU packets as
+            // the receive SGE, else the receive completes with LOC_LEN_ERR.
+            if len.div_ceil(UC_MTU_BYTES).max(1) != recv.len.div_ceil(UC_MTU_BYTES).max(1) {
                 rem.cq.push_back(WcEntry {
-                    wr_id: 0,
-                    status: 4, // IBV_WC_REM_ACCESS_ERR
-                    opcode: WcOpcode::RecvRdmaWithImm,
-                    byte_len: 0,
+                    wr_id: recv.wr_id,
+                    status: 1, // IBV_WC_LOC_LEN_ERR
+                    opcode: WcOpcode::Recv,
+                    byte_len: len as u32,
                     imm_data: 0,
                 });
                 return Ok(());
             }
-            if len > 0 {
-                let Some(off) = remote_addr.checked_sub(rem.recv_base_addr) else {
-                    return Err(CommError::Transport("mock UC remote_addr underflow".into()));
-                };
-                let off = off as usize;
-                if off + len > rem.recv_buf.len() {
-                    return Err(CommError::Transport("mock UC remote_addr overflow".into()));
-                }
-                rem.recv_buf[off..off + len].copy_from_slice(&payload);
-            }
-            if let Some(recv_wr_id) = rem.posted_recvs.pop_front() {
-                rem.cq.push_back(WcEntry {
-                    wr_id: recv_wr_id,
-                    status: 0,
-                    opcode: WcOpcode::RecvRdmaWithImm,
-                    byte_len: len as u32,
-                    imm_data,
-                });
-            }
+            rem.recv_buf[recv.offset..recv.offset + len].copy_from_slice(&payload);
+            rem.cq.push_back(WcEntry {
+                wr_id: recv.wr_id,
+                status: 0,
+                opcode: WcOpcode::Recv,
+                byte_len: len as u32,
+                imm_data: 0,
+            });
             Ok(())
         }
 
         fn poll_cq(&self, out: &mut Vec<WcEntry>) -> CommResult<usize> {
             let mut qp = self.qp.lock().unwrap();
             let mut count = 0usize;
-            while count < 16
+            while count < 32
                 && let Some(wc) = qp.cq.pop_front()
             {
                 out.push(wc);
@@ -1810,6 +1920,15 @@ pub mod mock {
                 return Err(CommError::Transport("mock read_recv_buf OOB".into()));
             }
             dst.copy_from_slice(&qp.recv_buf[offset..offset + dst.len()]);
+            Ok(())
+        }
+
+        fn read_send_buf(&self, offset: usize, dst: &mut [u8]) -> CommResult<()> {
+            let qp = self.qp.lock().unwrap();
+            if offset + dst.len() > qp.send_buf.len() {
+                return Err(CommError::Transport("mock read_send_buf OOB".into()));
+            }
+            dst.copy_from_slice(&qp.send_buf[offset..offset + dst.len()]);
             Ok(())
         }
     }
@@ -1861,9 +1980,8 @@ mod tests {
     #[test]
     fn uc_verbs_enforces_max_qp_3_and_16kib_align_and_2mib_recv_cap() {
         // 1. Posted-recv budget enforces <= 2 MiB / QP.
-        assert!(validate_posted_recv_budget(RX_DEPTH, 0).is_ok());
-        assert!(validate_posted_recv_budget(64, 32 * 1024).is_ok()); // 2 MiB exact
-        assert!(validate_posted_recv_budget(64, 64 * 1024).is_err()); // 4 MiB rejected
+        assert!(validate_posted_recv_budget(8, 256 * 1024).is_ok()); // 2 MiB exact
+        assert!(validate_posted_recv_budget(8, 512 * 1024).is_err()); // 4 MiB rejected
 
         // 2. External staging enforces 16 KiB alignment.
         let bad_ext = ExternalStaging {
@@ -1898,10 +2016,50 @@ mod tests {
     }
 
     #[test]
-    fn uc_write_with_imm_small_large_and_multi_chunk_roundtrip() {
+    fn mock_refuses_one_sided_writes_like_macos_tb5() {
+        let fabric = MockUcFabric::new();
+        let driver: Arc<dyn VerbsDriver> = MockUcVerbsDriver::new(Arc::clone(&fabric));
+        let ep = driver
+            .open_endpoint("rdma_en1", 1, 64, 16, 16, 4 << 20, 4 << 20, None, 1)
+            .unwrap();
+        let err = ep.post_rdma_write_with_imm(1, 0, 64, 0, 0, 7).unwrap_err();
+        assert!(matches!(err, CommError::Unsupported(_)), "{err:?}");
+        // A short multi-packet SEND into a larger receive fails like the hardware.
+        let (a, b) = {
+            let a = driver
+                .open_endpoint("rdma_en1", 1, 64, 16, 16, 1 << 20, 1 << 20, None, 2)
+                .unwrap();
+            let b = driver
+                .open_endpoint("rdma_en2", 1, 64, 16, 16, 1 << 20, 1 << 20, None, 3)
+                .unwrap();
+            a.connect_uc(0, b.info().qpn, 0, 1).unwrap();
+            b.connect_uc(0, a.info().qpn, 0, 1).unwrap();
+            (a, b)
+        };
+        b.post_recv(RECV_WR_TAG, 0, 64 * 1024).unwrap();
+        a.post_send(1, 0, 32 * 1024).unwrap();
+        let mut wcs = Vec::new();
+        b.poll_cq(&mut wcs).unwrap();
+        assert_eq!(
+            wcs[0].status, 1,
+            "short multi-packet SEND must hit LOC_LEN_ERR"
+        );
+        b.post_recv(RECV_WR_TAG | 1, 0, 64 * 1024).unwrap();
+        a.post_send(2, 0, 64 * 1024 - 100).unwrap();
+        wcs.clear();
+        b.poll_cq(&mut wcs).unwrap();
+        assert_eq!(wcs[0].status, 0, "same packet count completes");
+        // Posted receives are capped at 2 MiB per QP.
+        ep.post_recv(1, 0, 1 << 20).unwrap();
+        ep.post_recv(2, 1 << 20, 1 << 20).unwrap();
+        assert!(ep.post_recv(3, 2 << 20, 16 * 1024).is_err());
+    }
+
+    #[test]
+    fn uc_send_recv_small_large_and_multi_chunk_roundtrip() {
         let fabric = MockUcFabric::new();
         let budget = Arc::new(DeviceBudgetRegistry::default());
-        // Use small 64 KiB slots to force multi-chunk pipelining with double buffering.
+        // Use small 64 KiB slots to force multi-chunk pipelining through the 2-slot credit window.
         let opts = TbRdmaOptions {
             slot_bytes: 64 * 1024,
             num_slots: 2,
@@ -1934,8 +2092,9 @@ mod tests {
         };
         let (a, b) = connect_mock_pair(&fabric, &budget, "rdma_en1", "rdma_en2", opts);
 
-        // 1. Silent UC packet drop -> sender soft_loss_timeout -> TCP fallback retransmit succeeds!
-        fabric.drop_next_writes(a.local_info().qpn, 1);
+        // 1. Silent UC drop of the first chunk -> receiver sees a seq gap -> LossNack ->
+        //    sender resends it over TCP from its still-held send slot.
+        fabric.drop_next_sends(a.local_info().qpn, 1);
         let payload: Vec<u8> = (0..100_000).map(|i| ((i * 31) % 251) as u8).collect();
         let got = std::thread::scope(|s| {
             let h = s.spawn(|| a.send_payload(7, &payload).unwrap());
@@ -1945,8 +2104,8 @@ mod tests {
         });
         assert_eq!(got, payload);
 
-        // 2. Payload corruption -> receiver CRC32 mismatch -> LossNack -> TCP fallback succeeds!
-        fabric.corrupt_next_write(a.local_info().qpn);
+        // 2. Payload corruption -> receiver CRC32 mismatch -> LossNack -> TCP fallback succeeds.
+        fabric.corrupt_next_send(a.local_info().qpn);
         let got2 = std::thread::scope(|s| {
             let h = s.spawn(|| a.send_payload(8, &payload).unwrap());
             let rx = b.recv_payload(8).unwrap();
@@ -1955,7 +2114,19 @@ mod tests {
         });
         assert_eq!(got2, payload);
 
-        // 3. abort_on_loss = true -> cleanly aborts both ends on UC loss without hanging!
+        // 1b. Tail drop (last chunk, nothing behind it): the waiting receiver's
+        //     stall NACK recovers it.
+        let small = b"tail-drop".to_vec();
+        fabric.drop_next_sends(a.local_info().qpn, 1);
+        let got_tail = std::thread::scope(|s| {
+            let h = s.spawn(|| a.send_payload(10, &small).unwrap());
+            let rx = b.recv_payload(10).unwrap();
+            h.join().unwrap();
+            rx
+        });
+        assert_eq!(got_tail, small);
+
+        // 3. abort_on_loss = true -> cleanly aborts both ends on UC loss without hanging.
         let abort_opts = TbRdmaOptions {
             slot_bytes: 64 * 1024,
             num_slots: 2,
@@ -1964,14 +2135,16 @@ mod tests {
             external_staging: None,
         };
         let (c, d) = connect_mock_pair(&fabric, &budget, "rdma_en6", "rdma_en6_b", abort_opts);
-        fabric.drop_next_writes(c.local_info().qpn, 1);
-        let (s_res, r_res) = std::thread::scope(|s| {
-            let h = s.spawn(|| c.send_payload(9, b"drop-me"));
-            let r = d.recv_payload(9);
-            (h.join().unwrap(), r)
-        });
-        assert!(s_res.is_err(), "sender must abort cleanly on UC loss");
+        fabric.drop_next_sends(c.local_info().qpn, 1);
+        // The send itself only posts; the loss is confirmed when the receiver's
+        // stall NACK names a seq the sender did post, and both ends then abort.
+        c.send_payload(9, b"drop-me").unwrap();
+        let r_res = d.recv_payload(9);
         assert!(r_res.is_err(), "receiver must abort cleanly on UC loss");
+        assert!(
+            c.send_payload(9, b"after").is_err(),
+            "sender must be aborted after UC loss"
+        );
     }
 
     #[test]
@@ -2036,8 +2209,8 @@ mod tests {
         assert_eq!(got1, p1);
 
         // B. Slow receiver (>10x soft_loss_timeout delay before calling recv_payload):
-        //    sender triggers soft_loss_timeout TCP fallback retransmit, receiver
-        //    deduplicates by `seq`, and a subsequent transfer succeeds cleanly too.
+        //    the sender starves on credits, asks for them over TCP, and resumes
+        //    once the receiver frees slots; a subsequent transfer succeeds too.
         let got2 = std::thread::scope(|s| {
             let sh = s.spawn(|| a.send_payload(102, &p2).unwrap());
             std::thread::sleep(Duration::from_millis(180));

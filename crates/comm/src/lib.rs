@@ -189,9 +189,6 @@ pub struct TbRdmaPeerEntry {
     pub remote_lid: u16,
     pub remote_qpn: u32,
     pub remote_psn: u32,
-    pub remote_rkey: u32,
-    pub remote_landing_addr: u64,
-    pub remote_landing_len: u64,
 }
 
 /// Optional authentication parameters for cross-node communicators.
