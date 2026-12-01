@@ -606,8 +606,9 @@ extern "C" __global__ void pie_glu_bf16(
             const float inner = kSqrt2OverPi * (g + 0.044715f * g * g * g);
             act = 0.5f * g * (1.0f + tanhf(inner)) * u;
         } else {
-            if (up_cap > 0.0f) u = fminf(fmaxf(u, -up_cap), up_cap);
-            act = (g / (1.0f + expf(-param * g))) * u;
+            // situ: beta * tanh(g / beta) * sigmoid(g) * cap * tanh(u / cap)
+            if (up_cap > 0.0f) u = up_cap * tanhf(u / up_cap);
+            act = (param * tanhf(g / param) / (1.0f + expf(-g))) * u;
         }
         orow[c] = pie::from_f32<pie::bf16>(act * row_w);
     }
