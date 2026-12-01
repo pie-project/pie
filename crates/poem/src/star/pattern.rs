@@ -363,6 +363,12 @@ pub struct DevSnapshot {
     pub max_smem_optin: u32,
     pub ipc_p2p: bool,
     pub max_storage_buffers: u32,
+    /// What a dispatch adds inside a recorded body, in ns (the device
+    /// profile's `[rates] launch_ns`); `None` where unmeasured.
+    pub launch_ns: Option<u32>,
+    /// The rate the last-level caches serve reads at, in GB/s (`[rates]
+    /// cached_gbps`); `None` where unmeasured.
+    pub cached_gbps: Option<f64>,
 }
 
 impl Default for DevSnapshot {
@@ -376,6 +382,8 @@ impl Default for DevSnapshot {
             max_smem_optin: 101376,
             ipc_p2p: false,
             max_storage_buffers: 8,
+            launch_ns: None,
+            cached_gbps: None,
         }
     }
 }
@@ -497,6 +505,14 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
             "max_smem_optin" => Some(heap.alloc(self.0.max_smem_optin as i32)),
             "ipc_p2p" => Some(Star::new_bool(self.0.ipc_p2p)),
             "max_storage_buffers" => Some(heap.alloc(self.0.max_storage_buffers as i32)),
+            "launch_ns" => Some(match self.0.launch_ns {
+                Some(ns) => heap.alloc(i32::try_from(ns).unwrap_or(i32::MAX)),
+                None => Star::new_none(),
+            }),
+            "cached_gbps" => Some(match self.0.cached_gbps {
+                Some(gbps) => heap.alloc(gbps),
+                None => Star::new_none(),
+            }),
             _ => None,
         }
     }
@@ -512,6 +528,8 @@ impl<'v> StarlarkValue<'v> for DevInfoValue {
                 | "max_smem_optin"
                 | "ipc_p2p"
                 | "max_storage_buffers"
+                | "launch_ns"
+                | "cached_gbps"
         )
     }
 }

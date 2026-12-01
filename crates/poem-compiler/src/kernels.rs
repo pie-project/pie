@@ -678,6 +678,8 @@ mod tests {
                 max_smem_optin: 101376,
                 ipc_p2p: true,
                 max_storage_buffers: 8,
+                launch_ns: None,
+                cached_gbps: None,
             };
             for spec in specs {
                 let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
@@ -1895,6 +1897,8 @@ kernel(
                 max_smem_optin: 101376,
                 ipc_p2p: false,
                 max_storage_buffers: 16,
+                launch_ns: None,
+                cached_gbps: None,
             }),
             ("rocm", Platform::Cuda, poem::star::pattern::DevSnapshot {
                 target: "rocm".into(),
@@ -1905,6 +1909,8 @@ kernel(
                 max_smem_optin: 65536,
                 ipc_p2p: false,
                 max_storage_buffers: 16,
+                launch_ns: None,
+                cached_gbps: None,
             }),
             ("metal", Platform::Metal, poem::star::pattern::DevSnapshot {
                 target: "metal".into(),
@@ -1915,6 +1921,8 @@ kernel(
                 max_smem_optin: 32768,
                 ipc_p2p: false,
                 max_storage_buffers: 31,
+                launch_ns: None,
+                cached_gbps: None,
             }),
             ("vulkan", Platform::Vulkan, poem::star::pattern::DevSnapshot {
                 target: "vulkan".into(),
@@ -1925,6 +1933,8 @@ kernel(
                 max_smem_optin: 32768,
                 ipc_p2p: false,
                 max_storage_buffers: 16,
+                launch_ns: None,
+                cached_gbps: None,
             }),
             ("wgpu", Platform::Wgpu, poem::star::pattern::DevSnapshot {
                 target: "wgpu".into(),
@@ -1935,6 +1945,8 @@ kernel(
                 max_smem_optin: 16384,
                 ipc_p2p: false,
                 max_storage_buffers: 8,
+                launch_ns: None,
+                cached_gbps: None,
             }),
             ("cerebras", Platform::Cuda, poem::star::pattern::DevSnapshot {
                 target: "cerebras".into(),
@@ -1945,6 +1957,8 @@ kernel(
                 max_smem_optin: 49152,
                 ipc_p2p: false,
                 max_storage_buffers: 16,
+                launch_ns: None,
+                cached_gbps: None,
             }),
         ];
 

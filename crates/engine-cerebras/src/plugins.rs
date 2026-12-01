@@ -138,6 +138,8 @@ mod tests {
             max_smem_optin: 49_152,
             ipc_p2p: true,
             max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
         };
 
         for spec in packs.specs() {
