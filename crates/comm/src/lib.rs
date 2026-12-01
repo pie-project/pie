@@ -319,6 +319,11 @@ impl CommChannelConfig {
 pub struct CommConfig {
     #[serde(default)]
     pub channels: Vec<CommChannelConfig>,
+    /// Optional explicit root rank for the [`CommGroupKind::OverlayFeedback`]
+    /// channel (required for non-uniform per-stage `TP x PP` where the Eta
+    /// owner's global rank differs from `pp_size.saturating_sub(1) * tp_size`).
+    #[serde(default)]
+    pub overlay_root: Option<u32>,
 }
 
 impl CommConfig {
@@ -449,6 +454,7 @@ mod tests {
                     listen_addr: None,
                 },
             ],
+            overlay_root: None,
         };
         cfg.validate().expect("valid comm config");
         assert!(cfg.channel(CommId(1)).is_some());
@@ -473,6 +479,7 @@ mod tests {
                 topology: crate::CommTopology::Star,
                 listen_addr: None,
             }],
+            overlay_root: None,
         };
         assert!(matches!(
             bad_rank.validate(),
@@ -504,6 +511,7 @@ mod tests {
                     listen_addr: None,
                 },
             ],
+            overlay_root: None,
         };
         assert!(matches!(
             dup_id.validate(),

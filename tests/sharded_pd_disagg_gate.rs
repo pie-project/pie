@@ -450,6 +450,7 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
                             &tp_addr,
                             false,
                         )],
+                        overlay_root: None,
                     },
                     global_analysis: None,
                 },

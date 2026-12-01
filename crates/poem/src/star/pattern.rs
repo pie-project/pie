@@ -2342,7 +2342,11 @@ mod tests {
         let plan = eval_configure_variants(cfg, &call, &dev)
             .expect("configure evaluates")
             .expect("configure matches");
-        assert!(plan.scratch_bytes > u64::from(u32::MAX >> 1), "{}", plan.scratch_bytes);
+        assert!(
+            plan.scratch_bytes > u64::from(u32::MAX >> 1),
+            "{}",
+            plan.scratch_bytes
+        );
     }
 
     #[test]

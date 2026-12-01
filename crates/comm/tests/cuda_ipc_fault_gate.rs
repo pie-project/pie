@@ -50,8 +50,15 @@ fn run_rank1_child(addr: &str) {
         topology: comm::CommTopology::Star,
         listen_addr: None,
     };
-    let gpu =
-        GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0).expect("rank 1 open GpuComm");
+    let gpu = GpuComm::open(
+        &CommConfig {
+            channels: vec![ch],
+            overlay_root: None,
+        },
+        None,
+        0,
+    )
+    .expect("rank 1 open GpuComm");
     let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut stream: rt::cudaStream_t = core::ptr::null_mut();
     // SAFETY: allocating a small test device buffer and stream on device 0.
@@ -144,8 +151,15 @@ fn verify_mid_collective_peer_death(coord: HostCoordinator, label: &str) {
         topology: comm::CommTopology::Star,
         listen_addr: None,
     };
-    let gpu =
-        GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0).expect("rank 0 open GpuComm");
+    let gpu = GpuComm::open(
+        &CommConfig {
+            channels: vec![ch],
+            overlay_root: None,
+        },
+        None,
+        0,
+    )
+    .expect("rank 0 open GpuComm");
 
     let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut stream: rt::cudaStream_t = core::ptr::null_mut();
@@ -295,8 +309,15 @@ fn cuda_ipc_peer_exit_unblocks_captured_graph_with_queued_next_graph_launch() {
         topology: comm::CommTopology::Star,
         listen_addr: None,
     };
-    let gpu =
-        GpuComm::open(&CommConfig { channels: vec![ch] }, None, 0).expect("rank 0 open GpuComm");
+    let gpu = GpuComm::open(
+        &CommConfig {
+            channels: vec![ch],
+            overlay_root: None,
+        },
+        None,
+        0,
+    )
+    .expect("rank 0 open GpuComm");
 
     let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut stream: rt::cudaStream_t = core::ptr::null_mut();

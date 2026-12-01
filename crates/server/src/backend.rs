@@ -1136,6 +1136,13 @@ fn push_pp_edge_channels(
     transport: comm::CommTransportKind,
     auth: &comm::CommAuth,
 ) {
+    let gpu_device_transport = matches!(
+        transport,
+        comm::CommTransportKind::CudaIpc
+            | comm::CommTransportKind::HipIpc
+            | comm::CommTransportKind::Nccl
+            | comm::CommTransportKind::Rccl
+    );
     if s > 0 {
         let idx = s - 1;
         let tp_src = tp_per_stage[idx as usize];
@@ -1147,7 +1154,7 @@ fn push_pp_edge_channels(
                 src_stage: idx,
                 dst_stage: s,
             },
-            transport: if is_1to1 {
+            transport: if is_1to1 || gpu_device_transport {
                 transport
             } else {
                 comm::CommTransportKind::Tcp
@@ -1165,6 +1172,11 @@ fn push_pp_edge_channels(
         let tp_src = tp_per_stage[s as usize];
         let tp_dst = tp_per_stage[(s + 1) as usize];
         let is_1to1 = tp_src == 1 && tp_dst == 1;
+        let edge_transport = if is_1to1 || gpu_device_transport {
+            transport
+        } else {
+            comm::CommTransportKind::Tcp
+        };
         if is_1to1 {
             channels.push(comm::CommChannelConfig {
                 id: engine::wire::CommId(100 + idx),
@@ -1172,7 +1184,7 @@ fn push_pp_edge_channels(
                     src_stage: s,
                     dst_stage: s + 1,
                 },
-                transport,
+                transport: edge_transport,
                 world_size: 2,
                 local_rank: 0,
                 peers: vec![peer_endpoint(1, &edge_addrs[idx as usize])],
@@ -1190,7 +1202,7 @@ fn push_pp_edge_channels(
                     src_stage: s,
                     dst_stage: s + 1,
                 },
-                transport: comm::CommTransportKind::Tcp,
+                transport: edge_transport,
                 world_size: 1 + tp_dst,
                 local_rank: 0,
                 peers,
@@ -1207,7 +1219,7 @@ fn push_pp_edge_channels(
                     src_stage: s,
                     dst_stage: s + 1,
                 },
-                transport: comm::CommTransportKind::Tcp,
+                transport: edge_transport,
                 world_size: 0,
                 local_rank: 0,
                 peers: Vec::new(),
@@ -2246,19 +2258,20 @@ pub(crate) fn create_gpu_pp_shard_group(
         None
     };
 
-    let pp_transport =
-        if !use_p2p && all_tp1 && same_node_cuda_ipc(&flat_endpoints, all_loopback, &flat_kinds) {
-            GPU_IPC
-        } else {
-            CommTransportKind::Tcp
-        };
-    let overlay_addr = if !use_p2p && all_tp1 && pp_transport == GPU_IPC {
+    let same_node_gpu_ipc =
+        !use_p2p && same_node_cuda_ipc(&flat_endpoints, all_loopback, &flat_kinds);
+    let pp_transport = if same_node_gpu_ipc {
+        GPU_IPC
+    } else {
+        CommTransportKind::Tcp
+    };
+    let overlay_addr = if same_node_gpu_ipc {
         let (ov_coord, addr) = bind_tcp_coord(
             None,
             None,
             0,
             CommId(200),
-            pp,
+            total_shards,
             auth_token.as_ref(),
             "GPU PP overlay",
         )?;
@@ -2267,6 +2280,7 @@ pub(crate) fn create_gpu_pp_shard_group(
     } else {
         None
     };
+    let eta_rank = stage_shard_ids[(pp - 1) as usize][0];
 
     let mesh_plan = MeshPlan::new(pp, 1, 1)
         .with_stage_cuts(to_compiler_stage_cut(stage_cut))
@@ -2436,11 +2450,12 @@ pub(crate) fn create_gpu_pp_shard_group(
                     &auth,
                 );
                 if let Some(ov_addr) = &overlay_addr {
+                    comm_cfg.overlay_root = Some(eta_rank);
                     push_overlay_channel(
                         &mut comm_cfg.channels,
-                        pp,
-                        s,
-                        all_other_peers(pp, s, &view(ov_addr)),
+                        total_shards,
+                        sid,
+                        all_other_peers(total_shards, sid, &view(ov_addr)),
                         GPU_IPC,
                         &auth,
                     );
