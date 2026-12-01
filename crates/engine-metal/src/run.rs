@@ -241,6 +241,8 @@ pub struct Run<'c> {
     /// The tensor-parallel group this walk's collectives exchange through.
     #[cfg(target_vendor = "apple")]
     tp: Option<&'c crate::tp::TpGroup>,
+    #[cfg(target_vendor = "apple")]
+    net: Option<&'c crate::net::NetGroup>,
     /// This shard's rank in its tensor-parallel group (0 alone): where its
     /// band of a vocab-split table starts.
     tp_rank: u32,
@@ -425,6 +427,8 @@ impl<'c> Run<'c> {
             host_staging: None,
             #[cfg(target_vendor = "apple")]
             tp: None,
+            #[cfg(target_vendor = "apple")]
+            net: None,
             tp_rank: 0,
             tuning,
             chain: std::cell::Cell::new(None),
@@ -462,6 +466,24 @@ impl<'c> Run<'c> {
     #[cfg(target_vendor = "apple")]
     pub(crate) fn tp(&self) -> Option<&'c crate::tp::TpGroup> {
         self.tp
+    }
+
+    /// Attaches the cross-host collective relay (a live walk's only).
+    #[cfg(target_vendor = "apple")]
+    #[must_use]
+    pub(crate) fn with_net(mut self, net: Option<&'c crate::net::NetGroup>) -> Self {
+        self.net = net;
+        self
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn net(&self) -> Option<&'c crate::net::NetGroup> {
+        self.net
+    }
+
+    /// The shell's shared collective staging, once a collective seated it.
+    pub(crate) fn host_staging_buffer(&self) -> Option<crate::device::Buffer> {
+        self.host_staging.as_ref()?.slot.borrow().clone()
     }
 
     /// This shard's tensor-parallel rank (see `tp_rank`).

@@ -117,6 +117,14 @@ mod imp {
     }
 
     impl Gate {
+        /// A gate for exchange `seq`, neither sealed nor released.
+        pub(crate) fn new(seq: u64) -> Self {
+            Self {
+                seq,
+                state: Mutex::new(GateState::default()),
+            }
+        }
+
         /// The frame is done encoding `buffer`: commit it if the peers are
         /// there, else leave it for the relay.
         pub(crate) fn seal(&self, buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>) {
@@ -130,7 +138,7 @@ mod imp {
             }
         }
 
-        fn release(&self) {
+        pub(crate) fn release(&self) {
             let held = {
                 let mut state = self.state.lock().expect("gate lock");
                 state.released = true;

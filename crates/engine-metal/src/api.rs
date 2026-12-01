@@ -132,6 +132,13 @@ impl Metal {
                 self.live.tally(engine::live::Tally::HostSync, syncs);
                 self.live.tally(engine::live::Tally::Eager, fires);
             }
+            // Collectives the net relay ran are device-ordered (the GPU waits
+            // on the relay's event; the lane never syncs): no host sync, no
+            // eager fire. Counted apart so the host's part stays visible.
+            let relayed = shell.take_net_relayed();
+            if relayed > 0 {
+                tracing::debug!(relayed, "engine-metal: cross-host collectives relayed");
+            }
         }
     }
 

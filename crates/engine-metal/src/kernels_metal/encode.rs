@@ -94,6 +94,17 @@ pub trait Encode {
         })
     }
 
+    /// Splits the frame at the cross-host collective `seq` of the net relay
+    /// the engine attached (see `crate::net`): the GPU signals once everything
+    /// fired so far ran (the operand staged), and what is fired after runs
+    /// once the relay wrote the result. Only a live engine encode can.
+    fn net_exchange(&self, seq: u64) -> Result<(), Error> {
+        let _ = seq;
+        Err(Error::Unsupported {
+            op: "collective.net_exchange",
+        })
+    }
+
     /// Commits work encoded so far and waits for GPU completion so unified-memory
     /// host/SHM collectives see coherent bytes before continuing in a fresh command
     /// buffer.

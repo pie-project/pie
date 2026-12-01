@@ -454,6 +454,11 @@ pub struct Shell {
     /// trip: the device drained, the operand reduced over `comm`), and the
     /// fires that ran one, for the live tallies.
     host_bridged: std::cell::Cell<(u64, u64)>,
+    /// The cross-host collective relay ([`crate::net`]): host-bridged
+    /// all-reduces split the frame on its events instead of syncing the lane.
+    /// `None` without host comm, or unless `PIE_METAL_NET_RELAY=1`.
+    #[cfg(target_vendor = "apple")]
+    net: Option<crate::net::NetGroup>,
     /// True when `resolve_step_control` already ran guest prologues for the next
     /// submitted step so `FrameShell::prepare` does not fire them twice.
     pre_resolved_prologues: bool,
@@ -2058,6 +2063,8 @@ impl PreparedLoad<'_> {
             comm_send_staging: std::cell::RefCell::new(None),
             comm_coll_staging: std::cell::RefCell::new(None),
             host_bridged: std::cell::Cell::new((0, 0)),
+            #[cfg(target_vendor = "apple")]
+            net: None,
             pre_resolved_prologues: false,
             #[cfg(target_vendor = "apple")]
             tp: None,
@@ -2103,6 +2110,23 @@ impl Shell {
     pub fn set_host_comm(&mut self, host_comm: Option<std::sync::Arc<comm::HostBridge>>) {
         if host_comm.is_some() && self.comm_event.is_none() {
             self.comm_event = self.device.new_comm_shared_event();
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // Opt-in until it pays: on macOS a CPU-side shared-event signal
+            // takes ~150 us to restart the GPU, the same latency the blocking
+            // path pays (see `crate::net`).
+            let relay = std::env::var("PIE_METAL_NET_RELAY").is_ok_and(|v| v == "1");
+            self.net = match (&host_comm, relay) {
+                (Some(hc), true) => match crate::net::NetGroup::open(&self.device, hc.clone()) {
+                    Ok(net) => Some(net),
+                    Err(fault) => {
+                        tracing::warn!(%fault, "engine-metal: no cross-host collective relay; host-bridged collectives sync");
+                        None
+                    }
+                },
+                _ => None,
+            };
         }
         self.host_comm = host_comm;
     }

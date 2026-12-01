@@ -41,6 +41,16 @@ impl Shell {
             return Ok(());
         };
         let waited = flight.pending.wait();
+        // A cross-host collective the relay could not complete left this
+        // step's buffers running on unreduced bytes: the step fails.
+        #[cfg(target_vendor = "apple")]
+        let waited = waited.and_then(|done| match self.net.as_ref().and_then(|n| n.poisoned()) {
+            Some(why) => Err(crate::error::Fault::Device {
+                call: "collective.net_exchange",
+                why,
+            }),
+            None => Ok(done),
+        });
         // Each attached instance's epilogue, settled once the buffer
         // completed: one that did not commit faults its own lanes alone,
         // and the rest of the step commits.

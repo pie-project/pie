@@ -28,6 +28,10 @@ pub struct Sink<'a> {
     /// The tensor-parallel group a live frame's exchanges split through.
     #[cfg(target_vendor = "apple")]
     tp: Option<&'a crate::tp::TpGroup>,
+    /// The cross-host collective relay a live frame's host-bridged
+    /// collectives split through.
+    #[cfg(target_vendor = "apple")]
+    net: Option<&'a crate::net::NetGroup>,
     /// The workgroups the direct dispatches encoded so far launch.
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     groups: std::cell::Cell<u64>,
@@ -53,6 +57,8 @@ impl<'a> Sink<'a> {
             flush_in: std::cell::Cell::new(0),
             #[cfg(target_vendor = "apple")]
             tp: None,
+            #[cfg(target_vendor = "apple")]
+            net: None,
             groups: std::cell::Cell::new(0),
         }
     }
@@ -247,6 +253,18 @@ impl Encode for Sink<'_> {
             })
     }
 
+    #[cfg(target_vendor = "apple")]
+    fn net_exchange(&self, seq: u64) -> Result<(), Error> {
+        let net = self.net.ok_or(Error::Unsupported {
+            op: "collective.net_exchange",
+        })?;
+        self.frame
+            .split_on_events(net.mine(), net.ready(), seq, || net.gate(seq))
+            .map_err(|fault| Error::Backend {
+                op: "collective.net_exchange",
+                detail: fault.to_string(),
+            })
+    }
     fn sync_for_host(&self) -> Result<(), Error> {
         self.frame.sync_for_host().map_err(|fault| Error::Backend {
             op: "collective.sync_for_host",
@@ -277,6 +295,15 @@ impl<'a> Sink<'a> {
     #[must_use]
     pub fn with_tp(mut self, tp: Option<&'a crate::tp::TpGroup>) -> Self {
         self.tp = tp;
+        self
+    }
+
+    /// The cross-host collective relay this frame's host-bridged collectives
+    /// split through.
+    #[cfg(target_vendor = "apple")]
+    #[must_use]
+    pub fn with_net(mut self, net: Option<&'a crate::net::NetGroup>) -> Self {
+        self.net = net;
         self
     }
 

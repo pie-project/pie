@@ -239,6 +239,10 @@ impl Run<'_> {
                     if nbytes == 0 {
                         return Ok(());
                     }
+                    #[cfg(target_vendor = "apple")]
+                    if let Some(net) = self.net() {
+                        return self.net_all_reduce(net, *comm, t, nbytes);
+                    }
                     let raw = self.host_read("collective.all_reduce", t, nbytes)?;
                     let mut vals = comm::decode_bytes_to_f32(t.dtype, &raw).map_err(|e| {
                         crate::kernels_metal::Error::Backend {
@@ -370,6 +374,50 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
+    /// A host-bridged all-reduce through the net relay (see `crate::net`):
+    /// the GPU stages `t` in the shared staging and signals; the frame splits
+    /// there; the relay sums it across hosts in place and releases the rest
+    /// of the frame, which copies the result back into `t`. The lane thread
+    /// never waits.
+    #[cfg(target_vendor = "apple")]
+    fn net_all_reduce(
+        &self,
+        net: &crate::net::NetGroup,
+        comm: poem_ir::CommId,
+        t: crate::kernels_metal::Tensor,
+        nbytes: usize,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        const OP: &str = "collective.all_reduce";
+        let staged = crate::kernels_metal::Tensor::new(
+            self.host_staged(nbytes as u64)?,
+            t.rows,
+            t.width,
+            t.dtype,
+        );
+        crate::kernels_metal::gather::concat_cols(self.ctx(), &[t], staged)?;
+        let staging = self
+            .host_staging_buffer()
+            .ok_or(crate::kernels_metal::Error::Backend {
+                op: OP,
+                detail: "no shared staging seated".to_string(),
+            })?;
+        let seq = net
+            .post(
+                crate::net::NetOp::AllReduce {
+                    comm,
+                    dtype: t.dtype,
+                    bytes: nbytes,
+                },
+                staging,
+            )
+            .map_err(|fault| crate::kernels_metal::Error::Backend {
+                op: OP,
+                detail: fault.to_string(),
+            })?;
+        self.ctx().net_exchange(seq)?;
+        crate::kernels_metal::gather::concat_cols(self.ctx(), &[staged], t)
+    }
+
     /// The host bytes of `t` for a host-bridged collective, the device
     /// drained first: read in place where its buffer is shared, else blitted
     /// through the shell's shared staging (an arena slot is private).

@@ -198,6 +198,21 @@ impl Shell {
         self.host_bridged.take()
     }
 
+    /// Cross-host collectives the net relay ran since last taken (see
+    /// `crate::net`): device-ordered, so neither host syncs nor eager fires.
+    pub fn take_net_relayed(&self) -> u64 {
+        #[cfg(target_vendor = "apple")]
+        {
+            self.net
+                .as_ref()
+                .map_or(0, crate::net::NetGroup::take_relayed)
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            0
+        }
+    }
+
     /// The step set the runtime's builder forms over this load
     /// ([`engine::StepShapes::of`] of [`engine::StepRules::runtime`] over the
     /// load's own facts), for a walk the load request did not hand one.

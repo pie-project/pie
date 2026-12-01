@@ -14,7 +14,8 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLEvent, MTLGPUFamily, MTLResourceOptions, MTLSize,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLEvent, MTLGPUFamily, MTLResourceOptions,
+    MTLSharedEvent, MTLSize,
 };
 
 static RESERVATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -706,6 +707,22 @@ impl Frame {
     /// published it. Refused while a blit pass is open.
     #[cfg(target_vendor = "apple")]
     pub(crate) fn exchange(&self, group: &crate::tp::TpGroup, seq: u64) -> Result<()> {
+        self.split_on_events(group.mine(), group.ready(), seq, || group.gate(seq))
+    }
+
+    /// [`Self::exchange`]'s split over any pair of events: `mine` signaled
+    /// at `seq` once everything encoded so far ran; what follows goes in a
+    /// fresh buffer, enqueued now, waiting on `ready` at `seq`, its commit
+    /// held by the gate `gate` makes (see [`crate::tp::Gate`]). The net relay
+    /// ([`crate::net`]) splits a frame at a cross-host collective this way.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn split_on_events(
+        &self,
+        mine: &ProtocolObject<dyn MTLSharedEvent>,
+        ready: &ProtocolObject<dyn MTLSharedEvent>,
+        seq: u64,
+        gate: impl FnOnce() -> std::sync::Arc<crate::tp::Gate>,
+    ) -> Result<()> {
         if self.blit.is_some() {
             return Err(Fault::Device {
                 call: "tp.exchange",
@@ -716,7 +733,7 @@ impl Frame {
         if let Some(encoder) = self.encoder.borrow_mut().take() {
             encoder.endEncoding();
         }
-        head.encodeSignalEvent_value(ProtocolObject::from_ref(group.mine()), seq);
+        head.encodeSignalEvent_value(ProtocolObject::from_ref(mine), seq);
         let tail = head.commandQueue().commandBuffer().ok_or(Fault::Device {
             call: "commandBuffer",
             why: "the queue would not open the buffer past a TP exchange".to_string(),
@@ -728,7 +745,7 @@ impl Frame {
         self.flushed.borrow_mut().push(head);
         // Its place in the queue now; its commit once the peers are there.
         tail.enqueue();
-        tail.encodeWaitForEvent_value(ProtocolObject::from_ref(group.ready()), seq);
+        tail.encodeWaitForEvent_value(ProtocolObject::from_ref(ready), seq);
         let encoder = tail.computeCommandEncoder().ok_or(Fault::Device {
             call: "computeCommandEncoder",
             why: "the command buffer would not open a compute pass".to_string(),
@@ -736,7 +753,7 @@ impl Frame {
         declare(&encoder, &self.indirect);
         *self.buffer.borrow_mut() = tail;
         *self.encoder.borrow_mut() = Some(encoder);
-        *self.gate.borrow_mut() = Some(group.gate(seq));
+        *self.gate.borrow_mut() = Some(gate());
         Ok(())
     }
 

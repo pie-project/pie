@@ -2745,6 +2745,7 @@ impl Shell {
                 )
                 .dry(dry)
                 .with_tp(self.tp.as_ref().filter(|_| !dry))
+                .with_net(self.net.as_ref().filter(|_| !dry))
                 .flushing_after(if dry { 0 } else { HEAD_LAUNCHES });
             let host_ran = std::cell::Cell::new(0u64);
             let run = Run::new(
@@ -2769,7 +2770,9 @@ impl Shell {
                 ran: &host_ran,
             }));
             #[cfg(target_vendor = "apple")]
-            let run = run.with_tp(self.tp.as_ref().filter(|_| !dry));
+            let run = run
+                .with_tp(self.tp.as_ref().filter(|_| !dry))
+                .with_net(self.net.as_ref().filter(|_| !dry));
             let run = run.with_tp_rank(self.tp_rank);
             let mut run = run.with_regions(self.compiled.template());
             walk(
