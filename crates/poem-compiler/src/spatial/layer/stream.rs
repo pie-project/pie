@@ -303,7 +303,8 @@ pub fn lower_with(
 
     // Graph-based block & stack partition from dataflow mixers + skip adds.
     let partitioned = super::super::partition::partition(trace, &any);
-    let block_indices: Vec<Option<u32>> = partitioned.iter().map(|b| b.map(|id| id.index)).collect();
+    let block_indices: Vec<Option<u32>> =
+        partitioned.iter().map(|b| b.map(|id| id.index)).collect();
     let stage_of: Vec<Option<Stage>> = partitioned
         .iter()
         .map(|b| {

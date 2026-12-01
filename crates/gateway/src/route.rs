@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use controller_api::{Health, Role, RoutingTable};
+use fabric::control::{EpGroupId, Health, Role, RoutingTable};
+use fabric::gateway::{Accepted, Request};
 use ids::WorkerId;
 use tokio::sync::watch;
-use worker_api::{Accepted, Request};
 
 use crate::admission::{AdmissionDecision, admit};
 
@@ -72,10 +72,7 @@ impl RoutingHandle {
     // Only a launch takes a seat on a worker: a ping, an upload, a query or
     // a terminate holds no KV and no lane, so it is never refused here.
     pub fn admit(&self, req: &Request) -> AdmissionDecision {
-        if !matches!(
-            &req.message,
-            client_api::ClientMessage::LaunchProcess { .. }
-        ) {
+        if !matches!(&req.message, client::ClientMessage::LaunchProcess { .. }) {
             return AdmissionDecision::Admit;
         }
         admit(&self.routing.borrow())
@@ -83,7 +80,31 @@ impl RoutingHandle {
 
     /// The eligible workers, in the table's order.
     pub fn select_worker(&self) -> Vec<WorkerId> {
-        select_candidates(&self.routing.borrow(), &self.connected.borrow(), None)
+        self.select_worker_for(None)
+    }
+
+    /// The eligible workers matching `want_model` (if specified), in the table's order.
+    pub fn select_worker_for(&self, want_model: Option<&str>) -> Vec<WorkerId> {
+        select_candidates(&self.routing.borrow(), &self.connected.borrow(), want_model)
+    }
+
+    /// Healthy `Role::Prefill` executors matching `want_model` (stripping `-tpN`,
+    /// `-ppN`, `-epN` mesh suffixes so asymmetric prefill/decode topologies pair
+    /// cleanly, and excluding broken coupled `--ep` groups).
+    pub fn select_prefill_executors(&self, want_model: Option<&str>) -> Vec<WorkerId> {
+        let table = self.routing.borrow();
+        let connected = self.connected.borrow();
+        let want = want_model.map(strip_mesh_suffixes);
+        let ep_ok = healthy_ep_groups(&table, None);
+        table
+            .workers
+            .iter()
+            .filter(|w| w.health == Health::Healthy && w.role == Role::Prefill)
+            .filter(|w| connected.is_empty() || connected.contains(&w.id))
+            .filter(|w| w.ep_group.is_none_or(|ep| ep_ok.contains(&ep.group)))
+            .filter(|w| want.is_none_or(|m| strip_mesh_suffixes(&w.model) == m))
+            .map(|w| w.id)
+            .collect()
     }
 
     /// Tries the eligible workers in order, `preferred` first when it is
@@ -96,7 +117,7 @@ impl RoutingHandle {
         pinned: Option<WorkerId>,
     ) -> Result<Dispatched, RouteError> {
         let candidates = {
-            let mut candidates = self.select_worker();
+            let mut candidates = self.select_worker_for(req.want_model.as_deref());
             if let Some(at) = preferred.and_then(|p| candidates.iter().position(|&w| w == p)) {
                 let worker = candidates.remove(at);
                 candidates.insert(0, worker);
@@ -132,13 +153,71 @@ impl RoutingHandle {
     }
 }
 
+/// Strips trailing `-tp<N>`, `-pp<N>`, `-ep<N>` parallelism suffixes in any order
+/// so asymmetric prefill/decode deployments match by base model identity.
+fn strip_mesh_suffixes(mut name: &str) -> &str {
+    loop {
+        let mut stripped = false;
+        for tag in ["-tp", "-pp", "-ep"] {
+            if let Some((base, digits)) = name.rsplit_once(tag)
+                && !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                name = base;
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            return name;
+        }
+    }
+}
+
+/// Computes the set of coupled `--ep` groups whose every rank `0..ep_size` is
+/// `Health::Healthy` (and present in `connected`, when `Some`).
+fn healthy_ep_groups(
+    table: &RoutingTable,
+    connected: Option<&HashSet<WorkerId>>,
+) -> HashSet<EpGroupId> {
+    let mut ep_groups: HashMap<EpGroupId, (u32, HashSet<u32>, bool)> = HashMap::new();
+    for w in &table.workers {
+        let Some(ep) = w.ep_group else {
+            continue;
+        };
+        let entry = ep_groups
+            .entry(ep.group)
+            .or_insert_with(|| (ep.ep_size, HashSet::new(), true));
+        if ep.ep_size == 0 || ep.ep_rank >= ep.ep_size || ep.ep_size != entry.0 {
+            entry.2 = false;
+            continue;
+        }
+        let link_ok = connected.is_none_or(|c| c.contains(&w.id));
+        if w.health == Health::Healthy && link_ok {
+            entry.1.insert(ep.ep_rank);
+        } else {
+            entry.2 = false;
+        }
+    }
+    ep_groups
+        .into_iter()
+        .filter_map(|(group, (ep_size, ranks, ok))| {
+            (ok && ep_size > 0 && ranks.len() == ep_size as usize).then_some(group)
+        })
+        .collect()
+}
+
 /// The healthy, linked decode workers (of `want_model`, when named), in the
-/// table's order.
+/// table's order. Coupled `--ep` groups are routed atomically: if any rank of
+/// an `EpGroupId` is unhealthy or disconnected from this gateway, every rank
+/// in that group is excluded immediately.
 fn select_candidates(
     table: &RoutingTable,
     connected: &HashSet<WorkerId>,
     want_model: Option<&str>,
 ) -> Vec<WorkerId> {
+    let healthy_ep = healthy_ep_groups(table, Some(connected));
+
     table
         .workers
         .iter()
@@ -146,6 +225,7 @@ fn select_candidates(
         .filter(|w| w.role == Role::Decode)
         .filter(|w| connected.contains(&w.id))
         .filter(|w| want_model.is_none_or(|m| w.model == m))
+        .filter(|w| w.ep_group.is_none_or(|ep| healthy_ep.contains(&ep.group)))
         .map(|w| w.id)
         .collect()
 }
@@ -153,11 +233,11 @@ fn select_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use client_api::ClientMessage;
-    use controller_api::{RoutableWorker, WorkerStatus};
+    use client::ClientMessage;
+    use fabric::control::{RoutableWorker, WorkerStatus};
+    use fabric::gateway::Priority;
     use ids::{ReqId, SessionId, TenantId};
     use std::sync::Mutex;
-    use worker_api::Priority;
 
     fn worker(id: u64, model: &str, health: Health, kv: u8, inflight: u32) -> RoutableWorker {
         RoutableWorker {
@@ -172,6 +252,7 @@ mod tests {
                 inflight,
                 ..WorkerStatus::default()
             },
+            ep_group: None,
         }
     }
 
@@ -249,6 +330,7 @@ mod tests {
             blobs: Vec::new(),
             cluster_props: Default::default(),
             executors: Vec::new(),
+            want_model: None,
             message: ClientMessage::Query {
                 corr_id: 1,
                 subject: "s".to_string(),
@@ -466,5 +548,36 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, RouteError::Exhausted { attempts: 2 });
+    }
+
+    #[test]
+    fn select_prefill_executors_excludes_broken_ep_group_and_strips_mesh_suffixes() {
+        use fabric::control::EpGroupMember;
+
+        let mut p_good = worker(1, "qwen3-8b-pp2-tp2-ep2", Health::Healthy, 0, 0);
+        p_good.role = Role::Prefill;
+
+        let mut p_broken0 = worker(2, "qwen3-8b-tp2", Health::Healthy, 0, 0);
+        p_broken0.role = Role::Prefill;
+        p_broken0.ep_group = Some(EpGroupMember {
+            group: EpGroupId(5),
+            ep_rank: 0,
+            ep_size: 2,
+        });
+        let mut p_broken1 = worker(3, "qwen3-8b-tp2", Health::Unreachable, 0, 0);
+        p_broken1.role = Role::Prefill;
+        p_broken1.ep_group = Some(EpGroupMember {
+            group: EpGroupId(5),
+            ep_rank: 1,
+            ep_size: 2,
+        });
+
+        let h = handle_with(table(vec![p_good, p_broken0, p_broken1]), &[1, 2, 3]);
+        let selected = h.select_prefill_executors(Some("qwen3-8b-pp1-tp1"));
+        assert_eq!(
+            selected,
+            vec![WorkerId(1)],
+            "must match across -pp/-tp/-ep suffixes and exclude broken EP group"
+        );
     }
 }

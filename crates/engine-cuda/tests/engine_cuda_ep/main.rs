@@ -5,7 +5,7 @@
 //! arrive, and a legacy-stream call from a test running beside it (in this
 //! process, on its device) waits on that spin while holding back a peer's
 //! launch: the group's ranks and nothing else, one test at a time.
-#![cfg(feature = "cuda")]
+#![cfg(any(feature = "cuda", feature = "rocm"))]
 
 // Every work queue a context may have, before CUDA's first call reads the
 // count and before any thread runs: a group of four or eight ranks on one
@@ -16,9 +16,16 @@
 #[unsafe(link_section = ".init_array")]
 static WORK_QUEUES: extern "C" fn() = {
     extern "C" fn queues() {
-        if std::env::var_os("CUDA_DEVICE_MAX_CONNECTIONS").is_none() {
+        // HIP's hardware queues a device's streams round-robin over
+        // (`GPU_MAX_HW_QUEUES`, four by default) are CUDA's work queues here.
+        let var = if cfg!(feature = "rocm") {
+            "GPU_MAX_HW_QUEUES"
+        } else {
+            "CUDA_DEVICE_MAX_CONNECTIONS"
+        };
+        if std::env::var_os(var).is_none() {
             // SAFETY: a constructor, before main and before any thread.
-            unsafe { std::env::set_var("CUDA_DEVICE_MAX_CONNECTIONS", "32") };
+            unsafe { std::env::set_var(var, "32") };
         }
     }
     queues
@@ -36,8 +43,6 @@ pub fn alone() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-mod an_expert_parallel_group_rebalances_its_experts;
-mod an_expert_parallel_group_serves_through_its_engines;
 mod an_expert_parallel_pair_answers_what_one_rank_answers;
 mod an_expert_parallel_wire_carries_tokens_out_and_back;
 mod micro;

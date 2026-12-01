@@ -33,6 +33,15 @@ pub enum Ssm {
         /// A bias a channel, added before the activation (Mamba-2's).
         #[input]
         bias: Option<ValueId>,
+        /// Where stated, each row's own taps added to `weight`'s (Inkling
+        /// 2's dynamic conv): `[rows, groups * conv_width]`, f32 or `x`'s
+        /// dtype, a run of `conv_width` taps for each of `groups` equal runs
+        /// of channels, laid as `weight`'s are (the last tap the row's own
+        /// input), summed with the weight's in f32. The state still holds
+        /// the raw inputs; the taps apply at the step.
+        #[input]
+        #[serde(default)]
+        coeff: Option<ValueId>,
         conv_width: u32,
         dilation: u32,
         #[serde(default)]

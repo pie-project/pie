@@ -1027,7 +1027,8 @@ pub(crate) fn at_load(
     if fitted.is_empty() {
         return Ok(chip);
     }
-    let today = crate::kernels_metal::Tuning::new(chip.clone(), false, device.cores()).with_family(family);
+    let today =
+        crate::kernels_metal::Tuning::new(chip.clone(), false, device.cores()).with_family(family);
     let points = points_of(&curves, &candidates, &fitted, &today);
     let (ladder, said) = winners(&points, &today);
     tracing::info!(

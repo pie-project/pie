@@ -600,6 +600,39 @@ pub fn causal_conv1d_chunked(
     )
 }
 
+/// `kernels_cuda::ssm::short_conv_own`: a short conv with each row's own
+/// taps (`coeff`) added to the weight's per channel group. No HIP kernel
+/// carries per-row taps yet; refused by name.
+pub fn short_conv_own(
+    _ctx: &Ctx,
+    _x: Tensor,
+    _weight: Tensor,
+    _coeff: Tensor,
+    _state: &RecurrentPool,
+    _conv_width: u32,
+    _y: &mut Tensor,
+) -> Result<(), Error> {
+    Err(Error::Unsupported {
+        op: "ssm.short_conv",
+    })
+}
+
+/// `kernels_cuda::ssm::short_conv_own_chunked`: [`short_conv_own`] over a
+/// ragged prefill. Refused by name, as it is.
+pub fn short_conv_own_chunked(
+    _ctx: &Ctx,
+    _x: RaggedTensor,
+    _weight: Tensor,
+    _coeff: Tensor,
+    _state: &RecurrentPool,
+    _conv_width: u32,
+    _y: &mut Tensor,
+) -> Result<(), Error> {
+    Err(Error::Unsupported {
+        op: "ssm.short_conv_chunked",
+    })
+}
+
 pub fn short_conv_chunked(
     ctx: &Ctx,
     x: RaggedTensor,
@@ -2436,7 +2469,9 @@ impl Mamba2 {
     /// The gated output's group norm, in place.
     fn norm(&self, ctx: &Ctx, op: &'static str, y: &mut Tensor) -> Result<(), Error> {
         let group = y.width / self.groups;
-        crate::kernels_cuda::elemwise::norm::rmsnorm_grouped(ctx, op, *y, self.norm, group, self.eps, false, y)
+        crate::kernels_cuda::elemwise::norm::rmsnorm_grouped(
+            ctx, op, *y, self.norm, group, self.eps, false, y,
+        )
     }
 }
 

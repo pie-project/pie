@@ -1,5 +1,5 @@
-use super::*;
 pub use super::compat::ssm::gdn_gates;
+use super::*;
 
 pub fn causal_conv1d(
     x: &Value,
@@ -39,12 +39,53 @@ pub(crate) fn causal_conv1d_epilogue(
             weight: r.weight(weight),
             bias: bias.map(|b| r.weight(b)),
             state,
+            coeff: None,
             conv_width,
             dilation,
             epilogue,
             y: y.id(),
         },
         &[x],
+    );
+    y
+}
+
+pub fn short_conv(
+    x: &Value,
+    weight: &Weight,
+    state: ValueId,
+    conv_width: u32,
+    coeff: Option<&Value>,
+) -> Value {
+    if let Some(coeff) = coeff {
+        let taps = u64::from(conv_width);
+        assert!(
+            (coeff.dtype() == Dtype::F32 || coeff.dtype() == x.dtype())
+                && coeff.width().is_multiple_of(taps)
+                && x.width().is_multiple_of(coeff.width() / taps),
+            "a short conv's own taps are f32 or its rows' dtype, a run of {conv_width} for each \
+             of an equal split of its {} channels (got {} wide)",
+            x.width(),
+            coeff.width()
+        );
+    }
+    let r = x.rec();
+    let y = r.fresh(x.ty().clone());
+    let mut ins = vec![x];
+    ins.extend(coeff);
+    r.push(
+        Ssm::CausalConv1d {
+            x: x.id(),
+            weight: r.weight(weight),
+            bias: None,
+            state,
+            coeff: coeff.map(Value::id),
+            conv_width,
+            dilation: 1,
+            epilogue: ConvOut::Residual,
+            y: y.id(),
+        },
+        &ins,
     );
     y
 }

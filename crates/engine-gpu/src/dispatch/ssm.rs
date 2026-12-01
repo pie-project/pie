@@ -1,16 +1,16 @@
-use crate::backend::{Backend, Buffer as _, Tactics as _};
-use crate::run::Run;
+use crate::backend::{Buffer as _, GpuApi, Tactics as _};
 use crate::kernels_slang::ssm::{StatePool, conv1d, gdn_prep, gdn_recurrent, kda};
+use crate::run::Run;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm, ValueId};
 
-impl<B: Backend> DispatchSsm for Run<'_, B> {
+impl<B: GpuApi> DispatchSsm for Run<'_, B> {
     fn dispatch(&mut self, op: &Ssm) -> Result<(), KernelError> {
         self.ssm(op).map_err(crate::error::kernel)
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     fn state_pool(&self, id: ValueId) -> StatePool {
         let pool = self.recurrent(id);
         StatePool {
@@ -61,9 +61,11 @@ impl<B: Backend> Run<'_, B> {
                 {
                     let pool = self.state_pool(state);
                     StatePool {
-                        snapshots: pool.snapshots.map(|snaps| crate::kernels_slang::ssm::Snapshots {
-                            lane0: snaps.lane0 + first,
-                            ..snaps
+                        snapshots: pool.snapshots.map(|snaps| {
+                            crate::kernels_slang::ssm::Snapshots {
+                                lane0: snaps.lane0 + first,
+                                ..snaps
+                            }
                         }),
                         ..pool
                     }
@@ -100,7 +102,11 @@ impl<B: Backend> Run<'_, B> {
     }
 
     /// The state cache row value `id` reads.
-    fn state_cache(&self, op: &'static str, id: ValueId) -> Result<u32, crate::kernels_slang::Error> {
+    fn state_cache(
+        &self,
+        op: &'static str,
+        id: ValueId,
+    ) -> Result<u32, crate::kernels_slang::Error> {
         match self.values().get(id.0 as usize).map(|decl| &decl.def) {
             Some(poem_ir::Def::Cache(row)) => Ok(*row),
             _ => Err(crate::kernels_slang::Error::Backend {
@@ -121,8 +127,13 @@ impl<B: Backend> Run<'_, B> {
         seat: &crate::rs::Seat,
         state: ValueId,
         role: crate::rs::Role,
-    ) -> Result<(crate::kernels_slang::ssm::Carry, crate::kernels_slang::ssm::CarryPlane), crate::kernels_slang::Error>
-    {
+    ) -> Result<
+        (
+            crate::kernels_slang::ssm::Carry,
+            crate::kernels_slang::ssm::CarryPlane,
+        ),
+        crate::kernels_slang::Error,
+    > {
         let fault = |fault: crate::error::Fault| crate::kernels_slang::Error::Backend {
             op,
             detail: fault.to_string(),
@@ -168,7 +179,10 @@ impl<B: Backend> Run<'_, B> {
         &self,
         op: &'static str,
         seat: &crate::rs::Seat,
-        fold: impl FnOnce(u32, &crate::kernels_slang::ssm::Carry) -> Result<(), crate::kernels_slang::Error>,
+        fold: impl FnOnce(
+            u32,
+            &crate::kernels_slang::ssm::Carry,
+        ) -> Result<(), crate::kernels_slang::Error>,
     ) -> Result<(), crate::kernels_slang::Error> {
         let fault = |fault: crate::error::Fault| crate::kernels_slang::Error::Backend {
             op,

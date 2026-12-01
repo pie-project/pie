@@ -222,14 +222,42 @@ pub fn reach(ordinals: &[i32]) -> Result<()> {
     {
         mapped(ordinals, PROBE_BYTES).map(drop)
     }
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(feature = "rocm")]
+    {
+        reach_hip(ordinals)
+    }
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
         let _ = ordinals;
         Err(Fault::program(
             "comm::reach",
-            "ROCm has no peer kernels".to_string(),
+            "no device runtime in this build".to_string(),
         ))
     }
+}
+
+/// [`reach`] on HIP: ranks on one device share its memory outright, and
+/// ranks on two devices need each pair to reach the other, which the
+/// mapping `ep::carve` makes grants per range. No handshake runs through
+/// it: ROCm has no peer collective kernels to run one.
+#[cfg(feature = "rocm")]
+fn reach_hip(ordinals: &[i32]) -> Result<()> {
+    use crate::device::rt;
+
+    for &a in ordinals {
+        for &b in ordinals.iter().filter(|&&b| b != a) {
+            let mut can = 0;
+            // SAFETY: a live out-parameter and two ordinals the runtime counts.
+            let asked = unsafe { rt::cudaDeviceCanAccessPeer(&raw mut can, a, b) };
+            if asked != rt::cudaError::cudaSuccess || can == 0 {
+                return Err(Fault::program(
+                    "comm::reach",
+                    format!("hip:{a} does not reach hip:{b}'s memory"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -276,7 +304,10 @@ fn wire_peers(ordinals: &[i32]) -> Result<Option<Vec<crate::kernels_cuda::collec
 /// other's, once each pair of devices reaches the other and a handshake
 /// through the mapping finds what was posted.
 #[cfg(feature = "cuda")]
-fn mapped(ordinals: &[i32], stage_bytes: u64) -> Result<Vec<crate::kernels_cuda::collective::Peers>> {
+fn mapped(
+    ordinals: &[i32],
+    stage_bytes: u64,
+) -> Result<Vec<crate::kernels_cuda::collective::Peers>> {
     use crate::device::rt;
 
     use crate::device::ctx::check;

@@ -4,7 +4,7 @@
 //! empty request; the ids and the rolled recurrent state are compared
 //! exactly.
 
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::Gpu;
@@ -60,10 +60,11 @@ fn the_ngram_hashers_answer_the_reference() {
         return;
     };
     let t = |buf: u32, r: usize, w: usize, d: Dtype| Tensor::new(buf, r as u32, w as u32, d);
-    let plane: Vec<u32> = kernels_slang::gather::ngram::hash_constants(&MULTS, &PRIMES, &OFFSETS)
-        .iter()
-        .flat_map(|v| [*v as u32, (*v >> 32) as u32])
-        .collect();
+    let plane: Vec<u32> =
+        engine_gpu::kernels_slang::gather::ngram::hash_constants(&MULTS, &PRIMES, &OFFSETS)
+            .iter()
+            .flat_map(|v| [*v as u32, (*v >> 32) as u32])
+            .collect();
     let hb = gpu.up_u32(&plane);
     let ht = t(hb, 1, MULTS.len() + 2 * HEADS, Dtype::U64);
     // Three slots of window state, `id + 1` with 0 for none yet.
@@ -85,10 +86,10 @@ fn the_ngram_hashers_answer_the_reference() {
     let (state, out) = (gpu.up_i32(&state0), gpu.up_i32(&[0; 3 * HEADS]));
     let (it, ot) = (t(ib, 3, 1, Dtype::I32), t(out, 3, HEADS, Dtype::I32));
     gpu.run(|c| {
-        kernels_slang::gather::ngram::ngram_ids(
+        engine_gpu::kernels_slang::gather::ngram::ngram_ids(
             c,
             it,
-            &kernels_slang::ssm::StatePool::bank(
+            &engine_gpu::kernels_slang::ssm::StatePool::bank(
                 t(state, 3, SPAN, Dtype::I32),
                 t(sb, 3, 1, Dtype::U32),
             ),
@@ -154,11 +155,11 @@ fn the_ngram_hashers_answer_the_reference() {
         t(out, 7, HEADS, Dtype::I32),
     );
     gpu.run(|c| {
-        kernels_slang::gather::ngram::ngram_ids_chunked(
+        engine_gpu::kernels_slang::gather::ngram::ngram_ids_chunked(
             c,
             it,
             pt,
-            &kernels_slang::ssm::StatePool::bank(
+            &engine_gpu::kernels_slang::ssm::StatePool::bank(
                 t(state, 3, SPAN, Dtype::I32),
                 t(sb, 7, 1, Dtype::U32),
             ),

@@ -903,7 +903,9 @@ impl Run<'_> {
                 self.tensor(*at),
                 self.tensor(*y),
             ),
-            Elemwise::BitUnpack { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
+            Elemwise::BitUnpack { .. } => {
+                Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
+            }
             Elemwise::RopeAxes {
                 x,
                 positions,
@@ -963,9 +965,4 @@ impl Run<'_> {
             }
         }
     }
-
-
-
-
-
 }

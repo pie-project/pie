@@ -1,11 +1,11 @@
 use std::cell::{Ref, RefCell};
 
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 
 pub const NIL: u32 = u32::MAX;
 
-pub struct Binding<B: Backend> {
+pub struct Binding<B: GpuApi> {
     buffer: B::Buffer,
     offset: u64,
 
@@ -21,7 +21,7 @@ pub struct Binding<B: Backend> {
     end: u64,
 }
 
-impl<B: Backend> Clone for Binding<B> {
+impl<B: GpuApi> Clone for Binding<B> {
     fn clone(&self) -> Self {
         Binding {
             buffer: self.buffer.clone(),
@@ -33,7 +33,7 @@ impl<B: Backend> Clone for Binding<B> {
     }
 }
 
-impl<B: Backend> Binding<B> {
+impl<B: GpuApi> Binding<B> {
     /// The reservation this binding lies in.
     #[must_use]
     pub fn buffer(&self) -> &B::Buffer {
@@ -91,7 +91,7 @@ impl<B: Backend> Binding<B> {
     }
 }
 
-impl<B: Backend> std::fmt::Debug for Binding<B> {
+impl<B: GpuApi> std::fmt::Debug for Binding<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Binding")
             .field("offset", &self.offset)
@@ -99,12 +99,12 @@ impl<B: Backend> std::fmt::Debug for Binding<B> {
     }
 }
 
-pub struct Handles<B: Backend> {
+pub struct Handles<B: GpuApi> {
     rows: RefCell<Vec<Binding<B>>>,
     sealed: std::cell::Cell<usize>,
 }
 
-impl<B: Backend> Default for Handles<B> {
+impl<B: GpuApi> Default for Handles<B> {
     fn default() -> Self {
         Handles {
             rows: RefCell::new(Vec::new()),
@@ -113,7 +113,7 @@ impl<B: Backend> Default for Handles<B> {
     }
 }
 
-impl<B: Backend> std::fmt::Debug for Handles<B> {
+impl<B: GpuApi> std::fmt::Debug for Handles<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Handles")
             .field("rows", &self.rows.borrow().len())
@@ -122,7 +122,7 @@ impl<B: Backend> std::fmt::Debug for Handles<B> {
     }
 }
 
-impl<B: Backend> Handles<B> {
+impl<B: GpuApi> Handles<B> {
     #[must_use]
     pub fn new() -> Handles<B> {
         Handles::default()

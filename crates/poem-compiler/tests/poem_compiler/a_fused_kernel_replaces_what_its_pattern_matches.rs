@@ -335,9 +335,10 @@ fn the_scaleless_unturned_qkv_write_folds() {
     );
     let slice = fused.first_cover_nodes();
     assert!(
-        !slice
-            .iter()
-            .any(|n| matches!(n.op, poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rope { .. }))),
+        !slice.iter().any(|n| matches!(
+            n.op,
+            poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rope { .. })
+        )),
         "unturned qkv write has no rope"
     );
 }
@@ -399,10 +400,7 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
         trace(move |p| {
             let q = p.rows("q", 64 * 512);
             let cache = p.cache("kv");
-            let plan = p.value(
-                "plan",
-                poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan),
-            );
+            let plan = p.value("plan", poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan));
             let (o, lse) = both(attn::paged(
                 &q,
                 &plan,
@@ -676,7 +674,10 @@ fn deepseeks_norm_and_tail_rotation_land_as_one_op() {
     });
     let wide_ops = ops(&fuse(wide, &kernels));
     assert!(!wide_ops.iter().any(|o| o == "fused.norm_rope"));
-    assert_eq!(&wide_ops[wide_ops.len() - 2..], ["elemwise.rope", "elemwise.unary"]);
+    assert_eq!(
+        &wide_ops[wide_ops.len() - 2..],
+        ["elemwise.rope", "elemwise.unary"]
+    );
 }
 
 #[test]
@@ -888,10 +889,7 @@ fn deepseeks_attention_lands_its_output_turned_back() {
     let layer = trace(|p| {
         let q = p.rows("q", 64 * 512);
         let cache = p.cache("kv");
-        let plan = p.value(
-            "plan",
-            poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan),
-        );
+        let plan = p.value("plan", poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan));
         let (o, lse) = both(attn::paged(
             &q,
             &plan,
@@ -1209,7 +1207,9 @@ fn a_residual_norm_read_elsewhere_too_folds_into_its_first_product() {
         "{ops:?}"
     );
     assert_eq!(
-        ops.iter().filter(|op| op.as_str() == "linear.matmul").count(),
+        ops.iter()
+            .filter(|op| op.as_str() == "linear.matmul")
+            .count(),
         1,
         "{ops:?}"
     );

@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use client_api::{ClientMessage, Props};
-use controller_api::{
-    GatewayDecisions, Outcome, PlacementView, ProcessEvent, ReplicateOrder, ShareGrants,
+use client::{ClientMessage, Props};
+use fabric::control::{
+    BudgetDirectives, GatewayDecisions, Outcome, PlacementView, ProcessEvent, ReplicateOrder,
+    ShareGrants,
 };
+use fabric::gateway::Request;
 use ids::{GatewayId, ReqId, WorkerId};
 use tokio::sync::{Notify, mpsc, watch};
-use worker_api::Request;
 
 use crate::admission::{AdmissionDecision, RejectReason};
 use crate::controller::GatewayControl;
@@ -73,6 +74,7 @@ struct Shared {
     /// The cluster's share grants as last decided, and the version each
     /// linked worker was last sent.
     grants: Mutex<(ShareGrants, HashMap<WorkerId, u64>)>,
+    budgets: Mutex<(BudgetDirectives, HashMap<WorkerId, u64>)>,
 }
 
 #[derive(Default)]
@@ -156,6 +158,7 @@ impl Cluster {
             changed: Notify::new(),
             told: Mutex::default(),
             grants: Mutex::default(),
+            budgets: Mutex::default(),
         });
         let (events, mut rx) = mpsc::unbounded_channel::<ProcessEvent>();
         let workers = events.clone();
@@ -191,6 +194,7 @@ impl Cluster {
                         connected.borrow_and_update().iter().copied().collect();
                     told.told.lock().unwrap().workers = now.clone();
                     push_grants(&told, &linked_fleet);
+                    push_budgets(&told, &linked_fleet);
                     if workers.send(ProcessEvent::Workers(now)).is_err()
                         || connected.changed().await.is_err()
                     {
@@ -267,11 +271,10 @@ impl Cluster {
             _ => Default::default(),
         };
         // The prompt goes as the blocks its text hashes to.
-        let prompt =
-            client_api::props::prompt_of(props.iter()).map(client_api::props::prompt_blocks);
+        let prompt = client::props::prompt_of(props.iter()).map(client::props::prompt_blocks);
         let props = props
             .iter()
-            .filter(|(name, _)| name.as_str() != client_api::props::PROMPT)
+            .filter(|(name, _)| name.as_str() != client::props::PROMPT)
             .map(|(name, value)| (name.clone(), value.to_string()))
             .collect();
         self.shared.refused.lock().unwrap().insert(id, None);
@@ -411,7 +414,7 @@ impl Cluster {
         if self.active() {
             let mut told = self.shared.told.lock().unwrap();
             let current = told.sessions.remove(&id).unwrap_or_default();
-            if let Ok((merged, _)) = client_api::props::merge(&current, changes.clone())
+            if let Ok((merged, _)) = client::props::merge(&current, changes.clone())
                 && !merged.is_empty()
             {
                 told.sessions.insert(id.clone(), merged);
@@ -492,6 +495,8 @@ fn apply(shared: &Shared, view: GatewayDecisions, fleet: &crate::worker::WorkerR
     drop(acted);
     shared.grants.lock().unwrap().0 = view.share;
     push_grants(shared, fleet);
+    shared.budgets.lock().unwrap().0 = view.budgets;
+    push_budgets(shared, fleet);
     move_misplaced(shared);
     shared.heard.send_replace(view.heard);
     shared.changed.notify_waiters();
@@ -522,6 +527,36 @@ fn push_grants(shared: &Shared, fleet: &crate::worker::WorkerRegistry) {
             let version = table.version;
             if let Err(error) = client.share_groups(tarpc::context::current(), table).await {
                 tracing::warn!(%worker, version, %error, "share grants not delivered");
+            }
+        });
+    }
+}
+
+/// Pushes versioned `memory-budgets` directives to each linked worker.
+fn push_budgets(shared: &Shared, fleet: &crate::worker::WorkerRegistry) {
+    let linked = shared.told.lock().unwrap().workers.clone();
+    let mut budgets = shared.budgets.lock().unwrap();
+    let (table, sent) = &mut *budgets;
+    sent.retain(|worker, _| linked.contains(worker));
+    if table.version == 0 {
+        return;
+    }
+    for worker in linked {
+        if sent.get(&worker) == Some(&table.version) {
+            continue;
+        }
+        let Some(client) = fleet.client(worker) else {
+            continue;
+        };
+        sent.insert(worker, table.version);
+        let table = table.clone();
+        tokio::spawn(async move {
+            let version = table.version;
+            if let Err(error) = client
+                .memory_budgets(tarpc::context::current(), table)
+                .await
+            {
+                tracing::warn!(%worker, version, %error, "memory budgets not delivered");
             }
         });
     }
@@ -667,12 +702,12 @@ mod tests {
     use std::collections::HashSet;
 
     use controller::cluster::Host;
-    use controller_api::{
+    use fabric::control::{
         Ack, DirectoryView, GatewayInfo, Health, Role, RoutableWorker, RoutingTable, StateReport,
         WorkerStatus,
     };
-    use ids::{NodeId, SessionId, TenantId};
-    use worker_api::Priority;
+    use fabric::gateway::Priority;
+    use ids::{MemberId, SessionId, TenantId};
 
     use super::*;
 
@@ -697,6 +732,7 @@ mod tests {
                         used_tokens: 250,
                         draining: false,
                     },
+                    ep_group: None,
                 },
                 RoutableWorker {
                     id: WorkerId(2),
@@ -714,6 +750,7 @@ mod tests {
                         used_tokens: 250,
                         draining: false,
                     },
+                    ep_group: None,
                 },
             ],
         }
@@ -727,6 +764,7 @@ mod tests {
             user: "u".into(),
             priority: Priority::Normal,
             blobs: Vec::new(),
+            want_model: None,
             message: ClientMessage::LaunchProcess {
                 corr_id: 1,
                 inferlet: "chat".into(),
@@ -754,7 +792,7 @@ mod tests {
             Ok(GatewayId(0))
         }
 
-        async fn heartbeat(&self, _id: NodeId) -> anyhow::Result<Ack> {
+        async fn heartbeat(&self, _id: MemberId) -> anyhow::Result<Ack> {
             Ok(Ack::Ok)
         }
 
@@ -1108,7 +1146,7 @@ mod tests {
         }
     }
 
-    /// The share grants a cluster policy writes (`pie:plex-ext/share-groups`)
+    /// The share grants a cluster policy writes (`pie:policy/share-groups`)
     /// reach the gateway whole, each grant with its id; unloaded, the policy's
     /// rows are withdrawn under a newer version, so every worker holds none.
     #[tokio::test]
@@ -1302,7 +1340,7 @@ mod tests {
         async fn register_gateway(&self, _info: GatewayInfo) -> anyhow::Result<GatewayId> {
             Ok(GatewayId(0))
         }
-        async fn heartbeat(&self, _id: NodeId) -> anyhow::Result<Ack> {
+        async fn heartbeat(&self, _id: MemberId) -> anyhow::Result<Ack> {
             Ok(Ack::Ok)
         }
         fn routing_watch(&self) -> watch::Receiver<RoutingTable> {
@@ -1412,7 +1450,7 @@ mod tests {
         async fn register_gateway(&self, _info: GatewayInfo) -> anyhow::Result<GatewayId> {
             Ok(GatewayId(0))
         }
-        async fn heartbeat(&self, _id: NodeId) -> anyhow::Result<Ack> {
+        async fn heartbeat(&self, _id: MemberId) -> anyhow::Result<Ack> {
             Ok(Ack::Ok)
         }
         fn routing_watch(&self) -> watch::Receiver<RoutingTable> {
@@ -1538,7 +1576,7 @@ mod tests {
             async fn register_gateway(&self, _info: GatewayInfo) -> anyhow::Result<GatewayId> {
                 Ok(GatewayId(0))
             }
-            async fn heartbeat(&self, _id: NodeId) -> anyhow::Result<Ack> {
+            async fn heartbeat(&self, _id: MemberId) -> anyhow::Result<Ack> {
                 Ok(Ack::Ok)
             }
             fn routing_watch(&self) -> watch::Receiver<RoutingTable> {

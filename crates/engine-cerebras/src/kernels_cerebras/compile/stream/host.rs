@@ -960,7 +960,11 @@ pub fn write(p: &Program, arrays: &[HostArray], gold: Option<&Path>, out: &Path)
         } else if let (Some(r), false) = (&runs, constant) {
             let sfile = format!("statics/{k}.npy");
             let flat: Vec<u32> = r.iter().flatten().copied().collect();
-            crate::kernels_cerebras::compile::npy::write_u32(&out.join(&sfile), &[r.len(), 8], &flat)?;
+            crate::kernels_cerebras::compile::npy::write_u32(
+                &out.join(&sfile),
+                &[r.len(), 8],
+                &flat,
+            )?;
             item["static"] = json!(sfile);
         } else if !constant && vals.is_none() {
             return Err(format!(

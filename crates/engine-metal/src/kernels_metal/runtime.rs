@@ -41,7 +41,8 @@ mod tests {
     fn every_kernel_of_a_fixed_file_is_built_at_load() {
         let fixed = fixed_pipelines(true);
         for &file in FIXED_FILES {
-            let source = crate::kernels_metal::sources::source(file).expect("a fixed file is a source");
+            let source =
+                crate::kernels_metal::sources::source(file).expect("a fixed file is a source");
             let kernels: Vec<&str> = source
                 .split("kernel void ")
                 .skip(1)

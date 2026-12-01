@@ -281,7 +281,10 @@ pub fn gather(
     ctx.fire(
         Fire::at(POOL, entry).apply(Grid::of([pairs, rows, 1], [LANE_GROUP, 1, 1])),
         &[
-            ape.map_or(crate::kernels_slang::ArgValue::Buffer(crate::kernels_slang::ABSENT), Tensor::arg),
+            ape.map_or(
+                crate::kernels_slang::ArgValue::Buffer(crate::kernels_slang::ABSENT),
+                Tensor::arg,
+            ),
             boundary_pos.arg(),
             boundary_req.arg(),
             pages.page_indices.arg(),

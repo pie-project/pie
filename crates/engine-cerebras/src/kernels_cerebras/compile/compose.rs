@@ -17,6 +17,7 @@ use crate::kernels_cerebras::compile::block::head_groups::HeadGroups;
 use crate::kernels_cerebras::compile::block::moe::{MoeCopies, Router};
 use crate::kernels_cerebras::compile::block::ple::Ple;
 use crate::kernels_cerebras::compile::block::row_runs::RunCopies;
+use crate::kernels_cerebras::compile::block::seats::Seats;
 use crate::kernels_cerebras::compile::block::segments::{Onorm, Scores};
 use crate::kernels_cerebras::compile::block::shared_kv::SharedKv;
 use crate::kernels_cerebras::compile::block::token_loop::TokenLoop;
@@ -318,7 +319,8 @@ fn take<T>(c: Option<T>, what: &str) -> R<T> {
 }
 
 /// The blocks of `plan`'s floorplan, in order: the units, the segments over them, the feature
-/// blocks beside them (side-input storage, shared caches' line), the head, the token loop.
+/// blocks beside them (side-input storage, shared caches' line), the head, the token loop, the
+/// seats.
 pub fn blocks(plan: &Plan, set: KernelSet, fp: &Floorplan) -> R<Vec<Box<dyn Block>>> {
     let copies = copies::of(plan, set)?;
     let shape = &fp.units.shape;
@@ -384,6 +386,8 @@ pub fn blocks(plan: &Plan, set: KernelSet, fp: &Floorplan) -> R<Vec<Box<dyn Bloc
             }
         }
     }
+    let ple = fp.aux.iter().any(|a| matches!(a, Aux::Store(_)));
+    out.push(Box::new(Seats { m: plan.seats, ple }));
     Ok(out)
 }
 
@@ -414,7 +418,9 @@ mod tests {
         let sc = Program::of(p.clone()).unwrap().schedule;
         let fp = Floorplan::of(
             &p,
-            &crate::kernels_cerebras::compile::floorplan::Requests::of(&Needs::of(&program(&trace(name)))),
+            &crate::kernels_cerebras::compile::floorplan::Requests::of(&Needs::of(&program(
+                &trace(name),
+            ))),
         );
         assert_eq!(
             Schedule::of(&program(&trace(name)), &fp.unwrap()),
@@ -463,8 +469,9 @@ mod tests {
         // ... and keeps every class's preferred colour: the colouring changes no shipping palette
         let check = |p: crate::kernels_cerebras::compile::plan::Plan, what: &str| {
             let prog = Program::of(p).unwrap_or_else(|e| panic!("{what}: {e}"));
-            let declared =
-                crate::kernels_cerebras::compile::fabric::Palette::of(prog.blocks.iter().flat_map(|b| b.colours()));
+            let declared = crate::kernels_cerebras::compile::fabric::Palette::of(
+                prog.blocks.iter().flat_map(|b| b.colours()),
+            );
             assert_eq!(prog.palette.map, declared.map, "{what}");
         };
         for name in SHIPPING {

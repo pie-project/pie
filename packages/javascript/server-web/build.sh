@@ -5,9 +5,10 @@ cd "$(dirname "$0")/../../.."
 profile="${1:-release}"
 case "$profile" in
   release) flag="--release"; dir=release ;;
+  dist) flag="--profile dist"; dir=dist ;;
   min) flag="--profile release-min"; dir=release-min ;;
   dev) flag=""; dir=debug ;;
-  *) echo "usage: $0 [release|min|dev]" >&2; exit 2 ;;
+  *) echo "usage: $0 [release|dist|min|dev]" >&2; exit 2 ;;
 esac
 
 echo "== host (wasm32-unknown-unknown, $profile)"

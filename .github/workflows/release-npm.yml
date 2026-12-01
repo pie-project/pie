@@ -68,7 +68,7 @@ jobs:
         run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
       - run: npm ci --include=dev
         working-directory: packages/javascript
-      - run: bash packages/javascript/server-web/build.sh min
+      - run: bash packages/javascript/server-web/build.sh dist
       - uses: actions/upload-artifact@v7
         with:
           name: server-web-dist
@@ -99,8 +99,8 @@ jobs:
           cache-key: release-server-${{ matrix.target.npm }}
       - shell: bash
         run: |
-          cargo build --profile release-min --target ${{ matrix.target.triple }} -p pie-server-node --no-default-features --features ${{ matrix.target.features }}
-          cp "${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/release-min/${{ matrix.target.lib }}" packages/javascript/server/npm/${{ matrix.target.npm }}/pie-server.node
+          cargo build --profile dist --target ${{ matrix.target.triple }} -p pie-server-node --no-default-features --features ${{ matrix.target.features }}
+          cp "${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist/${{ matrix.target.lib }}" packages/javascript/server/npm/${{ matrix.target.npm }}/pie-server.node
       - uses: actions/upload-artifact@v7
         with:
           name: addon-${{ matrix.target.npm }}

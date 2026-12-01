@@ -53,6 +53,7 @@ pub(crate) fn coalesce_breaking(
     let mut regions: Vec<Region> = Vec::new();
     let mut outs: Vec<ValueId> = Vec::new();
     let mut open_axis: Option<RowAxis> = None;
+    let mut open_is_p2p = false;
     let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
     let break_after = routed_breaks(trace, &cover_of);
 
@@ -60,11 +61,16 @@ pub(crate) fn coalesce_breaking(
         let j = j as u32;
         let phase = phase_of(trace, node, &mut outs);
         let axis = node_axis(trace, j, node, &mut outs)?;
+        // Every collective, whatever it synchronises (a TP reduction, an EP
+        // exchange, or a pipeline Send/Recv), makes a collective region: its
+        // peers issue it whatever their batch, so it never sits under a
+        // batch-class guard. Each Send/Recv forms its own collective region
+        // (a Cover boundary, never coalesced with adjacent compute, and never
+        // a capture split by itself: device transports stay CaptureSafe while
+        // host-staged transports mark EagerOnly at engine admission).
         let collective = matches!(node.op, Operation::Collective(_));
-        let ep_collective = matches!(
-            &node.op,
-            Operation::Collective(c) if c.comm() == poem_ir::CommId::Ep
-        );
+        let is_p2p = matches!(&node.op, Operation::Collective(c) if c.is_p2p());
+        let ep_collective = matches!(&node.op, Operation::Collective(c) if c.is_expert_exchange());
         let eager_only = cover_of[j as usize]
             .and_then(|cid| trace.covers.get(cid.0 as usize))
             .is_some_and(|cover| cover_forces_eager(trace, cover));
@@ -85,7 +91,9 @@ pub(crate) fn coalesce_breaking(
             });
         }
         let joins = same_cover
-            || ((axis.is_none() || open_axis.is_none() || open_axis == axis)
+            || (!is_p2p
+                && !open_is_p2p
+                && (axis.is_none() || open_axis.is_none() || open_axis == axis)
                 && !(j > 0 && break_after.contains(&(j - 1)))
                 && !breaks.contains(&j));
         match regions.last_mut() {
@@ -118,6 +126,7 @@ pub(crate) fn coalesce_breaking(
                     eager_only,
                 });
                 open_axis = axis;
+                open_is_p2p = is_p2p;
             }
         }
     }
@@ -352,7 +361,9 @@ mod tests {
 
     #[test]
     fn eager_only_cover_marks_region_eager_unless_capture_safe_fallback_exists() {
-        use poem_ir::{Binding, BindingId, Cover, CoverId, ExecCapability, Realization, RealizeGuard};
+        use poem_ir::{
+            Binding, BindingId, Cover, CoverId, ExecCapability, Realization, RealizeGuard,
+        };
 
         // 1. Unconditional EagerOnly with no CaptureSafe fallback -> region.eager_only == true.
         let mut b = Build::new();
@@ -450,5 +461,71 @@ mod tests {
         ];
         let regions3 = regions_of(&b3);
         assert!(regions3.iter().all(|r| !r.eager_only));
+    }
+
+    #[test]
+    fn send_and_recv_each_form_a_standalone_capture_safe_collective_region() {
+        use poem_ir::{Collective, CommId, Dim, Dtype, Elemwise, Guard, Operation, Ty, UnaryOp};
+
+        let mut b = Build::new();
+        let x = b.input(4);
+        let a = b.op(x, 4, Guard::Always);
+        // Emit a Send and a Recv surrounded by ordinary compute nodes under the same guard.
+        b.trace.nodes.push(poem_ir::Node {
+            op: Operation::Collective(Collective::Send {
+                x: a,
+                comm: CommId(100),
+                dst_stage: 1,
+                tag: 0,
+            }),
+            guard: Guard::Always,
+        });
+        let r = ValueId(b.trace.values.len() as u32);
+        b.trace.values.push(poem_ir::ValueDecl {
+            def: poem_ir::Def::Op(b.trace.nodes.len() as u32),
+            ty: Ty::Tensor {
+                dtype: Dtype::Bf16,
+                shape: vec![Dim::Tokens, Dim::Const(4)],
+            },
+        });
+        b.trace.nodes.push(poem_ir::Node {
+            op: Operation::Collective(Collective::Recv {
+                comm: CommId(100),
+                src_stage: 0,
+                tag: 0,
+                y: r,
+            }),
+            guard: Guard::Always,
+        });
+        let y = ValueId(b.trace.values.len() as u32);
+        b.trace.values.push(poem_ir::ValueDecl {
+            def: poem_ir::Def::Op(b.trace.nodes.len() as u32),
+            ty: Ty::Tensor {
+                dtype: Dtype::Bf16,
+                shape: vec![Dim::Tokens, Dim::Const(4)],
+            },
+        });
+        b.trace.nodes.push(poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Unary {
+                x: r,
+                op: UnaryOp::Abs,
+                y,
+            }),
+            guard: Guard::Always,
+        });
+        b.out(y);
+
+        let regions = regions_of(&b);
+        assert_eq!(regions.len(), 4, "compute | Send | Recv | compute");
+        assert!(!regions[0].collective);
+        assert_eq!(regions[1].nodes, 1..2);
+        assert!(regions[1].collective);
+        assert!(!regions[1].ep_collective);
+        assert!(!regions[1].eager_only);
+        assert_eq!(regions[2].nodes, 2..3);
+        assert!(regions[2].collective);
+        assert!(!regions[2].ep_collective);
+        assert!(!regions[2].eager_only);
+        assert!(!regions[3].collective);
     }
 }

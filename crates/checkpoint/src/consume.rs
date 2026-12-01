@@ -55,9 +55,83 @@ pub fn release(file: &std::fs::File, offset: u64, len: u64) {
             }
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        release_windows(file, offset, len);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (file, offset, len);
+    }
+}
+
+/// NTFS deallocates a zeroed range only in a sparse file, so the file is
+/// marked sparse first (idempotent), then the range is zeroed. A handle
+/// without write access refuses both, and the range simply stays allocated,
+/// as it would on a platform with no release at all.
+#[cfg(windows)]
+fn release_windows(file: &std::fs::File, offset: u64, len: u64) {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
+    #[repr(C)]
+    struct ZeroData {
+        file_offset: i64,
+        beyond_final_zero: i64,
+    }
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            device: RawHandle,
+            code: u32,
+            input: *const core::ffi::c_void,
+            input_bytes: u32,
+            output: *mut core::ffi::c_void,
+            output_bytes: u32,
+            returned: *mut u32,
+            overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let (Ok(start), Ok(end)) = (i64::try_from(offset), i64::try_from(offset + len)) else {
+        return;
+    };
+    let handle = file.as_raw_handle();
+    let mut returned = 0u32;
+    // SAFETY: the handle is open for the call and not overlapped; no input
+    // sets the file sparse, and `returned` is a plain integer owned here.
+    let sparse = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if sparse == 0 {
+        return;
+    }
+    let zero = ZeroData {
+        file_offset: start,
+        beyond_final_zero: end,
+    };
+    // SAFETY: `zero` is a live `FILE_ZERO_DATA_INFORMATION` this call owns
+    // and reads only; zeroing touches no byte outside `offset..offset + len`
+    // and never moves the file's end.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_ZERO_DATA,
+            (&raw const zero).cast(),
+            std::mem::size_of::<ZeroData>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        );
     }
 }
 
@@ -227,4 +301,65 @@ fn overlaps(ranges: &[Range], longest: u64, start: u64, end: u64) -> usize {
 
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    /// A released range reads back as zeros, the bytes around it are kept,
+    /// and on Windows the file gives the range's blocks back to the disk.
+    #[test]
+    fn a_released_range_reads_zero_and_its_neighbours_stay() {
+        const MIB: usize = 1 << 20;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("spool");
+        let mut file = std::fs::File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("a spool opens");
+        file.write_all(&vec![0x5Au8; 8 * MIB])
+            .expect("the spool fills");
+        file.sync_all().expect("the spool lands");
+
+        super::release(&file, MIB as u64, 6 * MIB as u64);
+
+        let mut back = Vec::new();
+        file.seek(SeekFrom::Start(0)).expect("seek");
+        file.read_to_end(&mut back).expect("the spool reads");
+        assert_eq!(back.len(), 8 * MIB, "a release never moves the end");
+        assert!(back[..MIB].iter().all(|b| *b == 0x5A), "the head is kept");
+        assert!(
+            back[7 * MIB..].iter().all(|b| *b == 0x5A),
+            "the tail is kept"
+        );
+        #[cfg(any(target_os = "linux", windows))]
+        assert!(
+            back[MIB..7 * MIB].iter().all(|b| *b == 0),
+            "the released range reads zero"
+        );
+        #[cfg(windows)]
+        assert!(
+            allocated(&path) < 4 * MIB as u64,
+            "the released range left the disk: {} bytes still held",
+            allocated(&path)
+        );
+    }
+
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn allocated(path: &std::path::Path) -> u64 {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn GetCompressedFileSizeW(name: *const u16, high: *mut u32) -> u32;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut high = 0u32;
+        // SAFETY: `wide` is a NUL-terminated path this call reads; `high` is
+        // a plain integer owned here.
+        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &raw mut high) };
+        (u64::from(high) << 32) | u64::from(low)
+    }
 }

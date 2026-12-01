@@ -4,7 +4,9 @@
 use dtype::Dtype;
 
 use super::{pairs, row_heads};
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, head_grid, refuse, stated};
+use crate::kernels_slang::encode::{
+    Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, head_grid, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 
@@ -85,6 +87,11 @@ pub fn sink(
         "`{OP}` reads an f32 log-sum-exp plane"
     );
     let heads = row_heads(OP, o.width, head_dim)?;
+    // A row's own sinks (`[rows, heads]`): this kernel reads only the one a
+    // head every row shares.
+    if sink.rows > 1 && sink.width == heads {
+        return Err(Error::Unsupported { op: OP });
+    }
     let lanes = head_grid(OP, pairs(OP, head_dim)?, heads, o.rows)?;
     ctx.fire(
         Fire::at(MERGE, entry).apply(Grid::of(lanes, [64, 1, 1])),

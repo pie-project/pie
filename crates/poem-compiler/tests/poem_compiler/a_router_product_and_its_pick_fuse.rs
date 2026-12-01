@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use poem_ir::{Linear, Operation, Platform, RouteScore, Trace};
 
 fn has_route_cover(c: &poem_ir::Cover) -> bool {
-    c.candidates
-        .iter()
-        .any(|cand| cand.call.as_ref().is_some_and(|b| b.symbol == "fused.matmul_moe_route"))
+    c.candidates.iter().any(|cand| {
+        cand.call
+            .as_ref()
+            .is_some_and(|b| b.symbol == "fused.matmul_moe_route")
+    })
 }
 
 /// The routes a trace picks off its logits by score (uncovered), its hashed

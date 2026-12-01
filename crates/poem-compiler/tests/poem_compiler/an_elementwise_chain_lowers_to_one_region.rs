@@ -3,14 +3,14 @@
 //! the row core schedules into passes over the row, and folded into one
 //! `fused.region` op the plan is of. Off, nothing forms.
 
-use poem_loop::interp::{Arg, eval};
-use poem_loop::{Shape, schedule};
 use poem::ops::{elemwise, linear};
 use poem::pattern::{Pattern, concrete_trace};
 use poem_compiler::DeviceProfile;
 use poem_compiler::fuse::chain::{Chain, Serves, chains};
 use poem_compiler::fuse::cover::annotate_chains;
 use poem_ir::{Binding, Operation, Trace, ValueId};
+use poem_loop::interp::{Arg, eval};
+use poem_loop::{Shape, schedule};
 
 use crate::common::bake_with;
 
@@ -367,7 +367,10 @@ fn a_residual_add_and_the_next_layers_norm_form_one_region() {
             poem_ir::decode_residual_add(w).is_some() && !(0..4).all(|k| covered[i + k])
         })
         .count();
-    assert_eq!(left, 0, "every residual add is covered with the norm after it");
+    assert_eq!(
+        left, 0,
+        "every residual add is covered with the norm after it"
+    );
 }
 
 #[test]

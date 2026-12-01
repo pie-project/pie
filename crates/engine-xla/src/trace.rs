@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 
 use crate::emit::{Cx, Emit, Env};
 use crate::handle::Tensor;
-use dtype::Dtype;
 use crate::lower::stablehlo::hlo::{Elem, Func, Ty, Val};
+use dtype::Dtype;
 
 /// Where a root's value comes from when the program first reads it.
 #[derive(
@@ -181,7 +181,12 @@ impl Handles {
 
     /// A handle over the whole of `t`'s root read as `width`-wide rows of
     /// `dtype`: a plane of the pool, as many rows as the root's bits hold.
-    pub fn view(&self, t: Tensor, dtype: Dtype, width: u32) -> Result<Tensor, crate::lower::stablehlo::Error> {
+    pub fn view(
+        &self,
+        t: Tensor,
+        dtype: Dtype,
+        width: u32,
+    ) -> Result<Tensor, crate::lower::stablehlo::Error> {
         self.view_ordered(t, dtype, width, None)
     }
 
@@ -458,9 +463,11 @@ fn root_value(
             ),
         });
     }
-    let ty = storage(r.dtype, r.rows, r.width).ok_or_else(|| crate::lower::stablehlo::Error::Backend {
-        op: "trace",
-        detail: format!("root {root} is {:?}, which has no storage form", r.dtype),
+    let ty = storage(r.dtype, r.rows, r.width).ok_or_else(|| {
+        crate::lower::stablehlo::Error::Backend {
+            op: "trace",
+            detail: format!("root {root} is {:?}, which has no storage form", r.dtype),
+        }
     })?;
     if let Source::Staged { word } = r.source {
         let image = stage_rows(func, current, params, stage)?;
@@ -557,7 +564,12 @@ fn stage_rows(
 /// The `ty` array laid from word `word` of the flat image `words` (u32): a
 /// 32-bit element a word, narrower ones packed low first, 64-bit ones two
 /// words each.
-fn from_words(func: &mut Func, words: Val, word: i64, ty: &Ty) -> Result<Val, crate::lower::stablehlo::Error> {
+fn from_words(
+    func: &mut Func,
+    words: Val,
+    word: i64,
+    ty: &Ty,
+) -> Result<Val, crate::lower::stablehlo::Error> {
     let n = ty.elements();
     let bits = i64::from(ty.elem.bits());
     let v = if bits == 32 {
@@ -641,7 +653,12 @@ impl Env for Lens<'_> {
         Ok(f.slice_axis(whole, 0, i64::from(offset), i64::from(offset + t.rows))?)
     }
 
-    fn write(&mut self, f: &mut Func, t: Tensor, v: Val) -> Result<(), crate::lower::stablehlo::Error> {
+    fn write(
+        &mut self,
+        f: &mut Func,
+        t: Tensor,
+        v: Val,
+    ) -> Result<(), crate::lower::stablehlo::Error> {
         let (root, offset) =
             self.handles
                 .locate(t.buf)
@@ -727,14 +744,16 @@ impl Lens<'_> {
     /// reading it after the last write.
     fn stale(&self, root: u32, t: Tensor) -> Result<(), crate::lower::stablehlo::Error> {
         match (self.view_reads.get(&t.buf), self.current.get(&root)) {
-            (Some(read), Some(now)) if read != now => Err(crate::lower::stablehlo::Error::Backend {
-                op: "trace",
-                detail: format!(
-                    "pool handle {} lands a value built on the pool as it stood before \
+            (Some(read), Some(now)) if read != now => {
+                Err(crate::lower::stablehlo::Error::Backend {
+                    op: "trace",
+                    detail: format!(
+                        "pool handle {} lands a value built on the pool as it stood before \
                      another of its planes was written",
-                    t.buf
-                ),
-            }),
+                        t.buf
+                    ),
+                })
+            }
             _ => Ok(()),
         }
     }
@@ -785,11 +804,12 @@ fn unview(
     if is_pool(root) {
         return Ok(f.pool_of_ordered(v, f.elem(v), order)?);
     }
-    let want =
-        storage(root.dtype, root.rows, root.width).ok_or_else(|| crate::lower::stablehlo::Error::Backend {
+    let want = storage(root.dtype, root.rows, root.width).ok_or_else(|| {
+        crate::lower::stablehlo::Error::Backend {
             op: "trace",
             detail: format!("a {:?} root, which has no storage form", root.dtype),
-        })?;
+        }
+    })?;
     let bytes = f.bitcast(v, Elem::U8)?;
     let per = i64::from(want.elem.bits() / 8).max(1);
     let n = f.ty(bytes).elements();
@@ -805,7 +825,12 @@ fn unview(
 /// weight read as raw bytes, a pool plane read out of the one pool.
 /// A cached view: the root value, the element and width it is read at,
 /// and its row order.
-type ViewKey = (Val, Dtype, u32, Option<crate::lower::stablehlo::hlo::PoolOrder>);
+type ViewKey = (
+    Val,
+    Dtype,
+    u32,
+    Option<crate::lower::stablehlo::hlo::PoolOrder>,
+);
 
 fn reinterpret(
     f: &mut Func,

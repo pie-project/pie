@@ -22,11 +22,13 @@ impl Run<'_> {
         let broken = |detail: String| crate::kernels_cuda::Error::Backend { op: OP, detail };
         let forms = crate::synth::forms(self.values(), ins, reads, |v| Some(self.tensor(v).dtype))
             .map_err(broken)?;
-        let kernel = self.region_kernel(body, width, &forms).ok_or_else(|| {
-            broken(format!(
-                "the load generated no kernel for body {body:016x} at {width}"
-            ))
-        })?;
+        let kernel = self
+            .region_kernel(body, width, &forms, outs)
+            .ok_or_else(|| {
+                broken(format!(
+                    "the load generated no kernel for body {body:016x} at {width}"
+                ))
+            })?;
         let landed: Vec<Tensor> = outs.iter().map(|&v| self.tensor(v)).collect();
         let rows = landed.first().map_or(0, |t| t.rows);
         // A `TokensTimes(k)` region (e.g. MoE SwiGLU over `top_k` slots per
@@ -51,9 +53,8 @@ impl Run<'_> {
             let t = self.tensor(v);
             let read = reads.get(k).copied().unwrap_or_default();
             planes.push(match form {
-                crate::kernels_cuda::synth::In::Shared(_) | crate::kernels_cuda::synth::In::One(_) => {
-                    Plane::shared(&t)
-                }
+                crate::kernels_cuda::synth::In::Shared(_)
+                | crate::kernels_cuda::synth::In::One(_) => Plane::shared(&t),
                 // a table's rows, each row reading the one its id picks
                 crate::kernels_cuda::synth::In::Gathered(_) => {
                     let by = read.by.and_then(|by| ins.get(by as usize)).ok_or_else(|| {

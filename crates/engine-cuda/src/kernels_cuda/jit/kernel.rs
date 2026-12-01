@@ -196,8 +196,9 @@ fn load_batch_cuda(kernels: &[&'static Kernel]) -> Result<(), Fault> {
             jobs.push((root, items));
         } else {
             let num_chunks = items.len().div_ceil(MAX_FAMILY_CHUNK);
-            let mut chunks: Vec<Vec<(usize, &'static str)>> =
-                (0..num_chunks).map(|_| Vec::with_capacity(MAX_FAMILY_CHUNK)).collect();
+            let mut chunks: Vec<Vec<(usize, &'static str)>> = (0..num_chunks)
+                .map(|_| Vec::with_capacity(MAX_FAMILY_CHUNK))
+                .collect();
             for (i, item) in items.into_iter().enumerate() {
                 chunks[i % num_chunks].push(item);
             }
@@ -219,24 +220,29 @@ fn load_batch_cuda(kernels: &[&'static Kernel]) -> Result<(), Fault> {
             .unwrap_or(1)
             .min(jobs.len());
         let next = AtomicUsize::new(0);
-        let slots: Vec<BatchResultSlot> =
-            (0..jobs.len()).map(|_| Mutex::new(None)).collect();
+        let slots: Vec<BatchResultSlot> = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                scope.spawn(|| loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= jobs.len() {
-                        break;
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= jobs.len() {
+                            break;
+                        }
+                        let (root, ref items) = jobs[i];
+                        let res = cache::prepare_family(root, items, plain, tcgen05);
+                        *slots[i].lock().expect("batch slot lock poisoned") = Some(res);
                     }
-                    let (root, ref items) = jobs[i];
-                    let res = cache::prepare_family(root, items, plain, tcgen05);
-                    *slots[i].lock().expect("batch slot lock poisoned") = Some(res);
                 });
             }
         });
         slots
             .into_iter()
-            .map(|m| m.into_inner().expect("batch slot lock poisoned").expect("slot filled"))
+            .map(|m| {
+                m.into_inner()
+                    .expect("batch slot lock poisoned")
+                    .expect("slot filled")
+            })
             .collect()
     };
 
@@ -299,7 +305,11 @@ impl Kernel {
     /// (`cuOccupancyMaxActiveBlocksPerMultiprocessor`), loading the kernel
     /// first.
     #[allow(unsafe_code)]
-    pub fn resident_blocks(&'static self, threads: u32, smem: u32) -> Result<u32, crate::kernels_cuda::Error> {
+    pub fn resident_blocks(
+        &'static self,
+        threads: u32,
+        smem: u32,
+    ) -> Result<u32, crate::kernels_cuda::Error> {
         use cudarc::driver::sys as dr;
         const OP: &str = "jit.occupancy";
         let function = self.resolve().map_err(|fault| fault.at(OP))?.function;

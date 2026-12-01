@@ -519,9 +519,7 @@ impl Pointwise {
                 Op::ReduceHeads(_, _, size) => heads = lcm(heads, size),
                 // the row whole: one group of every column
                 Op::Reduce(..) => heads = lcm(heads, n),
-                Op::Peer(_, mate) | Op::CodebookLut { index: mate, .. } => {
-                    peers.push((at, mate))
-                }
+                Op::Peer(_, mate) | Op::CodebookLut { index: mate, .. } => peers.push((at, mate)),
                 _ => {}
             }
         }
@@ -1866,11 +1864,7 @@ mod tests {
         let a: Vec<f32> = (0..rows * hd as usize)
             .map(|idx| ((idx % 29) as f32 - 14.0) * 0.125)
             .collect();
-        let pos_thw: Vec<f32> = vec![
-            10.0, 3.0, 7.0,
-            10.0, 4.0, 2.0,
-            25.0, 25.0, 25.0,
-        ];
+        let pos_thw: Vec<f32> = vec![10.0, 3.0, 7.0, 10.0, 4.0, 2.0, 25.0, 25.0, 25.0];
         let given = vec![
             Given::Row(pos_thw.clone()),
             Given::Row(pos_thw.clone()),

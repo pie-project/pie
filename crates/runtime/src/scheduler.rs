@@ -1,4 +1,5 @@
 pub(crate) mod batch;
+pub mod cohort;
 pub(crate) mod dispatch;
 pub(crate) mod fire_plan;
 pub(crate) mod frame;
@@ -15,7 +16,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::{Result, anyhow};
 
 pub(crate) use dispatch::{
-    TierKind, TierMove, close_channels, copy_tier_tracked, register_channels_bind_classified,
+    TierKind, TierMove, clone_pages_tracked, close_channels, copy_tier_tracked,
+    register_channels_bind_classified,
 };
 pub(crate) use lane::open_behind;
 pub use stats::{AggregateStats, HostSubmitStats};
@@ -278,6 +280,44 @@ pub(crate) async fn write_host_kv(engine_id: usize, slots: Vec<u32>, bytes: Vec<
         .map(drop)
 }
 
+/// Exports resident KV (+ hybrid) pages directly from the shard(s) to a TCP `pie pool`
+/// without routing raw KV bytes through the Runtime process.
+pub(crate) async fn export_kv_to_pool(
+    engine_id: usize,
+    pool_addr: String,
+    logical_keys: Vec<[u8; 32]>,
+    pages: Vec<u32>,
+) -> Result<(u64, Vec<state::ShardLayout>)> {
+    let answer = scheduler_handle(engine_id)?
+        .host_kv(worker::HostKvOp::ExportKvToPool {
+            pool_addr,
+            logical_keys,
+            pages,
+        })
+        .await?;
+    Ok(serde_json::from_slice(&answer)?)
+}
+
+/// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie pool` into the
+/// shard(s) without routing raw KV bytes through the Runtime process.
+pub(crate) async fn import_kv_from_pool(
+    engine_id: usize,
+    pool_addr: String,
+    src_layouts: Vec<state::ShardLayout>,
+    logical_keys: Vec<[u8; 32]>,
+    local_pages: Vec<u32>,
+) -> Result<u64> {
+    let answer = scheduler_handle(engine_id)?
+        .host_kv(worker::HostKvOp::ImportKvFromPool {
+            pool_addr,
+            src_layouts,
+            logical_keys,
+            local_pages,
+        })
+        .await?;
+    Ok(serde_json::from_slice(&answer)?)
+}
+
 pub(crate) fn schedulers() -> Vec<SchedulerHandle> {
     handle_registry()
         .read()
@@ -300,6 +340,28 @@ pub(crate) async fn reload_weights(
 
 pub(crate) async fn pool(engine_id: usize, op: worker::PoolOp) -> Result<()> {
     scheduler_handle(engine_id)?.pool(op).await
+}
+
+/// Synchronously flushes pending `VmTracker` mutations (`AllocPages`/`PinPages`/etc.)
+/// on `engine_id`'s lane before shard-side data-plane operations reference those pages.
+pub(crate) async fn flush_vm(engine_id: usize) -> Result<()> {
+    pool(engine_id, worker::PoolOp::FlushVm).await
+}
+
+pub(crate) async fn pin_vm(
+    engine_id: usize,
+    ops: Vec<::engine::wire::ShardMutation>,
+) -> Result<()> {
+    pool(engine_id, worker::PoolOp::PinVm(ops)).await
+}
+
+/// Queues a non-blocking `PoolOp::FlushVm` on `engine_id`'s lane so pending
+/// `VmTracker` mutations (e.g. `UnpinPages { mode: Preserve }` from Worker PLEX
+/// active-pin debt preemption) flush promptly even without an incoming `Fire`.
+pub(crate) fn flush_vm_nonblocking(engine_id: usize) {
+    if let Ok(handle) = scheduler_handle(engine_id) {
+        handle.pool_nonblocking(worker::PoolOp::FlushVm);
+    }
 }
 
 /// Waits until every copy engine `engine_id` was handed has landed: what an
@@ -526,13 +588,15 @@ pub struct SchedulerShutdownHandle {
 }
 
 fn build_engine_scheduler(engine_id: EngineId, page_size: u32) -> Result<BatchScheduler> {
-    let limits = crate::engine::get_spec(engine_id)?.scheduler_limits();
-    Ok(BatchScheduler::new(
+    let spec = crate::engine::get_spec(engine_id)?;
+    let limits = spec.scheduler_limits();
+    Ok(BatchScheduler::new_with_pp(
         engine_id,
         engine_id,
         page_size,
         limits,
         configured_frame_size(),
+        spec.pp_stages,
     ))
 }
 

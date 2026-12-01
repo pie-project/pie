@@ -196,7 +196,11 @@ pub fn decode_add_bias(nodes: &[crate::Node]) -> Option<(ValueId, ValueId, Value
             ..
         },
         crate::Node {
-            op: crate::Operation::Elemwise(Elemwise::Cast { x: c_in, y: out_out }),
+            op:
+                crate::Operation::Elemwise(Elemwise::Cast {
+                    x: c_in,
+                    y: out_out,
+                }),
             ..
         },
     ] = nodes
@@ -367,12 +371,7 @@ impl BinaryOp {
     pub const fn is_cmp(self) -> bool {
         matches!(
             self,
-            BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
+            BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
         )
     }
 }
@@ -489,18 +488,119 @@ pub fn decode_layernorm_prefix(nodes: &[crate::Node]) -> Option<(usize, Layernor
         return None;
     }
     let [
-        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l0, width: 1, y: inv_w, .. }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: r0, op: ReduceOp::Sum, axis: ReduceAxis::Row, y: sum }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m0x, y: m0y, op: BinaryOp::Mul, z: mean }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: s0x, y: s0y, op: BinaryOp::Sub, z: d }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sqx, y: sqy, op: BinaryOp::Mul, z: sq }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: r1, op: ReduceOp::Sum, axis: ReduceAxis::Row, y: var_sum }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m1x, y: m1y, op: BinaryOp::Mul, z: var }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l1, width: 1, value: eps, y: eps_v }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: a0x, y: a0y, op: BinaryOp::Add, z: shifted }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: u0, op: UnaryOp::Rsqrt, y: r }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m2x, y: m2y, op: BinaryOp::Mul, z: normed }), .. },
+        crate::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l0,
+                    width: 1,
+                    y: inv_w,
+                    ..
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Reduce {
+                    x: r0,
+                    op: ReduceOp::Sum,
+                    axis: ReduceAxis::Row,
+                    y: sum,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m0x,
+                    y: m0y,
+                    op: BinaryOp::Mul,
+                    z: mean,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: s0x,
+                    y: s0y,
+                    op: BinaryOp::Sub,
+                    z: d,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: sqx,
+                    y: sqy,
+                    op: BinaryOp::Mul,
+                    z: sq,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Reduce {
+                    x: r1,
+                    op: ReduceOp::Sum,
+                    axis: ReduceAxis::Row,
+                    y: var_sum,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m1x,
+                    y: m1y,
+                    op: BinaryOp::Mul,
+                    z: var,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l1,
+                    width: 1,
+                    value: eps,
+                    y: eps_v,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: a0x,
+                    y: a0y,
+                    op: BinaryOp::Add,
+                    z: shifted,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: u0,
+                    op: UnaryOp::Rsqrt,
+                    y: r,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m2x,
+                    y: m2y,
+                    op: BinaryOp::Mul,
+                    z: normed,
+                }),
+            ..
+        },
     ] = &nodes[0..12]
     else {
         return None;
@@ -541,11 +641,38 @@ pub fn decode_layernorm_prefix(nodes: &[crate::Node]) -> Option<(usize, Layernor
     }
     if nodes.len() >= 17
         && let [
-            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: weight, y: wf }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: wmx, y: wmy, op: BinaryOp::Mul, z: scaled }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: bias, y: bf }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: bax, y: bay, op: BinaryOp::Add, z: biased }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }), .. },
+            crate::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: weight, y: wf }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: wmx,
+                        y: wmy,
+                        op: BinaryOp::Mul,
+                        z: scaled,
+                    }),
+                ..
+            },
+            crate::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: bias, y: bf }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: bax,
+                        y: bay,
+                        op: BinaryOp::Add,
+                        z: biased,
+                    }),
+                ..
+            },
+            crate::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: c_in, y }),
+                ..
+            },
         ] = &nodes[12..17]
         && wmx == normed
         && wmy == wf
@@ -595,15 +722,89 @@ pub fn decode_rmsnorm_ops_prefix(nodes: &[crate::Node]) -> Option<(usize, Rmsnor
         return None;
     }
     let [
-        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sqx, y: sqy, op: BinaryOp::Mul, z: sq }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: r0, op: ReduceOp::Sum, axis: r_axis, y: ss }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l0, width: 1, y: inv_w, .. }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m0x, y: m0y, op: BinaryOp::Mul, z: ms }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l1, width: 1, value: eps, y: eps_v }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: a0x, y: a0y, op: BinaryOp::Add, z: shifted }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: u0, op: UnaryOp::Rsqrt, y: r }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m1x, y: m1y, op: BinaryOp::Mul, z: normed }), .. },
+        crate::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: sqx,
+                    y: sqy,
+                    op: BinaryOp::Mul,
+                    z: sq,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Reduce {
+                    x: r0,
+                    op: ReduceOp::Sum,
+                    axis: r_axis,
+                    y: ss,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l0,
+                    width: 1,
+                    y: inv_w,
+                    ..
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m0x,
+                    y: m0y,
+                    op: BinaryOp::Mul,
+                    z: ms,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l1,
+                    width: 1,
+                    value: eps,
+                    y: eps_v,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: a0x,
+                    y: a0y,
+                    op: BinaryOp::Add,
+                    z: shifted,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: u0,
+                    op: UnaryOp::Rsqrt,
+                    y: r,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m1x,
+                    y: m1y,
+                    op: BinaryOp::Mul,
+                    z: normed,
+                }),
+            ..
+        },
     ] = &nodes[0..9]
     else {
         return None;
@@ -766,10 +967,28 @@ pub fn decode_norm_gate_prefix(nodes: &[crate::Node]) -> Option<(usize, NormGate
     let mut i = 0usize;
     let (x, scale, u) = if nodes.len() >= 14
         && let [
-            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: s, y: sf }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: mx, y: my, op: BinaryOp::Mul, z: p }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: c_in, y: u }), .. },
+            crate::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                ..
+            },
+            crate::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: s, y: sf }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: mx,
+                        y: my,
+                        op: BinaryOp::Mul,
+                        z: p,
+                    }),
+                ..
+            },
+            crate::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: c_in, y: u }),
+                ..
+            },
         ] = &nodes[0..4]
         && mx == xf
         && my == sf
@@ -789,16 +1008,93 @@ pub fn decode_norm_gate_prefix(nodes: &[crate::Node]) -> Option<(usize, NormGate
         return None;
     }
     let [
-        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: u_in, y: uf }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sqx, y: sqy, op: BinaryOp::Mul, z: sq }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: r0, op: ReduceOp::Sum, axis: ReduceAxis::Row, y: ss }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l0, width: 1, y: inv_w, .. }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m0x, y: m0y, op: BinaryOp::Mul, z: ms }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l1, width: 1, value: eps, y: eps_v }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: a0x, y: a0y, op: BinaryOp::Add, z: shifted }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: u0, op: UnaryOp::Rsqrt, y: r }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m1x, y: m1y, op: BinaryOp::Mul, z: n_raw }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: nc, y: n }), .. },
+        crate::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: u_in, y: uf }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: sqx,
+                    y: sqy,
+                    op: BinaryOp::Mul,
+                    z: sq,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Reduce {
+                    x: r0,
+                    op: ReduceOp::Sum,
+                    axis: ReduceAxis::Row,
+                    y: ss,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l0,
+                    width: 1,
+                    y: inv_w,
+                    ..
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m0x,
+                    y: m0y,
+                    op: BinaryOp::Mul,
+                    z: ms,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l1,
+                    width: 1,
+                    value: eps,
+                    y: eps_v,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: a0x,
+                    y: a0y,
+                    op: BinaryOp::Add,
+                    z: shifted,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: u0,
+                    op: UnaryOp::Rsqrt,
+                    y: r,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m1x,
+                    y: m1y,
+                    op: BinaryOp::Mul,
+                    z: n_raw,
+                }),
+            ..
+        },
+        crate::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: nc, y: n }),
+            ..
+        },
     ] = &nodes[i..i + 10]
     else {
         return None;
@@ -824,24 +1120,164 @@ pub fn decode_norm_gate_prefix(nodes: &[crate::Node]) -> Option<(usize, NormGate
 
     let (res, gate, temperature, y) = if nodes.len() >= i + 18
         && let [
-            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: n_in, y: nf }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: stream, y: rf }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: lt, width: 1, value: temp, y: t_v }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: g, y: dt, op: BinaryOp::Div, z: w }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: sb, op: UnaryOp::Sigmoid, y: beta }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: nw, op: UnaryOp::Neg, y: neg_w }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: sn, op: UnaryOp::Sigmoid, y: sig_neg }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l_one, width: 1, value: v_one, y: one }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: obx, y: oby, op: BinaryOp::Add, z: one_plus_beta }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: a2x, y: a2y, op: BinaryOp::Mul, z: a2_raw }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: lf, width: 1, value: v_floor, y: floor }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: mxx, y: mxy, op: BinaryOp::Max, z: a2 }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: ra, op: UnaryOp::Rsqrt, y: rsqrt_a2 }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: alx, y: aly, op: BinaryOp::Mul, z: alpha }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: arx, y: ary, op: BinaryOp::Mul, z: ar }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: bnx, y: bny, op: BinaryOp::Mul, z: bn }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sx, y: sy, op: BinaryOp::Add, z: sum }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: yc, y }), .. },
+            crate::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: n_in, y: nf }),
+                ..
+            },
+            crate::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: stream, y: rf }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Fill {
+                        like: lt,
+                        width: 1,
+                        value: temp,
+                        y: t_v,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: g,
+                        y: dt,
+                        op: BinaryOp::Div,
+                        z: w,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        x: sb,
+                        op: UnaryOp::Sigmoid,
+                        y: beta,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        x: nw,
+                        op: UnaryOp::Neg,
+                        y: neg_w,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        x: sn,
+                        op: UnaryOp::Sigmoid,
+                        y: sig_neg,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Fill {
+                        like: l_one,
+                        width: 1,
+                        value: v_one,
+                        y: one,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: obx,
+                        y: oby,
+                        op: BinaryOp::Add,
+                        z: one_plus_beta,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: a2x,
+                        y: a2y,
+                        op: BinaryOp::Mul,
+                        z: a2_raw,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Fill {
+                        like: lf,
+                        width: 1,
+                        value: v_floor,
+                        y: floor,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: mxx,
+                        y: mxy,
+                        op: BinaryOp::Max,
+                        z: a2,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        x: ra,
+                        op: UnaryOp::Rsqrt,
+                        y: rsqrt_a2,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: alx,
+                        y: aly,
+                        op: BinaryOp::Mul,
+                        z: alpha,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: arx,
+                        y: ary,
+                        op: BinaryOp::Mul,
+                        z: ar,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: bnx,
+                        y: bny,
+                        op: BinaryOp::Mul,
+                        z: bn,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: sx,
+                        y: sy,
+                        op: BinaryOp::Add,
+                        z: sum,
+                    }),
+                ..
+            },
+            crate::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: yc, y }),
+                ..
+            },
         ] = &nodes[i..i + 18]
         && n_in == n
         && lt == nf
@@ -894,7 +1330,13 @@ pub fn decode_norm_gate_prefix(nodes: &[crate::Node]) -> Option<(usize, NormGate
     {
         let plus_one = matches!(
             decode_rmsnorm_ops_prefix(&nodes[i..]),
-            Some((_, RmsnormMatch { weight: NormWeight::PlusOne(_), .. }))
+            Some((
+                _,
+                RmsnormMatch {
+                    weight: NormWeight::PlusOne(_),
+                    ..
+                }
+            ))
         );
         i += nlen;
         Some(NormGateNext {
@@ -995,15 +1437,95 @@ pub fn decode_res_blend_prefix(nodes: &[crate::Node]) -> Option<(usize, ResBlend
     let mut logits = Vec::with_capacity(n);
     for &xf in &cand_f {
         let [
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sqx, y: sqy, op: BinaryOp::Mul, z: sq }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: rx, op: ReduceOp::Sum, axis: ReduceAxis::Row, y: ss }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: msx, y: msy, op: BinaryOp::Mul, z: ms }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: ax, y: ay, op: BinaryOp::Add, z: shifted }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: ux, op: UnaryOp::Rsqrt, y: r }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: xwx, y: xwy, op: BinaryOp::Mul, z: xw }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: xpx, y: xpy, op: BinaryOp::Mul, z: xwp }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: drx, op: ReduceOp::Sum, axis: ReduceAxis::Row, y: dot }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: lx, y: ly, op: BinaryOp::Mul, z: logit }), .. },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: sqx,
+                        y: sqy,
+                        op: BinaryOp::Mul,
+                        z: sq,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Reduce {
+                        x: rx,
+                        op: ReduceOp::Sum,
+                        axis: ReduceAxis::Row,
+                        y: ss,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: msx,
+                        y: msy,
+                        op: BinaryOp::Mul,
+                        z: ms,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: ax,
+                        y: ay,
+                        op: BinaryOp::Add,
+                        z: shifted,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Unary {
+                        x: ux,
+                        op: UnaryOp::Rsqrt,
+                        y: r,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: xwx,
+                        y: xwy,
+                        op: BinaryOp::Mul,
+                        z: xw,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: xpx,
+                        y: xpy,
+                        op: BinaryOp::Mul,
+                        z: xwp,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Reduce {
+                        x: drx,
+                        op: ReduceOp::Sum,
+                        axis: ReduceAxis::Row,
+                        y: dot,
+                    }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: lx,
+                        y: ly,
+                        op: BinaryOp::Mul,
+                        z: logit,
+                    }),
+                ..
+            },
         ] = &nodes[i..i + 9]
         else {
             return None;
@@ -1188,15 +1710,89 @@ pub fn decode_rmsnorm_gated_prefix(nodes: &[crate::Node]) -> Option<(usize, Rmsn
         return None;
     }
     let [
-        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: sqx, y: sqy, op: BinaryOp::Mul, z: sq }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Reduce { x: rx, op: ReduceOp::Sum, axis: ReduceAxis::Head(head_dim), y: ss }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l0, width: 1, y: inv_d, .. }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m0x, y: m0y, op: BinaryOp::Mul, z: ms }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l1, width: 1, value: eps, y: eps_v }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: a0x, y: a0y, op: BinaryOp::Add, z: shifted }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: u0, op: UnaryOp::Rsqrt, y: r }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m1x, y: m1y, op: BinaryOp::Mul, z: n0 }), .. },
+        crate::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: sqx,
+                    y: sqy,
+                    op: BinaryOp::Mul,
+                    z: sq,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Reduce {
+                    x: rx,
+                    op: ReduceOp::Sum,
+                    axis: ReduceAxis::Head(head_dim),
+                    y: ss,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l0,
+                    width: 1,
+                    y: inv_d,
+                    ..
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m0x,
+                    y: m0y,
+                    op: BinaryOp::Mul,
+                    z: ms,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l1,
+                    width: 1,
+                    value: eps,
+                    y: eps_v,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: a0x,
+                    y: a0y,
+                    op: BinaryOp::Add,
+                    z: shifted,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: u0,
+                    op: UnaryOp::Rsqrt,
+                    y: r,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m1x,
+                    y: m1y,
+                    op: BinaryOp::Mul,
+                    z: n0,
+                }),
+            ..
+        },
     ] = &nodes[0..9]
     else {
         return None;
@@ -1218,12 +1814,13 @@ pub fn decode_rmsnorm_gated_prefix(nodes: &[crate::Node]) -> Option<(usize, Rmsn
     }
     let mut i = 9usize;
     let (weight, n) = if let Some(crate::Node {
-        op: Operation::Elemwise(Elemwise::Binary {
-            x: wx,
-            y: w,
-            op: BinaryOp::Mul,
-            z: scaled,
-        }),
+        op:
+            Operation::Elemwise(Elemwise::Binary {
+                x: wx,
+                y: w,
+                op: BinaryOp::Mul,
+                z: scaled,
+            }),
         ..
     }) = nodes.get(i)
         && wx == n0
@@ -1232,8 +1829,20 @@ pub fn decode_rmsnorm_gated_prefix(nodes: &[crate::Node]) -> Option<(usize, Rmsn
         (Some(*w), *scaled)
     } else if nodes.len() >= i + 2
         && let [
-            crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: w, y: wf }), .. },
-            crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: wx, y: wy, op: BinaryOp::Mul, z: scaled }), .. },
+            crate::Node {
+                op: Operation::Elemwise(Elemwise::Cast { x: w, y: wf }),
+                ..
+            },
+            crate::Node {
+                op:
+                    Operation::Elemwise(Elemwise::Binary {
+                        x: wx,
+                        y: wy,
+                        op: BinaryOp::Mul,
+                        z: scaled,
+                    }),
+                ..
+            },
         ] = &nodes[i..i + 2]
         && wx == n0
         && wy == wf
@@ -1247,10 +1856,33 @@ pub fn decode_rmsnorm_gated_prefix(nodes: &[crate::Node]) -> Option<(usize, Rmsn
         return None;
     }
     let [
-        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: gate, y: gf }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: gx, op: gop, y: g }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: px, y: py, op: BinaryOp::Mul, z: prod }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Cast { x: cy, y }), .. },
+        crate::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: gate, y: gf }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: gx,
+                    op: gop,
+                    y: g,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: px,
+                    y: py,
+                    op: BinaryOp::Mul,
+                    z: prod,
+                }),
+            ..
+        },
+        crate::Node {
+            op: Operation::Elemwise(Elemwise::Cast { x: cy, y }),
+            ..
+        },
     ] = &nodes[i..i + 4]
     else {
         return None;

@@ -696,8 +696,14 @@ mod tests {
     #[test]
     fn narrowing_rounds_once() {
         let x = 1.0 + 2f64.powi(-11) + 2f64.powi(-40);
-        assert_eq!(crate::kernels_cerebras::compile::tiles::f16(x as f32), 0x3c00);
-        assert_eq!(crate::kernels_cerebras::compile::tiles::f16(narrow(x)), 0x3c01);
+        assert_eq!(
+            crate::kernels_cerebras::compile::tiles::f16(x as f32),
+            0x3c00
+        );
+        assert_eq!(
+            crate::kernels_cerebras::compile::tiles::f16(narrow(x)),
+            0x3c01
+        );
         assert_eq!(narrow(1.5), 1.5);
     }
 }

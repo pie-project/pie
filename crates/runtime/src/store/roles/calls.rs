@@ -2,7 +2,15 @@
 //! and registered, an instance bound, pumped and rebound.
 
 use super::*;
-use crate::engine::verbs::serve;
+
+pub(super) fn serve<'a, F: ?Sized>(
+    engine: &'a mut dyn Engine,
+    family: fn(&'a mut dyn Engine) -> Option<&'a mut F>,
+    verb: &'static str,
+) -> ::engine::Result<&'a mut F> {
+    let kind = engine.kind();
+    family(engine).ok_or(::engine::Error::unsupported(kind, verb))
+}
 
 /// Asks `engine` what an instance of `program` holds, where `roles` has
 /// not yet: once a program, at its registration.

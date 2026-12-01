@@ -2,15 +2,21 @@
 //! attention / MoE weight halves, CX, the CY halves ([`kernels`]), and the band head and its
 //! control row ([`band`]): their params from the plan and their rcfg writers.
 
-use crate::kernels_cerebras::compile::abi::{FILLER, Kernel, KernelBuild, Kernels, Lit, Params, params};
+use crate::kernels_cerebras::compile::abi::{
+    FILLER, Kernel, KernelBuild, Kernels, Lit, Params, params,
+};
 use crate::kernels_cerebras::compile::block::band::{
     BAND_IN, BAND_OUT, BAND_V1, BAND_VERT, BUS, BUS_COLOUR, V1_RX, W2_TX,
 };
-use crate::kernels_cerebras::compile::block::head::{HEAD_COL_CAST, HEAD_IN, HEAD_ROW_REDUCE, HEAD_ROW_WORD};
+use crate::kernels_cerebras::compile::block::head::{
+    HEAD_COL_CAST, HEAD_IN, HEAD_ROW_REDUCE, HEAD_ROW_WORD,
+};
 use crate::kernels_cerebras::compile::block::moe::{CYA, CYM, ROUTER, WA, WM};
 use crate::kernels_cerebras::compile::block::segments::ONORM_CAST;
 use crate::kernels_cerebras::compile::block::token_loop::{EMB_IN, EMB_WEST};
-use crate::kernels_cerebras::compile::block::units::{RELAY_POST, RELAY_PRE, ROW_CAST, X_IN, X_OUT};
+use crate::kernels_cerebras::compile::block::units::{
+    RELAY_POST, RELAY_PRE, ROW_CAST, X_IN, X_OUT,
+};
 use crate::kernels_cerebras::compile::plan::{LayerKind, Plan};
 use crate::kernels_cerebras::compile::program::Program;
 use crate::kernels_cerebras::compile::role::{Kind, Place};
@@ -410,7 +416,12 @@ fn cx(pe: &Pe) -> R<Vec<u32>> {
     let q = [
         rq.lo.map_or(pk[0], word),
         rq.hi.map_or(pk[1], word),
-        pk[2],
+        // (a ring: unit 0 reads its embedding FIFO through the loop-back)
+        if pe.prog.plan.seats > 1 {
+            pe.c(LOOPBACK)?
+        } else {
+            pk[2]
+        },
         inn.unwrap_or(pk[0]),
         pe.c(LOOPBACK)?,
         pe.c(ROW_CAST)?,

@@ -326,16 +326,22 @@ mod device {
                 .bind(&out_b, 0, out_b.bytes())
                 .map_err(|e| e.to_string())?;
             for &m in &grid.rows {
-                let launch = |sink: &dyn engine_gpu::kernels_slang::Encode, t: &Tuning, copy: usize| {
-                    engine_gpu::kernels_slang::linear::gemm::matmul(
-                        sink,
-                        t.gemm(engine_gpu::kernels_slang::Tier::Baseline, m),
-                        Tensor::new(ha, m, k, Dtype::Bf16),
-                        Tensor::new(hw[copy % hw.len()], n, k, Dtype::Bf16),
-                        Tensor::new(ho, m, n, Dtype::Bf16),
-                        engine_gpu::kernels_slang::ssm::RowSpan::whole(Tensor::new(ha, m, k, Dtype::Bf16)),
-                    )
-                };
+                let launch =
+                    |sink: &dyn engine_gpu::kernels_slang::Encode, t: &Tuning, copy: usize| {
+                        engine_gpu::kernels_slang::linear::gemm::matmul(
+                            sink,
+                            t.gemm(engine_gpu::kernels_slang::Tier::Baseline, m),
+                            Tensor::new(ha, m, k, Dtype::Bf16),
+                            Tensor::new(hw[copy % hw.len()], n, k, Dtype::Bf16),
+                            Tensor::new(ho, m, n, Dtype::Bf16),
+                            engine_gpu::kernels_slang::ssm::RowSpan::whole(Tensor::new(
+                                ha,
+                                m,
+                                k,
+                                Dtype::Bf16,
+                            )),
+                        )
+                    };
                 let mut live = Vec::new();
                 for (c, p) in kept.iter().enumerate() {
                     let frame = device.frame().map_err(|e| e.to_string())?;

@@ -106,7 +106,11 @@ impl Shape {
     /// input words scaled from the program's row, its classes' rows split as its rows are, its
     /// host ins and outs a tape header each (ramp mode, as emitted).
     #[must_use]
-    pub fn of(p: &crate::kernels_cerebras::compile::stream::gemm::GemmProgram, gx: u32, rq: u32) -> Shape {
+    pub fn of(
+        p: &crate::kernels_cerebras::compile::stream::gemm::GemmProgram,
+        gx: u32,
+        rq: u32,
+    ) -> Shape {
         use crate::kernels_cerebras::compile::stream::gemm::GOp;
         // (the classes a check of two tells apart: class 0, then every other)
         let bits = |m: u16| u8::from(m & 1 != 0) | (u8::from(m & !1 != 0) << 1);
@@ -1079,7 +1083,9 @@ mod tests {
 
     /// klein's 1024² denoise as compile on load places it (384 x 576 PEs, key blocks of 8), its
     /// first `stages` stages (`None`: all).
-    fn klein_1024(stages: Option<usize>) -> crate::kernels_cerebras::compile::stream::gemm::GemmProgram {
+    fn klein_1024(
+        stages: Option<usize>,
+    ) -> crate::kernels_cerebras::compile::stream::gemm::GemmProgram {
         let o = crate::kernels_cerebras::compile::stream::Options {
             reading: "denoise".into(),
             rows: 16,
@@ -1093,8 +1099,8 @@ mod tests {
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let rows = [("context".to_string(), 512), ("latents".to_string(), 4096)];
-        let l =
-            crate::kernels_cerebras::compile::stream::gemm::lower(&t, &o, &rows).unwrap_or_else(|e| panic!("{e}"));
+        let l = crate::kernels_cerebras::compile::stream::gemm::lower(&t, &o, &rows)
+            .unwrap_or_else(|e| panic!("{e}"));
         crate::kernels_cerebras::compile::stream::gemm::laid(&l, 384, 576, 8)
             .unwrap_or_else(|e| panic!("{}", e.text()))
     }

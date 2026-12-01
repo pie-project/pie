@@ -159,8 +159,8 @@ pub fn compile_nvrtc(
     extra_headers: &[(&str, &str)],
     wanted_entries: &[&str],
 ) -> Result<CompiledUnit, String> {
-    use std::ffi::{CStr, CString, c_char};
     use cudarc::nvrtc::sys as nvrtc;
+    use std::ffi::{CStr, CString, c_char};
 
     let mut major = 0i32;
     let mut minor = 0i32;
@@ -192,16 +192,20 @@ pub fn compile_nvrtc(
     // Check disk cache (`cubin` + `.names` sidecar).
     if let Some(cubin_path) = cubin_cache_path(&cache_key) {
         let names_path = cubin_path.with_extension("names");
-        if let (Ok(cubin), Ok(names_text)) =
-            (std::fs::read(&cubin_path), std::fs::read_to_string(&names_path))
-        {
+        if let (Ok(cubin), Ok(names_text)) = (
+            std::fs::read(&cubin_path),
+            std::fs::read_to_string(&names_path),
+        ) {
             let mut lowered_names = HashMap::new();
             for line in names_text.lines() {
                 if let Some((k, v)) = line.split_once('\t') {
                     lowered_names.insert(k.to_owned(), v.to_owned());
                 }
             }
-            if wanted_entries.iter().all(|e| lowered_names.contains_key(*e)) {
+            if wanted_entries
+                .iter()
+                .all(|e| lowered_names.contains_key(*e))
+            {
                 let unit = CompiledUnit {
                     cubin,
                     lowered_names,
@@ -228,6 +232,8 @@ pub fn compile_nvrtc(
         }
     }
     for &(name, text) in extra_headers {
+        // NVRTC refuses a program that names one header twice; the shim's
+        // spelling of a header wins (`seen` is pre-seeded with `unified_headers()`).
         if seen.insert(name) {
             header_names.push(CString::new(name).map_err(|e| e.to_string())?);
             header_texts.push(CString::new(text).map_err(|e| e.to_string())?);
@@ -261,7 +267,10 @@ pub fn compile_nvrtc(
         )
     };
     if create_rc != nvrtc::nvrtcResult::NVRTC_SUCCESS {
-        return Err(format!("nvrtcCreateProgram({unit_name}) failed: {}", create_rc as i32));
+        return Err(format!(
+            "nvrtcCreateProgram({unit_name}) failed: {}",
+            create_rc as i32
+        ));
     }
     let prog = Prog(raw_prog);
 
@@ -292,9 +301,8 @@ pub fn compile_nvrtc(
     let opt_ptrs: Vec<*const c_char> = opt_strings.iter().map(|s| s.as_ptr()).collect();
 
     // SAFETY: `prog.0` and `opt_ptrs` are valid for the duration of compilation.
-    let comp_rc = unsafe {
-        nvrtc::nvrtcCompileProgram(prog.0, opt_ptrs.len() as i32, opt_ptrs.as_ptr())
-    };
+    let comp_rc =
+        unsafe { nvrtc::nvrtcCompileProgram(prog.0, opt_ptrs.len() as i32, opt_ptrs.as_ptr()) };
     if comp_rc != nvrtc::nvrtcResult::NVRTC_SUCCESS {
         let mut log_size = 0usize;
         // SAFETY: `prog.0` is live and `log_size` is a valid out-pointer.
@@ -305,7 +313,9 @@ pub fn compile_nvrtc(
             let _ = unsafe { nvrtc::nvrtcGetProgramLog(prog.0, log_buf.as_mut_ptr().cast()) };
         }
         let log = String::from_utf8_lossy(&log_buf).into_owned();
-        return Err(format!("NVRTC compile failed for `{unit_name}` ({target_arch}):\n{log}"));
+        return Err(format!(
+            "NVRTC compile failed for `{unit_name}` ({target_arch}):\n{log}"
+        ));
     }
 
     let mut cubin_size = 0usize;
@@ -321,7 +331,10 @@ pub fn compile_nvrtc(
     // SAFETY: `cubin` has `cubin_size` writable bytes matching `nvrtcGetCUBINSize`.
     let get_rc = unsafe { nvrtc::nvrtcGetCUBIN(prog.0, cubin.as_mut_ptr().cast()) };
     if get_rc != nvrtc::nvrtcResult::NVRTC_SUCCESS {
-        return Err(format!("nvrtcGetCUBIN({unit_name}) failed: {}", get_rc as i32));
+        return Err(format!(
+            "nvrtcGetCUBIN({unit_name}) failed: {}",
+            get_rc as i32
+        ));
     }
 
     let mut lowered_names = HashMap::with_capacity(wanted_entries.len());
@@ -432,8 +445,15 @@ extern "C" __global__ void pie_layout_probe(
     }
 }
 "#;
-        let unit = compile_nvrtc("pie_layout_probe.cu", src, "sm_80", &[], &[], &["pie_layout_probe"])
-            .expect("NVRTC must compile pie_layout.cuh + device.cuh cleanly");
+        let unit = compile_nvrtc(
+            "pie_layout_probe.cu",
+            src,
+            "sm_80",
+            &[],
+            &[],
+            &["pie_layout_probe"],
+        )
+        .expect("NVRTC must compile pie_layout.cuh + device.cuh cleanly");
         assert!(!unit.cubin.is_empty(), "compiled cubin must be non-empty");
         assert!(
             unit.lowered_names.contains_key("pie_layout_probe"),

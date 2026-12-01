@@ -53,6 +53,6 @@ fn row(x: [*]f32, y: [*]f32) void {
     j = 0;
     while (j + 1 < T - 1) : (j += 1) { hist[hb + j * C + c] = hist[hb + (j + 1) * C + c]; }
     hist[hb + (T - 2) * C + c] = x[c];
-    y[c] = acc;
+    y[c] = acc + x[c];
   }
 }

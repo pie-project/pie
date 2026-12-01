@@ -302,9 +302,7 @@ fn copyable(trace: &Trace, region: &Region) -> bool {
                         | Dim::Ragged { .. }
                         | Dim::Clips
                         | Dim::ClipsPlus(_),
-                    ) => {
-                        false
-                    }
+                    ) => false,
                 },
             },
         }
@@ -331,7 +329,8 @@ impl Windows {
             .scalar_axes
             .iter()
             .find(|a| {
-                a.field == poem_ir::ScalarField::LaneTokens && a.cutpoints.first().copied() == Some(1)
+                a.field == poem_ir::ScalarField::LaneTokens
+                    && a.cutpoints.first().copied() == Some(1)
             })
             .and_then(|_| {
                 trace.facts.table.iter().position(|f| {
@@ -341,10 +340,8 @@ impl Windows {
                     }
                 })
             });
-        let has_single_token = trace
-            .facts
-            .holds(u64::MAX, poem_ir::Builtin::SingleToken)
-            || scalar_one_bit.is_some();
+        let has_single_token =
+            trace.facts.holds(u64::MAX, poem_ir::Builtin::SingleToken) || scalar_one_bit.is_some();
         let mut spans: Vec<MaskSpan> = Vec::new();
         let segment_cap = fallback::max_runs(compiled);
 
@@ -357,9 +354,7 @@ impl Windows {
                 let mut any_multi = false;
                 for class in region.mask.iter() {
                     if let Some(c) = compiled.classes.classes.get(class) {
-                        let is_step = trace
-                            .facts
-                            .holds(c.word(), poem_ir::Builtin::SingleToken)
+                        let is_step = trace.facts.holds(c.word(), poem_ir::Builtin::SingleToken)
                             || scalar_one_bit.is_some_and(|bit| c.word() & (1u64 << bit) != 0);
                         if is_step {
                             any_step = true;
@@ -776,8 +771,18 @@ impl Windows {
             return Admit::Island;
         }
         // Axiom 4.1: an EagerOnly cover with no CaptureSafe fallback is never
-        // placed inside a captured CUDA Graph.
-        if self.eager_only.get(region as usize).copied().unwrap_or(false) {
+        // placed inside a captured CUDA Graph, nor is a host-staged collective.
+        if self
+            .eager_only
+            .get(region as usize)
+            .copied()
+            .unwrap_or(false)
+            || staging
+                .always
+                .get(region as usize)
+                .copied()
+                .unwrap_or(false)
+        {
             return Admit::Island;
         }
         // A staging attention at a prefill's width launches eagerly: what it
@@ -828,12 +833,16 @@ impl Windows {
 pub struct Staging<'a> {
     pub regions: &'a [bool],
     pub from: u32,
+    /// Regions that must always execute as an [`Admit::Island`] regardless of
+    /// row count (e.g., host-bridged `comm` PP/TP collective boundaries).
+    pub always: &'a [bool],
 }
 
 impl Staging<'_> {
     pub const NONE: Staging<'static> = Staging {
         regions: &[],
         from: 0,
+        always: &[],
     };
 }
 

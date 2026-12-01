@@ -229,13 +229,23 @@ pub fn sink(
         }
     };
     let heads = row_heads(OP, o.width, head_dim)?;
+    // A row's own sinks (`[rows, heads]`, Inkling 2's), at the rows the
+    // output's window reads; else one a head every row shares.
+    let per_row = sink.rows > 1 && sink.width == heads;
+    if per_row && sink.rows != o.rows {
+        return Err(Error::Unsupported { op: OP });
+    }
     lse_plane(OP, &lse, o.rows, heads);
     let rows = count(OP, "rows", o.rows)?;
     ctx.fire(
         OP,
         Fire::at(kernel(
             MERGE,
-            &format!("::pie::attn::sink_rescale<{t}, {s}>"),
+            &if per_row {
+                format!("::pie::attn::sink_rescale<{t}, {s}, true>")
+            } else {
+                format!("::pie::attn::sink_rescale<{t}, {s}>")
+            },
         ))
         .apply(per_head_elementwise(o.rows, heads, head_dim)),
         &[

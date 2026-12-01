@@ -43,11 +43,11 @@ use axum::{
     },
     routing::{MethodRouter, post},
 };
-use client_api::{ClientMessage, Props, ServerMessage};
+use client::{ClientMessage, Props, ServerMessage};
+use fabric::gateway::{Priority, Tokens};
 use futures::{Stream, StreamExt};
 use ids::TenantId;
 use serde_json::{Value, json};
-use worker_api::{Priority, Tokens};
 
 use crate::GatewayState;
 use crate::ingress::identity::REQUEST_ID_HEADER;
@@ -115,20 +115,17 @@ fn props(headers: &HeaderMap, body: &Value) -> Props {
             serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
         props.insert(name.to_string(), value);
     }
-    if !props.contains_key(client_api::props::PROMPT)
+    if !props.contains_key(client::props::PROMPT)
         && let Some(text) = prompt_text(body)
     {
-        props.insert(client_api::props::PROMPT.to_string(), Value::String(text));
+        props.insert(client::props::PROMPT.to_string(), Value::String(text));
     }
-    if !props.contains_key(client_api::props::MAX_TOKENS)
+    if !props.contains_key(client::props::MAX_TOKENS)
         && let Some(limit) = ["max_completion_tokens", "max_tokens", "max_output_tokens"]
             .iter()
             .find_map(|key| body.get(*key).and_then(Value::as_u64))
     {
-        props.insert(
-            client_api::props::MAX_TOKENS.to_string(),
-            Value::from(limit),
-        );
+        props.insert(client::props::MAX_TOKENS.to_string(), Value::from(limit));
     }
     props
 }
@@ -166,18 +163,18 @@ fn completion_token_ids(body: &Value) -> Option<Value> {
 /// Whatever a client set for either is dropped, so no client can state a
 /// cached prefix its request does not have; a chat request states neither.
 fn state_prompt(path: &str, body: &Value, props: &mut Props) {
-    props.remove(client_api::props::RAW_PROMPT);
-    props.remove(client_api::props::PROMPT_TOKENS);
+    props.remove(client::props::RAW_PROMPT);
+    props.remove(client::props::PROMPT_TOKENS);
     if path != "/v1/completions" {
         return;
     }
     if let Some(text) = completion_prompt(body) {
         props.insert(
-            client_api::props::RAW_PROMPT.to_string(),
+            client::props::RAW_PROMPT.to_string(),
             Value::String(text.to_string()),
         );
     } else if let Some(ids) = completion_token_ids(body) {
-        props.insert(client_api::props::PROMPT_TOKENS.to_string(), ids);
+        props.insert(client::props::PROMPT_TOKENS.to_string(), ids);
     }
 }
 
@@ -211,7 +208,7 @@ fn prompt_text(body: &Value) -> Option<String> {
             gather(value, &mut text);
         }
     }
-    let mut end = text.len().min(client_api::props::MAX_PROMPT_BYTES);
+    let mut end = text.len().min(client::props::MAX_PROMPT_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -298,6 +295,7 @@ struct Launch {
     input: Value,
     props: Props,
     session: Option<String>,
+    want_model: Option<String>,
     /// What the client has been sent, across every run of the request.
     kept: Arc<Mutex<Kept>>,
 }
@@ -340,6 +338,7 @@ impl Launch {
             blobs: Vec::new(),
             priority: Priority::Normal,
             resume: Some(resume),
+            want_model: self.want_model.clone(),
         };
         self.state
             .sessions
@@ -389,6 +388,25 @@ impl Kept {
     }
 }
 
+/// Extracts the explicit target model from an OpenAI/Anthropic/Gemini request.
+/// Generic placeholders (`"pie"`, `"default"`, or empty) return `None` so
+/// single-model clients keep working without knowing the exact artifact id.
+fn extract_want_model(path: &str, body: &Value) -> Option<String> {
+    let raw = body
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            path.strip_prefix("/v1beta/models/")
+                .map(|rest| rest.split(':').next().unwrap_or(rest))
+        })?
+        .trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("pie") || raw.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
 /// Relay one request to `inferlet` and answer with what it emits. The
 /// session handle lives as long as the response does: dropping it cancels
 /// the turn, which is what a client going away mid-stream does.
@@ -410,6 +428,7 @@ async fn relay(
     };
     let mut props = props(&headers, &body);
     state_prompt(uri.path(), &body, &mut props);
+    let want_model = extract_want_model(uri.path(), &body);
     let launch = Launch {
         state,
         identity: identity(&headers),
@@ -429,6 +448,7 @@ async fn relay(
             .get(SESSION_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
+        want_model,
         kept: Arc::default(),
     };
     let (mut handle, mut rx) = match launch.start(None).await {
@@ -615,10 +635,11 @@ fn frames(
                 Some(Tokens::Eos) => return None,
                 None if rx.lost() => true,
                 None => {
-                    return Some((
-                        Ok(Event::default().event("error").data("stream aborted")),
-                        None,
-                    ));
+                    let data = json!({
+                        "error": {"message": "stream aborted", "type": "server_error"}
+                    })
+                    .to_string();
+                    return Some((Ok(Event::default().event("error").data(data)), None));
                 }
             };
             if !lost {
@@ -658,12 +679,13 @@ pub async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Re
     let turn = TurnInput {
         message: ClientMessage::Query {
             corr_id: CORR,
-            subject: client_api::message::QUERY_MODEL_STATUS.to_string(),
+            subject: client::message::QUERY_MODEL_STATUS.to_string(),
             record: String::new(),
         },
         blobs: Vec::new(),
         priority: Priority::Normal,
         resume: None,
+        want_model: None,
     };
     let (_handle, mut rx) = match state.sessions.create(identity(&headers), turn).await {
         Ok(pair) => pair,

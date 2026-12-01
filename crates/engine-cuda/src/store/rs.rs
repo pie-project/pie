@@ -216,7 +216,9 @@ impl Buffers {
         #[cfg(feature = "cuda")]
         let split = crate::kernels_cuda::linear::gemm::multiprocessors()
             .map(|sms| {
-                crate::device::Buffer::zeroed(crate::kernels_cuda::ssm::carry_split_bytes(sms) as usize)
+                crate::device::Buffer::zeroed(
+                    crate::kernels_cuda::ssm::carry_split_bytes(sms) as usize
+                )
             })
             .transpose()?;
         #[cfg(not(feature = "cuda"))]
@@ -293,9 +295,7 @@ fn ext_row_bytes(trace: &Trace) -> Result<u64> {
                 }
                 total
             }
-            Operation::Ssm(Ssm::Kda {
-                mixed, f, b, y, ..
-            }) => {
+            Operation::Ssm(Ssm::Kda { mixed, f, b, y, .. }) => {
                 let mut total =
                     row_bytes(*mixed)? + row_bytes(*f)? + row_bytes(*b)? + row_bytes(*y)?;
                 if let Some(Operation::Ssm(Ssm::CausalConv1d { x, .. })) =
@@ -480,14 +480,16 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                         }
                     }
                 }
-                candidates.into_iter().find_map(|(n, cnode)| match &cnode.op {
-                    Operation::Ssm(Ssm::CausalConv1d { x, .. })
-                        if (!poem_compiler::regime::is_step_arm(trace, cnode)) == chunked =>
-                    {
-                        Some((n, *x))
-                    }
-                    _ => None,
-                })
+                candidates
+                    .into_iter()
+                    .find_map(|(n, cnode)| match &cnode.op {
+                        Operation::Ssm(Ssm::CausalConv1d { x, .. })
+                            if (!poem_compiler::regime::is_step_arm(trace, cnode)) == chunked =>
+                        {
+                            Some((n, *x))
+                        }
+                        _ => None,
+                    })
             };
             // The planes read beside the conv's rows, each with the node that
             // writes it when one does: the gate prep's `[b | a]`, or the KDA
@@ -1034,8 +1036,8 @@ impl Predicate {
                 .stage(stream, at_snap[0], &vec![0u8; self.snap_dirty * 4])?;
             self.snap_dirty = 0;
         }
-        let planes =
-            at_snap.map(|at| crate::kernels_cuda::Tensor::new(self.region.ptr() + at, 1, 1, Dtype::I32));
+        let planes = at_snap
+            .map(|at| crate::kernels_cuda::Tensor::new(self.region.ptr() + at, 1, 1, Dtype::I32));
         let [indptr, rows, slots] = planes;
         Ok(crate::kernels_cuda::Snapshots {
             indptr,
@@ -1141,6 +1143,7 @@ mod tests {
                     x: ValueId(0),
                     weight: ValueId(1),
                     bias: None,
+                    coeff: None,
                     state: ValueId(2),
                     conv_width: 4,
                     dilation: 1,
@@ -1196,6 +1199,7 @@ mod tests {
                 x: ValueId(x),
                 weight: ValueId(1),
                 bias: None,
+                coeff: None,
                 state: ValueId(state),
                 conv_width: 4,
                 dilation: 3,

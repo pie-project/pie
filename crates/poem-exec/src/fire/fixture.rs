@@ -57,7 +57,7 @@ impl Build {
                     name: "state".to_string(),
                     slab: vec![1],
                     dtype: Dtype::Bf16,
-                    shard: poem_ir::Shard::Replicated,
+                    shard: poem_ir::Split::Replicated,
                 }],
                 values: Vec::new(),
                 nodes: Vec::new(),
@@ -153,7 +153,15 @@ impl Build {
     pub(crate) fn gather(&mut self, x: ValueId, width: u64, guard: Guard) -> ValueId {
         let node = self.trace.nodes.len() as u32;
         let y = self.value(Def::Op(node), act(width));
-        self.push(Collective::AllGather { x, y }.into(), guard);
+        self.push(
+            Collective::AllGather {
+                x,
+                y,
+                comm: poem_ir::CommId::DEFAULT_TP,
+            }
+            .into(),
+            guard,
+        );
         y
     }
 
@@ -172,10 +180,7 @@ impl Build {
     }
 
     fn push(&mut self, op: Operation, guard: Guard) {
-        self.trace.nodes.push(Node {
-            op,
-            guard,
-        });
+        self.trace.nodes.push(Node { op, guard });
     }
 }
 

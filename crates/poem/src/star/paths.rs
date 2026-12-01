@@ -55,7 +55,9 @@ fn record_alias(path: &str, canonical: &str) {
     }
     ALIASES.with(|a| {
         if let Some(log) = a.borrow_mut().as_mut()
-            && !log.iter().any(|entry| entry.path == path && entry.canonical == canonical)
+            && !log
+                .iter()
+                .any(|entry| entry.path == path && entry.canonical == canonical)
         {
             log.push(AliasOf {
                 path: path.to_string(),
@@ -179,7 +181,8 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
                                 forward: leaf.forward_fn(heap),
                                 spec: Star::new_none(),
                             })
-                        } else if matches!(leaf.kind, LeafKind::ExpertBank { .. }) && !leaf.as_linear
+                        } else if matches!(leaf.kind, LeafKind::ExpertBank { .. })
+                            && !leaf.as_linear
                         {
                             wv
                         } else {
@@ -244,9 +247,7 @@ fn walk<'v>(
     }
     if let Some(s) = v.downcast_ref::<StateValue>() {
         let mut named = s.0.clone();
-        let canonical = states
-            .entry(origin(v))
-            .or_insert_with(|| path.to_string());
+        let canonical = states.entry(origin(v)).or_insert_with(|| path.to_string());
         record_alias(path, canonical);
         named.name = canonical.clone();
         return heap.alloc(StateValue(named));

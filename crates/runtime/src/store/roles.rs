@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! An instance's tables, a channel's ring and an instance's adapter in the
 //! shared pool (REDESIGN 2.6, `new-memory/STATE-ROLES.md` option A).
 //!

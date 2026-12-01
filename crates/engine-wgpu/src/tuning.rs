@@ -43,7 +43,9 @@ pub enum Qmm {
 impl Qmm {
     fn fits_shape(&self, at: &QmmAt) -> bool {
         match self {
-            Qmm::Tiled { .. } => at.k % i64::from(engine_gpu::kernels_slang::linear::qmm::TILE_K) == 0,
+            Qmm::Tiled { .. } => {
+                at.k % i64::from(engine_gpu::kernels_slang::linear::qmm::TILE_K) == 0
+            }
             Qmm::Qmv => true,
         }
     }
@@ -275,10 +277,11 @@ impl Tuning {
 }
 
 /// WGSL has no subgroup tier; four strips a workgroup (kernels-slang.md §15).
-const KQUANT: engine_gpu::kernels_slang::linear::kquant::Tactic = engine_gpu::kernels_slang::linear::kquant::Tactic {
-    tier: engine_gpu::kernels_slang::Tier::Baseline,
-    slices: 4,
-};
+const KQUANT: engine_gpu::kernels_slang::linear::kquant::Tactic =
+    engine_gpu::kernels_slang::linear::kquant::Tactic {
+        tier: engine_gpu::kernels_slang::Tier::Baseline,
+        slices: 4,
+    };
 
 /// A tab's prefill dispatches, in rows times keys. A GPU cannot leave a
 /// dispatch to draw the screen, and macOS ends a command buffer once that has
@@ -336,7 +339,11 @@ impl engine_gpu::backend::Tactics for Tuning {
 
     /// The vector kernel folds by shuffles where the adapter's subgroups
     /// hold a 32-lane strip.
-    fn gemm(&self, tier: engine_gpu::kernels_slang::Tier, _rows: u32) -> engine_gpu::kernels_slang::linear::gemm::Tactic {
+    fn gemm(
+        &self,
+        tier: engine_gpu::kernels_slang::Tier,
+        _rows: u32,
+    ) -> engine_gpu::kernels_slang::linear::gemm::Tactic {
         engine_gpu::kernels_slang::linear::gemm::Tactic {
             tier,
             vector: 0,
@@ -357,7 +364,11 @@ impl engine_gpu::backend::Tactics for Tuning {
         }]
     }
 
-    fn batch(&self, pairs: u32, experts: u32) -> engine_gpu::kernels_slang::linear::moe::select::Batch {
+    fn batch(
+        &self,
+        pairs: u32,
+        experts: u32,
+    ) -> engine_gpu::kernels_slang::linear::moe::select::Batch {
         engine_gpu::kernels_slang::linear::moe::select::Batch {
             tile: self.moe_tile_rows(pairs, experts),
             padded: self.moe_sorted_rows(pairs, experts),
@@ -366,7 +377,10 @@ impl engine_gpu::backend::Tactics for Tuning {
         }
     }
 
-    fn routed_tier(&self, tier: engine_gpu::kernels_slang::Tier) -> engine_gpu::kernels_slang::Tier {
+    fn routed_tier(
+        &self,
+        tier: engine_gpu::kernels_slang::Tier,
+    ) -> engine_gpu::kernels_slang::Tier {
         tier
     }
 
@@ -379,7 +393,11 @@ impl engine_gpu::backend::Tactics for Tuning {
     /// 26-61% slower through wgpu on an RTX 4090) and prefill tiles of 16
     /// rows of 16 lanes, the 256 invocations WebGPU's default workgroup
     /// holds.
-    fn sdpa(&self, tier: engine_gpu::kernels_slang::Tier, _head_dim: u32) -> engine_gpu::kernels_slang::attn::sdpa::Tactic {
+    fn sdpa(
+        &self,
+        tier: engine_gpu::kernels_slang::Tier,
+        _head_dim: u32,
+    ) -> engine_gpu::kernels_slang::attn::sdpa::Tactic {
         engine_gpu::kernels_slang::attn::sdpa::Tactic {
             tier,
             narrow: false,
@@ -467,7 +485,8 @@ mod tests {
     /// pool is one binding.
     #[test]
     fn the_pool_is_one_segment_below_every_kernels_four() {
-        let four = engine_gpu::kernels_slang::POOL_OWN_MAX + engine_gpu::kernels_slang::SEGMENTS as u32;
+        let four =
+            engine_gpu::kernels_slang::POOL_OWN_MAX + engine_gpu::kernels_slang::SEGMENTS as u32;
         for (limit, one) in [
             (8, true),
             (10, true),
@@ -492,11 +511,21 @@ mod tests {
     fn an_adapter_of_10_storage_buffers_takes_the_one_segment_decode() {
         let mut tuning = tuning();
         tuning
-            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &[(64, false)], &[], 10)
+            .hold_decodes(
+                engine_gpu::kernels_slang::Tier::Baseline,
+                &[(64, false)],
+                &[],
+                10,
+            )
             .unwrap();
         assert!(!tuning.binds_split(64, false));
         let refused = tuning
-            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &[(64, false)], &[], 8)
+            .hold_decodes(
+                engine_gpu::kernels_slang::Tier::Baseline,
+                &[(64, false)],
+                &[],
+                8,
+            )
             .unwrap_err();
         assert_eq!(
             refused.to_string(),
@@ -522,7 +551,12 @@ mod tests {
         assert!(!tuning.binds_split(128, false));
         for limit in [14, 13, 12] {
             tuning
-                .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &[], limit)
+                .hold_decodes(
+                    engine_gpu::kernels_slang::Tier::Baseline,
+                    &decodes,
+                    &[],
+                    limit,
+                )
                 .unwrap();
             assert!(
                 tuning.binds_split(64, false) && tuning.binds_split(64, true),
@@ -548,16 +582,31 @@ mod tests {
         let mut tuning = tuning();
         for limit in [12, 14, 15] {
             tuning
-                .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &decodes, limit)
+                .hold_decodes(
+                    engine_gpu::kernels_slang::Tier::Baseline,
+                    &decodes,
+                    &decodes,
+                    limit,
+                )
                 .unwrap();
             assert!(tuning.binds_split(64, false), "at {limit}");
         }
         tuning
-            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &decodes, 11)
+            .hold_decodes(
+                engine_gpu::kernels_slang::Tier::Baseline,
+                &decodes,
+                &decodes,
+                11,
+            )
             .unwrap();
         assert!(!tuning.binds_split(64, false));
         tuning
-            .hold_decodes(engine_gpu::kernels_slang::Tier::Baseline, &decodes, &decodes, 10)
+            .hold_decodes(
+                engine_gpu::kernels_slang::Tier::Baseline,
+                &decodes,
+                &decodes,
+                10,
+            )
             .unwrap();
         assert!(!tuning.binds_split(64, false));
     }

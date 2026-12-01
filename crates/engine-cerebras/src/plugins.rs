@@ -138,6 +138,9 @@ mod tests {
             max_smem_optin: 49_152,
             ipc_p2p: true,
             max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
+            rows_vec: false,
         };
 
         for spec in packs.specs() {
@@ -149,7 +152,10 @@ mod tests {
                 bucket_rows: 1,
                 ..Default::default()
             };
-            for slot in ["x", "y", "y_out", "out", "weight", "bias", "packed", "gate", "q", "kv", "routed", "weights", "ba", "dt_bias", "a_log", "gates"] {
+            for slot in [
+                "x", "y", "y_out", "out", "weight", "bias", "packed", "gate", "q", "kv", "routed",
+                "weights", "ba", "dt_bias", "a_log", "gates",
+            ] {
                 call.dtypes.insert(slot.into(), Dtype::Bf16);
                 call.cols.insert(slot.into(), 128);
             }
@@ -162,12 +168,16 @@ mod tests {
             let plan = packs
                 .resolve_plan(&spec.symbol, &call, &dev)
                 .expect("resolve_plan")
-                .unwrap_or_else(|| panic!("Cerebras `{}` must match default bf16 call", spec.symbol));
+                .unwrap_or_else(|| {
+                    panic!("Cerebras `{}` must match default bf16 call", spec.symbol)
+                });
             assert!(!plan.passes.is_empty());
             for op in &plan.passes {
                 if let PassOp::Launch(pass) = op {
                     let stamp = LoadedCerebrasPacks::resolve_csl_stamp(&cfg.base_dir, pass)
-                        .unwrap_or_else(|e| panic!("Cerebras `{}` failed CSL resolution: {e}", spec.symbol));
+                        .unwrap_or_else(|e| {
+                            panic!("Cerebras `{}` failed CSL resolution: {e}", spec.symbol)
+                        });
                     assert!(!stamp.source_text.is_empty());
                 }
             }

@@ -12,6 +12,7 @@
     )
 )]
 
+pub mod budgets;
 pub mod grants;
 pub mod pressure;
 pub mod retention;
@@ -41,7 +42,7 @@ pub(crate) fn reset() {
     STOPS.lock().unwrap().clear();
 }
 
-use client_api::Props;
+use client::Props;
 
 /// The worker columns a port enacts, as `/metrics` names them.
 pub const COLUMNS: [&str; 4] = [

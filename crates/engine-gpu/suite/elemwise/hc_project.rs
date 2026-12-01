@@ -2,7 +2,7 @@
 //! f64 host reference: f32 normed streams into a layer's mix row.
 
 use crate::gpu::{Gpu, landed, noise};
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 const N: usize = 3;
@@ -36,7 +36,7 @@ fn the_hc_projection_answers_the_reference() {
         std::slice::from_ref(&mixes_want),
         &|g, o| {
             g.run(|c| {
-                kernels_slang::elemwise::hc_project::project(
+                engine_gpu::kernels_slang::elemwise::hc_project::project(
                     c,
                     f(normed, N, wide),
                     f(hc_fn, mix_hc, wide),

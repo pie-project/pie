@@ -44,11 +44,7 @@ pub(crate) mod elemwise {
         if let Some((w, plus_one)) = weight {
             let wv = weight_val(x, w);
             let scaled = mul(&out, &wv);
-            out = if plus_one {
-                add(&out, &scaled)
-            } else {
-                scaled
-            };
+            out = if plus_one { add(&out, &scaled) } else { scaled };
         }
         cast(&out, x.dtype())
     }
@@ -61,12 +57,7 @@ pub(crate) mod elemwise {
         rmsnorm_inner(x, Some((weight, false)), NormAxis::Head(head_dim), eps)
     }
 
-    pub fn rmsnorm_per_head_plus_one(
-        x: &Value,
-        weight: &Weight,
-        head_dim: u32,
-        eps: f32,
-    ) -> Value {
+    pub fn rmsnorm_per_head_plus_one(x: &Value, weight: &Weight, head_dim: u32, eps: f32) -> Value {
         rmsnorm_inner(x, Some((weight, true)), NormAxis::Head(head_dim), eps)
     }
 
@@ -495,8 +486,7 @@ pub(crate) mod linear {
                 gather::split_rows(x, intermediate)
             }
             Some(u) => {
-                let width =
-                    u32::try_from(x.width()).expect("a gate plane is narrower than 2^32");
+                let width = u32::try_from(x.width()).expect("a gate plane is narrower than 2^32");
                 assert!(
                     intermediate.is_none_or(|i| i == width),
                     "a gate plane {width} wide is its own intermediate width"
@@ -614,10 +604,8 @@ pub(crate) mod attn {
             &crate::ops::elemwise::mul(&b, &nw2),
         );
         let ov1 = crate::ops::elemwise::select(&f1, &merged, &b);
-        let o = crate::ops::elemwise::cast(
-            &crate::ops::elemwise::select(&f2, &ov1, &a),
-            o1.dtype(),
-        );
+        let o =
+            crate::ops::elemwise::cast(&crate::ops::elemwise::select(&f2, &ov1, &a), o1.dtype());
         let log2e = crate::ops::elemwise::fill(lse1, std::f32::consts::LOG2_E);
         let lm = crate::ops::elemwise::add(
             &mx,
@@ -734,8 +722,7 @@ pub(crate) mod attn {
         if let Some(q) = rows_of(rest.clone()) {
             let p = plan_for(&lanes(None));
             let picked = picks(&rest);
-            let (sel, ratio) =
-                picked.map_or((None, None), |(sel, ratio)| (Some(sel), Some(ratio)));
+            let (sel, ratio) = picked.map_or((None, None), |(sel, ratio)| (Some(sel), Some(ratio)));
             let lse = sinks.is_some() && sel.is_none();
             let (o, lse) = paged(
                 &q,

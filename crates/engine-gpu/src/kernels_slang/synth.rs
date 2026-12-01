@@ -15,7 +15,9 @@
 use std::fmt::Write as _;
 
 use dtype::Dtype;
-use poem_loop::{Binary, Elem, Literal, Op, Reduce, Region, Shape, ShapeStem, SpecScalar, Unary, ValueId};
+use poem_loop::{
+    Binary, Elem, Literal, Op, Reduce, Region, Shape, ShapeStem, SpecScalar, Unary, ValueId,
+};
 
 use crate::kernels_slang::encode::refuse;
 use crate::kernels_slang::error::Error;
@@ -56,7 +58,10 @@ fn slang_buf_ty(dt: Dtype) -> Result<&'static str, Error> {
     match dt {
         Dtype::Bf16 => Ok("uint"),
         Dtype::F32 => Ok("float"),
-        other => Err(Error::DtypeUnsupported { op: OP, dtype: other }),
+        other => Err(Error::DtypeUnsupported {
+            op: OP,
+            dtype: other,
+        }),
     }
 }
 
@@ -112,7 +117,11 @@ pub fn emit_slang_for(
     if outs.len() != region.results.len() {
         return Err(refuse(
             OP,
-            format!("expected {} outputs, got {}", region.results.len(), outs.len()),
+            format!(
+                "expected {} outputs, got {}",
+                region.results.len(),
+                outs.len()
+            ),
         ));
     }
     let has_peer = region
@@ -122,25 +131,28 @@ pub fn emit_slang_for(
     if has_peer && region.width > 4096 {
         return Err(refuse(
             OP,
-            format!("Peer gather exceeds WebGPU groupshared limit (width={})", region.width),
+            format!(
+                "Peer gather exceeds WebGPU groupshared limit (width={})",
+                region.width
+            ),
         ));
     }
     let has_bf16_out = outs.iter().any(|o| matches!(o, Out::Rows(Dtype::Bf16)));
     if has_bf16_out && !region.width.is_multiple_of(2) {
         return Err(refuse(
             OP,
-            format!("packed bf16 output requires even row width, got {}", region.width),
+            format!(
+                "packed bf16 output requires even row width, got {}",
+                region.width
+            ),
         ));
     }
-    let needs_row_buf = region
-        .ops
-        .iter()
-        .any(|op| {
-            matches!(
-                op,
-                Op::Reduce(..) | Op::ReduceHeads(..) | Op::Peer(..) | Op::CodebookLut { .. }
-            )
-        });
+    let needs_row_buf = region.ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::Reduce(..) | Op::ReduceHeads(..) | Op::Peer(..) | Op::CodebookLut { .. }
+        )
+    });
 
     let entry = format!("pie_synth_{:016x}", stem.stem_hash);
     let mut s = String::with_capacity(2048);
@@ -179,12 +191,18 @@ pub fn emit_slang_for(
             In::Rows(d) | In::Shared(d) | In::One(d) => d,
         };
         let ty = slang_buf_ty(dt)?;
-        let _ = writeln!(s, "[[vk::binding({binding})]] StructuredBuffer<{ty}> in{k};");
+        let _ = writeln!(
+            s,
+            "[[vk::binding({binding})]] StructuredBuffer<{ty}> in{k};"
+        );
         binding += 1;
     }
     for (k, &Out::Rows(dt)) in outs.iter().enumerate() {
         let ty = slang_buf_ty(dt)?;
-        let _ = writeln!(s, "[[vk::binding({binding})]] RWStructuredBuffer<{ty}> out{k};");
+        let _ = writeln!(
+            s,
+            "[[vk::binding({binding})]] RWStructuredBuffer<{ty}> out{k};"
+        );
         binding += 1;
     }
     s.push_str(
@@ -244,7 +262,8 @@ pub fn emit_slang_for(
                     s.push_str("    for (uint col = tid; col < WIDTH; col += TG) {\n");
                     emit_param_loads(&mut s, ins, "        ");
                     for &(pv, pop) in &row_ops {
-                        if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv) {
+                        if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv)
+                        {
                             emit_op_slang(&mut s, region, &types, pv, pop, "        ");
                         }
                     }
@@ -283,7 +302,8 @@ pub fn emit_slang_for(
                     let _ = writeln!(s, "            uint col = h * {head_size}u + j;");
                     emit_param_loads(&mut s, ins, "            ");
                     for &(pv, pop) in &row_ops {
-                        if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv) {
+                        if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv)
+                        {
                             emit_op_slang(&mut s, region, &types, pv, pop, "            ");
                         }
                     }
@@ -298,7 +318,8 @@ pub fn emit_slang_for(
                     s.push_str("    for (uint col = tid; col < WIDTH; col += TG) {\n");
                     emit_param_loads(&mut s, ins, "        ");
                     for &(pv, pop) in &row_ops {
-                        if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv) {
+                        if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv)
+                        {
                             emit_op_slang(&mut s, region, &types, pv, pop, "        ");
                         }
                     }
@@ -339,7 +360,10 @@ pub fn emit_slang_for(
         s.push_str("            uint col = (pair << 1) + lane;\n");
         emit_param_loads(&mut s, ins, "            ");
         for &(hv, head_size) in &head_vars {
-            let _ = writeln!(s, "            float v{hv} = head_{hv}[col / {head_size}u];");
+            let _ = writeln!(
+                s,
+                "            float v{hv} = head_{hv}[col / {head_size}u];"
+            );
         }
         for &(pv, pop) in &row_ops {
             if !scalar_vars.contains(&pv) && !head_vars.iter().any(|(hv, _)| *hv == pv) {
@@ -498,19 +522,27 @@ fn emit_op_slang(
         }
         Op::MinifloatCast { value, fmt, to_f32 } => match (fmt, to_f32) {
             (poem_loop::MinifloatFmt::E8m0, true) => {
-                format!("(((v{value} & 0xFFu) == 0u) ? asfloat(0x00400000u) : asfloat((v{value} & 0xFFu) << 23u))")
+                format!(
+                    "(((v{value} & 0xFFu) == 0u) ? asfloat(0x00400000u) : asfloat((v{value} & 0xFFu) << 23u))"
+                )
             }
             (poem_loop::MinifloatFmt::E8m0, false) => {
                 format!("((asuint(v{value}) >> 23u) & 0xFFu)")
             }
             (poem_loop::MinifloatFmt::E2m1, true) => {
-                format!("((((v{value} & 8u) != 0u) ? -1.0f : 1.0f) * (((v{value} & 7u) == 0u) ? 0.0f : (((v{value} & 7u) == 1u) ? 0.5f : (((v{value} & 7u) == 2u) ? 1.0f : (((v{value} & 7u) == 3u) ? 1.5f : (((v{value} & 7u) == 4u) ? 2.0f : (((v{value} & 7u) == 5u) ? 3.0f : (((v{value} & 7u) == 6u) ? 4.0f : 6.0f))))))))")
+                format!(
+                    "((((v{value} & 8u) != 0u) ? -1.0f : 1.0f) * (((v{value} & 7u) == 0u) ? 0.0f : (((v{value} & 7u) == 1u) ? 0.5f : (((v{value} & 7u) == 2u) ? 1.0f : (((v{value} & 7u) == 3u) ? 1.5f : (((v{value} & 7u) == 4u) ? 2.0f : (((v{value} & 7u) == 5u) ? 3.0f : (((v{value} & 7u) == 6u) ? 4.0f : 6.0f))))))))"
+                )
             }
             (poem_loop::MinifloatFmt::E4m3, true) => {
-                format!("((((v{value} & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((v{value} >> 3u) & 0xFu) == 0u) ? (float(v{value} & 7u) * 0.001953125f) : ((1.0f + float(v{value} & 7u) * 0.125f) * asfloat((((v{value} >> 3u) & 0xFu) + 120u) << 23u))))")
+                format!(
+                    "((((v{value} & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((v{value} >> 3u) & 0xFu) == 0u) ? (float(v{value} & 7u) * 0.001953125f) : ((1.0f + float(v{value} & 7u) * 0.125f) * asfloat((((v{value} >> 3u) & 0xFu) + 120u) << 23u))))"
+                )
             }
             (poem_loop::MinifloatFmt::E5m2, true) => {
-                format!("((((v{value} & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((v{value} >> 2u) & 0x1Fu) == 0u) ? (float(v{value} & 3u) * 0.000015258789f) : ((1.0f + float(v{value} & 3u) * 0.25f) * asfloat((((v{value} >> 2u) & 0x1Fu) + 112u) << 23u))))")
+                format!(
+                    "((((v{value} & 0x80u) != 0u) ? -1.0f : 1.0f) * ((((v{value} >> 2u) & 0x1Fu) == 0u) ? (float(v{value} & 3u) * 0.000015258789f) : ((1.0f + float(v{value} & 3u) * 0.25f) * asfloat((((v{value} >> 2u) & 0x1Fu) + 112u) << 23u))))"
+                )
             }
             (_, false) => format!("asuint(v{value})"),
         },
@@ -542,8 +574,12 @@ mod tests {
             results: vec![3],
             rounds: vec![],
         };
-        let k1 = emit_slang(&erf_floor, &[In::Rows(Dtype::F32)], &[Out::Rows(Dtype::F32)])
-            .expect("emits width=3 f32");
+        let k1 = emit_slang(
+            &erf_floor,
+            &[In::Rows(Dtype::F32)],
+            &[Out::Rows(Dtype::F32)],
+        )
+        .expect("emits width=3 f32");
         assert!(k1.source.contains("pie_erf(v0)"));
         assert!(k1.source.contains("floor(v0)"));
         assert!(k1.source.contains("RWStructuredBuffer<float> out0"));
@@ -561,8 +597,12 @@ mod tests {
             results: vec![4],
             rounds: vec![(4, Dtype::Bf16)],
         };
-        let k2 = emit_slang(&softcap, &[In::Rows(Dtype::Bf16)], &[Out::Rows(Dtype::Bf16)])
-            .expect("emits 262k bf16 softcap");
+        let k2 = emit_slang(
+            &softcap,
+            &[In::Rows(Dtype::Bf16)],
+            &[Out::Rows(Dtype::Bf16)],
+        )
+        .expect("emits 262k bf16 softcap");
         assert!(k2.source.contains("WIDTH = 262144u"));
         assert!(k2.source.contains("pack_bf16"));
 
@@ -587,14 +627,21 @@ mod tests {
         };
         let k3 = emit_slang(
             &res_norm,
-            &[In::Rows(Dtype::Bf16), In::Rows(Dtype::Bf16), In::Shared(Dtype::Bf16)],
+            &[
+                In::Rows(Dtype::Bf16),
+                In::Rows(Dtype::Bf16),
+                In::Shared(Dtype::Bf16),
+            ],
             &[Out::Rows(Dtype::Bf16), Out::Rows(Dtype::Bf16)],
         )
         .expect("emits residual norm");
         assert!(k3.source.contains("groupshared float wg_red"));
         assert!(k3.source.contains("GroupMemoryBarrierWithGroupSync"));
         assert!(k3.source.contains("rsqrt(v9)"));
-        assert!(k3.source.contains("[SpecializationConstant] const float spec_0"));
+        assert!(
+            k3.source
+                .contains("[SpecializationConstant] const float spec_0")
+        );
 
         // 4. M6 ShapeStem + SpecScalar gate:
         //    - Two regions differing only in `eps` (1e-6 vs 1e-5) produce
@@ -605,7 +652,11 @@ mod tests {
         res_norm_eps5.ops[5] = Op::Const(Literal::F32(1e-5));
         let k3_b = emit_slang_for(
             &res_norm_eps5,
-            &[In::Rows(Dtype::Bf16), In::Rows(Dtype::Bf16), In::Shared(Dtype::Bf16)],
+            &[
+                In::Rows(Dtype::Bf16),
+                In::Rows(Dtype::Bf16),
+                In::Shared(Dtype::Bf16),
+            ],
             &[Out::Rows(Dtype::Bf16), Out::Rows(Dtype::Bf16)],
             true,
         )
@@ -628,14 +679,25 @@ mod tests {
             results: vec![8],
             rounds: vec![],
         };
-        assert!(emit_slang_for(&big_region, &too_many_ins, &[Out::Rows(Dtype::F32)], true).is_err());
+        assert!(
+            emit_slang_for(&big_region, &too_many_ins, &[Out::Rows(Dtype::F32)], true).is_err()
+        );
         big_region.params.truncate(7);
         big_region.results = vec![7];
-        assert!(emit_slang_for(&big_region, &too_many_ins[..7], &[Out::Rows(Dtype::F32)], true).is_ok());
+        assert!(
+            emit_slang_for(
+                &big_region,
+                &too_many_ins[..7],
+                &[Out::Rows(Dtype::F32)],
+                true
+            )
+            .is_ok()
+        );
 
         // 5. Real `slangc` compile check to BOTH SPIR-V and WGSL when PIE_SLANGC is set.
         if let Ok(slangc) = std::env::var("PIE_SLANGC") {
-            let slang_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/include/slang_common");
+            let slang_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../kernels/include/slang_common");
             let tmp = std::env::temp_dir().join(format!("pie-m6-slang-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&tmp);
             for (name, kernel) in [("softcap", &k2), ("res_norm", &k3)] {

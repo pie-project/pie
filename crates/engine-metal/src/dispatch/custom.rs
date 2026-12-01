@@ -49,6 +49,9 @@ pub(crate) fn fires_symbol(symbol: &str) -> bool {
             | "fused.rmsnorm"
             | "fused.norm_gate"
             | "fused.res_blend"
+            // Inkling 2's, fired by their manifest launches.
+            | "fused.l2_clip"
+            | "fused.message_mix"
     )
 }
 
@@ -153,7 +156,12 @@ impl DispatchFused for Run<'_> {
                     {
                         let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
                             .and_then(|()| {
-                                crate::kernels_metal::elemwise::pointwise::clamp(self.ctx(), lo, hi, dst)
+                                crate::kernels_metal::elemwise::pointwise::clamp(
+                                    self.ctx(),
+                                    lo,
+                                    hi,
+                                    dst,
+                                )
                             });
                         self.settled(r).map_err(crate::error::kernel)?;
                         return Ok(true);
@@ -177,16 +185,15 @@ impl DispatchFused for Run<'_> {
                     let bias = call.req_in(1);
                     let scale = call.req_in(2);
                     let dst = self.tensor(call.req_out(0)).map_err(crate::error::kernel)?;
-                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(
-                        |()| {
+                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                        .and_then(|()| {
                             crate::kernels_metal::elemwise::norm::standardize(
                                 self.ctx(),
                                 self.tensor(bias)?,
                                 self.tensor(scale)?,
                                 dst,
                             )
-                        },
-                    );
+                        });
                     self.settled(r).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -195,16 +202,15 @@ impl DispatchFused for Run<'_> {
                     let alpha = call.req_in(1);
                     let beta = call.req_in(2);
                     let dst = self.tensor(call.req_out(0)).map_err(crate::error::kernel)?;
-                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(
-                        |()| {
+                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                        .and_then(|()| {
                             crate::kernels_metal::elemwise::pointwise::snake(
                                 self.ctx(),
                                 dst,
                                 self.tensor(alpha)?,
                                 self.tensor(beta)?,
                             )
-                        },
-                    );
+                        });
                     self.settled(r).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -254,38 +260,39 @@ impl DispatchFused for Run<'_> {
                     let y = call.req_out(0);
                     let dst = self.tensor(y).map_err(crate::error::kernel)?;
                     let per_head = call.attr(0).as_bool();
-                    let r = if per_head {
-                        let head_dim = src.width / gate_t.width;
-                        let scale = call.attr(1).as_f32();
-                        crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
-                            crate::kernels_metal::elemwise::gate::sigmoid_mul_heads(
-                                self.ctx(),
-                                gate_t,
-                                head_dim,
-                                scale,
-                                dst,
-                            )
-                        })
-                    } else {
-                        crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(|()| {
-                            match self.producer_table(y)? {
-                                Some((table, counters)) => {
-                                    crate::kernels_metal::elemwise::gate::sigmoid_mul_table(
+                    let r =
+                        if per_head {
+                            let head_dim = src.width / gate_t.width;
+                            let scale = call.attr(1).as_f32();
+                            crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                                .and_then(|()| {
+                                    crate::kernels_metal::elemwise::gate::sigmoid_mul_heads(
+                                        self.ctx(),
+                                        gate_t,
+                                        head_dim,
+                                        scale,
+                                        dst,
+                                    )
+                                })
+                        } else {
+                            crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                                .and_then(|()| match self.producer_table(y)? {
+                                    Some((table, counters)) => {
+                                        crate::kernels_metal::elemwise::gate::sigmoid_mul_table(
+                                            self.ctx(),
+                                            gate_t,
+                                            dst,
+                                            table,
+                                            counters,
+                                        )
+                                    }
+                                    None => crate::kernels_metal::elemwise::gate::sigmoid_mul(
                                         self.ctx(),
                                         gate_t,
                                         dst,
-                                        table,
-                                        counters,
-                                    )
-                                }
-                                None => crate::kernels_metal::elemwise::gate::sigmoid_mul(
-                                    self.ctx(),
-                                    gate_t,
-                                    dst,
-                                ),
-                            }
-                        })
-                    };
+                                    ),
+                                })
+                        };
                     self.settled(r).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -350,8 +357,8 @@ impl DispatchFused for Run<'_> {
                     let eps = call.attr(0).as_f32();
                     let rope_dim = call.attr(1).as_u32();
                     let theta = call.attr(2).as_f32();
-                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(
-                        |()| {
+                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                        .and_then(|()| {
                             crate::kernels_metal::attn::index::layernorm_rope(
                                 self.ctx(),
                                 dst,
@@ -362,8 +369,7 @@ impl DispatchFused for Run<'_> {
                                 rope_dim,
                                 theta,
                             )
-                        },
-                    );
+                        });
                     self.settled(r).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -375,8 +381,8 @@ impl DispatchFused for Run<'_> {
                     let heads = src.width / head_dim;
                     let rope_dim = call.attr(2).as_u32();
                     let theta = call.attr(3).as_f32();
-                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(
-                        |()| {
+                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                        .and_then(|()| {
                             crate::kernels_metal::attn::index::rope(
                                 self.ctx(),
                                 dst,
@@ -386,8 +392,7 @@ impl DispatchFused for Run<'_> {
                                 rope_dim,
                                 theta,
                             )
-                        },
-                    );
+                        });
                     self.settled(r).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -501,15 +506,14 @@ impl DispatchFused for Run<'_> {
                     let src = self.tensor(call.req_in(0)).map_err(crate::error::kernel)?;
                     let bias = call.req_in(1);
                     let dst = self.tensor(call.req_out(0)).map_err(crate::error::kernel)?;
-                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst).and_then(
-                        |()| {
+                    let r = crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
+                        .and_then(|()| {
                             crate::kernels_metal::elemwise::pointwise::add_bias(
                                 self.ctx(),
                                 self.tensor(bias)?,
                                 dst,
                             )
-                        },
-                    );
+                        });
                     self.settled(r).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -575,17 +579,16 @@ impl DispatchFused for Run<'_> {
                     // where the cover lets `y_out` take `y`'s rows, it folds into `y`.
                     let sum = match y_out {
                         None => y,
-                        Some(yo)
-                            if !self.resolvable(yo) && cand.aliases.contains(&(yo, y)) =>
-                        {
-                            y
-                        }
+                        Some(yo) if !self.resolvable(yo) && cand.aliases.contains(&(yo, y)) => y,
                         Some(yo) => {
                             let src = self.tensor(y).map_err(crate::error::kernel)?;
                             let dst = self.tensor(yo).map_err(crate::error::kernel)?;
                             if !self.same_rows(src, dst) {
-                                let copy =
-                                    crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst);
+                                let copy = crate::kernels_metal::gather::concat_cols(
+                                    self.ctx(),
+                                    &[src],
+                                    dst,
+                                );
                                 self.settled(copy).map_err(crate::error::kernel)?;
                             }
                             yo
@@ -971,12 +974,14 @@ impl Run<'_> {
                 let x = self.tensor(*x)?;
                 let grid = self.tensor(*grid)?;
                 let pool = self.recurrent(*cache)?;
-                let slots = self.clip_slots()?.ok_or(crate::kernels_metal::Error::Backend {
-                    op: "conv.cache_store",
-                    detail: "a frame-cache store needs the fire's clip slot table, which no \
+                let slots = self
+                    .clip_slots()?
+                    .ok_or(crate::kernels_metal::Error::Backend {
+                        op: "conv.cache_store",
+                        detail: "a frame-cache store needs the fire's clip slot table, which no \
                              lane of it staged"
-                        .to_string(),
-                })?;
+                            .to_string(),
+                    })?;
                 conv::resample::cache_store(
                     self.ctx(),
                     x,

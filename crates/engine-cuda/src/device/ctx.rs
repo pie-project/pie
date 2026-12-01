@@ -358,6 +358,12 @@ impl Context {
         }
     }
 
+    /// Records the TP rank on the primary context (and any future side streams)
+    /// when collectives run over a host-bridged `comm::HostBridge` without NCCL.
+    pub fn set_rank(&mut self, rank: u32) {
+        self.ctx.set_rank(Some(rank));
+    }
+
     pub fn open_conditional(&mut self) -> Result<()> {
         #[cfg(feature = "device")]
         {
@@ -437,7 +443,10 @@ impl Context {
     /// The side streams' contexts take it too: a kernel the table picks (a
     /// decode product's) launches on whichever stream its fire places it,
     /// and reads the same choice there.
-    pub fn set_routes(&mut self, routes: std::sync::Arc<crate::kernels_cuda::linear::routes::Routes>) {
+    pub fn set_routes(
+        &mut self,
+        routes: std::sync::Arc<crate::kernels_cuda::linear::routes::Routes>,
+    ) {
         for side in self.side.iter_mut().chain(self.conditional.as_mut()) {
             side.ctx.set_routes(routes.clone());
         }
@@ -546,6 +555,8 @@ pub fn host_fn_on(stream: *mut c_void, work: Box<dyn FnOnce() + Send + 'static>)
     {
         use crate::device::rt;
 
+        #[cfg(windows)]
+        host_runner::start();
         let carried: *mut Box<dyn FnOnce() + Send + 'static> = Box::into_raw(Box::new(work));
         // SAFETY: carried is a live leaked allocation, reclaimed exactly
         // once — here on the failure path, or by the trampoline.
@@ -575,10 +586,101 @@ extern "C" fn host_fn_trampoline(user: *mut c_void) {
     if user.is_null() {
         return;
     }
-    // SAFETY: user is the pointer host_fn leaked; the driver calls this
-    // exactly once per successful launch, so this reclaims it exactly once.
+    #[cfg(windows)]
+    host_runner::run(user);
+    #[cfg(not(windows))]
+    run_carried(user);
+}
+
+/// Reclaims and runs a closure [`host_fn_on`] leaked.
+#[cfg(feature = "device")]
+fn run_carried(user: *mut c_void) {
+    // SAFETY: user is the pointer host_fn leaked; the driver calls the
+    // trampoline exactly once per successful launch, which hands it here
+    // exactly once.
     let work = unsafe { Box::from_raw(user.cast::<Box<dyn FnOnce() + Send + 'static>>()) };
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+}
+
+/// On Windows the driver calls host functions on a thread of its own, and
+/// the global allocator (mimalloc) faults allocating or freeing there: a
+/// 2-process PP fire's settle read null+8 inside the allocator on that
+/// thread. So the driver thread only hands the closure to a Rust-owned
+/// thread and waits for it to finish (keeping the host function's place in
+/// stream order); every allocation and free happens on the Rust thread. The
+/// handoff itself allocates nothing: one slot under a mutex.
+#[cfg(all(feature = "device", windows))]
+mod host_runner {
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    use super::c_void;
+
+    #[derive(Default)]
+    struct Slot {
+        /// The leaked closure pointer, as an address.
+        work: Option<usize>,
+        /// Bumped as each handed closure finishes.
+        finished: u64,
+        handed: u64,
+    }
+
+    struct Runner {
+        slot: Mutex<Slot>,
+        wake: Condvar,
+    }
+
+    fn runner() -> &'static Runner {
+        static RUNNER: OnceLock<&'static Runner> = OnceLock::new();
+        RUNNER.get_or_init(|| {
+            let runner: &'static Runner = Box::leak(Box::new(Runner {
+                slot: Mutex::new(Slot::default()),
+                wake: Condvar::new(),
+            }));
+            std::thread::Builder::new()
+                .name("pie-cuda-host-fn".to_string())
+                .spawn(move || {
+                    loop {
+                        let user = {
+                            let mut slot = runner.slot.lock().expect("host-fn runner poisoned");
+                            loop {
+                                if let Some(user) = slot.work.take() {
+                                    break user;
+                                }
+                                slot = runner.wake.wait(slot).expect("host-fn runner poisoned");
+                            }
+                        };
+                        super::run_carried(user as *mut c_void);
+                        let mut slot = runner.slot.lock().expect("host-fn runner poisoned");
+                        slot.finished += 1;
+                        runner.wake.notify_all();
+                    }
+                })
+                .expect("spawn the CUDA host-function thread");
+            runner
+        })
+    }
+
+    /// Starts the runner from a Rust thread, before any host function is
+    /// posted, so the driver's thread never spawns it (spawning allocates).
+    pub(super) fn start() {
+        runner();
+    }
+
+    /// Runs the closure on the runner and returns once it has finished.
+    pub(super) fn run(user: *mut c_void) {
+        let runner = runner();
+        let mut slot = runner.slot.lock().expect("host-fn runner poisoned");
+        while slot.work.is_some() || slot.finished != slot.handed {
+            slot = runner.wake.wait(slot).expect("host-fn runner poisoned");
+        }
+        slot.work = Some(user as usize);
+        slot.handed += 1;
+        let mine = slot.handed;
+        runner.wake.notify_all();
+        while slot.finished < mine {
+            slot = runner.wake.wait(slot).expect("host-fn runner poisoned");
+        }
+    }
 }
 
 impl std::fmt::Debug for Context {

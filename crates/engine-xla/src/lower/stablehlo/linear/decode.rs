@@ -9,7 +9,9 @@ use dtype::Dtype;
 
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Elem, Func, Val};
-use crate::lower::stablehlo::linear::quant::{Codes, Form, code_values, e8m0, planes, read_codes, tile_factor};
+use crate::lower::stablehlo::linear::quant::{
+    Codes, Form, code_values, e8m0, planes, read_codes, tile_factor,
+};
 use crate::lower::stablehlo::tensor::{Bank, Landing, Operand};
 
 /// `out = decode(w)`, bf16 `[n, k]`.

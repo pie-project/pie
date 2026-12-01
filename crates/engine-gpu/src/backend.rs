@@ -1,5 +1,5 @@
 //! The API half a backend crate supplies: its device, its buffers, its
-//! frames. Everything else in this crate is generic over [`Backend`] and is
+//! frames. Everything else in this crate is generic over [`GpuApi`] and is
 //! monomorphized per backend, so a call through these traits is static.
 
 use crate::books::{Books, Owner};
@@ -23,7 +23,7 @@ pub enum Memory {
 pub type OnDone = Box<dyn FnOnce(Option<String>) + Send + 'static>;
 
 /// A GPU API: the types a backend crate binds the shared engine to.
-pub trait Backend:
+pub trait GpuApi:
     Sized + Copy + Default + std::fmt::Debug + Eq + std::hash::Hash + Send + Sync + 'static
 {
     /// The API's name in a message.
@@ -109,7 +109,7 @@ pub trait Backend:
 }
 
 /// The device a load binds, as the shared engine reaches it.
-pub trait Context<B: Backend> {
+pub trait Context<B: GpuApi> {
     /// A frame to record into.
     fn frame(&self) -> Result<B::Frame>;
 
@@ -146,7 +146,7 @@ pub trait Context<B: Backend> {
 
     /// Whether the state pool may commit and release segments while serving
     /// on this device, where its backend's pool resizes
-    /// ([`Backend::RESIZES_POOL`]): a device that cannot rebind what a
+    /// ([`GpuApi::RESIZES_POOL`]): a device that cannot rebind what a
     /// recording binds of the pool lays it whole, as it states at load.
     fn resizes_pool(&self) -> bool {
         true
@@ -195,7 +195,7 @@ pub trait Context<B: Backend> {
 }
 
 /// Device work recorded on the host, submitted at commit.
-pub trait Frame<B: Backend>: 'static {
+pub trait Frame<B: GpuApi>: 'static {
     fn copy(
         &mut self,
         source: &B::Buffer,
@@ -317,7 +317,11 @@ pub trait Tactics: std::fmt::Debug {
     /// The tiled dense matmul tactic at `rows` activation rows; whether a
     /// rung takes the vector kernels instead is the load's choice
     /// ([`crate::dense`]).
-    fn gemm(&self, tier: crate::kernels_slang::Tier, rows: u32) -> crate::kernels_slang::linear::gemm::Tactic;
+    fn gemm(
+        &self,
+        tier: crate::kernels_slang::Tier,
+        rows: u32,
+    ) -> crate::kernels_slang::linear::gemm::Tactic;
 
     /// Every dense matmul tactic some fire of 1 to `capacity` rows takes:
     /// [`Tactics::gemm`]'s answers over those rows, each once.
@@ -337,7 +341,11 @@ pub trait Tactics: std::fmt::Debug {
     fn lora_tier(&self) -> crate::kernels_slang::Tier;
 
     /// Paged attention for `head_dim`-wide heads.
-    fn sdpa(&self, tier: crate::kernels_slang::Tier, head_dim: u32) -> crate::kernels_slang::attn::sdpa::Tactic;
+    fn sdpa(
+        &self,
+        tier: crate::kernels_slang::Tier,
+        head_dim: u32,
+    ) -> crate::kernels_slang::attn::sdpa::Tactic;
 
     /// Whether the device binds the split walk of a decode of
     /// `head_dim`-wide heads (`lse` where it lands its LSE), its planes
@@ -420,7 +428,7 @@ pub trait Pending: std::fmt::Debug {
 }
 
 /// A device reservation as the shared engine moves bytes through it.
-pub trait Buffer<B: Backend>: Clone + std::fmt::Debug + Send + Sync {
+pub trait Buffer<B: GpuApi>: Clone + std::fmt::Debug + Send + Sync {
     /// A reservation of `bytes` of `kind`, entered in the device's books
     /// under `owner` while it stands.
     fn with(device: &B::Context, bytes: u64, kind: Memory, owner: Owner) -> Result<Self>;

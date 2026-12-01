@@ -7,6 +7,8 @@ pub(crate) use hip::order_fp8_spans;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::kernels_cuda::Tensor;
+use crate::kernels_cuda::linear::affine::OffsetKind;
 use checkpoint::contract::ModelContract;
 use checkpoint::error::Error as LoadError;
 use checkpoint::executor::{Execution, sink::TensorSink};
@@ -15,8 +17,6 @@ use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{LoadPlan, StorageTarget, compile, compile_streaming};
 use checkpoint::types::{ScaleForm, TensorId};
-use crate::kernels_cuda::Tensor;
-use crate::kernels_cuda::linear::affine::OffsetKind;
 use poem_ir::{Dtype, ParamSource, Trace};
 
 use crate::device::Buffer;
@@ -1123,7 +1123,8 @@ impl Weights {
             {
                 continue;
             }
-            let mut from = vec![0u8; crate::kernels_cuda::linear::gemm_sm100::atom_bytes(n, k, 128)];
+            let mut from =
+                vec![0u8; crate::kernels_cuda::linear::gemm_sm100::atom_bytes(n, k, 128)];
             let mut to = vec![0u8; crate::kernels_cuda::linear::gemm_sm100::atom_bytes(n, k, 32)];
             // SAFETY: `from` and the plane's atoms are both `from.len()` bytes.
             crate::device::ctx::check("cudaMemcpyAsync", unsafe {
@@ -2296,8 +2297,11 @@ fn lay_block_atoms(
             continue;
         };
         let (rows, cols) = (n, k.div_ceil(block));
-        let bytes =
-            crate::kernels_cuda::linear::gemm_sm100::atom_bytes(rows as usize, k as usize, block as usize);
+        let bytes = crate::kernels_cuda::linear::gemm_sm100::atom_bytes(
+            rows as usize,
+            k as usize,
+            block as usize,
+        );
         let atoms = Buffer::zeroed(bytes)?;
         // SAFETY: `stream` is the load's stream, live for the load.
         let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };

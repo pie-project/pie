@@ -1,4 +1,4 @@
-mod targets;
+pub(super) mod targets;
 use self::targets::*;
 mod golden;
 mod synthetic;
@@ -858,13 +858,15 @@ impl Shell {
         // after (code objects, a library's kernels, the runtime's queues),
         // which no load's bodies hold, so a load's figure counts none of it
         // and does not depend on which load of the process ran first.
-        let (mut free_before, mut backed_before) = (None, 0);
+        let (mut used_before, mut backed_before) = (None, 0);
         let idle = matches!(target, BodySynth::Idle);
         for _ in 0..record::WARM_FIRES {
             if idle {
                 self.at_bucket(bucket);
             }
-            free_before = crate::device::free_bytes();
+            // The card's bytes in use less what its other processes hold: a
+            // peer rank sharing the card arms its own captures meanwhile.
+            used_before = crate::device::own::used_now();
             backed_before = self.pools.backed_bytes();
             let fired = self.fire_synthetic(&owned);
             let landed = self.device.synchronize();
@@ -893,10 +895,10 @@ impl Shell {
         let pool_grew = self.pools.backed_bytes().saturating_sub(backed_before);
         st.took = st
             .took
-            .zip(free_before)
-            .zip(crate::device::free_bytes())
+            .zip(used_before)
+            .zip(crate::device::own::used_now())
             .map(|((took, before), after)| {
-                took + before.saturating_sub(after).saturating_sub(pool_grew)
+                took + after.saturating_sub(before).saturating_sub(pool_grew)
             });
         let key = self.armed_body.take();
         let warmed_ms = began.elapsed().as_secs_f64() * 1000.0;
@@ -1213,8 +1215,10 @@ impl Shell {
                     took >> 20,
                 );
             }
+            let total = crate::store::device_memory().map_or(u64::MAX, |(_, total)| total);
             match super::measured::conclude(
                 record,
+                total,
                 self.bodies_from_record,
                 // Whole only where nothing walks eagerly by statement.
                 matches!(seal, Seal::Complete) && stated.is_empty(),

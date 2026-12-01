@@ -899,7 +899,9 @@ impl Printer<'_> {
                 }
             }
             Op::BitUnpack { .. } | Op::CodebookLut { .. } | Op::MinifloatCast { .. } => {
-                return refuse(format!("op {k}: floor atom requires host/cover lowering on WSE"));
+                return refuse(format!(
+                    "op {k}: floor atom requires host/cover lowering on WSE"
+                ));
             }
             Op::Peer(src, at) => {
                 if !self.statics[at as usize] {

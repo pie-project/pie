@@ -53,6 +53,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // SAFETY: the boot's communicator is held by the engine for the life of
     // the shell it loads.
     let mut device = Context::bind(boot.ordinal, unsafe { boot.comm.as_ref() })?;
+    if boot.world.size > 1 && boot.comm.is_null() {
+        device.set_rank(boot.world.rank);
+    }
     // What the card may hold while this load runs, resolved here before the
     // load takes anything: every later reading of its room is under it.
     let ceiling = crate::store::load_ceiling(boot.allowance, true)?;
@@ -257,14 +260,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         .iter()
         .any(|a| a.field == poem_ir::ScalarField::LaneTokens);
     let rep = poem_compiler::regime::desugar_with_defaults(&mut boot.trace, &[])?;
-    let desugared_single_token = (!had_single_token).then(|| {
-        boot.trace
-            .facts
-            .table
-            .iter()
-            .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken))
-            .map(|bit| bit as u8)
-    }).flatten();
+    let desugared_single_token = (!had_single_token)
+        .then(|| {
+            boot.trace
+                .facts
+                .table
+                .iter()
+                .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken))
+                .map(|bit| bit as u8)
+        })
+        .flatten();
     let desugared_lane_tokens = !had_lane_tokens_axis
         && boot
             .trace
@@ -406,7 +411,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     }
     profile.synth_regions = false;
     let specs = catalog.specs;
-    let packs = crate::plugins::LoadedPacks::load(&device, &boot.trace, &catalog.patterns, &specs)?;
+    let rates = chip.rates();
+    let packs = crate::plugins::LoadedPacks::load_with_rates(
+        &device,
+        &boot.trace,
+        &catalog.patterns,
+        &specs,
+        rates.launch_ns.and_then(|ns| u32::try_from(ns).ok()),
+        rates.cached_gbps,
+    )?;
     // Zero-Cliff Weight Materialization Gate & O(1) CoverHint verification (Poem v3.5 §5.2).
     let zc = poem_compiler::zero_cliff::enforce_zero_cliff(
         &boot.trace,
@@ -916,12 +929,8 @@ impl Shell {
         );
         // Every generated kernel compiled and loaded now, before a fire can
         // ask for one.
-        let regions = crate::synth::Regions::load(
-            &boot.trace,
-            &folded,
-            &anchored,
-            &device.ctx().tuning(),
-        )?;
+        let regions =
+            crate::synth::Regions::load(&boot.trace, &folded, &anchored, &device.ctx().tuning())?;
         let (free_before, device_total) = crate::store::device_memory()?;
         crate::device::held::heap_mark();
         // The pool's address space is reserved for every page its bytes
@@ -1033,7 +1042,9 @@ impl Shell {
         // `kernel.gemm.fp8_o_down`: grouped projections on fp8b128, as vLLM
         // reads DeepSeek-V4's `wo_a` (the wide fires on tcgen05).
         #[cfg(feature = "cuda")]
-        if device.ctx().tuning().fp8_o_down() && crate::kernels_cuda::linear::gemm_sm100::supported() {
+        if device.ctx().tuning().fp8_o_down()
+            && crate::kernels_cuda::linear::gemm_sm100::supported()
+        {
             weights.requantize_grouped(&boot.trace, device.stream())?;
         }
         // `kernel.gemm.fp8_shadow`: block-FP8 dense planes keep a bf16 copy;
@@ -1049,7 +1060,9 @@ impl Shell {
         }
         // `kernel.gemm.fp8_mx`: block-FP8 dense planes keep 1x32 exponents.
         #[cfg(feature = "cuda")]
-        if device.ctx().tuning().gemm_fp8_mx() && !crate::kernels_cuda::linear::gemm_sm100::supported() {
+        if device.ctx().tuning().gemm_fp8_mx()
+            && !crate::kernels_cuda::linear::gemm_sm100::supported()
+        {
             weights.spread_fp8_dense(&boot.trace, device.stream())?;
         }
         // A load with no MXFP4 bank asks nothing of the copies below.
@@ -1122,14 +1135,15 @@ impl Shell {
         }
         if wants_if || wants_switch {
             device.open_conditional()?;
-            let warmed = |what: &str, outcome: core::result::Result<(), crate::kernels_cuda::Error>| {
-                outcome.map_err(|why| Fault::Unbound {
-                    what: format!(
-                        "the {what} this artifact's baked conditional needs, which \
+            let warmed =
+                |what: &str, outcome: core::result::Result<(), crate::kernels_cuda::Error>| {
+                    outcome.map_err(|why| Fault::Unbound {
+                        what: format!(
+                            "the {what} this artifact's baked conditional needs, which \
                          answered {why}"
-                    ),
-                })
-            };
+                        ),
+                    })
+                };
             if wants_if {
                 warmed(
                     "conditional setter",
@@ -1206,12 +1220,12 @@ impl Shell {
                     .trace
                     .covers
                     .iter()
-                    .filter(|c| c.span.start >= region.nodes.start && c.span.end <= region.nodes.end)
+                    .filter(|c| {
+                        c.span.start >= region.nodes.start && c.span.end <= region.nodes.end
+                    })
                     .flat_map(|c| c.candidates.iter())
                     .filter_map(|cand| match cand.binding {
-                        poem_ir::Binding::Pack(_) => {
-                            cand.call.as_ref().map(|c| c.symbol.as_str())
-                        }
+                        poem_ir::Binding::Pack(_) => cand.call.as_ref().map(|c| c.symbol.as_str()),
                         _ => None,
                     })
                     .collect();
@@ -1527,11 +1541,15 @@ impl Shell {
         // their addresses, one a lane of the widest window it lays.
         let capture = crate::scores::CaptureLayout::of(
             &exports,
+            &boot.trace,
+            &compiled,
             boot.context,
             boot.page_size,
             crate::window::lane_capacity(boot.budget.max_lanes),
-        );
-        if let Some(layout) = &capture {
+        )?;
+        if let Some(layout) = &capture
+            && !layout.is_intermediate()
+        {
             programs.set_score_bytes(layout.row_bytes());
         }
         // A beam group's page lists count in kv pages to its bind's depth,
@@ -1627,6 +1645,10 @@ impl Shell {
             specs,
             packs,
             ep: None,
+            host_comm: None,
+            gpu_comm: None,
+            overlay_root: 0,
+            skip_next_prologues: false,
             keys,
             products,
             routes_measuring: boot.knobs.measuring,
@@ -1668,6 +1690,7 @@ impl Shell {
             shifted,
             lane_shifted,
             staging,
+            host_comm_regions: Vec::new(),
             schedule_readers,
             adapters: crate::blob::Adapters::new(adapter_seats),
             held: vec![0; boot.slots as usize],
@@ -1809,7 +1832,14 @@ impl Shell {
                 dir,
                 &format!("{bodies_shape}|{:?}{copies}{rank}", shell.budget),
             );
-            if let Some(measured) = super::measured::read(&record) {
+            // A record past what the card or the load's ceiling holds is no
+            // measurement of this deployment here (one taken while another
+            // process moved the card's free memory across a capture): it is
+            // discarded by name, and the load measures.
+            let room = crate::device::elastic::room_under(ceiling, free_before, device_total);
+            if let Some(measured) =
+                super::measured::read_judged(&record, device_total, ceiling, room)
+            {
                 recorded = true;
                 let held = usize::try_from(measured.hold()).unwrap_or(usize::MAX);
                 if boot.knobs.diagnostics.arm_trace {
@@ -1921,7 +1951,10 @@ impl Shell {
             // card or the budget is tighter than when it was taken): the
             // load measures again, arming what fits and stating the rest
             // eager, as a load with no record does.
-            Err(Fault::Residency(why)) if shell.bodies_from_record => {
+            // A declared context's shortfall is a `Card` fault, a stated
+            // one's a `Residency` fault: either way the record, not the
+            // card, is what refused.
+            Err(Fault::Residency(why) | Fault::Card(why)) if shell.bodies_from_record => {
                 tracing::warn!(
                     "the bodies' record no longer fits ({why}); this load measures \
                      them again"
@@ -2085,7 +2118,10 @@ impl Shell {
         // bytes these slabs take; it stays held as long as the pools do, and
         // the shell drops its contexts' slabs with them.
         unsafe {
-            crate::kernels_cuda::jit::Slabs::place(base as *mut core::ffi::c_void, &workspace.slabs);
+            crate::kernels_cuda::jit::Slabs::place(
+                base as *mut core::ffi::c_void,
+                &workspace.slabs,
+            );
         }
         Ok(())
     }
@@ -2183,9 +2219,7 @@ fn walk_fire_fit(trace: &poem_ir::Trace, rows: u32, sms: u32) -> Option<u32> {
         .nodes
         .iter()
         .filter_map(|node| match &node.op {
-            poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDelta { v_heads, .. }) => {
-                Some(*v_heads)
-            }
+            poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDelta { v_heads, .. }) => Some(*v_heads),
             _ => None,
         })
         .max()?;

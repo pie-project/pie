@@ -15,9 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use poem_loop::{Anchored, Region};
 use poem_ir::{Def, Dtype, Ty, ValueDecl};
 use poem_ir::{RegionRead, Trace, ValueId};
+use poem_loop::{Anchored, Region};
 
 use crate::error::{Fault, Result};
 
@@ -25,10 +25,17 @@ use crate::error::{Fault, Result};
 use crate::kernels_cuda::linear::skeleton::Epilogue;
 use crate::kernels_cuda::synth::{In, Out, Synthesized};
 
-type Variants = Vec<(Vec<In>, Synthesized)>;
+/// A region's kernels at one width, by how its parameters are read and
+/// how its results are stored: two sites of one region whose results land
+/// in different dtypes (an f32 blend, and the same blend landing bf16) are
+/// two kernels, never one writing the other's dtype.
+type Variants = Vec<(Forms, Synthesized)>;
+
+/// How a site's parameters are read and its results stored.
+type Forms = (Vec<In>, Vec<Out>);
 
 /// Each generated kernel of a load, by body hash and width, and by how
-/// its parameters are stored.
+/// its parameters and results are stored.
 #[derive(Debug, Default)]
 pub struct Regions {
     kernels: BTreeMap<(u64, u32), Variants>,
@@ -188,6 +195,70 @@ fn regions(trace: &Trace) -> Vec<Site<'_>> {
     sites
 }
 
+/// One kernel a load generates for its regions: a region at a width, its
+/// parameters read and its results stored as `forms` says, and the first
+/// node that fires it.
+struct Variant<'r> {
+    node: u32,
+    body: u64,
+    width: u32,
+    region: &'r Region,
+    forms: Forms,
+}
+
+/// The kernels `trace`'s regions fire, one a region, width and storage of
+/// its parameters and results, each held to the row skeleton's contract;
+/// `regions_of` the compiler's.
+fn variants<'r>(trace: &Trace, regions_of: &'r BTreeMap<u64, Region>) -> Result<Vec<Variant<'r>>> {
+    let mut held: Vec<Variant<'r>> = Vec::new();
+    for Site {
+        node,
+        ins,
+        reads,
+        width,
+        body,
+        outs,
+    } in regions(trace)
+    {
+        let broken = |why: String| Fault::Region { node, body, why };
+        let region = regions_of
+            .get(&body)
+            .ok_or_else(|| broken("the compiled model holds no region by its key".into()))?;
+        if let Some(why) = aliased(ins, outs) {
+            return Err(broken(why));
+        }
+        let stored = |v: ValueId| {
+            dtype_of(trace, v).ok_or_else(|| broken(format!("value {} is a struct", v.0)))
+        };
+        let read = forms(&trace.values, ins, reads, |v| dtype_of(trace, v)).map_err(broken)?;
+        let results = outs
+            .iter()
+            .map(|&v| stored(v).map(Out::Rows))
+            .collect::<Result<Vec<Out>>>()?;
+        crate::kernels_cuda::synth::supports(region, &read, &results)
+            .map_err(|why| broken(why.to_string()))?;
+        if region.width != width {
+            return Err(broken(format!(
+                "the op states rows {width} wide and its region's are not"
+            )));
+        }
+        let forms = (read, results);
+        if !held
+            .iter()
+            .any(|v| v.body == body && v.width == width && v.forms == forms)
+        {
+            held.push(Variant {
+                node,
+                body,
+                width,
+                region,
+                forms,
+            });
+        }
+    }
+    Ok(held)
+}
+
 impl Regions {
     /// The kernels `trace`'s regions fire, compiled (or read from the disk
     /// cache) and loaded on the current device, `regions` the compiler's.
@@ -250,65 +321,41 @@ impl Regions {
             }
             anchors.insert(key, epi);
         }
-        let mut kernels = BTreeMap::new();
-        for Site {
+        let mut kernels: BTreeMap<(u64, u32), Variants> = BTreeMap::new();
+        for Variant {
             node,
-            ins,
-            reads,
-            width,
             body,
-            outs,
-        } in regions(trace)
+            width,
+            region,
+            forms,
+        } in variants(trace, regions_of)?
         {
-            let broken = |why: String| Fault::Region { node, body, why };
-            let region = regions_of
-                .get(&body)
-                .ok_or_else(|| broken("the compiled model holds no region by its key".into()))?;
-            if let Some(why) = aliased(ins, outs) {
-                return Err(broken(why));
+            let held = kernels.entry((body, width)).or_default();
+            let kernel = crate::kernels_cuda::synth::synth_typed(region, &forms.0, &forms.1)?;
+            #[cfg(not(feature = "rocm"))]
+            {
+                let _ = node;
+                kernel.push_kernels(&mut batch_kernels);
+                held.push((forms, kernel));
             }
-            let stored = |v: ValueId| {
-                dtype_of(trace, v).ok_or_else(|| broken(format!("value {} is a struct", v.0)))
-            };
-            let forms = forms(&trace.values, ins, reads, |v| dtype_of(trace, v)).map_err(broken)?;
-            let results = outs
-                .iter()
-                .map(|&v| stored(v).map(Out::Rows))
-                .collect::<Result<Vec<Out>>>()?;
-            crate::kernels_cuda::synth::supports(region, &forms, &results)
-                .map_err(|why| broken(why.to_string()))?;
-            if region.width != width {
-                return Err(broken(format!(
-                    "the op states rows {width} wide and its region's are not"
-                )));
-            }
-            let held: &mut Variants = kernels.entry((body, width)).or_default();
-            if !held.iter().any(|(stored, _)| *stored == forms) {
-                let kernel = crate::kernels_cuda::synth::synth_typed(region, &forms, &results)?;
-                #[cfg(not(feature = "rocm"))]
-                {
-                    kernel.push_kernels(&mut batch_kernels);
-                    held.push((forms, kernel));
-                }
-                #[cfg(feature = "rocm")]
-                {
-                    let mut kernel = kernel;
-                    match kernel.load() {
-                        Ok(()) => held.push((forms, kernel)),
-                        Err(err) if err.to_string().contains("scratch") => {
-                            // Non-destructive `Binding::SynthRegion` cover: if a
-                            // body still spills to HIP scratch even on its
-                            // narrowest tile, omit it so dispatch declines the
-                            // cover and runs its primitive ops cleanly.
-                            tracing::warn!(
-                                node,
-                                body,
-                                width,
-                                "declining ROCm synth region due to HIP scratch spill: {err}"
-                            );
-                        }
-                        Err(err) => return Err(err.into()),
+            #[cfg(feature = "rocm")]
+            {
+                let mut kernel = kernel;
+                match kernel.load() {
+                    Ok(()) => held.push((forms, kernel)),
+                    Err(err) if err.to_string().contains("scratch") => {
+                        // Non-destructive `Binding::SynthRegion` cover: if a
+                        // body still spills to HIP scratch even on its
+                        // narrowest tile, omit it so dispatch declines the
+                        // cover and runs its primitive ops cleanly.
+                        tracing::warn!(
+                            node,
+                            body,
+                            width,
+                            "declining ROCm synth region due to HIP scratch spill: {err}"
+                        );
                     }
+                    Err(err) => return Err(err.into()),
                 }
             }
         }
@@ -371,12 +418,18 @@ impl Regions {
     }
 
     /// The kernel of the region of key `body` over rows `width` wide, its
-    /// parameters stored as `forms` says.
-    pub(crate) fn get(&self, body: u64, width: u32, forms: &[In]) -> Option<Synthesized> {
+    /// parameters read as `ins` says and its results stored as `outs`.
+    pub(crate) fn get(
+        &self,
+        body: u64,
+        width: u32,
+        ins: &[In],
+        outs: &[Out],
+    ) -> Option<Synthesized> {
         self.kernels
             .get(&(body, width))?
             .iter()
-            .find(|(stored, _)| stored.as_slice() == forms)
+            .find(|((i, o), _)| i.as_slice() == ins && o.as_slice() == outs)
             .map(|(_, kernel)| *kernel)
     }
 }
@@ -459,5 +512,101 @@ fn dtype_of(trace: &Trace, v: ValueId) -> Option<Dtype> {
         (Def::Weight(w), _) => Some(trace.params[*w as usize].dtype),
         (_, Ty::Tensor { dtype, .. }) => Some(*dtype),
         (_, Ty::Struct(_)) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use poem_ir::{
+        Binding, Cover, Def, Dim, ExecCapability, Platform, Realization, RealizeGuard, SynthSite,
+        Trace, Ty, ValueDecl, ValueId,
+    };
+    use poem_loop::{Binary, Op, Region, Shape};
+
+    use super::*;
+
+    const WIDTH: u32 = 64;
+    const KEY: u64 = 0x5eed;
+
+    fn row(dtype: Dtype) -> ValueDecl {
+        ValueDecl {
+            def: Def::Op(0),
+            ty: Ty::Tensor {
+                shape: vec![Dim::Tokens, Dim::Const(u64::from(WIDTH))],
+                dtype,
+            },
+        }
+    }
+
+    /// One site of the region `KEY`, reading `x` and landing `y`.
+    fn site(at: u32, x: u32, y: u32) -> Cover {
+        Cover {
+            span: at..at + 1,
+            children: Vec::new(),
+            ins: vec![ValueId(x)],
+            outs: vec![ValueId(y)],
+            candidates: vec![Realization {
+                guard: RealizeGuard::Dynamic { batch_dep: false },
+                mode: ExecCapability::CaptureSafe,
+                binding: Binding::SynthRegion(KEY),
+                may_decline: false,
+                scratch: Default::default(),
+                aliases: Vec::new(),
+                layout_reqs: Vec::new(),
+                synth: Some(SynthSite {
+                    reads: Vec::new(),
+                    width: WIDTH,
+                    cache: None,
+                }),
+                call: None,
+                cost_us: 1.0,
+            }],
+        }
+    }
+
+    /// One region (`x * x`) at two sites over f32 rows, the first landing
+    /// f32 and the second bf16: Inkling 2's attention blend, f32 where a
+    /// gate reads it on and bf16 where it lands as a norm's input.
+    #[test]
+    fn a_region_landing_two_dtypes_is_two_kernels() {
+        let trace = Trace {
+            name: "two_landings".into(),
+            platform: Platform::Cuda,
+            params: vec![],
+            caches: vec![],
+            values: vec![
+                row(Dtype::F32),
+                row(Dtype::F32),
+                row(Dtype::F32),
+                row(Dtype::Bf16),
+            ],
+            nodes: vec![],
+            outputs: vec![],
+            drafter: None,
+            facts: Default::default(),
+            inputs: vec![],
+            covers: vec![site(0, 0, 2), site(1, 1, 3)],
+            cover_hints: vec![],
+            banks: vec![],
+            ragged_axes: vec![],
+        };
+        let regions = BTreeMap::from([(
+            KEY,
+            Region {
+                width: WIDTH,
+                params: vec![Shape::Row],
+                ops: vec![Op::Binary(Binary::Mul, 0, 0)],
+                results: vec![1],
+                rounds: vec![],
+            },
+        )]);
+        let held = variants(&trace, &regions).expect("the skeleton takes both sites");
+        let results: Vec<&[Out]> = held.iter().map(|v| v.forms.1.as_slice()).collect();
+        assert_eq!(
+            results,
+            [[Out::Rows(Dtype::F32)], [Out::Rows(Dtype::Bf16)]],
+            "a site landing bf16 must not share the f32 site's kernel, which writes f32 rows \
+             twice the bf16 plane's bytes"
+        );
     }
 }

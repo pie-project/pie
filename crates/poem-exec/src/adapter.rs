@@ -113,14 +113,7 @@ pub enum Site {
 }
 
 impl Site {
-    pub const ALL: [Site; 6] = [
-        Site::Q,
-        Site::K,
-        Site::V,
-        Site::O,
-        Site::GateUp,
-        Site::Down,
-    ];
+    pub const ALL: [Site; 6] = [Site::Q, Site::K, Site::V, Site::O, Site::GateUp, Site::Down];
 
     #[must_use]
     pub const fn spelled(self) -> &'static str {
@@ -595,7 +588,8 @@ mod tests {
         let trunk_only = vec![-1i32; 32];
         let mut launches = 0usize;
         for site_idx in 0..1120 {
-            let seg = ActiveSiteSegments::compact(format!("layers.{site_idx}.q"), &trunk_only, |_| 16);
+            let seg =
+                ActiveSiteSegments::compact(format!("layers.{site_idx}.q"), &trunk_only, |_| 16);
             if seg.should_launch() {
                 launches += 1;
             }

@@ -234,7 +234,8 @@ fn the_coop_swiglu_is_the_matmul_then_the_swiglu() {
                 8,
             )
             .expect("gate and up");
-            engine_metal::kernels_metal::linear::mlp::swiglu(&sink, packed, intermediate, two).expect("swiglu");
+            engine_metal::kernels_metal::linear::mlp::swiglu(&sink, packed, intermediate, two)
+                .expect("swiglu");
             assert!(
                 qmm::staged::coop_swiglu(&sink, &tuning, act, bank, intermediate, one, 8)
                     .expect("fused"),

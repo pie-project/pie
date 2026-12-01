@@ -358,7 +358,9 @@ pub(crate) fn codes_shape(
             Dtype::E5m2 | Dtype::E4m3 => u64::from(t.width()) == k,
             // The stored width is the read value's to tell (a packed dtype's
             // handle may view one code per element, or its raw bytes).
-            d if crate::lower::stablehlo::pack::code_elem(d).is_some() => crate::lower::stablehlo::pack::code_bits(d) == Some(bits),
+            d if crate::lower::stablehlo::pack::code_elem(d).is_some() => {
+                crate::lower::stablehlo::pack::code_bits(d) == Some(bits)
+            }
             d => match elem_of(op, d) {
                 Ok(e) if e.is_int() => {
                     u64::from(t.width()) * u64::from(e.bits()) == k * u64::from(bits)
@@ -727,7 +729,9 @@ pub(crate) fn contract(
             // The grouped-matmul kernel streams the codes and widens them in
             // VMEM, where a block of the weight fits it.
             if let Codes::Int(c) = codes
-                && let Some(y) = crate::lower::stablehlo::linear::moe::tile_projection(f, x, c, s, tuning, out, sums)?
+                && let Some(y) = crate::lower::stablehlo::linear::moe::tile_projection(
+                    f, x, c, s, tuning, out, sums,
+                )?
             {
                 return Ok(y);
             }

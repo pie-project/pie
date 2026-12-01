@@ -184,7 +184,10 @@ pub fn capture(
     // Scores of chunk `ci`: [nr, kvh, ob, g, c] and admission.
     let chunk = |fq: &mut Func,
                  ci: crate::lower::stablehlo::hlo::Val|
-     -> crate::lower::stablehlo::hlo::Built<(crate::lower::stablehlo::hlo::Val, crate::lower::stablehlo::hlo::Val)> {
+     -> crate::lower::stablehlo::hlo::Built<(
+        crate::lower::stablehlo::hlo::Val,
+        crate::lower::stablehlo::hlo::Val,
+    )> {
         let base = with_i(fq, ci, c, Func::mul)?;
         let io = fq.iota(Elem::I32, &[nr, c], 1);
         let bb = fq.splat(base, &[nr, c])?;

@@ -113,7 +113,8 @@ pub(crate) fn measured<T>(create: impl FnOnce() -> T) -> T {
     let free = || {
         let (mut free, mut total) = (0usize, 0usize);
         // SAFETY: two live locals the call writes.
-        let _ = unsafe { crate::kernels_cuda::hip::rt::hipMemGetInfo(&raw mut free, &raw mut total) };
+        let _ =
+            unsafe { crate::kernels_cuda::hip::rt::hipMemGetInfo(&raw mut free, &raw mut total) };
         free as u64
     };
     let before = free();

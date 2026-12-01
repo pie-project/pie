@@ -109,6 +109,16 @@ pub struct Shell {
     /// This rank's part of an expert-parallel group, once the group wires
     /// it after every rank has loaded.
     ep: Option<crate::ep::EpRank>,
+    /// Optional host-bridged `comm` client table (remote / heterogeneous TCP PP or SHM).
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// Optional direct GPU-to-GPU `comm::GpuComm` (`CudaIpc` / `Nccl`, zero host syncs).
+    gpu_comm: Option<std::sync::Arc<comm::GpuComm>>,
+    /// Rank of the Eta owner (`Stage P-1, TP Rank 0`) in the `OverlayFeedback`
+    /// GPU communicator.
+    overlay_root: u32,
+    /// Set by `resolve_step_control` when prologues for the upcoming step have
+    /// already run ahead of `fire`.
+    skip_next_prologues: bool,
     /// The token bucket the next fire composes at, where its group agreed
     /// one: taken by that fire.
     forced_bucket: Option<u32>,
@@ -161,6 +171,9 @@ pub struct Shell {
     /// `exports::regions_staging`: which regions launch eagerly at a
     /// prefill's width.
     staging: Vec<bool>,
+    /// `exports::regions_host_comm`: regions containing host-bridged `comm`
+    /// collectives, admitted as `Admit::Island` inside captured CUDA graph bodies.
+    host_comm_regions: Vec<bool>,
     schedule_readers: Vec<Option<u32>>,
     adapter_fact: Option<u32>,
     /// The classes only adapted requests land in (`exports::adapted_of`): a
@@ -828,6 +841,21 @@ impl Shell {
         self.pools.write_host_kv(slots, bytes)
     }
 
+    /// Direct device-KV page read in canonical `ShardLayout` order for shard-side
+    /// `Shard -> Pool -> Shard` P/D export (zero host-tier dependency).
+    pub fn read_device_kv_bytes(&mut self, pages: &[u32]) -> Result<Vec<u8>> {
+        crate::device::ctx::sync(self.device.stream())?;
+        self.pools.read_device_kv_bytes(self.device.stream(), pages)
+    }
+
+    /// Direct device-KV page write in canonical `ShardLayout` order for shard-side
+    /// `Shard -> Pool -> Shard` P/D import (zero host-tier dependency).
+    pub fn write_device_kv_bytes(&mut self, pages: &[u32], bytes: &[u8]) -> Result<()> {
+        crate::device::ctx::sync(self.device.stream())?;
+        self.pools
+            .write_device_kv_bytes(self.device.stream(), pages, bytes)
+    }
+
     pub fn swap_kv(&mut self, to_host: bool, device: &[u32], host: &[u32]) -> Result<()> {
         self.pools.swap_kv(
             self.device.stream(),
@@ -1214,6 +1242,15 @@ impl Shell {
     #[must_use]
     pub fn score_rows(&self, instance: engine::InstanceId) -> Option<u64> {
         self.programs.score_rows(instance)
+    }
+
+    /// True when this shell is an intermediate (non-Eta) PP stage that
+    /// accumulates partial attention scores without a local guest reader.
+    #[must_use]
+    pub fn capture_is_intermediate(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(crate::scores::CaptureLayout::is_intermediate)
     }
 
     /// The address of a guest item of `bytes` in `refs`, where they lie now.
@@ -1667,6 +1704,125 @@ pub struct Prepared<'a> {
 impl Drop for Prepared<'_> {
     fn drop(&mut self) {
         drop(self.slot.take());
+    }
+}
+
+impl Shell {
+    /// Installs the host-bridged `comm` client table used by TCP PP P2P and
+    /// UDS+SHM multi-process TP collectives, marking host-comm regions as
+    /// [`crate::window::Admit::Island`] so surrounding compute layers capture
+    /// and replay as CUDA graphs.
+    pub fn set_host_comm(&mut self, host_comm: Option<std::sync::Arc<comm::HostBridge>>) {
+        self.host_comm_regions =
+            crate::exports::regions_host_comm(&self.trace, &self.compiled, host_comm.as_deref());
+        self.segments.clear();
+        self.host_comm = host_comm;
+    }
+
+    /// Installs the direct GPU-to-GPU `comm::GpuComm` (`CudaIpc` / `Nccl`) used for
+    /// zero-host-sync collectives, P2P, and `ControlPlan::Overlay` inside CUDA Graphs.
+    pub fn set_gpu_comm(&mut self, gpu_comm: Option<std::sync::Arc<comm::GpuComm>>) {
+        self.gpu_comm = gpu_comm;
+    }
+
+    pub fn ep_mut(&mut self) -> Option<&mut crate::ep::EpRank> {
+        self.ep.as_mut()
+    }
+
+    pub fn set_overlay_root(&mut self, root: u32) {
+        self.overlay_root = root;
+    }
+
+    #[must_use]
+    pub fn gpu_comm(&self) -> Option<&std::sync::Arc<comm::GpuComm>> {
+        self.gpu_comm.as_ref()
+    }
+
+    /// Resolves Eta prologue/envelope token feeds into `control` ahead of a
+    /// multi-shard wave so sibling shards without Eta receive concrete tokens.
+    pub fn resolve_step_control(
+        &mut self,
+        lanes: &[engine::fire::Lane],
+        attachments: &[Attached],
+        mut control: engine::wire::StepControl,
+    ) -> Result<engine::wire::StepControl> {
+        if attachments.is_empty() {
+            return Ok(control);
+        }
+        // Wait for any previous step's deferred epilogue sampler to finish writing
+        // its token into the device ring cell before running prologues and reading.
+        self.device.synchronize()?;
+        self.live.tally(engine::live::Tally::HostSync, 1);
+        self.prologue(attachments)?;
+        self.skip_next_prologues = true;
+        self.device.synchronize()?;
+        self.live.tally(engine::live::Tally::HostSync, 1);
+
+        for attached in attachments {
+            if attached.adapter_only {
+                continue;
+            }
+            let first = attached.lane as usize;
+            let count = (attached.lanes.max(1) as usize).min(lanes.len().saturating_sub(first));
+            let envelope_class = self.programs.geometry_of(attached.instance)
+                == Some(eta_ir::registry::GeometryClass::DecodeEnvelope);
+
+            if let Some((src, native)) = self.programs.token_device_source(attached.instance) {
+                let mut raw = vec![0u8; native as usize];
+                crate::device::alloc::copy_d2h_on(self.device.stream(), src, &mut raw)?;
+                let mut offset = 0usize;
+                for rel in 0..count {
+                    let lane_idx = first + rel;
+                    if lane_idx + 1 >= control.qo_indptr.len() {
+                        break;
+                    }
+                    let start = control.qo_indptr[lane_idx] as usize;
+                    let end = control.qo_indptr[lane_idx + 1] as usize;
+                    let lim = end.min(control.tokens.len());
+                    for tok_slot in &mut control.tokens[start..lim] {
+                        if offset + 4 <= raw.len() {
+                            *tok_slot = u32::from_le_bytes([
+                                raw[offset],
+                                raw[offset + 1],
+                                raw[offset + 2],
+                                raw[offset + 3],
+                            ]);
+                            offset += 4;
+                        }
+                    }
+                    if !envelope_class {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if let Some(mut env) = self.programs.envelope(attached.instance)? {
+                env.host_rows = lanes[first..first + count]
+                    .iter()
+                    .map(|l| l.tokens.len() as u32)
+                    .collect();
+                let carried = env.lanes().min(count);
+                for rel in 0..carried {
+                    let lane_idx = first + rel;
+                    if lane_idx + 1 >= control.qo_indptr.len() {
+                        break;
+                    }
+                    let start = control.qo_indptr[lane_idx] as usize;
+                    let end = control.qo_indptr[lane_idx + 1] as usize;
+                    let want = end.saturating_sub(start);
+                    let lim = end.min(control.tokens.len());
+                    if let Ok(lp) = env.lane(rel, lane_idx)
+                        && let Ok(toks) = lp.tokens_for(want)
+                    {
+                        for (dst, &t) in control.tokens[start..lim].iter_mut().zip(toks) {
+                            *dst = t;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(control)
     }
 }
 

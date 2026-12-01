@@ -7,7 +7,9 @@
 use dtype::Dtype;
 
 use crate::lower::stablehlo::error::{Error, refuse};
-use crate::lower::stablehlo::hlo::{Built, Cmp, Combine, Elem, Fold, Func, GatherDims, ScatterDims, Val};
+use crate::lower::stablehlo::hlo::{
+    Built, Cmp, Combine, Elem, Fold, Func, GatherDims, ScatterDims, Val,
+};
 use crate::lower::stablehlo::tensor::{Operand, Stored};
 
 /// The slot a write that must not land is routed to.
@@ -196,7 +198,13 @@ pub(crate) fn land_rows(f: &mut Func, slab: Val, slot: Val, write: Val, rows: Va
     let at = f.select(write, slot, drop)?;
     let elem = f.elem(slab);
     let rows = f.convert(rows, elem);
-    f.put_rows_hinted(slab, at, rows, crate::lower::stablehlo::hlo::Combine::Set, true)
+    f.put_rows_hinted(
+        slab,
+        at,
+        rows,
+        crate::lower::stablehlo::hlo::Combine::Set,
+        true,
+    )
 }
 
 /// How many rows of its bank one slot of `stride` elements holds: 1 for a

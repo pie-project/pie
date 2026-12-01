@@ -379,9 +379,12 @@ impl Forward {
             positions: &positions,
             lanes: &mut self.lanes,
             group: self.group.as_ref(),
+            mesh: self.mesh.as_ref(),
             placed: &self.placed,
             regions: &self.regions,
             context: self.context,
+            pre_allreduce: &self.pre_allreduce,
+            f64_partials: std::collections::HashMap::new(),
             rows: Some(&rows),
         };
         let (mut ins, mut outs, mut aliases) = (Vec::new(), Vec::new(), Vec::new());
@@ -594,14 +597,20 @@ impl Run<'_> {
     pub(super) fn elemwise_more(&mut self, op: &Elemwise) -> Result<(), String> {
         match *op {
             Elemwise::Binary { x, y, op, z } => {
-                let x_is_w = matches!(
-                    self.trace.values[self.resolve(x)?.0 as usize].def,
-                    Def::Weight(_)
-                );
-                let y_is_w = matches!(
-                    self.trace.values[self.resolve(y)?.0 as usize].def,
-                    Def::Weight(_)
-                );
+                let is_const_row = |id: ValueId| -> Result<bool, String> {
+                    let decl = &self.trace.values[self.resolve(id)?.0 as usize];
+                    Ok(matches!(decl.def, Def::Weight(_))
+                        || matches!(
+                            &decl.ty,
+                            Ty::Tensor { shape, .. }
+                                if matches!(
+                                    shape.as_slice(),
+                                    [Dim::Const(_)] | [Dim::Const(1), Dim::Const(_)]
+                                )
+                        ))
+                };
+                let x_is_w = is_const_row(x)?;
+                let y_is_w = is_const_row(y)?;
                 let (xs, ys) = (self.floats(x)?, self.floats(y)?);
                 let (xr, xw) = if x_is_w {
                     (1, xs.v.len())

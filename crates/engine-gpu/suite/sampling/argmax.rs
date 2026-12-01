@@ -3,7 +3,7 @@
 //! bf16 and f32, rows narrower and wider than a workgroup, each landed at
 //! its column of a deeper plane.
 
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, noise};
@@ -47,7 +47,9 @@ fn argmax_answers_the_reference() {
             let xt = Tensor::new(xb, rows as u32, width as u32, dtype);
             let y = gpu.up_i32(&vec![-5; rows * depth]);
             let yt = Tensor::new(y, rows as u32, depth as u32, Dtype::I32);
-            gpu.run(|c| kernels_slang::sampling::argmax::argmax(c, xt, column as u32, yt));
+            gpu.run(|c| {
+                engine_gpu::kernels_slang::sampling::argmax::argmax(c, xt, column as u32, yt)
+            });
 
             let got: Vec<i32> = gpu
                 .down_f32(y, rows * depth)

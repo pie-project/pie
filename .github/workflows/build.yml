@@ -84,14 +84,14 @@ jobs:
           manylinux: ${{ matrix.target.container && 'true' || 'false' }}
           cache-key: build-${{ matrix.target.label }}
       - shell: bash
-        run: cargo build --profile release-min --target ${{ matrix.target.triple }} -p pie --features ${{ matrix.target.features }}
+        run: cargo build --profile dist --target ${{ matrix.target.triple }} -p pie --features ${{ matrix.target.features }}
       - name: Package and upload
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/release-min"
+          bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist"
           if [[ "$RUNNER_OS" == Windows ]]; then
             asset="pie-${{ matrix.target.label }}.zip"; 7z a "$asset" "$bin/pie.exe"
           else

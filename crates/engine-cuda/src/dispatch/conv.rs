@@ -36,7 +36,9 @@ fn rule(rule: GridRule) -> crate::kernels_cuda::elemwise::posenc::GridRule {
         GridRule::Shuffle { r, trim_t } => {
             crate::kernels_cuda::elemwise::posenc::GridRule::Shuffle { r, trim_t }
         }
-        GridRule::Unshuffle { r } => crate::kernels_cuda::elemwise::posenc::GridRule::Unshuffle { r },
+        GridRule::Unshuffle { r } => {
+            crate::kernels_cuda::elemwise::posenc::GridRule::Unshuffle { r }
+        }
         GridRule::AvgDown { factor } => {
             crate::kernels_cuda::elemwise::posenc::GridRule::AvgDown { factor }
         }

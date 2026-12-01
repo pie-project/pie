@@ -2,7 +2,7 @@
 //! heard, then the snapshot's processes and working sets, and every hint a
 //! change has named, a line each. For tests of what a port reports.
 
-use plex::prelude::*;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct Watch {
@@ -70,7 +70,7 @@ impl Policy for Watch {
                 p.session.clone().unwrap_or_default(),
                 p.tenant(),
                 p.state,
-                shown(plex::hint(&p.id, "priority")),
+                shown(policy::hint(&p.id, "priority")),
             ));
         }
         for ws in snapshot::get_working_sets() {
@@ -92,4 +92,4 @@ impl Policy for Watch {
     }
 }
 
-plex::export!(Watch);
+policy::export!(Watch);

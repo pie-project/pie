@@ -33,7 +33,9 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::attn::plan::{DecodePlan, PrefillPlan};
-use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, count, dtype_dispatch, kernel, nonzero, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, Ctx, Fire, Launch, count, dtype_dispatch, kernel, nonzero, refuse, stated,
+};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
 const BLOCK: u32 = 256;
@@ -594,6 +596,74 @@ pub fn decode_rel(
         None,
         Some(rel),
         None,
+    )
+}
+
+/// `kernels_cuda::attn::decode_rel_lse`: [`decode_rel`] landing its lse
+/// too (the sinks read it). The HIP decode takes a relative bias without an
+/// lse, so `fa2_decode` refuses the pair by name.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_rel_lse(
+    ctx: &Ctx,
+    q: RaggedTensor,
+    plan: &DecodePlan,
+    pool: &KvPool,
+    rel: RelBias,
+    window: Option<u32>,
+    head_dim: u32,
+    sm_scale: f32,
+    o: &mut Tensor,
+    lse: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "attn.decode";
+    plan.accepts(OP, head_dim, window)?;
+    fa2_decode(
+        ctx,
+        OP,
+        q,
+        plan,
+        pool,
+        window,
+        head_dim,
+        sm_scale,
+        o,
+        Some(lse),
+        Some(rel),
+        None,
+    )
+}
+
+/// `kernels_cuda::attn::prefill_rel_lse`: [`prefill_rel`] landing its lse
+/// too. Refused by name in `fa2_prefill`, as [`decode_rel_lse`] is.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_rel_lse(
+    ctx: &Ctx,
+    q: RaggedTensor,
+    plan: &PrefillPlan,
+    pool: &KvPool,
+    rel: RelBias,
+    window: Option<u32>,
+    head_dim: u32,
+    kv_heads: u32,
+    sm_scale: f32,
+    o: &mut Tensor,
+    lse: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "attn.prefill";
+    plan.accepts(OP, head_dim, Some(kv_heads), window)?;
+    fa2_prefill(
+        ctx,
+        OP,
+        q,
+        plan,
+        pool,
+        window,
+        head_dim,
+        sm_scale,
+        o,
+        Some(lse),
+        None,
+        Some(rel),
     )
 }
 

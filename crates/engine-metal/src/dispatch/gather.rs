@@ -110,6 +110,16 @@ impl Run<'_> {
                     *vocab,
                     self.tensor(*y)?,
                 ),
+                // A tensor-parallel rank's band of a vocab-split table.
+                None if self.row_table(*table).is_none() && self.tensor(*table)?.rows < *vocab => {
+                    gather::embed_vocab_shard(
+                        self.ctx(),
+                        self.tensor(*ids)?,
+                        self.tensor(*table)?,
+                        self.tp_rank(),
+                        self.tensor(*y)?,
+                    )
+                }
                 None => gather::embed_tabled(
                     self.ctx(),
                     self.tensor(*ids)?,

@@ -26,12 +26,12 @@ pub mod streamed;
 pub mod tier;
 
 use crate::handle::{KvPool, RecurrentPool, Tensor};
+use crate::lower::stablehlo::hlo::Elem;
 use engine::chunk::{
     ChunkFacts, ChunkTable, Evacuation, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId,
     SlotKind, SlotRole, SlotShape,
 };
 use engine::transfer::KvRun;
-use crate::lower::stablehlo::hlo::Elem;
 use poem_ir::{CacheRow, Dtype, Trace};
 
 use crate::device::Device;
@@ -460,7 +460,10 @@ fn layout_rows<'a>(
 /// is the identity there). A kv row past one pool row that is not whole
 /// pool rows has no place in it: the load refuses it (no XLA kv kernel
 /// takes such rows: the catalog's are e4m3 latent rows of 576 bytes).
-fn kv_order(plane: &layout::Plane, pool_rows: u64) -> Result<Option<crate::lower::stablehlo::hlo::PoolOrder>> {
+fn kv_order(
+    plane: &layout::Plane,
+    pool_rows: u64,
+) -> Result<Option<crate::lower::stablehlo::hlo::PoolOrder>> {
     if !matches!(plane.what, What::Keys { .. } | What::Values { .. }) {
         return Ok(None);
     }
@@ -2040,7 +2043,8 @@ impl Pools {
                 let s = cx.slice_axis(all, 0, 0, n)?;
                 let d = cx.slice_axis(all, 0, n, 2 * n)?;
                 let rows = cx.take_rows(whole, s)?;
-                let next = cx.put_rows(whole, d, rows, crate::lower::stablehlo::hlo::Combine::Set)?;
+                let next =
+                    cx.put_rows(whole, d, rows, crate::lower::stablehlo::hlo::Combine::Set)?;
                 cx.write(view, next)
             })?;
             crate::exec::maintain(device, tracer, self, &inputs)?;

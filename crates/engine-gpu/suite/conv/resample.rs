@@ -4,7 +4,7 @@
 //! the averaged downsample (time padded), over two clips, with rows past
 //! every clip landing zero.
 
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -192,7 +192,7 @@ fn the_resamplers_answer_the_reference() {
             },
             &[want],
             &|g, o| {
-                use kernels_slang::conv::resample as sr;
+                use engine_gpu::kernels_slang::conv::resample as sr;
                 let (x, grid, o_grid, y) = (x, grid, o_grid, y(o[0].0));
                 g.run(|c| match op {
                     Op::Upsample { keep_first } => {

@@ -71,8 +71,8 @@ pub(crate) fn compile_text(job: &Job<'_>) -> Result<Built, Fault> {
         log: format!("the unit name `{unit}` has a NUL"),
     })?;
 
-    let (header_texts, header_names) =
-        crate::kernels_cuda::source::as_nvrtc_arrays(headers).map_err(|log| Fault::Compile { unit, log })?;
+    let (header_texts, header_names) = crate::kernels_cuda::source::as_nvrtc_arrays(headers)
+        .map_err(|log| Fault::Compile { unit, log })?;
     let text_ptrs: Vec<*const c_char> = header_texts.iter().map(|t| t.as_ptr()).collect();
     let name_ptrs: Vec<*const c_char> = header_names.iter().map(|n| n.as_ptr()).collect();
     let count = i32::try_from(text_ptrs.len()).map_err(|_| Fault::Compile {
@@ -372,7 +372,8 @@ mod tests {
         let decode = DecodeGeometry::derive(OP, 128, 4, KvWidth::BF16).expect("a decode shape");
         let prefill = PrefillGeometry::derive(OP, 128, [128, 128], 64, KvWidth::BF16, &b200)
             .expect("a prefill shape");
-        let merge = crate::kernels_cuda::attn::merge::merge_varlen_inst(128).expect("a merge shape");
+        let merge =
+            crate::kernels_cuda::attn::merge::merge_varlen_inst(128).expect("a merge shape");
         let fa2 = vec![
             decode_symbol(OP, &decode, DecodeArm::Full, KvWidth::BF16).expect("a decode"),
             prefill_symbol(OP, &prefill, PrefillArm::CausalFull, KvWidth::BF16).expect("a prefill"),

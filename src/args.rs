@@ -1,8 +1,10 @@
-//! The flags every pie binary takes, and the config file they name.
+//! The flags every pie binary takes, and the optional explicit config file they name.
+//!
+//! `Origin::Default` is retired (Phase 3e): Pie never auto-loads
+//! `$PIE_HOME/config.toml`. Configuration comes strictly from explicit CLI
+//! flags, `--config <path>`, or `$PIE_CONFIG`.
 
 use std::path::PathBuf;
-
-use crate::paths;
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct GlobalArgs {
@@ -14,46 +16,34 @@ pub struct GlobalArgs {
     pub metrics_listen: Option<String>,
 }
 
-/// Where the config path came from.
+/// Where an explicit config path came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Flag,
     Env,
-    Default,
 }
 
 impl Origin {
-    pub fn is_explicit(self) -> bool {
-        matches!(self, Self::Flag | Self::Env)
-    }
-
     pub fn describe(self) -> &'static str {
         match self {
             Self::Flag => "--config flag",
             Self::Env => "$PIE_CONFIG",
-            Self::Default => "$PIE_HOME default",
         }
     }
 }
 
-/// The config `pie` reads: `--config`, else `$PIE_CONFIG`, else
-/// `$PIE_HOME/config.toml`.
-pub fn config_path(global: &GlobalArgs) -> (PathBuf, Origin) {
-    config_path_or(global, "config.toml")
-}
-
-/// [`config_path`], with `default` under `$PIE_HOME` when neither the flag
-/// nor the environment names one.
-pub fn config_path_or(global: &GlobalArgs, default: &str) -> (PathBuf, Origin) {
+/// Returns the explicitly configured TOML file (`--config`, else `$PIE_CONFIG`),
+/// or `None` when neither was set.
+pub fn config_path(global: &GlobalArgs) -> Option<(PathBuf, Origin)> {
     if let Some(flag) = global.config.as_deref() {
-        return (PathBuf::from(flag), Origin::Flag);
+        return Some((PathBuf::from(flag), Origin::Flag));
     }
     if let Ok(env) = std::env::var("PIE_CONFIG")
         && !env.trim().is_empty()
     {
-        return (PathBuf::from(env), Origin::Env);
+        return Some((PathBuf::from(env), Origin::Env));
     }
-    (paths::pie_home_file(default), Origin::Default)
+    None
 }
 
 #[cfg(test)]
@@ -89,5 +79,9 @@ mod tests {
         assert_eq!(cli.global.config.as_deref(), Some("/tmp/x.toml"));
         assert_eq!(cli.global.log_level, "debug");
         assert_eq!(cli.global.metrics_listen.as_deref(), Some("0.0.0.0:9"));
+        assert_eq!(
+            config_path(&cli.global),
+            Some((PathBuf::from("/tmp/x.toml"), Origin::Flag))
+        );
     }
 }

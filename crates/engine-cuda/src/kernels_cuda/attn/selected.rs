@@ -6,7 +6,9 @@ use dtype::Dtype;
 
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::attn::mla::decode::naive::{NAIVE_BLOCK, NAIVE_MAX_PER, head_group};
-use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
+};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
 const SELECTED_SM80: &str = "attn/selected_sm80.cu";

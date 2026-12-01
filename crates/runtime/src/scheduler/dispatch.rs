@@ -229,6 +229,14 @@ pub(crate) fn copy_tier_tracked(
     scheduler_handle(engine_idx)?.copy_tracked(plan)
 }
 
+pub(crate) fn clone_pages_tracked(
+    engine_idx: EngineId,
+    kind: ::engine::wire::PageKind,
+    pairs: Vec<(u32, u32)>,
+) -> Result<super::ControlCompletion> {
+    scheduler_handle(engine_idx)?.copy_tracked(PreLaunchCopy::ClonePages { kind, pairs })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -465,6 +473,7 @@ mod tests {
             host_ops,
             kind: "",
             codegen_backend: None,
+            pp_stages: 1,
         }
     }
 
@@ -493,7 +502,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let engine = crate::engine::backend::register_engine_backend(
             spec(::engine::HostOps::NONE),
-            Box::new(NoBeamList {
+            crate::engine::backend::wrap_test_engine(NoBeamList {
                 calls: Arc::clone(&calls),
             }),
             Vec::new(),
@@ -529,7 +538,7 @@ mod tests {
             .expect("a program without parents needs no host op");
         let serving = crate::engine::backend::register_engine_backend(
             spec(::engine::HostOps { beam_list: true }),
-            Box::new(NoBeamList {
+            crate::engine::backend::wrap_test_engine(NoBeamList {
                 calls: Arc::clone(&calls),
             }),
             Vec::new(),

@@ -91,10 +91,18 @@ fn a_lane_vector_is_embedded_per_lane_and_broadcast_per_row() {
         .find_map(|w| match w {
             [
                 poem_ir::Node {
-                    op: Operation::Gather(poem_ir::Gather::Rows { x: m, rows: lanes, y: mr }),
+                    op:
+                        Operation::Gather(poem_ir::Gather::Rows {
+                            x: m,
+                            rows: lanes,
+                            y: mr,
+                        }),
                     ..
                 },
-                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                    ..
+                },
                 poem_ir::Node {
                     op: Operation::Gather(poem_ir::Gather::SplitCols { x: sp, .. }),
                     ..
@@ -102,13 +110,22 @@ fn a_lane_vector_is_embedded_per_lane_and_broadcast_per_row() {
                 _,
                 _,
                 poem_ir::Node {
-                    op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like,
+                            value,
+                            width: 1,
+                            ..
+                        }),
                     ..
                 },
                 _,
                 _,
                 _,
-                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { y, .. }), .. },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { y, .. }),
+                    ..
+                },
             ] if sp == mr && like == xf && *value == 1.0 => {
                 Some((*x, *m, Some(*lanes), ModulateForm::ScaleShift, *y))
             }
@@ -165,7 +182,10 @@ fn a_per_token_vector_names_no_lane_map() {
         .windows(9)
         .find_map(|w| match w {
             [
-                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                    ..
+                },
                 poem_ir::Node {
                     op: Operation::Gather(poem_ir::Gather::SplitCols { x: m, .. }),
                     ..
@@ -173,13 +193,22 @@ fn a_per_token_vector_names_no_lane_map() {
                 _,
                 _,
                 poem_ir::Node {
-                    op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like,
+                            value,
+                            width: 1,
+                            ..
+                        }),
                     ..
                 },
                 _,
                 _,
                 _,
-                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { .. }), .. },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { .. }),
+                    ..
+                },
             ] if like == xf && *value == 1.0 => Some((*x, *m, None::<poem_ir::ValueId>)),
             _ => None,
         })

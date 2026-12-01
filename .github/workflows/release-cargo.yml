@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 env:
-  PACKAGES: -p pie-dtype -p pie-eta-ir -p pie-eta-dsl -p inferlet-macros -p inferlet -p pie-client-api -p pie-client
+  PACKAGES: -p pie-dtype -p pie-eta-ir -p pie-eta-dsl -p inferlet-macros -p inferlet -p pie-client
 
 jobs:
   publish:

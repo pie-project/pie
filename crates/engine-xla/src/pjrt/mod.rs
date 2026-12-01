@@ -531,10 +531,27 @@ impl Client {
 
     /// Compiles a StableHLO (MLIR text or bytecode) module for one device.
     pub fn compile(&self, mlir: &str) -> Result<Executable> {
+        self.compile_replicated(mlir, 1, 1, false)
+    }
+
+    /// Compiles a StableHLO module for `num_replicas` x `num_partitions`
+    /// (SPMD / multi-replica TPU ICI execution).
+    pub fn compile_replicated(
+        &self,
+        mlir: &str,
+        num_replicas: u32,
+        num_partitions: u32,
+        use_spmd: bool,
+    ) -> Result<Executable> {
         let tpu = self
             .platform_name()
             .is_ok_and(|p| p.eq_ignore_ascii_case("tpu"));
-        let options = options::single_device(tpu);
+        let options = options::multi_device(
+            tpu,
+            i64::from(num_replicas.max(1)),
+            i64::from(num_partitions.max(1)),
+            use_spmd,
+        );
         let format = "mlir";
         let program = args!(PJRT_Program {
             code: mlir.as_ptr().cast_mut().cast(),

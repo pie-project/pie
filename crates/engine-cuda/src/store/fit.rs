@@ -343,6 +343,11 @@ pub fn load_ceiling(allowance: engine::Allowance, latch: bool) -> Result<u64> {
     // here, not the context made before it.
     let own = crate::device::own::before_loads(latch)?.unwrap_or(0);
     let held = (total - free).saturating_sub(own);
+    // The load's ceiling: what the other holders hold is frozen with it, so
+    // the room read against it later is this process's own past it.
+    if latch {
+        crate::device::own::freeze_others()?;
+    }
     Ok(elastic::ceiling_of(total, held, allowance))
 }
 
@@ -714,7 +719,7 @@ impl Pools {
         let unbacked = if settled {
             0
         } else {
-            self.chunks.activation_unheld_bytes()
+            self.chunks.activation_unbacked_bytes()
         };
         let layout = self.chunks.layout();
         let chunk = layout.chunk_bytes;

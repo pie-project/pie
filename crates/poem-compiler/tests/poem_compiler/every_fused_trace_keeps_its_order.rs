@@ -105,8 +105,7 @@ fn catalog_models_fold_their_patterns_on_every_layer() {
             .trace(Platform::Cuda);
         let layers = count(&trace, unfused);
         let catalog = poem_compiler::kernels::catalog_for_symbols(kernels);
-        let fused =
-            poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
+        let fused = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
         assert!(layers > 0, "{deployment}: {unfused}");
         let covered = fused
             .covers

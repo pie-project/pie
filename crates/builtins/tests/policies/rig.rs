@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::hash::Hash;
 
-use plex_host::host::{ColumnDelta, Config, Host};
-use plex_host::runtime::wit::Tier;
-use plex_host::tables::{PLACEMENT_WORKERS, Refusal, Subject, Value};
+use ::policy::host::{ColumnDelta, Config, Host};
+use ::policy::runtime::wit::Tier;
+use ::policy::tables::{PLACEMENT_WORKERS, Refusal, Subject, Value};
 
 const MS: u64 = 1_000_000;
 

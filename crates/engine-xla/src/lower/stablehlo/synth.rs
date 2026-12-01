@@ -136,7 +136,14 @@ pub fn emit_region(
                 poem_loop::Elem::U32 => f.const_i(Elem::U32, 0, &[rows, 1]),
             },
             Op::Column => f.iota(Elem::U32, &[rows, width], 1),
-            Op::Broadcast(a) => promote(f, vals[a as usize], types[a as usize].0, Shape::Row, rows, width)?,
+            Op::Broadcast(a) => promote(
+                f,
+                vals[a as usize],
+                types[a as usize].0,
+                Shape::Row,
+                rows,
+                width,
+            )?,
             Op::Unary(u, a) => {
                 let x = vals[a as usize];
                 match u {
@@ -160,8 +167,22 @@ pub fn emit_region(
                 }
             }
             Op::Binary(b, a, c) => {
-                let lhs = promote(f, vals[a as usize], types[a as usize].0, out_shape, rows, width)?;
-                let rhs = promote(f, vals[c as usize], types[c as usize].0, out_shape, rows, width)?;
+                let lhs = promote(
+                    f,
+                    vals[a as usize],
+                    types[a as usize].0,
+                    out_shape,
+                    rows,
+                    width,
+                )?;
+                let rhs = promote(
+                    f,
+                    vals[c as usize],
+                    types[c as usize].0,
+                    out_shape,
+                    rows,
+                    width,
+                )?;
                 match b {
                     Binary::Add => f.add(lhs, rhs)?,
                     Binary::Sub => f.sub(lhs, rhs)?,
@@ -182,15 +203,57 @@ pub fn emit_region(
                 }
             }
             Op::Select(cond, a, b) => {
-                let p = promote(f, vals[cond as usize], types[cond as usize].0, out_shape, rows, width)?;
-                let lhs = promote(f, vals[a as usize], types[a as usize].0, out_shape, rows, width)?;
-                let rhs = promote(f, vals[b as usize], types[b as usize].0, out_shape, rows, width)?;
+                let p = promote(
+                    f,
+                    vals[cond as usize],
+                    types[cond as usize].0,
+                    out_shape,
+                    rows,
+                    width,
+                )?;
+                let lhs = promote(
+                    f,
+                    vals[a as usize],
+                    types[a as usize].0,
+                    out_shape,
+                    rows,
+                    width,
+                )?;
+                let rhs = promote(
+                    f,
+                    vals[b as usize],
+                    types[b as usize].0,
+                    out_shape,
+                    rows,
+                    width,
+                )?;
                 f.select(p, lhs, rhs)?
             }
             Op::Fma(a, b, c) => {
-                let va = promote(f, vals[a as usize], types[a as usize].0, out_shape, rows, width)?;
-                let vb = promote(f, vals[b as usize], types[b as usize].0, out_shape, rows, width)?;
-                let vc = promote(f, vals[c as usize], types[c as usize].0, out_shape, rows, width)?;
+                let va = promote(
+                    f,
+                    vals[a as usize],
+                    types[a as usize].0,
+                    out_shape,
+                    rows,
+                    width,
+                )?;
+                let vb = promote(
+                    f,
+                    vals[b as usize],
+                    types[b as usize].0,
+                    out_shape,
+                    rows,
+                    width,
+                )?;
+                let vc = promote(
+                    f,
+                    vals[c as usize],
+                    types[c as usize].0,
+                    out_shape,
+                    rows,
+                    width,
+                )?;
                 let prod = f.mul(va, vb)?;
                 f.add(prod, vc)?
             }
@@ -215,7 +278,11 @@ pub fn emit_region(
                 let shaped = f.reshape(x, &[rows, heads, i64::from(head_size)])?;
                 f.reduce(shaped, &[2], fold_of(r))?
             }
-            Op::Peer(src, at_col) | Op::CodebookLut { table: src, index: at_col } => {
+            Op::Peer(src, at_col)
+            | Op::CodebookLut {
+                table: src,
+                index: at_col,
+            } => {
                 let table = vals[src as usize];
                 let col_idx = f.convert(vals[at_col as usize], Elem::I32);
                 let row_idx = f.iota(Elem::I32, &[rows, width], 0);
@@ -436,8 +503,14 @@ mod tests {
         };
         let mut f3 = Func::new("softcap");
         let x3 = f3.param(Ty::new(Elem::Bf16, &[4, 262_144]), None);
-        let outs3 = emit_region(&mut f3, &softcap, &[(x3, ParamForm::Rows)], 4, &[Dtype::Bf16])
-            .expect("emits 262k softcap");
+        let outs3 = emit_region(
+            &mut f3,
+            &softcap,
+            &[(x3, ParamForm::Rows)],
+            4,
+            &[Dtype::Bf16],
+        )
+        .expect("emits 262k softcap");
         let hlo3 = f3.module("softcap", &outs3);
         assert!(hlo3.contains("\"stablehlo.tanh\""));
         assert!(hlo3.contains("tensor<4x262144xbf16>"));

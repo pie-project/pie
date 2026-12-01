@@ -33,8 +33,9 @@ def snake(x, alpha, beta):
 
 def res_blend(prefix, blocks, norm, eps, proj):
     """Attention-style softmax residual blend across `blocks` + `prefix`."""
-    wf = prefix.weight(norm).cast(dtype.f32)
-    pf = prefix.weight(proj).cast(dtype.f32)
+    wf, pf = prefix.weight(norm), prefix.weight(proj)
+    wf = wf if wf.dtype() == dtype.f32 else wf.cast(dtype.f32)
+    pf = pf if pf.dtype() == dtype.f32 else pf.cast(dtype.f32)
     candidates = [b.cast(dtype.f32) for b in blocks] + [prefix.cast(dtype.f32)]
     inv_w = candidates[0].fill(1.0 / prefix.width())
     eps_v = candidates[0].fill(eps)
@@ -54,6 +55,13 @@ def res_blend(prefix, blocks, norm, eps, proj):
         term = (e / s) * xf
         blend = term if blend == None else blend + term
     return blend.cast(prefix.dtype())
+
+def message_mix(h, m, forget, gain):
+    """Inkling 2's loop message gate `(1 - tanh(forget)) · h + tanh(gain) ·
+    m`, in F32 and rounded to `h`'s dtype."""
+    hf, mf = h.cast(dtype.f32), m.cast(dtype.f32)
+    keep = forget.cast(dtype.f32).tanh() * -1.0 + 1.0
+    return (keep * hf + gain.cast(dtype.f32).tanh() * mf).cast(h.dtype())
 
 def gate_sigmoid_mul(x, gate):
     """Elementwise sigmoid gate `x * sigmoid(gate)` in F32."""

@@ -6,6 +6,9 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "pie-pool", version)]
 struct Cli {
@@ -60,33 +63,24 @@ fn param(given: &str) -> Result<(String, String), String> {
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
-    let ctx = pie::daemon::init(
-        pie::daemon::BootSpec::worker().version(env!("CARGO_PKG_VERSION")),
-        cli.global,
-    )?;
     let store = match (cli.dir, cli.objects) {
-        (Some(dir), _) => worker::PoolStore::Dir(dir),
-        (None, Some(plugin)) => worker::PoolStore::Objects {
+        (Some(dir), _) => server::PoolStore::Dir(dir),
+        (None, Some(plugin)) => server::PoolStore::Objects {
             plugin,
             params: cli.object_params,
             prefix: cli
                 .objects_prefix
                 .unwrap_or_else(|| format!("pie-pool/{}", cli.id)),
         },
-        (None, None) => worker::PoolStore::Memory,
+        (None, None) => server::PoolStore::Memory,
     };
-    let task = tokio::spawn(async move {
-        if let Err(error) = worker::run_pool(
-            &cli.listen,
-            &cli.gateway,
-            cli.capacity_gib << 30,
-            store,
-            ids::WorkerId(cli.id),
-        )
-        .await
-        {
-            tracing::error!(%error, "pool stopped");
-        }
-    });
-    Ok(ctx.run_until_signal(async move { task.abort() }).await)
+    pie::ops::node::serve_pool(
+        cli.global,
+        cli.listen,
+        cli.gateway,
+        cli.capacity_gib,
+        store,
+        cli.id,
+    )
+    .await
 }

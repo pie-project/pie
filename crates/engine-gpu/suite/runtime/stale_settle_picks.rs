@@ -34,7 +34,7 @@ fn a_settle_stale_by_code_alone_serves_its_picks_range_by_range() {
 
     // The one-row range given another vector kernel (one the load builds:
     // a candidate of the range), and the settle's code moved by one.
-    let swapped = kernels_slang::linear::gemm::Tactic {
+    let swapped = engine_gpu::kernels_slang::linear::gemm::Tactic {
         vector: if before.vector == 8 { 4 } else { 8 },
         wide: false,
         ..before

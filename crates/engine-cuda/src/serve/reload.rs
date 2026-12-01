@@ -138,7 +138,12 @@ impl Shell {
         //    so any validation error leaves `self` completely untouched.
         let paging = self.pools.paging();
         let context = paging.pages_per_slot.saturating_mul(paging.page_size);
-        let exports = Exports::of(&proposed_trace, &proposed_compiled, context, paging.page_size)?;
+        let exports = Exports::of(
+            &proposed_trace,
+            &proposed_compiled,
+            context,
+            paging.page_size,
+        )?;
         let feeds = Feeds::of(&proposed_trace, &proposed_compiled);
         if let Some(value) = feeds.unlanded.first() {
             return Err(Fault::Unbound {
@@ -160,11 +165,14 @@ impl Shell {
         // 5. Stage the new schedule transactionally: park existing armed CUDA
         //    Graph bodies and swap every field while retaining the previous
         //    state so any re-arm failure rolls back cleanly to 100% pre-reload.
-        let next_packs = crate::plugins::LoadedPacks::load(
+        let (launch_ns, cached_gbps) = self.packs.device_rates();
+        let next_packs = crate::plugins::LoadedPacks::load_with_rates(
             &self.device,
             &proposed_trace,
             poem_compiler::kernels::builtin_patterns(),
             &proposed_specs,
+            launch_ns,
+            cached_gbps,
         )?;
         let old_specs = std::mem::replace(&mut self.specs, proposed_specs);
         let old_packs = std::mem::replace(&mut self.packs, next_packs);

@@ -1,5 +1,5 @@
-use crate::run::Run;
 use crate::kernels_metal::ssm;
+use crate::run::Run;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm};
 
@@ -19,14 +19,12 @@ impl Run<'_> {
 
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_metal::Error> {
         match op {
-            Ssm::CausalConv1d {
-                epilogue: poem_ir::ConvOut::Residual,
-                ..
-            } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             // The committed walk's conv takes no bias.
             Ssm::CausalConv1d {
                 bias: Some(_), x, ..
-            } if self.rs_buffers(*x) => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            } if self.rs_buffers(*x) => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
             Ssm::Mamba2 { .. } if self.rs_seat().is_some() => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
@@ -84,8 +82,10 @@ impl Run<'_> {
                 x,
                 weight,
                 state,
+                coeff: None,
                 conv_width,
                 dilation,
+                epilogue: poem_ir::ConvOut::Silu,
                 y,
                 ..
             } if self.rs_buffers(*x) => {
@@ -292,11 +292,12 @@ impl Run<'_> {
                 x,
                 weight,
                 state,
+                coeff: None,
                 conv_width,
                 dilation,
+                epilogue: poem_ir::ConvOut::Silu,
                 y,
                 bias,
-                ..
             } => {
                 let snaps = self.rs_snapshots(*state)?;
                 if self.is_step_window() && snaps.is_none() {
@@ -323,6 +324,45 @@ impl Run<'_> {
                         snaps,
                     )
                 }
+            }
+            Ssm::CausalConv1d {
+                x,
+                weight,
+                bias: None,
+                state,
+                coeff,
+                conv_width,
+                dilation: 1,
+                epilogue: poem_ir::ConvOut::Residual,
+                y,
+            } => {
+                let snaps = self.rs_snapshots(*state)?;
+                let coeff = coeff.map(|k| self.tensor(k)).transpose()?;
+                if self.is_step_window() && snaps.is_none() {
+                    ssm::short_conv(
+                        self.ctx(),
+                        self.tensor(*x)?,
+                        self.tensor(*weight)?,
+                        coeff,
+                        &self.recurrent(*state)?,
+                        *conv_width,
+                        self.tensor(*y)?,
+                    )
+                } else {
+                    ssm::short_conv_chunked(
+                        self.ctx(),
+                        self.ragged(*x)?,
+                        self.tensor(*weight)?,
+                        coeff,
+                        &self.recurrent(*state)?,
+                        *conv_width,
+                        self.tensor(*y)?,
+                        snaps,
+                    )
+                }
+            }
+            Ssm::CausalConv1d { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
             Ssm::DynConv {
                 x,
@@ -502,9 +542,11 @@ fn plane_row_bytes(
     plane: usize,
     op: &'static str,
 ) -> Result<u32, crate::kernels_metal::Error> {
-    u32::try_from(seat.layout.planes[plane].row_bytes).map_err(|_| crate::kernels_metal::Error::Backend {
-        op,
-        detail: "a buffered plane's row is past a u32 of bytes".to_string(),
+    u32::try_from(seat.layout.planes[plane].row_bytes).map_err(|_| {
+        crate::kernels_metal::Error::Backend {
+            op,
+            detail: "a buffered plane's row is past a u32 of bytes".to_string(),
+        }
     })
 }
 

@@ -131,11 +131,11 @@ fn a_vision_tower_cuts_as_a_trunk_does() {
     };
     assert!(matches!(
         shard("tower.blocks.0.gate_up"),
-        poem_ir::Shard::Cut { axis: 0, .. }
+        poem_ir::Split::Cut { axis: 0, .. }
     ));
     assert!(matches!(
         shard("tower.blocks.0.down"),
-        poem_ir::Shard::Cut { axis: 1, .. }
+        poem_ir::Split::Cut { axis: 1, .. }
     ));
     let gathers = trace
         .nodes
@@ -205,7 +205,7 @@ fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
     assert_eq!(split.len(), whole.len());
     for ((heads, widths, head_dim), (all, all_widths, all_dim)) in split.iter().zip(&whole) {
         let kv_parts =
-            poem_ir::Shard::parts(Some(u64::from(all[1])), WORLD).expect("kv heads split");
+            poem_ir::Split::parts(Some(u64::from(all[1])), WORLD).expect("kv heads split");
         assert_eq!(
             u64::from(heads[0]),
             u64::from(all[0]) / WORLD,
@@ -327,11 +327,11 @@ fn inkling_splits_through_its_convolutions_and_biased_attention() {
             .shard
             .clone()
     };
-    assert_eq!(unembed(&split), poem_ir::Shard::Replicated);
+    assert_eq!(unembed(&split), poem_ir::Split::Replicated);
     let two = crate::catalog::deployment(&format!("{ROW}-tp2"))
         .expect("the row splits two ways")
         .trace(Platform::Cuda);
-    assert!(matches!(unembed(&two), poem_ir::Shard::Cut { .. }));
+    assert!(matches!(unembed(&two), poem_ir::Split::Cut { .. }));
 }
 
 /// The diffusion transformers norm q and k across all their heads right
@@ -379,7 +379,7 @@ fn a_diffusion_transformers_q_and_k_norm_their_shares() {
         assert!(!norms.is_empty(), "{row} norms its q");
         for p in norms {
             assert!(
-                matches!(p.shard, poem_ir::Shard::Cut { axis: 0, .. }),
+                matches!(p.shard, poem_ir::Split::Cut { axis: 0, .. }),
                 "{row}: `{}` is cut with q's heads",
                 p.name
             );
@@ -416,11 +416,11 @@ fn a_host_table_is_cut_by_its_rows_and_the_indexer_runs_whole() {
             .shard
     };
     assert!(
-        matches!(shard("ple.table"), poem_ir::Shard::Cut { axis: 0, .. }),
+        matches!(shard("ple.table"), poem_ir::Split::Cut { axis: 0, .. }),
         "the host's table is cut by its rows"
     );
     for p in split.params.iter().filter(|p| p.name.contains(".indexer.")) {
-        assert_eq!(p.shard, poem_ir::Shard::Replicated, "`{}` is whole", p.name);
+        assert_eq!(p.shard, poem_ir::Split::Replicated, "`{}` is whole", p.name);
     }
 }
 
@@ -458,7 +458,7 @@ fn deepseek_v4_splits_its_weighted_experts_dspark_and_kv_norm() {
         let cut = |name: &str| {
             (split.params.iter())
                 .filter(|p| p.name == name)
-                .all(|p| matches!(p.shard, poem_ir::Shard::Cut { .. }))
+                .all(|p| matches!(p.shard, poem_ir::Split::Cut { .. }))
         };
         assert!(
             cut("layers.1.attn.q_up"),

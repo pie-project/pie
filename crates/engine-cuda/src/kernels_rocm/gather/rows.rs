@@ -656,13 +656,7 @@ pub fn unpack_rows(ctx: &Ctx, x: Tensor, perm: Tensor, o: &mut Tensor) -> Result
 }
 
 /// Copies columns `offset..offset+width` of every row from `x` into `y`.
-pub fn slice(
-    ctx: &Ctx,
-    x: Tensor,
-    offset: u32,
-    width: u32,
-    y: &mut Tensor,
-) -> Result<(), Error> {
+pub fn slice(ctx: &Ctx, x: Tensor, offset: u32, width: u32, y: &mut Tensor) -> Result<(), Error> {
     const OP: &str = "gather.slice";
     let t = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "::pie::bf16",

@@ -217,8 +217,9 @@ pub fn takes(ctx: &Ctx, plan: &DecodePlan, pool: &KvPool, rel: bool) -> bool {
         && Gate::of(ctx.tuning())
             .stamp(head_dim, crate::kernels_cuda::attn::kv::native_e4m3(pool))
             .is_some_and(|stamp| {
-                ctx.smem_per_block_optin()
-                    .is_some_and(|cap| cap >= stamp.smem_over(crate::kernels_cuda::attn::kv::native_e4m3(pool)))
+                ctx.smem_per_block_optin().is_some_and(|cap| {
+                    cap >= stamp.smem_over(crate::kernels_cuda::attn::kv::native_e4m3(pool))
+                })
             })
 }
 

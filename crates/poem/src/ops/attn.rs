@@ -1,6 +1,6 @@
+pub use super::compat::attn::{attend, logit_softcap, merge_lse, sink};
 use super::conv::{expect_grid, expect_voxels};
 use super::*;
-pub use super::compat::attn::{attend, logit_softcap, merge_lse, sink};
 use crate::forward::Input;
 use poem_ir::{Blocks, Relative, VoxelSegment};
 
@@ -159,6 +159,27 @@ pub fn replay_floor(positions: &Value, state: ValueId, mark: bool) -> Value {
     floor
 }
 
+/// [`sink`] with each row's own sink logits, one a head (`[rows, heads]`)
+/// in place of a weight's one a head every row shares.
+pub fn sink_rows(o: &Value, lse: &Value, sink: &Value, head_dim: u32) -> Value {
+    let heads = o.width() / u64::from(head_dim);
+    assert!(
+        sink.width() == heads && sink.rows() == o.rows(),
+        "a row's sinks are one a head ({heads}) for each of its rows"
+    );
+    let big = super::elemwise::fill(lse, 3.0e38);
+    let abs_lse = super::elemwise::abs(lse);
+    let finite = super::elemwise::lt(&abs_lse, &big);
+    let ln2 = super::elemwise::fill(lse, std::f32::consts::LN_2);
+    let lse_nat = super::elemwise::mul(lse, &ln2);
+    let diff = super::elemwise::sub(&lse_nat, sink);
+    let sig = super::elemwise::sigmoid(&diff);
+    let one = super::elemwise::fill(lse, 1.0);
+    let r = super::elemwise::select(&finite, &sig, &one);
+    let of = super::elemwise::cast(o, Dtype::F32);
+    let scaled = super::elemwise::mul(&of, &r);
+    super::elemwise::cast(&scaled, o.dtype())
+}
 /// Each row's key and value written to `pages` at its page and offset;
 /// without `v`, `k` is one plane the pool reads as both.
 pub fn kv_append(

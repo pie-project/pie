@@ -56,7 +56,9 @@ impl Run<'_> {
                 *first,
                 self.tensor(*picks)?,
             ),
-            Sampling::MarkovWalk { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            Sampling::MarkovWalk { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

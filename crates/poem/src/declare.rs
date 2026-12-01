@@ -1,6 +1,6 @@
 use poem_ir::{
     ActQuant, BIASES, Dtype, GLOBAL_SCALES, INPUT_SCALES, Param, ParamLayout, ParamSource,
-    Platform, SCALES, Shard, TILED_BAND, TILED_STEP,
+    Platform, SCALES, Split, TILED_BAND, TILED_STEP,
 };
 
 #[derive(Clone, Debug)]
@@ -11,7 +11,7 @@ pub struct Weight {
     /// The precision a product quantizes its activations to before reading
     /// this weight, or `None` for one that reads them as they are.
     pub act: Option<ActQuant>,
-    pub shard: Shard,
+    pub shard: Split,
     pub source: ParamSource,
     pub layout: ParamLayout,
     /// The values, row-major, the layout states this weight holds: the
@@ -62,7 +62,7 @@ pub struct Lowering {
     pub read: Option<Vec<String>>,
     /// The cuts the compiler inferred of the weights the model states none
     /// of, by name, over each weight's logical shape.
-    pub cuts: Vec<(String, Shard)>,
+    pub cuts: Vec<(String, Split)>,
 }
 
 impl Join {
@@ -142,7 +142,7 @@ impl Weight {
             shape: shape.into_iter().collect(),
             dtype,
             act: None,
-            shard: Shard::Replicated,
+            shard: Split::Replicated,
             source: ParamSource::Checkpoint,
             layout: ParamLayout::Natural,
             values: None,
@@ -182,10 +182,10 @@ impl Weight {
         let first = legs
             .first()
             .ok_or_else(|| format!("`{name}` joins no legs"))?;
-        if let (Shard::Replicated, Some(along)) = (&first.shard, along) {
+        if let (Split::Replicated, Some(along)) = (&first.shard, along) {
             let at = along as usize;
             let alike = |leg: &Weight| {
-                leg.shard == Shard::Replicated
+                leg.shard == Split::Replicated
                     && leg.dtype == first.dtype
                     && leg.act == first.act
                     && leg.source == first.source
@@ -209,7 +209,7 @@ impl Weight {
                 ..first.clone()
             });
         }
-        let Shard::Cut { axis, .. } = first.shard else {
+        let Split::Cut { axis, .. } = first.shard else {
             return Err(format!("`{}` is not cut along its rows", first.name));
         };
         let at = axis as usize;
@@ -230,7 +230,7 @@ impl Weight {
                     first.name, leg.name
                 ));
             }
-            let Shard::Cut {
+            let Split::Cut {
                 axis: leg_axis,
                 segments: cut,
                 heads: held,
@@ -263,7 +263,7 @@ impl Weight {
         Ok(Weight {
             name,
             shape,
-            shard: Shard::Cut {
+            shard: Split::Cut {
                 axis,
                 segments,
                 heads,
@@ -326,7 +326,7 @@ impl Weight {
             "`{}`: the segments of axis {axis} sum to {whole} and the axis is {extent}",
             self.name,
         );
-        self.shard = Shard::Cut {
+        self.shard = Split::Cut {
             axis: u32::try_from(axis).expect("an axis inside a shape"),
             segments,
             heads: Vec::new(),
@@ -338,7 +338,7 @@ impl Weight {
     /// segment's heads each hold a whole head rather than part of one.
     #[must_use]
     pub fn heads(mut self, heads: impl IntoIterator<Item = u64>) -> Weight {
-        let Shard::Cut {
+        let Split::Cut {
             segments,
             heads: held,
             ..
@@ -757,16 +757,16 @@ impl Weight {
             _ => p.shape.clone(),
         };
         let shard = match &p.shard {
-            Shard::Replicated => Shard::Replicated,
-            Shard::Inferred => Shard::Inferred,
-            Shard::Cut {
+            Split::Replicated => Split::Replicated,
+            Split::Inferred => Split::Inferred,
+            Split::Cut {
                 axis,
                 segments,
                 heads,
             } => {
                 let at = *axis as usize;
                 let block = shape[at] / p.shape[at];
-                Shard::Cut {
+                Split::Cut {
                     axis: *axis,
                     segments: segments.iter().map(|s| s * block).collect(),
                     heads: heads.clone(),
@@ -940,7 +940,7 @@ pub fn compute_dtype(dtype: Dtype) -> Option<Dtype> {
 #[cfg(test)]
 mod join_tests {
     use super::{Join, Weight};
-    use poem_ir::{Dtype, Shard};
+    use poem_ir::{Dtype, Split};
 
     #[test]
     fn legs_join_into_one_cut_by_their_rows() {
@@ -979,7 +979,7 @@ mod join_tests {
         assert_eq!(qkv.shape, [192, 64]);
         assert_eq!(
             qkv.shard,
-            Shard::Cut {
+            Split::Cut {
                 axis: 0,
                 segments: vec![128, 32, 32],
                 heads: vec![4, 1, 1]
@@ -991,7 +991,7 @@ mod join_tests {
         let qkvz = Weight::joined("qkvz", &[leg("q", 128, 4), plain]).unwrap();
         assert_eq!(
             qkvz.shard,
-            Shard::Cut {
+            Split::Cut {
                 axis: 0,
                 segments: vec![128, 128],
                 heads: Vec::new()
@@ -1004,7 +1004,7 @@ mod join_tests {
         let bank = Weight::joined_along("gate_up", &[whole("gate"), whole("up")], Some(1)).unwrap();
         assert_eq!(
             (bank.shape, bank.shard),
-            (vec![8, 64, 64], Shard::Replicated)
+            (vec![8, 64, 64], Split::Replicated)
         );
         assert!(Weight::joined("gate_up", &[whole("gate"), whole("up")]).is_err());
     }

@@ -78,7 +78,8 @@ fn fits(p: &Program) -> R<()> {
     let e = crate::kernels_cerebras::compile::emit::stream::emit(p)?;
     let rep = crate::kernels_cerebras::compile::check::placed(&e.placed, &e.files, None);
     if let Some((f, d, c)) = rep.codes.iter().find(|(_, data, code)| {
-        data + code + i64::from(crate::kernels_cerebras::compile::build::STACK_ROOM) > crate::kernels_cerebras::compile::check::PE_BYTES
+        data + code + i64::from(crate::kernels_cerebras::compile::build::STACK_ROOM)
+            > crate::kernels_cerebras::compile::check::PE_BYTES
     }) {
         return Err(format!(
             "{}: `{f}`: {d} B data + ~{c} B code past a PE's {} B less the stack's {} B",
@@ -858,8 +859,10 @@ pub fn program_at(
                 })
                 .max_by(|a, b| {
                     let c = |(at, pr, _): &(place::RegionAt, Printed, Vec<ParamAt>)| {
-                        crate::kernels_cerebras::compile::cost::stream::RegionFeatures::of(&pr.csl, at.chunk)
-                            .cycles(at.chunk)
+                        crate::kernels_cerebras::compile::cost::stream::RegionFeatures::of(
+                            &pr.csl, at.chunk,
+                        )
+                        .cycles(at.chunk)
                     };
                     c(a.1).total_cmp(&c(b.1))
                 })
@@ -1200,7 +1203,8 @@ mod tests {
         let t = trace();
         let s = super::super::shape_of(&t, "denoise", 64).unwrap_or_else(|e| panic!("{e}"));
         let p = program(&t, s, true).unwrap_or_else(|e| panic!("{e}"));
-        let e = crate::kernels_cerebras::compile::emit::stream::emit(&p).unwrap_or_else(|e| panic!("{e}"));
+        let e = crate::kernels_cerebras::compile::emit::stream::emit(&p)
+            .unwrap_or_else(|e| panic!("{e}"));
         let layout = &e
             .files
             .iter()

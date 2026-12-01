@@ -4,7 +4,7 @@
 //! the bisection's host replica, with and without head weights, at ratio 1
 //! and 2, a row short of its budget included.
 
-use kernels_slang::{KvPool, Tensor};
+use engine_gpu::kernels_slang::{KvPool, Tensor};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, close, landed, noise};
@@ -65,7 +65,7 @@ fn the_indexer_answers_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::index::layernorm_rope(
+                engine_gpu::kernels_slang::attn::index::layernorm_rope(
                     c,
                     b(o[0].0, rows, d),
                     i32t(pos, rows),
@@ -101,7 +101,7 @@ fn the_indexer_answers_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::index::rope(
+                engine_gpu::kernels_slang::attn::index::rope(
                     c,
                     b(o[0].0, rows, heads * d),
                     i32t(pos, rows),
@@ -173,7 +173,7 @@ fn the_indexer_answers_the_reference() {
         );
         let qt = b(q, rows, heads * d);
         gpu.run(|c| {
-            kernels_slang::attn::index::topk(
+            engine_gpu::kernels_slang::attn::index::topk(
                 c,
                 qt,
                 weights,
@@ -234,7 +234,7 @@ fn the_indexer_answers_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::index::kv_append(
+                engine_gpu::kernels_slang::attn::index::kv_append(
                     c,
                     b(kn, rows, d),
                     &pool(o[0].0),

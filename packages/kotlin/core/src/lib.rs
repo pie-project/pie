@@ -9,8 +9,7 @@ use jni::objects::{JByteArray, JClass, JObjectArray, JString};
 use jni::strings::{JNIStr, JNIString};
 use jni::sys::{jint, jlong};
 use jni::{Env, EnvUnowned, jni_str};
-use worker::Server;
-use worker::embedded::Settings;
+use server::{Server, Settings};
 
 const EXCEPTION: &JNIStr = jni_str!("org/pieproject/client/PieException$Server");
 

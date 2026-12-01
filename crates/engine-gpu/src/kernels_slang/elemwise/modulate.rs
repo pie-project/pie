@@ -4,7 +4,9 @@
 
 use dtype::Dtype;
 
-use crate::kernels_slang::encode::{Arg, ArgValue, Ctx, Fire, Grid, elementwise_rows, nonzero, refuse};
+use crate::kernels_slang::encode::{
+    Arg, ArgValue, Ctx, Fire, Grid, elementwise_rows, nonzero, refuse,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 

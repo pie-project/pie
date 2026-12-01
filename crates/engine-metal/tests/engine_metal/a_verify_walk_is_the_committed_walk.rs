@@ -8,7 +8,9 @@
 
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use engine_metal::kernels_metal::ssm::{self, Committed, Paged, RS_SNAPSHOTS, Snapshots, VerifyGates};
+use engine_metal::kernels_metal::ssm::{
+    self, Committed, Paged, RS_SNAPSHOTS, Snapshots, VerifyGates,
+};
 use engine_metal::kernels_metal::tensor::RecurrentPool;
 use engine_metal::kernels_metal::{StateMap, Tensor};
 use poem_ir::Dtype;

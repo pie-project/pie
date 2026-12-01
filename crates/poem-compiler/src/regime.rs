@@ -115,8 +115,7 @@ pub fn desugar_with_defaults(
     extra_splits: &[RegimeSplit],
 ) -> Result<RegimeDesugarReport, Error> {
     if !extra_splits.is_empty() {
-        validate_regime_splits(extra_splits)
-            .map_err(|_| Error::TooManyFacts { facts: 21 })?;
+        validate_regime_splits(extra_splits).map_err(|_| Error::TooManyFacts { facts: 21 })?;
     }
     let mut effective: Vec<RegimeSplit> = extra_splits.to_vec();
     let mut seen: BTreeSet<String> = effective.iter().map(|s| s.op_name.clone()).collect();
@@ -232,10 +231,8 @@ pub fn desugar_regime_splits(
             .map_err(|_| Error::TooManyFacts { facts: 21 })?
     };
 
-    let split_by_op: HashMap<&str, &RegimeSplit> = splits
-        .iter()
-        .map(|s| (s.op_name.as_str(), s))
-        .collect();
+    let split_by_op: HashMap<&str, &RegimeSplit> =
+        splits.iter().map(|s| (s.op_name.as_str(), s)).collect();
 
     let mut report = RegimeDesugarReport::default();
     let mut struct_arms: HashMap<ValueId, Vec<(ValueId, Guard)>> = HashMap::new();
@@ -246,10 +243,12 @@ pub fn desugar_regime_splits(
     let old_nodes = std::mem::take(&mut trace.nodes);
     let mut old_to_new: Vec<std::ops::Range<u32>> = Vec::with_capacity(old_nodes.len());
 
-    // Plans consumed by `Attn::ScoreCapture` (which is not regime-split) or
+    // Plans consumed by `Attn::ScoreCapture` (which is not regime-split),
     // wide-head MLA `Attn::Paged` (`lse: Some(_)` + `head_dim > 256`, which
     // fuses into `fused.pool_attention` / `fused.lse_sink` and runs prefill
-    // plans across both decode and prefill) must remain unsplit.
+    // plans across both decode and prefill), or readout-row `Attn::Paged`
+    // (`Dim::Readouts` queries, e.g. Gemma 4's shared-KV tail, which always
+    // attend as decode readouts regardless of `lane.tokens`) must remain unsplit.
     let is_unsplit_mla_lse = |op: &poem_ir::Operation| {
         matches!(
             op,
@@ -260,12 +259,23 @@ pub fn desugar_regime_splits(
             }) if *head_dim > 256
         )
     };
+    let is_readout_paged = |op: &poem_ir::Operation, values: &[ValueDecl]| {
+        matches!(
+            op,
+            poem_ir::Operation::Attn(poem_ir::Attn::Paged { q, .. })
+                if matches!(
+                    values.get(q.0 as usize).map(|v| &v.ty),
+                    Some(poem_ir::Ty::Tensor { shape, .. })
+                        if shape.first() == Some(&poem_ir::Dim::Readouts)
+                )
+        )
+    };
     let unsplit_plans: BTreeSet<ValueId> = old_nodes
         .iter()
         .filter_map(|n| match &n.op {
             poem_ir::Operation::Attn(poem_ir::Attn::ScoreCapture { plan, .. }) => Some(*plan),
             poem_ir::Operation::Attn(poem_ir::Attn::Paged { plan, .. })
-                if is_unsplit_mla_lse(&n.op) =>
+                if is_unsplit_mla_lse(&n.op) || is_readout_paged(&n.op, &trace.values) =>
             {
                 Some(*plan)
             }
@@ -360,6 +370,7 @@ pub fn desugar_regime_splits(
         old_idx += 1;
         let start = new_nodes.len() as u32;
         let skip_unsplit = is_unsplit_mla_lse(&node.op)
+            || is_readout_paged(&node.op, &trace.values)
             || matches!(
                 &node.op,
                 poem_ir::Operation::Attn(poem_ir::Attn::Plan { plan, .. })
@@ -408,8 +419,10 @@ pub fn desugar_regime_splits(
         // Expand into reachable guarded arm nodes joined by Def::Merge for each output!
         let mut reachable: Vec<(&poem_ir::RegimeArm, Guard)> = Vec::with_capacity(split.arms.len());
         for arm in &split.arms {
-            let arm_guard =
-                Guard::and(node.guard.clone(), pred_to_guard(&arm.pred, &mut trace.facts, &token_guards));
+            let arm_guard = Guard::and(
+                node.guard.clone(),
+                pred_to_guard(&arm.pred, &mut trace.facts, &token_guards),
+            );
             if !arm_guard.implies(&!Guard::Always) {
                 reachable.push((arm, arm_guard));
             }
@@ -418,7 +431,10 @@ pub fn desugar_regime_splits(
             // Node's existing guard already restricts it to a single regime arm.
             let mut outs = Vec::new();
             node.op.outputs(&mut outs);
-            let single_guard = reachable.first().map(|(_, g)| g.clone()).unwrap_or(node.guard.clone());
+            let single_guard = reachable
+                .first()
+                .map(|(_, g)| g.clone())
+                .unwrap_or(node.guard.clone());
             // Unwrap Def::Merge inputs that resolve unambiguously under `single_guard`.
             let unwrapped_op = crate::tree::remap(&node.op, &|id| {
                 if outs.contains(&id) {
@@ -453,10 +469,12 @@ pub fn desugar_regime_splits(
         for (arm_idx, (arm, arm_guard)) in reachable.into_iter().enumerate() {
             let arm_node_idx = new_nodes.len() as u32;
 
-            let mut out_replace: HashMap<ValueId, ValueId> = HashMap::with_capacity(orig_outs.len());
+            let mut out_replace: HashMap<ValueId, ValueId> =
+                HashMap::with_capacity(orig_outs.len());
             let mut fresh_outs = Vec::with_capacity(orig_outs.len());
             for (k, &orig_out) in orig_outs.iter().enumerate() {
-                let is_struct = matches!(trace.values[orig_out.0 as usize].ty, poem_ir::Ty::Struct(_));
+                let is_struct =
+                    matches!(trace.values[orig_out.0 as usize].ty, poem_ir::Ty::Struct(_));
                 let fresh_id = if is_struct && arm_idx == 0 {
                     trace.values[orig_out.0 as usize].def = Def::Op(arm_node_idx);
                     orig_out
@@ -564,8 +582,7 @@ pub fn desugar_regime_splits(
             if matches!(trace.values[orig_out.0 as usize].ty, poem_ir::Ty::Struct(_)) {
                 struct_arms.insert(orig_out, arm_outs_per_output[k].clone());
             } else {
-                trace.values[orig_out.0 as usize].def =
-                    Def::Merge(arm_outs_per_output[k].clone());
+                trace.values[orig_out.0 as usize].def = Def::Merge(arm_outs_per_output[k].clone());
                 report.merges_created += 1;
             }
         }
@@ -622,11 +639,31 @@ mod tests {
         let bad_splits = vec![RegimeSplit {
             op_name: "elemwise.cast".into(),
             arms: vec![
-                RegimeArm { pred: RegimePred::TokensLe(1), binding: b0, prepare: None },
-                RegimeArm { pred: RegimePred::TokensLe(4), binding: b0, prepare: None },
-                RegimeArm { pred: RegimePred::TokensLe(16), binding: b0, prepare: None },
-                RegimeArm { pred: RegimePred::TokensLe(64), binding: b0, prepare: None },
-                RegimeArm { pred: RegimePred::TokensGt(64), binding: b0, prepare: None },
+                RegimeArm {
+                    pred: RegimePred::TokensLe(1),
+                    binding: b0,
+                    prepare: None,
+                },
+                RegimeArm {
+                    pred: RegimePred::TokensLe(4),
+                    binding: b0,
+                    prepare: None,
+                },
+                RegimeArm {
+                    pred: RegimePred::TokensLe(16),
+                    binding: b0,
+                    prepare: None,
+                },
+                RegimeArm {
+                    pred: RegimePred::TokensLe(64),
+                    binding: b0,
+                    prepare: None,
+                },
+                RegimeArm {
+                    pred: RegimePred::TokensGt(64),
+                    binding: b0,
+                    prepare: None,
+                },
             ],
             whole_batch_fallback: b0,
         }];
@@ -751,5 +788,70 @@ mod tests {
             decode_map.bytes,
             compiled.arena.bytes
         );
+    }
+
+    #[test]
+    fn readout_paged_attention_and_its_plan_stay_unsplit() {
+        let mut trace = crate::catalog::deployment("gemma4-e2b-bf16-kv-bf16")
+            .expect("gemma4-e2b-bf16-kv-bf16 in catalog")
+            .trace(poem_ir::Platform::Metal);
+        desugar_with_defaults(&mut trace, &[]).expect("desugar succeeds");
+
+        let single_bit = trace
+            .facts
+            .table
+            .iter()
+            .position(|f| *f == poem_ir::Fact::Builtin(poem_ir::Builtin::SingleToken))
+            .expect("SingleToken fact registered for token-row attention");
+        let single_guard = Guard::Fact(single_bit as u8);
+        let prefill_guard = !single_guard.clone();
+
+        let mut readout_paged = 0usize;
+        let mut readout_plans = BTreeSet::new();
+        let mut token_paged_split = 0usize;
+        for node in &trace.nodes {
+            if let poem_ir::Operation::Attn(poem_ir::Attn::Paged { q, plan, .. }) = &node.op {
+                let is_readout = matches!(
+                    trace.values.get(q.0 as usize).map(|v| &v.ty),
+                    Some(poem_ir::Ty::Tensor { shape, .. })
+                        if shape.first() == Some(&poem_ir::Dim::Readouts)
+                );
+                if is_readout {
+                    readout_paged += 1;
+                    readout_plans.insert(*plan);
+                    assert!(
+                        !node.guard.implies(&single_guard) && !node.guard.implies(&prefill_guard),
+                        "readout-row attn.paged must not be split on SingleToken: {:?}",
+                        node.guard
+                    );
+                } else if node.guard.implies(&single_guard) || node.guard.implies(&prefill_guard) {
+                    token_paged_split += 1;
+                }
+            }
+        }
+        assert_eq!(
+            readout_paged, 20,
+            "gemma4-e2b Metal trace has 20 shared-KV readout-tail layers"
+        );
+        assert_eq!(
+            readout_plans.len(),
+            2,
+            "gemma4-e2b Metal trace has 2 unsplit readout plans (local + global)"
+        );
+        assert!(
+            token_paged_split > 0,
+            "non-readout token-row attn.paged must still regime-split on SingleToken"
+        );
+        for node in &trace.nodes {
+            if let poem_ir::Operation::Attn(poem_ir::Attn::Plan { plan, .. }) = &node.op
+                && readout_plans.contains(plan)
+            {
+                assert!(
+                    !node.guard.implies(&single_guard) && !node.guard.implies(&prefill_guard),
+                    "readout attn.plan {plan:?} must not be split on SingleToken: {:?}",
+                    node.guard
+                );
+            }
+        }
     }
 }

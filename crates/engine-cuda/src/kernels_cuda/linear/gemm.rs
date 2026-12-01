@@ -56,8 +56,10 @@ pub fn few_rows_resident_blocks(ctx: &Ctx, m: u32, n: u32, k: u32) -> Result<u32
 #[must_use]
 pub fn few_rows_grid(m: u32, n: u32, k: u32) -> Option<u32> {
     let (n, k) = (i32::try_from(n).ok()?, i32::try_from(k).ok()?);
-    ((2..=FEW_ROWS).contains(&m) && n > 0 && k > 0 && k % 8 == 0)
-        .then(|| crate::kernels_cuda::linear::gemv::rows_blocks(n, k) * crate::kernels_cuda::linear::gemv::rows_cluster(n, k))
+    ((2..=FEW_ROWS).contains(&m) && n > 0 && k > 0 && k % 8 == 0).then(|| {
+        crate::kernels_cuda::linear::gemv::rows_blocks(n, k)
+            * crate::kernels_cuda::linear::gemv::rows_cluster(n, k)
+    })
 }
 
 /// The waves cuBLASLt's first heuristic algorithm fills on the current
@@ -162,7 +164,10 @@ pub fn anchored(
     dtype_dispatch!(op, act.dtype, { Bf16 => () });
     dtype_dispatch!(op, w.dtype, { Bf16 => () });
     if outs.is_empty() {
-        return Err(crate::kernels_cuda::jit::refuse(op, "an anchored region of no result"));
+        return Err(crate::kernels_cuda::jit::refuse(
+            op,
+            "an anchored region of no result",
+        ));
     }
     let tile = w.rows / epi.parts().max(1);
     let n = count(op, "the columns this projection lands", tile)?;

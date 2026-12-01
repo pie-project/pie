@@ -2,9 +2,9 @@
 //! checks a handle's stored shape and dtype ([`Stored`]) and builds its
 //! calls from handles; only the engine resolves one to a value.
 
-use dtype::Dtype;
 use crate::lower::stablehlo::attn::{mla, paged, pool, ragged, rel};
 use crate::lower::stablehlo::tensor::{Landing, Stored};
+use dtype::Dtype;
 
 /// A handle the engine resolves: `buf` names a binding (a root plus a row
 /// window), `rows × width` is its shape in elements of `dtype`. The same

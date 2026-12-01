@@ -8,13 +8,10 @@ use poem_ir::{Dtype, Operands, Operation, Ssm, Trace, Ty};
 /// trace with a chunked walk, so a model without one never reads it.
 #[must_use]
 pub fn gdn_out_bf16(mut trace: Trace, on: impl FnOnce() -> bool) -> Trace {
-    let walks = trace
-        .nodes
-        .iter()
-        .any(|node| {
-            matches!(node.op, Operation::Ssm(Ssm::GatedDelta { .. }))
-                && !poem_compiler::regime::is_step_arm(&trace, node)
-        });
+    let walks = trace.nodes.iter().any(|node| {
+        matches!(node.op, Operation::Ssm(Ssm::GatedDelta { .. }))
+            && !poem_compiler::regime::is_step_arm(&trace, node)
+    });
     if !walks || !on() {
         return trace;
     }

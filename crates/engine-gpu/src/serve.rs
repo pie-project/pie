@@ -18,7 +18,7 @@ use poem_exec::fire::{
 use poem_ir::{Dtype, Gather, Operation, RuntimeInput, Trace, Ty, ValueId};
 
 use crate::arena::Span;
-use crate::backend::{Backend, Buffer as _, Context as _, Frame as _, Pending as _, Tactics as _};
+use crate::backend::{Buffer as _, Context as _, Frame as _, GpuApi, Pending as _, Tactics as _};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 use crate::inputs::Inputs;
@@ -28,6 +28,16 @@ use crate::settle::{Airborne, Arms, Done};
 use crate::store::Pools;
 use crate::store::frozen::{DeviceFold, LaneFold, counted_on_device, merged};
 use crate::store::kv::{self, Paging, Seat};
+
+#[cfg(not(target_arch = "wasm32"))]
+struct HostP2pSlot {
+    comm: poem_ir::CommId,
+    tag: u32,
+    buf: u32,
+    nbytes: usize,
+    width: u32,
+    dtype: Dtype,
+}
 use crate::weights::Weights;
 use crate::window::Windows;
 
@@ -35,11 +45,11 @@ use engine::fire::Masking;
 use engine::frame::{Demand, Enqueued as EnqueuedPhase, Prepared as PreparedPhase};
 use engine::runahead::Runahead;
 
-/// What a backend crate supplies beside its [`Backend`] to serve a load:
+/// What a backend crate supplies beside its [`GpuApi`] to serve a load:
 /// how it opens its device, encodes kernels over a frame, and submits and
 /// lands a step. Its hooks run over the shell's fields, which are public
 /// for them.
-pub trait Serve: Backend {
+pub trait Serve: GpuApi {
     /// What a load hands the device: its pick, its profiles, its chunk size.
     type DeviceBoot;
 
@@ -533,7 +543,7 @@ pub struct Launch<'l, B: Serve> {
 
 /// A guest input's cell: wire bytes on the host, or a cell the device keeps.
 #[derive(Debug, Clone)]
-pub enum InputCell<B: Backend> {
+pub enum InputCell<B: GpuApi> {
     Host {
         bytes: Vec<u8>,
         dtype: eta_ir::types::Dtype,
@@ -552,12 +562,12 @@ pub enum InputCell<B: Backend> {
 
 /// An output a lane read out: its seat, offset, element count, dtype and
 /// name.
-pub type ReadSeat<'a, B> = (&'a <B as Backend>::Buffer, u64, u32, eta_ir::Dtype, &'a str);
+pub type ReadSeat<'a, B> = (&'a <B as GpuApi>::Buffer, u64, u32, eta_ir::Dtype, &'a str);
 
 /// A cell a guest channel keeps on the device: `bytes` at `at` of `buffer`
 /// (a pool segment, where the channel's `Channel` slots lie).
 #[derive(Debug, Clone)]
-pub struct DeviceCell<B: Backend> {
+pub struct DeviceCell<B: GpuApi> {
     pub buffer: B::Buffer,
     pub at: u64,
     pub bytes: u64,
@@ -856,7 +866,11 @@ fn layered(
     left: &std::collections::VecDeque<(u32, u32)>,
     layers: &[&[[u32; 6]]],
     built: impl Fn(crate::kernels_slang::linear::gemm::Tactic) -> bool,
-) -> Vec<((u32, u32), crate::kernels_slang::linear::gemm::Tactic, usize)> {
+) -> Vec<(
+    (u32, u32),
+    crate::kernels_slang::linear::gemm::Tactic,
+    usize,
+)> {
     left.iter()
         .filter_map(|&range| {
             let (from, row) = layers.iter().enumerate().find_map(|(at, rows)| {
@@ -1264,7 +1278,7 @@ pub struct PixelSpans {
 /// An evacuation staged and not committed ([`Shell::stage_evacuation`]):
 /// its copies in a frame not yet submitted, the chunk table it replaced,
 /// and the weight caches' entries under the new one.
-pub struct StagedEvacuation<B: Backend> {
+pub struct StagedEvacuation<B: GpuApi> {
     frame: B::Frame,
     was: engine::chunk::ChunkTable,
     rows: Vec<Vec<u8>>,
@@ -1402,6 +1416,11 @@ pub struct Shell<B: Serve> {
     /// Every fire walked eagerly, none recorded or replayed: a check's
     /// walked load ([`Shell::walk_every_fire`]).
     walk_only: bool,
+    /// Optional host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
+    #[cfg(not(target_arch = "wasm32"))]
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    overlay_root: u32,
     /// The rows the host has had read back for it, and the bytes copied
     /// into readout seats, by every fire so far ([`Shell::readout_tally`]).
     readout_tally: (u64, u64),
@@ -2149,7 +2168,8 @@ impl<B: Serve> Shell<B> {
         let row_tile: engine::roofline::RowTile = {
             let dense = std::sync::Arc::clone(&dense);
             std::sync::Arc::new(move |m, n, k| {
-                crate::kernels_slang::linear::gemm::tile_for(B::TARGET, dense.at(m, n, k), n, k).row_tile()
+                crate::kernels_slang::linear::gemm::tile_for(B::TARGET, dense.at(m, n, k), n, k)
+                    .row_tile()
             })
         };
         let mut chosen: Option<engine::load::TopRung> = None;
@@ -2224,7 +2244,13 @@ impl<B: Serve> Shell<B> {
                 asked.page_size,
             )
             .map_err(|why| Fault::Unbound { what: why })?;
-            if class_outputs.is_empty() {
+            let has_pp_send = boot.trace.nodes.iter().any(|n| {
+                matches!(
+                    n.op,
+                    poem_ir::Operation::Collective(poem_ir::Collective::Send { .. })
+                )
+            });
+            if class_outputs.is_empty() && !has_pp_send {
                 return Err(Fault::Unbound {
                     what: "no output, so a fire would compute nothing a reader can take"
                         .to_string(),
@@ -2823,7 +2849,7 @@ impl<B: Serve> Shell<B> {
         // load is ready: its pipeline built, its clock read. Its curve time
         // is the estimate's own matmul curve at its shape, plus a launch. A
         // load that runs nothing on a device (a naming load, which lands no
-        // bytes: `Backend::LANDS`) submits nothing to re-time.
+        // bytes: `GpuApi::LANDS`) submits nothing to re-time.
         let probe = match submit_bound.as_mut() {
             Some(held) if B::LANDS => {
                 let (m, n, k) = crate::submit::PROBE;
@@ -3062,7 +3088,8 @@ impl<B: Serve> Shell<B> {
                 .map_or(1, |rung| rung.tokens)
                 .min(boot.budget.max_lanes)
                 .max(1);
-            let entry = u64::from(crate::kernels_slang::ssm::RS_SNAPSHOTS) * (1 + u64::from(rows.pieces));
+            let entry =
+                u64::from(crate::kernels_slang::ssm::RS_SNAPSHOTS) * (1 + u64::from(rows.pieces));
             let bytes = u64::from(lanes) * entry * 4;
             tracing::info!(
                 lanes,
@@ -3314,6 +3341,10 @@ impl<B: Serve> Shell<B> {
             drained: 0,
             walked: (0, 0),
             walk_only: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            host_comm: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            overlay_root: 0,
             unplaced,
             readout_tally: (0, 0),
             weighed,
@@ -3819,9 +3850,9 @@ impl<B: Serve> Shell<B> {
     /// pick the load may serve. One not built yet is built by the load's
     /// second bind walk, before ready (`Gpu::load`, `walk_binds`).
     fn tactic_built(&self, tactic: crate::kernels_slang::linear::gemm::Tactic) -> bool {
-        self.dense_planes
-            .iter()
-            .all(|&(n, k, ..)| crate::kernels_slang::linear::gemm::entry(B::TARGET, tactic, n, k).is_ok())
+        self.dense_planes.iter().all(|&(n, k, ..)| {
+            crate::kernels_slang::linear::gemm::entry(B::TARGET, tactic, n, k).is_ok()
+        })
     }
 
     /// The dense matmul's tactic at each rung.
@@ -4667,12 +4698,17 @@ impl<B: Serve> Shell<B> {
         self.dense_planes
             .iter()
             .map(|&(n, k, ..)| {
-                crate::kernels_slang::linear::gemm::entry(B::TARGET, self.dense.at(rows, n, k), n, k)
-                    .map(|fire| fire.entrypoint)
-                    .map_err(|why| Fault::Device {
-                        call: "dense entry",
-                        why: why.to_string(),
-                    })
+                crate::kernels_slang::linear::gemm::entry(
+                    B::TARGET,
+                    self.dense.at(rows, n, k),
+                    n,
+                    k,
+                )
+                .map(|fire| fire.entrypoint)
+                .map_err(|why| Fault::Device {
+                    call: "dense entry",
+                    why: why.to_string(),
+                })
             })
             .collect()
     }
@@ -5572,6 +5608,212 @@ impl<B: Serve> Shell<B> {
     /// what a check's dissection times node by node.
     pub fn walk_every_fire(&mut self) {
         self.walk_only = true;
+    }
+
+    /// Installs the host-bridged `comm` client table (TCP PP P2P / UDS+SHM TP).
+    ///
+    /// Recorded bodies remain enabled for boundary PP `Send`/`Recv` (`B::RECORDS`).
+    /// If the trace contains mid-graph collectives (`AllReduce`/`AllGather`/
+    /// `ReduceScatter`) routed over `HostBridge`, recorded replay cannot run them
+    /// in-band so `walk_only` is enabled to prevent silent drops.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_host_comm(&mut self, host_comm: Option<std::sync::Arc<comm::HostBridge>>) {
+        if let Some(hc) = host_comm.as_deref() {
+            let needs_inband_walk = self.trace.nodes.iter().any(|n| match &n.op {
+                poem_ir::Operation::Collective(
+                    poem_ir::Collective::AllReduce { comm, .. }
+                    | poem_ir::Collective::AllGather { comm, .. }
+                    | poem_ir::Collective::ReduceScatter { comm, .. },
+                ) => hc.has_channel(*comm),
+                _ => false,
+            });
+            if needs_inband_walk {
+                self.walk_only = true;
+            }
+        }
+        self.host_comm = host_comm;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_overlay_root(&mut self, root: u32) {
+        self.overlay_root = root;
+    }
+
+    /// True if this shell has a host-bridged `comm` table and the trace emits
+    /// any outgoing `Collective::Send` that must run after a replayed frame lands.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn has_host_comm_post(&self) -> bool {
+        self.host_comm.is_some()
+            && !self.arming
+            && self.trace.nodes.iter().any(|n| {
+                matches!(
+                    n.op,
+                    poem_ir::Operation::Collective(poem_ir::Collective::Send { .. })
+                )
+            })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn collect_host_p2p(&self, p: &Prepared<'_, B>, want_recv: bool) -> Result<Vec<HostP2pSlot>> {
+        let op_name = if want_recv {
+            "Collective::Recv"
+        } else {
+            "Collective::Send"
+        };
+        let live_rows: u32 = p
+            .lanes
+            .iter()
+            .filter(|seated| !seated.pad)
+            .map(|seated| u32::try_from(seated.lane.tokens.len()).unwrap_or(u32::MAX))
+            .sum();
+        let mut out = Vec::new();
+        for (node_idx, node) in self.trace.nodes.iter().enumerate() {
+            let (val_id, comm, tag) = match &node.op {
+                poem_ir::Operation::Collective(poem_ir::Collective::Recv {
+                    y, comm, tag, ..
+                }) if want_recv => (*y, *comm, *tag),
+                poem_ir::Operation::Collective(poem_ir::Collective::Send {
+                    x, comm, tag, ..
+                }) if !want_recv => (*x, *comm, *tag),
+                _ => continue,
+            };
+            let is_capturing = matches!(
+                self.trace.values.get(val_id.0 as usize).map(|d| &d.ty),
+                Some(poem_ir::Ty::Tensor { shape, .. })
+                    if shape.first() == Some(&poem_ir::Dim::Capturing)
+            );
+            if is_capturing && p.slots.1.rows() == 0 {
+                continue;
+            }
+            let active = self
+                .compiled
+                .classes
+                .node_mask
+                .get(node_idx)
+                .is_none_or(|mask| {
+                    p.descriptor
+                        .classes
+                        .present_in_order()
+                        .any(|c| mask.contains(c as usize))
+                });
+            if !active {
+                continue;
+            }
+            let Some(slot) = p.slots.0.get(val_id.0 as usize).copied().flatten() else {
+                return Err(Fault::Unbound {
+                    what: format!("value {} for {op_name} has no arena slot", val_id.0),
+                });
+            };
+            let elem_bytes =
+                poem_compiler::arena::elem_bytes(slot.dtype).ok_or_else(|| Fault::Unbound {
+                    what: format!("unsupported dtype {:?} for {op_name}", slot.dtype),
+                })? as usize;
+            let transfer_rows = if is_capturing {
+                p.slots.1.rows()
+            } else {
+                live_rows
+            };
+            let nbytes = (transfer_rows as usize)
+                .saturating_mul(slot.width as usize)
+                .saturating_mul(elem_bytes);
+            out.push(HostP2pSlot {
+                comm,
+                tag,
+                buf: slot.buf,
+                nbytes,
+                width: slot.width,
+                dtype: slot.dtype,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Executes incoming host-bridged `Collective::Recv` transfers into the
+    /// fire's arena buffer bindings ahead of replaying a recorded body.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn run_host_comm_pre(&self, p: &Prepared<'_, B>) -> Result<()> {
+        let Some(hc) = self.host_comm.as_deref() else {
+            return Ok(());
+        };
+        if self.arming {
+            return Ok(());
+        }
+        // If an OverlayFeedback channel is configured, synchronize the step's
+        // token seat from the Eta-owning overlay root before the body executes.
+        if let Some(ov) = hc.channel_of_kind(comm::CommGroupKind::OverlayFeedback) {
+            let (store, tokens_off) = self.inputs[p.arm].token_seat();
+            let live_rows: usize = p
+                .lanes
+                .iter()
+                .filter(|seated| !seated.pad)
+                .map(|seated| seated.lane.tokens.len())
+                .sum();
+            let nbytes = live_rows.saturating_mul(4);
+            if nbytes > 0 {
+                let mut raw = vec![0u8; nbytes];
+                if ov.local_rank == self.overlay_root {
+                    store.read(tokens_off, &mut raw)?;
+                }
+                hc.broadcast_bytes(ov.id, self.overlay_root, &mut raw)
+                    .map_err(|e| Fault::Device {
+                        call: "overlay.broadcast",
+                        why: e.to_string(),
+                    })?;
+                if ov.local_rank != self.overlay_root {
+                    store.write_shared(tokens_off, &raw)?;
+                }
+            }
+        }
+        for s in self.collect_host_p2p(p, true)? {
+            let raw = hc.recv_bytes(s.comm, s.tag).map_err(|e| Fault::Device {
+                call: "collective.recv",
+                why: e.to_string(),
+            })?;
+            if raw.len() != s.nbytes {
+                return Err(Fault::Device {
+                    call: "collective.recv",
+                    why: format!(
+                        "P2P recv byte size mismatch on {:?}: expected {} (width={} {:?}), got {}",
+                        s.comm,
+                        s.nbytes,
+                        s.width,
+                        s.dtype,
+                        raw.len()
+                    ),
+                });
+            }
+            let binding = self.handles.get(s.buf).ok_or_else(|| Fault::Unbound {
+                what: format!("unbound tensor handle {} for Collective::Recv", s.buf),
+            })?;
+            binding.buffer().write_shared(binding.offset(), &raw)?;
+        }
+        Ok(())
+    }
+
+    /// Executes outgoing host-bridged `Collective::Send` transfers from the
+    /// fire's arena buffer bindings after a replayed body has landed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn run_host_comm_post(&self, p: &Prepared<'_, B>) -> Result<()> {
+        let Some(hc) = self.host_comm.as_deref() else {
+            return Ok(());
+        };
+        if self.arming {
+            return Ok(());
+        }
+        for s in self.collect_host_p2p(p, false)? {
+            let binding = self.handles.get(s.buf).ok_or_else(|| Fault::Unbound {
+                what: format!("unbound tensor handle {} for Collective::Send", s.buf),
+            })?;
+            let mut raw = vec![0u8; s.nbytes];
+            binding.buffer().read(binding.offset(), &mut raw)?;
+            hc.send_bytes(s.comm, s.tag, &raw)
+                .map_err(|e| Fault::Device {
+                    call: "collective.send",
+                    why: e.to_string(),
+                })?;
+        }
+        Ok(())
     }
 
     /// The rungs a check's load laid and the estimate it weighed them by
@@ -8869,7 +9111,15 @@ impl<B: Serve> Shell<B> {
     fn walk_fill(&self, p: &Prepared<'_, B>) -> Result<Walked<B>> {
         let place = At::new();
         let frame = B::fill_frame(&self.device, p.arm)?;
-        self.walk_into(frame, p, false, false, &place, &mut Cursor::new(&place))
+        self.walk_into(
+            frame,
+            p,
+            false,
+            false,
+            true,
+            &place,
+            &mut Cursor::new(&place),
+        )
     }
 
     /// Lays `prepared`'s fill of the armed family whose kernels it runs
@@ -8891,6 +9141,7 @@ impl<B: Serve> Shell<B> {
             prepared,
             false,
             false,
+            true,
             &place,
             &mut Cursor::new(&place),
         );
@@ -9018,16 +9269,19 @@ impl<B: Serve> Shell<B> {
         } else {
             B::walk_frame(&self.device, keep, self.stamps.get(p.arm))?
         };
-        self.walk_into(frame, p, split, bind_only, place, cursor)
+        let dry = bind_only || self.arming || self.arm_filled;
+        self.walk_into(frame, p, split, bind_only, dry, place, cursor)
     }
 
     /// [`Shell::walk_with`] into `frame`, opened by the caller.
+    #[allow(clippy::too_many_arguments)]
     fn walk_into<S: poem_exec::fire::Sink>(
         &self,
         frame: B::Frame,
         p: &Prepared<'_, B>,
         split: bool,
         bind_only: bool,
+        dry: bool,
         place: &At,
         cursor: &mut S,
     ) -> Result<Walked<B>> {
@@ -9076,6 +9330,20 @@ impl<B: Serve> Shell<B> {
                 self.pools
                     .segments_below(&self.handles, self.carve_below(p.rung)?)?,
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                run = run.with_host_comm(if B::NAMES {
+                    crate::run::HostCommMode::DryNoOp
+                } else {
+                    match self.host_comm.as_deref() {
+                        None => crate::run::HostCommMode::Disabled,
+                        Some(_) if dry => crate::run::HostCommMode::DryNoOp,
+                        Some(hc) => crate::run::HostCommMode::Live(hc),
+                    }
+                });
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = dry;
             if split {
                 run.flush_between_layers(p.done.as_ref().map(|done| done.at), self.split_layers);
             }
@@ -9529,7 +9797,7 @@ struct MergeLand {
     fed: bool,
 }
 
-struct InputCopy<'a, B: Backend> {
+struct InputCopy<'a, B: GpuApi> {
     cell: &'a DeviceCell<B>,
     at: u64,
     bytes: u64,
@@ -9973,7 +10241,9 @@ impl<S: crate::kernels_slang::Encode> crate::kernels_slang::Encode for Encoded<S
         self.0.fire(fire, args)
     }
 
-    fn absent(&self) -> std::result::Result<crate::kernels_slang::ArgValue, crate::kernels_slang::Error> {
+    fn absent(
+        &self,
+    ) -> std::result::Result<crate::kernels_slang::ArgValue, crate::kernels_slang::Error> {
         self.0.absent()
     }
 

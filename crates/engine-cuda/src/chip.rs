@@ -187,6 +187,7 @@ shelved!(
         "sm120/nvidia-rtx-pro-4500-blackwell.toml",
         "sm120/nvidia-rtx-pro-6000-blackwell-server-edition.toml",
         "sm121.toml",
+        "sm121/nvidia-rtx-spark-n1x-6144-core-blackwell-rtx-gpu.toml",
         // Committed measured profiles (`pie tune export --engine cuda`).
         "nvidia-l40s.measured.toml",
     ],
@@ -762,7 +763,8 @@ mod tests {
         let (family, _) = resolve("NVIDIA GB200", &facts(10, 0, 152), None);
         assert_eq!(
             crate::kernels_cuda::tuning::Tuning {
-                gemm_skinny_rows: crate::kernels_cuda::tuning::Tuning::of(&family).gemm_skinny_rows(),
+                gemm_skinny_rows: crate::kernels_cuda::tuning::Tuning::of(&family)
+                    .gemm_skinny_rows(),
                 selected_mma: false,
                 selected_cluster: 0,
                 index_mma: false,
@@ -841,8 +843,9 @@ mod tests {
     #[cfg(not(feature = "rocm"))]
     #[test]
     fn the_b200_moe_decisions_are_what_the_kernel_tests_run() {
-        let b200 =
-            crate::kernels_cuda::tuning::Tuning::of(&resolve("NVIDIA B200", &facts(10, 0, 148), None).0);
+        let b200 = crate::kernels_cuda::tuning::Tuning::of(
+            &resolve("NVIDIA B200", &facts(10, 0, 148), None).0,
+        );
         assert_eq!((b200.moe_tc5(), b200.moe_tc5_from()), (true, 16));
         assert_eq!(
             (

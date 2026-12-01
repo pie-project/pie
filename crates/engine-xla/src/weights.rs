@@ -869,7 +869,10 @@ fn gather_only(
             && param.source != ParamSource::Registered
             && (dense
                 || codes.contains(&p)
-                    && matches!(crate::lower::stablehlo::pack::code_bits(param.dtype), Some(2 | 4))
+                    && matches!(
+                        crate::lower::stablehlo::pack::code_bits(param.dtype),
+                        Some(2 | 4)
+                    )
                     && param.dtype != Dtype::Mxfp4)
     });
     out
@@ -931,18 +934,11 @@ impl Landing<'_> {
             byte_len: bytes.len() as u64,
             source_digest: digest,
         };
-        let plan = checkpoint::recipe::TensorRecipe::plan(
-            &desc,
-            checkpoint::recipe::Split::Whole,
-            req,
-        )
-        .map_err(|why| Fault::Recipe(why.to_string()))?;
-        let mat = checkpoint::recipe::TensorRecipe::materialize(
-            &plan,
-            bytes,
-            self.blobs.as_ref(),
-        )
-        .map_err(|why| Fault::Recipe(why.to_string()))?;
+        let plan =
+            checkpoint::recipe::TensorRecipe::plan(&desc, checkpoint::recipe::Split::Whole, req)
+                .map_err(|why| Fault::Recipe(why.to_string()))?;
+        let mat = checkpoint::recipe::TensorRecipe::materialize(&plan, bytes, self.blobs.as_ref())
+            .map_err(|why| Fault::Recipe(why.to_string()))?;
         match mat {
             checkpoint::recipe::Materialized::ZeroCopy { .. } => {
                 self.blob_stats.zero_copy_slices += 1;
@@ -1095,7 +1091,8 @@ impl Landing<'_> {
         let (_, width) = (self.shape_of)(codes_at);
         match crate::pack::mxfp4_e5m2(codes, scales) {
             Some(w) => {
-                let per_row = crate::lower::stablehlo::pack::codes_per_row(dtype, width).unwrap_or(width);
+                let per_row =
+                    crate::lower::stablehlo::pack::codes_per_row(dtype, width).unwrap_or(width);
                 self.upload(codes_at, Dtype::E5m2, per_row, &w)
             }
             None => self.plain(codes_at, codes),
@@ -1287,7 +1284,8 @@ impl Weights {
                         } else if p.dtype == Dtype::I64 {
                             width * 2
                         } else {
-                            crate::lower::stablehlo::pack::codes_per_row(p.dtype, width).unwrap_or(width)
+                            crate::lower::stablehlo::pack::codes_per_row(p.dtype, width)
+                                .unwrap_or(width)
                         };
                         (rows, width)
                     }

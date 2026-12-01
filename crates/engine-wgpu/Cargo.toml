@@ -64,7 +64,9 @@ eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 # The CPU oracle the score capture is held against.
 engine-cpu = { path = "../engine-cpu" }
 poem = { package = "pie-poem", path = "../poem" }
+shard = { path = "../shard" }
 ztensor = { workspace = true }
+ztensor-compat = { workspace = true }
 
 [features]
 default = []

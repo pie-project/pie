@@ -114,7 +114,8 @@ pub fn matmul(
     // A plane at a batch's rows that tiles too few CTAs to fill the card
     // splits K, the codes still read once.
     let sms = ctx.multiprocessors().unwrap_or(108);
-    let wgmma = crate::kernels_cuda::linear::moe::hopper_wgmma() && (WGMMA_FROM..=WGMMA_UNTIL).contains(&m);
+    let wgmma =
+        crate::kernels_cuda::linear::moe::hopper_wgmma() && (WGMMA_FROM..=WGMMA_UNTIL).contains(&m);
     // wgmma's CTA takes every row of the batch.
     let tiles = n.div_ceil(128) * if wgmma { 1 } else { m.div_ceil(64) };
     let tiled = m > MMA_UNTIL || wgmma;

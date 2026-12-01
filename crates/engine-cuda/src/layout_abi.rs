@@ -172,7 +172,9 @@ mod tests {
             let text = std::fs::read_to_string(root.join(rel))
                 .unwrap_or_else(|e| panic!("missing {rel}: {e}"));
             assert!(
-                text.contains(&format!("#define PIE_LAYOUT_ABI_VERSION {PIE_LAYOUT_ABI_VERSION}u")),
+                text.contains(&format!(
+                    "#define PIE_LAYOUT_ABI_VERSION {PIE_LAYOUT_ABI_VERSION}u"
+                )),
                 "{rel} ABI version mismatch"
             );
             for sym in [

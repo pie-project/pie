@@ -128,7 +128,11 @@ fn a_pie_kernels_pack_and_no_kernels_floor_match_on_gpu() {
             .trace()
             .covers
             .iter()
-            .filter(|c| c.candidates.iter().any(|cand| matches!(cand.binding, Binding::Pack(_))))
+            .filter(|c| {
+                c.candidates
+                    .iter()
+                    .any(|cand| matches!(cand.binding, Binding::Pack(_)))
+            })
             .count();
         assert_eq!(
             pack_covers, 0,
@@ -180,7 +184,11 @@ fn a_pie_kernels_pack_and_no_kernels_floor_match_on_gpu() {
             .trace()
             .covers
             .iter()
-            .filter(|c| c.candidates.iter().any(|cand| matches!(cand.binding, Binding::Pack(_))))
+            .filter(|c| {
+                c.candidates
+                    .iter()
+                    .any(|cand| matches!(cand.binding, Binding::Pack(_)))
+            })
             .count();
         assert!(pack_covers > 0, "expected active Binding::Pack covers");
 

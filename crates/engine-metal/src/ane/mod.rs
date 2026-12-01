@@ -159,7 +159,9 @@ pub fn load(
             AneProjections::Gpu => Vec::new(),
             AneProjections::Share { .. } => banks::projections(trace, weights, min_columns, &mlps),
         };
-        if (mlps.is_empty() && projections.is_empty()) || crate::kernels_metal::ane::available().is_err() {
+        if (mlps.is_empty() && projections.is_empty())
+            || crate::kernels_metal::ane::available().is_err()
+        {
             return Ok(None);
         }
         private::load(

@@ -141,6 +141,10 @@ pub struct Xla {
     /// Never Unrecorded: every serving fire runs a program, built if need
     /// be.
     live: engine::live::Live,
+    /// Shard coordinates and optional host-bridged `comm` configured via
+    /// `Engine::configure_shard`.
+    shard_coord: Option<engine::wire::ShardCoord>,
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
 }
 
 /// What a step's readouts are made from once it settles.
@@ -175,7 +179,14 @@ impl Xla {
             pending: None,
             latches: Vec::new(),
             live: engine::live::Live::armed(),
+            shard_coord: None,
+            host_comm: None,
         }
+    }
+
+    #[must_use]
+    pub fn shard_coord(&self) -> Option<engine::wire::ShardCoord> {
+        self.shard_coord
     }
 
     #[must_use]
@@ -371,8 +382,27 @@ fn adapter_of(
 }
 
 impl Xla {
+    fn submit_with_frame_id(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
+        let submitted = self.submit_frame(frame_id, frame);
+        if submitted
+            .as_ref()
+            .is_ok_and(|ticket| !ticket.refused.is_empty())
+        {
+            self.live.tally(engine::live::Tally::Refused, 1);
+        }
+        self.refused(submitted)
+    }
+
     /// [`Engine::submit`]'s frame, fired.
-    fn submit_frame(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
+    fn submit_frame(
+        &mut self,
+        frame_id: Option<FrameId>,
+        frame: &FrameSubmission,
+    ) -> EngineResult<FrameTicket> {
         frame.validate_for(
             self.caps
                 .as_ref()
@@ -383,8 +413,11 @@ impl Xla {
         if let Some(caps) = self.caps.as_ref() {
             frame.debug_check_shapes(&caps.steps);
         }
-        let id = FrameId(self.next_frame);
-        self.next_frame = self.next_frame.wrapping_add(1);
+        let id = frame_id.unwrap_or_else(|| {
+            let id = FrameId(self.next_frame);
+            self.next_frame = self.next_frame.wrapping_add(1);
+            id
+        });
         self.pending = None;
         tracing::debug!(
             frame = id.0,
@@ -510,6 +543,28 @@ impl Engine for Xla {
 
     fn skips_measuring(&self) -> bool {
         !self.boot.measure
+    }
+
+    fn abort_comm(&mut self, reason: &str) {
+        if let Some(hc) = self.host_comm.as_ref() {
+            hc.abort(reason);
+        }
+    }
+
+    fn configure_shard(
+        &mut self,
+        coord: engine::wire::ShardCoord,
+        comm_cfg: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> EngineResult<()> {
+        let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
+        let hc = (!bridge.is_empty()).then(|| std::sync::Arc::new(bridge));
+        self.shard_coord = Some(coord);
+        self.host_comm = hc.clone();
+        if let Some(shell) = self.shell.as_mut() {
+            shell.set_shard_config(coord.tp_rank, coord.tp_size.max(1), hc);
+        }
+        Ok(())
     }
 
     fn load(&mut self, request: LoadRequest) -> EngineResult<Loaded> {
@@ -665,6 +720,8 @@ impl Engine for Xla {
                 dispatch_depth: 0,
             },
             has_lora: true,
+            pages_per_lane: false,
+            hold_for_arrivals: false,
             has_attn_page_mask: false,
             draft_block: drafter.map_or(0, |d| d.rows),
             draft_mask_token: drafter.map_or(0, |d| d.mask_token),
@@ -729,6 +786,9 @@ impl Engine for Xla {
         shell.device().report_to(self.live.clone());
         self.programs.report_to(self.live.clone());
         shell.state_limits(caps.limits);
+        if let Some(coord) = self.shard_coord {
+            shell.set_shard_config(coord.tp_rank, coord.tp_size.max(1), self.host_comm.clone());
+        }
         self.shell = Some(shell);
         self.caps = Some(caps.clone());
         Ok(Loaded {
@@ -748,16 +808,7 @@ impl Engine for Xla {
     }
 
     fn submit(&mut self, frame: &FrameSubmission) -> EngineResult<FrameTicket> {
-        let submitted = self.submit_frame(frame);
-        // A frame whose step refused its lanes by name fired the steps
-        // before it alone: a refusal too.
-        if submitted
-            .as_ref()
-            .is_ok_and(|ticket| !ticket.refused.is_empty())
-        {
-            self.live.tally(engine::live::Tally::Refused, 1);
-        }
-        self.refused(submitted)
+        self.submit_with_frame_id(None, frame)
     }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> EngineResult<()> {
@@ -2103,7 +2154,10 @@ impl Xla {
         // Beam groups (BEAM-PAGE-LISTS): an instance stating parents, its
         // lanes its beams; each group's head runs before the fire.
         let mut beam_lanes: Vec<Option<crate::beam::BeamLane>> = vec![None; submission.lanes.len()];
-        let mut heads: Vec<(crate::lower::stablehlo::beam::Layout, crate::store::beam::Head)> = Vec::new();
+        let mut heads: Vec<(
+            crate::lower::stablehlo::beam::Layout,
+            crate::store::beam::Head,
+        )> = Vec::new();
         let mut groups: Vec<(InstanceId, u32, u32)> = Vec::new();
         for attachment in &submission.attachments {
             let Some(seat) = self.programs.beam_seat(attachment.instance) else {
@@ -2677,3 +2731,5 @@ fn holds_kv(lane: &engine::fire::Lane, kv: Option<engine::chunk::ShapeId>) -> bo
     kv.and_then(|id| table_of(lane, id))
         .is_some_and(|table| !table.is_empty())
 }
+
+engine::impl_device_driver_for_engine!([] Xla);

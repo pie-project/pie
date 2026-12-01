@@ -74,12 +74,8 @@ pub fn detect_shader_format(spec: &GenericLaunchSpec) -> Result<ShaderFormat, St
             spec.binary
         ));
     }
-    std::str::from_utf8(&spec.binary_bytes).map_err(|e| {
-        format!(
-            "WGSL shader `{}` is not valid UTF-8: {e}",
-            spec.binary
-        )
-    })?;
+    std::str::from_utf8(&spec.binary_bytes)
+        .map_err(|e| format!("WGSL shader `{}` is not valid UTF-8: {e}", spec.binary))?;
     Ok(ShaderFormat::Wgsl)
 }
 
@@ -167,8 +163,16 @@ pub fn launch_pass_to_gpu_fire(pass: &LaunchPass) -> crate::kernels_slang::encod
         file: intern_static(rel),
         entrypoint: intern_static(&pass.entry),
         tier: crate::kernels_slang::encode::Tier::Baseline,
-        groups: [pass.grid[0].max(1), pass.grid[1].max(1), pass.grid[2].max(1)],
-        group: [pass.block[0].max(1), pass.block[1].max(1), pass.block[2].max(1)],
+        groups: [
+            pass.grid[0].max(1),
+            pass.grid[1].max(1),
+            pass.grid[2].max(1),
+        ],
+        group: [
+            pass.block[0].max(1),
+            pass.block[1].max(1),
+            pass.block[2].max(1),
+        ],
     }
 }
 
@@ -201,9 +205,8 @@ impl LoadedGpuPacks {
         let slots = {
             let mut m = std::collections::HashMap::new();
             for p in poem_compiler::kernels::builtin_patterns() {
-                m.entry(p.symbol.clone()).or_insert_with(|| {
-                    (p.ins.clone(), p.outs.clone(), p.attrs.clone())
-                });
+                m.entry(p.symbol.clone())
+                    .or_insert_with(|| (p.ins.clone(), p.outs.clone(), p.attrs.clone()));
             }
             m
         };
@@ -228,7 +231,7 @@ impl LoadedGpuPacks {
     /// Attempts to dispatch a `Binding::Pack` realization through Tier-1 `.poem`
     /// `configure(call, dev)` (enforcing WebGPU storage-buffer & workgroup-memory
     /// caps before dispatch). Returns `Ok(false)` on `wasm32` or when declined.
-    pub fn try_dispatch<B: crate::backend::Backend>(
+    pub fn try_dispatch<B: crate::backend::GpuApi>(
         &self,
         run: &mut crate::run::Run<'_, B>,
         cand: &poem_ir::Realization,
@@ -255,7 +258,20 @@ impl LoadedGpuPacks {
                 return Ok(false);
             };
 
-            let bucket_rows = rows.max(1);
+            let fan = gpu_call_fan(run, call);
+            let tensor_rows = call
+                .outs
+                .iter()
+                .chain(call.ins.iter())
+                .flatten()
+                .next()
+                .map(|&vid| run.tensor(vid).rows);
+            if tensor_rows == Some(0) {
+                return Ok(false);
+            }
+            let bucket_rows = tensor_rows
+                .map(|r| (r / fan).max(1))
+                .unwrap_or_else(|| rows.max(1));
             let slots = self.slots.get(&call.symbol);
             let find_in = |name: &str| {
                 let idx = slots
@@ -364,7 +380,24 @@ impl LoadedGpuPacks {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_gpu_call_snapshot<B: crate::backend::Backend>(
+fn gpu_call_fan<B: crate::backend::GpuApi>(
+    run: &crate::run::Run<'_, B>,
+    call: &poem_ir::BoundCall,
+) -> u32 {
+    let Some(out) = call.outs.iter().flatten().next() else {
+        return 1;
+    };
+    match run.values().get(out.0 as usize).map(|decl| &decl.ty) {
+        Some(poem_ir::Ty::Tensor { shape, .. }) => match shape.first() {
+            Some(poem_ir::Dim::TokensTimes(k)) => (*k).max(1),
+            _ => 1,
+        },
+        _ => 1,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
     slots: Option<&SlotNames>,
@@ -373,7 +406,7 @@ fn build_gpu_call_snapshot<B: crate::backend::Backend>(
     let mut snap = poem::star::pattern::CallSnapshot {
         symbol: call.symbol.clone(),
         bucket_rows: bucket_rows.max(1),
-        fan: 1,
+        fan: gpu_call_fan(run, call),
         ..Default::default()
     };
     for (idx, opt_vid) in call.ins.iter().enumerate() {
@@ -458,7 +491,7 @@ fn fingerprint_call_snapshot(snap: &poem::star::pattern::CallSnapshot) -> u64 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn eval_gpu_arg<B: crate::backend::Backend>(
+fn eval_gpu_arg<B: crate::backend::GpuApi>(
     arg: &LaunchArg,
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
@@ -619,7 +652,10 @@ mod tests {
         spec.impl_ = KernelImpl::GpuLaunch(launch);
 
         // 9 storage buffers > WebGPU default limit of 8 -> rejected!
-        assert!(validate_webgpu_storage_buffer_limit(&spec, WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS).is_err());
+        assert!(
+            validate_webgpu_storage_buffer_limit(&spec, WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS)
+                .is_err()
+        );
         assert!(filter_specs_for_gpu_limits(vec![spec.clone()], 8).is_empty());
 
         // Vulkan / high-limit device (16 storage buffers) -> admitted!

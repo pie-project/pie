@@ -243,6 +243,11 @@ pub struct Run<'c> {
     /// Each streamed layer staged on this walk: `(group, routes, span)` and
     /// its banks' tables.
     staged: std::cell::RefCell<Vec<StagedGroup>>,
+    /// Tensor-parallel rank & world size (`world == 1` on single-device loads).
+    rank: u32,
+    world: u32,
+    /// Whether a host-bridged `comm::HostBridge` services cross-slice PP boundaries.
+    host_comm: bool,
 }
 
 type StagedGroup = (
@@ -300,12 +305,25 @@ impl<'c> Run<'c> {
             tiled: std::cell::RefCell::new(Vec::new()),
             staged: std::cell::RefCell::new(Vec::new()),
             streamed: None,
+            rank: 0,
+            world: 1,
+            host_comm: false,
         }
     }
 
     #[allow(dead_code)]
     pub(crate) fn values(&self) -> &'c [ValueDecl] {
         self.values
+    }
+
+    /// Configures shard rank, TP world size, and whether host-bridged PP comm
+    /// is active for StableHLO collective lowering.
+    #[must_use]
+    pub fn with_shard(mut self, rank: u32, world: u32, host_comm: bool) -> Self {
+        self.rank = rank;
+        self.world = world.max(1);
+        self.host_comm = host_comm;
+        self
     }
 
     /// Hands the walk this fire's streamed-weight tables.
@@ -563,11 +581,19 @@ impl<'c> Run<'c> {
         &self.fire
     }
 
-    /// This replica's rank in the tensor-parallel group. kernels-xla compiles
-    /// for one replica (`collective`'s world of one), so it is 0 until the
-    /// engine runs SPMD with `num_replicas > 1`.
+    /// This replica's rank in the tensor-parallel group.
     pub(crate) fn rank(&self) -> u32 {
-        0
+        self.rank
+    }
+
+    /// Tensor-parallel replica world size compiled into StableHLO collectives.
+    pub(crate) fn world(&self) -> u32 {
+        self.world
+    }
+
+    /// Whether host-bridged `comm` services cross-slice PP `Send`/`Recv`.
+    pub(crate) fn host_comm_active(&self) -> bool {
+        self.host_comm
     }
 
     pub(crate) fn group_mask(&self, q_indptr: ValueId, kv_indptr: ValueId) -> Option<GroupMask> {
@@ -1052,6 +1078,32 @@ impl<'c> Run<'c> {
             Some(StructSlot::Decode(plan)) => plan,
             Some(_) => panic!(
                 "value {} holds another plan kind, and this op consumes a decode plan",
+                id.0
+            ),
+            None => panic!(
+                "value {} holds no plan payload; its plan op has not fired, and the \
+                 prepare phase runs first",
+                id.0
+            ),
+        }
+    }
+
+    /// Reads an attention plan as a [`DecodePlan`] for readout-row attention
+    /// (`Dim::Readouts`), whether the enclosing window built a decode or
+    /// prefill slot.
+    pub(crate) fn readout_decode_plan(&self, id: ValueId) -> DecodePlan {
+        match &self.structs[self.struct_at(id)] {
+            Some(StructSlot::Decode(plan)) => *plan,
+            Some(StructSlot::Prefill(plan)) => DecodePlan {
+                kv_len: plan.kv_len,
+                positions: plan.positions,
+                request_of_token: plan.request_of_token,
+                mask: plan.mask,
+                mask_enabled: plan.mask_enabled,
+                mask_stride: plan.mask_stride,
+            },
+            Some(_) => panic!(
+                "value {} holds another plan kind, and this op consumes an attention plan",
                 id.0
             ),
             None => panic!(

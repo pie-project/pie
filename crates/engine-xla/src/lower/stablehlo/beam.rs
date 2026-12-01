@@ -10,7 +10,9 @@
 //! size are the program's; the set's frozen slots, its pool pages and the
 //! slot the beams write are the fire's (scalars).
 
-use crate::lower::stablehlo::hlo::{Built, Cmp, Combine, Elem, Fold, Func, GatherDims, ScatterDims, Val};
+use crate::lower::stablehlo::hlo::{
+    Built, Cmp, Combine, Elem, Fold, Func, GatherDims, ScatterDims, Val,
+};
 
 /// What `BEAM-PAGE-LISTS.md` §7 calls each lane's fault (as
 /// `engine::beam::fault`).

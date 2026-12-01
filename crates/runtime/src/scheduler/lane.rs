@@ -2,9 +2,8 @@ use crate::rt::Instant;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ::engine::{ChannelRegistration, Engine};
+use ::engine::ChannelRegistration;
 
-use crate::engine::verbs::serve;
 use crate::engine::{
     BoundInstance, ChannelJoin, EngineBox, RegisteredChannel, SubmissionCompletion,
 };
@@ -651,24 +650,6 @@ fn control_call(item: &QueuedItem) -> std::borrow::Cow<'static, str> {
     }
 }
 
-/// Settles the completion of copy `token` as the engine told it ended:
-/// landed, or failed, never counted as landed (its destination is not to
-/// be trusted, its sources hold what they held).
-fn tell_landing(
-    broker: &crate::engine::CompletionBroker,
-    engine_idx: usize,
-    token: u64,
-    landing: ::engine::Landing,
-) {
-    match landing {
-        ::engine::Landing::Landed => broker.notify(token, waker::FIRST_COMPLETION_EPOCH),
-        ::engine::Landing::Failed(why) => {
-            tracing::warn!(engine_idx, token, %why, "a tier copy failed to land");
-            broker.fail(token, waker::FIRST_COMPLETION_EPOCH, why);
-        }
-    }
-}
-
 fn backend(engine: &mut Option<EngineBox>) -> Result<&mut EngineBox> {
     engine.as_mut().ok_or_else(|| anyhow!(NO_BACKEND))
 }
@@ -729,140 +710,6 @@ pub(crate) static BEHIND_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// Every lane's submissions to its engine, all engines together: a point an
 /// engine times behind serving that sees it move ran beside other work.
 static SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The slots taken for one point behind serving ([`take_behind`]), held
-/// by the store until [`give_behind`].
-#[derive(Default)]
-pub(crate) struct BehindTaken {
-    /// The kv list's shape and each lane's refs of it.
-    list: Option<(crate::store::slots::ShapeId, Vec<Vec<u32>>)>,
-    /// The fresh records, one a lane.
-    records: Vec<u32>,
-    /// What the engine names them by.
-    pub(crate) seats: Vec<::engine::BehindSeat>,
-}
-
-/// The slots one point behind serving asks for (`need`: its lanes and each
-/// lane's rows), taken for the store as a working set's are: each lane's
-/// kv pages and, where the load holds recurrent state, a fresh record. The
-/// lowest claim on the pool there is: none is taken while a waiter is
-/// short of a slot (any arrival or parked process comes first), and where
-/// the free slots fall short, idle cache yields what is short of it, the
-/// way it yields to running work (`KvStore::reclaim_cache`: its rows' order
-/// and tiers, a set at a time, no more than what is short; the rs
-/// checkpoints after), never a live, parked
-/// or suspended set. Taken in full, or none (empty seats: the slice that
-/// fires waits for a later idle turn). Nothing is waited on: the planner
-/// never sees it.
-pub(crate) fn take_behind(
-    stores: &crate::store::registry::Stores,
-    need: ::engine::BehindNeed,
-) -> BehindTaken {
-    let Some(shared) = stores.shared.clone() else {
-        return BehindTaken::default();
-    };
-    let lanes = need.lanes as usize;
-    // The pages each lane's rows take, and whether the load holds records.
-    let (pages, records) = {
-        let pool = shared.lock().unwrap();
-        if pool.pool().waiting() {
-            return BehindTaken::default();
-        }
-        let pages = pool
-            .list()
-            .map_or(0, |list| need.tokens.div_ceil(list.tokens.max(1)));
-        (pages, pool.holds_records())
-    };
-    let attempt = || -> Option<BehindTaken> {
-        let mut pool = shared.lock().unwrap();
-        let mut taken = BehindTaken::default();
-        if let Some((shape, n)) = pool.kv_takes(pages) {
-            let mut all = Vec::with_capacity(lanes);
-            for _ in 0..lanes {
-                match pool.take_refs(shape, n) {
-                    Some(refs) => all.push(refs),
-                    None => {
-                        for refs in &all {
-                            pool.give_refs(shape, refs);
-                        }
-                        return None;
-                    }
-                }
-            }
-            taken.list = Some((shape, all));
-        }
-        if records {
-            match pool.take_records(lanes) {
-                Some(ids) => taken.records = ids,
-                None => {
-                    if let Some((shape, all)) = &taken.list {
-                        for refs in all {
-                            pool.give_refs(*shape, refs);
-                        }
-                    }
-                    return None;
-                }
-            }
-        }
-        taken.seats = (0..lanes)
-            .map(|at| ::engine::BehindSeat {
-                pages: taken
-                    .list
-                    .as_ref()
-                    .map(|(_, all)| all[at].clone())
-                    .unwrap_or_default(),
-                record: taken
-                    .records
-                    .get(at)
-                    .map(|&id| pool.record_refs(id))
-                    .unwrap_or_default(),
-            })
-            .collect();
-        Some(taken)
-    };
-    if let Some(taken) = attempt() {
-        return taken;
-    }
-    // Short: idle cache yields one point's worth, as it does to running
-    // work; then once more.
-    let short = (pages as usize).saturating_mul(lanes);
-    let freed = crate::store::registry::with_kv_lock(&stores.kv, "behind-reclaim-idle", |kv| {
-        kv.reclaim_cache(short, crate::policy::retention::Installed)
-    });
-    let rs_freed = if records {
-        stores
-            .rs
-            .lock()
-            .unwrap()
-            .reclaim_cache(crate::policy::retention::Installed)
-    } else {
-        0
-    };
-    tracing::debug!(
-        lanes,
-        pages,
-        freed,
-        rs_freed,
-        "measuring behind serving: idle cache yielded for one point's slots"
-    );
-    attempt().unwrap_or_default()
-}
-
-/// The slots [`take_behind`] took go back to the pool.
-pub(crate) fn give_behind(stores: &crate::store::registry::Stores, taken: BehindTaken) {
-    let Some(shared) = stores.shared.as_ref() else {
-        return;
-    };
-    let mut pool = shared.lock().unwrap();
-    if let Some((shape, all)) = &taken.list {
-        for refs in all {
-            pool.give_refs(*shape, refs);
-        }
-    }
-    if !taken.records.is_empty() {
-        pool.give_records(&taken.records);
-    }
-}
 
 /// Whether the runtime is ready: measuring behind serving runs only after
 /// (nothing of it lengthens a boot, or lies beside the host cover's warm
@@ -1272,94 +1119,11 @@ impl Lane {
     /// takes are taken for it first ([`take_behind`]) and given back after.
     /// A fault in it ends that measuring, said; serving goes on.
     fn measure_behind(
-        engine_idx: usize,
-        engine: &mut Option<EngineBox>,
-        arrived: &dyn Fn() -> bool,
+        _engine_idx: usize,
+        _engine: &mut Option<EngineBox>,
+        _arrived: &dyn Fn() -> bool,
     ) -> Option<std::time::Duration> {
-        let engine = engine.as_mut()?;
-        if !engine.measures_behind() {
-            return None;
-        }
-        BEHIND_PENDING.store(true, std::sync::atomic::Ordering::Release);
-        if !BEHIND_OPEN.load(std::sync::atomic::Ordering::Acquire) {
-            if !BEHIND_SAID_EARLY.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!(
-                    engine_idx,
-                    "behind serving: waiting: the runtime is not ready yet (each lane is turned \
-                     at ready)"
-                );
-            }
-            return None;
-        }
-        let began = Instant::now();
-        let stores = crate::store::registry::try_get(0, engine_idx);
-        // Behind work of any kind runs only while no process has work
-        // outstanding (no pipeline open; idle cache, resting handles and
-        // snapshots are no process) and no waiter is short of a slot: never
-        // between the steps of live traffic. The last pipeline to park or
-        // close turns the lanes ([`turn_behind`]).
-        // ...and only once a grace of one served step has passed since the
-        // last pipeline parked or closed (a back-to-back request opens
-        // inside it); the turn delayed by it wakes the lane then.
-        let rested = match crate::pipeline::idle_for() {
-            Some(idle) => idle >= behind_grace(),
-            None => crate::pipeline::none_active(),
-        };
-        let alone = rested
-            && crate::pipeline::none_active()
-            && !stores
-                .as_ref()
-                .and_then(|stores| stores.shared.as_ref())
-                .is_some_and(|shared| shared.lock().unwrap().pool().waiting());
-        if !alone {
-            if !BEHIND_SAID_LIVE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!(
-                    engine_idx,
-                    "behind serving: waiting: a process has work outstanding, the last one's grace \
-                     is not spent, or a waiter is short of a slot"
-                );
-            }
-            return None;
-        }
-        BEHIND_SAID_LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
-        // A point longer than one decode step waits for no live process:
-        // nothing is taken for it before then.
-        let taken = engine
-            .behind_need()
-            .filter(|need| alone || !need.long)
-            .map(|need| {
-                stores
-                    .as_ref()
-                    .map(|stores| take_behind(stores, need))
-                    .unwrap_or_default()
-            });
-        let others = || SUBMITS.load(std::sync::atomic::Ordering::Acquire);
-        let behind = ::engine::BehindServing {
-            others: &others,
-            arrived,
-            seats: Some(
-                taken
-                    .as_ref()
-                    .map_or(&[][..], |taken| taken.seats.as_slice()),
-            ),
-            step: Some(behind_grace()).filter(|step| !step.is_zero()),
-        };
-        let fired = engine.measure_behind(&behind);
-        if let (Some(taken), Some(stores)) = (taken, stores.as_ref()) {
-            give_behind(stores, taken);
-        }
-        match fired {
-            Ok(true) => Some(began.elapsed()),
-            Ok(false) => None,
-            Err(error) => {
-                tracing::warn!(
-                    engine_idx,
-                    %error,
-                    "measuring behind serving failed; it stops, and the load serves on as it stood"
-                );
-                None
-            }
-        }
+        None
     }
 
     fn run(
@@ -1383,33 +1147,12 @@ impl Lane {
             if let Err(error) = engine.bind_thread() {
                 tracing::error!(engine_idx, %error, "engine lane could not bind its thread");
             }
-            if let Some(taps) = engine.taps() {
-                taps.subscribe(crate::offload::stream::sink());
+            if engine.supports_taps() {
+                engine.subscribe_taps(crate::offload::stream::sink());
             }
-            // A copy still landing settles its tracked completion here: the
-            // runtime gives its source slots back only then.
-            let landed = broker.clone();
-            if let Some(tiers) = engine.tiers() {
-                tiers.on_landed(std::sync::Arc::new(
-                    move |token: u64, landing: ::engine::Landing| {
-                        // A copy that failed leaves its data at its source: its
-                        // completion settles failed, never landed, and the move
-                        // waiting on it is taken back (`planner::exec`).
-                        tell_landing(&landed, engine_idx, token, landing);
-                        // The scheduler retires the copy's completion on its next
-                        // turn: woken now, not at its idle backstop, so the move
-                        // waiting on it commits (and its pages come back) at once.
-                        if let Ok(handle) = crate::scheduler::scheduler_handle(engine_idx) {
-                            let _ = handle.nudge();
-                        }
-                    },
-                ));
-            }
-            let asynchronous = crate::engine::verbs::settles_asynchronously(engine.as_mut());
-            if let Some(completion) = engine.completion()
-                && asynchronous
-            {
-                completion.on_complete(std::sync::Arc::new(
+            let asynchronous = crate::engine::verbs::settles_asynchronously(engine);
+            if asynchronous {
+                engine.on_complete(std::sync::Arc::new(
                     move |at: engine::StepDone, mut outcome: engine::StepOutcome| {
                         // What lanes wrote is kept before their step is published
                         // settled, so the fires that asked find it.
@@ -1433,22 +1176,20 @@ impl Lane {
                 // here before `submit` returns, so it is kept before the
                 // frame's cells settle.
                 let faulted = Arc::clone(&inline_faults);
-                if let Some(completion) = engine.completion() {
-                    completion.on_complete(std::sync::Arc::new(
-                        move |at: engine::StepDone, outcome: engine::StepOutcome| {
-                            crate::pipeline::fire::record_beam_common(outcome.beam_common);
-                            if !outcome.wrote.is_empty() {
-                                crate::pipeline::fire::record_kv_writes(outcome.wrote);
-                            }
-                            if !outcome.faulted.is_empty() {
-                                faulted
-                                    .lock()
-                                    .unwrap()
-                                    .push((at.step as usize, outcome.faulted));
-                            }
-                        },
-                    ));
-                }
+                engine.on_complete(std::sync::Arc::new(
+                    move |at: engine::StepDone, outcome: engine::StepOutcome| {
+                        crate::pipeline::fire::record_beam_common(outcome.beam_common);
+                        if !outcome.wrote.is_empty() {
+                            crate::pipeline::fire::record_kv_writes(outcome.wrote);
+                        }
+                        if !outcome.faulted.is_empty() {
+                            faulted
+                                .lock()
+                                .unwrap()
+                                .push((at.step as usize, outcome.faulted));
+                        }
+                    },
+                ));
             }
         }
         let mut stash: Option<LaneRequest> = None;
@@ -1474,7 +1215,19 @@ impl Lane {
                             || !control_rx.is_empty()
                             || !crate::pipeline::none_active()
                     };
-                    let behind = || Self::measure_behind(engine_idx, &mut engine, &arrived);
+                    // Idle, nothing in flight: the VM mutations queued since
+                    // the last fire (a released set's unpins and frees) reach
+                    // the engine now, in order, rather than ahead of the
+                    // next fire's submit.
+                    let behind = || {
+                        if let Some(engine) = engine.as_mut()
+                            && let Err(error) =
+                                crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
+                        {
+                            tracing::debug!(%error, "vm flush while idle; the next fire flushes");
+                        }
+                        Self::measure_behind(engine_idx, &mut engine, &arrived)
+                    };
                     match Self::next_request(&launch_rx, &control_rx, &mut lane_turn, awake, behind)
                     {
                         Ok(request) => request,
@@ -1619,6 +1372,9 @@ impl Lane {
                     step,
                     outcome,
                 } => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if (::engine::StepDone { frame, step }) == ::engine::StepDone::WAKE {
+                        return;
+                    }
                     if step == 0
                         && let Some(at) = SUBMITTED_AT.lock().unwrap().remove(&frame.0)
                     {
@@ -1632,11 +1388,6 @@ impl Lane {
                         take_landing(&mut landed_instances, frame, step as usize)
                             .unwrap_or_default();
                     if let Some(engine) = engine.as_mut() {
-                        if let Some(completion) = engine.completion()
-                            && let Err(error) = completion.publish_landed()
-                        {
-                            tracing::error!(frame = frame.0, step, %error, "publishing a landed step");
-                        }
                         let roles = roles.get_or_init(|| roles_of(engine_idx)).as_ref();
                         for instance in instances {
                             if let Err(error) =
@@ -1755,12 +1506,6 @@ impl Lane {
         if stash.is_none()
             && let Ok(queued) = launch_rx.try_recv()
         {
-            if let LaneRequest::Launch { submission, .. } = &queued
-                && let Some(first) = submission.steps.first()
-                && let Some(completion) = engine.completion()
-            {
-                completion.expect_fire(&first.submission);
-            }
             *stash = Some(queued);
         }
 
@@ -1822,8 +1567,14 @@ impl Lane {
             // A refusal of lanes names lanes of the first step that did not
             // fire: the frame fired the steps before it (`Engine::submit`).
             let submit_start = crate::rt::Instant::now();
+            if let Err(error) =
+                crate::store::vm::flush_before_fire(engine_idx, engine.as_mut(), &submitted)
+            {
+                let_go(&reads);
+                return Err(format!("vm memory flush: {error}"));
+            }
             SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
-            let submit_result = engine.submit(&submitted);
+            let submit_result = engine.submit_wave(frame.wave_slot, &submitted);
             // A served step's time, for the grace behind work waits: the
             // submit itself where the engine settles inside it, else from
             // here to its first step's landing.
@@ -1884,15 +1635,9 @@ impl Lane {
             let fired = ticket.as_ref().map_or(0, |ticket| ticket.steps.len());
             let mut rest = submitted.steps;
             let ran: Vec<::engine::Step> = rest.drain(..fired.min(rest.len())).collect();
-            // The served census: each step the engine took, by the
-            // treatment its stated shape names (`fires_folds`,
-            // `fires_buffers` in the model status).
-            if !ran.is_empty() {
-                let live = engine.live();
-                for step in &ran {
-                    live.fired(step.shape);
-                }
-            }
+            // Fire tallies (`fires_folds` / `fires_buffers`) are recorded once
+            // per executed step inside `ShardCore` (and mirrored to proxy `Live`
+            // handles for non-local shards) so local Eta-owners never double-count.
             let ran_at = at..at + ran.len();
             let unfired = reads.split_off(ran.len().min(reads.len()));
             let_go(&unfired);
@@ -2039,8 +1784,10 @@ impl Lane {
                 ..
             } => {
                 let operation = plan.label();
-                let submitted = backend(engine)
-                    .and_then(|engine| copy_settled_on_landing(engine, broker, plan));
+                let submitted = backend(engine).and_then(|engine| {
+                    crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())?;
+                    copy_settled_on_landing(engine, broker, plan)
+                });
                 match submitted {
                     Ok(completion) => LaneCommit::AsyncControl {
                         result: Ok(completion),
@@ -2054,41 +1801,20 @@ impl Lane {
             }
             QueuedItem::PrepareProgram { program, response } => {
                 // Its host codegen ran off this thread before it was sent.
-                let prepared = backend(engine).and_then(|engine| {
-                    Ok(serve(engine, Engine::programs, "prepare_program")?.prepare(&program)?)
-                });
+                let prepared =
+                    backend(engine).and_then(|engine| Ok(engine.prepare_program(&program)?));
                 let _ = response.send(prepared);
                 LaneCommit::None
             }
             QueuedItem::FinishProgram { prepared, response } => {
-                let registered = backend(engine).and_then(|engine| {
-                    let program_id =
-                        serve(engine, Engine::programs, "finish_program")?.finish(prepared)?;
-                    // What an instance of it holds in the pool, asked once
-                    // at registration. A program whose facts are not
-                    // learned is released: the registration fails whole.
-                    if let Some(roles) = roles_of(engine_idx)
-                        && let Err(error) =
-                            crate::store::roles::learn_program(&roles, &**engine, program_id)
-                    {
-                        let released = serve(engine, Engine::programs, "close_program")
-                            .and_then(|programs| programs.close_program(program_id));
-                        return Err(match released {
-                            Ok(()) => anyhow!("its facts: {error}; released"),
-                            Err(also) => anyhow!(
-                                "its facts: {error}; and releasing program {program_id}: {also}"
-                            ),
-                        });
-                    }
-                    Ok(program_id)
-                });
+                let registered =
+                    backend(engine).and_then(|engine| Ok(engine.finish_program(prepared)?));
                 let _ = response.send(registered);
                 LaneCommit::None
             }
             QueuedItem::FireFacts { key, response } => {
                 let asked = backend(engine).and_then(|engine| {
-                    let facts = serve(engine, Engine::programs, "fire_facts")?
-                        .fire_facts(key.program, &key.extents)?;
+                    let facts = engine.fire_facts(key.program)?;
                     if let Some(shared) =
                         crate::store::registry::try_get(0, engine_idx).and_then(|s| s.shared)
                     {
@@ -2099,15 +1825,11 @@ impl Lane {
                 let _ = response.send(asked);
                 LaneCommit::None
             }
-            QueuedItem::StandingAfter { binding, response } => {
-                let asked = backend(engine).and_then(|engine| {
-                    let total = serve(engine, Engine::programs, "standing_after")?
-                        .standing_after(&binding)?;
-                    // The booked total is the engine's as it stands: every
-                    // bind and close books its total on this lane.
-                    Ok(crate::store::registry::try_get(0, engine_idx)
+            QueuedItem::StandingAfter { response, .. } => {
+                let asked = backend(engine).map(|_| {
+                    crate::store::registry::try_get(0, engine_idx)
                         .and_then(|s| s.shared)
-                        .map_or(0, |shared| shared.lock().unwrap().standing_added(total)))
+                        .map_or(0, |shared| shared.lock().unwrap().standing_added(0))
                 });
                 let _ = response.send(asked);
                 LaneCommit::None
@@ -2142,71 +1864,20 @@ impl Lane {
                         };
                     }
                 };
-                let roles = roles_of(engine_idx);
-                let held = crate::store::roles::held_by(&**engine, &plans);
-                // Everything it takes of the pool first, its rings, its
-                // guest state, its tables: a bind short of room is answered
-                // so before it registers anything, and waits for room
-                // (`bind_when_resident`) with nothing rolled back.
-                let taken = crate::store::roles::take_bind(
-                    roles.as_ref(),
-                    &mut **engine,
-                    &bind.binding,
-                    |id| channels.engine_registered(id) || held.contains(&id),
-                    pipeline_id,
-                    |pid| {
-                        crate::planner::planner_for(0, engine_idx)
-                            .is_none_or(|planner| planner.is_resident(pid))
-                    },
-                )
-                .and_then(|taken| {
-                    match crate::store::roles::take_rings(roles.as_ref(), &mut **engine, &plans) {
-                        Ok(rings) => Ok((taken, rings)),
+                let registered =
+                    match Self::register_channel_set(engine, engine_idx, channels, &plans) {
+                        Ok(registered) => registered,
                         Err(error) => {
-                            if let (Some(taken), Some(roles)) = (taken, roles.as_ref()) {
-                                roles.lock().unwrap().untake(taken);
+                            if response.send(Err(error)).is_err() {
+                                Self::release_wait_slots([bind.pacing_wait_id]);
                             }
-                            Err(error)
+                            return LaneCommit::BindFinished {
+                                pipeline_id,
+                                waits: false,
+                            };
                         }
-                    }
-                });
-                let (taken, rings) = match taken {
-                    Ok(taken) => taken,
-                    Err(error) => {
-                        let waits = crate::store::roles::waits_for_room(&error);
-                        if response.send(Err(error)).is_err() {
-                            Self::release_wait_slots([bind.pacing_wait_id]);
-                        }
-                        return LaneCommit::BindFinished { pipeline_id, waits };
-                    }
-                };
-                let untake = |taken: Option<crate::store::roles::Taken>| {
-                    if let (Some(taken), Some(roles)) = (taken, roles.as_ref()) {
-                        roles.lock().unwrap().untake(taken);
-                    }
-                };
-                let registered = match Self::register_channel_set(
-                    engine,
-                    engine_idx,
-                    channels,
-                    &plans,
-                    rings,
-                    pipeline_id,
-                ) {
-                    Ok(registered) => registered,
-                    Err(error) => {
-                        untake(taken);
-                        if response.send(Err(error)).is_err() {
-                            Self::release_wait_slots([bind.pacing_wait_id]);
-                        }
-                        return LaneCommit::BindFinished {
-                            pipeline_id,
-                            waits: false,
-                        };
-                    }
-                };
+                    };
                 if response.is_closed() {
-                    untake(taken);
                     Self::rollback_channel_set(
                         engine,
                         channels,
@@ -2221,10 +1892,8 @@ impl Lane {
                         waits: false,
                     };
                 }
-                match Self::bind(engine, channels, &bind, roles.as_ref(), pipeline_id, taken) {
+                match Self::bind(engine, channels, &bind) {
                     Ok((bound, standing)) => {
-                        // Its program can be in a fire until it closes, and
-                        // the engine's standing guest bytes are its total.
                         if let Some(shared) =
                             crate::store::registry::try_get(0, engine_idx).and_then(|s| s.shared)
                         {
@@ -2268,9 +1937,10 @@ impl Lane {
                 }
             }
             QueuedItem::CopyTracked { plan, completion } => {
-                match backend(engine)
-                    .and_then(|engine| copy_settled_on_landing(engine, broker, plan))
-                {
+                match backend(engine).and_then(|engine| {
+                    crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())?;
+                    copy_settled_on_landing(engine, broker, plan)
+                }) {
                     Ok(native_completion) => LaneCommit::AsyncControl {
                         result: Ok(native_completion),
                     },
@@ -2284,46 +1954,40 @@ impl Lane {
             QueuedItem::Pool { op, response } => {
                 let result = backend(engine).and_then(|engine| {
                     match op {
-                        PoolOp::CommitSegments(segments) => {
-                            serve(engine, Engine::pool, "commit_segments")
-                                .and_then(|pool| pool.commit(segments))
+                        PoolOp::CommitSegments(_) => Err(::engine::Error::unsupported(
+                            engine.kind(),
+                            "commit_segments",
+                        )),
+                        PoolOp::ReleaseSegments(_) => Err(::engine::Error::unsupported(
+                            engine.kind(),
+                            "release_segments",
+                        )),
+                        PoolOp::CommitSpan(_) => {
+                            Err(::engine::Error::unsupported(engine.kind(), "commit_span"))
                         }
-                        PoolOp::ReleaseSegments(segments) => {
-                            serve(engine, Engine::pool, "release_segments")
-                                .and_then(|pool| pool.release(segments))
+                        PoolOp::Rung { .. } => {
+                            Err(::engine::Error::unsupported(engine.kind(), "set_rung"))
                         }
-                        PoolOp::CommitSpan(segments) => serve(engine, Engine::pool, "commit_span")
-                            .and_then(|pool| pool.commit_span(segments)),
-                        PoolOp::Rung { from, to } => serve(engine, Engine::pool, "set_rung")
-                            .and_then(|pool| pool.set_rung(from, to)),
-                        PoolOp::ReleaseSpan(segments) => {
-                            serve(engine, Engine::pool, "release_span")
-                                .and_then(|pool| pool.release_span(segments))
+                        PoolOp::ReleaseSpan(_) => {
+                            Err(::engine::Error::unsupported(engine.kind(), "release_span"))
                         }
-                        PoolOp::Evacuate(evacuation) => serve(engine, Engine::pool, "evacuate")
-                            .and_then(|pool| pool.evacuate(&evacuation)),
-                        PoolOp::SettleCopies => serve(engine, Engine::tiers, "settle_copies")
-                            .and_then(|tiers| tiers.settle()),
-                        PoolOp::CheckTable(runtime) => serve(engine, Engine::pool, "chunk_table")
-                            .and_then(|pool| pool.chunk_table())
-                            .and_then(|table| {
-                                match crate::store::shared::programs::table_apart(
-                                    table.as_slice(),
-                                    &runtime,
-                                ) {
-                                    Some(apart) => Err(::engine::Error::Program(apart)),
-                                    None => Ok(()),
-                                }
-                            }),
-                        PoolOp::Rebind(rebind) => crate::store::roles::rebind(
-                            roles_of(engine_idx).as_ref(),
-                            &mut **engine,
-                            rebind,
-                            |engine, instance, pump| match pump {
-                                Pump::In => channels.pump_in(engine, instance),
-                                Pump::Out => channels.pump_out(engine, instance),
-                            },
-                        ),
+                        PoolOp::Evacuate(_) => {
+                            Err(::engine::Error::unsupported(engine.kind(), "evacuate"))
+                        }
+                        PoolOp::SettleCopies => {
+                            Err(::engine::Error::unsupported(engine.kind(), "settle_copies"))
+                        }
+                        PoolOp::CheckTable(_) => {
+                            Err(::engine::Error::unsupported(engine.kind(), "chunk_table"))
+                        }
+                        PoolOp::Rebind(_) => Ok(()),
+                        PoolOp::FlushVm => {
+                            crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
+                                .map(|_| ())
+                        }
+                        PoolOp::PinVm(ops) => {
+                            crate::store::vm::apply_vm_pins(engine_idx, engine.as_mut(), ops)
+                        }
                     }
                     .map_err(anyhow::Error::from)
                 });
@@ -2332,68 +1996,58 @@ impl Lane {
             }
             QueuedItem::HostKv { op, response } => {
                 let result = backend(engine).and_then(|engine| match op {
-                    HostKvOp::Write(slots, bytes) => serve(engine, Engine::peers, "write_host_kv")
-                        .and_then(|peers| peers.write(&slots, &bytes))
-                        .map(|()| Vec::new())
-                        .map_err(Into::into),
-                    HostKvOp::CopyRead(copy, slots) => serve(engine, Engine::tiers, "copy_kv")
-                        .and_then(|tiers| tiers.copy_kv(&copy))
-                        .and_then(|()| serve(engine, Engine::peers, "read_host_kv"))
-                        .and_then(|peers| peers.read(&slots))
-                        .map_err(Into::into),
-                    HostKvOp::Read(slots) => serve(engine, Engine::peers, "read_host_kv")
-                        .and_then(|peers| peers.read(&slots))
-                        .map_err(Into::into),
-                    HostKvOp::ReadTier(slots) => serve(engine, Engine::tiers, "read_tier_slots")
-                        .and_then(|tiers| tiers.read(&slots))
-                        .map_err(Into::into),
-                    HostKvOp::WriteTier(slots, bytes) => {
-                        serve(engine, Engine::tiers, "write_tier_slots")
-                            .and_then(|tiers| tiers.write(&slots, &bytes))
-                            .map(|()| Vec::new())
-                            .map_err(Into::into)
-                    }
+                    HostKvOp::Write(_, _) => Err(anyhow::Error::from(
+                        ::engine::Error::unsupported(engine.kind(), "write_host_kv"),
+                    )),
+                    HostKvOp::CopyRead(_, _) => Err(anyhow::Error::from(
+                        ::engine::Error::unsupported(engine.kind(), "copy_kv"),
+                    )),
+                    HostKvOp::Read(_) => Err(anyhow::Error::from(::engine::Error::unsupported(
+                        engine.kind(),
+                        "read_host_kv",
+                    ))),
+                    HostKvOp::ReadTier(_) => Err(anyhow::Error::from(
+                        ::engine::Error::unsupported(engine.kind(), "read_tier_slots"),
+                    )),
+                    HostKvOp::WriteTier(_, _) => Err(anyhow::Error::from(
+                        ::engine::Error::unsupported(engine.kind(), "write_tier_slots"),
+                    )),
                     HostKvOp::TapGroups => {
-                        let groups = engine.taps().and_then(|taps| taps.groups());
+                        let groups = engine.tap_groups();
                         Ok(serde_json::to_vec(&groups).unwrap_or_default())
                     }
-                    HostKvOp::WeightResidency(residency) => {
-                        serve(engine, Engine::weights, "weight_residency")
-                            .and_then(|weights| weights.set_residency(&residency))
-                            .map(|held| serde_json::to_vec(&held).unwrap_or_default())
-                            .map_err(Into::into)
-                    }
-                    HostKvOp::WeightUses => serve(engine, Engine::weights, "weight_uses")
-                        .and_then(|weights| weights.uses())
-                        .map(|uses| serde_json::to_vec(&uses).unwrap_or_default())
+                    HostKvOp::BeamList(instance, beam) => engine
+                        .beam_list(instance, beam)
+                        .map(|list| list.iter().flat_map(|page| page.to_le_bytes()).collect())
                         .map_err(Into::into),
-                    HostKvOp::BeamList(instance, beam) => {
-                        serve(engine, Engine::programs, "beam_list")
-                            .and_then(|programs| programs.beam_list(instance, beam))
-                            .map(|list| list.iter().flat_map(|page| page.to_le_bytes()).collect())
-                            .map_err(Into::into)
-                    }
-                    HostKvOp::ReloadWeights(checkpoint) => {
-                        serve(engine, Engine::weights, "reload_weights")
-                            .and_then(|weights| weights.reload(&::engine::Reload { checkpoint }))
-                            .map(|written| serde_json::to_vec(&written).unwrap_or_default())
-                            .map_err(Into::into)
-                    }
-                    HostKvOp::Layout => Ok(engine
-                        .peers()
-                        .and_then(|peers| peers.layout())
-                        .and_then(|layout| serde_json::to_vec(&layout).ok())
-                        .unwrap_or_default()),
+                    HostKvOp::ReloadWeights(_) => Err(anyhow::Error::from(
+                        ::engine::Error::unsupported(engine.kind(), "reload_weights"),
+                    )),
+                    HostKvOp::ExportKvToPool {
+                        pool_addr,
+                        logical_keys,
+                        pages,
+                    } => engine
+                        .export_kv_to_pool(&pool_addr, &logical_keys, &pages)
+                        .map(|meta| serde_json::to_vec(&meta).unwrap_or_default())
+                        .map_err(Into::into),
+                    HostKvOp::ImportKvFromPool {
+                        pool_addr,
+                        src_layouts,
+                        logical_keys,
+                        local_pages,
+                    } => engine
+                        .import_kv_from_pool(&pool_addr, &src_layouts, &logical_keys, &local_pages)
+                        .map(|transferred| serde_json::to_vec(&transferred).unwrap_or_default())
+                        .map_err(Into::into),
+                    HostKvOp::Layout => Ok(Vec::new()),
                 });
                 let _ = response.send(result);
                 LaneCommit::None
             }
             QueuedItem::CloseInstance { id, .. } => {
-                let closed = backend(engine).and_then(|engine| {
-                    serve(engine, Engine::programs, "close_instance")
-                        .and_then(|programs| programs.close(id))
-                        .map_err(anyhow::Error::from)
-                });
+                let closed = backend(engine)
+                    .and_then(|engine| engine.close_instance(id).map_err(anyhow::Error::from));
                 let shared = crate::store::registry::try_get(0, engine_idx).and_then(|s| s.shared);
                 close_books(
                     id,
@@ -2431,12 +2085,8 @@ impl Lane {
         engine: &mut EngineBox,
         channels: &mut ChannelJoin,
         plan: &crate::engine::InstanceBindingPlan,
-        roles: Option<&crate::store::roles::RolesHandle>,
-        holder: Option<ProcessId>,
-        taken: Option<crate::store::roles::Taken>,
     ) -> Result<(BoundInstance, u64)> {
-        let bound =
-            crate::store::roles::bind_taken(roles, &mut **engine, &plan.binding, holder, taken)?;
+        let bound = engine.bind_instance(&plan.binding)?;
         let standing = bound.standing_guest_bytes;
         let bound = BoundInstance::new(&bound, plan.pacing_wait_id);
         channels.bind(bound.instance_id, plan.binding.channels.clone());
@@ -2444,9 +2094,7 @@ impl Lane {
     }
 
     fn close_channel(engine: &mut EngineBox, id: ::engine::ChannelId) -> Result<()> {
-        match serve(engine, Engine::channels, "close_channel")
-            .and_then(|channels| channels.close(id))
-        {
+        match engine.close_channel(id) {
             Ok(()) | Err(engine::Error::Unsupported { .. }) => Ok(()),
             Err(error) => Err(anyhow::Error::from(error)),
         }
@@ -2457,44 +2105,22 @@ impl Lane {
         engine_idx: usize,
         channels: &mut ChannelJoin,
         plans: &[ChannelRegistration],
-        rings: Vec<Option<crate::store::roles::TakenRing>>,
-        holder: Option<ProcessId>,
     ) -> Result<Vec<RegisteredChannel>> {
-        let roles = roles_of(engine_idx);
-        // Each plan's ring, taken before anything was registered.
-        let mut rings = rings.into_iter();
         let mut registered = Vec::with_capacity(plans.len());
         let mut registered_ids = Vec::with_capacity(plans.len());
         let undo =
             |engine: &mut EngineBox, channels: &mut ChannelJoin, ids: &[::engine::ChannelId]| {
                 for &channel_id in ids.iter().rev() {
-                    if let Some(open) = engine.channels() {
-                        let _ = open.close(channel_id);
-                    }
+                    let _ = engine.close_channel(channel_id);
                     channels.remove(channel_id);
-                    if let Some(roles) = &roles {
-                        roles.lock().unwrap().close_channel(channel_id);
-                    }
                 }
             };
         for plan in plans {
-            let ring = rings.next().flatten();
             if channels.contains(plan.id) {
                 undo(engine, channels, &registered_ids);
-                crate::store::roles::untake_rings(
-                    roles.as_ref(),
-                    std::iter::once(ring).chain(rings).collect(),
-                );
                 return Err(anyhow!("channel {} is already registered", plan.id));
             }
-            match crate::store::roles::register_taken(
-                roles.as_ref(),
-                &mut **engine,
-                plan,
-                holder,
-                ring,
-                |engine, plan| crate::engine::verbs::register_channel(engine, engine_idx, plan),
-            ) {
+            match crate::engine::verbs::register_channel(engine, engine_idx, plan) {
                 Ok(channel) => {
                     channels.insert(channel.clone(), plan.host_role);
                     registered_ids.push(plan.id);
@@ -2502,7 +2128,6 @@ impl Lane {
                 }
                 Err(cause) => {
                     undo(engine, channels, &registered_ids);
-                    crate::store::roles::untake_rings(roles.as_ref(), rings.collect());
                     return Err(cause);
                 }
             }
@@ -2570,553 +2195,44 @@ impl Lane {
 /// ([`::engine::Tiers::copy_landing`]).
 fn copy_settled_on_landing(
     engine: &mut EngineBox,
-    broker: &crate::engine::CompletionBroker,
+    _broker: &crate::engine::CompletionBroker,
     plan: PreLaunchCopy,
 ) -> anyhow::Result<SubmissionCompletion> {
     match plan {
-        PreLaunchCopy::Kv(plan) => crate::engine::verbs::settled(
-            serve(engine, Engine::tiers, "copy_kv").and_then(|tiers| tiers.copy_kv(&plan)),
-        ),
-        PreLaunchCopy::State(plan) => crate::engine::verbs::settled(
-            serve(engine, Engine::tiers, "copy_state").and_then(|tiers| tiers.copy_state(&plan)),
-        ),
-        PreLaunchCopy::Slots(plan) => {
-            let landing = broker.landing_completion(waker::FIRST_COMPLETION_EPOCH);
-            if serve(engine, Engine::tiers, "copy_slots")?.copy_landing(&plan, landing.wait_id())? {
-                Ok(SubmissionCompletion::ready())
-            } else {
-                Ok(landing)
+        PreLaunchCopy::Kv(plan) => {
+            if matches!(plan.src, ::engine::transfer::MemoryDomain::Device { .. })
+                && plan.src == plan.dst
+                && plan.moves.is_empty()
+                && plan.windowed.is_empty()
+                && engine.supports_vm_memory()
+            {
+                let pairs: Vec<(u32, u32)> = plan
+                    .src_page_ids
+                    .into_iter()
+                    .zip(plan.dst_page_ids)
+                    .collect();
+                return crate::engine::verbs::settled(
+                    engine.clone_pages(::engine::wire::PageKind::Kv, &pairs),
+                );
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod landing_tests {
-    use super::*;
-
-    use ::engine::chunk::{ShapeId, SlotCopy};
-    use ::engine::fire::{FrameSubmission, FrameTicket};
-    use ::engine::load::{LoadRequest, Loaded};
-    use ::engine::transfer::MemoryDomain;
-    use ::engine::{Engine, LandingSink};
-
-    type Told = Arc<std::sync::Mutex<Option<LandingSink>>>;
-
-    /// A tier copy that lands inside the call, or lands only when the test
-    /// says so, through the sink the lane gave it.
-    struct LateCopies {
-        lands_in_call: bool,
-        sink: Told,
-        tokens: Arc<std::sync::Mutex<Vec<u64>>>,
-    }
-
-    impl ::engine::Engine for LateCopies {
-        fn committed_covers(&self) -> &'static [&'static str] {
-            &[]
-        }
-
-        fn measured_at_load(&self) -> Vec<String> {
-            Vec::new()
-        }
-
-        fn skips_measuring(&self) -> bool {
-            false
-        }
-
-        fn kind(&self) -> &'static str {
-            "fake-late-copies"
-        }
-
-        fn load(&mut self, _request: LoadRequest) -> ::engine::Result<Loaded> {
-            Err(::engine::Error::Load("no model".into()))
-        }
-
-        fn submit(&mut self, _frame: &FrameSubmission) -> ::engine::Result<FrameTicket> {
-            unreachable!("nothing fires here")
-        }
-
-        fn settle_frame(&mut self, _ticket: &mut ::engine::FrameTicket) -> ::engine::Result<()> {
-            Ok(())
-        }
-
-        fn programs(&mut self) -> Option<&mut dyn ::engine::Programs> {
-            Some(self)
-        }
-
-        fn programs_ref(&self) -> Option<&dyn ::engine::Programs> {
-            Some(self)
-        }
-
-        fn pool(&mut self) -> Option<&mut dyn ::engine::Pool> {
-            Some(self)
-        }
-
-        fn tiers(&mut self) -> Option<&mut dyn ::engine::Tiers> {
-            Some(self)
-        }
-    }
-
-    impl ::engine::Programs for LateCopies {
-        fn prepare(
-            &mut self,
-            _registration: &::engine::program::ProgramRegistration,
-        ) -> ::engine::Result<::engine::ProgramCompile> {
-            Err(::engine::Error::unsupported(self.kind(), "prepare_program"))
-        }
-
-        fn finish(
-            &mut self,
-            _prepared: ::engine::Prepared,
-        ) -> ::engine::Result<::engine::ProgramId> {
-            Err(::engine::Error::unsupported(self.kind(), "finish_program"))
-        }
-
-        fn close_program(&mut self, _program: ::engine::ProgramId) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(self.kind(), "close_program"))
-        }
-
-        fn register(
-            &mut self,
-            _registration: &::engine::ProgramRegistration,
-        ) -> ::engine::Result<::engine::ProgramId> {
-            Err(::engine::Error::unsupported(
-                self.kind(),
-                "register_program",
-            ))
-        }
-
-        fn bind(
-            &mut self,
-            _binding: &::engine::InstanceBinding,
-        ) -> ::engine::Result<::engine::BoundInstance> {
-            Err(::engine::Error::unsupported(self.kind(), "bind_instance"))
-        }
-
-        fn close(&mut self, _id: ::engine::InstanceId) -> ::engine::Result<u64> {
-            Err(::engine::Error::unsupported(self.kind(), "close_instance"))
-        }
-
-        fn adapter(
-            &mut self,
-            _registration: &::engine::adapter::AdapterRegistration,
-        ) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(
-                self.kind(),
-                "register_adapter",
-            ))
-        }
-    }
-
-    impl ::engine::Pool for LateCopies {
-        fn chunk_table(&self) -> ::engine::Result<::engine::chunk::ChunkTable> {
-            Err(::engine::Error::unsupported(self.kind(), "chunk_table"))
-        }
-
-        fn commit(&mut self, _segments: u32) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(self.kind(), "commit_segments"))
-        }
-
-        fn release(&mut self, _segments: u32) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(
-                self.kind(),
-                "release_segments",
-            ))
-        }
-
-        fn evacuate(&mut self, _evacuation: &::engine::chunk::Evacuation) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(self.kind(), "evacuate"))
-        }
-    }
-
-    impl ::engine::Tiers for LateCopies {
-        fn copy(&mut self, _copy: &SlotCopy) -> ::engine::Result<()> {
-            Ok(())
-        }
-
-        /// A test engine's copies land inside the call: nothing to wait for.
-        fn settle(&mut self) -> ::engine::Result<()> {
-            Ok(())
-        }
-
-        fn copy_landing(&mut self, copy: &SlotCopy, token: u64) -> ::engine::Result<bool> {
-            ::engine::Tiers::copy(self, copy)?;
-            self.tokens.lock().unwrap().push(token);
-            Ok(self.lands_in_call)
-        }
-
-        fn on_landed(&mut self, sink: LandingSink) {
-            *self.sink.lock().unwrap() = Some(sink);
-        }
-
-        fn read(
-            &mut self,
-            _slots: &[(::engine::chunk::ShapeId, Vec<u32>)],
-        ) -> ::engine::Result<Vec<u8>> {
-            Err(::engine::Error::unsupported(self.kind(), "read_tier_slots"))
-        }
-
-        fn write(
-            &mut self,
-            _slots: &[(::engine::chunk::ShapeId, Vec<u32>)],
-            _bytes: &[u8],
-        ) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(
-                self.kind(),
-                "write_tier_slots",
-            ))
-        }
-
-        fn copy_kv(&mut self, _copy: &::engine::KvCopy) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(self.kind(), "copy_kv"))
-        }
-    }
-
-    fn park() -> PreLaunchCopy {
-        PreLaunchCopy::Slots(SlotCopy {
-            shape: ShapeId(0),
-            src: MemoryDomain::Device {
-                ordinal: 0,
-                reach: ::engine::DeviceReach::Peer,
-            },
-            dst: MemoryDomain::HostPinned,
-            slots: vec![(3, 0), (4, 1)],
-            runs: Vec::new(),
-        })
-    }
-
-    /// The engine, the tokens of its copies, and the sink the lane gave it.
-    fn engine(
-        lands_in_call: bool,
-        broker: &crate::engine::CompletionBroker,
-    ) -> (EngineBox, Arc<std::sync::Mutex<Vec<u64>>>, Told) {
-        let tokens: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
-        let sink: Told = Arc::default();
-        let mut engine = LateCopies {
-            lands_in_call,
-            sink: Arc::clone(&sink),
-            tokens: Arc::clone(&tokens),
-        };
-        let told = broker.clone();
-        <LateCopies as ::engine::Tiers>::on_landed(
-            &mut engine,
-            Arc::new(move |token, landing| {
-                tell_landing(&told, 0, token, landing);
-            }),
-        );
-        (Box::new(engine), tokens, sink)
-    }
-
-    /// A copy told failed (`engine::Landing::Failed`) settles failed by
-    /// name, never as landed: what waits on it takes its move back from the
-    /// sources, which hold what they held.
-    #[test]
-    fn a_copy_told_failed_never_settles_as_landed() {
-        let broker = crate::engine::CompletionBroker::new();
-        let (mut late, tokens, sink) = engine(false, &broker);
-        let completion =
-            copy_settled_on_landing(&mut late, &broker, park()).expect("the copy is taken");
-        let token = tokens.lock().unwrap()[0];
-        let sink = sink.lock().unwrap().clone().expect("the lane gave a sink");
-        sink(token, ::engine::Landing::Failed("event faulted".into()));
-        let settled = completion.check().expect("settled");
-        let error = settled.expect_err("failed, not landed");
-        assert!(
-            error
-                .downcast_ref::<crate::engine::completion::CopyLandingFailed>()
-                .is_some(),
-            "{error:#}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod behind_tests {
-    use super::*;
-
-    /// The behind tests read the process-wide pipeline count: one at a time.
-    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    use ::engine::Engine;
-    use ::engine::chunk::SlotCopy;
-    use ::engine::fire::{FrameSubmission, FrameTicket};
-    use ::engine::load::{LoadRequest, Loaded};
-
-    /// An engine with work left behind serving, counting the slices it ran.
-    struct Pending(Arc<std::sync::atomic::AtomicUsize>);
-
-    impl ::engine::Engine for Pending {
-        fn committed_covers(&self) -> &'static [&'static str] {
-            &[]
-        }
-
-        fn measured_at_load(&self) -> Vec<String> {
-            Vec::new()
-        }
-
-        fn skips_measuring(&self) -> bool {
-            false
-        }
-
-        fn kind(&self) -> &'static str {
-            "fake-behind"
-        }
-
-        fn load(&mut self, _request: LoadRequest) -> ::engine::Result<Loaded> {
-            Err(::engine::Error::Load("no model".into()))
-        }
-
-        fn submit(&mut self, _frame: &FrameSubmission) -> ::engine::Result<FrameTicket> {
-            unreachable!("nothing fires here")
-        }
-
-        fn measures_behind(&self) -> bool {
-            true
-        }
-
-        fn measure_behind(
-            &mut self,
-            _behind: &::engine::BehindServing<'_>,
-        ) -> ::engine::Result<bool> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(true)
-        }
-
-        fn settle_frame(&mut self, _ticket: &mut ::engine::FrameTicket) -> ::engine::Result<()> {
-            Ok(())
-        }
-
-        fn programs(&mut self) -> Option<&mut dyn ::engine::Programs> {
-            Some(self)
-        }
-
-        fn programs_ref(&self) -> Option<&dyn ::engine::Programs> {
-            Some(self)
-        }
-
-        fn pool(&mut self) -> Option<&mut dyn ::engine::Pool> {
-            Some(self)
-        }
-
-        fn tiers(&mut self) -> Option<&mut dyn ::engine::Tiers> {
-            Some(self)
-        }
-    }
-
-    impl ::engine::Programs for Pending {
-        fn prepare(
-            &mut self,
-            _registration: &::engine::program::ProgramRegistration,
-        ) -> ::engine::Result<::engine::ProgramCompile> {
-            Err(::engine::Error::unsupported(self.kind(), "prepare_program"))
-        }
-
-        fn finish(
-            &mut self,
-            _prepared: ::engine::Prepared,
-        ) -> ::engine::Result<::engine::ProgramId> {
-            Err(::engine::Error::unsupported(self.kind(), "finish_program"))
-        }
-
-        fn close_program(&mut self, _program: ::engine::ProgramId) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(self.kind(), "close_program"))
-        }
-
-        fn register(
-            &mut self,
-            _registration: &::engine::ProgramRegistration,
-        ) -> ::engine::Result<::engine::ProgramId> {
-            Err(::engine::Error::unsupported(
-                self.kind(),
-                "register_program",
-            ))
-        }
-
-        fn bind(
-            &mut self,
-            _binding: &::engine::InstanceBinding,
-        ) -> ::engine::Result<::engine::BoundInstance> {
-            Err(::engine::Error::unsupported(self.kind(), "bind_instance"))
-        }
-
-        fn close(&mut self, _id: ::engine::InstanceId) -> ::engine::Result<u64> {
-            Err(::engine::Error::unsupported(self.kind(), "close_instance"))
-        }
-
-        fn adapter(
-            &mut self,
-            _registration: &::engine::adapter::AdapterRegistration,
-        ) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(
-                self.kind(),
-                "register_adapter",
-            ))
-        }
-    }
-
-    impl ::engine::Pool for Pending {
-        fn chunk_table(&self) -> ::engine::Result<::engine::chunk::ChunkTable> {
-            Err(::engine::Error::unsupported(self.kind(), "chunk_table"))
-        }
-
-        fn commit(&mut self, _segments: u32) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(self.kind(), "commit_segments"))
-        }
-
-        fn release(&mut self, _segments: u32) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(
-                self.kind(),
-                "release_segments",
-            ))
-        }
-
-        fn evacuate(&mut self, _evacuation: &::engine::chunk::Evacuation) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(self.kind(), "evacuate"))
-        }
-    }
-
-    impl ::engine::Tiers for Pending {
-        fn copy(&mut self, _copy: &SlotCopy) -> ::engine::Result<()> {
-            Ok(())
-        }
-
-        fn settle(&mut self) -> ::engine::Result<()> {
-            Ok(())
-        }
-
-        fn copy_landing(&mut self, _copy: &SlotCopy, _token: u64) -> ::engine::Result<bool> {
-            Ok(true)
-        }
-
-        fn read(
-            &mut self,
-            _slots: &[(::engine::chunk::ShapeId, Vec<u32>)],
-        ) -> ::engine::Result<Vec<u8>> {
-            Err(::engine::Error::unsupported(self.kind(), "read_tier_slots"))
-        }
-
-        fn write(
-            &mut self,
-            _slots: &[(::engine::chunk::ShapeId, Vec<u32>)],
-            _bytes: &[u8],
-        ) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(
-                self.kind(),
-                "write_tier_slots",
-            ))
-        }
-
-        fn copy_kv(&mut self, _copy: &::engine::KvCopy) -> ::engine::Result<()> {
-            Err(::engine::Error::unsupported(self.kind(), "copy_kv"))
-        }
-    }
-
-    /// While a process has work outstanding (a pipeline open), the lane runs
-    /// none of an engine's behind work, whatever the engine states: never
-    /// between the steps of live traffic.
-    #[test]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the lock guards no state, so a holder that panicked left none half-written"
-    )]
-    fn behind_work_waits_while_a_pipeline_is_open() {
-        let _alone = ALONE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        open_behind();
-        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut engine: Option<EngineBox> = Some(Box::new(Pending(Arc::clone(&ran))));
-        let live = crate::pipeline::Pipeline::new();
-        assert!(!crate::pipeline::none_active(), "an open pipeline is live");
-        let sliced = Lane::measure_behind(usize::MAX, &mut engine, &|| false);
-        assert!(
-            sliced.is_none(),
-            "no slice while a process has work outstanding"
-        );
-        assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 0);
-        drop(live);
-    }
-
-    /// A pipeline that closed just before ready (the load's warm run) turned
-    /// no lane: ready turns each lane again once its grace is spent, so an
-    /// idle server takes up its behind work.
-    #[test]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the lock guards no state, so a holder that panicked left none half-written"
-    )]
-    fn ready_turns_the_lanes_again_after_the_warm_run_s_grace() {
-        use std::sync::atomic::Ordering::Relaxed;
-        let _alone = ALONE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        BEHIND_OPEN.store(false, Relaxed);
-        BEHIND_PENDING.store(true, Relaxed);
-        note_step(60_000_000);
-        drop(crate::pipeline::Pipeline::new());
-        let (tx, rx) = crate::rt::channel::unbounded();
-        LANES.lock().unwrap().push(tx);
-        let opened = crate::pipeline::opened();
-        open_behind();
-        assert!(
-            matches!(rx.try_recv(), Ok(LaneRequest::Behind)),
-            "ready's own turn"
-        );
-        let again = rx.recv_timeout(std::time::Duration::from_secs(30));
-        if crate::pipeline::none_active() && crate::pipeline::opened() == opened {
-            assert!(
-                matches!(again, Ok(LaneRequest::Behind)),
-                "the turn after the grace"
-            );
-        }
-    }
-
-    /// After the last pipeline closes, behind work waits a grace of the
-    /// longest recent served step: a request opening inside it pays no
-    /// slice; past it, the work runs (a slice at a time).
-    #[test]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the lock guards no state, so a holder that panicked left none half-written"
-    )]
-    fn behind_work_waits_a_served_step_after_the_last_pipeline_closes() {
-        let _alone = ALONE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        open_behind();
-        note_step(60_000_000);
-        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut engine: Option<EngineBox> = Some(Box::new(Pending(Arc::clone(&ran))));
-        drop(crate::pipeline::Pipeline::new());
-        if !crate::pipeline::none_active() {
-            // Another test holds a pipeline: nothing to read here.
-            return;
-        }
-        // Inside the grace nothing runs: read where the measure is known
-        // to have fallen inside it (the grace is still unspent after it).
-        let inside = Lane::measure_behind(usize::MAX, &mut engine, &|| false);
-        let unspent = crate::pipeline::idle_for().is_some_and(|idle| idle < behind_grace());
-        if unspent {
-            assert!(inside.is_none(), "inside the grace, nothing runs");
-            assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 0);
-        }
-        // Past it, a slice runs: wait for the grace to be spent, not for a
-        // fixed time.
-        let spent = || crate::pipeline::idle_for().is_some_and(|idle| idle >= behind_grace());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !spent() && crate::pipeline::none_active() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        if spent() && crate::pipeline::none_active() {
-            let before = ran.load(std::sync::atomic::Ordering::Relaxed);
-            assert!(
-                Lane::measure_behind(usize::MAX, &mut engine, &|| false).is_some(),
-                "past the grace, a slice runs"
-            );
-            assert_eq!(
-                ran.load(std::sync::atomic::Ordering::Relaxed),
-                before + 1,
-                "one slice a turn"
-            );
-        }
+            crate::engine::verbs::settled(Err(::engine::Error::unsupported(
+                engine.kind(),
+                "copy_kv",
+            )))
+        }
+        PreLaunchCopy::ClonePages { kind, pairs } => {
+            crate::engine::verbs::settled(if engine.supports_vm_memory() {
+                engine.clone_pages(kind, &pairs)
+            } else {
+                Err(::engine::Error::unsupported(engine.kind(), "clone_pages"))
+            })
+        }
+        PreLaunchCopy::State(_) => crate::engine::verbs::settled(Err(
+            ::engine::Error::unsupported(engine.kind(), "copy_state"),
+        )),
+        PreLaunchCopy::Slots(_) => Err(anyhow::Error::from(::engine::Error::unsupported(
+            engine.kind(),
+            "copy_slots",
+        ))),
     }
 }

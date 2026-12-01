@@ -97,8 +97,7 @@ pub fn param_layouts_of(trace: &Trace) -> BTreeMap<u32, LayoutReq> {
         for cand in &cover.candidates {
             for &(idx, req) in &cand.layout_reqs {
                 if let Some(&v) = cover.ins.get(usize::from(idx))
-                    && let Some(Def::Weight(param)) =
-                        trace.values.get(v.0 as usize).map(|d| &d.def)
+                    && let Some(Def::Weight(param)) = trace.values.get(v.0 as usize).map(|d| &d.def)
                 {
                     out.insert(*param, req);
                 }
@@ -543,12 +542,15 @@ mod tests {
 
         // 1. Valid hot-swap (same LayoutReq, arena <= 4096).
         let arena_v2 = dummy_arena(3072, 0);
-        let plan =
-            validate_reload(&current, &t_ok_v2, &specs_v2, &arena_v2, None, 0).expect("valid reload");
+        let plan = validate_reload(&current, &t_ok_v2, &specs_v2, &arena_v2, None, 0)
+            .expect("valid reload");
         assert_ne!(plan.new_digest, d1);
         assert_ne!(plan.new_schedule_hash, sched_v1);
         assert_eq!(plan.buckets_to_rearm, vec![1, 4, 16]);
-        assert!(plan.cover_fingerprint.starts_with(&plan.new_digest.to_hex()));
+        assert!(
+            plan.cover_fingerprint
+                .starts_with(&plan.new_digest.to_hex())
+        );
 
         // 2. Arena growth rejected.
         let arena_big = dummy_arena(8192, 0);
@@ -560,7 +562,10 @@ mod tests {
         let t_bad_layout = trace_with_layout(Some(LayoutReq::U4g64Tiled), "fused.v2_faster");
         let err = validate_reload(&current, &t_bad_layout, &specs_v2, &arena_v2, None, 0)
             .expect_err("layout change refused");
-        assert!(matches!(err, ReloadError::LayoutReqChanged { param: 0, .. }));
+        assert!(matches!(
+            err,
+            ReloadError::LayoutReqChanged { param: 0, .. }
+        ));
     }
 
     #[test]

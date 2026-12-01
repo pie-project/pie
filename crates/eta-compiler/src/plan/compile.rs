@@ -91,41 +91,7 @@ impl CompiledStage {
     }
 }
 
-/// The library forms a backend's emitters serve: the planner forms a
-/// library region only of a form the backend states, and leaves any other
-/// dataflow to generated regions (what a backend without the form ran
-/// before the form existed).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct LibraryForms {
-    /// A temperature-scaled Gumbel draw over a top-p / top-k cut as one
-    /// `NucleusSample` region (`match_draw_dataflow`).
-    pub draw: bool,
-    /// A lane cut over bf16 rows (an f32 row's cut is every backend's).
-    pub bf16_cut: bool,
-}
-
-impl LibraryForms {
-    /// Every form: what the planner forms where no backend says less.
-    pub const ALL: LibraryForms = LibraryForms {
-        draw: true,
-        bf16_cut: true,
-    };
-
-    /// The forms both `self` and `other` serve.
-    #[must_use]
-    pub const fn and(self, other: LibraryForms) -> LibraryForms {
-        LibraryForms {
-            draw: self.draw && other.draw,
-            bf16_cut: self.bf16_cut && other.bf16_cut,
-        }
-    }
-}
-
-impl Default for LibraryForms {
-    fn default() -> LibraryForms {
-        LibraryForms::ALL
-    }
-}
+pub use eta_ir::artifact::LibraryForms;
 
 pub fn compile_bound(bound: &BoundTrace) -> Vec<CompiledStage> {
     compile_bound_with(bound, LibraryForms::ALL)

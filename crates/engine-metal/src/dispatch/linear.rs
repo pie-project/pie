@@ -106,7 +106,10 @@ impl Run<'_> {
     /// alone: `h` lands as the matmul and the swiglu land it, and the packed
     /// plane between them is left unwritten (nothing past the MLP reads it).
     /// False where they run as their own launches.
-    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), crate::kernels_metal::Error> {
+    pub(super) fn glu_op(
+        &mut self,
+        op: &poem_ir::GluMatch,
+    ) -> Result<(), crate::kernels_metal::Error> {
         match op {
             // The register chain's gate-up landed its SwiGLU already.
             poem_ir::GluMatch {
@@ -318,7 +321,9 @@ impl Run<'_> {
                 *up_cap,
                 self.tensor(*y)?,
             ),
-            poem_ir::GluMatch { .. } => Err(crate::kernels_metal::Error::Unsupported { op: "linear.glu" }),
+            poem_ir::GluMatch { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: "linear.glu" })
+            }
         }
     }
 
@@ -897,10 +902,25 @@ impl Run<'_> {
                 ),
             },
 
+            Linear::RelBias {
+                x,
+                w,
+                heads,
+                d_rel,
+                extent,
+                y,
+            } => linear::rel_bias::rel_bias(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*w)?,
+                *heads,
+                *d_rel,
+                *extent,
+                self.tensor(*y)?,
+            ),
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
-            Linear::RelBias { .. }
-            | Linear::BatchedMatmul { .. }
+            Linear::BatchedMatmul { .. }
             | Linear::MoeRoute {
                 score: poem_ir::RouteScore::SigmoidSink { .. },
                 ..
@@ -922,7 +942,9 @@ impl Run<'_> {
                 ..
             } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             // The forms no builder makes.
-            Linear::Matmul { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            Linear::Matmul { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
             Linear::MoeRoute {
                 logits,
                 experts,
@@ -1069,7 +1091,9 @@ impl Run<'_> {
                 self.tensor(*weights)?,
             ),
             // The forms no builder makes.
-            Linear::MoeRoute { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            Linear::MoeRoute { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
             Linear::GroupRoutes { groups, routes } => {
                 linear::moe::group_routes(self.ctx(), *groups, self.tensor(*routes)?)
             }
@@ -1213,7 +1237,9 @@ impl Run<'_> {
                 )
             }
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            Linear::MoeSelect { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
             Linear::LoraCorrect {
                 x,
                 bank_a,
@@ -1261,7 +1287,9 @@ impl Run<'_> {
                 ),
             },
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            Linear::MoeCombine { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

@@ -454,7 +454,9 @@ fn kernel(
         let sem = b.ref_squeeze(sem)?;
         let per_v = b.i32(per);
         // One chunk (blocked: one piece of a segment in this step's block).
-        let step = |b: &mut crate::lower::stablehlo::mosaic::Body, n: crate::lower::stablehlo::mosaic::V| -> Built<()> {
+        let step = |b: &mut crate::lower::stablehlo::mosaic::Body,
+                    n: crate::lower::stablehlo::mosaic::V|
+         -> Built<()> {
             let slot = b.load(blk.grid.prefetch[2], &[n])?;
             let at = b.muli(slot, per_v)?;
             let first = b.load(blk.grid.prefetch[0], &[n])?;
@@ -610,15 +612,16 @@ fn kernel(
                 let bcol = b.shape_cast(bt, &[hv, c, 1])?;
                 let bb = b.broadcast(bcol, &[hv, c, 128])?;
                 // Key heads spread over their value heads.
-                let spread =
-                    |b: &mut crate::lower::stablehlo::mosaic::Body, x: crate::lower::stablehlo::mosaic::V| -> Built<crate::lower::stablehlo::mosaic::V> {
-                        if rep == 1 {
-                            return Ok(x);
-                        }
-                        let x = b.shape_cast(x, &[hk, 1, c, dk])?;
-                        let x = b.broadcast(x, &[hk, rep, c, dk])?;
-                        b.shape_cast(x, &[hv, c, dk])
-                    };
+                let spread = |b: &mut crate::lower::stablehlo::mosaic::Body,
+                              x: crate::lower::stablehlo::mosaic::V|
+                 -> Built<crate::lower::stablehlo::mosaic::V> {
+                    if rep == 1 {
+                        return Ok(x);
+                    }
+                    let x = b.shape_cast(x, &[hk, 1, c, dk])?;
+                    let x = b.broadcast(x, &[hk, rep, c, dk])?;
+                    b.shape_cast(x, &[hv, c, dk])
+                };
                 let q = spread(b, q)?;
                 let k = spread(b, k)?;
 

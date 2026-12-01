@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use engine_cerebras::kernels_cerebras::compile::stream::{grid, tiled};
 use engine_cpu::Forward;
 use engine_cpu::forward::{StreamLane, StreamStep, Values};
-use engine_cerebras::kernels_cerebras::compile::stream::{grid, tiled};
 use poem_ir::ValueId;
 
 /// diffusers' decode of the pipeline's latent: 64 x 64 pixels.

@@ -223,10 +223,7 @@ pub fn summarize_logits(
         }
     }
     let max_f64 = f64::from(max_logit);
-    let sum_exp: f64 = logits
-        .iter()
-        .map(|&v| (f64::from(v) - max_f64).exp())
-        .sum();
+    let sum_exp: f64 = logits.iter().map(|&v| (f64::from(v) - max_f64).exp()).sum();
     let lse = max_f64 + sum_exp.ln();
     let logprob = |v: f32| (f64::from(v) - lse) as f32;
 
@@ -241,10 +238,8 @@ pub fn summarize_logits(
             }
         }
     }
-    let top_k_out: Vec<(u32, f32, f32)> = top
-        .into_iter()
-        .map(|(id, v)| (id, v, logprob(v)))
-        .collect();
+    let top_k_out: Vec<(u32, f32, f32)> =
+        top.into_iter().map(|(id, v)| (id, v, logprob(v))).collect();
     let (next_logit, next_logprob) = match next_token_id.and_then(|id| logits.get(id as usize)) {
         Some(&v) => (Some(v), Some(logprob(v))),
         None => (None, None),

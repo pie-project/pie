@@ -1,9 +1,9 @@
 use crate::handle::Committed;
 use crate::handle::{RecurrentPool, Tensor};
-use crate::lower::{Lower, lower};
-use crate::run::Run;
 use crate::lower::stablehlo::ssm;
 use crate::lower::stablehlo::tensor::Operand;
+use crate::lower::{Lower, lower};
+use crate::run::Run;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm};
 
@@ -142,6 +142,7 @@ impl Run<'_> {
                 weight,
                 state,
                 bias,
+                coeff: None,
                 conv_width,
                 dilation,
                 epilogue: poem_ir::ConvOut::Silu,
@@ -281,6 +282,7 @@ impl Run<'_> {
                 weight,
                 state,
                 bias,
+                coeff: None,
                 conv_width,
                 dilation,
                 epilogue: poem_ir::ConvOut::Silu,
@@ -476,11 +478,16 @@ impl Run<'_> {
                     })
                 }
             }
+            // A conv with each row's own taps: no lowering here reads them.
+            Ssm::CausalConv1d {
+                coeff: Some(_), ..
+            } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Ssm::CausalConv1d {
                 x,
                 weight,
                 bias: None,
                 state,
+                coeff: None,
                 conv_width,
                 dilation: 1,
                 epilogue: poem_ir::ConvOut::Residual,
@@ -523,10 +530,9 @@ impl Run<'_> {
                     })
                 }
             }
-            Ssm::CausalConv1d {
-                epilogue: poem_ir::ConvOut::Residual,
-                ..
-            } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Ssm::CausalConv1d { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
             Ssm::DynConv {
                 x,
                 coeff,

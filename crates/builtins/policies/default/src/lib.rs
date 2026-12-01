@@ -24,7 +24,7 @@
 //! order (first come, first served). `noop` is the policy that writes no
 //! rows.
 
-use plex::prelude::*;
+use policy::prelude::*;
 use worker_defaults::{Defaults, wake};
 
 #[derive(Default)]
@@ -46,4 +46,4 @@ impl Policy for Default {
     }
 }
 
-plex::export!(Default);
+policy::export!(Default);

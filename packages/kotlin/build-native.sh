@@ -10,6 +10,6 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CARGO_PROFILE_RELEASE_STRIP=symbols cargo ndk -t arm64-v8a -P 29 -o "$here/server/src/main/jniLibs" \
-  build --release --manifest-path "$here/core/Cargo.toml"
+CARGO_PROFILE_DIST_STRIP=symbols cargo ndk -t arm64-v8a -P 29 -o "$here/server/src/main/jniLibs" \
+  build --profile dist --manifest-path "$here/core/Cargo.toml"
 ls -la "$here/server/src/main/jniLibs/arm64-v8a"

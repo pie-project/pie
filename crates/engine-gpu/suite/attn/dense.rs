@@ -3,7 +3,7 @@
 //! ragged query segments attending the key span the CSR names, on the tiled
 //! kernel (bf16 at 64 and 128) and the scalar one, with and without a custom mask.
 
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, close, noise};
@@ -113,7 +113,7 @@ fn dense_attention_answers_the_reference() {
         let t = |b: u32, h: usize| Tensor::new(b, rows as u32, (h * hd) as u32, Dtype::Bf16);
         let y = gpu.zeros(n);
         gpu.run(|c| {
-            kernels_slang::attn::dense::bidirectional(
+            engine_gpu::kernels_slang::attn::dense::bidirectional(
                 c,
                 t(q, qh),
                 t(k, kvh),
@@ -177,7 +177,7 @@ fn dense_attention_answers_the_reference() {
         .chunks(4)
         .map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]]))
         .collect();
-    let mask = kernels_slang::attn::dense::CustomMask {
+    let mask = engine_gpu::kernels_slang::attn::dense::CustomMask {
         bits: Tensor::new(gpu.up_i32(&words), bits.len() as u32, 1, Dtype::U8),
         indptr: Tensor::new(gpu.up_i32(&mask_indptr), 4, 1, Dtype::I32),
     };
@@ -202,7 +202,7 @@ fn dense_attention_answers_the_reference() {
 
         let y = gpu.zeros(2 * n);
         gpu.run(|c| {
-            kernels_slang::attn::dense::ragged(
+            engine_gpu::kernels_slang::attn::dense::ragged(
                 c,
                 qt,
                 kt,
@@ -220,7 +220,7 @@ fn dense_attention_answers_the_reference() {
 
         let y = gpu.zeros(2 * n);
         gpu.run(|c| {
-            kernels_slang::attn::dense::ragged(
+            engine_gpu::kernels_slang::attn::dense::ragged(
                 c,
                 qt,
                 kt,

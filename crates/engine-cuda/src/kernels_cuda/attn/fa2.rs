@@ -363,7 +363,9 @@ fn decode_blocks_per_sm_uncached(head_dim: u32, group_size: u32) -> Option<u32> 
     const OP: &str = "attn.plan_decode";
     let geometry = DecodeGeometry::derive(OP, head_dim, group_size, KvWidth::BF16).ok()?;
     let entrypoint = decode_symbol(OP, &geometry, DecodeArm::Full, KvWidth::BF16).ok()?;
-    let resolved = crate::kernels_cuda::jit::kernel(FILE, &entrypoint).resolve().ok()?;
+    let resolved = crate::kernels_cuda::jit::kernel(FILE, &entrypoint)
+        .resolve()
+        .ok()?;
 
     if geometry.smem_bytes > 48 * 1024 {
         // SAFETY: `resolve` returned a function the cache keeps loaded for

@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
+use crate::kernels_cuda::runtime::channel::{self, PublishLane, PullLane, SettleLane, Ticket};
 use engine::ports::Envelope;
 use eta_exec::{ExecPlan, Extents};
 use eta_ir::container::HostRole;
 use eta_ir::registry::{GeometryClass, Port, PortMask, Stage as Attach};
 use eta_ir::validate::Direction;
-use crate::kernels_cuda::runtime::channel::{self, PublishLane, PullLane, SettleLane, Ticket};
 
 use crate::device::Pinned;
 use crate::error::{Fault, Result};

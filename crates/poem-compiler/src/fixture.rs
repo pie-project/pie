@@ -54,7 +54,7 @@ impl Build {
                     name: "state".to_string(),
                     slab: vec![1],
                     dtype: Dtype::Bf16,
-                    shard: poem_ir::Shard::Replicated,
+                    shard: poem_ir::Split::Replicated,
                 }],
                 values: Vec::new(),
                 nodes: Vec::new(),
@@ -185,9 +185,6 @@ impl Build {
     }
 
     fn push(&mut self, op: poem_ir::Operation, guard: Guard) {
-        self.trace.nodes.push(Node {
-            op,
-            guard,
-        });
+        self.trace.nodes.push(Node { op, guard });
     }
 }

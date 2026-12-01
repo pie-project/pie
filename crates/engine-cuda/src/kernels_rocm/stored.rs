@@ -23,8 +23,10 @@ pub fn on(ordinal: i32) -> Option<String> {
         // SAFETY: each call writes the one int it is handed.
         #[allow(unsafe_code)]
         let ok = unsafe {
-            (api.hip.hipDriverGetVersion)(&raw mut driver) == crate::kernels_cuda::hip::sys::HIP_SUCCESS
-                && (api.hip.hipRuntimeGetVersion)(&raw mut runtime) == crate::kernels_cuda::hip::sys::HIP_SUCCESS
+            (api.hip.hipDriverGetVersion)(&raw mut driver)
+                == crate::kernels_cuda::hip::sys::HIP_SUCCESS
+                && (api.hip.hipRuntimeGetVersion)(&raw mut runtime)
+                    == crate::kernels_cuda::hip::sys::HIP_SUCCESS
         };
         ok.then(|| format!("{arch} hip driver {driver} runtime {runtime}"))
     }

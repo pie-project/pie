@@ -229,10 +229,7 @@ pub struct GluMatch {
     pub y: ValueId,
 }
 
-fn decode_glu_act(
-    nodes: &[crate::Node],
-    gf: ValueId,
-) -> Option<(usize, GluAct, ValueId)> {
+fn decode_glu_act(nodes: &[crate::Node], gf: ValueId) -> Option<(usize, GluAct, ValueId)> {
     use crate::{BinaryOp, Elemwise, Operation, UnaryOp};
     match &nodes.first()?.op {
         Operation::Elemwise(Elemwise::Unary {
@@ -403,63 +400,179 @@ pub fn decode_glu_prefix(
         _ => (None, None, None, None),
     };
 
-    let Operation::Elemwise(Elemwise::Cast { x: c0_in, y: c0_out }) = nodes.get(i)?.op else {
+    let Operation::Elemwise(Elemwise::Cast {
+        x: c0_in,
+        y: c0_out,
+    }) = nodes.get(i)?.op
+    else {
         return None;
     };
 
-    let (gate, up, uf, mut act, gated, limit) =
-        if let Some(crate::Node {
-            op: Operation::Elemwise(Elemwise::Cast { x: c1_in, y: c1_out }),
-            ..
-        }) = nodes.get(i + 1)
-        {
-            // Adjacent casts: `[Cast(gate), Cast(up), (opt limit), Act(gf), ...]`.
-            let (gate, mut gf, up, mut uf) = if let (Some(g), Some(u)) = (known_gate, known_up) {
-                if c0_in == g && *c1_in == u {
-                    (g, c0_out, u, *c1_out)
-                } else if c0_in == u && *c1_in == g {
-                    (g, *c1_out, u, c0_out)
-                } else {
-                    return None;
-                }
+    let (gate, up, uf, mut act, gated, limit) = if let Some(crate::Node {
+        op:
+            Operation::Elemwise(Elemwise::Cast {
+                x: c1_in,
+                y: c1_out,
+            }),
+        ..
+    }) = nodes.get(i + 1)
+    {
+        // Adjacent casts: `[Cast(gate), Cast(up), (opt limit), Act(gf), ...]`.
+        let (gate, mut gf, up, mut uf) = if let (Some(g), Some(u)) = (known_gate, known_up) {
+            if c0_in == g && *c1_in == u {
+                (g, c0_out, u, *c1_out)
+            } else if c0_in == u && *c1_in == g {
+                (g, *c1_out, u, c0_out)
             } else {
-                let next_uses_c1 = match nodes.get(i + 2).map(|n| &n.op) {
-                    Some(Operation::Elemwise(Elemwise::Unary { x, .. })) => *x == *c1_out,
-                    Some(Operation::Elemwise(Elemwise::Fill { like, .. })) => *like == *c1_out,
-                    _ => false,
-                };
-                if next_uses_c1 {
-                    (*c1_in, *c1_out, c0_in, c0_out)
-                } else {
-                    (c0_in, c0_out, *c1_in, *c1_out)
-                }
+                return None;
+            }
+        } else {
+            let next_uses_c1 = match nodes.get(i + 2).map(|n| &n.op) {
+                Some(Operation::Elemwise(Elemwise::Unary { x, .. })) => *x == *c1_out,
+                Some(Operation::Elemwise(Elemwise::Fill { like, .. })) => *like == *c1_out,
+                _ => false,
             };
-            i += 2;
+            if next_uses_c1 {
+                (*c1_in, *c1_out, c0_in, c0_out)
+            } else {
+                (c0_in, c0_out, *c1_in, *c1_out)
+            }
+        };
+        i += 2;
 
-            // Optional `limit` clamp: `min(gf, lim)` and `clamp(uf, -lim, lim)`.
-            let mut limit = None;
-            if let Some(
+        // Optional `limit` clamp: `min(gf, lim)` and `clamp(uf, -lim, lim)`.
+        let mut limit = None;
+        if let Some(
+            [
+                crate::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like: fl0,
+                            width: 1,
+                            value: lim,
+                            y: hi,
+                        }),
+                    ..
+                },
+                crate::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Binary {
+                            x: mn0,
+                            y: mn1,
+                            op: BinaryOp::Min,
+                            z: gf1,
+                        }),
+                    ..
+                },
+                crate::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like: fl1,
+                            width: 1,
+                            value: neg_lim,
+                            y: lo,
+                        }),
+                    ..
+                },
+                crate::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Binary {
+                            x: mx0,
+                            y: mx1,
+                            op: BinaryOp::Max,
+                            z: uf1,
+                        }),
+                    ..
+                },
+                crate::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Binary {
+                            x: umn0,
+                            y: umn1,
+                            op: BinaryOp::Min,
+                            z: uf2,
+                        }),
+                    ..
+                },
+            ],
+        ) = nodes.get(i..i + 5)
+            && *fl0 == gf
+            && *mn0 == gf
+            && *mn1 == *hi
+            && *fl1 == uf
+            && (*neg_lim + *lim).abs() <= 1e-6 * lim.abs().max(1.0)
+            && *mx0 == uf
+            && *mx1 == *lo
+            && *umn0 == *uf1
+            && *umn1 == *hi
+        {
+            gf = *gf1;
+            uf = *uf2;
+            limit = Some(*lim);
+            i += 5;
+        }
+
+        let (act_len, act, gated) = decode_glu_act(&nodes[i..], gf)?;
+        i += act_len;
+        (gate, up, uf, act, gated, limit)
+    } else {
+        // Interleaved cast: `[Cast(gate), (opt gate_clamp), Act(gf), Cast(up), (opt up_clamp), ...]`.
+        if known_gate.is_some_and(|g| g != c0_in) {
+            return None;
+        }
+        let gate = c0_in;
+        let mut gf = c0_out;
+        i += 1;
+
+        let mut gate_lim = None;
+        if let Some(
+            [
+                crate::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like: fl0,
+                            width: 1,
+                            value: lim,
+                            y: hi,
+                        }),
+                    ..
+                },
+                crate::Node {
+                    op:
+                        Operation::Elemwise(Elemwise::Binary {
+                            x: mn0,
+                            y: mn1,
+                            op: BinaryOp::Min,
+                            z: gf1,
+                        }),
+                    ..
+                },
+            ],
+        ) = nodes.get(i..i + 2)
+            && *fl0 == gf
+            && *mn0 == gf
+            && *mn1 == *hi
+        {
+            gf = *gf1;
+            gate_lim = Some((*lim, *hi));
+            i += 2;
+        }
+
+        let (act_len, act, gated) = decode_glu_act(&nodes[i..], gf)?;
+        i += act_len;
+
+        let Operation::Elemwise(Elemwise::Cast { x: u_in, y: mut uf }) = nodes.get(i)?.op else {
+            return None;
+        };
+        if known_up.is_some_and(|u| u != u_in) {
+            return None;
+        }
+        i += 1;
+
+        let mut limit = None;
+        if let Some((lim, hi)) = gate_lim {
+            let Some(
                 [
-                    crate::Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Fill {
-                                like: fl0,
-                                width: 1,
-                                value: lim,
-                                y: hi,
-                            }),
-                        ..
-                    },
-                    crate::Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Binary {
-                                x: mn0,
-                                y: mn1,
-                                op: BinaryOp::Min,
-                                z: gf1,
-                            }),
-                        ..
-                    },
                     crate::Node {
                         op:
                             Operation::Elemwise(Elemwise::Fill {
@@ -491,135 +604,25 @@ pub fn decode_glu_prefix(
                         ..
                     },
                 ],
-            ) = nodes.get(i..i + 5)
-                && *fl0 == gf
-                && *mn0 == gf
-                && *mn1 == *hi
-                && *fl1 == uf
-                && (*neg_lim + *lim).abs() <= 1e-6 * lim.abs().max(1.0)
-                && *mx0 == uf
-                && *mx1 == *lo
-                && *umn0 == *uf1
-                && *umn1 == *hi
-            {
-                gf = *gf1;
-                uf = *uf2;
-                limit = Some(*lim);
-                i += 5;
-            }
-
-            let (act_len, act, gated) = decode_glu_act(&nodes[i..], gf)?;
-            i += act_len;
-            (gate, up, uf, act, gated, limit)
-        } else {
-            // Interleaved cast: `[Cast(gate), (opt gate_clamp), Act(gf), Cast(up), (opt up_clamp), ...]`.
-            if known_gate.is_some_and(|g| g != c0_in) {
-                return None;
-            }
-            let gate = c0_in;
-            let mut gf = c0_out;
-            i += 1;
-
-            let mut gate_lim = None;
-            if let Some(
-                [
-                    crate::Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Fill {
-                                like: fl0,
-                                width: 1,
-                                value: lim,
-                                y: hi,
-                            }),
-                        ..
-                    },
-                    crate::Node {
-                        op:
-                            Operation::Elemwise(Elemwise::Binary {
-                                x: mn0,
-                                y: mn1,
-                                op: BinaryOp::Min,
-                                z: gf1,
-                            }),
-                        ..
-                    },
-                ],
-            ) = nodes.get(i..i + 2)
-                && *fl0 == gf
-                && *mn0 == gf
-                && *mn1 == *hi
-            {
-                gf = *gf1;
-                gate_lim = Some((*lim, *hi));
-                i += 2;
-            }
-
-            let (act_len, act, gated) = decode_glu_act(&nodes[i..], gf)?;
-            i += act_len;
-
-            let Operation::Elemwise(Elemwise::Cast { x: u_in, y: mut uf }) = nodes.get(i)?.op
+            ) = nodes.get(i..i + 3)
             else {
                 return None;
             };
-            if known_up.is_some_and(|u| u != u_in) {
+            if *fl1 != uf
+                || (*neg_lim + lim).abs() > 1e-6 * lim.abs().max(1.0)
+                || *mx0 != uf
+                || *mx1 != *lo
+                || *umn0 != *uf1
+                || *umn1 != hi
+            {
                 return None;
             }
-            i += 1;
-
-            let mut limit = None;
-            if let Some((lim, hi)) = gate_lim {
-                let Some(
-                    [
-                        crate::Node {
-                            op:
-                                Operation::Elemwise(Elemwise::Fill {
-                                    like: fl1,
-                                    width: 1,
-                                    value: neg_lim,
-                                    y: lo,
-                                }),
-                            ..
-                        },
-                        crate::Node {
-                            op:
-                                Operation::Elemwise(Elemwise::Binary {
-                                    x: mx0,
-                                    y: mx1,
-                                    op: BinaryOp::Max,
-                                    z: uf1,
-                                }),
-                            ..
-                        },
-                        crate::Node {
-                            op:
-                                Operation::Elemwise(Elemwise::Binary {
-                                    x: umn0,
-                                    y: umn1,
-                                    op: BinaryOp::Min,
-                                    z: uf2,
-                                }),
-                            ..
-                        },
-                    ],
-                ) = nodes.get(i..i + 3)
-                else {
-                    return None;
-                };
-                if *fl1 != uf
-                    || (*neg_lim + lim).abs() > 1e-6 * lim.abs().max(1.0)
-                    || *mx0 != uf
-                    || *mx1 != *lo
-                    || *umn0 != *uf1
-                    || *umn1 != hi
-                {
-                    return None;
-                }
-                uf = *uf2;
-                limit = Some(lim);
-                i += 3;
-            }
-            (gate, u_in, uf, act, gated, limit)
-        };
+            uf = *uf2;
+            limit = Some(lim);
+            i += 3;
+        }
+        (gate, u_in, uf, act, gated, limit)
+    };
 
     let intermediate = match known_w {
         Some(w) => w,

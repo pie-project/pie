@@ -293,6 +293,19 @@ pub(super) fn fixture_from(trace: Trace, name: &str) -> Fixture {
     }
 }
 
+impl Fixture {
+    /// A fixture serving `trace` off a checkpoint someone else made, read
+    /// through `contract`.
+    pub(super) fn over(trace: Trace, contract: ModelContract, container: PathBuf) -> Fixture {
+        Fixture {
+            trace,
+            contract,
+            container,
+            owned: None,
+        }
+    }
+}
+
 pub(super) fn load_with(fixture: &Fixture, context: u32) -> Shell {
     load_near(fixture, context, None)
 }

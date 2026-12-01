@@ -393,7 +393,7 @@ mod tests {
                 .map(|name| poem_ir::Param {
                     name: (*name).to_string(),
                     shape: vec![4096],
-                    shard: poem_ir::Shard::Replicated,
+                    shard: poem_ir::Split::Replicated,
                     dtype: poem_ir::Dtype::U8,
                     source: poem_ir::ParamSource::default(),
                     layout: poem_ir::ParamLayout::default(),
@@ -504,6 +504,9 @@ mod tests {
         );
         assert_eq!(&image[256..264], &biases[..]);
 
+        // The fill holds no view of the artifact. Windows refuses to rewrite
+        // a file while a view of it is mapped, so the artifact closes first.
+        drop(serving);
         let mut raw = std::fs::read(&path).unwrap();
         let at = raw
             .windows(8)

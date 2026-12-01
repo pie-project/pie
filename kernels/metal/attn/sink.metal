@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-template <typename T, typename S = T>
+template <typename T, typename S = T, bool ROWS = false>
 [[kernel]] void attn_sink_rescale(
     const device T* o_in     [[buffer(0)]],
     device T* o_out          [[buffer(1)]],
@@ -23,7 +23,9 @@ template <typename T, typename S = T>
 
     r = 1.0f;
   } else {
-    const float diff = lse_val * kLn2 - static_cast<float>(sinks[h]);
+    // A row's own sinks (`[rows, heads]`, Inkling 2's) or one a head.
+    const size_t at = ROWS ? size_t(t) * size_t(heads) + size_t(h) : size_t(h);
+    const float diff = lse_val * kLn2 - static_cast<float>(sinks[at]);
     r = 1.0f / (1.0f + precise::exp(-diff));
   }
 
@@ -45,3 +47,9 @@ template [[host_name("attn_sink_rescale_bfloat16_f32")]]
 [[kernel]] void attn_sink_rescale<bfloat, float>(
     const device bfloat*, device bfloat*, const device float*,
     const device float*, uint3, uint3);
+
+// Each row's own sinks, bf16 (Inkling 2's `sink_proj` of its row).
+template [[host_name("attn_sink_rescale_rows_bfloat16")]]
+[[kernel]] void attn_sink_rescale<bfloat, bfloat, true>(
+    const device bfloat*, device bfloat*, const device float*,
+    const device bfloat*, uint3, uint3);

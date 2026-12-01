@@ -298,13 +298,7 @@ pub fn split_rows(
 }
 
 /// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
-pub fn slice(
-    ctx: &Ctx,
-    x: Tensor,
-    offset: u32,
-    width: u32,
-    y: &mut Tensor,
-) -> Result<(), Error> {
+pub fn slice(ctx: &Ctx, x: Tensor, offset: u32, width: u32, y: &mut Tensor) -> Result<(), Error> {
     const OP: &str = "gather.slice";
     let t = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "::pie::bf16",
@@ -315,7 +309,11 @@ pub fn slice(
     if offset.checked_add(width).is_none_or(|end| end > x.width) {
         return Err(refuse(
             OP,
-            format!("slice {offset}..{} exceeds row width {}", u64::from(offset) + u64::from(width), x.width),
+            format!(
+                "slice {offset}..{} exceeds row width {}",
+                u64::from(offset) + u64::from(width),
+                x.width
+            ),
         ));
     }
     ctx.fire(

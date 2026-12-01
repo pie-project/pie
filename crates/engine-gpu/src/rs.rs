@@ -2,11 +2,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use engine::rs::{LanePlan, Run};
 use crate::kernels_slang::{Segments, Tensor};
+use engine::rs::{LanePlan, Run};
 use poem_ir::{Def, Dim, Dtype, Gather, Operation, Ssm, Trace, Ty, ValueId};
 
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 
@@ -101,14 +101,14 @@ pub struct Layout {
 /// lane, for the top rung's lanes) beside its carve would push the top rung
 /// past it. Each is a binding of its own; one past a binding is refused by
 /// name at load.
-pub struct Reservation<B: Backend> {
+pub struct Reservation<B: GpuApi> {
     planes: B::Buffer,
     rows: u32,
     work: B::Buffer,
     lanes: u32,
 }
 
-impl<B: Backend> Reservation<B> {
+impl<B: GpuApi> Reservation<B> {
     /// The planes for `rows` extended rows, packed by their lives, and the
     /// work plane for `lanes` lanes, each within `binding` bytes.
     pub fn lay(
@@ -658,7 +658,7 @@ impl Layout {
 
 impl Seat {
     #[allow(clippy::too_many_arguments)]
-    pub fn mint<B: Backend>(
+    pub fn mint<B: GpuApi>(
         handles: &Handles<B>,
         layout: &Arc<Layout>,
         buffers: &Buffers,
@@ -779,7 +779,11 @@ impl Seat {
     /// lies in an rs page, in words.
     /// The beam groups' folds' rs table from fold `lane0`, as their fold
     /// twins read it.
-    pub fn fold_carry(&self, folds: &Folds, lane0: u32) -> Result<crate::kernels_slang::ssm::Carry> {
+    pub fn fold_carry(
+        &self,
+        folds: &Folds,
+        lane0: u32,
+    ) -> Result<crate::kernels_slang::ssm::Carry> {
         let stride_words = u32::try_from(self.stride / 4).map_err(|_| Fault::Ceiling {
             what: "words an rs page id counts",
             need: self.stride / 4,
@@ -794,7 +798,11 @@ impl Seat {
         })
     }
 
-    pub fn carry_plane(&self, cache: u32, role: Role) -> Result<crate::kernels_slang::ssm::CarryPlane> {
+    pub fn carry_plane(
+        &self,
+        cache: u32,
+        role: Role,
+    ) -> Result<crate::kernels_slang::ssm::CarryPlane> {
         let plane = *self.layout.by_role.get(&(cache, role)).ok_or_else(|| Fault::Unbound {
             what: format!(
                 "the {role:?} plane of state cache row {cache}, which this load buffers no rows of"

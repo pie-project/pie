@@ -4,7 +4,7 @@
 
 use poem_ir::{
     Attn, BinaryOp, Dim, Elemwise, Gather, Linear, Operands, Operation, RaggedMask, ReduceAxis,
-    ReduceOp, Shard, Ty, UnaryOp, ValueId,
+    ReduceOp, Split, Ty, UnaryOp, ValueId,
 };
 
 use super::{Block, Dist, Pass};
@@ -47,6 +47,11 @@ pub(super) enum Rule {
     /// A replicated constant scalar (`Fill { width: 1, .. }`): depends only on
     /// `like`'s row count (never forces `like` to be gathered or reduced).
     Fill,
+    /// Cross-PP `Collective::Recv` of a score-capture accumulator (`Dim::Capturing`):
+    /// rank 0 seeds the received prior-stage total while non-zero TP ranks zero their
+    /// capture buffer, so downstream `Rule::Scores` layers accumulate their partial
+    /// head shares in-place and `AllReduce(Sum)` yields the exact total once.
+    CaptureRecv,
 }
 
 /// An op whose `follow` inputs are split by head or channel, every output
@@ -182,6 +187,14 @@ pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
         },
         _ => None,
     };
+    if let Operation::Collective(poem_ir::Collective::Recv { y, .. }) = op
+        && matches!(
+            ty(*y),
+            Some(Ty::Tensor { shape, .. }) if shape.first() == Some(&Dim::Capturing)
+        )
+    {
+        return Rule::CaptureRecv;
+    }
     if let Operation::Gather(Gather::Rows { x, .. }) = op
         && matches!(
             ty(*x),
@@ -252,6 +265,12 @@ pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
         }
         match bin {
             BinaryOp::Mul => {
+                // Scalar partial sum (e.g. local `Reduce(Sum, Row)` in split-row
+                // M9 RMSNorm) multiplied by a scalar `Fill` (e.g. `1 / GLOBAL_width`)
+                // reduces via `AllReduce` on `comm_tp` BEFORE scaling.
+                if wx == Some(1) && wy == Some(1) && (is_fill(*x) || is_fill(*y)) {
+                    return Rule::Whole;
+                }
                 if (wx == Some(1) && wy != Some(1)) || (is_fill(*x) && !is_fill(*y)) {
                     return Rule::Linear { follow: &["y"] };
                 }
@@ -554,6 +573,7 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
             }
         }
         Rule::Fill => vec![Dist::Whole; outs.len()],
+        Rule::CaptureRecv => vec![Dist::Partial; outs.len()],
         Rule::ReduceSum => {
             at.whole_except(pass, &["x"])?;
             let x = at.one("x").expect("a reduce reads x");
@@ -800,7 +820,7 @@ impl At {
                 let unsplit = format!("`{op}`.{field} of [{q}, {kv}] does not split {world} ways");
                 let heads = u64::try_from(*kv).ok().filter(|h| *h > 0);
                 let kv_parts = if kv_split {
-                    Shard::parts(heads, u64::from(pass.world))
+                    Split::parts(heads, u64::from(pass.world))
                         .map(i128::from)
                         .map_err(|_| unsplit.clone())?
                 } else {
@@ -819,7 +839,7 @@ impl At {
             let unsplit = format!("`{op}`.{field} of {n} does not split {world} ways");
             let parts = if *field == KV_HEADS {
                 let heads = u64::try_from(*n).ok().filter(|h| *h > 0);
-                Shard::parts(heads, u64::from(pass.world))
+                Split::parts(heads, u64::from(pass.world))
                     .map(i128::from)
                     .map_err(|_| unsplit.clone())?
             } else {
@@ -894,7 +914,7 @@ impl At {
             (Some(parts), _) => parts,
             (None, Some(Tree::Int(n))) => {
                 let n = u64::try_from(*n).map_err(|_| "a negative head count")?;
-                Shard::parts(Some(n), u64::from(pass.world))
+                Split::parts(Some(n), u64::from(pass.world))
                     .map_err(|why| format!("`{}`: {why}", self.name))?
             }
             (None, _) => return Ok(()),

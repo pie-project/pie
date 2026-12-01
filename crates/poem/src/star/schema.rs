@@ -90,10 +90,8 @@ impl Schema {
                 "schema field `{path}` default {default:?} does not match type {ty:?}"
             )));
         }
-        self.fields.insert(
-            path.clone(),
-            SchemaField { path, ty, default },
-        );
+        self.fields
+            .insert(path.clone(), SchemaField { path, ty, default });
         Ok(())
     }
 
@@ -141,9 +139,7 @@ impl Schema {
                 continue;
             }
             let Some(field) = self.fields.get(path) else {
-                return Err(Rejection(format!(
-                    "unknown schema override path `{path}`"
-                )));
+                return Err(Rejection(format!("unknown schema override path `{path}`")));
             };
             if !field.ty.accepts(val) {
                 return Err(Rejection(format!(

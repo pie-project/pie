@@ -235,12 +235,8 @@ pub fn run(cmd: KernelCmd) -> Result<Answer> {
             }
         }
         KernelCmd::Export(args) => {
-            let tasks = export_cover_tasks(
-                &args.model,
-                &args.target,
-                &args.out,
-                args.min_occurrences,
-            )?;
+            let tasks =
+                export_cover_tasks(&args.model, &args.target, &args.out, args.min_occurrences)?;
             Ok(Answer::report(SimpleReport {
                 action: "export".into(),
                 detail: format!(
@@ -335,12 +331,8 @@ pub fn export_cover_tasks(
         "cerebras" => poem::Platform::Cerebras,
         other => bail!("unknown target `{other}`"),
     };
-    let raw = poem_compiler::catalog::trace_of(
-        model,
-        poem::Dtype::Bf16,
-        poem::Dtype::Bf16,
-        platform,
-    );
+    let raw =
+        poem_compiler::catalog::trace_of(model, poem::Dtype::Bf16, poem::Dtype::Bf16, platform);
     let catalog = poem_compiler::kernels::load_catalog(target);
     let annotated = poem_compiler::fuse::select::annotate_specs(raw, &catalog, &BTreeMap::new());
     let spans = poem_exec::profile::profile_uncovered(&annotated, min_occurrences.max(1));
@@ -370,8 +362,7 @@ pub fn export_cover_tasks(
         };
         let path = out_dir.join(format!("{}.json", task.task_id));
         let json = serde_json::to_string_pretty(&task)?;
-        std::fs::write(&path, json)
-            .with_context(|| format!("write {}", path.display()))?;
+        std::fs::write(&path, json).with_context(|| format!("write {}", path.display()))?;
         tasks.push(task);
     }
     Ok(tasks)
@@ -547,8 +538,7 @@ pub fn tune_and_write_lock(
         std::fs::create_dir_all(parent)?;
     }
     let body = serde_json::to_string_pretty(&lock)?;
-    std::fs::write(out_path, body)
-        .with_context(|| format!("write {}", out_path.display()))?;
+    std::fs::write(out_path, body).with_context(|| format!("write {}", out_path.display()))?;
     Ok(lock)
 }
 
@@ -595,7 +585,10 @@ optim(
     fn kernel_export_writes_cover_task_json_files() {
         let tmp = tempfile::tempdir().unwrap();
         let tasks = export_cover_tasks("qwen3-micro-text", "cuda", tmp.path(), 1).unwrap();
-        assert!(!tasks.is_empty(), "expected uncovered CoverTasks on qwen3-micro-text");
+        assert!(
+            !tasks.is_empty(),
+            "expected uncovered CoverTasks on qwen3-micro-text"
+        );
         assert!(tmp.path().join("task_000.json").is_file());
     }
 }

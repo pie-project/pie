@@ -143,6 +143,79 @@ def _rocm_skinny_plan(m, rows, k, swiglu, cus):
             break
     return (yt, unrl, waves, 16, cus, act_global)
 
+# The turned kernel (`skinnyt_bf16` via `pie_skinnyt_bf16`) for decode rungs
+# past the skinny norm's four rows. Mirrors `kernels_rocm/linear/gemv.rs`
+# `turn_plan` / `turn_fits` / `skinnyt_norm_covers` and `dense.rs` `route`
+# (`gemm.turn_until` 16 on gfx94; banks under `gemm.skinny_batch_min_n`).
+# `fold_pays`: the norm folds where every block's redundant reads of the
+# rows, at the device's measured cached read rate (`dev.cached_gbps`), stay
+# under one launch (`dev.launch_ns`); unmeasured, MI300X's figures stand in.
+_ROCM_TURN_WAVE_LDS = 8192
+_ROCM_TURN_UNTIL = 16
+_ROCM_FALLBACK_LAUNCH_NS = 1536
+_ROCM_FALLBACK_CACHED_GBPS = 32937.0
+
+def _rocm_fold_pays(m, k, grid, dev):
+    launch_ns = dev.launch_ns if dev.launch_ns != None else _ROCM_FALLBACK_LAUNCH_NS
+    gbps = dev.cached_gbps if dev.cached_gbps != None else _ROCM_FALLBACK_CACHED_GBPS
+    if launch_ns <= 0 or gbps <= 0:
+        return False
+    return grid * (2 * m + 1) * k * 2 < launch_ns * gbps
+
+def _rocm_turn_plan(m, rows, k, cus):
+    if m < 1 or m > 32 or k <= 0 or k % 256 != 0 or k > 2048 or rows <= 0:
+        return None
+    slices = k // 256
+    ks = min(slices, 8 if m > 16 else 4)
+    r = (slices + ks - 1) // ks
+    resident = cus * (65536 // (ks * _ROCM_TURN_WAVE_LDS))
+    return (ks, r, min((rows + 15) // 16, resident))
+
+def _rocm_turn_norm_plan(m, rows, k, cus, dev):
+    if m < 5 or m > _ROCM_TURN_UNTIL or k // 8 > 1024:
+        return None
+    tp = _rocm_turn_plan(m, rows, k, cus)
+    if tp == None:
+        return None
+    ks, r, grid = tp
+    if m * (k * 2 + 32) > ks * _ROCM_TURN_WAVE_LDS:
+        return None
+    if not _rocm_fold_pays(m, k, grid, dev):
+        return None
+    return tp
+
+def _rocm_turn_norm_launch(m, rows, n, k, dev, epi, w, out, out_uses_win, eps, plus_one):
+    tp = _rocm_turn_norm_plan(m, rows, k, max(dev.sm_count, 1), dev)
+    if tp == None:
+        return None
+    ks, r, grid = tp
+    return launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinnyt_bf16<{}, {}, {}, {}, true>".format(m, r, ks, epi),
+        grid = [grid, 1, 1],
+        block = [64, ks, 1],
+        shared_mem_bytes = 0,
+        args = [
+            IN(w, offset = False),
+            IN("x"),
+            IN("x"),
+            IN("y"),
+            IN("weight", offset = False),
+            OUT("y_out"),
+            OUT("out"),
+            out,
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            k,
+            0.0,
+            eps,
+            plus_one,
+            1,
+            out_uses_win,
+        ],
+    )
+
 def _rocm_residual_add_rmsnorm_matmul_bf16(call, dev):
     if call.attr("quant") != None:
         return None
@@ -158,6 +231,10 @@ def _rocm_residual_add_rmsnorm_matmul_bf16(call, dev):
     m = call.bucket_rows
     k = call.cols("x")
     n = call.cols("z")
+    if m > 4 and n > 0 and n < 65536:
+        eps = call.attr("eps", 1e-5)
+        plus_one = 1 if call.attr("plus_one", False) else 0
+        return _rocm_turn_norm_launch(m, n, n, k, dev, 0, "w", OUT("z"), 1, eps, plus_one)
     if m <= 0 or m > 4 or k <= 0 or n <= 0 or k % 8 != 0 or k > 8192:
         return None
     # Staged rows + per-row partial sums (`4 * 4 = 16 B/row`) must fit in 64 KiB LDS.
@@ -202,6 +279,42 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_rmsnorm_matmul_bf16)],
 )
 
+# Past four rows: the gate_up pass on the turned kernel (norm prologue and
+# SwiGLU epilogue, as `dense.rs` `act_x_wt_swiglu_normed` routes it), the
+# down pass on the skinny kernel as `_rocm_matmul_swiglu_matmul_bf16`'s.
+def _rocm_turned_norm_mlp(call, dev, m, k, inter, n):
+    if m > 2 and m * inter * 2 > 65536 and n < 8192:
+        return None
+    cus = max(dev.sm_count, 1)
+    eps = call.attr("eps", 1e-5)
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    pass1 = _rocm_turn_norm_launch(m, 2 * inter, inter, k, dev, 1, "gate_up", SCRATCH, 0, eps, plus_one)
+    if pass1 == None:
+        return None
+    yt2, unrl2, waves2, bw2, grid2, act_g2 = _rocm_skinny_plan(m, n, inter, False, cus)
+    act_g2_str = "true" if act_g2 else "false"
+    pass2 = launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, 0, {}>".format(m, yt2, unrl2, act_g2_str),
+        grid = [grid2, 1, 1],
+        block = [64, bw2, 1],
+        shared_mem_bytes = 0 if act_g2 else (m * inter * 2),
+        args = [
+            IN("down", offset = False),
+            SCRATCH,
+            OUT("z"),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            inter,
+            min(waves2, bw2),
+            0.0,
+            0,
+            1,
+        ],
+    )
+    return plan(passes = [pass1, pass2], scratch_bytes = m * inter * 2)
+
 def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
     if call.attr("gu_quant") != None or call.attr("dn_quant") != None:
         return None
@@ -220,6 +333,8 @@ def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
     k = call.cols("x")
     inter = call.attr("intermediate", 0)
     n = call.cols("z")
+    if m > 4 and m <= 8 and inter > 0 and n > 0 and inter % 8 == 0 and 2 * inter < 65536:
+        return _rocm_turned_norm_mlp(call, dev, m, k, inter, n)
     if m <= 0 or m > 4 or k <= 0 or inter <= 0 or n <= 0 or k % 8 != 0 or inter % 8 != 0 or k > 8192:
         return None
     if m * k * 2 + m * 16 > 65536:

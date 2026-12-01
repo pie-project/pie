@@ -181,7 +181,11 @@ where
     Self: ProvidesStaticType<'v>,
 {
     fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
-        self.config.to_value().get_attr(attribute, heap).ok().flatten()
+        self.config
+            .to_value()
+            .get_attr(attribute, heap)
+            .ok()
+            .flatten()
     }
 
     fn has_attr(&self, attribute: &str, heap: Heap<'v>) -> bool {
@@ -268,9 +272,8 @@ impl Manifest {
                 let mut model = entry.model.clone();
                 // SAFETY: `entry` was fetched from `frozen`, so `entry.config`
                 // lives on `frozen.frozen_heap()`.
-                let cfg = unsafe {
-                    OwnedFrozenValue::new(frozen.frozen_heap().clone(), entry.config)
-                };
+                let cfg =
+                    unsafe { OwnedFrozenValue::new(frozen.frozen_heap().clone(), entry.config) };
                 model.spec_config = Some(cfg);
                 if manifest.model(&model.id).is_some() {
                     anyhow::bail!("the package `{package}` states `{}` twice", model.id);
@@ -658,8 +661,9 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
                     .items
                     .into_iter()
                     .map(|w| {
-                        precision(w)
-                            .map_err(|_| anyhow::anyhow!("weights are dtypes, not {}", w.get_type()))
+                        precision(w).map_err(|_| {
+                            anyhow::anyhow!("weights are dtypes, not {}", w.get_type())
+                        })
                     })
                     .collect::<anyhow::Result<_>>()?,
             },

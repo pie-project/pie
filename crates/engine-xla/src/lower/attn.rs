@@ -99,6 +99,11 @@ pub fn sink(
     sink: Tensor,
     head_dim: u32,
 ) -> Result<(), Error> {
+    // A row's own sinks (`[rows, heads]`): this lowering reads only the one a
+    // head every row shares.
+    if sink.rows > 1 && head_dim > 0 && sink.width == o.width / head_dim {
+        return Err(Error::Unsupported { op: "attn.sink" });
+    }
     lower(ctx, |l| {
         let ov = l.read(o)?;
         let lv = l.read(lse)?;
@@ -121,8 +126,14 @@ pub fn replay_floor(
         let pos = l.ragged(positions)?;
         let slab = l.read(state.state)?;
         let slots = l.slots(&state)?;
-        let (v, next) =
-            crate::lower::stablehlo::attn::replay::floor(l.f(), pos, slab, slots, mark, floor.landing())?;
+        let (v, next) = crate::lower::stablehlo::attn::replay::floor(
+            l.f(),
+            pos,
+            slab,
+            slots,
+            mark,
+            floor.landing(),
+        )?;
         l.land(floor, v)?;
         match next {
             Some(next) => l.land(state.state, next),
@@ -143,8 +154,14 @@ pub fn kv_ends(
         let req = l.read(request_of_token)?;
         let ip = l.read(pool.page_indptr)?;
         let lp = l.read(last_page_len)?;
-        let v =
-            crate::lower::stablehlo::attn::replay::kv_ends(l.f(), req, ip, lp, pool.page_size, ends.landing())?;
+        let v = crate::lower::stablehlo::attn::replay::kv_ends(
+            l.f(),
+            req,
+            ip,
+            lp,
+            pool.page_size,
+            ends.landing(),
+        )?;
         l.land(ends, v)
     })
 }
@@ -393,7 +410,10 @@ pub mod mla {
         l: &mut Lower<'_, '_>,
         kv_c: Tensor,
         k_pe: Tensor,
-        (c, pe): (crate::lower::stablehlo::hlo::Val, Option<crate::lower::stablehlo::hlo::Val>),
+        (c, pe): (
+            crate::lower::stablehlo::hlo::Val,
+            Option<crate::lower::stablehlo::hlo::Val>,
+        ),
     ) -> Result<(), Error> {
         l.land(kv_c, c)?;
         match pe {

@@ -289,10 +289,14 @@ pub async fn run(
     args: RunArgs,
     diag: Option<&str>,
 ) -> Result<crate::ui::Answer> {
-    let (cfg_path, origin) = crate::args::config_path(global);
+    let (cfg_path, origin) = crate::args::config_path(global).ok_or_else(|| {
+        anyhow::anyhow!(
+            "`pie run` requires an explicit `--config <path>` (or `$PIE_CONFIG`); implicit `$PIE_HOME/config.toml` has been retired"
+        )
+    })?;
     let content = std::fs::read_to_string(&cfg_path).with_context(|| {
         format!(
-            "no config file at {} ({}); `pie config init` writes one",
+            "no config file at {} ({})",
             crate::ui::short_path(&cfg_path),
             origin.describe()
         )
@@ -301,7 +305,7 @@ pub async fn run(
     let target = target(args.inferlet.as_deref(), args.path.as_deref())?;
 
     let (controller, gateway, mut worker) =
-        worker::standalone::derive_standalone(&content, Some(&cfg_path))?;
+        server::standalone::derive_standalone(&content, Some(&cfg_path))?;
     if let Some(words) = diag {
         worker.state_diagnostics(words)?;
     }
@@ -321,7 +325,7 @@ pub async fn run(
     println!();
 
     let pie =
-        worker::standalone::run_standalone(controller, gateway, worker, &crate::paths::pie_home())
+        server::standalone::run_standalone(controller, gateway, worker, &crate::paths::pie_home())
             .await
             .context("boot the engine")?;
     let outcome = drive(

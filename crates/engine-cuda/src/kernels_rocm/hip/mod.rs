@@ -601,7 +601,8 @@ pub unsafe fn memcpy_async(
     // A size-only walk (`crate::kernels_cuda::sizing`) copies nothing to or from a
     // stand-in; a read of one back to the host has no answer there.
     if crate::kernels_cuda::sizing::active()
-        && (crate::kernels_cuda::sizing::stands_in(dst.addr()) || crate::kernels_cuda::sizing::stands_in(src.addr()))
+        && (crate::kernels_cuda::sizing::stands_in(dst.addr())
+            || crate::kernels_cuda::sizing::stands_in(src.addr()))
     {
         return match kind {
             Direction::DeviceToHost => Err(801),

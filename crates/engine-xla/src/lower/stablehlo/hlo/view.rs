@@ -1082,7 +1082,9 @@ impl Func {
             // a row scatter pays for every pool row it is handed
             let at = self.block_of(row, nr)?;
             let ups = self.reshape(ups, &[batch * nr * k, LANES])?;
-            return Ok(Some(crate::lower::stablehlo::blocks::scatter(self, view.pool, at, ups, nr)?));
+            return Ok(Some(crate::lower::stablehlo::blocks::scatter(
+                self, view.pool, at, ups, nr,
+            )?));
         }
         if g % len == 0 && self.blocked(rows_total, nr) {
             // whole blocks into the pool as `[R / nr, nr, 128]` (see

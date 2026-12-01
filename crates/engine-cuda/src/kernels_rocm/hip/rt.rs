@@ -24,7 +24,7 @@
 use core::ffi::{c_char, c_int, c_uint, c_void};
 
 use super::sys;
-pub use super::sys::{Function, HipError, Module, Stream};
+pub use super::sys::{Function, HipError, IpcMemHandle, Module, Stream};
 
 pub type Event = *mut c_void;
 pub type Graph = *mut c_void;
@@ -176,6 +176,34 @@ pub unsafe fn hipDeviceCanAccessPeer(can: *mut c_int, device: c_int, peer: c_int
     }
 }
 
+pub unsafe fn hipIpcGetMemHandle(handle: *mut IpcMemHandle, ptr: *mut c_void) -> HipError {
+    match sys::api() {
+        // SAFETY: forwarded unchanged; the caller holds HIP's contract.
+        Ok(api) => unsafe { (api.hip.hipIpcGetMemHandle)(handle, ptr) },
+        Err(_) => hipErrorNotInitialized,
+    }
+}
+
+pub unsafe fn hipIpcOpenMemHandle(
+    ptr: *mut *mut c_void,
+    handle: IpcMemHandle,
+    flags: c_uint,
+) -> HipError {
+    match sys::api() {
+        // SAFETY: forwarded unchanged; the caller holds HIP's contract.
+        Ok(api) => unsafe { (api.hip.hipIpcOpenMemHandle)(ptr, handle, flags) },
+        Err(_) => hipErrorNotInitialized,
+    }
+}
+
+pub unsafe fn hipIpcCloseMemHandle(ptr: *mut c_void) -> HipError {
+    match sys::api() {
+        // SAFETY: forwarded unchanged; the caller holds HIP's contract.
+        Ok(api) => unsafe { (api.hip.hipIpcCloseMemHandle)(ptr) },
+        Err(_) => hipErrorNotInitialized,
+    }
+}
+
 pub unsafe fn hipDeviceGetP2PAttribute(
     value: *mut c_int,
     attr: c_int,
@@ -314,7 +342,8 @@ pub unsafe fn hipMemcpy(
     // A size-only walk (`crate::kernels_cuda::sizing`) copies nothing to or from a
     // stand-in: a read of one back to the host has no answer, so it refuses.
     if crate::kernels_cuda::sizing::active()
-        && (crate::kernels_cuda::sizing::stands_in(dst.addr()) || crate::kernels_cuda::sizing::stands_in(src.addr()))
+        && (crate::kernels_cuda::sizing::stands_in(dst.addr())
+            || crate::kernels_cuda::sizing::stands_in(src.addr()))
     {
         return if kind == sys::MEMCPY_DEVICE_TO_HOST {
             hipErrorNotSupported
@@ -339,7 +368,8 @@ pub unsafe fn hipMemcpyAsync(
     // A size-only walk (`crate::kernels_cuda::sizing`) copies nothing to or from a
     // stand-in: a read of one back to the host has no answer, so it refuses.
     if crate::kernels_cuda::sizing::active()
-        && (crate::kernels_cuda::sizing::stands_in(dst.addr()) || crate::kernels_cuda::sizing::stands_in(src.addr()))
+        && (crate::kernels_cuda::sizing::stands_in(dst.addr())
+            || crate::kernels_cuda::sizing::stands_in(src.addr()))
     {
         return if kind == sys::MEMCPY_DEVICE_TO_HOST {
             hipErrorNotSupported
@@ -371,7 +401,8 @@ pub unsafe fn hipMemcpyBatchAsync(
         && (0..count).any(|at| {
             // SAFETY: the caller's arrays hold `count` entries.
             let (dst, src) = unsafe { (*dsts.add(at), *srcs.add(at)) };
-            crate::kernels_cuda::sizing::stands_in(dst.addr()) || crate::kernels_cuda::sizing::stands_in(src.addr())
+            crate::kernels_cuda::sizing::stands_in(dst.addr())
+                || crate::kernels_cuda::sizing::stands_in(src.addr())
         })
     {
         return hipSuccess;

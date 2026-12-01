@@ -210,9 +210,10 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
             vec![Dim::TokensTimes(*k), Dim::Const(*wx)]
         }
         // MTP readout-rowed / token-rowed residual add: keeps the first operand's rows (y).
-        ([rx @ (Dim::Tokens | Dim::Readouts), Dim::Const(wx)], [Dim::Tokens | Dim::Readouts, Dim::Const(wy)])
-            if wx == wy =>
-        {
+        (
+            [rx @ (Dim::Tokens | Dim::Readouts), Dim::Const(wx)],
+            [Dim::Tokens | Dim::Readouts, Dim::Const(wy)],
+        ) if wx == wy => {
             vec![*rx, Dim::Const(*wx)]
         }
         // [rows, W] with [rows] (also [Readouts, W] with [Tokens] positions)
@@ -438,17 +439,9 @@ pub fn select(cond: &Value, when_true: &Value, when_false: &Value) -> Value {
     let r = when_true.rec();
     let ab_ty = broadcast_ty(when_true, when_false, poem_ir::BinaryOp::Add);
     let out_ty = match (&ab_ty, cond.ty()) {
-        (
-            Ty::Tensor {
-                shape: sab,
-                dtype,
-            },
-            Ty::Tensor { shape: sc, .. },
-        ) => {
+        (Ty::Tensor { shape: sab, dtype }, Ty::Tensor { shape: sc, .. }) => {
             let shape = match (sab.as_slice(), sc.as_slice()) {
-                ([ra, Dim::Const(wa)], [rc, Dim::Const(wc)])
-                    if ra == rc && *wa == 1 && *wc > 1 =>
-                {
+                ([ra, Dim::Const(wa)], [rc, Dim::Const(wc)]) if ra == rc && *wa == 1 && *wc > 1 => {
                     vec![*ra, Dim::Const(*wc)]
                 }
                 _ => sab.clone(),

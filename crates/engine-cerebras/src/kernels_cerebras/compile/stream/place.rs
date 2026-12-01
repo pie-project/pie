@@ -829,7 +829,10 @@ fn weight_over(u: &Unit, l: &Layout, col: u32) -> bool {
         .sum();
     let mvs = tiles.iter().filter(|&&(a, b)| a > 0 && b > 0).count() as i64;
     let code = WEIGHT_CODE + WEIGHT_MV * (mvs - 1).max(0);
-    data + WEIGHT_FIXED + code + WEIGHT_MISS + i64::from(crate::kernels_cerebras::compile::build::STACK_ROOM)
+    data + WEIGHT_FIXED
+        + code
+        + WEIGHT_MISS
+        + i64::from(crate::kernels_cerebras::compile::build::STACK_ROOM)
         > crate::kernels_cerebras::compile::check::PE_BYTES
 }
 

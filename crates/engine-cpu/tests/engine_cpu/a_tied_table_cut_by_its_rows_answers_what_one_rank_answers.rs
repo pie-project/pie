@@ -16,34 +16,46 @@ use poem_ir::{Dtype, Platform, Request, Trace};
 const MODEL: &str = "qwen3-0.6b";
 
 /// Qwen3's package at a micro's widths: the 0.6B's tied table and forward,
-/// its layers, heads and vocabulary made small.
+/// its layers, heads and vocabulary made small. Only the 0.6B's own `spec(`
+/// is rewritten, so the package's other specs keep their widths.
 fn micro() -> Package {
     let package = poem_compiler::catalog::package_of(MODEL).expect("the catalog holds Qwen3");
     let small = [
-        (
-            "\"qwen3-0.6b\": dims(hidden = 1024, layers = 28, q_heads = 16, kv_heads = 8, inter = 3072, tied = True),",
-            "\"qwen3-0.6b\": dims(hidden = 256, layers = 2, q_heads = 8, kv_heads = 2, inter = 64, tied = True),",
-        ),
-        (
-            "qwen3(\"qwen3-0.6b\", layers = 28,",
-            "qwen3(\"qwen3-0.6b\", layers = 2,",
-        ),
+        ("layers = 28,", "layers = 2,"),
+        ("vocab = 151936,", "vocab = 512,"),
+        ("hidden = 1024,", "hidden = 256,"),
+        ("q_heads = 16,", "q_heads = 8,"),
+        ("kv_heads = 8,", "kv_heads = 2,"),
         ("head_dim = 128,", "head_dim = 32,"),
-        ("151936", "512"),
+        ("inter = 3072,", "inter = 64,"),
     ];
+    let mut found = false;
     let files: Vec<(String, String)> = package
         .files()
         .map(|(file, source)| {
             let mut source = source.to_string();
-            if source.contains("def dims(") {
+            let head = format!("\"{MODEL}\",");
+            if let Some(start) = source.find(&head) {
+                found = true;
+                let end = start
+                    + source[start..]
+                        .find("schema = [")
+                        .expect("the spec states its schemas");
+                let mut spec = source[start..end].to_string();
+                assert!(
+                    spec.contains("tied = True,"),
+                    "the 0.6B reads its head tied"
+                );
                 for (from, to) in small {
-                    assert!(source.contains(from), "the package states `{from}`");
-                    source = source.replace(from, to);
+                    assert!(spec.contains(from), "the 0.6B's spec states `{from}`");
+                    spec = spec.replace(from, to);
                 }
+                source.replace_range(start..end, &spec);
             }
             (file.to_string(), source)
         })
         .collect();
+    assert!(found, "a package file states the {MODEL} spec");
     let files: Vec<(&str, &str)> = files
         .iter()
         .map(|(f, s)| (f.as_str(), s.as_str()))
@@ -166,7 +178,7 @@ fn a_tied_table_cut_by_its_rows_answers_what_one_rank_answers() {
             .find(|p| p.name == "embed")
             .expect("the tied table");
         assert!(
-            matches!(embed.shard, poem_ir::Shard::Cut { axis: 0, .. }),
+            matches!(embed.shard, poem_ir::Split::Cut { axis: 0, .. }),
             "{ranks} ranks: the tied table is cut by its rows, not {:?}",
             embed.shard
         );

@@ -60,9 +60,10 @@ pub fn on(ordinal: i32) -> Option<String> {
 /// the device's, in [`on`]).
 #[must_use]
 pub fn library_code() -> u32 {
-    let mut bytes = crate::kernels_cuda::source::digest(crate::kernels_cuda::source::DEVICE_HEADERS)
-        .to_le_bytes()
-        .to_vec();
+    let mut bytes =
+        crate::kernels_cuda::source::digest(crate::kernels_cuda::source::DEVICE_HEADERS)
+            .to_le_bytes()
+            .to_vec();
     bytes.extend_from_slice(crate::kernels_cuda::jit::FLOAT_CONTRACT.as_bytes());
     #[cfg(feature = "cuda")]
     if let Ok(nvrtc) = crate::kernels_cuda::jit::nvrtc::version() {

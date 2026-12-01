@@ -255,6 +255,8 @@ pub struct Enabled {
     pub memory_budget: bool,
 
     pub coopmat: bool,
+    pub external_memory_fd: bool,
+    pub external_semaphore_fd: bool,
 }
 
 impl Core {
@@ -1284,6 +1286,10 @@ impl Context {
                 .contains(vk::ShaderStageFlags::COMPUTE))
         .then_some(32u32);
         let subgroup_min = pinned.unwrap_or(subgroup_min);
+        let external_memory_fd = has_extension(&device_exts, ash::khr::external_memory::NAME)
+            && has_extension(&device_exts, ash::khr::external_memory_fd::NAME);
+        let external_semaphore_fd = has_extension(&device_exts, ash::khr::external_semaphore::NAME)
+            && has_extension(&device_exts, ash::khr::external_semaphore_fd::NAME);
         let enabled = Enabled {
             shader_int16: core.shader_int16 == vk::TRUE,
             shader_int64: core.shader_int64 == vk::TRUE,
@@ -1303,6 +1309,8 @@ impl Context {
                 && f12.shader_float16 == vk::TRUE
                 && f12.vulkan_memory_model == vk::TRUE
                 && (pinned == Some(32) || subgroup.subgroup_size == 32),
+            external_memory_fd,
+            external_semaphore_fd,
         };
         // A recording's pool segment bindings are written as the segments
         // are backed and given back, while it stands: update-after-bind
@@ -1333,6 +1341,7 @@ impl Context {
             )
             .vulkan_memory_model(f12.vulkan_memory_model == vk::TRUE)
             .vulkan_memory_model_device_scope(f12.vulkan_memory_model_device_scope == vk::TRUE)
+            .timeline_semaphore(f12.timeline_semaphore == vk::TRUE)
             .descriptor_binding_storage_buffer_update_after_bind(update_after_bind);
         let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
             .subgroup_size_control(enabled.subgroup_size_control)
@@ -1360,6 +1369,14 @@ impl Context {
         }
         if enabled.coopmat {
             exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+        }
+        if enabled.external_memory_fd {
+            exts.push(ash::khr::external_memory::NAME.as_ptr());
+            exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+        }
+        if enabled.external_semaphore_fd {
+            exts.push(ash::khr::external_semaphore::NAME.as_ptr());
+            exts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
         }
         // A device that states it must have it named.
         if has_extension(&device_exts, ash::khr::portability_subset::NAME) {

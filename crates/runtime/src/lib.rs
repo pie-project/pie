@@ -1,6 +1,4 @@
-#![forbid(unsafe_code)]
-#[cfg(feature = "engine-cuda")]
-extern crate engine_cuda as _;
+#![deny(unsafe_code)]
 
 #[cfg(target_arch = "wasm32")]
 extern crate wasmtime_web as wasmtime_wasi;
@@ -27,5 +25,6 @@ pub mod server;
 pub(crate) mod service;
 pub(crate) mod slot;
 pub mod store;
+pub mod sys;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod telemetry;

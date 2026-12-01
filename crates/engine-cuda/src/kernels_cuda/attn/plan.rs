@@ -40,7 +40,8 @@ impl Device {
                 num_sm: crate::kernels_cuda::jit::device::multiprocessors()?.max(1),
                 cc_major: crate::kernels_cuda::jit::device::compute_capability_major()?,
                 max_smem_per_sm: crate::kernels_cuda::jit::device::max_shared_memory_per_sm()?,
-                max_smem_per_block_optin: crate::kernels_cuda::jit::device::max_shared_memory_per_block_optin()?,
+                max_smem_per_block_optin:
+                    crate::kernels_cuda::jit::device::max_shared_memory_per_block_optin()?,
             })
         }
         #[cfg(not(feature = "cuda"))]

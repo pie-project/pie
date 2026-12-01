@@ -40,6 +40,79 @@ impl Measured {
     }
 }
 
+/// What a load does with the record it read ([`judge`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The record can be what the bodies took here: the load holds it.
+    Hold(Measured),
+    /// The record cannot be this device's: more than the card has, or than
+    /// the load's ceiling allows. Taken while another process moved what
+    /// the card had free across a capture, or written by a wrong build. It
+    /// is removed and the load measures the bodies again.
+    Discard(String),
+    /// The record may be true, but the card has no such room now (another
+    /// process holds part of it): this load measures, the record is kept.
+    Ignore(String),
+}
+
+/// What a load whose `ceiling` (its allowance), card of `total` bytes and
+/// `room` on it now (past what others hold) makes of `measured`.
+#[must_use]
+pub(crate) fn judge(measured: Measured, total: u64, ceiling: u64, room: u64) -> Verdict {
+    let mib = |bytes: u64| bytes >> 20;
+    let bound = total.min(ceiling);
+    if measured.captured > bound {
+        return Verdict::Discard(format!(
+            "its bodies' captures took {} MiB, more than the {} MiB a load may hold on this \
+             device (total {} MiB, ceiling {} MiB)",
+            mib(measured.captured),
+            mib(bound),
+            mib(total),
+            mib(ceiling),
+        ));
+    }
+    if measured.captured > room {
+        return Verdict::Ignore(format!(
+            "its bodies' captures took {} MiB, more than the {} MiB of room the card has now",
+            mib(measured.captured),
+            mib(room),
+        ));
+    }
+    Verdict::Hold(measured)
+}
+
+/// The record at `path`, [`judge`]d: a discarded one is removed (its line
+/// says so by name), so neither this load's conclusion nor the next load
+/// holds its figure.
+pub(crate) fn read_judged(path: &Path, total: u64, ceiling: u64, room: u64) -> Option<Measured> {
+    match judge(read(path)?, total, ceiling, room) {
+        Verdict::Hold(measured) => Some(measured),
+        Verdict::Discard(why) => {
+            let removed = match std::fs::remove_file(path) {
+                Ok(()) => "removed".to_string(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    "a committed record, left in the build".to_string()
+                }
+                Err(e) => format!("not removed: {e}"),
+            };
+            tracing::warn!(
+                "engine-cuda: the bodies' record {} is implausible and discarded ({removed}): \
+                 {why}; this load measures them again",
+                path.display(),
+            );
+            None
+        }
+        Verdict::Ignore(why) => {
+            tracing::warn!(
+                "engine-cuda: the bodies' record {} is not held by this load: {why}; this load \
+                 measures them, the record is kept",
+                path.display(),
+            );
+            None
+        }
+    }
+}
+
 const HEADER: &str = "pie-bodies 4";
 
 /// The record's file for a deployment whose bodies `parts` shape, under
@@ -206,8 +279,11 @@ pub(crate) fn write(path: &Path, measured: Measured) -> std::io::Result<()> {
 /// less. The larger of the stored and the measured figure is kept, and a
 /// measurement whose captures came to nothing, or to less than the bodies'
 /// own census, measured nothing or something reused, and is not written.
+/// A stored figure past the card's `total` is no measurement of this card,
+/// and is not kept.
 pub(crate) fn conclude(
     path: &Path,
+    total: u64,
     held_from_record: bool,
     whole: bool,
     measured: Measured,
@@ -218,7 +294,10 @@ pub(crate) fn conclude(
         if measured.bodies == 0 || measured.captured == 0 || measured.captured < measured.bytes {
             return Ok(None);
         }
-        let stored = read(path).map_or(0, |stored| stored.captured);
+        let stored = read(path)
+            .map(|stored| stored.captured)
+            .filter(|&captured| captured <= total)
+            .unwrap_or(0);
         write(
             path,
             Measured {
@@ -281,7 +360,7 @@ pub(crate) fn export(cache_dir: &Path, out: &Path) -> std::io::Result<Vec<String
 
 #[cfg(test)]
 mod tests {
-    use super::{Measured, bodies_shape, path, read, write};
+    use super::{Measured, Verdict, bodies_shape, conclude, judge, path, read, read_judged, write};
     use crate::serve::boot::WeightPin;
 
     #[test]
@@ -353,6 +432,80 @@ mod tests {
             "the held load reads no streaming load's record"
         );
         assert_eq!(read(&streaming), Some(measured));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record measured while another process used the card claimed 54.8
+    /// GB of graph bodies on a 46 GB L40S, and every later load held that
+    /// figure and refused for want of room. A record past the card's total
+    /// is discarded by name and removed: the load holds no record, so it
+    /// measures, and its conclusion does not keep the poisoned figure.
+    #[test]
+    fn a_record_past_the_cards_total_is_discarded_and_measured_again() {
+        const GIB: u64 = 1 << 30;
+        let dir = std::env::temp_dir().join(format!("pie-bodies-poison-{}", std::process::id()));
+        let record = path(&dir, "zt:1|trace|poisoned");
+        let poisoned = Measured {
+            bytes: 6_362_759_168,
+            bodies: 200,
+            captured: 54_825_844_736,
+        };
+        write(&record, poisoned).expect("the record is written");
+        assert_eq!(read(&record), Some(poisoned), "the record parses whole");
+        let (total, ceiling, room) = (46 * GIB, 45 * GIB, 44 * GIB);
+        assert!(matches!(
+            judge(poisoned, total, ceiling, room),
+            Verdict::Discard(_)
+        ));
+        assert_eq!(
+            read_judged(&record, total, ceiling, room),
+            None,
+            "the load holds no poisoned figure: it measures"
+        );
+        assert!(!record.exists(), "the poisoned record is removed");
+        // The load measured 600 MiB armed whole: that is what is recorded,
+        // not the poisoned figure, even were it written back meanwhile.
+        write(&record, poisoned).expect("the record is written again");
+        let measured = Measured {
+            bytes: 500 << 20,
+            bodies: 200,
+            captured: 600 << 20,
+        };
+        conclude(&record, total, false, true, measured, 200, 200).expect("concluded");
+        assert_eq!(read(&record), Some(measured));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record past the load's ceiling is discarded like one past the
+    /// card; one that fits the card but not the room it has now (another
+    /// process holds part of it) is only not held, and is kept; a plausible
+    /// one is held.
+    #[test]
+    fn a_record_is_judged_against_the_ceiling_and_the_room() {
+        const GIB: u64 = 1 << 30;
+        let at = |captured| Measured {
+            bytes: captured / 2,
+            bodies: 100,
+            captured,
+        };
+        let (total, ceiling, room) = (46 * GIB, 20 * GIB, 10 * GIB);
+        assert!(matches!(
+            judge(at(30 * GIB), total, ceiling, room),
+            Verdict::Discard(_)
+        ));
+        assert!(matches!(
+            judge(at(15 * GIB), total, ceiling, room),
+            Verdict::Ignore(_)
+        ));
+        assert_eq!(
+            judge(at(2 * GIB), total, ceiling, room),
+            Verdict::Hold(at(2 * GIB))
+        );
+        let dir = std::env::temp_dir().join(format!("pie-bodies-room-{}", std::process::id()));
+        let record = path(&dir, "zt:1|trace|room");
+        write(&record, at(15 * GIB)).expect("the record is written");
+        assert_eq!(read_judged(&record, total, ceiling, room), None);
+        assert!(record.exists(), "a record past the room alone is kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

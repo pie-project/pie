@@ -127,7 +127,7 @@ fn run_logits(args: LogitsArgs) -> Result<Answer> {
         resolve_artifact_and_deployment(&args.model, args.deployment.as_deref())?;
     let profiles_dir = crate::paths::pie_home().join("profiles");
     let profiles = profiles_dir.exists().then_some(profiles_dir.as_path());
-    let steps = runtime::engine::profiles::teacher_forced_logits(
+    let steps = tune::teacher_forced_logits(
         &artifact,
         &deployment,
         &args.tokens,

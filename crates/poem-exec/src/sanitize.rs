@@ -132,7 +132,10 @@ impl fmt::Display for SanitizerFailure {
         match self {
             SanitizerFailure::InvalidWindow => f.write_str("invalid sanitizer window geometry"),
             SanitizerFailure::LengthMismatch { expected, actual } => {
-                write!(f, "output length mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "output length mismatch: expected {expected}, got {actual}"
+                )
             }
             SanitizerFailure::GuardZoneClobbered {
                 side,
@@ -414,7 +417,11 @@ mod tests {
         out[12 * win.width] = 0.0;
         assert!(matches!(
             verify_f32_output(win, &out, &want, 1e-5),
-            Err(SanitizerFailure::PaddingClobbered { row: 12, col: 0, .. })
+            Err(SanitizerFailure::PaddingClobbered {
+                row: 12,
+                col: 0,
+                ..
+            })
         ));
 
         // Restore padding and inject a NaN leak into a live row.

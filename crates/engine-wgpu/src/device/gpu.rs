@@ -6,7 +6,7 @@ use engine_gpu::backend::OnDone;
 use super::{Api, Buffer, Context, Frame, Pending};
 use engine_gpu::error::{Fault, Result};
 
-impl engine_gpu::Backend for Api {
+impl engine_gpu::GpuApi for Api {
     const NAME: &'static str = "wgpu";
 
     const MAPS_HOST: bool = false;
@@ -82,14 +82,7 @@ impl engine_gpu::backend::Context<Api> for Context {
     }
 
     fn binds_overlap(&self) -> bool {
-        #[cfg(feature = "wgpu")]
-        {
-            !crate::device::pipelines::exact_views(self.core().one_segment())
-        }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            false
-        }
+        Context::binds_overlap(self)
     }
 
     fn name(&self) -> &str {

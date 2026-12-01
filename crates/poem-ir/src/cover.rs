@@ -97,10 +97,11 @@ impl RealizeGuard {
     pub const fn matches_rows(&self, rows: u32) -> bool {
         match *self {
             Self::BucketRange { min_rows, max_rows } => {
-                rows >= min_rows && match max_rows {
-                    Some(hi) => rows <= hi,
-                    None => true,
-                }
+                rows >= min_rows
+                    && match max_rows {
+                        Some(hi) => rows <= hi,
+                        None => true,
+                    }
             }
             Self::Unconditional | Self::StaticFact(_) | Self::Dynamic { .. } => true,
         }

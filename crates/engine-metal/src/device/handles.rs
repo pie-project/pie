@@ -75,6 +75,23 @@ impl Handles {
         Ok(at as u32)
     }
 
+    /// Whether `handle` binds a private (device-only) buffer, whose bytes
+    /// the host reaches only through a blit into shared storage.
+    #[must_use]
+    pub fn is_private(&self, handle: u32) -> bool {
+        #[cfg(target_vendor = "apple")]
+        {
+            use objc2_metal::{MTLResource as _, MTLStorageMode};
+            self.get(handle)
+                .is_some_and(|b| b.slab().storageMode() == MTLStorageMode::Private)
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = handle;
+            false
+        }
+    }
+
     pub fn read(&self, handle: u32, len: u64) -> Result<Vec<u8>> {
         let binding = self.get(handle).ok_or_else(|| Fault::Unbound {
             what: format!("handle {handle}, which no row answers"),
@@ -118,6 +135,55 @@ impl Handles {
                 );
             }
             Ok(out)
+        }
+    }
+
+    /// Writes `bytes` directly into a host-visible (`StorageModeShared`) bound
+    /// handle at its bound offset. Used by host-mediated Metal collectives.
+    pub fn write(&self, handle: u32, bytes: &[u8]) -> Result<()> {
+        let binding = self.get(handle).ok_or_else(|| Fault::Unbound {
+            what: format!("handle {handle}, which no row answers"),
+        })?;
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (binding, bytes);
+            Err(Fault::Unbound {
+                what: "a buffer write on a platform with no Metal buffers".to_string(),
+            })
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            use objc2_metal::{MTLBuffer as _, MTLResource as _, MTLStorageMode};
+            if binding.slab().storageMode() == MTLStorageMode::Private {
+                return Err(Fault::Unbound {
+                    what: format!("host bytes of handle {handle}, a private buffer"),
+                });
+            }
+            let len = bytes.len() as u64;
+            let have = binding.slab().length() as u64;
+            if binding.offset().saturating_add(len) > have {
+                return Err(Fault::Ceiling {
+                    what: "bytes written to one handle",
+                    need: binding.offset().saturating_add(len),
+                    have,
+                });
+            }
+            if !bytes.is_empty() {
+                // SAFETY: shared-storage buffer contents are host-addressable and
+                // `[offset, offset + len)` was bounds-checked above.
+                unsafe {
+                    let base = binding.slab().contents().as_ptr().cast::<u8>();
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        base.add(
+                            usize::try_from(binding.offset())
+                                .expect("an offset inside a live mapping"),
+                        ),
+                        bytes.len(),
+                    );
+                }
+            }
+            Ok(())
         }
     }
 

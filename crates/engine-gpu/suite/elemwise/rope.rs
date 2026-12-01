@@ -4,7 +4,7 @@
 //! ramp), and whole-head YaRN.
 
 use crate::gpu::{Gpu, close, noise};
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 const ROWS: usize = 3;
@@ -81,12 +81,12 @@ fn the_ropes_answer_the_reference() {
         let (hd, rd, sp) = (head_dim as u32, rotary as u32, span as u32);
         match rotary == head_dim {
             true => gpu.run(|c| {
-                kernels_slang::elemwise::rope::full(
+                engine_gpu::kernels_slang::elemwise::rope::full(
                     c,
                     t(q),
                     t(k),
                     pt,
-                    kernels_slang::ssm::RowSpan::whole(pt),
+                    engine_gpu::kernels_slang::ssm::RowSpan::whole(pt),
                     0,
                     hd,
                     theta,
@@ -94,12 +94,12 @@ fn the_ropes_answer_the_reference() {
                 )
             }),
             false => gpu.run(|c| {
-                kernels_slang::elemwise::rope::partial(
+                engine_gpu::kernels_slang::elemwise::rope::partial(
                     c,
                     t(q),
                     t(k),
                     pt,
-                    kernels_slang::ssm::RowSpan::whole(pt),
+                    engine_gpu::kernels_slang::ssm::RowSpan::whole(pt),
                     0,
                     rd,
                     hd,
@@ -112,11 +112,11 @@ fn the_ropes_answer_the_reference() {
         close(&gpu.down(k, n), &wk, &format!("rope k {shape}"));
         let (q, _) = gpu.up(&qv);
         gpu.run(|c| {
-            kernels_slang::elemwise::rope::partial_q(
+            engine_gpu::kernels_slang::elemwise::rope::partial_q(
                 c,
                 t(q),
                 pt,
-                kernels_slang::ssm::RowSpan::whole(pt),
+                engine_gpu::kernels_slang::ssm::RowSpan::whole(pt),
                 0,
                 rd,
                 hd,
@@ -135,7 +135,7 @@ fn the_ropes_answer_the_reference() {
     let t = |buf: u32| Tensor::new(buf, ROWS as u32, width as u32, Dtype::Bf16);
     let qv = noise(77, n);
     let (_, qr) = gpu.up(&qv);
-    let yarn = kernels_slang::elemwise::rope::Yarn {
+    let yarn = engine_gpu::kernels_slang::elemwise::rope::Yarn {
         factor: 4.0,
         beta_fast: 32.0,
         beta_slow: 1.0,
@@ -181,11 +181,11 @@ fn the_ropes_answer_the_reference() {
                 let (hd, rd) = (head_dim as u32, rotary as u32);
                 let (q, _) = gpu.up(&qv);
                 gpu.run(|c| {
-                    kernels_slang::elemwise::rope::partial_last(
+                    engine_gpu::kernels_slang::elemwise::rope::partial_last(
                         c,
                         t(q),
                         pt,
-                        kernels_slang::ssm::RowSpan::whole(pt),
+                        engine_gpu::kernels_slang::ssm::RowSpan::whole(pt),
                         0,
                         rd,
                         hd,
@@ -233,12 +233,12 @@ fn the_ropes_answer_the_reference() {
         let hd = head_dim as u32;
         let ((q, _), (k, _)) = (gpu.up(&qv), gpu.up(&kv));
         gpu.run(|c| {
-            kernels_slang::elemwise::rope::yarn(
+            engine_gpu::kernels_slang::elemwise::rope::yarn(
                 c,
                 t(q),
                 t(k),
                 pt,
-                kernels_slang::ssm::RowSpan::whole(pt),
+                engine_gpu::kernels_slang::ssm::RowSpan::whole(pt),
                 0,
                 hd,
                 theta,
@@ -397,36 +397,36 @@ fn the_mropes_answer_the_reference() {
         let (qt, kt) = (t(q, q_heads), t(k, k_heads));
         let (qt, kt, pt) = (qt, kt, pt);
         gpu.run(|c| match form {
-            Mrope::Interleaved => kernels_slang::elemwise::rope::mrope_interleaved(
+            Mrope::Interleaved => engine_gpu::kernels_slang::elemwise::rope::mrope_interleaved(
                 c,
                 qt,
                 kt,
                 pt,
-                kernels_slang::ssm::RowSpan::whole(pt),
+                engine_gpu::kernels_slang::ssm::RowSpan::whole(pt),
                 0,
                 s3,
                 rd,
                 hd,
                 theta,
             ),
-            Mrope::Blocked => kernels_slang::elemwise::rope::mrope_blocked(
+            Mrope::Blocked => engine_gpu::kernels_slang::elemwise::rope::mrope_blocked(
                 c,
                 qt,
                 kt,
                 pt,
-                kernels_slang::ssm::RowSpan::whole(pt),
+                engine_gpu::kernels_slang::ssm::RowSpan::whole(pt),
                 0,
                 s3,
                 rd,
                 hd,
                 theta,
             ),
-            Mrope::Split => kernels_slang::elemwise::rope::mrope_split(
+            Mrope::Split => engine_gpu::kernels_slang::elemwise::rope::mrope_split(
                 c,
                 qt,
                 kt,
                 pt,
-                kernels_slang::ssm::RowSpan::whole(pt),
+                engine_gpu::kernels_slang::ssm::RowSpan::whole(pt),
                 0,
                 s3,
                 rd,
@@ -554,18 +554,18 @@ fn the_axis_ropes_answer_the_reference() {
         let shape = format!("form {form}, dims {dims_u:?}, rotary {rotary}, head {head_dim}");
 
         let sf = match form {
-            0 => kernels_slang::elemwise::rope::RopeForm::Interleaved,
-            1 => kernels_slang::elemwise::rope::RopeForm::Neox,
-            2 => kernels_slang::elemwise::rope::RopeForm::Split,
-            _ => kernels_slang::elemwise::rope::RopeForm::SplitLadder,
+            0 => engine_gpu::kernels_slang::elemwise::rope::RopeForm::Interleaved,
+            1 => engine_gpu::kernels_slang::elemwise::rope::RopeForm::Neox,
+            2 => engine_gpu::kernels_slang::elemwise::rope::RopeForm::Split,
+            _ => engine_gpu::kernels_slang::elemwise::rope::RopeForm::SplitLadder,
         };
         let (y, _) = gpu.up(&xv);
         gpu.run(|c| {
-            kernels_slang::elemwise::rope::axes(
+            engine_gpu::kernels_slang::elemwise::rope::axes(
                 c,
                 t(y),
                 pt,
-                kernels_slang::ssm::RowSpan::whole(t(y)),
+                engine_gpu::kernels_slang::ssm::RowSpan::whole(t(y)),
                 0,
                 dims,
                 thetas,
@@ -578,11 +578,11 @@ fn the_axis_ropes_answer_the_reference() {
         let y = gpu.up_f32(&xv);
         let ft = Tensor::new(y, ROWS as u32, width as u32, Dtype::F32);
         gpu.run(|c| {
-            kernels_slang::elemwise::rope::axes(
+            engine_gpu::kernels_slang::elemwise::rope::axes(
                 c,
                 ft,
                 pt,
-                kernels_slang::ssm::RowSpan::whole(ft),
+                engine_gpu::kernels_slang::ssm::RowSpan::whole(ft),
                 0,
                 dims,
                 thetas,

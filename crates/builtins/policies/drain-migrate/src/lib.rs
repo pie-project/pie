@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cluster_defaults::{Defaults, decode_workers, move_row, named, tied, wake};
-use plex::prelude::*;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct DrainMigrate {
@@ -74,4 +74,4 @@ impl Policy for DrainMigrate {
     }
 }
 
-plex::export!(DrainMigrate);
+policy::export!(DrainMigrate);

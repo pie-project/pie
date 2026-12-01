@@ -14,11 +14,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use controller_api::{
+use fabric::control::{
     Ack, DirectoryView, GatewayDecisions, GatewayInfo, Key, Neighbors, ProcessEvent, RoutingTable,
     StateReport, WorkerInfo, WorkerStatus,
 };
-use ids::{GatewayId, NodeId, WorkerId};
+use ids::{GatewayId, MemberId, WorkerId};
 
 use actor::{Actor, ActorConfig, Command};
 use topology::{Topology, empty_routing, project};
@@ -155,7 +155,11 @@ impl ControllerHandle {
         rx.await.expect("controller actor stopped")
     }
 
-    pub async fn heartbeat(&self, id: NodeId) -> Ack {
+    pub async fn deregister_worker(&self, id: WorkerId) {
+        let _ = self.cmd.send(Command::DeregisterWorker { id }).await;
+    }
+
+    pub async fn heartbeat(&self, id: MemberId) -> Ack {
         let (reply, rx) = oneshot::channel();
         let _ = self.cmd.send(Command::Heartbeat { node: id, reply }).await;
         rx.await.expect("controller actor stopped")
@@ -574,7 +578,7 @@ mod tests {
         handle.report_state(
             WorkerId(4),
             StateReport {
-                off_device: Some(vec![([1; 32], controller_api::OffDevice::Host)]),
+                off_device: Some(vec![([1; 32], fabric::control::OffDevice::Host)]),
                 ..StateReport::default()
             },
         );
@@ -584,7 +588,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             views.borrow_and_update().groups[0].1.site_tiers,
-            [(WorkerId(4), controller_api::OffDevice::Host)]
+            [(WorkerId(4), fabric::control::OffDevice::Host)]
         );
         handle.forget_state(WorkerId(4));
         tokio::time::timeout(Duration::from_secs(2), views.changed())

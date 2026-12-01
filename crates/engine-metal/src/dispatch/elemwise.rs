@@ -398,7 +398,9 @@ impl Run<'_> {
             ),
 
             // The pairs no builder makes.
-            Elemwise::Rope { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            Elemwise::Rope { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
         }
     }
 
@@ -587,7 +589,11 @@ impl Run<'_> {
             );
         };
         let xt = self.tensor(m.x)?;
-        if sigmoid && xt.dtype == poem_ir::Dtype::F32 && m.head_dim > 0 && xt.width.is_multiple_of(m.head_dim) {
+        if sigmoid
+            && xt.dtype == poem_ir::Dtype::F32
+            && m.head_dim > 0
+            && xt.width.is_multiple_of(m.head_dim)
+        {
             return elemwise::norm::rmsnorm_gated_by(
                 self.ctx(),
                 xt,
@@ -642,8 +648,8 @@ impl Run<'_> {
                 detail: "a blend of no candidate blocks".to_string(),
             });
         };
-        let elem = u64::from(first.width)
-            * poem_compiler::arena::elem_bytes(first.dtype).unwrap_or(2);
+        let elem =
+            u64::from(first.width) * poem_compiler::arena::elem_bytes(first.dtype).unwrap_or(2);
         let plane_bytes = u64::from(first.rows) * elem;
         let mut want = self.handles().get(first.buf).map(|row| row.offset());
         for plane in &planes {

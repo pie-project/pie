@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use checkpoint::contract::ModelContract;
 use engine::Engine;
-use engine::fire::{FrameSubmission, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use poem::{Dtype, Platform};
 use poem_ir::{ParamSource, Trace};
@@ -37,7 +36,11 @@ pub fn ordinals(ranks: u32) -> Vec<i32> {
 /// What a load may take of its device past what this process's context
 /// and modules charge it (`[engine.memory] budget_device`): small and
 /// fixed, so the ranks sharing a device fit beside each other.
-const ROOM: u64 = 1 << 30;
+const ROOM: u64 = if cfg!(feature = "rocm") {
+    4 << 30
+} else {
+    1 << 30
+};
 
 /// What a load may take of its device: [`ROOM`] past the charge the engine
 /// states for this process's context and modules ([`charged`]), so the
@@ -182,11 +185,7 @@ pub fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String>
         .map_err(|why| why.to_string())
 }
 
-pub fn request(trace: &Trace, checkpoint: &Path) -> LoadRequest {
-    request_under(trace, checkpoint, allowance())
-}
-
-/// [`request`] under `device`.
+/// [`LoadRequest`] under `device`.
 fn request_under(trace: &Trace, checkpoint: &Path, device: engine::Allowance) -> LoadRequest {
     LoadRequest {
         trace: trace.clone(),
@@ -265,7 +264,12 @@ pub fn boot(ordinal: i32) -> engine_cuda::DeviceBoot {
 
 /// The work queues this binary's constructor started CUDA with.
 pub fn work_queues() -> u32 {
-    std::env::var("CUDA_DEVICE_MAX_CONNECTIONS")
+    let var = if cfg!(feature = "rocm") {
+        "GPU_MAX_HW_QUEUES"
+    } else {
+        "CUDA_DEVICE_MAX_CONNECTIONS"
+    };
+    std::env::var(var)
         .ok()
         .and_then(|word| word.trim().parse().ok())
         .unwrap_or(engine_cuda::ep::DEFAULT_WORK_QUEUES)
@@ -279,30 +283,4 @@ pub fn checkpoint(whole: &Trace, tag: &str) -> (Scratch, std::path::PathBuf) {
     let path = dir.join("micro.zt");
     write_checkpoint(&path, whole);
     (Scratch(dir), path)
-}
-
-pub fn step(slot: u32, word: u64, tokens: &[u32]) -> Step {
-    Step {
-        lanes: vec![Lane {
-            slot,
-            word,
-            tokens: tokens.to_vec(),
-            readout: Readout::Last,
-            ..Lane::default()
-        }],
-        attachments: Vec::new(),
-        media: Vec::new(),
-        voxels: Vec::new(),
-        shape: None,
-    }
-}
-
-/// One step's last-row logits, submitted and settled.
-pub fn answer(engine: &mut dyn Engine, step: &Step) -> Vec<f32> {
-    let mut ticket = engine
-        .submit(&FrameSubmission::of(step.clone()))
-        .expect("the frame fires");
-    engine.settle_frame(&mut ticket).expect("the frame settles");
-    let readout = &ticket.steps[0].readouts[0];
-    readout.values.clone()
 }

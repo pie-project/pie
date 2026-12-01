@@ -339,7 +339,8 @@ fn run_attachments(gpu: &mut Vulkan, step: &Step, landed: &Landed) -> Vec<engine
 fn defers(gpu: &Vulkan, step: &Step) -> bool {
     #[cfg(feature = "vulkan")]
     {
-        gpu.sink.is_some()
+        !gpu.has_host_comm()
+            && gpu.sink.is_some()
             && Api::settles_asynchronously(gpu)
             && program_attachments(step).next().is_some()
             && program_attachments(step).all(|attachment| gpu.programs.defers(attachment.instance))

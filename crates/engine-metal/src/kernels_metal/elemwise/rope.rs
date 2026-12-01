@@ -1,7 +1,9 @@
 use crate::kernels_metal::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, head_group, nonzero, refuse, stated};
+use crate::kernels_metal::encode::{
+    Arg, Ctx, Fire, Grid, dtype_dispatch, head_group, nonzero, refuse, stated,
+};
 use crate::kernels_metal::tensor::Tensor;
 
 #[derive(Debug, Clone, Copy, PartialEq)]

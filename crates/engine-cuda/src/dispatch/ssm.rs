@@ -1,5 +1,5 @@
-use crate::run::{Run, one_token};
 use crate::kernels_cuda::RaggedTensor;
+use crate::run::{Run, one_token};
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::Ssm;
 use poem_ir::ValueId;
@@ -111,6 +111,7 @@ impl Run<'_> {
                 weight,
                 bias,
                 state,
+                coeff: None,
                 conv_width,
                 dilation,
                 epilogue: poem_ir::ConvOut::Silu,
@@ -219,11 +220,57 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
+            // A conv with each row's own taps (Inkling 2's dynamic conv).
             Ssm::CausalConv1d {
                 x,
                 weight,
                 bias: None,
                 state,
+                coeff: Some(coeff),
+                conv_width,
+                dilation: 1,
+                epilogue: poem_ir::ConvOut::Residual,
+                y,
+            } => {
+                if self.is_step_window() {
+                    return crate::kernels_cuda::ssm::short_conv_own(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*weight),
+                        self.tensor(*coeff),
+                        &one_token(self.recurrent_absolute(*state)),
+                        *conv_width,
+                        &mut self.tensor(*y),
+                    );
+                }
+                self.rs_move("ssm.causal_conv1d", *x, self.tensor(*x))?;
+                let tail = self.recurrent_tail_absolute(*state);
+                crate::kernels_cuda::ssm::short_conv_own_chunked(
+                    self.ctx(),
+                    self.ragged_lanes(*x),
+                    self.tensor(*weight),
+                    self.tensor(*coeff),
+                    &self.recurrent_absolute(*state),
+                    *conv_width,
+                    &mut self.tensor(*y),
+                )?;
+                let Some(tail) = tail else { return Ok(()) };
+                crate::kernels_cuda::ssm::short_conv_own_chunked(
+                    self.ctx(),
+                    self.ragged_lanes(*x),
+                    self.tensor(*weight),
+                    self.tensor(*coeff),
+                    &tail,
+                    *conv_width,
+                    &mut self.tensor(*y),
+                )
+            }
+            Ssm::CausalConv1d {
+                x,
+                weight,
+                bias: None,
+                state,
+                coeff: None,
                 conv_width,
                 dilation: 1,
                 epilogue: poem_ir::ConvOut::Residual,
@@ -303,10 +350,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Ssm::CausalConv1d {
-                epilogue: poem_ir::ConvOut::Residual,
-                ..
-            } => Err(crate::kernels_cuda::Error::Unsupported {
+            Ssm::CausalConv1d { .. } => Err(crate::kernels_cuda::Error::Unsupported {
                 op: "ssm.causal_conv1d",
             }),
             Ssm::GatedDelta {

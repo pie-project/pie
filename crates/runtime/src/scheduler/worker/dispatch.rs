@@ -37,7 +37,7 @@ impl BatchScheduler {
         page_size: u32,
         limits: SchedulerLimits,
         stats: &Arc<SchedulerStats>,
-        frame_policy: &mut FramePolicy,
+        frame_policy: &mut CohortScheduler,
         scan_cache: &mut ScanCache,
         slot_buffer: &mut SlotBuffer,
         stopping: bool,
@@ -305,7 +305,7 @@ impl BatchScheduler {
     pub(super) fn dispatch_frame_work(
         scan_cache: &mut ScanCache,
         slot_buffer: &mut SlotBuffer,
-        frame_policy: &mut FramePolicy,
+        frame_policy: &mut CohortScheduler,
         engine_loop: &Lane,
         replies: &mut LaneReplies,
         instances: &mut HashMap<::engine::InstanceId, TrackedInstance>,
@@ -334,11 +334,13 @@ impl BatchScheduler {
                 }
                 break;
             }
-            if in_flight_launches.len() >= frame::configured_dispatch_depth() {
+            let max_depth =
+                frame::configured_dispatch_depth().max(frame_policy.wave_depth() as usize);
+            if in_flight_launches.len() >= max_depth {
                 tracing::debug!(
                     "hold depth in_flight={} depth={}",
                     in_flight_launches.len(),
-                    frame::configured_dispatch_depth(),
+                    max_depth,
                 );
                 if in_flight_launches.is_empty() {
                     stats
@@ -353,28 +355,36 @@ impl BatchScheduler {
             let scan = Self::scan_queue(scan_cache, pending, stopping);
             tracing::debug!("plan in_flight={}", in_flight_launches.len(),);
             let mut rider_batch = false;
-            let waves: Vec<Vec<u64>> = if stopping {
+            let (wave_slot, waves): (::engine::wire::WaveSlot, Vec<Vec<u64>>) = if stopping {
                 if scan.drain_eligible.is_empty() {
                     break;
                 }
-                vec![scan.drain_eligible.clone()]
+                (
+                    ::engine::wire::WaveSlot(0),
+                    vec![scan.drain_eligible.clone()],
+                )
             } else if !scan.untracked.is_empty() {
+                let Some(slot) = frame_policy.claim_rider_wave_slot() else {
+                    break;
+                };
                 rider_batch = true;
                 tracing::debug!("rider fires={:?}", scan.untracked,);
-                vec![scan.untracked.clone()]
+                (slot, vec![scan.untracked.clone()])
             } else {
-                match frame_policy.plan_dispatch(
+                let (slot, plan) = frame_policy.plan_dispatch_wave(
                     &scan.queued_ids,
                     &scan.blocked_lanes,
                     !in_flight_launches.is_empty(),
                     now,
-                ) {
+                );
+                match plan {
                     FramePlan::Dispatch(waves) => {
                         tracing::debug!(
-                            "dispatch waves={:?}",
+                            "dispatch wave_slot={} waves={:?}",
+                            slot.0,
                             waves.iter().map(Vec::len).collect::<Vec<_>>(),
                         );
-                        waves
+                        (slot, waves)
                     }
                     FramePlan::Hold(hold) => {
                         merge_hint(&mut wait_hint, hold);
@@ -394,6 +404,7 @@ impl BatchScheduler {
                 page_size,
                 limits,
                 stats,
+                wave_slot,
                 &waves,
             );
             progress |= frame_progress;
@@ -405,17 +416,19 @@ impl BatchScheduler {
             }
             // What the frame posted owes its output from here, and only that.
             if let Some(batch) = in_flight_launches.back() {
-                frame_policy.on_frame_posted(
+                frame_policy.on_frame_posted_wave(
+                    batch.wave_slot,
                     batch
                         .requests
                         .iter()
                         .filter(|request| request.frame.is_some())
                         .filter_map(|request| request.pipeline_id),
+                    &batch.step_lanes,
                     now,
                 );
             }
             if rider_batch {
-                frame_policy.record_rider_wave();
+                frame_policy.record_rider_wave(wave_slot);
             }
         }
         (progress, wait_hint)
@@ -453,7 +466,7 @@ impl BatchScheduler {
     )]
     pub(super) fn post_frame(
         slot_buffer: &mut SlotBuffer,
-        frame_policy: &mut FramePolicy,
+        frame_policy: &mut CohortScheduler,
         engine_loop: &Lane,
         replies: &mut LaneReplies,
         instances: &mut HashMap<::engine::InstanceId, TrackedInstance>,
@@ -462,6 +475,7 @@ impl BatchScheduler {
         page_size: u32,
         limits: SchedulerLimits,
         stats: &Arc<SchedulerStats>,
+        wave_slot: ::engine::wire::WaveSlot,
         waves: &[Vec<u64>],
     ) -> (bool, bool) {
         let mut progress = false;
@@ -568,8 +582,22 @@ impl BatchScheduler {
             .flatten()
             .map(|req| req.request.carried as usize)
             .sum::<usize>();
-        let (submission, requests) =
+        let step_lanes: Vec<(ProcessId, StepKind)> = survivors
+            .iter()
+            .flatten()
+            .filter_map(|req| {
+                let lane = req.pipeline_id?;
+                let kind = if req.request.tokens() > 1 && req.request.sequence_readouts() == 0 {
+                    StepKind::PrefillChunk
+                } else {
+                    StepKind::Decode
+                };
+                Some((lane, kind))
+            })
+            .collect();
+        let (mut submission, requests) =
             batch::build_frame_submission(survivors, limits, page_size, stats);
+        submission.wave_slot = wave_slot.0;
         // Every step refused for a shape outside the stated set (a runtime
         // bug, its fires failed by name): nothing to post.
         if submission.steps.is_empty() {
@@ -610,6 +638,8 @@ impl BatchScheduler {
             rung_rows: total_tokens.max(carried).max(padded),
             placement: Vec::new(),
             unfired: Vec::new(),
+            wave_slot,
+            step_lanes,
         });
         (true, true)
     }

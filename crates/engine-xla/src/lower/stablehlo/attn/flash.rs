@@ -35,7 +35,9 @@
 
 use crate::lower::stablehlo::error::Error;
 use crate::lower::stablehlo::hlo::{Built, Cmp, Elem, Fold, Func, Malformed, Val};
-use crate::lower::stablehlo::mosaic::{Body, Compiled, Grid, ICmp, Kernel, MTy, Sem, Space, V, Window};
+use crate::lower::stablehlo::mosaic::{
+    Body, Compiled, Grid, ICmp, Kernel, MTy, Sem, Space, V, Window,
+};
 use crate::lower::stablehlo::tensor::{Operand, PageMap};
 
 use super::paged::{Flashed, Geom, Heads, cmp_i, read_rows_i32, round_up, with_i};
@@ -315,7 +317,10 @@ fn kernel(s: &Shape, vmem_cap: i64, old: &OldPages) -> Built<Compiled> {
         let zero = b.i32(0);
         Ok(vec![zero, gr.ids[0]])
     };
-    let blocked = |array: Vec<i64>, elem: Elem, block: Vec<i64>, index: crate::lower::stablehlo::mosaic::IndexMap| {
+    let blocked = |array: Vec<i64>,
+                   elem: Elem,
+                   block: Vec<i64>,
+                   index: crate::lower::stablehlo::mosaic::IndexMap| {
         crate::lower::stablehlo::mosaic::Operand {
             array,
             elem,

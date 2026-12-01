@@ -235,8 +235,10 @@ impl Problem {
             }
         };
         // a class's turns at adjacent PEs are one link (a bus stated a PE at a time)
-        let mut turns: std::collections::BTreeMap<crate::kernels_cerebras::compile::wiring::Class, Vec<usize>> =
-            std::collections::BTreeMap::new();
+        let mut turns: std::collections::BTreeMap<
+            crate::kernels_cerebras::compile::wiring::Class,
+            Vec<usize>,
+        > = std::collections::BTreeMap::new();
         for (li, l) in wiring.links.iter().enumerate() {
             match l {
                 Link::Turn(t) => turns.entry(t.class).or_default().push(li),

@@ -155,15 +155,13 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
     let weights = write_checkpoint(&ckpt, &trace);
 
     let source = ztensor::Source::open(&ckpt).expect("open ckpt");
-    let cuda_contract =
-        poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda).expect("cuda contract");
+    let cuda_contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
+        .expect("cuda contract");
     drop(source);
 
     let prompt = [7u32, 13, 29, 43, 59];
     let decode_tok = [19u32];
-    let gw_pre = trace
-        .facts
-        .word(&Request::new(prompt.len() as u32, false));
+    let gw_pre = trace.facts.word(&Request::new(prompt.len() as u32, false));
     let gw_dec = trace.facts.word(&Request::new(1, false));
 
     // 2. Ground-truth reference: `engine-cpu::Forward` oracle (prefill + decode).
@@ -501,6 +499,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let mut module: dr::CUmodule = core::ptr::null_mut();
         let mut func: dr::CUfunction = core::ptr::null_mut();
         #[allow(unsafe_code)]
+        // SAFETY: `compiled.cubin` is a valid NVRTC-compiled CUBIN image on the bound CUDA device and `cname` is NUL-terminated.
         unsafe {
             assert_eq!(
                 dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
@@ -614,18 +613,42 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let is_decode = case.q_lens.iter().all(|&ql| ql == 1);
         call_snap.dtypes.insert("q".into(), Dtype::Bf16);
         call_snap.cols.insert("q".into(), q_heads * head_dim);
-        call_snap.attrs.insert("head_dim".into(), BoundAttr::U32(head_dim));
-        call_snap.attrs.insert("q_heads".into(), BoundAttr::U32(q_heads));
-        call_snap.attrs.insert("kv_heads".into(), BoundAttr::U32(kv_heads));
-        call_snap.attrs.insert("window".into(), BoundAttr::U32(case.window_len));
-        call_snap.attrs.insert("causal".into(), BoundAttr::Bool(case.causal));
-        call_snap.attrs.insert("sm_scale".into(), BoundAttr::F32(sm_scale));
-        call_snap.attrs.insert("max_lanes".into(), BoundAttr::U32(16));
-        call_snap.attrs.insert("is_decode".into(), BoundAttr::Bool(is_decode));
-        call_snap.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-        call_snap.attrs.insert("kv_fp8".into(), BoundAttr::Bool(false));
-        call_snap.attrs.insert("hnd_layout".into(), BoundAttr::Bool(false));
-        call_snap.attrs.insert("has_mask".into(), BoundAttr::Bool(false));
+        call_snap
+            .attrs
+            .insert("head_dim".into(), BoundAttr::U32(head_dim));
+        call_snap
+            .attrs
+            .insert("q_heads".into(), BoundAttr::U32(q_heads));
+        call_snap
+            .attrs
+            .insert("kv_heads".into(), BoundAttr::U32(kv_heads));
+        call_snap
+            .attrs
+            .insert("window".into(), BoundAttr::U32(case.window_len));
+        call_snap
+            .attrs
+            .insert("causal".into(), BoundAttr::Bool(case.causal));
+        call_snap
+            .attrs
+            .insert("sm_scale".into(), BoundAttr::F32(sm_scale));
+        call_snap
+            .attrs
+            .insert("max_lanes".into(), BoundAttr::U32(16));
+        call_snap
+            .attrs
+            .insert("is_decode".into(), BoundAttr::Bool(is_decode));
+        call_snap
+            .attrs
+            .insert("kv_bf16".into(), BoundAttr::Bool(true));
+        call_snap
+            .attrs
+            .insert("kv_fp8".into(), BoundAttr::Bool(false));
+        call_snap
+            .attrs
+            .insert("hnd_layout".into(), BoundAttr::Bool(false));
+        call_snap
+            .attrs
+            .insert("has_mask".into(), BoundAttr::Bool(false));
 
         let plan = poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
             .expect("eval attn.poem configure")
@@ -667,7 +690,9 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             let u = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
             f32_to_bf16_bits(u * 0.7)
         };
-        let q_h: Vec<u16> = (0..(total_q * q_heads * head_dim)).map(|_| next_bf16()).collect();
+        let q_h: Vec<u16> = (0..(total_q * q_heads * head_dim))
+            .map(|_| next_bf16())
+            .collect();
         let k_h: Vec<u16> = (0..(total_pages * page_size as usize * kv_width))
             .map(|_| next_bf16())
             .collect();
@@ -695,6 +720,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let upload_u16 = |data: &[u16]| -> Buffer {
             let mut b = Buffer::zeroed(data.len() * 2).expect("alloc u16");
             #[allow(unsafe_code)]
+            // SAFETY: `data` is a contiguous initialized `u16` slice of `data.len() * 2` bytes.
             let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 2) };
             b.write(0, bytes).expect("upload u16");
             b
@@ -702,6 +728,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let upload_u32 = |data: &[u32]| -> Buffer {
             let mut b = Buffer::zeroed(data.len() * 4).expect("alloc u32");
             #[allow(unsafe_code)]
+            // SAFETY: `data` is a contiguous initialized `u32` slice of `data.len() * 4` bytes.
             let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() * 4) };
             b.write(0, bytes).expect("upload u32");
             b
@@ -726,6 +753,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         };
         let mut d_meta = Buffer::zeroed(core::mem::size_of::<PieSeqKvMeta>()).expect("d_meta");
         #[allow(unsafe_code)]
+        // SAFETY: `PieSeqKvMeta` is a `#[repr(C)]` plain-old-data struct fully initialized above.
         let meta_bytes = unsafe {
             std::slice::from_raw_parts(
                 (&raw const meta_host).cast::<u8>(),
@@ -826,6 +854,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
                 numAttrs: 0,
             };
             #[allow(unsafe_code)]
+            // SAFETY: `fn_prep` belongs to the live `module` and `prep_args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
                     dr::cuLaunchKernelEx(&raw const cfg, func, ptrs.as_mut_ptr(), core::ptr::null_mut()),
@@ -866,8 +895,10 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
         let mut out_bytes = vec![0u8; q_h.len() * 2];
         d_out.read(0, &mut out_bytes).expect("read out");
         let gpu_out: Vec<f32> = out_bytes
-            .chunks_exact(2)
-            .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
             .collect();
         let cos = cosine(&ref_out, &gpu_out);
         eprintln!(
@@ -885,6 +916,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             let mut graph: rt::cudaGraph_t = core::ptr::null_mut();
             let mut exec: rt::cudaGraphExec_t = core::ptr::null_mut();
             #[allow(unsafe_code)]
+            // SAFETY: `stream` is valid on the bound device; captured launches reference live device buffers.
             unsafe {
                 assert_eq!(
                     rt::cudaStreamBeginCapture(
@@ -899,11 +931,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
                     rt::cudaError::cudaSuccess
                 );
                 assert_eq!(
-                    rt::cudaGraphInstantiate(
-                        &raw mut exec,
-                        graph,
-                        0,
-                    ),
+                    rt::cudaGraphInstantiate(&raw mut exec, graph, 0,),
                     rt::cudaError::cudaSuccess
                 );
                 assert_eq!(
@@ -924,17 +952,23 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
             let mut out2_bytes = vec![0u8; q_h.len() * 2];
             d_out.read(0, &mut out2_bytes).expect("read out 2");
             let gpu_out2: Vec<f32> = out2_bytes
-                .chunks_exact(2)
-                .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
                 .collect();
             let cos2 = cosine(&ref_out, &gpu_out2);
-            eprintln!("Phase K1 attn.paged ({}) CUDA Graph replay Gate A: cos={cos2:.6}", case.name);
+            eprintln!(
+                "Phase K1 attn.paged ({}) CUDA Graph replay Gate A: cos={cos2:.6}",
+                case.name
+            );
             assert!(
                 cos2 >= 0.9999,
                 "Phase K1 attn.paged CUDA Graph replay failed Gate A: cos={cos2}"
             );
 
             #[allow(unsafe_code)]
+            // SAFETY: `exec` and `graph` were created above and the stream has synchronized.
             unsafe {
                 let _ = rt::cudaGraphExecDestroy(exec);
                 let _ = rt::cudaGraphDestroy(graph);
@@ -943,6 +977,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
     }
 
     #[allow(unsafe_code)]
+    // SAFETY: `module` was loaded via `cuModuleLoadData` and all launches on it have synchronized.
     unsafe {
         for (_, (module, _)) in loaded_mods {
             let _ = dr::cuModuleUnload(module);
@@ -980,13 +1015,17 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
 
     let mut module: dr::CUmodule = core::ptr::null_mut();
     #[allow(unsafe_code)]
+    // SAFETY: `compiled.cubin` is a valid NVRTC-compiled CUBIN image on the bound CUDA device and entry names are NUL-terminated.
     let (fn_res_rms, fn_glu, fn_ln, fn_bias, fn_softcap) = unsafe {
         assert_eq!(
             dr::cuModuleLoadData(&raw mut module, compiled.cubin.as_ptr().cast()),
             dr::CUresult::CUDA_SUCCESS
         );
         let get_fn = |name: &str| -> dr::CUfunction {
-            let lowered = compiled.lowered_names.get(name).map_or(name, String::as_str);
+            let lowered = compiled
+                .lowered_names
+                .get(name)
+                .map_or(name, String::as_str);
             let cname = CString::new(lowered).unwrap();
             let mut f: dr::CUfunction = core::ptr::null_mut();
             assert_eq!(
@@ -1008,6 +1047,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
     let upload_bf16 = |vals: &[u16]| -> Buffer {
         let mut b = Buffer::zeroed(vals.len() * 2).expect("alloc bf16");
         #[allow(unsafe_code)]
+        // SAFETY: `vals` is a contiguous initialized `u16` slice of `vals.len() * 2` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast(), vals.len() * 2) };
         b.write(0, bytes).expect("upload bf16");
         b
@@ -1016,8 +1056,10 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
         let mut bytes = vec![0u8; count * 2];
         buf.read(0, &mut bytes).expect("read bf16");
         bytes
-            .chunks_exact(2)
-            .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c)))
             .collect()
     };
 
@@ -1088,9 +1130,15 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 numAttrs: 0,
             };
             #[allow(unsafe_code)]
+            // SAFETY: `fn_res_rms` belongs to the live `module` and `args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
-                    dr::cuLaunchKernelEx(&raw const cfg, fn_res_rms, args.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::cuLaunchKernelEx(
+                        &raw const cfg,
+                        fn_res_rms,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut()
+                    ),
                     dr::CUresult::CUDA_SUCCESS
                 );
             }
@@ -1114,7 +1162,10 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 }
             }
             let cos = cosine(&cpu, &gpu);
-            assert!(cos >= 0.99999, "residual_add_rmsnorm ({rows}x{width}) cos={cos}");
+            assert!(
+                cos >= 0.99999,
+                "residual_add_rmsnorm ({rows}x{width}) cos={cos}"
+            );
 
             // Quick L40S throughput measurement on 64x4096.
             if width == 4096 {
@@ -1122,8 +1173,14 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 let t0 = std::time::Instant::now();
                 for _ in 0..iters {
                     #[allow(unsafe_code)]
+                    // SAFETY: `fn_res_rms` belongs to the live `module` and `args` remains valid across benchmark iterations.
                     unsafe {
-                        let _ = dr::cuLaunchKernelEx(&raw const cfg, fn_res_rms, args.as_mut_ptr(), core::ptr::null_mut());
+                        let _ = dr::cuLaunchKernelEx(
+                            &raw const cfg,
+                            fn_res_rms,
+                            args.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        );
                     }
                 }
                 device.synchronize().unwrap();
@@ -1178,9 +1235,15 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 numAttrs: 0,
             };
             #[allow(unsafe_code)]
+            // SAFETY: `fn_ln` belongs to the live `module` and `args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
-                    dr::cuLaunchKernelEx(&raw const cfg, fn_ln, args.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::cuLaunchKernelEx(
+                        &raw const cfg,
+                        fn_ln,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut()
+                    ),
                     dr::CUresult::CUDA_SUCCESS
                 );
             }
@@ -1200,9 +1263,11 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 }
                 let inv = 1.0f32 / (var / width as f32 + eps).sqrt();
                 for c in 0..width as usize {
-                    cpu[r * width as usize + c] =
-                        (bf16_bits_to_f32(x_h[r * width as usize + c]) - mean) * inv * bf16_bits_to_f32(w_h[c])
-                            + bf16_bits_to_f32(b_h[c]);
+                    cpu[r * width as usize + c] = (bf16_bits_to_f32(x_h[r * width as usize + c])
+                        - mean)
+                        * inv
+                        * bf16_bits_to_f32(w_h[c])
+                        + bf16_bits_to_f32(b_h[c]);
                 }
             }
             let cos = cosine(&cpu, &gpu);
@@ -1256,9 +1321,15 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 numAttrs: 0,
             };
             #[allow(unsafe_code)]
+            // SAFETY: `fn_glu` belongs to the live `module` and `args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
-                    dr::cuLaunchKernelEx(&raw const cfg, fn_glu, args.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::cuLaunchKernelEx(
+                        &raw const cfg,
+                        fn_glu,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut()
+                    ),
                     dr::CUresult::CUDA_SUCCESS
                 );
             }
@@ -1306,9 +1377,15 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 numAttrs: 0,
             };
             #[allow(unsafe_code)]
+            // SAFETY: `fn_bias` belongs to the live `module` and `args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
-                    dr::cuLaunchKernelEx(&raw const cfg, fn_bias, args_b.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::cuLaunchKernelEx(
+                        &raw const cfg,
+                        fn_bias,
+                        args_b.as_mut_ptr(),
+                        core::ptr::null_mut()
+                    ),
                     dr::CUresult::CUDA_SUCCESS
                 );
             }
@@ -1317,7 +1394,10 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
             let cpu_b: Vec<f32> = (0..n)
                 .map(|i| bf16_bits_to_f32(x_h[i]) + bf16_bits_to_f32(b_h[i % width as usize]))
                 .collect();
-            assert!(cosine(&cpu_b, &gpu_b) >= 0.99999, "add_bias ({rows}x{width})");
+            assert!(
+                cosine(&cpu_b, &gpu_b) >= 0.99999,
+                "add_bias ({rows}x{width})"
+            );
 
             let mut cap = 30.0f32;
             let mut args_s: [*mut c_void; 6] = [
@@ -1329,9 +1409,15 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
                 (&raw mut cap).cast(),
             ];
             #[allow(unsafe_code)]
+            // SAFETY: `fn_softcap` belongs to the live `module` and `args` matches its kernel ABI.
             unsafe {
                 assert_eq!(
-                    dr::cuLaunchKernelEx(&raw const cfg, fn_softcap, args_s.as_mut_ptr(), core::ptr::null_mut()),
+                    dr::cuLaunchKernelEx(
+                        &raw const cfg,
+                        fn_softcap,
+                        args_s.as_mut_ptr(),
+                        core::ptr::null_mut()
+                    ),
                     dr::CUresult::CUDA_SUCCESS
                 );
             }
@@ -1340,11 +1426,15 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
             let cpu_s: Vec<f32> = (0..n)
                 .map(|i| cap * (bf16_bits_to_f32(x_h[i]) / cap).tanh())
                 .collect();
-            assert!(cosine(&cpu_s, &gpu_s) >= 0.99999, "softcap ({rows}x{width})");
+            assert!(
+                cosine(&cpu_s, &gpu_s) >= 0.99999,
+                "softcap ({rows}x{width})"
+            );
         }
     }
 
     #[allow(unsafe_code)]
+    // SAFETY: `module` was loaded via `cuModuleLoadData` and all launches on it have synchronized.
     unsafe {
         let _ = dr::cuModuleUnload(module);
     }

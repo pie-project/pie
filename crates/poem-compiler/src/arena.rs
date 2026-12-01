@@ -1191,8 +1191,22 @@ fn lives(
         if let Some(cid) = cover_of[at as usize] {
             let span = &trace.covers[cid.0 as usize].span;
             for value in &touched {
-                touch(placements, &mut spans, &mut live_in, *value, span.start, mask);
-                touch(placements, &mut spans, &mut live_in, *value, span.end - 1, mask);
+                touch(
+                    placements,
+                    &mut spans,
+                    &mut live_in,
+                    *value,
+                    span.start,
+                    mask,
+                );
+                touch(
+                    placements,
+                    &mut spans,
+                    &mut live_in,
+                    *value,
+                    span.end - 1,
+                    mask,
+                );
             }
         } else {
             for value in &touched {
@@ -1528,14 +1542,14 @@ fn gather(
         let pitch = pitch_of(&placements[*id]);
         let classes = &live_in[*id];
         let joined_idx = match (mode, pitch) {
-            (Columns::Shared, Some(p)) if !classes.is_empty() => by_key
-                .get(&(p.0, p.1, p.2, *size))
-                .and_then(|indices| {
+            (Columns::Shared, Some(p)) if !classes.is_empty() => {
+                by_key.get(&(p.0, p.1, p.2, *size)).and_then(|indices| {
                     indices.iter().copied().find(|&cidx| {
                         let column = &columns[cidx];
                         touching(column.span, *span) && column.classes.disjoint(classes)
                     })
-                }),
+                })
+            }
             _ => None,
         };
         match joined_idx {
@@ -1756,7 +1770,10 @@ mod tests {
         let regions = region::coalesce(&b.trace, &classes).expect("coalesces");
         let conc = Concurrency::sequential(&regions, b.trace.nodes.len());
         let plain = carve(&b.trace, &budget(), &classes, &conc).expect("plain carves");
-        assert!(matches!(plain.placements[z.0 as usize], Placement::Alias(_)));
+        assert!(matches!(
+            plain.placements[z.0 as usize],
+            Placement::Alias(_)
+        ));
 
         // Add an unconditional Cover over 1..3 (ResidualAdd + Rmsnorm) whose
         // realization forbids aliasing (aliases: []) and does not export z.
@@ -1871,7 +1888,10 @@ mod tests {
         let s1 = full.cover_scratch(CoverId(1)).expect("cover 1 scratch");
         assert_eq!(s0.bytes, 1024 * 1024);
         assert_eq!(s1.bytes, 1024 * 1024);
-        assert_eq!(s0.offset, s1.offset, "non-overlapping covers must reuse Arena scratch");
+        assert_eq!(
+            s0.offset, s1.offset,
+            "non-overlapping covers must reuse Arena scratch"
+        );
 
         // Decode-only arena (max_tokens = 64): skips the 1 MiB prefill arm completely!
         let mut decode_budget = budget();
@@ -1879,11 +1899,18 @@ mod tests {
         decode_budget.tokens.max_lanes = 64;
         decode_budget.tokens.buckets.retain(|&b| b <= 64);
         let narrow = carve(&b.trace, &decode_budget, &classes, &conc).expect("narrow");
-        let d0 = narrow.cover_scratch(CoverId(0)).expect("decode cover 0 scratch");
-        let d1 = narrow.cover_scratch(CoverId(1)).expect("decode cover 1 scratch");
+        let d0 = narrow
+            .cover_scratch(CoverId(0))
+            .expect("decode cover 0 scratch");
+        let d1 = narrow
+            .cover_scratch(CoverId(1))
+            .expect("decode cover 1 scratch");
         assert_eq!(d0.bytes, 4096);
         assert_eq!(d1.bytes, 4096);
         assert_eq!(d0.offset, d1.offset);
-        assert!(narrow.bytes < 1024 * 1024, "decode arena must not allocate prefill scratch");
+        assert!(
+            narrow.bytes < 1024 * 1024,
+            "decode arena must not allocate prefill scratch"
+        );
     }
 }

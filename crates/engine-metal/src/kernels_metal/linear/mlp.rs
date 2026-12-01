@@ -1,6 +1,8 @@
 use crate::kernels_metal::error::Error;
 
-use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, elementwise_rows, refuse};
+use crate::kernels_metal::encode::{
+    Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, elementwise_rows, refuse,
+};
 use crate::kernels_metal::tensor::Tensor;
 
 const GROUP: u32 = 256;

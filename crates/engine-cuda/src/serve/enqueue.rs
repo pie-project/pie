@@ -175,6 +175,20 @@ impl Shell {
             regions: &self.regions,
             packs: &self.packs,
             ep: self.ep.as_ref(),
+            host_comm: match self.host_comm.as_deref() {
+                None => crate::run::HostCommMode::Disabled,
+                Some(_) if self.arming || crate::sizing::active() => {
+                    crate::run::HostCommMode::DryNoOp
+                }
+                Some(hc) => crate::run::HostCommMode::Live(hc),
+            },
+            gpu_comm: match self.gpu_comm.as_deref() {
+                None => crate::run::GpuCommMode::Disabled,
+                Some(_) if crate::sizing::active() => crate::run::GpuCommMode::Disabled,
+                Some(gc) if self.arming => crate::run::GpuCommMode::CaptureOnly(gc),
+                Some(gc) => crate::run::GpuCommMode::Live(gc),
+            },
+            overlay_root: self.overlay_root,
             weights: &self.weights,
             arena: &self.arena,
             pools: &mut self.pools,
@@ -257,7 +271,8 @@ impl Shell {
             ));
         };
         table.copy(device.stream(), runs, |at, count| {
-            crate::kernels_cuda::runtime::channel::copy_runs(device.ctx(), at, count).map_err(Fault::from)
+            crate::kernels_cuda::runtime::channel::copy_runs(device.ctx(), at, count)
+                .map_err(Fault::from)
         })
     }
 }
@@ -274,6 +289,9 @@ struct FireCtx<'a> {
     regions: &'a crate::synth::Regions,
     packs: &'a crate::plugins::LoadedPacks,
     ep: Option<&'a crate::ep::EpRank>,
+    host_comm: crate::run::HostCommMode<'a>,
+    gpu_comm: crate::run::GpuCommMode<'a>,
+    overlay_root: u32,
     weights: &'a Weights,
     arena: &'a Arena,
     pools: &'a mut Pools,
@@ -317,7 +335,7 @@ struct Staged {
     mrope: Option<crate::kernels_cuda::Tensor>,
     group_masks: Vec<crate::inputs::GroupMaskHandles>,
     inputs: Vec<crate::run::InputBinding>,
-    slots: SlotTable,
+    slots: std::sync::Arc<SlotTable>,
     caches: CacheTable,
     paging: Paging,
 }
@@ -363,6 +381,9 @@ impl Shell {
             .any(|attached| self.programs.resolves_prologue_put(attached.instance))
         {
             self.device.synchronize()?;
+            if !self.arming {
+                self.live.tally(engine::live::Tally::HostSync, 1);
+            }
         }
         // The lanes' commits gate the body on the device; the host waits on none.
         if let Some(batch) = launched.defer(
@@ -399,6 +420,10 @@ impl FireCtx<'_> {
         let mut keys_at = vec![0u64; lanes.len()];
         for (at, row) in lanes.iter().enumerate() {
             if self.arming || !layout.captures(row.class as usize) {
+                continue;
+            }
+            if layout.is_intermediate() {
+                keys_at[at] = layout.stage_lane_ptr(at);
                 continue;
             }
             let source = row.source;
@@ -571,7 +596,12 @@ impl FireCtx<'_> {
                     crate::kernels_cuda::linear::cast::cast_fp32_to(
                         self.device.ctx(),
                         crate::kernels_cuda::Tensor::new(source, feed.rows, feed.width, Dtype::F32),
-                        &mut crate::kernels_cuda::Tensor::new(at, feed.rows, feed.width, Dtype::Bf16),
+                        &mut crate::kernels_cuda::Tensor::new(
+                            at,
+                            feed.rows,
+                            feed.width,
+                            Dtype::Bf16,
+                        ),
                     )
                     .map_err(Fault::from)?;
                 } else {
@@ -605,8 +635,18 @@ impl FireCtx<'_> {
             if feed.cast {
                 crate::kernels_cuda::linear::cast::cast_fp32_to(
                     self.device.ctx(),
-                    crate::kernels_cuda::Tensor::new(source, feed.rows, feed.seat.width, Dtype::F32),
-                    &mut crate::kernels_cuda::Tensor::new(at, feed.rows, feed.seat.width, Dtype::Bf16),
+                    crate::kernels_cuda::Tensor::new(
+                        source,
+                        feed.rows,
+                        feed.seat.width,
+                        Dtype::F32,
+                    ),
+                    &mut crate::kernels_cuda::Tensor::new(
+                        at,
+                        feed.rows,
+                        feed.seat.width,
+                        Dtype::Bf16,
+                    ),
                 )
                 .map_err(Fault::from)?;
             } else {
@@ -706,8 +746,11 @@ impl FireCtx<'_> {
         )?;
         self.lay_capture(p)?;
         if let Some(ep) = self.ep {
-            ep.seats(forked)
-                .seat(ep.wire(), p.composition.bucket(), &mut slots);
+            ep.seats(forked).seat(
+                ep.wire(),
+                p.composition.bucket(),
+                std::sync::Arc::make_mut(&mut slots),
+            );
         }
         for land in &p.merge_lands {
             let Some(column) = slots.slots[land.merge.0 as usize] else {
@@ -809,30 +852,38 @@ impl FireCtx<'_> {
         let runs = p.windows.max_runs();
         let facts = self.facts;
         let inputs = &*self.inputs;
-        let schedules: Vec<Option<ScheduleSeat>> = (0..runs)
+        let plan_values = facts.plans.len();
+        let schedules: Vec<(usize, ScheduleSeat)> = (0..runs)
             .flat_map(|run| {
-                facts.plans.iter().enumerate().map(move |(at, seat)| {
-                    let seat = (*seat)?;
-                    Some(ScheduleSeat {
-                        shape: Shape {
-                            num_requests: lane_count,
-                            lane_offset: 0,
-                            num_q_heads: seat.reading.q_heads,
-                            num_kv_heads: seat.reading.kv_heads,
-                            head_dim: seat.reading.head_dim,
-                            page_size: paging.page_size,
-                            hnd_layout: false,
-                        },
-                        window: seat.reading.window,
-                        workspace: inputs.grant(at as u32, run).unwrap_or_else(|| {
-                            panic!(
-                                "plan value {at} carries a reading but no grant for \
+                facts
+                    .plans
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(at, seat)| {
+                        let seat = (*seat)?;
+                        Some((
+                            run as usize * plan_values + at,
+                            ScheduleSeat {
+                                shape: Shape {
+                                    num_requests: lane_count,
+                                    lane_offset: 0,
+                                    num_q_heads: seat.reading.q_heads,
+                                    num_kv_heads: seat.reading.kv_heads,
+                                    head_dim: seat.reading.head_dim,
+                                    page_size: paging.page_size,
+                                    hnd_layout: false,
+                                },
+                                window: seat.reading.window,
+                                workspace: inputs.grant(at as u32, run).unwrap_or_else(|| {
+                                    panic!(
+                                        "plan value {at} carries a reading but no grant for \
                                  run {run}; `Inputs::reserve` carves one per probed \
                                  plan per run the artifact can split into"
-                            )
-                        }),
+                                    )
+                                }),
+                            },
+                        ))
                     })
-                })
             })
             .collect();
 
@@ -867,7 +918,7 @@ impl FireCtx<'_> {
             geometry,
             window_tables: self.pools.window_tables(),
             schedules,
-            plan_values: facts.plans.len(),
+            plan_values,
             tables: FireTables {
                 mask_indptr: handles.mask_indptr,
                 mask_origin: handles.mask_origin,
@@ -883,6 +934,11 @@ impl FireCtx<'_> {
                 .capture
                 .as_deref()
                 .map(crate::scores::CaptureLayout::seat),
+            score_staged: self
+                .capture
+                .as_deref()
+                .filter(|layout| layout.staged_ptr() != 0)
+                .map(|layout| (layout.staged_ptr(), layout.is_intermediate())),
         };
         let place = At::new();
         let stream = Cell::new(0u32);
@@ -967,7 +1023,10 @@ impl FireCtx<'_> {
         .expert(&self.compiled.expert)
         .regions(self.regions)
         .packs(self.packs)
-        .ep(self.ep);
+        .ep(self.ep)
+        .with_host_comm(self.host_comm)
+        .with_gpu_comm(self.gpu_comm)
+        .with_overlay_root(self.overlay_root);
         self.packs.prepare_step_with_run(
             &run,
             p.descriptor.rows,
@@ -1050,17 +1109,19 @@ impl FireCtx<'_> {
                 Some(lanes) => Cursor::across(&place, lanes),
                 None => Cursor::new(&place),
             };
-            lay_gate(&run).and_then(|()| {
-                walk(
-                    self.trace,
-                    self.compiled,
-                    &p.descriptor,
-                    &mut run,
-                    &mut cursor,
-                    Filter::default(),
-                )
-                .map_err(Fault::from)
-            })
+            lay_overlay(&run)
+                .and_then(|()| lay_gate(&run))
+                .and_then(|()| {
+                    walk(
+                        self.trace,
+                        self.compiled,
+                        &p.descriptor,
+                        &mut run,
+                        &mut cursor,
+                        Filter::default(),
+                    )
+                    .map_err(Fault::from)
+                })
         } else if records {
             if self.arming && !p.bodied {
                 Ok(())
@@ -1107,14 +1168,35 @@ impl FireCtx<'_> {
                     self.live.tally(engine::live::Tally::Eager, 1);
                 } else {
                     self.live.tally(engine::live::Tally::Unrecorded, 1);
-                    self.cache.eager_unbodied(
-                        p.unbodied
-                            .as_deref()
-                            .unwrap_or("its composition is one a body does not carry"),
-                    );
+                    let why = p
+                        .unbodied
+                        .as_deref()
+                        .unwrap_or("its composition is one a body does not carry");
+                    if super::diag::on().arm_trace {
+                        eprintln!("[arm-trace] unrecorded fire: {why}");
+                    }
+                    self.cache.eager_unbodied(why);
                 }
                 let mut cursor = Cursor::new(&place);
-                lay_gate(&run).and_then(|()| {
+                lay_overlay(&run)
+                    .and_then(|()| lay_gate(&run))
+                    .and_then(|()| {
+                        walk(
+                            self.trace,
+                            self.compiled,
+                            &p.descriptor,
+                            &mut run,
+                            &mut cursor,
+                            Filter::default(),
+                        )
+                        .map_err(Fault::from)
+                    })
+            }
+        } else {
+            let mut cursor = Cursor::new(&place);
+            lay_overlay(&run)
+                .and_then(|()| lay_gate(&run))
+                .and_then(|()| {
                     walk(
                         self.trace,
                         self.compiled,
@@ -1125,20 +1207,6 @@ impl FireCtx<'_> {
                     )
                     .map_err(Fault::from)
                 })
-            }
-        } else {
-            let mut cursor = Cursor::new(&place);
-            lay_gate(&run).and_then(|()| {
-                walk(
-                    self.trace,
-                    self.compiled,
-                    &p.descriptor,
-                    &mut run,
-                    &mut cursor,
-                    Filter::default(),
-                )
-                .map_err(Fault::from)
-            })
         };
         drop(run);
         #[cfg(feature = "rocm")]
@@ -1225,14 +1293,15 @@ impl FireCtx<'_> {
                     .collect()
             }
         };
-        let plane_of = |value: poem_ir::ValueId, name: &str| -> Result<crate::kernels_cuda::Tensor> {
-            slots.slots[value.0 as usize].ok_or_else(|| Fault::Unbound {
-                what: format!(
-                    "value {}, of output `{name}`, which the carve gave no rectangle",
-                    value.0
-                ),
-            })
-        };
+        let plane_of =
+            |value: poem_ir::ValueId, name: &str| -> Result<crate::kernels_cuda::Tensor> {
+                slots.slots[value.0 as usize].ok_or_else(|| Fault::Unbound {
+                    what: format!(
+                        "value {}, of output `{name}`, which the carve gave no rectangle",
+                        value.0
+                    ),
+                })
+            };
         // A voxel output laid out by clips of its own starts each lane at its
         // first clip's offset in that grid.
         let grids: Vec<Option<Vec<i32>>> = self
@@ -1257,7 +1326,8 @@ impl FireCtx<'_> {
             }
         };
 
-        let mut lane_planes: Vec<Option<(String, crate::kernels_cuda::Tensor)>> = vec![None; lane_count];
+        let mut lane_planes: Vec<Option<(String, crate::kernels_cuda::Tensor)>> =
+            vec![None; lane_count];
         let mut names = vec![String::new(); lane_count];
         let mut rows = vec![Vec::new(); lane_count];
         let mut pixels = None;
@@ -1807,6 +1877,13 @@ pub(super) fn fault_of(fired: Fired, instance: engine::InstanceId, at: &str) -> 
             "instance {instance}'s {at} faulted and stays faulted: {why}"
         )),
     }
+}
+
+/// An eager walk's GPU-resident `ControlPlan::Overlay` broadcast, laid ahead
+/// of the walk as a body records it ahead of its first stretch.
+fn lay_overlay(run: &Run<'_>) -> Result<()> {
+    run.lay_overlay()
+        .map_err(|error| Fault::from(crate::error::kernel(error)))
 }
 
 /// An eager walk's fold gate, laid ahead of the walk as a body records it

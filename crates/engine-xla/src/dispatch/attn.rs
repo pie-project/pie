@@ -21,7 +21,10 @@ impl DispatchAttn for Run<'_> {
 
 impl Run<'_> {
     /// What this fire appended to `cache`, for a prefill reading it.
-    fn fresh(&self, cache: poem_ir::ValueId) -> Option<crate::lower::stablehlo::attn::flash::Appended> {
+    fn fresh(
+        &self,
+        cache: poem_ir::ValueId,
+    ) -> Option<crate::lower::stablehlo::attn::flash::Appended> {
         self.appended
             .iter()
             .find(|(c, _)| *c == cache)
@@ -168,11 +171,16 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } if self.is_decode_plan(*plan) => {
+            } if self.is_decode_plan(*plan) || self.reads_out(*q) => {
                 let pool = *self.pool(*cache);
+                let decoded = if self.is_decode_plan(*plan) {
+                    *self.decode_plan(*plan)
+                } else {
+                    self.readout_decode_plan(*plan)
+                };
                 let call = attn::decode(
                     self.tensor(*q),
-                    self.decode_plan(*plan),
+                    &decoded,
                     *window,
                     *head_dim,
                     *sm_scale,
@@ -1152,7 +1160,9 @@ impl Run<'_> {
             Attn::Paged { .. }
             | Attn::MlaPaged { .. }
             | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            | Attn::PagedReadout { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

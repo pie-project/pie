@@ -747,7 +747,11 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # -----------------------------------------------------------------------
     if hd > 128 or kv_fp8 or has_lse or (has_sinks and not sink_is_f32):
         return None
-    max_splits = 16
+    # Split-KV partials lie (row, head, split) over the bucket's rows, so a
+    # large bucket's slab is rows * heads * splits wide. Past 16 rows the
+    # planner keeps one split a row (`step_prepare`), so a large bucket
+    # states one split and lays no 16x slab it never fills.
+    max_splits = 16 if call.bucket_rows <= 16 else 1
     if call.bucket_rows == 1:
         max_work_items = 16
     elif call.bucket_rows <= 16:
@@ -1795,5 +1799,65 @@ kernel(
     attrs = ["head_dim", "kv_heads", "sm_scale", "ratio", "per_head", "o_rows", "num_requests"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _selected_attn),
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Score Capture Staging (`score.cu`): cross-TP/PP score row gather & scatter
+# ---------------------------------------------------------------------------
+
+def _cuda_score_gather(call, dev):
+    lanes = max(call.bucket_rows, 1)
+    lane_offset = call.attr("lane_offset", 0)
+    context = call.attr("context", 1)
+    if context <= 0:
+        return None
+    return launch(
+        source = "score.cu",
+        entry = "pie_score_gather",
+        grid = [lanes, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("keys_at", offset = False),
+            OUT("staged", offset = False),
+            lane_offset,
+            context,
+        ],
+    )
+
+kernel(
+    "attn.score_gather",
+    target = "cuda",
+    stage = "pre",
+    variants = [
+        variant(configure = _cuda_score_gather),
+    ],
+)
+
+def _cuda_score_scatter(call, dev):
+    lanes = max(call.bucket_rows, 1)
+    lane_offset = call.attr("lane_offset", 0)
+    context = call.attr("context", 1)
+    if context <= 0:
+        return None
+    return launch(
+        source = "score.cu",
+        entry = "pie_score_scatter",
+        grid = [lanes, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("staged", offset = False),
+            OUT("keys_at", offset = False),
+            lane_offset,
+            context,
+        ],
+    )
+
+kernel(
+    "attn.score_scatter",
+    target = "cuda",
+    stage = "pre",
+    variants = [
+        variant(configure = _cuda_score_scatter),
     ],
 )

@@ -309,10 +309,7 @@ mod tests {
         // to withdraw into a stage-local fallback.
         let mut b = Build::new();
         let x = b.input(8);
-        let xor = Guard::or(
-            Guard::and(fact(0), !fact(1)),
-            Guard::and(!fact(0), fact(1)),
-        );
+        let xor = Guard::or(Guard::and(fact(0), !fact(1)), Guard::and(!fact(0), fact(1)));
         let a = b.op(x, 8, fact(0));
         let c = b.op(x, 8, fact(1));
         let d = b.op(x, 8, xor);
@@ -336,24 +333,18 @@ mod tests {
             ..DeviceProfile::default()
         };
 
-        let m1 = crate::compile_axes_with_order(
-            &b.trace,
-            &budgets,
-            &grouped_profile,
-            Some(&frozen),
-        )
-        .expect("grouped stage compiles");
-        let m2 = crate::compile_axes_with_order(
-            &b.trace,
-            &budgets,
-            &plain_profile,
-            Some(&frozen),
-        )
-        .expect("plain stage compiles");
+        let m1 =
+            crate::compile_axes_with_order(&b.trace, &budgets, &grouped_profile, Some(&frozen))
+                .expect("grouped stage compiles");
+        let m2 = crate::compile_axes_with_order(&b.trace, &budgets, &plain_profile, Some(&frozen))
+            .expect("plain stage compiles");
 
         assert_eq!(m1.order, frozen, "stage 1 keeps canonical ClassOrder");
         assert_eq!(m2.order, frozen, "stage 2 keeps canonical ClassOrder");
-        assert_eq!(m1.order, m2.order, "heterogeneous stages agree on ClassOrder");
+        assert_eq!(
+            m1.order, m2.order,
+            "heterogeneous stages agree on ClassOrder"
+        );
         assert!(
             m1.fallback
                 .rows

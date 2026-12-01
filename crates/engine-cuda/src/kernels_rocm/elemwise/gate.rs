@@ -1,6 +1,8 @@
 use crate::kernels_cuda::error::Error;
 
-use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+};
 use crate::kernels_cuda::tensor::Tensor;
 
 const FILE: &str = "linear/glu.hip";
@@ -14,7 +16,8 @@ pub fn sigmoid_mul(ctx: &Ctx, gate: Tensor, fan: u32, x: &mut Tensor) -> Result<
         gate.rows == x.rows && gate.width == x.width,
         "the gate plane is the rectangle it gates"
     );
-    let n = crate::kernels_cuda::elemwise::element_count(OP, "the gated rectangle's element count", x)?;
+    let n =
+        crate::kernels_cuda::elemwise::element_count(OP, "the gated rectangle's element count", x)?;
     ctx.fire(
         OP,
         Fire::at(kernel(FILE, "::pie::linear::gate_sigmoid_mul")).apply(super::pointwise::sweep(

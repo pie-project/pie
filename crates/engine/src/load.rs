@@ -33,7 +33,7 @@ pub const CUDA_PAGE_SIZE: u32 = 16;
 /// The fire a shell with no planner to derive its rungs from the device
 /// serves at most, stated before its load ([`crate::Engine::fire_ceiling`]):
 /// the worker asks the load for these budgets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FireCeiling {
     /// The most lanes one fire carries.
     pub lanes: u32,
@@ -93,6 +93,14 @@ impl Default for Budgets {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Checkpoint {
     Path(PathBuf),
+    /// Remote shard weight resolution: uses `local_path` zero-copy when present
+    /// locally, otherwise streams only this rank's projected `TensorRecipe` slices
+    /// from Head's `SliceStreamServer` at `stream_addr` into `$PIE_HOME/cache/blobs/`.
+    Remote {
+        local_path: PathBuf,
+        stream_addr: String,
+        model_tag: String,
+    },
     None,
 }
 

@@ -3,6 +3,7 @@ extern crate self as poem_ir;
 pub mod canon;
 pub mod check;
 pub mod cover;
+pub mod distributed;
 pub mod fact;
 pub mod guard;
 pub mod kernel;
@@ -23,18 +24,14 @@ pub use cover::{
     DeviceWindowPtr, ExecCapability, HostLiveRows, LayoutReq, Realization, RealizeGuard,
     RegionRead, RowSource, SynthSite,
 };
-pub use fact::{
-    Builtin, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField, SwitchDecl,
-};
+pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute, ProjectedTrace};
+pub use fact::{Builtin, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField, SwitchDecl};
 pub use guard::Guard;
 pub use kernel::{
     BlasGemmPass, BucketArm, ConcreteLaunchPlan, ConfigureVariant, ConstantValue,
     GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg, LaunchPass, MosaicSpec,
     PassOp, PatternAlt, PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec, StepPrepareSpec,
     TensorReq, WhenValue, plan_consensus_digest,
-};
-pub use regime::{
-    PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
@@ -51,11 +48,14 @@ pub use ops::{
     decode_sink_prefix, decode_sinusoid, decode_sinusoid_prefix, gdn_gates_of, gdn_gates_of_slices,
 };
 pub use poem_ir_macros::Op;
+pub use regime::{
+    PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
+};
 pub use request::Request;
 pub use trace::{
     BankDecl, BankKind, BlockDrafter, CacheRow, CoverHint, ExpertSlots, GuestInput, InputDecl,
     KvRows, LaneClass, LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement,
-    ParamSource, Platform, RaggedAxisDecl, RowCount, Shard, Trace, UnpinMode,
+    ParamSource, Platform, RaggedAxisDecl, RowCount, Split, Trace, UnpinMode,
 };
 pub use value::{
     AxisId, BIASES, Def, Dim, Dtype, GLOBAL_SCALES, GeomKind, INPUT_SCALES, InputAxis,

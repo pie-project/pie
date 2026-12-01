@@ -102,7 +102,11 @@ mod tests {
         assert!(text.contains(&format!(
             "#define PIE_LAYOUT_ABI_VERSION {PIE_LAYOUT_ABI_VERSION}u"
         )));
-        for sym in ["struct PieKvLayout", "struct PieWindow", "struct PieSeqKvMeta"] {
+        for sym in [
+            "struct PieKvLayout",
+            "struct PieWindow",
+            "struct PieSeqKvMeta",
+        ] {
             assert!(text.contains(sym), "metal pie_layout.h missing `{sym}`");
         }
     }

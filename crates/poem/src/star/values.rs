@@ -200,8 +200,8 @@ fn weight_methods(builder: &mut MethodsBuilder) {
     #[starlark(attribute)]
     fn cut_axis(this: &WeightValue) -> anyhow::Result<NoneOr<u32>> {
         Ok(match crate::star::formats::resolved(this.0.clone()).shard {
-            crate::Shard::Cut { axis, .. } => NoneOr::Other(axis),
-            crate::Shard::Replicated | crate::Shard::Inferred => NoneOr::None,
+            crate::Split::Cut { axis, .. } => NoneOr::Other(axis),
+            crate::Split::Replicated | crate::Split::Inferred => NoneOr::None,
         })
     }
 

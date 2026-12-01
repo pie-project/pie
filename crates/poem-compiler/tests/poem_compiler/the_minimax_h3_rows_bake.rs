@@ -456,10 +456,18 @@ fn the_modulation_is_a_lane_vector_and_every_gated_fold_folds_its_residual() {
         for w in plan.nodes.windows(10) {
             if let [
                 poem_ir::Node {
-                    op: Operation::Gather(poem_ir::Gather::Rows { x: m, rows: _, y: mr }),
+                    op:
+                        Operation::Gather(poem_ir::Gather::Rows {
+                            x: m,
+                            rows: _,
+                            y: mr,
+                        }),
                     ..
                 },
-                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { y: xf, .. }), .. },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { y: xf, .. }),
+                    ..
+                },
                 poem_ir::Node {
                     op: Operation::Gather(poem_ir::Gather::SplitCols { x: sp, .. }),
                     ..
@@ -467,13 +475,22 @@ fn the_modulation_is_a_lane_vector_and_every_gated_fold_folds_its_residual() {
                 _,
                 _,
                 poem_ir::Node {
-                    op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like,
+                            value,
+                            width: 1,
+                            ..
+                        }),
                     ..
                 },
                 _,
                 _,
                 _,
-                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { .. }), .. },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { .. }),
+                    ..
+                },
             ] = w
                 && sp == mr
                 && like == xf

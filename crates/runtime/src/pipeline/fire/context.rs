@@ -9,6 +9,12 @@ pub trait FireContext {
     /// in rather than computed them.
     fn note_cached(&mut self, _rows: u64) {}
 
+    /// The most tokens this process's request asks generated
+    /// (`client::props::MAX_TOKENS`), where it states it.
+    fn max_tokens(&self) -> Option<u64> {
+        None
+    }
+
     async fn settle_pipeline_tail(&mut self) -> anyhow::Result<()> {
         Ok(())
     }

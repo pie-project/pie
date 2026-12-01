@@ -3,7 +3,7 @@
 //! straddles two groups), with and without the SiLU, and rows past every
 //! clip landing zero.
 
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -37,9 +37,12 @@ fn the_group_norm_answers_the_reference() {
     let (wv, bv) = (noise(2, C), noise(3, C));
     let (wb, bb) = (gpu.up_f32(&wv), gpu.up_f32(&bv));
     let gb = gpu.up_i32(&grid);
-    let scratch =
-        kernels_slang::conv::group_norm::scratch_floats(CLIPS.len() as u32, GROUPS as u32) as usize;
-    let parts = CLIPS.len() * kernels_slang::conv::group_norm::SPLITS as usize * GROUPS * 4;
+    let scratch = engine_gpu::kernels_slang::conv::group_norm::scratch_floats(
+        CLIPS.len() as u32,
+        GROUPS as u32,
+    ) as usize;
+    let parts =
+        CLIPS.len() * engine_gpu::kernels_slang::conv::group_norm::SPLITS as usize * GROUPS * 4;
     for silu in [false, true] {
         let mut want = vec![0.0f64; rows * C];
         let cg = C / GROUPS;
@@ -85,7 +88,7 @@ fn the_group_norm_answers_the_reference() {
             &|g, o| {
                 let (p, s) = (plane(o[1].0, parts), plane(o[2].0, scratch - parts));
                 g.run(|c| {
-                    kernels_slang::conv::group_norm::group_norm(
+                    engine_gpu::kernels_slang::conv::group_norm::group_norm(
                         c,
                         x,
                         grid,

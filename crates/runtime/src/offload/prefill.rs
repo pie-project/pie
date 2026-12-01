@@ -92,6 +92,73 @@ pub struct RemotePages {
     /// The pages held on the executor's device for the asker to read in
     /// place, when it asked to and they were there to hold.
     pub held: Option<Held>,
+    /// Optional hybrid P/D boundary snapshot (`RecurrentState` + `WindowedRing`)
+    /// at the final sealed prefill page (`start + count * page_tokens`, Rev 7 §4.1).
+    pub hybrid: Option<state::HybridBoundarySnapshot>,
+    /// When set, the prefill shard(s) pushed KV (+ hybrid) pages directly to this
+    /// TCP `pie pool` endpoint (zero KV bytes proxied through Runtime).
+    pub pool: Option<String>,
+    /// Per-shard layouts pushed to `pool` for asymmetric `state::reshard::plan` import.
+    pub shard_layouts: Vec<state::ShardLayout>,
+}
+
+/// Bounded process-local registry mapping a sealed boundary page key (`Hash256`)
+/// to its hybrid recurrent/windowed boundary snapshot for P/D offload attachment.
+const MAX_HYBRID_BOUNDARIES: usize = 256;
+
+#[derive(Default)]
+struct HybridBoundaryCache {
+    order: std::collections::VecDeque<Hash256>,
+    entries: std::collections::HashMap<Hash256, state::HybridBoundarySnapshot>,
+}
+
+fn hybrid_boundaries() -> &'static std::sync::Mutex<HybridBoundaryCache> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HybridBoundaryCache>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(HybridBoundaryCache::default()))
+}
+
+/// Records a hybrid P/D boundary snapshot (`RecurrentState` + `WindowedRing`)
+/// keyed by the sealed boundary page key so a prefill executor attaches it to
+/// [`RemotePages::hybrid`] and a decode asker lands it for continuation.
+pub fn record_hybrid_boundary(boundary_key: Hash256, snapshot: state::HybridBoundarySnapshot) {
+    if snapshot.is_empty() {
+        return;
+    }
+    let mut cache = hybrid_boundaries().lock().unwrap();
+    if cache.entries.insert(boundary_key, snapshot).is_none() {
+        cache.order.push_back(boundary_key);
+        while cache.entries.len() > MAX_HYBRID_BOUNDARIES {
+            if let Some(oldest) = cache.order.pop_front() {
+                cache.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Clones the recorded hybrid boundary snapshot for `boundary_key`, if any.
+#[must_use]
+pub fn lookup_hybrid_boundary(boundary_key: &Hash256) -> Option<state::HybridBoundarySnapshot> {
+    hybrid_boundaries()
+        .lock()
+        .unwrap()
+        .entries
+        .get(boundary_key)
+        .cloned()
+}
+
+/// Removes and returns the attached hybrid boundary snapshot for `boundary_key`
+/// once a resuming decode working set restores its recurrent/windowed state.
+#[must_use]
+pub fn take_hybrid_boundary(boundary_key: &Hash256) -> Option<state::HybridBoundarySnapshot> {
+    let mut cache = hybrid_boundaries().lock().unwrap();
+    let removed = cache.entries.remove(boundary_key);
+    if removed.is_some() {
+        cache.order.retain(|k| k != boundary_key);
+    }
+    removed
 }
 
 /// An executor's pages held for one read: their device page ids, in run
@@ -180,8 +247,10 @@ pub(crate) async fn before_pass(
         return;
     };
     // A run's keys name it from token 0: a pass that starts there can be
-    // found whole in another worker's cache.
+    // found whole in another worker's cache. Skip the legacy runtime-proxied
+    // directory fetch when direct `Shard -> Pool -> Shard` offload is active.
     if held == 0
+        && super::pool_addr().is_none()
         && let Some(directory) = super::directory::directory()
         && let Some(remote) = super::directory::remote()
     {
@@ -414,6 +483,37 @@ async fn take(
         bail!("the peer prefilled {} pages of {want}", pages.count);
     }
     let have = pass.at(pass.have);
+    let boundary_key = pass.keys.last().copied();
+    let hybrid = pages.hybrid;
+    if let Some(pool_addr) = pages.pool
+        && !pages.shard_layouts.is_empty()
+    {
+        import_from_pool(
+            pid,
+            stores,
+            engine,
+            pass,
+            have,
+            &pool_addr,
+            &pages.shard_layouts,
+        )
+        .await?;
+        if let (Some(key), Some(snap)) = (boundary_key, hybrid) {
+            record_hybrid_boundary(key, snap);
+        }
+        tracing::info!(
+            target: "pie::offload",
+            role = "decode",
+            pages = want,
+            pool = %pool_addr,
+            rpc_ms = t_rpc.as_millis() as u64,
+            import_ms = (t0.elapsed() - t_rpc).as_millis() as u64,
+            shard_data_plane_kv_bytes = super::shard_data_plane_kv_bytes(),
+            runtime_kv_bytes_proxied = super::runtime_kv_bytes_proxied(),
+            "imported resharded KV pages directly from pool into shard(s)"
+        );
+        return Ok(want);
+    }
     if let Some(held) = pages.held {
         let lease = held.lease;
         if held.pages.len() != want {
@@ -430,6 +530,9 @@ async fn take(
             tracing::warn!(target: "pie::offload", %error, lease, "a peer's lease was not released");
         }
         read?;
+        if let (Some(key), Some(snap)) = (boundary_key, hybrid) {
+            record_hybrid_boundary(key, snap);
+        }
         tracing::debug!(
             target: "pie::offload",
             rpc_ms = t_rpc.as_millis() as u64,
@@ -455,6 +558,9 @@ async fn take(
         bytes,
     )
     .await?;
+    if let (Some(key), Some(snap)) = (boundary_key, hybrid) {
+        record_hybrid_boundary(key, snap);
+    }
     tracing::debug!(
         target: "pie::offload",
         rpc_ms = t_rpc.as_millis() as u64,
@@ -462,6 +568,78 @@ async fn take(
         "took a peer's pages"
     );
     Ok(n)
+}
+
+/// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie pool` into
+/// this worker's shard(s) via `ShardMutation::ImportKvFromPool` (zero KV bytes
+/// routed through the Runtime process), and files them in `KvStore` as resident.
+#[allow(clippy::too_many_arguments)]
+async fn import_from_pool(
+    pid: crate::inferlet::process::ProcessId,
+    stores: &Stores,
+    engine: usize,
+    pass: &Pass,
+    have: usize,
+    pool_addr: &str,
+    src_layouts: &[state::ShardLayout],
+) -> Result<()> {
+    let want = pass.keys.len().saturating_sub(have);
+    let planner = crate::planner::planner().ok_or_else(|| anyhow!("no kv planner here"))?;
+    let demand = crate::planner::Demand {
+        kv_pages: u32::try_from(want)?,
+        ..crate::planner::Demand::default()
+    };
+    let crate::planner::Acquired::Granted(mut grant) =
+        planner.acquire(pid, pid, demand).await.map_err(|error| {
+            anyhow::Error::new(error).context("reserving device pages for pool reshard import")
+        })?
+    else {
+        bail!("the planner asked the pass to yield before its pool pages were imported");
+    };
+    let local: Vec<_> = grant.lend_kv().drain(..want).collect();
+    drop(grant);
+    let local_ids: Vec<u32> = local.iter().map(|page| page.0).collect();
+    // Flush queued `VmTracker` `AllocPages` mutations to the shard's `VmPool` before
+    // `ImportKvFromPool` translates `local_ids` to physical device pages.
+    if let Err(error) = crate::scheduler::flush_vm(engine).await {
+        with_kv_lock(&stores.kv, "offload-pool-import", |kv| {
+            kv.release_device_reservation(local)
+        });
+        return Err(error);
+    }
+    let import_res = crate::scheduler::import_kv_from_pool(
+        engine,
+        pool_addr.to_string(),
+        src_layouts.to_vec(),
+        pass.keys[have..].to_vec(),
+        local_ids,
+    )
+    .await;
+    let transferred = match import_res {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            with_kv_lock(&stores.kv, "offload-pool-import", |kv| {
+                kv.release_device_reservation(local)
+            });
+            return Err(error);
+        }
+    };
+    super::record_shard_data_plane_kv(transferred);
+    let filed = with_kv_lock(&stores.kv, "offload-pool-import", |kv| {
+        kv.import_cached_at(
+            &pass.keys[..have],
+            pass.token_hashes[have..].to_vec(),
+            pass.keys[have..].to_vec(),
+            local
+                .into_iter()
+                .map(crate::store::kv::page_table::KvPageBacking::Resident)
+                .collect(),
+        )
+    });
+    if !filed {
+        bail!("the prefix the pages extend went while they were imported from pool");
+    }
+    Ok(())
 }
 
 /// Reads a peer's held pages straight into device pages this worker
@@ -740,6 +918,7 @@ pub async fn serve(
     from_page: u32,
     home: Option<String>,
     delivery: Delivery,
+    pool: Option<String>,
 ) -> Result<RemotePages> {
     super::sweep_idle();
     expire_leases();
@@ -757,14 +936,19 @@ pub async fn serve(
             count: 0,
             addr: String::new(),
             held: None,
+            hybrid: None,
+            pool: None,
+            shard_layouts: Vec::new(),
         });
     }
+    let pool_target = pool.or_else(super::pool_addr);
     let t0 = crate::rt::wall::Instant::now();
     let have = with_kv_lock(&stores.kv, "offload-serve", |kv| {
         kv.cached_run_any_tier(&keys[..from as usize]).len()
     });
     let mut fetched = 0;
     if have < from as usize
+        && pool_target.is_none()
         && let Some(home) = home
         && let Some(remote) = super::directory::remote()
     {
@@ -804,12 +988,15 @@ pub async fn serve(
         count: (pages - from) as usize,
         addr: String::new(),
         held: None,
+        hybrid: None,
+        pool: None,
+        shard_layouts: Vec::new(),
     };
     let whole = tokens[..(pages * page) as usize].to_vec();
     // Streamed, the asker fetches the run as it is computed: its fires'
-    // layers go out as they land. Where this engine cannot stream, the run
-    // goes whole, counted and said.
-    if delivery == Delivery::Streamed {
+    // layers go out as they land. Where this engine cannot stream (or when
+    // direct `Shard -> Pool -> Shard` export is configured), the run goes whole.
+    if delivery == Delivery::Streamed && pool_target.is_none() {
         match super::stream::expect(&keys, from as usize).await {
             Ok(run) => {
                 tokio::spawn(async move {
@@ -871,10 +1058,57 @@ pub async fn serve(
         run_ms = (t_run - t_fetch).as_millis() as u64,
         "served a prefill"
     );
+    if let Some(pool_addr) = pool_target {
+        let pinned = with_kv_lock(&stores.kv, "offload-pool-export", |kv| {
+            let run = kv.cached_run_any_tier(&keys);
+            if run.len() != keys.len() || (from as usize) >= run.len() {
+                return None;
+            }
+            kv.pin_resident(&run[from as usize..])
+        });
+        let (pin, device_pages) =
+            pinned.ok_or_else(|| anyhow!("prefilled pages are not resident for pool export"))?;
+        let page_ids: Vec<u32> = device_pages.into_iter().map(|p| p.0).collect();
+        if let Err(err) = crate::scheduler::flush_vm(engine).await {
+            with_kv_lock(&stores.kv, "offload-pool-export", |kv| {
+                kv.release_reader(pin)
+            });
+            return Err(err);
+        }
+        let export_res = crate::scheduler::export_kv_to_pool(
+            engine,
+            pool_addr.clone(),
+            keys[from as usize..].to_vec(),
+            page_ids,
+        )
+        .await;
+        with_kv_lock(&stores.kv, "offload-pool-export", |kv| {
+            kv.release_reader(pin)
+        });
+        let (bytes_transferred, shard_layouts) = export_res?;
+        super::record_shard_data_plane_kv(bytes_transferred);
+        tracing::info!(
+            target: "pie::offload",
+            role = "prefill",
+            pages = answer.count,
+            shards = shard_layouts.len(),
+            pool = %pool_addr,
+            shard_data_plane_kv_bytes = super::shard_data_plane_kv_bytes(),
+            runtime_kv_bytes_proxied = super::runtime_kv_bytes_proxied(),
+            "exported KV pages directly from shard(s) to pool"
+        );
+        return Ok(RemotePages {
+            pool: Some(pool_addr),
+            shard_layouts,
+            hybrid: keys.last().and_then(lookup_hybrid_boundary),
+            ..answer
+        });
+    }
     Ok(RemotePages {
         held: (delivery == Delivery::InPlace)
             .then(|| hold(&stores, &keys, from as usize))
             .flatten(),
+        hybrid: keys.last().and_then(lookup_hybrid_boundary),
         ..answer
     })
 }

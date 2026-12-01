@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow, bail};
 use clap::Subcommand;
-use worker::disk::{self, Reclaim};
+use server::disk::{self, Reclaim};
 
 use crate::ui::{self, Align, Answer, Mark, Palette, Row, Table};
 

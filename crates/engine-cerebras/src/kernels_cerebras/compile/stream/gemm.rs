@@ -901,7 +901,10 @@ pub fn place(l: &Lowering, c: u32, r: u32, kbm: u32) -> R<GemmProgram> {
 /// a line's queue is left open to a colour it is not bound to ([`crate::kernels_cerebras::compile::check::hazard::lines`]).
 pub fn placed(l: &Lowering, c: u32, r: u32, kbm: u32) -> Result<GemmProgram, Refusal> {
     let p = laid(l, c, r, kbm)?;
-    let open = crate::kernels_cerebras::compile::check::hazard::lines(&p, crate::kernels_cerebras::compile::emit::gemm::GPE_OPS);
+    let open = crate::kernels_cerebras::compile::check::hazard::lines(
+        &p,
+        crate::kernels_cerebras::compile::emit::gemm::GPE_OPS,
+    );
     if let Some(w) = open.first() {
         return Err(Refusal::Window(refuse(
             &l.trace,
@@ -1328,7 +1331,10 @@ pub(crate) fn laid(l: &Lowering, c: u32, r: u32, kbm: u32) -> Result<GemmProgram
     }
     p.wwords = wwords as u32;
     p.wcol = wcol.iter().map(|&w| w as u32).collect();
-    p.tape = (wwords.div_ceil(u64::from(crate::kernels_cerebras::compile::emit::gemm::tape_words())) as u32).max(1);
+    p.tape = (wwords.div_ceil(u64::from(
+        crate::kernels_cerebras::compile::emit::gemm::tape_words(),
+    )) as u32)
+        .max(1);
     p.wbn = p
         .wbn
         .max(words.iter().map(Vec::len).max().unwrap_or(2).div_ceil(2) as u32);
@@ -1694,9 +1700,14 @@ pub fn candidates(
                     continue;
                 }
                 // (its array PE's constant DSDs: past a PE's low data it cannot link)
-                let lo = crate::kernels_cerebras::compile::emit::gemm::pe_files(&p).map_or(0, |f| {
-                    crate::kernels_cerebras::compile::check::lo_dsds(&f, "gpe.csl", &BTreeMap::new())
-                });
+                let lo =
+                    crate::kernels_cerebras::compile::emit::gemm::pe_files(&p).map_or(0, |f| {
+                        crate::kernels_cerebras::compile::check::lo_dsds(
+                            &f,
+                            "gpe.csl",
+                            &BTreeMap::new(),
+                        )
+                    });
                 if lo > crate::kernels_cerebras::compile::check::LO_DSDS {
                     if why.as_ref().is_none_or(|w| w.1) {
                         why = Some((
@@ -1709,7 +1720,10 @@ pub fn candidates(
                     }
                     continue;
                 }
-                all.push((crate::kernels_cerebras::compile::cost::gemm::time(&p).cycles, p));
+                all.push((
+                    crate::kernels_cerebras::compile::cost::gemm::time(&p).cycles,
+                    p,
+                ));
             }
             Err(e) => {
                 if e.ends_columns() {
@@ -1745,7 +1759,8 @@ pub fn batched(
     for b in 1..=most.max(1) {
         match program(trace, o, class_rows, None, bounds, b) {
             Ok(p) => {
-                let each = crate::kernels_cerebras::compile::cost::gemm::time(&p).cycles / f64::from(b);
+                let each =
+                    crate::kernels_cerebras::compile::cost::gemm::time(&p).cycles / f64::from(b);
                 if best.as_ref().is_none_or(|(c, _)| each < *c) {
                     best = Some((each, p));
                 }
@@ -1808,7 +1823,8 @@ pub fn compile_program(
         for (k, item) in h2d.iter_mut().enumerate() {
             // (an entry: its gather over the capture's rows)
             if let Some(f) = item["entry"].as_str() {
-                let (shape, g) = crate::kernels_cerebras::compile::npy::read_f32_or_i32(&out.join(f))?;
+                let (shape, g) =
+                    crate::kernels_cerebras::compile::npy::read_f32_or_i32(&out.join(f))?;
                 let words: Vec<Word> = g
                     .chunks(4)
                     .map(|x| {
@@ -1860,7 +1876,11 @@ pub fn compile_program(
             );
             let file = format!("h2d/s{k}.npy");
             let data: Vec<f32> = words.iter().map(|&x| f32::from_bits(x)).collect();
-            crate::kernels_cerebras::compile::npy::write_f32(&out.join(&file), &[h, w, len], &data)?;
+            crate::kernels_cerebras::compile::npy::write_f32(
+                &out.join(&file),
+                &[h, w, len],
+                &data,
+            )?;
             item["file"] = json!(file);
         }
     }
@@ -1973,7 +1993,8 @@ mod tests {
         assert!(off.is_err());
         // every PE's memory within its 48 KB, the step priced
         assert!(
-            crate::kernels_cerebras::compile::cost::gemm::memory(&p).total <= crate::kernels_cerebras::compile::cost::gemm::PE_WORDS
+            crate::kernels_cerebras::compile::cost::gemm::memory(&p).total
+                <= crate::kernels_cerebras::compile::cost::gemm::PE_WORDS
         );
         assert!(crate::kernels_cerebras::compile::cost::gemm::time(&p).cycles > 0.0);
     }
@@ -1995,8 +2016,10 @@ mod tests {
         let at = |c: u32| candidates(&t, &o, &[], Some((c, 128, 32)), (762, 1172), 4);
         let (wide, _) = at(32).unwrap_or_else(|e| panic!("{e}"));
         let p = &wide.first().expect("32 x 128 places").1;
-        let files = crate::kernels_cerebras::compile::emit::gemm::pe_files(p).unwrap_or_else(|e| panic!("{e}"));
-        let lo = crate::kernels_cerebras::compile::check::lo_dsds(&files, "gpe.csl", &BTreeMap::new());
+        let files = crate::kernels_cerebras::compile::emit::gemm::pe_files(p)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let lo =
+            crate::kernels_cerebras::compile::check::lo_dsds(&files, "gpe.csl", &BTreeMap::new());
         assert_eq!(lo, 127);
         assert!(lo <= crate::kernels_cerebras::compile::check::LO_DSDS);
         let (narrow, why) = at(16).unwrap_or_else(|e| panic!("{e}"));

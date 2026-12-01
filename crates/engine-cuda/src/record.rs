@@ -66,6 +66,15 @@ pub struct Recorder {
     /// A fire arming makes to learn a stated composition's key, not to
     /// capture it (`Bodies::state_eager`).
     stating: bool,
+    /// What each body weighed when this load first captured it. A re-arm of
+    /// the same lattice (`Shell::rearm_bodies`, the measuring refit) is
+    /// allowed exactly what the arming before it took, and re-captures the
+    /// same graphs: weighed again, a peer process sharing the card would
+    /// move the figure (its own captures land beside them), and a re-arm
+    /// held to the old total would give back its widest buckets. A bucket
+    /// re-armed for a new kernel choice (`Bodies::forget_bodies_at`) is
+    /// weighed afresh.
+    weighed: HashMap<BodyKey, usize>,
 }
 
 /// Whether a sealed-map decline is worth a log line: the first fire of each
@@ -717,6 +726,10 @@ enum Step {
 
 struct Body {
     script: Box<[Step]>,
+    /// The step whose stretch lays the GPU-resident `ControlPlan::Overlay`
+    /// broadcast first (`Run::lay_overlay`): recorded in its graph, or laid
+    /// ahead of it where it walks. None where no GPU overlay channel is active.
+    overlay_step: Option<usize>,
     /// The step whose stretch lays the fire's fold gate first
     /// (`Run::lay_gate`): recorded in its graph, or laid ahead of it where
     /// it walks. None where the body gates no fold.
@@ -965,6 +978,8 @@ impl Bodies {
     pub fn forget_bodies_at(&mut self, bucket: u32) {
         self.map.forget_bucket(bucket);
         self.recorder.sealed_seen.retain(|key| key.bucket != bucket);
+        // Re-armed for another kernel choice: its graphs are new, weighed anew.
+        self.recorder.weighed.retain(|key, _| key.bucket != bucket);
     }
 
     /// Parks all recorded bodies and capture-refusal metadata for `buckets`
@@ -1087,10 +1102,20 @@ impl Bodies {
             let from = REPLAY_FROM.load(std::sync::atomic::Ordering::Relaxed);
             let mut nth = 0usize;
             for (index, step) in body.script.iter().enumerate() {
-                // The gate a walked step would have recorded, laid ahead of it.
+                // The GPU overlay broadcast and fold gate a walked step would have recorded,
+                // laid ahead of it.
+                let overlays = body.overlay_step == Some(index);
                 let gates = body.gate_step == Some(index);
                 match step {
                     Step::Exec { exec, cut } => {
+                        // A synthetic arming fire whose body is already captured with
+                        // cross-rank GPU collectives (`CudaIpc` / `Nccl`) must not replay
+                        // the captured graph solo before peer ranks finish arming.
+                        if at.arming && !matches!(run.gpu_comm(), crate::run::GpuCommMode::Disabled)
+                        {
+                            nth += 1;
+                            continue;
+                        }
                         let launch = !at.eager_twin && nth >= from && nth < upto;
                         nth += 1;
                         if launch {
@@ -1099,6 +1124,9 @@ impl Bodies {
                             exec.launch(at.stream)?;
                             crate::serve::btrace::mark("launch");
                         } else {
+                            if overlays {
+                                lay_overlay(run)?;
+                            }
                             if gates {
                                 lay_gate(run)?;
                             }
@@ -1106,6 +1134,9 @@ impl Bodies {
                         }
                     }
                     Step::Island(cut) => {
+                        if overlays {
+                            lay_overlay(run)?;
+                        }
                         if gates {
                             lay_gate(run)?;
                         }
@@ -1135,6 +1166,7 @@ impl Bodies {
             && run.capturable()
             && (cold || (!refused && self.map.warmed(&key) + 1 >= WARM_FIRES));
         if !captures {
+            lay_overlay(run)?;
             lay_gate(run)?;
             walk_capture(at, run, place, Streams::Warm)?;
         }
@@ -1218,6 +1250,14 @@ impl Bodies {
                     .is_some_and(|region| region.phase == poem_compiler::Phase::Prepare)
             })
         };
+        let overlay_cut = run
+            .has_gpu_overlay()
+            .then(|| {
+                script
+                    .iter()
+                    .position(|cut| cut.island || !prepare_only(cut))
+            })
+            .flatten();
         let gate_cut = run
             .gates()
             .then(|| {
@@ -1226,11 +1266,16 @@ impl Bodies {
                     .position(|cut| cut.island || !prepare_only(cut))
             })
             .flatten();
+        let mut overlay_step: Option<usize> = None;
         let mut gate_step: Option<usize> = None;
         for (index, cut) in script.into_iter().enumerate() {
+            let overlays = overlay_cut == Some(index);
             let gates = gate_cut == Some(index);
             if cut.island {
                 islands += 1;
+                if overlays {
+                    overlay_step = Some(steps.len());
+                }
                 if gates {
                     gate_step = Some(steps.len());
                 }
@@ -1242,6 +1287,9 @@ impl Bodies {
                     PTR_TAG.store(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let captured = Graph::capture(at.stream, || {
+                    if overlays {
+                        lay_overlay(run)?;
+                    }
                     if gates {
                         lay_gate(run)?;
                     }
@@ -1279,29 +1327,37 @@ impl Bodies {
                     continue;
                 }
                 islands += 1;
+                if overlays {
+                    overlay_step = Some(steps.len());
+                }
                 if gates {
                     gate_step = Some(steps.len());
                 }
                 steps.push(Step::Island(cut));
                 continue;
             }
-            // What the instantiation holds on the device is what it took of
-            // the card's free bytes, landed: weighed as it is made, whatever
-            // the graph (one with conditional nodes holds one instantiation
-            // at a time, so no copies of it can be weighed apart).
-            let before = crate::device::free_bytes();
+            // What the instantiation holds on the device is what the card's
+            // bytes in use grew by, landed, less what its other processes put
+            // down meanwhile (a peer rank capturing its own bodies at the same
+            // moment): weighed as it is made, whatever the graph (one with
+            // conditional nodes holds one instantiation at a time, so no
+            // copies of it can be weighed apart).
+            let before = crate::device::own::used_now();
             let graph_edges = graph.edges().unwrap_or(0);
             let exec = graph.instantiate(at.stream)?;
             crate::device::ctx::sync(at.stream)?;
             let took = exec.nodes();
-            bytes = match (bytes, before, crate::device::free_bytes()) {
+            bytes = match (bytes, before, crate::device::own::used_now()) {
                 (Some(held), Some(before), Some(after)) => {
-                    Some(held + usize::try_from(before.saturating_sub(after)).unwrap_or(0))
+                    Some(held + usize::try_from(after.saturating_sub(before)).unwrap_or(0))
                 }
                 _ => None,
             };
             nodes += took;
             edges += graph_edges;
+            if overlays {
+                overlay_step = Some(steps.len());
+            }
             if gates {
                 gate_step = Some(steps.len());
             }
@@ -1345,10 +1401,13 @@ impl Bodies {
         // The body is not launched again here: a fire that folds rows into
         // a recurrent state (or appends to anything in place) would fold
         // them twice.
+        // A body this load weighed before keeps that weight.
+        let bytes = bytes.map(|took| *self.recorder.weighed.entry(key.clone()).or_insert(took));
         self.insert_body(
             key,
             Body {
                 script: steps.into_boxed_slice(),
+                overlay_step,
                 gate_step,
                 grids,
                 shape,
@@ -1650,6 +1709,13 @@ impl<'a> Fire<'a> {
     }
 }
 
+/// The fire's GPU-resident `ControlPlan::Overlay` token broadcast
+/// (`Run::lay_overlay`), captured as the very first nodes of the first stretch.
+fn lay_overlay(run: &Run<'_>) -> Result<()> {
+    run.lay_overlay()
+        .map_err(|error| crate::error::Fault::from(crate::error::kernel(error)))
+}
+
 /// The fire's fold gate (`Run::lay_gate`), on its stream: inside a capture,
 /// recorded as the first node of the stretch that lays it.
 fn lay_gate(run: &Run<'_>) -> Result<()> {
@@ -1871,6 +1937,7 @@ mod tests {
                 island: true,
             })]
             .into_boxed_slice(),
+            overlay_step: None,
             gate_step: None,
             grids: Vec::new().into_boxed_slice(),
             shape: 0,
@@ -1923,6 +1990,7 @@ mod tests {
         let key = BodyKey::of(&classes, 8, &prefill_only(), LANES, &plain_tiers(), None);
         let empty = Body {
             script: Box::new([]),
+            overlay_step: None,
             gate_step: None,
             grids: Box::new([]),
             shape: 0,

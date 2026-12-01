@@ -19,7 +19,10 @@ impl DispatchLinear for Run<'_> {
 }
 
 impl Run<'_> {
-    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), crate::lower::stablehlo::Error> {
+    pub(super) fn glu_op(
+        &mut self,
+        op: &poem_ir::GluMatch,
+    ) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
             poem_ir::GluMatch {
                 packed: Some(packed),
@@ -98,7 +101,9 @@ impl Run<'_> {
                             dtype: dtype::Dtype::Bf16,
                         },
                     )?;
-                    let unit = l.f().convert(unit, crate::lower::stablehlo::hlo::Elem::Bf16);
+                    let unit = l
+                        .f()
+                        .convert(unit, crate::lower::stablehlo::hlo::Elem::Bf16);
                     let kept = linear::moe::retile(t, unit, i64::from(*intermediate));
                     self.keep_tiled(*y, routes, kept);
                 }
@@ -235,7 +240,9 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
-            poem_ir::GluMatch { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: "linear.glu" }),
+            poem_ir::GluMatch { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: "linear.glu" })
+            }
         }
     }
 
@@ -599,7 +606,9 @@ impl Run<'_> {
                 Ok(())
             }),
             // The forms no builder makes.
-            Linear::MoeRoute { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Linear::MoeRoute { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
             Linear::GroupRoutes { groups, routes } => {
                 self.group_routes.push((*routes, *groups));
                 crate::lower::lower(self.ctx(), |l| {
@@ -622,16 +631,20 @@ impl Run<'_> {
                 // A bank is the fire's adapters' planes, `[k, plane]`: each
                 // a whole-plane block of the pool, gathered at its slot.
                 let planes = |bank: poem_ir::ValueId,
-                                  l: &mut crate::lower::Lower<'_, '_>|
-                 -> Result<crate::lower::stablehlo::tensor::Operand, crate::lower::stablehlo::Error> {
-                    let (pool, plane, starts) =
-                        self.adapter_plane(bank).ok_or_else(|| crate::lower::stablehlo::Error::Backend {
+                              l: &mut crate::lower::Lower<'_, '_>|
+                 -> Result<
+                    crate::lower::stablehlo::tensor::Operand,
+                    crate::lower::stablehlo::Error,
+                > {
+                    let (pool, plane, starts) = self.adapter_plane(bank).ok_or_else(|| {
+                        crate::lower::stablehlo::Error::Backend {
                             op: "linear.lora_correct",
                             detail: "a LoRA bank this fire binds no adapter planes for: an \
                                      adapter's planes lie in the pool's Adapter slots and \
                                      a fire reads only its own lanes' adapters"
                                 .to_string(),
-                        })?;
+                        }
+                    })?;
                     let pool_v = l.read(pool)?;
                     let starts_v = l.read(starts)?;
                     let f = l.f();
@@ -802,7 +815,9 @@ impl Run<'_> {
                 l.land(o_y, v)
             }),
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Linear::MoeSelect { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
             Linear::MoeCombine {
                 routed,
                 weights: Some(weights),
@@ -829,7 +844,9 @@ impl Run<'_> {
                 l.land(o_y, v)
             }),
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Linear::MoeCombine { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

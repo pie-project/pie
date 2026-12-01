@@ -194,7 +194,10 @@ pub(crate) fn multiprocessors() -> Option<u32> {
     })?;
     // The units this process's queues run on, where a CU mask was stated
     // (`hip::hold_queue_units`).
-    Some(crate::kernels_cuda::hip::held_units(current()?.unsigned_abs(), units))
+    Some(crate::kernels_cuda::hip::held_units(
+        current()?.unsigned_abs(),
+        units,
+    ))
 }
 
 /// The gfx major: 9 on CDNA (gfx90a, gfx942, gfx950), 11/12 on RDNA.

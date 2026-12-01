@@ -41,8 +41,20 @@ impl Kernel for State {
 
     fn sources(&self) -> &'static [Source] {
         &[
-            ("sst.csl", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../kernels/cerebras/ssm/sst.csl"))),
-            ("cy_sst.csl", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../kernels/cerebras/ssm/cy_sst.csl"))),
+            (
+                "sst.csl",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../kernels/cerebras/ssm/sst.csl"
+                )),
+            ),
+            (
+                "cy_sst.csl",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../kernels/cerebras/ssm/cy_sst.csl"
+                )),
+            ),
         ]
     }
 
@@ -100,7 +112,9 @@ impl UnitKernel for State {
                 Operation::Ssm(Ssm::Mamba2 { xbc, .. }) if xbc == conv_y)
             }) =>
             {
-                use crate::kernels_cerebras::compile::stream::mamba::{Kind as MK, synth as msynth};
+                use crate::kernels_cerebras::compile::stream::mamba::{
+                    Kind as MK, synth as msynth,
+                };
                 let refuse_at = |what: &str| refuse(at, format!("ssm.mamba2 {what}"));
                 let mn = nodes
                     .iter()
@@ -124,8 +138,9 @@ impl UnitKernel for State {
                 else {
                     unreachable!()
                 };
-                let (h, g, n, p, inner) = crate::kernels_cerebras::compile::stream::mamba::dims(trace, mn)
-                    .ok_or_else(|| refuse_at("of no inner width"))?;
+                let (h, g, n, p, inner) =
+                    crate::kernels_cerebras::compile::stream::mamba::dims(trace, mn)
+                        .ok_or_else(|| refuse_at("of no inner width"))?;
                 if g == 0 || !h.is_multiple_of(g) || !inner.is_multiple_of(g) {
                     return Err(refuse_at(&format!("of {h} heads over {g} groups")));
                 }
@@ -169,7 +184,10 @@ impl UnitKernel for State {
                         ratio: h / g,
                         q_from: inner + g * n,
                         v_dim: p,
-                        mamba: Some(crate::kernels_cerebras::compile::stream::unit::Mamba { d: *d, bias: *cb }),
+                        mamba: Some(crate::kernels_cerebras::compile::stream::unit::Mamba {
+                            d: *d,
+                            bias: *cb,
+                        }),
                         kda: None,
                     }),
                     sink: None,
@@ -297,7 +315,9 @@ impl UnitKernel for State {
                                 node: kn,
                                 from: Side::Row,
                                 input: fc,
-                                weight: ValueId(crate::kernels_cerebras::compile::stream::host::UNIT),
+                                weight: ValueId(
+                                    crate::kernels_cerebras::compile::stream::host::UNIT,
+                                ),
                                 view: View::Spread { rep: 1 },
                                 output: moved,
                                 k: h * d,

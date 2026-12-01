@@ -439,7 +439,7 @@ impl ServiceHandler for ProgramService {
 /// A component serialized by `precompile_component`, loaded through
 /// `runtime_sys`, with its memory images made.
 fn deserialize_component(engine: &WasmEngine, precompiled: &[u8]) -> Result<Component> {
-    let component = runtime_sys::deserialize_component(engine, precompiled)?;
+    let component = crate::sys::deserialize_component(engine, precompiled)?;
     initialize_images(&component)?;
     Ok(component)
 }

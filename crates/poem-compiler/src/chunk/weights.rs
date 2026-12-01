@@ -330,9 +330,17 @@ pub(super) fn census(trace: &Trace, max_tokens: u32, tma: bool) -> Vec<Group> {
         } else {
             1
         };
+        // Each EP rank holds `slots` local expert slots along axis 0 (matching
+        // `param.shape[0]`), not the unsharded global `experts` count: weight
+        // slot counts and per-expert table strides must match the local bank.
+        let atoms = qs
+            .first()
+            .and_then(|q| trace.params[*q].shape.first().copied())
+            .unwrap_or(experts)
+            .max(1);
         let bank = WeightBank {
             layer,
-            atoms: experts,
+            atoms,
             params: qs.iter().map(|q| *q as u32).collect(),
         };
         // Layers whose experts are alike share one shape.

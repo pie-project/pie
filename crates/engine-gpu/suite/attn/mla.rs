@@ -3,7 +3,7 @@
 //! projections, the paged append) and the paged attention over latents,
 //! causal and over a selection.
 
-use kernels_slang::{RaggedTensor, Tensor};
+use engine_gpu::kernels_slang::{RaggedTensor, Tensor};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -55,7 +55,7 @@ fn mla_answers_the_reference() {
         &[want_c, want_pe],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::mla::latents(
+                engine_gpu::kernels_slang::attn::mla::latents(
                     c,
                     b(kv_a, rows, width),
                     b(wn, 1, RANK),
@@ -90,7 +90,7 @@ fn mla_answers_the_reference() {
         &[want_n, want_p],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::mla::split_q_b(
+                engine_gpu::kernels_slang::attn::mla::split_q_b(
                     c,
                     b(q_b, rows, HEADS * per),
                     HEADS as u32,
@@ -126,7 +126,7 @@ fn mla_answers_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::mla::absorb_q(
+                engine_gpu::kernels_slang::attn::mla::absorb_q(
                     c,
                     b(qn, rows, HEADS * NOPE),
                     b(kv_b, 1, 1),
@@ -156,7 +156,7 @@ fn mla_answers_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::mla::absorb_out(
+                engine_gpu::kernels_slang::attn::mla::absorb_out(
                     c,
                     b(lat, rows, HEADS * RANK),
                     b(kv_b, 1, 1),
@@ -213,7 +213,7 @@ fn mla_answers_the_reference() {
         &[want_ckv, want_kpe],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::mla::kv_append(
+                engine_gpu::kernels_slang::attn::mla::kv_append(
                     c,
                     b(kc, rows, RANK),
                     b(kp, rows, ROPE),
@@ -308,7 +308,7 @@ fn mla_answers_the_reference() {
         std::slice::from_ref(&causal),
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::mla::attention_decode(
+                engine_gpu::kernels_slang::attn::mla::attention_decode(
                     c,
                     q_t,
                     qpe_t,
@@ -330,7 +330,7 @@ fn mla_answers_the_reference() {
         &[causal],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::mla::attention_prefill(
+                engine_gpu::kernels_slang::attn::mla::attention_prefill(
                     c,
                     ragged,
                     qpe_t,
@@ -352,7 +352,7 @@ fn mla_answers_the_reference() {
         std::slice::from_ref(&selected),
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::mla::attention_decode_selected(
+                engine_gpu::kernels_slang::attn::mla::attention_decode_selected(
                     c,
                     q_t,
                     qpe_t,
@@ -375,7 +375,7 @@ fn mla_answers_the_reference() {
         &[selected],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::mla::attention_prefill_selected(
+                engine_gpu::kernels_slang::attn::mla::attention_prefill_selected(
                     c,
                     ragged,
                     qpe_t,
@@ -428,7 +428,7 @@ fn mla_answers_the_reference() {
         &[latent_want, rope_want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::attn::mla::latents_rope(
+                engine_gpu::kernels_slang::attn::mla::latents_rope(
                     c,
                     b(kv_a, rows, width),
                     i32t(tpos, rows, 1),

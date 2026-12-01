@@ -58,7 +58,7 @@ impl Run<'_> {
 
     /// Where a capturing lane's rows lie: its reader's, through the fire's
     /// tables (`crate::scores`).
-    fn capture_rows(
+    pub(crate) fn capture_rows(
         &self,
         op: &'static str,
     ) -> Result<crate::kernels_cuda::attn::score::CaptureRows, crate::kernels_cuda::Error> {
@@ -255,8 +255,7 @@ impl Run<'_> {
                                     seat.workspace,
                                 )?;
                                 built.mask_origin = self.mask_origin();
-                                if let Some(wanted) =
-                                    crate::serve::diag::on().plan_trace.as_deref()
+                                if let Some(wanted) = crate::serve::diag::on().plan_trace.as_deref()
                                     && (wanted == "all" || wanted == seat.rows.to_string())
                                 {
                                     let ints: Vec<i32> = built
@@ -416,7 +415,7 @@ impl Run<'_> {
                         log_floor,
                         log_alpha,
                     }),
-                lse: None,
+                lse,
             } => {
                 let rel = attn::RelBias {
                     bias: self.tensor(*bias),
@@ -424,6 +423,38 @@ impl Run<'_> {
                     log_floor: *log_floor,
                     log_alpha: *log_alpha,
                 };
+                if let Some(lse) = lse {
+                    // Each row's log-sum-exp beside it, for its sinks.
+                    let mut lse = self.tensor(*lse);
+                    return if self.is_decode_plan(*plan) {
+                        attn::decode_rel_lse(
+                            self.ctx(),
+                            self.ragged_q(*q),
+                            self.decode_plan(*plan),
+                            &self.pool_absolute(*cache),
+                            rel,
+                            *window,
+                            *head_dim,
+                            *sm_scale,
+                            &mut self.tensor(*o),
+                            &mut lse,
+                        )
+                    } else {
+                        attn::prefill_rel_lse(
+                            self.ctx(),
+                            self.ragged_q(*q),
+                            self.prefill_plan(*plan),
+                            &self.pool_absolute(*cache),
+                            rel,
+                            *window,
+                            *head_dim,
+                            *kv_heads,
+                            *sm_scale,
+                            &mut self.tensor(*o),
+                            &mut lse,
+                        )
+                    };
+                }
                 if self.is_decode_plan(*plan) {
                     attn::decode_rel(
                         self.ctx(),
@@ -512,7 +543,11 @@ impl Run<'_> {
                     {
                         let q_heads = q_t.width / *head_dim;
                         let span = self.window().span();
-                        let live_rows = if span.rows > 0 { span.rows } else { q_t.rows };
+                        let live_rows = if !self.attends_a_row_a_lane(*q) && span.rows > 0 {
+                            span.rows
+                        } else {
+                            q_t.rows
+                        };
                         let max_lanes = self
                             .fire_lanes()
                             .max(span.lanes)
@@ -721,7 +756,11 @@ impl Run<'_> {
                         {
                             let q_heads = q_t.width / *head_dim;
                             let span = self.window().span();
-                            let live_rows = if span.rows > 0 { span.rows } else { q_t.rows };
+                            let live_rows = if !self.attends_a_row_a_lane(*q) && span.rows > 0 {
+                                span.rows
+                            } else {
+                                q_t.rows
+                            };
                             let max_lanes = self
                                 .fire_lanes()
                                 .max(span.lanes)
@@ -1230,12 +1269,12 @@ impl Run<'_> {
             } => {
                 // Each row's request against the whole fire's tables, as
                 // the window that reads these ends does.
-                let pool = self
-                    .pool_whole(*cache)
-                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                        op: "attn.kv_ends",
-                        detail: "a cache over gathered seats".to_string(),
-                    })?;
+                let pool =
+                    self.pool_whole(*cache)
+                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                            op: "attn.kv_ends",
+                            detail: "a cache over gathered seats".to_string(),
+                        })?;
                 #[cfg(not(feature = "rocm"))]
                 {
                     let req_t = self.tensor(*request_of_token);
@@ -1280,12 +1319,12 @@ impl Run<'_> {
                 const OP: &str = "attn.window_sink";
                 // Each row reads its request's pages against the whole
                 // fire's tables, as DeepSeek's fused decode does.
-                let pool = self
-                    .pool_whole(*cache)
-                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                        op: OP,
-                        detail: "a window over gathered seats".to_string(),
-                    })?;
+                let pool =
+                    self.pool_whole(*cache)
+                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                            op: OP,
+                            detail: "a window over gathered seats".to_string(),
+                        })?;
                 let q = self.tensor(*q);
                 crate::kernels_cuda::attn::compressed::decode::decode(
                     self.ctx(),

@@ -6,7 +6,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use plex::prelude::*;
+use policy::prelude::*;
 
 /// Sets the alarm at the earliest of `marks`, if any.
 pub fn wake(marks: impl IntoIterator<Item = Option<Mark>>) {

@@ -17,12 +17,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use checkpoint::contract::ModelContract;
-use checkpoint::executor::{Execution, sink::MemorySink};
-use checkpoint::file::read::parse_metadata;
-use checkpoint::file::zt;
-use checkpoint::plan::{StorageTarget, compile_streaming};
-use checkpoint::types::BackendKind;
 use crate::kernels_cerebras::compile::build::{self, EMITS, Fabric, ProgramKey};
 use crate::kernels_cerebras::compile::emit::params::Levers;
 use crate::kernels_cerebras::compile::plan::Plan;
@@ -30,6 +24,12 @@ use crate::kernels_cerebras::compile::program::Program;
 use crate::kernels_cerebras::compile::target::{self, Ask};
 use crate::kernels_cerebras::compile::tiles::{self, Param, Params};
 use crate::kernels_cerebras::compile::toolchain::{Arch, Cslc};
+use checkpoint::contract::ModelContract;
+use checkpoint::executor::{Execution, sink::MemorySink};
+use checkpoint::file::read::parse_metadata;
+use checkpoint::file::zt;
+use checkpoint::plan::{StorageTarget, compile_streaming};
+use checkpoint::types::BackendKind;
 use poem_ir::Trace;
 
 use crate::artifact::Weights;
@@ -579,8 +579,8 @@ pub fn unit_program(
             let mut b = 1;
             while b <= most.max(1) {
                 if let Ok(p) = compile(at, b, &off) {
-                    let per =
-                        crate::kernels_cerebras::compile::cost::stream::time(&p).cycles / f64::from(b);
+                    let per = crate::kernels_cerebras::compile::cost::stream::time(&p).cycles
+                        / f64::from(b);
                     tracing::info!(
                         lanes = b,
                         cycles_a_token = per,

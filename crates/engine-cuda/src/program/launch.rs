@@ -2011,6 +2011,9 @@ pub fn device_units() -> u32 {
         #[cfg(feature = "device")]
         {
             use crate::device::dr;
+            if !crate::device::present() {
+                return 1;
+            }
             let mut device: dr::CUdevice = 0;
             let mut count: core::ffi::c_int = 0;
             // SAFETY: out-parameters for the current context's device.

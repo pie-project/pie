@@ -395,10 +395,18 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
         for w in plan.nodes.windows(10) {
             let [
                 poem_ir::Node {
-                    op: Operation::Gather(poem_ir::Gather::Rows { x: m, rows: lanes, y: mr }),
+                    op:
+                        Operation::Gather(poem_ir::Gather::Rows {
+                            x: m,
+                            rows: lanes,
+                            y: mr,
+                        }),
                     ..
                 },
-                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { x, y: xf }), .. },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { x, y: xf }),
+                    ..
+                },
                 poem_ir::Node {
                     op: Operation::Gather(poem_ir::Gather::SplitCols { x: sp, .. }),
                     ..
@@ -406,13 +414,22 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
                 _,
                 _,
                 poem_ir::Node {
-                    op: Operation::Elemwise(Elemwise::Fill { like, value, width: 1, .. }),
+                    op:
+                        Operation::Elemwise(Elemwise::Fill {
+                            like,
+                            value,
+                            width: 1,
+                            ..
+                        }),
                     ..
                 },
                 _,
                 _,
                 _,
-                poem_ir::Node { op: Operation::Elemwise(Elemwise::Cast { .. }), .. },
+                poem_ir::Node {
+                    op: Operation::Elemwise(Elemwise::Cast { .. }),
+                    ..
+                },
             ] = w
             else {
                 continue;
@@ -457,53 +474,54 @@ fn the_modulation_is_a_per_lane_f32_vector_over_a_bf16_trunk() {
                 && let Some(m) = poem_ir::decode_gated_residual_add(w)
             {
                 assert_eq!(
-                    plan.values[m.y.0 as usize].ty,
-                    plan.values[m.y_out.0 as usize].ty,
+                    plan.values[m.y.0 as usize].ty, plan.values[m.y_out.0 as usize].ty,
                     "{deployment}: a gated fold preserves its residual's type"
                 );
             }
-            if let Some([
-                poem_ir::Node {
-                    op: Operation::Elemwise(Elemwise::Cast { x, .. }),
-                    ..
-                },
-                poem_ir::Node {
-                    op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
-                    ..
-                },
-                poem_ir::Node {
-                    op:
-                        Operation::Elemwise(Elemwise::Unary {
-                            op: poem_ir::UnaryOp::Sigmoid,
-                            ..
-                        }),
-                    ..
-                },
-                poem_ir::Node {
-                    op: Operation::Elemwise(Elemwise::Fill { value: scale, .. }),
-                    ..
-                },
-                poem_ir::Node {
-                    op:
-                        Operation::Elemwise(Elemwise::Binary {
-                            op: poem_ir::BinaryOp::Mul,
-                            ..
-                        }),
-                    ..
-                },
-                poem_ir::Node {
-                    op:
-                        Operation::Elemwise(Elemwise::Binary {
-                            op: poem_ir::BinaryOp::Mul,
-                            ..
-                        }),
-                    ..
-                },
-                poem_ir::Node {
-                    op: Operation::Elemwise(Elemwise::Cast { .. }),
-                    ..
-                },
-            ]) = plan.nodes.get(i..i + 7)
+            if let Some(
+                [
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x, .. }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { x: gate, .. }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Unary {
+                                op: poem_ir::UnaryOp::Sigmoid,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Fill { value: scale, .. }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Mul,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op:
+                            Operation::Elemwise(Elemwise::Binary {
+                                op: poem_ir::BinaryOp::Mul,
+                                ..
+                            }),
+                        ..
+                    },
+                    poem_ir::Node {
+                        op: Operation::Elemwise(Elemwise::Cast { .. }),
+                        ..
+                    },
+                ],
+            ) = plan.nodes.get(i..i + 7)
             {
                 let xw = match &plan.values[x.0 as usize].ty {
                     poem_ir::Ty::Tensor { shape, .. } => match shape.last() {

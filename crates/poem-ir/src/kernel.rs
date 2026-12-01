@@ -173,17 +173,33 @@ pub enum WhenValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LaunchArg {
     /// Read-only device pointer to canonical input slot (`IN(slot)`).
-    InPtr { slot: String, offset_by_window: bool },
+    InPtr {
+        slot: String,
+        offset_by_window: bool,
+    },
     /// Read-only fire-wide (unwindowed) device pointer to input slot (`IN_WIDE(slot)`).
-    InWidePtr { slot: String },
+    InWidePtr {
+        slot: String,
+    },
     /// Read-only auxiliary device pointer to a multi-plane input slot (`IN_AUX(slot)` — e.g. quant scales).
-    InAuxPtr { slot: String, index: u8 },
+    InAuxPtr {
+        slot: String,
+        index: u8,
+    },
     /// Writable device pointer to canonical output slot (`OUT(slot)`).
-    OutPtr { slot: String, offset_by_window: bool },
+    OutPtr {
+        slot: String,
+        offset_by_window: bool,
+    },
     /// Writable fire-wide (unwindowed) device pointer to output slot (`OUT_WIDE(slot)`).
-    OutWidePtr { slot: String },
+    OutWidePtr {
+        slot: String,
+    },
     /// Paged KV cache plane pointer (`KV_PAGES(slot)` — plane 0 = K, plane 1 = V).
-    KvPages { slot: String, plane: u8 },
+    KvPages {
+        slot: String,
+        plane: u8,
+    },
     /// Unified per-step sequence KV metadata buffer (`SEQ_KV_META`).
     SeqKvMeta,
     /// Shared per-step device plan slab populated once per step by `step_prepare` (`STEP_PLAN`).
@@ -217,11 +233,17 @@ pub enum LaunchArg {
     /// Device pointer to runtime-updated `{ live_rows, row_offset, lanes, lane_offset }` window struct (`WINDOW`).
     DeviceWindowPtr,
     /// Bound scalar attribute (`ATTR(name)`).
-    Attr { name: String },
+    Attr {
+        name: String,
+    },
     /// Column width (`u32`) of bound tensor slot (`COLS(slot)`).
-    Cols { slot: String },
+    Cols {
+        slot: String,
+    },
     /// Row stride in elements (`u32`) of bound tensor slot (`STRIDE(slot)`).
-    Stride { slot: String },
+    Stride {
+        slot: String,
+    },
     /// Ephemeral Arena scratch pointer for this cover (`SCRATCH`).
     ScratchPtr,
     /// Persistent zeroed slab pointer for this cover (`ZEROED_SCRATCH`).
@@ -642,7 +664,11 @@ pub struct KernelSpec {
 impl KernelSpec {
     /// Default built-in realization spec for a symbol on `target`.
     #[must_use]
-    pub fn builtin(target: impl Into<String>, symbol: impl Into<String>, form: impl Into<String>) -> Self {
+    pub fn builtin(
+        target: impl Into<String>,
+        symbol: impl Into<String>,
+        form: impl Into<String>,
+    ) -> Self {
         let symbol = symbol.into();
         let form = form.into();
         let target = target.into();

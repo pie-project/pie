@@ -117,7 +117,9 @@ impl Run<'_> {
                 }
                 let fire = self.bindings();
                 let (positions, t) = (fire.positions, fire.tables);
-                if self.is_step_window() && !self.plan_needs_prefill(*plan) {
+                if (self.is_step_window() && !self.plan_needs_prefill(*plan))
+                    || self.plan_is_readout(*plan)
+                {
                     let kv_len = self.tensor(*kv_len)?;
                     let built = attn::plan_decode(
                         self.ctx(),
@@ -164,23 +166,25 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } if self.is_decode_plan(*plan) => attn::arbiter::decode_with_scratch(
-                self.ctx(),
-                self.tuning(),
-                self.tensor(*q)?,
-                &if self.reads_out(*q) {
-                    self.readout_plan(*plan)?
-                } else {
-                    *self.decode_plan(*plan)?
-                },
-                self.pool(*cache)?,
-                *window,
-                *head_dim,
-                *sm_scale,
-                self.tensor(*o)?,
-                self.requests()?,
-                &|rows, width| self.partials_for(rows, width),
-            ),
+            } if self.is_decode_plan(*plan) || self.reads_out(*q) => {
+                attn::arbiter::decode_with_scratch(
+                    self.ctx(),
+                    self.tuning(),
+                    self.tensor(*q)?,
+                    &if self.reads_out(*q) {
+                        self.readout_plan(*plan)?
+                    } else {
+                        *self.decode_plan(*plan)?
+                    },
+                    self.pool(*cache)?,
+                    *window,
+                    *head_dim,
+                    *sm_scale,
+                    self.tensor(*o)?,
+                    self.requests()?,
+                    &|rows, width| self.partials_for(rows, width),
+                )
+            }
             Attn::Paged {
                 q,
                 plan,
@@ -211,6 +215,73 @@ impl Run<'_> {
                 self.requests()?,
                 self.tuning(),
                 &|rows, width| self.partials_for(rows, width),
+            ),
+            // Inkling's: a relative bias and log scale, the log-sum-exp
+            // landed for the row's sinks.
+            Attn::Paged {
+                q,
+                plan,
+                cache,
+                window,
+                head_dim,
+                kv_heads: _,
+                sm_scale,
+                o,
+                lse: Some(lse),
+                floor: _,
+                mask: _,
+                selection: None,
+                bias: Some(bias),
+                causal: true,
+                selected: None,
+                rel: Some(rel),
+            } if self.is_decode_plan(*plan) => attn::relative_lse(
+                self.ctx(),
+                self.tensor(*q)?,
+                self.pool(*cache)?,
+                &if self.reads_out(*q) {
+                    self.readout_plan(*plan)?
+                } else {
+                    *self.decode_plan(*plan)?
+                },
+                *window,
+                *head_dim,
+                *sm_scale,
+                self.tensor(*bias)?,
+                *rel,
+                self.tensor(*o)?,
+                self.tensor(*lse)?,
+            ),
+            Attn::Paged {
+                q,
+                plan,
+                cache,
+                window,
+                head_dim,
+                kv_heads,
+                sm_scale,
+                o,
+                lse: Some(lse),
+                floor: _,
+                mask: None,
+                selection: None,
+                bias: Some(bias),
+                causal: true,
+                selected: None,
+                rel: Some(rel),
+            } => attn::arbiter::relative_prefill_lse(
+                self.ctx(),
+                self.ragged(*q)?,
+                self.prefill_plan(*plan)?,
+                self.pool(*cache)?,
+                *window,
+                *head_dim,
+                *kv_heads,
+                *sm_scale,
+                self.tensor(*bias)?,
+                *rel,
+                self.tensor(*o)?,
+                self.tensor(*lse)?,
             ),
             Attn::ReplayFloor {
                 positions,
@@ -980,7 +1051,9 @@ impl Run<'_> {
             Attn::Paged { .. }
             | Attn::MlaPaged { .. }
             | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            | Attn::PagedReadout { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

@@ -46,10 +46,15 @@ pub fn lattice_classes(landing: &[Vec<Request>], drafter: impl Fn(usize) -> bool
 }
 
 /// The scored classes of `landing`: those a request plain but for capturing
-/// scores lands in.
+/// scores lands in, excluding plain classes (traces that do not branch on
+/// `Builtin::Scores` collapse scored and plain requests into the same class,
+/// which must still arm at every plain bucket).
 #[must_use]
 pub fn scored_classes(landing: &[Vec<Request>]) -> ClassSet {
-    ClassSet::of((0..landing.len()).filter(|&class| landing[class].iter().any(scores_only)))
+    ClassSet::of((0..landing.len()).filter(|&class| {
+        let requests = &landing[class];
+        !requests.iter().any(Request::plain) && requests.iter().any(scores_only)
+    }))
 }
 
 /// The buckets a scored class is armed at, of a lattice's `buckets`
@@ -120,5 +125,16 @@ mod tests {
             "a scored lane with an adapter is not plain but for scores"
         );
         assert_eq!(scored_classes(&landing), ClassSet::of([1usize]));
+    }
+
+    #[test]
+    fn collapsed_plain_and_scored_requests_stay_plain() {
+        let plain = Request::new(24, false);
+        let scored = Request::new(24, false).capturing_scores(true);
+        let landing = vec![vec![plain, scored]];
+        assert!(
+            scored_classes(&landing).is_empty(),
+            "a class that also serves plain requests must not be restricted to sparse scored buckets"
+        );
     }
 }

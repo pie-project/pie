@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::kernels_slang::Tensor;
 use checkpoint::contract::ModelContract;
 use checkpoint::error::Error as LoadError;
 use checkpoint::executor::{Execution, sink::TensorSink};
@@ -11,10 +12,9 @@ use checkpoint::plan::{LoadPlan, StorageInstr, StorageTarget, compile, compile_s
 use checkpoint::serving::Stamp;
 use checkpoint::types::{ScaleForm, TensorId};
 use engine::load::Tiers;
-use crate::kernels_slang::Tensor;
 use poem_ir::{Dtype, ParamSource, Trace};
 
-use crate::backend::{Backend, Buffer as _, Context as _, Memory};
+use crate::backend::{Buffer as _, Context as _, GpuApi, Memory};
 use crate::error::{Fault, Result};
 use crate::experts::{Gathered, HostPlane, HostTier, Layout, Mapping, Plan, Tier, identity_runs};
 use crate::handles::Handles;
@@ -75,7 +75,7 @@ fn banks(trace: &Trace, places: &[Place]) -> BTreeMap<String, Bank> {
 }
 
 #[derive(Debug)]
-pub struct Weights<B: Backend> {
+pub struct Weights<B: GpuApi> {
     store: Store<B>,
 
     host: Option<HostTier<B>>,
@@ -100,12 +100,12 @@ pub struct Weights<B: Backend> {
 /// run of u64 a distinct key, written at load: model bytes, kept apart
 /// from any fire's buffer, which a re-carve may lay anew.
 #[derive(Debug)]
-pub struct NgramHashes<B: Backend> {
+pub struct NgramHashes<B: GpuApi> {
     plane: Option<B::Buffer>,
     held: Vec<(Box<[u64]>, u64)>,
 }
 
-impl<B: Backend> NgramHashes<B> {
+impl<B: GpuApi> NgramHashes<B> {
     pub fn write(device: &B::Context, trace: &Trace) -> Result<NgramHashes<B>> {
         use crate::kernels_slang::gather::ngram;
         use poem_ir::{Gather, Operation};
@@ -166,7 +166,7 @@ impl<B: Backend> NgramHashes<B> {
     }
 }
 
-impl<B: Backend> Weights<B> {
+impl<B: GpuApi> Weights<B> {
     #[allow(clippy::too_many_arguments)]
     pub fn resident(
         device: &B::Context,
@@ -766,6 +766,36 @@ pub fn readable_plane_orders(trace: &Trace) -> Result<()> {
     }
 }
 
+fn mesh_free(mut deployment: &str) -> &str {
+    loop {
+        if let Some((base, rest)) = deployment.rsplit_once("-pp")
+            && let Some((stage, total)) = rest.split_once("of")
+            && !stage.is_empty()
+            && !total.is_empty()
+            && stage.bytes().all(|b| b.is_ascii_digit())
+            && total.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        if let Some((base, width)) = deployment.rsplit_once("-tp")
+            && !width.is_empty()
+            && width.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        if let Some((base, width)) = deployment.rsplit_once("-ep")
+            && !width.is_empty()
+            && width.bytes().all(|b| b.is_ascii_digit())
+        {
+            deployment = base;
+            continue;
+        }
+        return deployment;
+    }
+}
+
 pub fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> Result<()> {
     if path.is_dir() {
         return Ok(());
@@ -776,7 +806,7 @@ pub fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> R
 
         Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
     };
-    let wanted = Stamp::of(backend, deployment);
+    let wanted = Stamp::of(backend, mesh_free(deployment));
     artifact
         .check(&wanted)
         .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
@@ -871,7 +901,7 @@ pub fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
 /// 256 rows apart (every view starts on a 256-byte boundary), each a bank of
 /// views into its planes; none where every plane binds whole. A plane laid
 /// other than row by row is left whole.
-fn bank_pieces<B: Backend>(
+fn bank_pieces<B: GpuApi>(
     store: &Store<B>,
     handles: &Handles<B>,
     places: &[Place],
@@ -970,7 +1000,7 @@ fn places(trace: &Trace, layout: &Layout) -> Result<Vec<Place>> {
     Ok(out)
 }
 
-struct Landing<'a, B: Backend> {
+struct Landing<'a, B: GpuApi> {
     store: &'a mut Store<B>,
     /// Where each landing's write is settled before the next: a queue that
     /// stages a write until a submission carries it holds the whole model
@@ -1007,7 +1037,7 @@ fn published(plan: &LoadPlan, index: &BTreeMap<&str, usize>, planes: usize) -> R
     Ok(landed)
 }
 
-impl<B: Backend> TensorSink for Landing<'_, B> {
+impl<B: GpuApi> TensorSink for Landing<'_, B> {
     fn publish(&mut self, name: &str, bytes: &[u8]) -> std::result::Result<(), LoadError> {
         let at = *self.index.get(name).ok_or_else(|| {
             LoadError::Contract(format!(

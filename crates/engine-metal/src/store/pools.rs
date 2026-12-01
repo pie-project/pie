@@ -3,9 +3,9 @@
 //! runtime hands out translated to the physical slots kernels address, and
 //! the copies, spills and evacuations that move slots.
 
+use crate::kernels_metal::{KvPool, RecurrentPool, StateMap, Tensor};
 use engine::chunk::{ChunkFacts, Evacuation, ShapeId, SlotCopy};
 use engine::transfer::{DeviceReach, KvRun, MemoryDomain};
-use crate::kernels_metal::{KvPool, RecurrentPool, StateMap, Tensor};
 use poem_compiler::chunk::{ChunkRecipe, RowId, SlotLayout};
 use poem_ir::{CacheRow, Dtype, Trace};
 
