@@ -2761,7 +2761,11 @@ impl Shell {
                 &self.tuning,
             )
             .with_ane(self.ane.as_ref().filter(|_| form != Form::DryAlone), dry)
-            .with_host_comm(self.host_comm.clone());
+            .with_host_comm(self.host_comm.clone())
+            .with_host_staging(self.host_comm.as_ref().map(|_| crate::run::HostStaging {
+                device: &self.device,
+                slot: &self.comm_coll_staging,
+            }));
             #[cfg(target_vendor = "apple")]
             let run = run.with_tp(self.tp.as_ref().filter(|_| !dry));
             let run = run.with_tp_rank(self.tp_rank);

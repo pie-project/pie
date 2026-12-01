@@ -188,6 +188,14 @@ pub enum StructSlot {
     Mla(MlaPlan),
 }
 
+/// The shell's shared staging for host-bridged collectives (see
+/// [`Run::host_staged`]).
+#[derive(Clone, Copy)]
+pub(crate) struct HostStaging<'c> {
+    pub device: &'c crate::device::Context,
+    pub slot: &'c std::cell::RefCell<Option<crate::device::Buffer>>,
+}
+
 pub struct Run<'c> {
     ctx: &'c Ctx<'c>,
 
@@ -224,6 +232,10 @@ pub struct Run<'c> {
     /// True when host-bridged `comm` handles `Collective::Send`/`Recv` outside
     /// the compute command buffer (pre-blit before forward, post-blit after).
     host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// The shell's shared (host-visible) staging a host-bridged collective
+    /// blits a private operand through: the device that mints it and the
+    /// buffer it keeps across fires.
+    host_staging: Option<HostStaging<'c>>,
     /// The tensor-parallel group this walk's collectives exchange through.
     #[cfg(target_vendor = "apple")]
     tp: Option<&'c crate::tp::TpGroup>,
@@ -408,6 +420,7 @@ impl<'c> Run<'c> {
             ane: None,
             dry: false,
             host_comm: None,
+            host_staging: None,
             #[cfg(target_vendor = "apple")]
             tp: None,
             tp_rank: 0,
@@ -458,6 +471,37 @@ impl<'c> Run<'c> {
 
     pub(crate) fn tp_rank(&self) -> u32 {
         self.tp_rank
+    }
+
+    /// Attaches the shell's shared staging for host-bridged collectives.
+    #[must_use]
+    pub(crate) fn with_host_staging(mut self, staging: Option<HostStaging<'c>>) -> Self {
+        self.host_staging = staging;
+        self
+    }
+
+    /// A shared (host-visible) buffer of at least `bytes`, bound: the handle
+    /// a host-bridged collective stages a private operand through.
+    pub(crate) fn host_staged(&self, bytes: u64) -> Ran<u32> {
+        let staging = self.host_staging.as_ref().ok_or_else(|| {
+            run_fault(
+                "a host-bridged collective's operand is private and this walk has no shared \
+                 staging"
+                    .to_string(),
+            )
+        })?;
+        let mut slot = staging.slot.borrow_mut();
+        if slot.as_ref().is_none_or(|buf| buf.bytes() < bytes) {
+            *slot = Some(
+                crate::device::Buffer::zeroed(staging.device, bytes.max(64))
+                    .map_err(|fault| run_fault(format!("host collective staging: {fault}")))?,
+            );
+        }
+        let buf = slot.as_ref().expect("staging seated above");
+        // Handle rows are minted a fire at a time: bound for this one.
+        self.handles
+            .bind(buf, 0, buf.bytes())
+            .map_err(|fault| run_fault(format!("host collective staging: {fault}")))
     }
 
     /// Whether host-bridged `comm` services collectives around this walk.

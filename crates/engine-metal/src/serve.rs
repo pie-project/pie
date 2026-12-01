@@ -447,6 +447,9 @@ pub struct Shell {
     /// Reusable shared staging buffer for `Collective::Send` blits out of the arena
     /// (`None` on `P=1` loads so zero extra bytes are allocated).
     comm_send_staging: std::cell::RefCell<Option<Buffer>>,
+    /// Shared staging a host-bridged collective (cross-host TP over `comm`)
+    /// blits a private arena operand through.
+    comm_coll_staging: std::cell::RefCell<Option<Buffer>>,
     /// True when `resolve_step_control` already ran guest prologues for the next
     /// submitted step so `FrameShell::prepare` does not fire them twice.
     pre_resolved_prologues: bool,
@@ -2049,6 +2052,7 @@ impl PreparedLoad<'_> {
             comm_event: None,
             comm_recv_staging: std::cell::RefCell::new(None),
             comm_send_staging: std::cell::RefCell::new(None),
+            comm_coll_staging: std::cell::RefCell::new(None),
             pre_resolved_prologues: false,
             #[cfg(target_vendor = "apple")]
             tp: None,

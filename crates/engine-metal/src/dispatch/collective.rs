@@ -222,6 +222,7 @@ impl Run<'_> {
                 return self.tp_collective(group, op);
             }
             if self.is_dry() {
+                self.host_collective_dry(op)?;
                 return self.tp_collective_dry(op);
             }
         }
@@ -238,13 +239,7 @@ impl Run<'_> {
                     if nbytes == 0 {
                         return Ok(());
                     }
-                    self.ctx().sync_for_host()?;
-                    let raw = self.handles().read(t.buf, nbytes as u64).map_err(|e| {
-                        crate::kernels_metal::Error::Backend {
-                            op: "collective.all_reduce",
-                            detail: e.to_string(),
-                        }
-                    })?;
+                    let raw = self.host_read("collective.all_reduce", t, nbytes)?;
                     let mut vals = comm::decode_bytes_to_f32(t.dtype, &raw).map_err(|e| {
                         crate::kernels_metal::Error::Backend {
                             op: "collective.all_reduce",
@@ -263,12 +258,7 @@ impl Run<'_> {
                             detail: e.to_string(),
                         }
                     })?;
-                    return self.handles().write(t.buf, &out).map_err(|e| {
-                        crate::kernels_metal::Error::Backend {
-                            op: "collective.all_reduce",
-                            detail: e.to_string(),
-                        }
-                    });
+                    return self.host_write("collective.all_reduce", t, &out);
                 }
                 collective::all_reduce(self.ctx(), self.tensor(*buf)?)
             }
@@ -286,13 +276,7 @@ impl Run<'_> {
                     if y_bytes == 0 {
                         return Ok(());
                     }
-                    self.ctx().sync_for_host()?;
-                    let send = self.handles().read(tx.buf, x_bytes as u64).map_err(|e| {
-                        crate::kernels_metal::Error::Backend {
-                            op: "collective.all_gather",
-                            detail: e.to_string(),
-                        }
-                    })?;
+                    let send = self.host_read("collective.all_gather", tx, x_bytes)?;
                     let mut recv = vec![0u8; y_bytes];
                     hc.all_gather_bytes(*comm, &send, &mut recv).map_err(|e| {
                         crate::kernels_metal::Error::Backend {
@@ -300,12 +284,25 @@ impl Run<'_> {
                             detail: e.to_string(),
                         }
                     })?;
-                    return self.handles().write(ty.buf, &recv).map_err(|e| {
-                        crate::kernels_metal::Error::Backend {
-                            op: "collective.all_gather",
-                            detail: e.to_string(),
+                    // `all_gather_bytes` lands rank after rank. A column-split
+                    // value (as many rows, `world` times as wide) gathers row
+                    // by row, as the GPU-ordered path's `tp_gather_rows` does.
+                    let world = ty.width.checked_div(tx.width).unwrap_or(1) as usize;
+                    if ty.rows == tx.rows
+                        && world > 1
+                        && ty.width as usize == tx.width as usize * world
+                    {
+                        let row = x_bytes / (tx.rows.max(1) as usize);
+                        let mut laid = vec![0u8; y_bytes];
+                        for (rank, part) in recv.chunks_exact(x_bytes).enumerate() {
+                            for (r, src) in part.chunks_exact(row).enumerate() {
+                                let at = r * row * world + rank * row;
+                                laid[at..at + row].copy_from_slice(src);
+                            }
                         }
-                    });
+                        recv = laid;
+                    }
+                    return self.host_write("collective.all_gather", ty, &recv);
                 }
                 collective::all_gather(self.ctx(), self.tensor(*x)?, self.tensor(*y)?)
             }
@@ -323,13 +320,7 @@ impl Run<'_> {
                     if y_bytes == 0 {
                         return Ok(());
                     }
-                    self.ctx().sync_for_host()?;
-                    let raw = self.handles().read(tx.buf, x_bytes as u64).map_err(|e| {
-                        crate::kernels_metal::Error::Backend {
-                            op: "collective.reduce_scatter",
-                            detail: e.to_string(),
-                        }
-                    })?;
+                    let raw = self.host_read("collective.reduce_scatter", tx, x_bytes)?;
                     let send_vals = comm::decode_bytes_to_f32(tx.dtype, &raw).map_err(|e| {
                         crate::kernels_metal::Error::Backend {
                             op: "collective.reduce_scatter",
@@ -350,12 +341,7 @@ impl Run<'_> {
                             detail: e.to_string(),
                         }
                     })?;
-                    return self.handles().write(ty.buf, &out).map_err(|e| {
-                        crate::kernels_metal::Error::Backend {
-                            op: "collective.reduce_scatter",
-                            detail: e.to_string(),
-                        }
-                    });
+                    return self.host_write("collective.reduce_scatter", ty, &out);
                 }
                 collective::reduce_scatter(self.ctx(), self.tensor(*x)?, self.tensor(*y)?)
             }
@@ -380,5 +366,93 @@ impl Run<'_> {
                 Err(crate::kernels_metal::Error::Unsupported { op: "combine" })
             }
         }
+    }
+}
+
+impl Run<'_> {
+    /// The host bytes of `t` for a host-bridged collective, the device
+    /// drained first: read in place where its buffer is shared, else blitted
+    /// through the shell's shared staging (an arena slot is private).
+    fn host_read(
+        &self,
+        op: &'static str,
+        t: crate::kernels_metal::Tensor,
+        nbytes: usize,
+    ) -> Result<Vec<u8>, crate::kernels_metal::Error> {
+        let backend = |e: crate::error::Fault| crate::kernels_metal::Error::Backend {
+            op,
+            detail: e.to_string(),
+        };
+        if self.handles().is_private(t.buf) {
+            let staged = crate::kernels_metal::Tensor::new(
+                self.host_staged(nbytes as u64)?,
+                t.rows,
+                t.width,
+                t.dtype,
+            );
+            crate::kernels_metal::gather::concat_cols(self.ctx(), &[t], staged)?;
+            self.ctx().sync_for_host()?;
+            return self
+                .handles()
+                .read(staged.buf, nbytes as u64)
+                .map_err(backend);
+        }
+        self.ctx().sync_for_host()?;
+        self.handles().read(t.buf, nbytes as u64).map_err(backend)
+    }
+
+    /// Lands a host-bridged collective's result `bytes` in `t`: in place
+    /// where its buffer is shared, else through the shell's shared staging
+    /// and a blit back into the private slot.
+    fn host_write(
+        &self,
+        op: &'static str,
+        t: crate::kernels_metal::Tensor,
+        bytes: &[u8],
+    ) -> Result<(), crate::kernels_metal::Error> {
+        let backend = |e: crate::error::Fault| crate::kernels_metal::Error::Backend {
+            op,
+            detail: e.to_string(),
+        };
+        if self.handles().is_private(t.buf) {
+            let staged = crate::kernels_metal::Tensor::new(
+                self.host_staged(bytes.len() as u64)?,
+                t.rows,
+                t.width,
+                t.dtype,
+            );
+            self.handles().write(staged.buf, bytes).map_err(backend)?;
+            return crate::kernels_metal::gather::concat_cols(self.ctx(), &[staged], t);
+        }
+        self.handles().write(t.buf, bytes).map_err(backend)
+    }
+}
+
+impl Run<'_> {
+    /// A dry walk's host-bridged collective: the blits a live one stages a
+    /// private operand through (`host_read` / `host_write`) built before
+    /// ready, over the operands themselves (the dry frame runs nothing).
+    #[cfg(target_vendor = "apple")]
+    fn host_collective_dry(&self, op: &Collective) -> Result<(), crate::kernels_metal::Error> {
+        let comm = match op {
+            Collective::AllReduce { comm, .. }
+            | Collective::AllGather { comm, .. }
+            | Collective::ReduceScatter { comm, .. } => *comm,
+            _ => return Ok(()),
+        };
+        if !self.host_comm().is_some_and(|hc| hc.has_channel(comm)) {
+            return Ok(());
+        }
+        let (x, y) = match op {
+            Collective::AllReduce { buf, .. } => (*buf, *buf),
+            Collective::AllGather { x, y, .. } | Collective::ReduceScatter { x, y, .. } => (*x, *y),
+            _ => return Ok(()),
+        };
+        for v in [x, y] {
+            if let Ok(t) = self.tensor(v) {
+                crate::kernels_metal::gather::concat_cols(self.ctx(), &[t], t)?;
+            }
+        }
+        Ok(())
     }
 }
