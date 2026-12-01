@@ -1499,7 +1499,15 @@ impl LoadedPacks {
                 }
                 ptr
             } else {
-                if crate::sizing::active() {
+                // A size-only walk stops here, but for a plan holding a product
+                // (`blas_gemm`): its own path sizes the slabs it takes (the
+                // workspace, the batch engine's partials) in the plan's pass,
+                // and the plan's launches run nothing under the walk.
+                let sizes_a_product = plan
+                    .passes
+                    .iter()
+                    .any(|op| matches!(op, PassOp::BlasGemm(_)));
+                if crate::sizing::active() && !sizes_a_product {
                     return Ok(true);
                 }
                 0
