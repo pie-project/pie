@@ -123,6 +123,10 @@ fn watch(
                      will settle"
                 );
                 tracing::error!(device = ordinal, code, "{reason}");
+                mark_faulted(ordinal, code);
+                // What the dead queue held runs here: each step in flight
+                // reports itself lost (its settle sees the mark).
+                crate::device::ctx::run_stranded(ordinal);
                 sink(reason);
                 // The context is dead: its event is not destroyed, as no
                 // call on it can succeed.
@@ -133,6 +137,59 @@ fn watch(
     #[cfg(not(feature = "device"))]
     {
         let _ = ready.send(false);
+    }
+}
+
+/// The devices a watch found faulted, a bit an ordinal (below 64), and the
+/// code each answered. After a sticky fault HIP leaves the events recorded
+/// on a queue before it faulted answering not ready for good, where CUDA
+/// answers the fault: a settle polling one would wait out the drain grace.
+/// A query on a device marked here answers its fault instead, and a
+/// teardown makes no device wait on it. One relaxed load while none is.
+static FAULTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAULT_CODES: [std::sync::atomic::AtomicI32; 64] =
+    [const { std::sync::atomic::AtomicI32::new(0) }; 64];
+
+/// Marks device `ordinal` faulted with `code` (what its context answered).
+pub fn mark_faulted(ordinal: i32, code: i32) {
+    if let Ok(at) = u32::try_from(ordinal)
+        && at < 64
+    {
+        FAULT_CODES[at as usize].store(code, Ordering::Relaxed);
+        FAULTED.fetch_or(1u64 << at, Ordering::Release);
+    }
+}
+
+/// The code device `ordinal` faulted with, if a watch found it faulted.
+#[must_use]
+pub fn faulted(ordinal: i32) -> Option<i32> {
+    let mask = FAULTED.load(Ordering::Acquire);
+    if mask == 0 {
+        return None;
+    }
+    let at = u32::try_from(ordinal).ok().filter(|&at| at < 64)?;
+    (mask & (1u64 << at) != 0).then(|| FAULT_CODES[at as usize].load(Ordering::Relaxed))
+}
+
+/// [`faulted`] for the device this thread is bound to.
+#[must_use]
+pub fn bound_faulted() -> Option<i32> {
+    if FAULTED.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    #[cfg(feature = "device")]
+    {
+        let mut device = 0i32;
+        // SAFETY: a live local the call only writes.
+        let asked = unsafe { crate::device::rt::cudaGetDevice(&raw mut device) };
+        if asked != crate::device::rt::cudaError::cudaSuccess {
+            return None;
+        }
+        faulted(device)
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        None
     }
 }
 
