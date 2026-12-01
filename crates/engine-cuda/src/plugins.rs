@@ -3823,13 +3823,25 @@ mod rocm_attn_manifest_tests {
             "::pie::attn::pie_paged_merge_partials<128>"
         );
 
-        // 2. Qwen3-0.6B short prefill (bucket_rows=16, is_decode=false):
-        //    must resolve to `pie_paged_prefill_mfma<128, false, true, false>`.
+        // 2. Qwen3-0.6B short prefill (bucket_rows=16, group 2, is_decode=false):
+        //    32 query rows, a prefix-cache hit's shape: the KV-unsplit MFMA
+        //    prefill declines, and the built-in split prefill serves it.
         let mut prefill_call = decode_call.clone();
         prefill_call.bucket_rows = 16;
         prefill_call
             .attrs
             .insert("is_decode".into(), BoundAttr::Bool(false));
+        assert!(
+            eval_configure_variants(cfg, &prefill_call, &mi300x)
+                .expect("prefill configure succeeds")
+                .is_none(),
+            "a few query rows decline the MFMA prefill for the split prefill"
+        );
+        //    At 256 query rows (16 rows, group 16) the MFMA prefill fills the
+        //    device: `pie_paged_prefill_mfma<128, false, true, false>`.
+        prefill_call
+            .attrs
+            .insert("q_heads".into(), BoundAttr::U32(128));
         let pre = eval_configure_variants(cfg, &prefill_call, &mi300x)
             .expect("prefill configure succeeds")
             .expect("prefill variant matches");

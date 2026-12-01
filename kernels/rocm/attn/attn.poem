@@ -1,6 +1,10 @@
 # ROCm Attention Kernel Manifest (`kernels/rocm/attn/attn.poem`).
 # Paged SDPA with step_prepare + MLA Latents + MLA Decode.
 
+# Query rows (bucket rows times the GQA group) below which a prefill declines
+# the KV-unsplit MFMA prefill for the built-in split prefill.
+_ROCM_PREFILL_SPLIT_ROWS = 256
+
 def _rocm_paged_attn(call, dev):
     hd = call.attr("head_dim", 128)
     qh = call.attr("q_heads", 32)
@@ -94,6 +98,16 @@ def _rocm_paged_attn(call, dev):
         return plan(step_prepare = prep, passes = [work, merge], scratch_bytes = scratch_bytes)
 
     if mfma_eligible and not is_decode:
+        # Few query rows (a prefix-cache hit, a short ragged prefill) against
+        # what may be a long cached KV: the MFMA prefill splits no KV, so its
+        # `rows * group / 128 + lanes` work items leave most of the device
+        # idle (2.2 ms against main's 0.73 ms over Qwen3-0.6B's 28 layers at
+        # ~600 cached tokens). Decline, and the built-in split prefill
+        # (`paged_prefill_unmasked_of` + `paged_prefill_masked` +
+        # `merge_partials`, main's) serves the shape. The wide family
+        # (head_dim 64 / 512) keeps its MFMA path.
+        if (hd == 128 or hd == 256) and call.bucket_rows * group < _ROCM_PREFILL_SPLIT_ROWS:
+            return None
         eff_lanes = min(max_lanes, call.bucket_rows)
         max_work_items = max(1, (call.bucket_rows * group + 127) // 128 + eff_lanes)
         plan_bytes = 16 + max_work_items * 13 + 16
