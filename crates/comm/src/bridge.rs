@@ -61,6 +61,7 @@ pub struct HostBridge {
     channels: BTreeMap<CommId, CommChannelConfig>,
     auth_token: Option<String>,
     clients: Mutex<BTreeMap<CommId, BridgeChannel>>,
+    aborted: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for HostBridge {
@@ -89,6 +90,27 @@ impl HostBridge {
             channels,
             auth_token,
             clients: Mutex::new(BTreeMap::new()),
+            aborted: Mutex::new(None),
+        }
+    }
+
+    /// Fails every communicator this rank holds, at once and on both ends:
+    /// called when the rank faults out of a step, so peers mid-collective
+    /// with it error out instead of waiting on a healthy link. Channels not
+    /// yet connected refuse to connect afterwards. Idempotent.
+    pub fn abort(&self, reason: &str) {
+        {
+            let mut aborted = self.aborted.lock().unwrap();
+            if aborted.is_some() {
+                return;
+            }
+            *aborted = Some(reason.to_string());
+        }
+        for ch in self.clients.lock().unwrap().values() {
+            match ch {
+                BridgeChannel::P2p(mesh) => mesh.abort(reason),
+                BridgeChannel::Star(client) => client.abort(),
+            }
         }
     }
 
@@ -142,6 +164,11 @@ impl HostBridge {
             .channels
             .get(&comm)
             .ok_or(CommError::UnknownChannel(comm))?;
+        if let Some(reason) = self.aborted.lock().unwrap().as_ref() {
+            return Err(CommError::Disconnected(format!(
+                "host bridge aborted: {reason}"
+            )));
+        }
         {
             let guard = self.clients.lock().unwrap();
             if let Some(existing) = guard.get(&comm) {

@@ -962,6 +962,23 @@ impl TbRdmaChannel {
         CommError::Transport(reason)
     }
 
+    /// Fails the link on both ends (`CtrlFrame::Abort` to the peer, which marks
+    /// it fatal). Idempotent: a link that is already fatal sends nothing.
+    pub fn abort_link(&self, reason: &str) {
+        let mut st = self.st.lock().unwrap();
+        if st.fatal.is_some() {
+            return;
+        }
+        st.fatal = Some(format!(
+            "tb_rdma link to peer {} aborted: {reason}",
+            self.peer_rank
+        ));
+        let _ = self.send_ctrl(&CtrlFrame::Abort {
+            reason: reason.to_string(),
+        });
+        self.cv.notify_all();
+    }
+
     fn check_fatal(st: &LinkState) -> CommResult<()> {
         if let Some(reason) = &st.fatal {
             return Err(CommError::Disconnected(reason.clone()));
@@ -1454,6 +1471,12 @@ impl TbRdmaTrunkLink {
 impl LinkTransport for TbRdmaTrunkLink {
     fn trunk_count(&self) -> usize {
         self.trunks.len()
+    }
+
+    fn abort(&self, reason: &str) {
+        for t in &self.trunks {
+            t.abort_link(reason);
+        }
     }
 
     fn send_fixed(&self, tag: u32, buf: &[u8]) -> CommResult<()> {
@@ -2252,6 +2275,64 @@ mod tests {
         assert!(d.st.lock().unwrap().fatal.is_none());
         roundtrip(&c, &d, 2, b"after-stale-nack");
         roundtrip(&d, &c, 3, b"reverse-too");
+    }
+
+    /// Same as the TCP case: rank 2 of a 3-rank TbRdma full mesh aborts its
+    /// mesh instead of joining the collective; ranks 0 and 1 (which have no
+    /// give-up timer at all) must fail fast via `CtrlFrame::Abort`.
+    #[test]
+    fn a_rank_aborting_mid_collective_fails_its_peers_fast_over_tb_rdma() {
+        let fabric = MockUcFabric::new();
+        let budget = Arc::new(DeviceBudgetRegistry::default());
+        let comm = CommId::DEFAULT_TP;
+        let mut links: Vec<BTreeMap<u32, Arc<dyn LinkTransport>>> =
+            (0..3).map(|_| BTreeMap::new()).collect();
+        for &(u, v) in &[(0u32, 1u32), (1, 2), (0, 2)] {
+            let (cu, cv) = connect_mock_pair(
+                &fabric,
+                &budget,
+                &format!("ab{u}{v}_u"),
+                &format!("ab{u}{v}_v"),
+                TbRdmaOptions::default(),
+            );
+            links[u as usize].insert(v, Arc::new(TbRdmaTrunkLink::new(vec![cu]).unwrap()));
+            links[v as usize].insert(u, Arc::new(TbRdmaTrunkLink::new(vec![cv]).unwrap()));
+        }
+        let meshes: Vec<P2pMesh> = links
+            .into_iter()
+            .enumerate()
+            .map(|(r, l)| {
+                P2pMesh::from_links(comm, r as u32, 3, CommTopology::FullMesh, l).unwrap()
+            })
+            .collect();
+        let (aborted_at, waits) = std::thread::scope(|s| {
+            let hs: Vec<_> = meshes[..2]
+                .iter()
+                .enumerate()
+                .map(|(r, m)| {
+                    s.spawn(move || {
+                        let mut buf = vec![r as f32; 4096];
+                        let res = m.all_reduce_f32(comm, ReduceOp::Sum, &mut buf);
+                        (res, Instant::now())
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(200));
+            let at = Instant::now();
+            meshes[2].abort("rank 2 fire failed");
+            meshes[2].abort("again");
+            let out: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            (at, out)
+        });
+        for (r, (res, done)) in waits.into_iter().enumerate() {
+            let err = res.expect_err("peer of an aborted rank must fail");
+            assert!(
+                matches!(err, CommError::Disconnected(_)),
+                "rank {r}: {err:?}"
+            );
+            let after = done.saturating_duration_since(aborted_at);
+            assert!(after < Duration::from_secs(1), "rank {r} took {after:?}");
+        }
     }
 
     #[test]

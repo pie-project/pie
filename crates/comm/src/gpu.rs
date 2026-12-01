@@ -192,7 +192,35 @@ impl GpuComm {
                 return Some(reason);
             }
         }
+        #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
+        for (_, ch) in self.channels.values() {
+            if let GpuChannel::HipIpc(t) = ch
+                && let Some(reason) = t.abort_reason()
+            {
+                return Some(reason);
+            }
+        }
         None
+    }
+
+    /// Fails every same-node IPC channel on this rank: the pinned abort
+    /// word each one's wait kernel polls is raised (one CPU store, no
+    /// driver call), so a wait queued on a stream for a peer that will
+    /// never answer is released, the stream drains, and teardown does not
+    /// hang on it; every operation after refuses with `reason`. The
+    /// NCCL / RCCL channels are left as they are. Idempotent.
+    pub fn abort(&self, reason: &str) {
+        let _ = reason;
+        #[cfg(all(any(feature = "cuda", feature = "rocm"), not(target_arch = "wasm32")))]
+        for (_, ch) in self.channels.values() {
+            match ch {
+                #[cfg(all(feature = "cuda", not(target_arch = "wasm32")))]
+                GpuChannel::CudaIpc(t) => t.abort(reason),
+                #[cfg(all(feature = "rocm", not(target_arch = "wasm32")))]
+                GpuChannel::HipIpc(t) => t.abort(reason),
+                _ => {}
+            }
+        }
     }
 
     #[must_use]
@@ -973,6 +1001,25 @@ DONE:
     impl CudaIpcTransport {
         pub(super) fn abort_reason(&self) -> Option<String> {
             self.abort_state.reason()
+        }
+
+        /// Fails this channel on this rank: the pinned abort word every
+        /// `pie_ipc_wait_flag` polls is raised (one CPU store), and every
+        /// operation after refuses with `reason`. Idempotent.
+        pub(super) fn abort(&self, reason: &str) {
+            if let Ok(mut g) = self.abort_state.reason.lock()
+                && g.is_none()
+            {
+                *g = Some(reason.to_string());
+            }
+            self.abort_state.aborted.store(true, Ordering::Release);
+            if !self.abort_host_ptr.is_null() {
+                // SAFETY: `abort_host_ptr` is the transport's 64-byte host-mapped
+                // pinned word, live until it drops.
+                unsafe {
+                    (*self.abort_host_ptr.cast::<AtomicU32>()).store(1, Ordering::Release);
+                }
+            }
         }
 
         fn check_aborted(&self) -> CommResult<()> {

@@ -219,6 +219,12 @@ impl Engine for CerebrasEngine {
         false
     }
 
+    fn abort_comm(&mut self, reason: &str) {
+        if let Some(hc) = self.host_comm.as_ref() {
+            hc.abort(reason);
+        }
+    }
+
     fn configure_shard(
         &mut self,
         coord: engine::wire::ShardCoord,

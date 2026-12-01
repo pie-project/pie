@@ -39,7 +39,6 @@ const RING_SMALL_BYTES: usize = 16 * 1024;
 const MAX_P2P_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
-const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 const TAG_ALLREDUCE: u32 = 0x7000_0001;
 const TAG_ALLGATHER: u32 = 0x7000_0002;
@@ -68,6 +67,11 @@ pub trait LinkTransport: Send + Sync {
 
     /// Receives a dynamically-sized message matching [`Self::send_framed`].
     fn recv_framed(&self, tag: u32) -> CommResult<Vec<u8>>;
+
+    /// Fails this link at once on both ends: every local waiter and the peer's
+    /// waiters return an error instead of waiting on a collective the faulted
+    /// side will never finish. Idempotent.
+    fn abort(&self, reason: &str);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,20 +94,32 @@ struct P2pHelloAck {
 struct TrunkChannel {
     writer: Mutex<TcpStream>,
     reader: Mutex<TcpStream>,
+    /// Lock-free handle for [`LinkTransport::abort`].
+    shutdown: TcpStream,
     weight: u16,
 }
 
 impl TrunkChannel {
     fn from_stream(stream: TcpStream, weight: u16) -> CommResult<Self> {
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-        let reader = stream
-            .try_clone()
-            .map_err(|e| CommError::Transport(format!("clone p2p tcp stream: {e}")))?;
+        // No waiter gives up on a timer: a slow live peer (a long prefill) is
+        // waited for; a dead one surfaces as EOF/reset, as a keepalive
+        // failure on a silent host, or as an explicit `abort`.
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+        #[cfg(unix)]
+        crate::fd_ipc::enable_tcp_keepalive(&stream);
+        let clone = || {
+            stream
+                .try_clone()
+                .map_err(|e| CommError::Transport(format!("clone p2p tcp stream: {e}")))
+        };
+        let reader = clone()?;
+        let shutdown = clone()?;
         Ok(Self {
             writer: Mutex::new(stream),
             reader: Mutex::new(reader),
+            shutdown,
             weight: weight.max(1),
         })
     }
@@ -217,6 +233,14 @@ pub fn partition_weighted_ranges(total_len: usize, weights: &[u16]) -> Vec<(usiz
 impl LinkTransport for TcpTrunkLink {
     fn trunk_count(&self) -> usize {
         self.trunks.len()
+    }
+
+    fn abort(&self, _reason: &str) {
+        // `shutdown` needs no lock, so it also wakes a reader or writer that
+        // holds its trunk's mutex; the peer sees EOF on every trunk.
+        for t in &self.trunks {
+            let _ = t.shutdown.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     fn send_fixed(&self, tag: u32, buf: &[u8]) -> CommResult<()> {
@@ -445,9 +469,27 @@ pub struct P2pMesh {
     topology: CommTopology,
     ring_order: Vec<u32>,
     links: BTreeMap<u32, Arc<dyn LinkTransport>>,
+    aborted: std::sync::atomic::AtomicBool,
 }
 
 impl P2pMesh {
+    /// Fails every link of this mesh at once (see [`LinkTransport::abort`]):
+    /// called when this rank faults out of a step, so peers mid-collective
+    /// with it error out instead of waiting on a healthy link. Idempotent.
+    pub fn abort(&self, reason: &str) {
+        if self.aborted.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        for link in self.links.values() {
+            link.abort(reason);
+        }
+    }
+
+    #[must_use]
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Builds a [`P2pMesh`] directly from pre-connected [`LinkTransport`]s (used by
     /// unit tests and custom transport drivers such as mock UC TB5 RDMA).
     pub fn from_links(
@@ -470,6 +512,7 @@ impl P2pMesh {
             ring_order: ring_order_for(world_size, &topology),
             topology,
             links,
+            aborted: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -791,6 +834,7 @@ impl P2pMesh {
             ring_order: ring_order_for(world_size, &cfg.topology),
             topology: cfg.topology.clone(),
             links,
+            aborted: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1363,6 +1407,61 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// Ranks 0 and 1 enter collectives rank 2 never joins; rank 2 aborts its
+    /// mesh instead (a rank faulting out of a step). Both waiters must fail
+    /// fast on a healthy TCP link, with no read timeout to rescue them.
+    #[test]
+    fn a_rank_aborting_mid_collective_fails_its_peers_fast_over_tcp() {
+        let comm = CommId(0);
+        for topo in [
+            CommTopology::FullMesh,
+            CommTopology::Ring { order: Vec::new() },
+        ] {
+            let cfgs = build_mesh_cfgs(comm, 3, topo.clone(), 1, CommAuth::None);
+            let meshes: Vec<P2pMesh> = std::thread::scope(|s| {
+                let hs: Vec<_> = cfgs
+                    .iter()
+                    .map(|c| s.spawn(move || P2pMesh::connect(c, None).unwrap()))
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let (aborted_at, waits) = std::thread::scope(|s| {
+                let hs: Vec<_> = meshes[..2]
+                    .iter()
+                    .enumerate()
+                    .map(|(r, m)| {
+                        s.spawn(move || {
+                            let mut buf = vec![r as f32; 4096];
+                            let res = m.all_reduce_f32(comm, ReduceOp::Sum, &mut buf);
+                            // As in a shard: a rank whose step fails aborts its
+                            // own mesh too, so the failure cascades (ring
+                            // neighbours of the faulted rank wait on this one).
+                            if res.is_err() {
+                                m.abort("peer step failed");
+                            }
+                            (res, Instant::now())
+                        })
+                    })
+                    .collect();
+                std::thread::sleep(Duration::from_millis(200));
+                let at = Instant::now();
+                meshes[2].abort("rank 2 fire failed");
+                meshes[2].abort("again"); // idempotent
+                let out: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+                (at, out)
+            });
+            assert!(meshes[2].is_aborted());
+            for (r, (res, done)) in waits.into_iter().enumerate() {
+                assert!(res.is_err(), "{topo:?}: rank {r} must fail, got {res:?}");
+                let after = done.saturating_duration_since(aborted_at);
+                assert!(
+                    after < Duration::from_secs(2),
+                    "{topo:?}: rank {r} took {after:?}"
+                );
+            }
+        }
     }
 
     #[test]
