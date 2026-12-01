@@ -1397,16 +1397,16 @@ fn same_node_metal_shm(
         && kinds.iter().all(|k| k == "metal")
 }
 
-#[cfg(feature = "net")]
 /// The same-node GPU IPC transport of this build: HIP's under ROCm (whose
 /// `comm` carries no CUDA IPC), CUDA's otherwise. A `cuda` shard is the
 /// `cuda` engine over either runtime, and its peers on one node map one
 /// another's memory through the runtime the build links.
-#[cfg(all(feature = "rocm", not(feature = "cuda")))]
+#[cfg(all(feature = "net", feature = "rocm", not(feature = "cuda")))]
 const GPU_IPC: comm::CommTransportKind = comm::CommTransportKind::HipIpc;
-#[cfg(not(all(feature = "rocm", not(feature = "cuda"))))]
+#[cfg(all(feature = "net", not(all(feature = "rocm", not(feature = "cuda")))))]
 const GPU_IPC: comm::CommTransportKind = comm::CommTransportKind::CudaIpc;
 
+#[cfg(feature = "net")]
 fn same_node_cuda_ipc(endpoints: &[String], all_loopback: bool, kinds: &[String]) -> bool {
     let distinct_procs = endpoints.iter().filter(|s| *s == "local").count() <= 1;
     all_loopback && distinct_procs && kinds.iter().all(|k| k == "cuda")

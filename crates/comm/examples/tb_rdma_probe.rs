@@ -44,7 +44,7 @@ fn mtl_staging(bytes: usize) -> (Vec<MtlBuf>, ExternalStaging) {
 
 #[cfg(not(target_os = "macos"))]
 fn mtl_staging(_bytes: usize) -> (Vec<MtlBuf>, ExternalStaging) {
-    unimplemented!("TB_MTL needs macOS")
+    panic!("TB_MTL needs macOS")
 }
 
 fn pattern(len: usize, seed: u32) -> Vec<u8> {
