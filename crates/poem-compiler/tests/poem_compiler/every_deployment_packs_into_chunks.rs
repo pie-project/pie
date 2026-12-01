@@ -683,3 +683,22 @@ fn a_kv_u4_deployment_lists_its_heads_packed() {
         assert!(wrongs(&trace, &recipe).is_empty(), "{preset}");
     }
 }
+
+#[test]
+fn gemma4_per_layer_row_tables_have_distinct_gather_site_indices() {
+    let deployment = catalog::deployment("gemma4-e4b-mini-l6-bf16-kv-bf16").unwrap();
+    let trace = deployment.trace(Platform::Metal);
+    let classes = poem_ir::residency::residency(&trace);
+    let layers: Vec<Option<u32>> = classes
+        .iter()
+        .filter_map(|c| match c {
+            poem_ir::residency::Residency::Rows(atom) => Some(atom.layer),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        layers,
+        (0..6).map(Some).collect::<Vec<_>>(),
+        "each per-layer embedding table must get its own gather-site index"
+    );
+}
