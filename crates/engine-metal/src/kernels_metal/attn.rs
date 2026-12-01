@@ -53,6 +53,13 @@ const SDPA_DECODE_LSE: [&str; 4] = [
     "sdpa_paged_decode_lse_bfloat16_d_512",
 ];
 
+const SDPA_DECODE_REL: [&str; 4] = [
+    "sdpa_paged_decode_rel_bfloat16_d_64",
+    "sdpa_paged_decode_rel_bfloat16_d_128",
+    "sdpa_paged_decode_rel_bfloat16_d_256",
+    "",
+];
+
 const SDPA_TILED_LSE: [&str; 4] = [
     "sdpa_paged_tiled_lse_bfloat16_d_64",
     "sdpa_paged_tiled_lse_bfloat16_d_128",
@@ -481,6 +488,84 @@ fn vector(
             .page_strides(pool.page_stride)
             .apply(Grid::of(
                 vector_grid(op, shape.q_heads, shape.rows)?,
+                [SDPA_THREADS, 1, 1],
+            )),
+        &args,
+    )
+}
+
+/// Inkling's attention (`attn.paged` with a relative bias): each row's query
+/// against its lane's keys (the last `window`, where stated), each score
+/// plus the row's bias at its key's distance below `rel.extent` (`bias`,
+/// `[rows, heads * extent]` f32) and times the log scale past
+/// `rel.log_floor` keys; the log-sum-exp landed for the row's sinks. Every
+/// row reads its keys with the vector decode, the prompt's too.
+#[allow(clippy::too_many_arguments)]
+pub fn relative_lse(
+    ctx: &Ctx<'_>,
+    q: Tensor,
+    pool: &KvPool,
+    plan: &DecodePlan,
+    window: Option<u32>,
+    head_dim: u32,
+    sm_scale: f32,
+    bias: Tensor,
+    rel: poem_ir::Relative,
+    o: Tensor,
+    lse: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "attn.paged";
+    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
+    if pool.keys.dtype != Dtype::Bf16 || q8::enabled(pool, head_dim) {
+        return Err(refuse(
+            OP,
+            "a relative bias reads a bf16 pool; this pool is packed or 8-bit",
+        ));
+    }
+    let shape = Paged::of(OP, q, pool, window, true, head_dim)?;
+    let entry = SDPA_DECODE_REL[head_point(OP, head_dim, &SDPA_WIDTHS)?];
+    if entry.is_empty() {
+        return Err(refuse(OP, format!("no relative-bias decode is stamped at head width {head_dim}")));
+    }
+    debug_assert!(
+        bias.dtype == Dtype::F32
+            && bias.rows == q.rows
+            && u64::from(bias.width) == u64::from(shape.q_heads) * u64::from(rel.extent),
+        "`{OP}`'s relative bias is `extent` f32 a head a row"
+    );
+    lse_plane(OP, lse, &shape);
+    let mut args = vec![
+        q.arg(),
+        pool.keys.arg(),
+        pool.values.arg(),
+        o.arg_mut(),
+        stated(OP, shape.gqa)?.arg(),
+        plan.positions.arg(),
+        plan.request_of_token.arg(),
+        pool.page_indices.arg(),
+        pool.page_indptr.arg(),
+        pool.page_size.arg(),
+        stated(OP, shape.kv_heads)?.arg(),
+        sm_scale.arg(),
+        plan.mask.arg(),
+        plan.mask_stride.arg(),
+        plan.mask_enabled.arg(),
+        shape.window.arg(),
+        ctx.absent()?,
+        lse.arg_mut(),
+    ];
+    args.extend(pool.page_args());
+    args.extend([
+        bias.arg(),
+        stated(OP, rel.extent)?.arg(),
+        (rel.log_floor as f32).arg(),
+        rel.log_alpha.arg(),
+    ]);
+    ctx.fire(
+        Fire::at(FILE, entry)
+            .page_strides(pool.page_stride)
+            .apply(Grid::of(
+                vector_grid(OP, shape.q_heads, shape.rows)?,
                 [SDPA_THREADS, 1, 1],
             )),
         &args,
@@ -924,6 +1009,14 @@ pub fn sink(
         lse.rows == o.rows && lse.width == heads,
         "`{OP}`'s log-sum-exp plane is one f32 per head per row"
     );
+    // A row's own sinks (`[rows, heads]`) where it holds one a head a row;
+    // else one a head every row shares (a single row reads either alike).
+    if sink.rows > 1 && sink.width == heads {
+        if sink.rows != o.rows || sink.dtype != Dtype::Bf16 {
+            return Err(Error::Unsupported { op: OP });
+        }
+        entry = "attn_sink_rescale_rows_bfloat16";
+    }
     let lanes = head_grid(OP, head_dim, heads, o.rows)?;
     ctx.fire(
         Fire::at("attn/sink.metal", entry).apply(Grid::of(lanes, head_group(lanes))),

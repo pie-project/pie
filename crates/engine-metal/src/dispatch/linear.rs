@@ -901,8 +901,23 @@ impl Run<'_> {
 
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
-            Linear::RelBias { .. }
-            | Linear::BatchedMatmul { .. }
+            Linear::RelBias {
+                x,
+                w,
+                heads,
+                d_rel,
+                extent,
+                y,
+            } => linear::rel_bias::rel_bias(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*w)?,
+                *heads,
+                *d_rel,
+                *extent,
+                self.tensor(*y)?,
+            ),
+            Linear::BatchedMatmul { .. }
             | Linear::MatmulIndexed { .. }
             | Linear::MoeRoute {
                 score: poem_ir::RouteScore::SigmoidSink { .. },

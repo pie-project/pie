@@ -27,6 +27,7 @@ pub(crate) fn device_alone() -> DeviceAlone {
     DeviceAlone
 }
 
+mod a_bare_manifest_source_resolves_as_its_shipped_file;
 mod a_buffered_fold_is_the_fold_it_replaces;
 mod a_column_cut_of_a_bank_multiplies_as_its_copy;
 mod a_copied_window_is_one_encode_over_the_same_rows;
@@ -72,10 +73,12 @@ mod the_partial_rope_turns_only_the_rotary_pairs;
 mod the_prompt_conv_matches_a_running_reference;
 mod the_ptq1_0_gguf_passes_through_ingest_and_serves_the_host_decoder;
 mod the_ragged_attention_answers_its_host_reference;
+mod the_relative_attention_answers_its_host_reference;
 mod the_register_routed_mlp_answers_the_per_route_path;
 mod the_register_rows_match_affine_dots;
 mod the_rotated_packed_kv_serves;
 mod the_selector_reads_out_the_reference_walk;
+mod the_short_conv_answers_a_running_reference;
 mod the_staged_rows_match_affine_dots;
 mod the_tower_reads_pixels_as_the_host_cut_them;
 mod the_voxel_axis_answers_its_host_reference;

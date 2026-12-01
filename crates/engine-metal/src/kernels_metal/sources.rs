@@ -109,6 +109,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/elemwise/modulate.metal")),
     ),
     (
+        "elemwise/inkling.metal",
+        include_str!(concat!(source_root!(), "/elemwise/inkling.metal")),
+    ),
+    (
         "elemwise/norm.metal",
         include_str!(concat!(source_root!(), "/elemwise/norm.metal")),
     ),
@@ -175,6 +179,10 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "gather/split_qkv.metal",
         include_str!(concat!(source_root!(), "/gather/split_qkv.metal")),
+    ),
+    (
+        "linear/rel_bias.metal",
+        include_str!(concat!(source_root!(), "/linear/rel_bias.metal")),
     ),
     (
         "linear/ane.metal",
@@ -325,6 +333,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/ssm/conv1d.metal")),
     ),
     (
+        "ssm/short_conv.metal",
+        include_str!(concat!(source_root!(), "/ssm/short_conv.metal")),
+    ),
+    (
         "ssm/dyn_conv.metal",
         include_str!(concat!(source_root!(), "/ssm/dyn_conv.metal")),
     ),
@@ -365,8 +377,30 @@ pub fn source(file: &str) -> Option<&'static str> {
 pub fn resolve(file: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut seen = Vec::new();
-    expand(file, &mut out, &mut seen)?;
+    expand(qualified(file).unwrap_or(file), &mut out, &mut seen)?;
     Ok(out)
+}
+
+/// The shipped path of `file`: itself where shipped under that name, else
+/// the one shipped file it names from a manifest's directory (a manifest's
+/// launch names its source as its own directory reaches it: `norm.metal`
+/// beside `elemwise/elemwise.poem`, `../linear/glu_packed.metal` from
+/// there); none where no file or several end so.
+fn qualified(file: &str) -> Option<&'static str> {
+    if let Some((name, _)) = SOURCES.iter().find(|(name, _)| *name == file) {
+        return Some(name);
+    }
+    let mut rest = file;
+    while let Some(up) = rest.strip_prefix("../").or_else(|| rest.strip_prefix("./")) {
+        rest = up;
+    }
+    if let Some((name, _)) = SOURCES.iter().find(|(name, _)| *name == rest) {
+        return Some(name);
+    }
+    let tail = format!("/{rest}");
+    let mut named = SOURCES.iter().map(|(name, _)| *name).filter(|name| name.ends_with(&tail));
+    let one = named.next()?;
+    named.next().is_none().then_some(one)
 }
 
 fn expand(file: &str, out: &mut String, seen: &mut Vec<String>) -> Result<(), String> {
@@ -411,3 +445,4 @@ fn join(dir: &str, target: &str) -> String {
     }
     parts.join("/")
 }
+

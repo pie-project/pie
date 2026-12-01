@@ -10,3 +10,4 @@ pub mod mlp;
 pub mod moe;
 pub mod qmm;
 pub mod qmv;
+pub mod rel_bias;

@@ -119,7 +119,7 @@ __global__ void logit_softcap_vec8(T* __restrict__ x, float cap, usize runs) {
     reinterpret_cast<uint4*>(x)[i] = w;
 }
 
-template <class T, class S = T>
+template <class T, class S = T, bool ROWS = false>
 __global__ void sink_rescale(
     T* __restrict__ o,
     const float* __restrict__ lse,
@@ -139,7 +139,8 @@ __global__ void sink_rescale(
 
     constexpr float kLn2 = 0.69314718055994530942f;
     const float lse_val = lse[t_row * num_q_heads + h];
-    const float sink = Elem<S>::to_f32(sinks[h]);
+    // A row's own sinks (`[rows, heads]`, Inkling 2's) or one a head.
+    const float sink = Elem<S>::to_f32(sinks[ROWS ? t_row * num_q_heads + h : h]);
     float r;
     if (!isfinite(lse_val)) {
 

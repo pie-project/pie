@@ -60,6 +60,8 @@ flags! {
     HcMix = "fuse.hc_mix" => "fused.hc_mix",
     HcInject = "fuse.hc_inject" => "fused.hc_inject",
     Clamp = "fuse.clamp" => "fused.clamp",
+    L2Clip = "fuse.l2_clip" => "fused.l2_clip",
+    MessageMix = "fuse.message_mix" => "fused.message_mix",
     Standardize = "fuse.standardize" => "fused.standardize",
     Snake = "fuse.snake" => "fused.snake",
     PleGate = "fuse.ple_gate" => "fused.ple_gate",

@@ -474,10 +474,15 @@ impl Run<'_> {
                     })
                 }
             }
+            // A conv with each row's own taps: no lowering here reads them.
+            Ssm::ShortConv { coeff: Some(_), .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
             Ssm::ShortConv {
                 x,
                 weight,
                 state,
+                coeff: None,
                 conv_width,
                 y,
             } => {

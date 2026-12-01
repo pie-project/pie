@@ -1803,9 +1803,11 @@ dependencies = [
  "pie-poem-compiler",
  "pie-poem-ir",
  "poem-loop",
+ "serde_json",
  "tokio",
  "tracing",
  "transport",
+ "ztensor",
 ]
 
 [[package]]

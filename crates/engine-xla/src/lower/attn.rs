@@ -99,6 +99,11 @@ pub fn sink(
     sink: Tensor,
     head_dim: u32,
 ) -> Result<(), Error> {
+    // A row's own sinks (`[rows, heads]`): this lowering reads only the one a
+    // head every row shares.
+    if sink.rows > 1 && head_dim > 0 && sink.width == o.width / head_dim {
+        return Err(Error::Unsupported { op: "attn.sink" });
+    }
     lower(ctx, |l| {
         let ov = l.read(o)?;
         let lv = l.read(lse)?;

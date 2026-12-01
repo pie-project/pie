@@ -9,6 +9,7 @@ load(
     "gate_sigmoid_mul_heads",
     "hadamard_plain",
     "hadamard_signed",
+    "message_mix",
     "modulate",
     "ple_gate",
     "snake",
@@ -226,4 +227,20 @@ pattern_def(
     ins = ["x"],
     outs = ["y"],
     priority = 70,
+)
+
+# ---------------------------------------------------------------------------
+# fused.message_mix: Inkling 2's loop message gate, `(1 - tanh(forget)) · h
+# + tanh(gain) · m` in F32, rounded to `h`'s dtype.
+# ---------------------------------------------------------------------------
+def _pat_message_mix(p):
+    y = message_mix(p.rows("h", W), p.rows("m", W), p.rows("forget", W), p.rows("gain", W))
+    p.export("y", y)
+
+pattern_def(
+    symbol = "fused.message_mix",
+    patterns = [_pat_message_mix],
+    ins = ["h", "m", "forget", "gain"],
+    outs = ["y"],
+    priority = 470,
 )

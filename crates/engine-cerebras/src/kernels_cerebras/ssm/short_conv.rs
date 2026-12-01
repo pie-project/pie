@@ -52,6 +52,7 @@ fn conv(
             weight,
             conv_width,
             y,
+            coeff: None,
             ..
         }) => Some((*x, *weight, *conv_width, *y)),
         _ => None,

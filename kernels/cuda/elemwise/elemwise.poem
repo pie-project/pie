@@ -733,3 +733,50 @@ kernel(
         variant(when = {"x.dtype": dtype.bf16}, configure = _modulate_bf16),
     ],
 )
+
+# fused.l2_clip (Inkling 2's query, key and relative-feature clips)
+def _l2_clip_bf16(call, dev):
+    w = call.cols("x")
+    hd = call.attr("head_dim")
+    threshold = call.attr("threshold")
+    if hd == None or threshold == None or hd <= 0 or w % hd != 0:
+        return None
+    scaled = call.has("scale")
+    if scaled and call.dtype("scale") != dtype.bf16:
+        return None
+    return launch(
+        source = "inkling.cu",
+        entry = "pie_l2_clip_bf16",
+        grid = [call.bucket_rows, w // hd, 1],
+        block = [32, 1, 1],
+        args = [IN("x"), IN("scale", offset = False) if scaled else IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, hd, threshold, 1 if scaled else 0],
+    )
+
+kernel(
+    "fused.l2_clip",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _l2_clip_bf16)],
+)
+
+# fused.message_mix (Inkling 2's loop message gate)
+def _message_mix(call, dev):
+    w = call.cols("h")
+    if w <= 0 or call.dtype("forget") != dtype.bf16 or call.dtype("gain") != dtype.bf16:
+        return None
+    return launch(
+        source = "inkling.cu",
+        entry = "pie_message_mix",
+        grid = [call.bucket_rows, 1, 1],
+        block = [_block_for(w), 1, 1],
+        args = [IN("h"), IN("m"), IN("forget"), IN("gain"), OUT("y"), WINDOW, LIVE_ROWS, w],
+    )
+
+kernel(
+    "fused.message_mix",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"h.dtype": dtype.bf16}, configure = _message_mix)],
+)

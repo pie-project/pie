@@ -1101,7 +1101,7 @@ mod lb1_tests {
             }
         }
         files.sort();
-        assert_eq!(files.len(), 31, "expected 31 single-file model packages in models/");
+        assert_eq!(files.len(), 32, "expected 32 single-file model packages in models/");
 
         let mut violations = Vec::new();
         for path in &files {

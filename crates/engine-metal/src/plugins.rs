@@ -62,7 +62,7 @@ pub fn metal_dev_snapshot() -> DevSnapshot {
 pub struct LoadedMetalPacks {
     specs: Vec<KernelSpec>,
     slots: HashMap<String, SlotNames>,
-    plans: Mutex<HashMap<(usize, u32), Option<ConcreteLaunchPlan>>>,
+    plans: Mutex<HashMap<(usize, u32, u64), Option<ConcreteLaunchPlan>>>,
     dev: DevSnapshot,
 }
 
@@ -127,7 +127,13 @@ impl LoadedMetalPacks {
         };
 
         let bucket_rows = rows.max(1);
-        let cache_key = (spec_idx, bucket_rows);
+        let slots = self.slots.get(&call.symbol);
+        let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows)?;
+        // A plan answers for the call it was configured for: its operands'
+        // widths and dtypes, which optional ones it holds, and its attrs,
+        // not the symbol alone (a weighted norm and a bare one, a head's
+        // width and a row's, configure apart).
+        let cache_key = (spec_idx, bucket_rows, call_key(&call_snap));
         let cached = self
             .plans
             .lock()
@@ -136,8 +142,6 @@ impl LoadedMetalPacks {
         let plan_opt = match cached {
             Some(existing) => existing,
             None => {
-                let slots = self.slots.get(&call.symbol);
-                let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows)?;
                 let computed = eval_configure_variants(cfg, &call_snap, &self.dev).map_err(|e| {
                     KernelError::Backend {
                         op: "metal_poem_configure",
@@ -376,6 +380,21 @@ fn eval_metal_arg(
         | LaunchArg::ZeroedScratchPtr
         | LaunchArg::NullPtr => run.ctx().absent().map_err(crate::error::kernel),
     }
+}
+
+/// A call's configure inputs, hashed in a fixed order.
+fn call_key(snap: &CallSnapshot) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut sorted = |m: Vec<(String, String)>| {
+        let mut m = m;
+        m.sort();
+        m.hash(&mut h);
+    };
+    sorted(snap.cols.iter().map(|(k, v)| (k.clone(), v.to_string())).collect());
+    sorted(snap.dtypes.iter().map(|(k, v)| (k.clone(), format!("{v:?}"))).collect());
+    sorted(snap.attrs.iter().map(|(k, v)| (k.clone(), format!("{v:?}"))).collect());
+    h.finish()
 }
 
 fn build_call_snapshot_from_run(

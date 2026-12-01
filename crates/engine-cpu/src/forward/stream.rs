@@ -634,14 +634,19 @@ impl Run<'_> {
                 self.put(y, rows, out)
             }
             Elemwise::Binary { x, y, op, z } => {
-                let x_is_w = matches!(
-                    self.trace.values[self.resolve(x)?.0 as usize].def,
-                    Def::Weight(_)
-                );
-                let y_is_w = matches!(
-                    self.trace.values[self.resolve(y)?.0 as usize].def,
-                    Def::Weight(_)
-                );
+                // A weight, or a value of no runtime axis computed from one
+                // (a weight cast to f32), broadcasts over the rows.
+                let weightlike = |id: ValueId| -> Result<bool, String> {
+                    let at = self.resolve(id)?.0 as usize;
+                    Ok(matches!(self.trace.values[at].def, Def::Weight(_))
+                        || matches!(
+                            &self.trace.values[id.0 as usize].ty,
+                            Ty::Tensor { shape, .. }
+                                if shape.len() == 1 && matches!(shape[0], Dim::Const(_))
+                        ))
+                };
+                let x_is_w = weightlike(x)?;
+                let y_is_w = weightlike(y)?;
                 let (xs, ys) = (self.floats(x)?, self.floats(y)?);
                 let (xr, xw) = if x_is_w {
                     (1, xs.v.len())

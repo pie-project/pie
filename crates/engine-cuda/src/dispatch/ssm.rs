@@ -81,10 +81,53 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
+            // A conv with each row's own taps (Inkling 2's dynamic conv).
             Ssm::ShortConv {
                 x,
                 weight,
                 state,
+                coeff: Some(coeff),
+                conv_width,
+                y,
+            } => {
+                if self.is_step_window() {
+                    return crate::kernels_cuda::ssm::short_conv_own(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*weight),
+                        self.tensor(*coeff),
+                        &one_token(self.recurrent_absolute(*state)),
+                        *conv_width,
+                        &mut self.tensor(*y),
+                    );
+                }
+                self.rs_move("ssm.short_conv", *x, self.tensor(*x))?;
+                let tail = self.recurrent_tail_absolute(*state);
+                crate::kernels_cuda::ssm::short_conv_own_chunked(
+                    self.ctx(),
+                    self.ragged_lanes(*x),
+                    self.tensor(*weight),
+                    self.tensor(*coeff),
+                    &self.recurrent_absolute(*state),
+                    *conv_width,
+                    &mut self.tensor(*y),
+                )?;
+                let Some(tail) = tail else { return Ok(()) };
+                crate::kernels_cuda::ssm::short_conv_own_chunked(
+                    self.ctx(),
+                    self.ragged_lanes(*x),
+                    self.tensor(*weight),
+                    self.tensor(*coeff),
+                    &tail,
+                    *conv_width,
+                    &mut self.tensor(*y),
+                )
+            }
+            Ssm::ShortConv {
+                x,
+                weight,
+                state,
+                coeff: None,
                 conv_width,
                 y,
             } => {

@@ -148,6 +148,21 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
+        name: "sink_rows",
+        params: &["o", "lse", "sink", "head_dim"],
+        call: |a, heap| {
+            let o: Value = a.next()?;
+            let lse: Value = a.next()?;
+            let sink: Value = a.next()?;
+            let head_dim: u32 = a.next()?;
+            result(
+                heap,
+                dsl("attn.sink", || ops::attn::sink_rows(&o, &lse, &sink, head_dim))?,
+            )
+        },
+    },
+    Op {
+        module: "attn",
         name: "kv_ends",
         params: &["request_of_token", "pages"],
         call: |a, heap| {
@@ -2313,16 +2328,17 @@ pub(crate) static OPS: &[Op] = &[
     Op {
         module: "ssm",
         name: "short_conv",
-        params: &["x", "weight", "state", "conv_width"],
+        params: &["x", "weight", "state", "conv_width", "coeff"],
         call: |a, heap| {
             let x: Value = a.next()?;
             let weight: Weight = a.next()?;
             let state: ValueId = a.next()?;
             let conv_width: u32 = a.next()?;
+            let coeff: Option<Value> = a.next()?;
             result(
                 heap,
                 dsl("ssm.short_conv", || {
-                    ops::ssm::short_conv(&x, &weight, state, conv_width)
+                    ops::ssm::short_conv(&x, &weight, state, conv_width, coeff.as_ref())
                 })?,
             )
         },
