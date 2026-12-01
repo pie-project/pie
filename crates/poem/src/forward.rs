@@ -142,30 +142,6 @@ pub fn trace_hybrid<M: ForwardHybrid>(name: &str, m: &M, platform: Platform) -> 
     rec.finish()
 }
 
-pub struct Layers<'a, T> {
-    rec: &'a Recorder,
-    ws: core::slice::Iter<'a, T>,
-    next: u32,
-}
-
-impl<'a, T> Iterator for Layers<'a, T> {
-    type Item = (u32, &'a T);
-
-    fn next(&mut self) -> Option<(u32, &'a T)> {
-        let w = self.ws.next()?;
-        let l = self.next;
-        self.next += 1;
-        self.rec.enter(l);
-        Some((l, w))
-    }
-}
-
-impl<T> Drop for Layers<'_, T> {
-    fn drop(&mut self) {
-        self.rec.leave();
-    }
-}
-
 #[derive(Clone)]
 pub struct Input {
     rec: Recorder,
@@ -540,14 +516,6 @@ impl Input {
             "`{name}` is not a state row the model declares",
         );
         self.rec.cache(name)
-    }
-
-    pub fn walk_layers<'a, T>(&'a self, ws: &'a [T]) -> Layers<'a, T> {
-        Layers {
-            rec: &self.rec,
-            ws: ws.iter(),
-            next: 0,
-        }
     }
 
     /// A page geometry the attention plans read: the All axis's, which

@@ -1,6 +1,6 @@
 //! What every backend reads of a trace before it plans: the request classes
 //! its guards cut it into, which values an expert region holds, where it
-//! states collectives, the row axes it states and each node's layer. Nothing
+//! states collectives and the row axes it states. Nothing
 //! here depends on how the device runs the trace; the temporal plan
 //! ([`crate::temporal`]) and the spatial plan (`spatial`) both start
 //! from it.
@@ -19,8 +19,6 @@ pub struct Analysis {
     pub collectives: Vec<u32>,
     /// The row axes the trace's values state.
     pub axes: Vec<RowAxis>,
-    /// Each node's decoder layer, where the model states one.
-    pub layers: Vec<Option<u32>>,
 }
 
 /// The analysis of `trace`, or why no backend can plan it: too many guard
@@ -48,7 +46,6 @@ pub fn analyze(trace: &Trace) -> Result<Analysis, Error> {
         expert: crate::expert::held(trace),
         collectives: crate::collectives(trace),
         axes: crate::unit::axes_stated(trace),
-        layers: trace.nodes.iter().map(|node| node.layer).collect(),
         classes,
     })
 }

@@ -1281,11 +1281,12 @@ def model(c, deploy):
                 has_norms = False,
             )
 
+        n_layers = deploy.layers or c.layers
         s = struct(
             embed = embed(c.vocab, c.hidden, w_dt),
             head = None,
             hc_head = None,
-            layers = [base_layer(l) for l in range(c.layers)],
+            layers = [base_layer(l) for l in range(n_layers)],
             replay = None,
             final_norm = rmsnorm(c.hidden, w_dt, eps = c.norm_eps),
             mtp = None,
@@ -1383,11 +1384,12 @@ def model(c, deploy):
                 norm_dt = dense,
             )
 
+        n_layers = deploy.layers or c.layers
         s = struct(
             embed = embed(c.vocab, c.hidden, w_dt),
             head = linear(c.hidden, c.vocab, w_dt),
             hc_head = hc_head(c),
-            layers = [flash_layer(l) for l in range(c.layers)],
+            layers = [flash_layer(l) for l in range(n_layers)],
             replay = None,
             final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
             mtp = mtp_head(c, kv_cfg.window) if deploy.drafter == "mtp" else None,
@@ -1409,10 +1411,11 @@ def model(c, deploy):
         dense = compute(w_dt)
         q_dt = quant if quant != None else w_dt
         has_dspark = deploy.drafter == "dspark"
+        n_layers = deploy.layers or c.layers
         # Each KV source's pool, an entry every `ratio` positions, and its index
         # keys: the layers after it up to the next source read them.
-        pools = {src_l: state([tokens // c.ratios[src_l], c.head_dim], kv_cfg.pool) for src_l in c.kv_sources}
-        index_keys = {src_l: state([tokens // c.ratios[src_l], c.index_head_dim], kv_cfg.keys) for src_l in c.kv_sources}
+        pools = {src_l: state([tokens // c.ratios[src_l], c.head_dim], kv_cfg.pool) for src_l in c.kv_sources if src_l < n_layers}
+        index_keys = {src_l: state([tokens // c.ratios[src_l], c.index_head_dim], kv_cfg.keys) for src_l in c.kv_sources if src_l < n_layers}
 
         def v41_layer(l):
             ratio = c.ratios[l]
@@ -1507,7 +1510,7 @@ def model(c, deploy):
             embed = embed(c.vocab, c.hidden),
             head = linear(c.hidden, c.vocab),
             hc_head = None,
-            layers = [v41_layer(l) for l in range(c.layers)],
+            layers = [v41_layer(l) for l in range(n_layers)],
             # The causal encoder-decoder's replay mark: where a lane's replay floor stands.
             replay = state([1], dtype.i32) if decoder != None else None,
             final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
@@ -1576,11 +1579,10 @@ def model(c, deploy):
             )
             return streams, trail, taps
 
-        streams, trail, taps = inputs.fold_layers(
-            s.layers,
-            (streams, struct(mix = None, selection = None), []),
-            block,
-        )
+        trail = struct(mix = None, selection = None)
+        taps = []
+        for l, layer in enumerate(s.layers):
+            streams, trail, taps = block(l, layer, (streams, trail, taps))
 
         if s.hc_head != None:
             y = s.hc_head(streams)

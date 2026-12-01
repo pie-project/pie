@@ -278,7 +278,6 @@ impl Pass {
 
         let first = *layer.nodes.first().expect("a layer holds a select");
         let guard = self.trace.nodes[first].guard.clone();
-        let at_layer = self.trace.nodes[first].layer;
         before.entry(first).or_default().push(Node {
             op: Operation::Collective(Collective::Dispatch {
                 x: layer.x,
@@ -296,7 +295,6 @@ impl Pass {
                 counts,
             }),
             guard,
-            layer: at_layer,
         });
 
         // Inside: the token rows are the received rows, the routes their
@@ -332,8 +330,7 @@ impl Pass {
             let mut whole = shape;
             whole[0] = Dim::TokensTimes(k);
             let routed = self.fresh(whole, dtype);
-            let node = &self.trace.nodes[maker as usize];
-            let (guard, at_layer) = (node.guard.clone(), node.layer);
+            let guard = self.trace.nodes[maker as usize].guard.clone();
             after.entry(maker as usize).or_default().push(Node {
                 op: Operation::Collective(Collective::Combine {
                     y: exit,
@@ -344,7 +341,6 @@ impl Pass {
                     routed,
                 }),
                 guard,
-                layer: at_layer,
             });
             back.insert(exit, routed);
         }

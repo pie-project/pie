@@ -57,6 +57,9 @@ pub trait DispatchProbe {
     fn enter(&mut self, _node: &Node) {}
 
     fn probe(&mut self, _node: &Node) {}
+
+    /// After a node or cover ending at exclusive node index `node_end` finishes.
+    fn reached(&mut self, _node_end: u32) {}
 }
 
 pub trait Dispatch:

@@ -402,7 +402,6 @@ mod tests {
                 y: ValueId(1),
             }),
             guard: Guard::Always,
-            layer: Some(0),
         }];
         if feed_embed {
             nodes.push(Node {
@@ -416,7 +415,6 @@ mod tests {
                     y: ValueId(3),
                 }),
                 guard: Guard::Always,
-                layer: Some(0),
             });
         } else {
             nodes.push(Node {
@@ -430,7 +428,6 @@ mod tests {
                     logits: false,
                 }),
                 guard: Guard::Always,
-                layer: Some(0),
             });
         }
 
@@ -559,13 +556,11 @@ mod tests {
                 y: ValueId(4),
             }),
             guard: Guard::Always,
-            layer: Some(0),
         });
         trace.outputs.push(poem_ir::Output {
             name: "dup".into(),
             value: ValueId(4),
             grid: None,
-            layer: None,
             planes: Vec::new(),
         });
         let removed = crate::cse::pure_cse(&mut trace);

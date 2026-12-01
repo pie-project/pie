@@ -313,16 +313,11 @@ def denoiser(c, banks):
         latents = img_in.input("latents", dtype.bf16, "voxel", vae_ch)
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
 
-        txt, img = arm.fold_layers(
-            s.double,
-            (txt, img),
-            lambda l, b, carried: b(carried, mod_txt, mod_img, lanes_txt, lanes_img, pos_txt, pos_img, text, attention),
-        )
-        x = arm.fold_layers(
-            s.single,
-            merge([txt, img]),
-            lambda l, b, x: b(x, mod_single, lanes, positions, attention),
-        )
+        for b in s.double:
+            txt, img = b((txt, img), mod_txt, mod_img, lanes_txt, lanes_img, pos_txt, pos_img, text, attention)
+        x = merge([txt, img])
+        for b in s.single:
+            x = b(x, mod_single, lanes, positions, attention)
 
         img_all = x.on(~text)
         target, _ = img_all.on(image), img_all.on(~image)
@@ -412,7 +407,9 @@ def text_encoder(c, banks, kv):
                         output("hidden", total[0])
             return y
 
-        return arm.fold_layers(s.layers, y, step)
+        for l, layer in enumerate(s.layers):
+            y = step(l, layer, y)
+        return y
 
     return module(s, forward)
 

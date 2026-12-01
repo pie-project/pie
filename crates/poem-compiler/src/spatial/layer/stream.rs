@@ -27,7 +27,7 @@ pub struct RowClass {
 pub enum Stage {
     /// The rows' ops before the first layer.
     Entry,
-    /// Layer `layer` of the `stack`-th run of layers (a poem's `fold_layers`, in order).
+    /// Block `layer` of the `stack`-th repeating stack discovered from dataflow.
     Layer { stack: u32, layer: u32 },
     /// The rows' ops between the `stack`-th run of layers and the next.
     Between { stack: u32 },
@@ -286,7 +286,7 @@ pub fn lower(
 /// [`lower`], each op the target `claims` given the phase its claim states.
 pub fn lower_with(
     trace: &Trace,
-    analysis: &Analysis,
+    _analysis: &Analysis,
     classes: &[RowClass],
     claims: Claims<'_>,
 ) -> Result<StreamProgram, String> {
@@ -301,18 +301,18 @@ pub fn lower_with(
         .collect();
     let any: Vec<bool> = (0..nodes).map(|at| per.iter().any(|r| r[at])).collect();
 
-    // each running node's stage: a layer number below the last starts the next stack
-    let mut stage_of: Vec<Option<Stage>> = vec![None; nodes];
-    let (mut stack, mut prev) = (0u32, None);
-    for at in (0..nodes).filter(|&at| any[at]) {
-        if let Some(l) = analysis.layers[at] {
-            if prev.is_some_and(|p| l < p) {
-                stack += 1;
-            }
-            prev = Some(l);
-            stage_of[at] = Some(Stage::Layer { stack, layer: l });
-        }
-    }
+    // Graph-based block & stack partition from dataflow mixers + skip adds.
+    let partitioned = super::super::partition::partition(trace, &any);
+    let block_indices: Vec<Option<u32>> = partitioned.iter().map(|b| b.map(|id| id.index)).collect();
+    let stage_of: Vec<Option<Stage>> = partitioned
+        .iter()
+        .map(|b| {
+            b.map(|id| Stage::Layer {
+                stack: id.stack,
+                layer: id.index,
+            })
+        })
+        .collect();
     let first = stage_of.iter().position(Option::is_some);
     let last = stage_of.iter().rposition(Option::is_some);
     let (Some(first), Some(last)) = (first, last) else {
@@ -356,7 +356,7 @@ pub fn lower_with(
             trace.nodes[at].op,
             Operation::Gather(Gather::Embed { weights: None, .. })
         );
-        if !any[at] || lane[at] || (analysis.layers[at].is_some() && !looked_up) {
+        if !any[at] || lane[at] || (block_indices[at].is_some() && !looked_up) {
             continue;
         }
         let node = &trace.nodes[at];
@@ -414,7 +414,7 @@ pub fn lower_with(
         runs,
         hidden,
         owner: std::collections::HashMap::new(),
-        layers: &analysis.layers,
+        layers: &block_indices,
         host: host.clone(),
         stream: true,
         claims: Some(claims),

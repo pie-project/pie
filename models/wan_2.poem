@@ -249,7 +249,8 @@ def denoiser(c, banks):
         latents = vid_arm.input("latents", dtype.bf16, "voxel", c.channels)
         x = s.patch_embed(ops.conv.patchify(latents, grid, patch_dims, tgrid))
 
-        x = arm.fold_layers(s.blocks, x, lambda l, b, x: b(x, ctx, proj, vg, cg))
+        for b in s.blocks:
+            x = b(x, ctx, proj, vg, cg)
         h = modulate(layernorm_no_scale(x, eps), head_mod, vg.lanes, "scale_shift")
         velocity = ops.conv.unpatchify(s.proj_out(h), tgrid, patch_dims, grid)
         output("velocity", velocity)
@@ -315,7 +316,8 @@ def text_encoder(banks):
     def forward(s, arm):
         rows = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
         y = s.embed(arm.tokens())
-        y = arm.fold_layers(s.layers, y, lambda l, layer, y: layer(y, arm, rows))
+        for layer in s.layers:
+            y = layer(y, arm, rows)
         out = s.final_norm(y)
         output("hidden", out)
         return out

@@ -28,7 +28,7 @@ pub(crate) const MODULES: &[&str] = &[
 ];
 
 #[cfg(test)]
-pub(crate) const NOT_GENERATED: &[&str] = &["recorder", "on", "partition", "walk_layers"];
+pub(crate) const NOT_GENERATED: &[&str] = &["recorder", "on", "partition"];
 
 pub(crate) static OPS: &[Op] = &[
     Op {

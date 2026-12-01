@@ -679,7 +679,6 @@ mod tests {
                 }
                 .into(),
                 guard,
-                layer: None,
             });
             y
         }
@@ -698,7 +697,6 @@ mod tests {
                 }
                 .into(),
                 guard,
-                layer: None,
             });
             self.trace.nodes.len() - 1
         }
@@ -711,7 +709,6 @@ mod tests {
             self.trace.outputs.push(crate::Output {
                 name: "logits".to_string(),
                 value: v,
-                layer: None,
                 grid: None,
                 planes: Vec::new(),
             });

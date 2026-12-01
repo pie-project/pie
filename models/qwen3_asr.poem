@@ -203,7 +203,8 @@ def thinker(c, banks):
         audio = switch_is("stream", "audio")
         y = s.embed(arm.tokens())
         y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out), y.on(~audio)])
-        y = arm.fold_layers(s.layers, y, lambda l, layer, y: layer(y, arm, positions))
+        for layer in s.layers:
+            y = layer(y, arm, positions)
         x = s.norm(y)
         x = ops.gather.gather_rows(x, arm.readout_rows())
         logits = ops.linear.lm_head(x, s.head)

@@ -104,7 +104,6 @@ mod tests {
                 logits: false,
             }),
             guard: Guard::Always,
-            layer: Some(0),
         });
         b.out(y);
         b.trace

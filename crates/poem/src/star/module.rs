@@ -978,7 +978,8 @@ def model(c, deploy):
     def forward(s, inputs):
         pos = inputs.positions()
         y = s.embed(inputs.tokens())
-        y = inputs.fold_layers(s.layers, y, lambda l, layer, y: layer(y, inputs, pos))
+        for layer in s.layers:
+            y = layer(y, inputs, pos)
         x = ops.gather.gather_rows(s.norm(y), inputs.readout_rows())
         output("logits", s.head(x))
     return module(s, forward)

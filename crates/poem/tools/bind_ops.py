@@ -98,8 +98,8 @@ BY_HAND = {
 }
 
 # The `Input` methods this does not bind: `on` and `partition` are bound by
-# hand in `src/star/forward.rs`, `recorder` and `walk_layers` not at all.
-NOT_GENERATED = ["recorder", "on", "partition", "walk_layers"]
+# hand in `src/star/forward.rs`, `recorder` not at all.
+NOT_GENERATED = ["recorder", "on", "partition"]
 
 
 def split(params):

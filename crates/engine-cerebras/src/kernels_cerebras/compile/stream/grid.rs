@@ -416,18 +416,13 @@ pub fn is_grid(trace: &Trace, reading: &str) -> bool {
     let word = trace
         .facts
         .word(&poem_ir::Request::new(0, false).switched("reading", reading));
-    let runs = |n: &poem_ir::Node| n.guard.holds(word);
-    let Ok(a) = poem_compiler::analysis::analyze(trace) else {
-        return false;
-    };
-    let any_layer = trace
-        .nodes
+    let active: Vec<bool> = trace.nodes.iter().map(|n| n.guard.holds(word)).collect();
+    let any_layer = poem_compiler::spatial::partition::partition(trace, &active)
         .iter()
-        .enumerate()
-        .any(|(at, n)| runs(n) && a.layers[at].is_some());
+        .any(Option::is_some);
     !any_layer
-        && trace.nodes.iter().any(|n| {
-            runs(n)
+        && trace.nodes.iter().enumerate().any(|(at, n)| {
+            active[at]
                 && matches!(
                     n.op,
                     Operation::Conv(Conv::Conv3d { .. } | Conv::GroupNorm { .. })

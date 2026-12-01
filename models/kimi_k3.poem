@@ -530,11 +530,9 @@ def model(c, deploy):
         y = s.embed(inputs.tokens())
         routes = inputs.adapter_routes()
 
-        y, blocks = inputs.fold_layers(
-            s.layers,
-            (y, []),
-            lambda l, layer, carried: layer(carried, inputs, routes),
-        )
+        blocks = []
+        for layer in s.layers:
+            y, blocks = layer((y, blocks), inputs, routes)
         if s.output_res != None and blocks:
             y = s.output_res(y, blocks)
         x = s.final_norm(y)

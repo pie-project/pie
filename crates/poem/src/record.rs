@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ops::Mul;
 use std::rc::Rc;
 
@@ -48,8 +48,6 @@ type Held = (ValueId, Option<Guard>, Ty);
 pub struct Recorder {
     inner: Rc<RefCell<Trace>>,
 
-    at: Rc<Cell<Option<u32>>>,
-
     /// The values recorded once a trace, by what they are: the host plans
     /// every layer's attention reads, the turned input sibling products
     /// share. Held as their parts, so no value outlives the trace through
@@ -80,7 +78,6 @@ impl Recorder {
                 banks: Vec::new(),
                 ragged_axes: Vec::new(),
             })),
-            at: Rc::new(Cell::new(None)),
             once: Rc::default(),
             pattern: false,
         }
@@ -97,16 +94,10 @@ impl Recorder {
         self.pattern
     }
 
-    /// The value `make` records, recorded the first time `key` is asked for
-    /// and outside any layer: a host plan, built once and read by every
-    /// layer that asks for the same one.
+    /// The value `make` records, recorded the first time `key` is asked for:
+    /// a host plan, built once and read by every caller asking for the same one.
     pub(crate) fn once(&self, key: String, make: impl FnOnce() -> Value) -> Value {
-        self.shared(key, || {
-            let at = self.at.replace(None);
-            let made = make();
-            self.at.set(at);
-            made
-        })
+        self.shared(key, make)
     }
 
     /// The value `make` records, recorded the first time `key` is asked for,
@@ -223,11 +214,7 @@ impl Recorder {
                 decl.def = Def::Op(index);
             }
         }
-        p.nodes.push(Node {
-            op,
-            guard: cond,
-            layer: self.at.get(),
-        });
+        p.nodes.push(Node { op, guard: cond });
     }
 
     /// The plane `suffix` of `w` (its `.input_scales`, say) as a weight
@@ -423,7 +410,6 @@ impl Recorder {
         self.inner.borrow_mut().outputs.push(Output {
             name: name.to_string(),
             value: value.id,
-            layer: self.at.get(),
             grid: grid.map(|grid| grid.id),
             planes: planes.to_vec(),
         });
@@ -451,14 +437,6 @@ impl Recorder {
     #[must_use]
     pub fn guard_of(&self, predicate: &Predicate) -> Guard {
         predicate.guard(&mut self.inner.borrow_mut().facts)
-    }
-
-    pub fn enter(&self, layer: u32) {
-        self.at.set(Some(layer));
-    }
-
-    pub fn leave(&self) {
-        self.at.set(None);
     }
 
     pub fn finish(self) -> Trace {

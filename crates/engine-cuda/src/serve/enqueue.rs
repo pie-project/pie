@@ -126,7 +126,7 @@ impl Shell {
             }
             groups.push(crate::tap::Group {
                 index: u32::try_from(index).unwrap_or(u32::MAX),
-                layer: group.layer,
+                last_node: group.last_node,
                 copies,
                 lands,
             });

@@ -438,7 +438,8 @@ def model(c, deploy):
     def forward(s, inputs):
         y = s.embed(inputs.tokens())
         routes = inputs.adapter_routes()
-        y = inputs.fold_layers(s.layers, y, lambda l, layer, y: layer(y, inputs, routes))
+        for layer in s.layers:
+            y = layer(y, inputs, routes)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         head = s.embed if s.head == None else s.head
         logits = ops.linear.lm_head(x, head)

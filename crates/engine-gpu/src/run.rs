@@ -245,10 +245,9 @@ pub struct FireBindings {
 /// unsubmitted, the step it is (for the per-layer line), and when the last
 /// layer's submission returned.
 struct Split {
-    layer: Option<u32>,
     step: Option<engine::StepDone>,
     since: crate::Instant,
-    /// The layers a submission takes, and the layers begun since the last.
+    /// Compute slices a submission takes, and slices finished since the last.
     each: u32,
     begun: u32,
 }
@@ -384,11 +383,10 @@ impl<'c, B: Backend> Run<'c, B> {
         self.dense
     }
 
-    /// Submits the frame each time a node of a new layer has run past
-    /// every `each` layers (`crate::submit::pack_layers`).
+    /// Submits the frame after every `each` compute slice anchors
+    /// (`crate::submit::pack_layers`).
     pub fn flush_between_layers(&mut self, step: Option<engine::StepDone>, each: u32) {
         self.split = Some(Split {
-            layer: None,
             step,
             since: crate::Instant::now(),
             each: each.max(1),
@@ -396,52 +394,44 @@ impl<'c, B: Backend> Run<'c, B> {
         });
     }
 
-    /// After `node` runs: submits what the frame holds once a new layer
-    /// starts. A failed submit faults the frame, which its commit reports.
+    /// After `node` runs: submits what the frame holds once `each` compute
+    /// slice anchors have run. A failed submit faults the frame, which its
+    /// commit reports.
     pub fn split_at(&mut self, node: &Node) {
         let Some(split) = self.split.as_mut() else {
             return;
         };
-        let Some(layer) = node.layer else {
-            if matches!(
-                node.op,
-                poem_ir::Operation::Conv(poem_ir::Conv::Conv3d { .. })
-            ) && let Err(fault) = B::flush_recording()
-            {
+        if matches!(
+            node.op,
+            poem_ir::Operation::Conv(poem_ir::Conv::Conv3d { .. })
+        ) {
+            if let Err(fault) = B::flush_recording() {
                 tracing::warn!(%fault, "submitting a convolution of a split step");
             }
             return;
-        };
-        if let Some(held) = split.layer.filter(|&held| held != layer)
-            && {
-                split.begun += 1;
-                split.begun % split.each == 0
-            }
-        {
+        }
+        if !crate::submit::is_slice_anchor(&node.op) {
+            return;
+        }
+        split.begun += 1;
+        if split.begun % split.each == 0 {
             let at = crate::Instant::now();
             let flushed = B::submit_recording();
             let done = crate::Instant::now();
-            // Each layer's submission said where the platform's bound is
-            // held (`crate::submit`): the wall from the last submission's
-            // return to this one's (the host's encoding of the layer, or
-            // the queue's backpressure), and the submit alone. A layer's
-            // submission is queued unawaited: the bound wants each short,
-            // not waited on.
             tracing::debug!(
                 target: "engine_gpu::api",
                 frame = split.step.map(|s| s.frame.0),
                 step = split.step.map(|s| s.step),
-                layer = held,
+                slice = split.begun,
                 wall_ms = done.duration_since(split.since).as_secs_f64() * 1e3,
                 submit_ms = done.duration_since(at).as_secs_f64() * 1e3,
-                "submit bound: a layer's submission landed"
+                "submit bound: a slice's submission landed"
             );
             split.since = done;
             if let Err(fault) = flushed {
-                tracing::warn!(%fault, "submitting a layer of a split step");
+                tracing::warn!(%fault, "submitting a slice of a split step");
             }
         }
-        split.layer = Some(layer);
     }
 
     pub fn window(&self) -> &'c Window {
