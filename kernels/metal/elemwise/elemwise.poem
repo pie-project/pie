@@ -84,11 +84,12 @@ def _metal_residual_add_bf16(call, dev):
                 1 if has_lanes else 0,
             ],
         )
+    # A thread an element over every row, unbounded: exactly `rows * w` lanes.
     return launch(
         source = "pointwise.metal",
         entry = "residual_add_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(w), 1, 1],
+        grid = [call.bucket_rows * (w // _div_tg(w)), 1, 1],
+        block = [_div_tg(w), 1, 1],
         args = [IN("x"), IN("y"), OUT("y_out")],
     )
 
@@ -294,18 +295,20 @@ def _metal_gate_sigmoid_mul_bf16(call, dev):
     if call.attr("heads", False):
         if w % gw != 0:
             return None
+        # A thread a column (bounded by the shader), a row of them a row.
         return launch(
             source = "gate.metal",
             entry = "gate_sigmoid_mul_heads_bfloat16",
-            grid = [call.bucket_rows, 1, 1],
+            grid = [(w + _tg(w) - 1) // _tg(w), call.bucket_rows, 1],
             block = [_tg(w), 1, 1],
             args = [OUT("y"), IN("gate"), gw, w // gw, call.attr("scale", 1.0)],
         )
+    # A thread an element, unbounded: exactly `w` lanes a row.
     return launch(
         source = "gate.metal",
         entry = "gate_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(w), 1, 1],
+        grid = [w // _div_tg(w), call.bucket_rows, 1],
+        block = [_div_tg(w), 1, 1],
         args = [OUT("y"), IN("gate"), w],
     )
 

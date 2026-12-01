@@ -407,7 +407,7 @@ fn build_call_snapshot_from_run(
     let mut snap = CallSnapshot {
         symbol: call.symbol.clone(),
         bucket_rows: bucket_rows.max(1),
-        fan: 1,
+        fan: call_fan(run, call),
         ..Default::default()
     };
     for (idx, opt_vid) in call.ins.iter().enumerate() {
@@ -453,11 +453,27 @@ fn build_call_snapshot_from_run(
 /// each operand's id, width (or rows, for a column), and dtype, and every
 /// attribute. Every input of [`build_call_snapshot_from_run`] is in it, so a
 /// cached plan is the plan this call would configure.
+/// How many rows of the call's first output one token takes: a value laid
+/// `k` rows a token (an expert select's routes) fans `k` (`call.fan`).
+fn call_fan(run: &Run<'_>, call: &BoundCall) -> u32 {
+    let Some(out) = call.outs.iter().flatten().next() else {
+        return 1;
+    };
+    match run.values().get(out.0 as usize).map(|decl| &decl.ty) {
+        Some(poem_ir::Ty::Tensor { shape, .. }) => match shape.first() {
+            Some(poem_ir::Dim::TokensTimes(k)) => (*k).max(1),
+            _ => 1,
+        },
+        _ => 1,
+    }
+}
+
 fn plan_key(run: &Run<'_>, call: &BoundCall, spec_idx: usize, bucket_rows: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     spec_idx.hash(&mut h);
     bucket_rows.hash(&mut h);
+    call_fan(run, call).hash(&mut h);
     call.symbol.hash(&mut h);
     for vid in call.ins.iter().chain(call.outs.iter()) {
         vid.hash(&mut h);
