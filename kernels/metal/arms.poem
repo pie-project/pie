@@ -1,0 +1,37 @@
+# Rust-arm declarations, not Tier-1 kernels (a stopgap).
+#
+# Each symbol below is a cover engine-metal fires from its own Rust arm
+# (`crates/engine-metal/src/dispatch/custom.rs`). It is declared here only so
+# the catalog forms the cover; its configure launches nothing, so the
+# dispatch falls through to the arm, which fires the fused kernel or declines
+# the form (the cover then runs its unfused nodes). This restores the covers
+# d5a42358d formed without a `KernelImpl::Builtin` spec.
+#
+# Each entry is to be replaced by a real manifest (a `configure` that
+# launches the kernel) and removed from this list; the list is pinned by
+# `plugins::tests::the_rust_arm_declarations_are_the_pinned_list`, so it only
+# shrinks deliberately.
+
+def _metal_arm(call, dev):
+    return None
+
+for sym in [
+    "fused.matmul_swiglu_matmul",
+    "fused.hadamard",
+    "fused.hc_collapse",
+    "fused.hc_fold",
+    "fused.hc_gates",
+    "fused.index_layernorm_rope",
+    "fused.index_rope",
+    "fused.mla_latents_rope",
+    "fused.moe_bias_sum",
+    "fused.moe_sigmoid_gate_add",
+    "fused.norm_gate",
+    "fused.res_blend",
+]:
+    kernel(
+        sym,
+        target = "metal",
+        stage = "pre",
+        variants = [variant(configure = _metal_arm)],
+    )

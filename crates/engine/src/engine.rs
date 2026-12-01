@@ -28,10 +28,19 @@ pub struct StepDone {
     pub step: u32,
 }
 
+impl StepDone {
+    /// No step: told the sink, the lane only publishes what landed
+    /// ([`Completion::publish_landed`]).
+    pub const WAKE: StepDone = StepDone {
+        frame: FrameId(u64::MAX),
+        step: u32::MAX,
+    };
+}
+
 /// How a step landed: what its lanes wrote, and the lanes that faulted.
 /// Every lane not in `faulted` committed, its outputs and its `wrote`
 /// standing as on a step with no fault at all.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepOutcome {
     /// What the step's lanes wrote to the KV cache, where they report it.
     pub wrote: Vec<KvWrites>,
@@ -118,7 +127,7 @@ fn every_lane(lanes: u32, reason: String) -> Vec<LaneFault> {
 /// What one lane wrote to the KV cache in a step, row by row: the token it
 /// embedded at its position, into the slot at `offsets[i]` of pool page
 /// `pages[i]`. Rows are empty where the engine cannot place them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvWrites {
     pub tag: u64,
     pub tokens: Vec<u32>,
@@ -150,7 +159,7 @@ pub type CompletionSink = std::sync::Arc<dyn Fn(StepDone, StepOutcome) + Send + 
 
 /// How a copy the engine answered as still landing
 /// ([`Tiers::copy_landing`]) ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Landing {
     /// The copy read every source slot and wrote every destination.
     Landed,
@@ -169,7 +178,7 @@ pub type LandingSink = std::sync::Arc<dyn Fn(u64, Landing) + Send + Sync>;
 /// A group of a tapped lane's pages, read out: each page's spans of group
 /// `group` (of [`Taps::groups`]), page after page; or why not. A tap
 /// that fails says so once, for its first group not told.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tapped {
     pub tag: u64,
     pub group: u32,
@@ -268,6 +277,15 @@ pub trait Engine: Send {
         None
     }
 
+    /// Deterministic 32-byte BLAKE3 kernel catalog consensus digest once
+    /// loaded (`poem_compiler::kernels::catalog_consensus_digest`). Multi-rank
+    /// groups compare this across ranks in `ShardGroup::open` to catch
+    /// mismatched `$PIE_HOME/kernels/` overlays or mutated kernel assets
+    /// before launching collectives.
+    fn kernel_consensus_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+
     /// The host covers committed for this engine's device
     /// (`<device>.covers.json` beside its committed measured profile,
     /// written by `pie tune export`): each file's text, a JSON list of the
@@ -304,8 +322,38 @@ pub trait Engine: Send {
         crate::live::Live::armed()
     }
 
+    /// Pipeline-parallel stage count (`P >= 1`; `1` for non-pipelined replicas).
+    /// Tells the runtime scheduler how many `W = pp_stages` wait-all cohorts
+    /// and `WaveSlot`s to schedule concurrently.
+    fn pp_stages(&self) -> u32 {
+        1
+    }
+
     fn bind_thread(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    /// Configures the shard's mesh coordinate and host-bridged `comm` channels
+    /// prior to [`Engine::load`] (invoked by [`shard::EngineBackendAdapter::open`]).
+    fn configure_shard(
+        &mut self,
+        coord: crate::wire::ShardCoord,
+        comm: &comm::CommConfig,
+        auth_token: Option<&str>,
+    ) -> Result<()> {
+        let _ = (coord, comm, auth_token);
+        Ok(())
+    }
+
+    /// Resolves dynamic Eta prologue/envelope control inputs (such as sampled
+    /// next tokens) into `control` before a multi-shard wave fires.
+    fn resolve_step_control(
+        &mut self,
+        step: &Step,
+        control: crate::wire::StepControl,
+    ) -> Result<crate::wire::StepControl> {
+        let _ = step;
+        Ok(control)
     }
 
     fn load(&mut self, request: LoadRequest) -> Result<Loaded>;
@@ -342,6 +390,12 @@ pub trait Engine: Send {
     /// [`FrameTicket::refused`]. The runtime fails those lanes' fires alone
     /// and submits what is left again.
     fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket>;
+
+    /// Submits a frame stamped with its scheduled pipeline `wave_slot` (`0` for `P = 1`).
+    fn submit_wave(&mut self, wave_slot: u32, frame: &FrameSubmission) -> Result<FrameTicket> {
+        let _ = wave_slot;
+        self.submit(frame)
+    }
 
     fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()>;
 
@@ -419,6 +473,22 @@ pub trait Engine: Send {
         None
     }
 }
+
+/// Capacity & active-pin debt telemetry emitted by a VM-managed shard.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CapacityUpdate {
+    pub target_capacity_pages: u32,
+    pub pinned_pages: u32,
+    pub max_fire_tokens: u32,
+    pub pressure: f32,
+    pub host_room: Option<i64>,
+}
+
+/// Callback invoked when a VM-managed shard autonomously evicts `Droppable` pages.
+pub type EvictionSink = std::sync::Arc<dyn Fn(crate::wire::PageKind, Vec<u32>) + Send + Sync>;
+
+/// Callback invoked when a VM-managed shard updates its capacity / active-pin debt.
+pub type CapacitySink = std::sync::Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
 
 pub trait Completion: Engine {
     /// Where a step's outcome goes. An engine that settles asynchronously
@@ -834,6 +904,45 @@ pub trait Peers: Engine {
     /// Writes `bytes`, laid out as [`Peers::read`] returns them, into
     /// host kv slots `slots`.
     fn write(&mut self, slots: &[u32], bytes: &[u8]) -> Result<()>;
+
+    /// Reads resident device KV pages `pages` directly into canonical `ShardLayout`
+    /// byte order for shard-side data-plane export (called inside the Shard process/actor).
+    fn read_device_kv_bytes(&mut self, pages: &[u32]) -> Result<Vec<u8>> {
+        let _ = pages;
+        Err(Error::unsupported(self.kind(), "read_device_kv_bytes"))
+    }
+
+    /// Writes canonical `ShardLayout` bytes directly into resident device KV pages
+    /// `pages` for shard-side data-plane import (called inside the Shard process/actor).
+    fn write_device_kv_bytes(&mut self, pages: &[u32], bytes: &[u8]) -> Result<()> {
+        let _ = (pages, bytes);
+        Err(Error::unsupported(self.kind(), "write_device_kv_bytes"))
+    }
+
+    /// Exports local KV (+ hybrid) pages directly from shard(s) to a TCP `pie pool`
+    /// without routing raw KV bytes through the Runtime process.
+    fn export_kv_to_pool(
+        &mut self,
+        pool_addr: &str,
+        logical_keys: &[[u8; 32]],
+        pages: &[u32],
+    ) -> Result<(u64, Vec<state::ShardLayout>)> {
+        let _ = (pool_addr, logical_keys, pages);
+        Err(Error::unsupported(self.kind(), "export_kv_to_pool"))
+    }
+
+    /// Imports and reshards KV (+ hybrid) pages directly from a TCP `pie pool` into
+    /// shard(s) without routing raw KV bytes through the Runtime process.
+    fn import_kv_from_pool(
+        &mut self,
+        pool_addr: &str,
+        src_layouts: &[state::ShardLayout],
+        logical_keys: &[[u8; 32]],
+        local_pages: &[u32],
+    ) -> Result<u64> {
+        let _ = (pool_addr, src_layouts, logical_keys, local_pages);
+        Err(Error::unsupported(self.kind(), "import_kv_from_pool"))
+    }
 }
 
 pub trait Taps: Engine {

@@ -3,7 +3,9 @@ use dtype::Dtype;
 
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::attn::mla;
-use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
+};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 #[cfg(feature = "cuda")]
 use logits::{TC5_FROM, ranked_tc5};
@@ -540,8 +542,11 @@ fn ranked(
         }
         #[cfg(feature = "cuda")]
         if ctx.tuning().index_fp4_tc5() && heads <= 64 {
-            let compact =
-                crate::kernels_cuda::attn::compressed::pool::compact(keys, ratio.max(1), i64::from(FP4_ROW));
+            let compact = crate::kernels_cuda::attn::compressed::pool::compact(
+                keys,
+                ratio.max(1),
+                i64::from(FP4_ROW),
+            );
             let s = scored(
                 ctx, q, weights, keys, heads, head_dim, top_k, ratio, selection,
             )?;
@@ -584,7 +589,11 @@ fn ranked(
         }
         q
     } else {
-        if !crate::kernels_cuda::attn::compressed::pool::compact(keys, ratio.max(1), i64::from(head_dim)) {
+        if !crate::kernels_cuda::attn::compressed::pool::compact(
+            keys,
+            ratio.max(1),
+            i64::from(head_dim),
+        ) {
             pool_pitch(OP, keys, head_dim)?;
         }
         q

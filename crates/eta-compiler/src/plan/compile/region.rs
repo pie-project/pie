@@ -18,28 +18,7 @@ eta_ir::declare_tagged_enum! {
     }
 }
 
-eta_ir::declare_tagged_enum! {
-    #[derive(serde::Serialize, serde::Deserialize)]
-    pub enum LibraryOp {
-        NucleusSample = 0, "nucleus_sample";
-        TopK = 1, "top_k";
-        Sort = 2, "sort";
-        Scan = 3, "scan";
-        MatMul = 4, "matmul";
-        SecondParty = 5, "second_party";
-        RankSample = 6, "rank_sample";
-        LaneCut = 7, "lane_cut";
-    }
-}
-
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum RegionKind {
-    #[default]
-    Generated,
-    Library(LibraryOp),
-}
+pub use eta_ir::artifact::{LibraryOp, RegionKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelSink {

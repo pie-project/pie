@@ -150,7 +150,7 @@ fn held(device: i32) -> std::result::Result<u64, Unread> {
         // SAFETY: the name is NUL-terminated; the library stays loaded for
         // the process's life (the driver puts it in System32).
         let library = unsafe { LoadLibraryA(c"nvml.dll".as_ptr().cast()) };
-        (!library.is_null()).then(|| {
+        (!library.is_null()).then_some({
             move |name: &core::ffi::CStr| {
                 // SAFETY: a live module and a NUL-terminated name.
                 unsafe { GetProcAddress(library, name.as_ptr().cast()) }.map(|at| at as *mut c_void)

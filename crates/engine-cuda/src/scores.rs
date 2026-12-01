@@ -11,7 +11,8 @@
 //! own rows.
 
 use crate::kernels_cuda::attn::score::CaptureRows;
-use poem_ir::ClassSet;
+use poem_compiler::CompiledModel;
+use poem_ir::{Attn, ClassSet, Collective, Dim, Operation, Trace, Ty, ValueId};
 
 use crate::device::Buffer;
 use crate::error::{Fault, Result};
@@ -28,6 +29,13 @@ pub fn captured(name: &str) -> bool {
     name == SCORES || name == SCORE_PAGES
 }
 
+fn is_capturing_value(trace: &Trace, id: ValueId) -> bool {
+    matches!(
+        &trace.values[id.0 as usize].ty,
+        Ty::Tensor { shape, .. } if shape.first() == Some(&Dim::Capturing)
+    )
+}
+
 /// The load's capture rows: their widths, the classes that compute them
 /// (a lane of one captures), and the fire's two row tables.
 #[derive(Debug)]
@@ -42,17 +50,27 @@ pub struct CaptureLayout {
     /// Whether the tables name a row: a fire with none stages them only to
     /// clear what an earlier one named.
     named: bool,
+    /// True on non-Eta PP stages (`s < P-1`) that accumulate partial attention
+    /// scores into `staged` and forward them to Stage `s+1` without a local
+    /// guest reader attached.
+    intermediate: bool,
+    /// Contiguous `[lanes, context]` `f32` device buffer allocated ONLY when
+    /// the trace sends or receives `Dim::Capturing` score rows across PP stages.
+    /// `None` on `P=1` loads so single-stage activation/device memory is untouched.
+    staged: Option<Buffer>,
 }
 
 impl CaptureLayout {
-    /// The capture rows of a load whose trace reads scores out, tables of
-    /// `lanes` lanes; `None` where it reads none.
+    /// The capture rows of a load whose trace captures or forwards attention
+    /// scores, tables of `lanes` lanes; `None` where it captures none.
     pub(crate) fn of(
         exports: &Exports,
+        trace: &Trace,
+        compiled: &CompiledModel,
         context: u32,
         page_size: u32,
         lanes: u32,
-    ) -> Option<CaptureLayout> {
+    ) -> Result<Option<CaptureLayout>> {
         let mut classes = ClassSet::default();
         for out in exports
             .outputs
@@ -63,14 +81,75 @@ impl CaptureLayout {
                 classes.insert(class);
             }
         }
-        (!classes.is_empty()).then(|| CaptureLayout {
+        let needs_staging = trace.nodes.iter().any(|n| match &n.op {
+            Operation::Collective(Collective::Send { x, .. }) => is_capturing_value(trace, *x),
+            Operation::Collective(Collective::Recv { y, .. }) => is_capturing_value(trace, *y),
+            Operation::Collective(Collective::AllReduce { buf, .. }) => {
+                is_capturing_value(trace, *buf)
+            }
+            _ => false,
+        });
+        let intermediate = classes.is_empty();
+        if intermediate {
+            let pp_classes = poem_exec::feeds::classes_running(trace, compiled, |op| match op {
+                Operation::Attn(Attn::ScoreCapture { .. }) => true,
+                Operation::Collective(Collective::Send { x, .. }) => is_capturing_value(trace, *x),
+                Operation::Collective(Collective::Recv { y, .. }) => is_capturing_value(trace, *y),
+                Operation::Collective(Collective::AllReduce { buf, .. }) => {
+                    is_capturing_value(trace, *buf)
+                }
+                _ => false,
+            });
+            for class in pp_classes.iter() {
+                classes.insert(class);
+            }
+        }
+        if classes.is_empty() {
+            return Ok(None);
+        }
+        let staged = if needs_staging {
+            let bytes = (lanes as usize)
+                .saturating_mul(context as usize)
+                .saturating_mul(size_of::<f32>());
+            Some(Buffer::zeroed(bytes.max(4))?)
+        } else {
+            None
+        };
+        Ok(Some(CaptureLayout {
             context,
             page_size: page_size.max(1),
             classes,
             tables: Buffer::lent(2 * lanes as usize * size_of::<u64>()),
             lanes,
             named: false,
-        })
+            intermediate,
+            staged,
+        }))
+    }
+
+    /// True when this stage is a non-Eta PP stage accumulating partial scores
+    /// into its staging buffer rather than a local guest reader's rows.
+    #[must_use]
+    pub fn is_intermediate(&self) -> bool {
+        self.intermediate
+    }
+
+    /// Device pointer to the contiguous `[lanes, context]` `f32` cross-PP
+    /// score staging buffer, or `0` on `P=1` loads.
+    #[must_use]
+    pub fn staged_ptr(&self) -> u64 {
+        self.staged.as_ref().map_or(0, Buffer::ptr)
+    }
+
+    /// Device pointer for fire lane `lane`'s key row in the cross-PP staging buffer.
+    #[must_use]
+    pub fn stage_lane_ptr(&self, lane: usize) -> u64 {
+        let base = self.staged_ptr();
+        if base == 0 {
+            0
+        } else {
+            base + (lane as u64) * self.key_bytes()
+        }
     }
 
     /// A capturing lane's rows, its key row and its page row together
@@ -119,6 +198,12 @@ impl CaptureLayout {
             context: self.context,
             page_size: self.page_size,
         }
+    }
+
+    /// True when the current fire staged at least one capturing lane's score row.
+    #[must_use]
+    pub fn has_capturing_lanes(&self) -> bool {
+        self.named
     }
 
     /// Stages the fire's tables on `stream`: `keys_at[lane]`, the key row of

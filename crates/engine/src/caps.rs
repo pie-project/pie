@@ -22,7 +22,7 @@ pub struct DeviceFacts {
     pub library_forms: LibraryForms,
 }
 
-pub use eta_compiler::plan::LibraryForms;
+pub use eta_ir::artifact::LibraryForms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FireLimits {
@@ -108,6 +108,21 @@ pub struct Capabilities {
 
     #[serde(default)]
     pub has_attn_page_mask: bool,
+
+    /// A page two lanes hold takes the engine's room once a lane: each
+    /// lane's rows live in room of its own on the device (a ring's seat
+    /// windows), however the runtime's pages share them. The runtime then
+    /// maps no cached page into a set: its rows are computed again into
+    /// pages of its own, so the pages it counts are the room it takes.
+    #[serde(default)]
+    pub pages_per_lane: bool,
+
+    /// A frame runs long and a lane that misses it waits it out (a ring's
+    /// launch): with the device idle, the runtime holds a frame briefly for
+    /// processes just admitted that have not fired yet, so lanes arriving
+    /// together start in one frame.
+    #[serde(default)]
+    pub hold_for_arrivals: bool,
 
     #[serde(default)]
     pub draft_block: u32,
@@ -199,7 +214,7 @@ impl HostOps {
     /// `Port::Parents` read from a channel) reads its chosen beam's page
     /// list at its finish.
     #[must_use]
-    pub fn needed_by(package: &eta_compiler::codegen::launch::LaunchPackage) -> Vec<HostOp> {
+    pub fn needed_by(package: &eta_ir::artifact::LaunchPackage) -> Vec<HostOp> {
         let beam = package
             .ports
             .iter()

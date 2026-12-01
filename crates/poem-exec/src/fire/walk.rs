@@ -559,7 +559,9 @@ mod tests {
     /// - Both declined -> all 3 primitive ops `[0, 1, 2]`.
     #[test]
     fn laminar_cover_tree_accepts_descends_and_falls_through_to_primitives() {
-        use poem_ir::{Binding, BindingId, Cover, CoverId, ExecCapability, Realization, RealizeGuard};
+        use poem_ir::{
+            Binding, BindingId, Cover, CoverId, ExecCapability, Realization, RealizeGuard,
+        };
 
         let mut b = Build::new();
         let x = b.input(4);
@@ -694,6 +696,9 @@ mod tests {
             assert!(d.nodes().is_empty());
         }
         let elapsed = t0.elapsed();
-        assert!(elapsed.as_secs() < 5, "walk_many_covers took too long: {elapsed:?}");
+        assert!(
+            elapsed.as_secs() < 5,
+            "walk_many_covers took too long: {elapsed:?}"
+        );
     }
 }

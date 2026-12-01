@@ -79,7 +79,8 @@ pub fn time(p: &GemmProgram) -> GemmCost {
         let (what, cy) = match op {
             GOp::In { v, lane, .. } => {
                 let rows = if *lane { 1 } else { tb };
-                let w = crate::kernels_cerebras::compile::stream::gemm::local_width(&p.l.vals[v], c, 0);
+                let w =
+                    crate::kernels_cerebras::compile::stream::gemm::local_width(&p.l.vals[v], c, 0);
                 ("in", f64::from(rows * w) + tuning::get().gemm_call)
             }
             GOp::Out { width, .. } => (
@@ -87,10 +88,12 @@ pub fn time(p: &GemmProgram) -> GemmCost {
                 f64::from(tb * width / c) + tuning::get().gemm_call * f64::from(tb),
             ),
             // a kernel's op: its price its module's ([`crate::kernels_cerebras::kernel::GemmForm`])
-            GOp::Gemm { .. } | GOp::Attend { .. } => match crate::kernels_cerebras::kernel::gemm_form(op) {
-                Some(f) => (f.what_price, (f.price)(p, i, &mut terms)),
-                None => ("unpriced", 0.0),
-            },
+            GOp::Gemm { .. } | GOp::Attend { .. } => {
+                match crate::kernels_cerebras::kernel::gemm_form(op) {
+                    Some(f) => (f.what_price, (f.price)(p, i, &mut terms)),
+                    None => ("unpriced", 0.0),
+                }
+            }
             GOp::Region(ri) => {
                 let g = &p.l.regs[*ri];
                 let rows = if g.lane { 1 } else { tb };
@@ -166,10 +169,11 @@ pub fn memory(p: &GemmProgram) -> Memory {
             })
         })
         .sum();
-    let (host, table) = crate::kernels_cerebras::compile::emit::gemm::table(p).map_or((0, 0), |t| {
-        let tw = t.ops.iter().map(Vec::len).max().unwrap_or(2).div_ceil(2) as u32;
-        (t.hin_words + t.hsc_words + t.hout_words + tw, tw)
-    });
+    let (host, table) =
+        crate::kernels_cerebras::compile::emit::gemm::table(p).map_or((0, 0), |t| {
+            let tw = t.ops.iter().map(Vec::len).max().unwrap_or(2).div_ceil(2) as u32;
+            (t.hin_words + t.hsc_words + t.hout_words + tw, tw)
+        });
     let code = CODE_WORDS + RUNTIME_WORDS;
     let total = segment + arena + buffers + regions + host + code;
     Memory {

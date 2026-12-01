@@ -179,7 +179,9 @@ pub fn shape(
         }
         #[cfg(feature = "rocm")]
         {
-            Ok(constants.with_gemm_waves(std::sync::Arc::new(crate::kernels_cuda::linear::gemm::waves)))
+            Ok(constants.with_gemm_waves(std::sync::Arc::new(
+                crate::kernels_cuda::linear::gemm::waves,
+            )))
         }
         #[cfg(not(feature = "device"))]
         {

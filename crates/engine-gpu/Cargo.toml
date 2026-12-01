@@ -27,6 +27,7 @@ dtype = { package = "pie-dtype", path = "../dtype" }
 poem-loop = { path = "../poem-loop" }
 ash = { version = "0.38", default-features = false, optional = true }
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+comm = { path = "../comm" }
 engine = { path = "../engine" }
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", default-features = false }

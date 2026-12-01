@@ -4,9 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use ::engine::{ChannelRegistration, Engine, ProgramRegistration, StateCopy};
+use ::engine::{ChannelRegistration, ProgramRegistration, StateCopy};
 
-use crate::engine::verbs::serve;
 use crate::engine::{
     BoundInstance, ChannelJoin, EngineBox, EngineId, InstanceBindingPlan, RegisteredChannel,
     SchedulerLimits, SubmissionCompletion, WorkItemCompletion,
@@ -16,7 +15,8 @@ use anyhow::{Result, anyhow};
 
 use super::ControlCompletion;
 use super::batch::{self, AdmissionLimits};
-use super::frame::{self, FramePlan, FramePolicy, FrameStamp};
+use super::cohort::{CohortScheduler, StepKind};
+use super::frame::{self, FramePlan, FrameStamp};
 use super::stats::{self, SchedulerStats};
 
 use super::lane::{ControlReplyRx, Lane, LaneCommit, LaunchReplyRx, LaunchResult};
@@ -354,6 +354,7 @@ pub(super) fn seal_rows(cap: u32, held: u32, granted: Option<u32>, queued: usize
 
 /// A change to how much of the pool has memory under it.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub(crate) enum PoolOp {
     /// A shared pool backs segments `0..n` (`Pool::commit`).
     CommitSegments(u32),
@@ -384,6 +385,13 @@ pub(crate) enum PoolOp {
     /// the first chunk they place apart. What a refused evacuation is
     /// checked by, the engine's word that nothing moved not taken on trust.
     CheckTable(Vec<u32>),
+    /// Flush queued logical VM mutations (`VmTracker::flush_pending_ops`),
+    /// e.g. `UnpinPages { mode: Preserve }` queued by Worker PLEX active-pin
+    /// debt preemption when no immediate `Fire` is pending.
+    FlushVm,
+    /// Flush queued VM mutations and apply explicit `PinPages`/`PinRecords` ops
+    /// for VM-native residency restore without polluting the pending queue on error.
+    PinVm(Vec<::engine::wire::ShardMutation>),
 }
 
 impl PoolOp {
@@ -399,6 +407,8 @@ impl PoolOp {
             Self::Rebind(_) => "rebind",
             Self::SettleCopies => "settle copies (waits every copy landed)",
             Self::CheckTable(_) => "check chunk table",
+            Self::FlushVm => "flush vm ops",
+            Self::PinVm(_) => "pin vm pages",
         }
     }
 }
@@ -406,7 +416,7 @@ impl PoolOp {
 /// A read or write of host kv slots' bytes, behind every copy queued before
 /// it.
 #[derive(Debug)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) enum HostKvOp {
     Write(Vec<u32>, Vec<u8>),
     /// The engine's host-tier layout, as JSON; empty when it cannot say.
@@ -433,19 +443,27 @@ pub(crate) enum HostKvOp {
     WriteTier(Vec<(::engine::chunk::ShapeId, Vec<u32>)>, Vec<u8>),
     /// The engine's tap groups (`Taps::groups`), as JSON.
     TapGroups,
-    /// The weight cache's resident set (`WeightCache::set_residency`),
-    /// answered with the bytes the engine holds back once it took it, ahead
-    /// of every fire queued after it.
-    WeightResidency(::engine::chunk::WeightResidency),
-    /// The engine's weight use record since it last answered
-    /// (`WeightCache::uses`), as JSON.
-    WeightUses,
     /// A beam group's beam's page list (`Programs::beam_list`), little-endian
     /// u32s: behind every fire queued before it.
     BeamList(::engine::InstanceId, u32),
     /// Overwrites the model's weights in place from a checkpoint
     /// (`WeightCache::reload`), answering what it wrote as JSON.
     ReloadWeights(std::path::PathBuf),
+    /// Direct `Shard -> Pool` KV (+ hybrid) export (returns JSON `(u64, Vec<ShardLayout>)`,
+    /// zero raw KV bytes returned to Runtime).
+    ExportKvToPool {
+        pool_addr: String,
+        logical_keys: Vec<[u8; 32]>,
+        pages: Vec<u32>,
+    },
+    /// Direct `Pool -> Shard` asymmetric KV (+ hybrid) import (returns JSON `u64` bytes
+    /// transferred, zero raw KV bytes routed through Runtime).
+    ImportKvFromPool {
+        pool_addr: String,
+        src_layouts: Vec<state::ShardLayout>,
+        logical_keys: Vec<[u8; 32]>,
+        local_pages: Vec<u32>,
+    },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -554,12 +572,18 @@ impl std::future::Future for ReplyWait {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub(crate) enum PreLaunchCopy {
     Kv(::engine::KvCopy),
     State(StateCopy),
     /// Slots of one shape between the device and a tier below it
     /// (CONTRACT-BC 22).
     Slots(::engine::chunk::SlotCopy),
+    /// Logical CoW page clone routed through `VmMemory::clone_pages`.
+    ClonePages {
+        kind: ::engine::wire::PageKind,
+        pairs: Vec<(u32, u32)>,
+    },
 }
 
 impl PreLaunchCopy {
@@ -582,6 +606,9 @@ impl PreLaunchCopy {
                 copy.slots.len(),
                 copy.runs.len()
             ),
+            Self::ClonePages { kind, pairs } => {
+                format!("clone {:?} {} pages", kind, pairs.len())
+            }
         }
     }
 
@@ -590,6 +617,7 @@ impl PreLaunchCopy {
             Self::Kv(_) => "KV copy",
             Self::State(_) => "recurrent-state copy",
             Self::Slots(_) => "slot copy",
+            Self::ClonePages { .. } => "logical page clone",
         }
     }
 }
@@ -808,6 +836,10 @@ struct PendingLaunchBatch {
     /// Refused so, its steps as the engine was handed them: the lanes its
     /// requests go again by (`batch::restore_lanes`).
     unfired: Vec<crate::engine::StepFire>,
+    /// Pipeline wave slot (`WaveSlot(0)` when `P = 1`, `0..W` when `P > 1`).
+    wave_slot: ::engine::wire::WaveSlot,
+    /// Per-lane step classification carried for `CohortScheduler` settlement/fault tracking.
+    step_lanes: Vec<(ProcessId, StepKind)>,
 }
 
 /// Fires of a batch the engine refused for where state lies, held until
@@ -1173,6 +1205,17 @@ impl BatchScheduler {
         limits: SchedulerLimits,
         frame_size: usize,
     ) -> Self {
+        Self::new_with_pp(engine_id, engine_idx, page_size, limits, frame_size, 1)
+    }
+
+    pub fn new_with_pp(
+        engine_id: EngineId,
+        engine_idx: usize,
+        page_size: u32,
+        limits: SchedulerLimits,
+        frame_size: usize,
+        pp_stages: u32,
+    ) -> Self {
         let (tx, rx) = sched_channel();
         let stats = Arc::new(SchedulerStats::default());
         let handle = SchedulerHandle {
@@ -1204,6 +1247,7 @@ impl BatchScheduler {
                     limits,
                     stats_for_loop,
                     frame_size,
+                    pp_stages,
                 ));
             })
             .expect("spawn pie-sched thread");
@@ -1228,6 +1272,7 @@ impl BatchScheduler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         engine_id: EngineId,
         mut rx: SchedRx,
@@ -1236,6 +1281,7 @@ impl BatchScheduler {
         limits: SchedulerLimits,
         stats: Arc<SchedulerStats>,
         frame_size: usize,
+        pp_stages: u32,
     ) {
         let engine = crate::engine::take_engine_backend(engine_id).ok();
         let mut lane = Lane::spawn(engine_id, engine, Arc::clone(&stats));
@@ -1252,13 +1298,17 @@ impl BatchScheduler {
         let mut row_count = RowCount::default();
         let mut in_flight_control = InFlightControls::default();
         let mut stopping = false;
-        let mut frame_policy = FramePolicy::new(
+        let mut frame_policy = CohortScheduler::with_stats(
+            pp_stages,
             frame_size,
             limits.max_forward_requests,
             limits.max_forward_tokens,
+            limits.max_readouts,
             Some(Arc::clone(&stats)),
         )
-        .with_max_wave_readouts(limits.max_readouts);
+        .with_arrival_hold(
+            crate::model::registered().is_some_and(|model| model.eta_caps().hold_for_arrivals),
+        );
         frame_policy
             .preload_free_slots(crate::inferlet::process::execution_slot_capacity().unwrap_or(0));
         let mut stall_since: Option<crate::rt::Instant> = None;
@@ -1711,8 +1761,7 @@ impl BatchScheduler {
         let outstanding = std::mem::take(instances);
         for (instance_id, instance) in outstanding {
             if let Some(engine) = engine.as_mut()
-                && let Err(err) = serve(engine, Engine::programs, "close_instance")
-                    .and_then(|programs| programs.close(instance_id))
+                && let Err(err) = engine.close_instance(instance_id)
             {
                 tracing::warn!(
                     instance_id = instance_id.0,
@@ -1728,8 +1777,7 @@ impl BatchScheduler {
         let outstanding = std::mem::take(channels).into_ids();
         for channel_id in outstanding {
             if let Some(engine) = engine.as_mut()
-                && let Err(err) = serve(engine, Engine::channels, "close_channel")
-                    .and_then(|channels| channels.close(channel_id))
+                && let Err(err) = engine.close_channel(channel_id)
             {
                 tracing::warn!(
                     channel_id = channel_id.0,

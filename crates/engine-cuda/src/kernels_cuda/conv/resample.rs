@@ -1,5 +1,7 @@
 use crate::kernels_cuda::error::Error;
-use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
+};
 use crate::kernels_cuda::tensor::Tensor;
 use crate::kernels_cuda::voxels::{flat_elements, lane_pair};
 

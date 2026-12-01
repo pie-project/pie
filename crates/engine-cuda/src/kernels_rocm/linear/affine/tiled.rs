@@ -1,7 +1,9 @@
 use dtype::Dtype;
 
 use crate::kernels_cuda::error::Error;
-use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+};
 use crate::kernels_cuda::linear::affine::GemmSplit;
 use crate::kernels_cuda::tensor::Tensor;
 

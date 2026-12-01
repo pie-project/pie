@@ -115,8 +115,7 @@ pub fn desugar_with_defaults(
     extra_splits: &[RegimeSplit],
 ) -> Result<RegimeDesugarReport, Error> {
     if !extra_splits.is_empty() {
-        validate_regime_splits(extra_splits)
-            .map_err(|_| Error::TooManyFacts { facts: 21 })?;
+        validate_regime_splits(extra_splits).map_err(|_| Error::TooManyFacts { facts: 21 })?;
     }
     let mut effective: Vec<RegimeSplit> = extra_splits.to_vec();
     let mut seen: BTreeSet<String> = effective.iter().map(|s| s.op_name.clone()).collect();
@@ -232,10 +231,8 @@ pub fn desugar_regime_splits(
             .map_err(|_| Error::TooManyFacts { facts: 21 })?
     };
 
-    let split_by_op: HashMap<&str, &RegimeSplit> = splits
-        .iter()
-        .map(|s| (s.op_name.as_str(), s))
-        .collect();
+    let split_by_op: HashMap<&str, &RegimeSplit> =
+        splits.iter().map(|s| (s.op_name.as_str(), s)).collect();
 
     let mut report = RegimeDesugarReport::default();
     let mut struct_arms: HashMap<ValueId, Vec<(ValueId, Guard)>> = HashMap::new();
@@ -326,8 +323,10 @@ pub fn desugar_regime_splits(
         // Expand into reachable guarded arm nodes joined by Def::Merge for each output!
         let mut reachable: Vec<(&poem_ir::RegimeArm, Guard)> = Vec::with_capacity(split.arms.len());
         for arm in &split.arms {
-            let arm_guard =
-                Guard::and(node.guard.clone(), pred_to_guard(&arm.pred, &mut trace.facts, &token_guards));
+            let arm_guard = Guard::and(
+                node.guard.clone(),
+                pred_to_guard(&arm.pred, &mut trace.facts, &token_guards),
+            );
             if !arm_guard.implies(&!Guard::Always) {
                 reachable.push((arm, arm_guard));
             }
@@ -336,7 +335,10 @@ pub fn desugar_regime_splits(
             // Node's existing guard already restricts it to a single regime arm.
             let mut outs = Vec::new();
             node.op.outputs(&mut outs);
-            let single_guard = reachable.first().map(|(_, g)| g.clone()).unwrap_or(node.guard.clone());
+            let single_guard = reachable
+                .first()
+                .map(|(_, g)| g.clone())
+                .unwrap_or(node.guard.clone());
             // Unwrap Def::Merge inputs that resolve unambiguously under `single_guard`.
             let unwrapped_op = crate::tree::remap(&node.op, &|id| {
                 if outs.contains(&id) {
@@ -371,10 +373,12 @@ pub fn desugar_regime_splits(
         for (arm_idx, (arm, arm_guard)) in reachable.into_iter().enumerate() {
             let arm_node_idx = new_nodes.len() as u32;
 
-            let mut out_replace: HashMap<ValueId, ValueId> = HashMap::with_capacity(orig_outs.len());
+            let mut out_replace: HashMap<ValueId, ValueId> =
+                HashMap::with_capacity(orig_outs.len());
             let mut fresh_outs = Vec::with_capacity(orig_outs.len());
             for (k, &orig_out) in orig_outs.iter().enumerate() {
-                let is_struct = matches!(trace.values[orig_out.0 as usize].ty, poem_ir::Ty::Struct(_));
+                let is_struct =
+                    matches!(trace.values[orig_out.0 as usize].ty, poem_ir::Ty::Struct(_));
                 let fresh_id = if is_struct && arm_idx == 0 {
                     trace.values[orig_out.0 as usize].def = Def::Op(arm_node_idx);
                     orig_out
@@ -482,8 +486,7 @@ pub fn desugar_regime_splits(
             if matches!(trace.values[orig_out.0 as usize].ty, poem_ir::Ty::Struct(_)) {
                 struct_arms.insert(orig_out, arm_outs_per_output[k].clone());
             } else {
-                trace.values[orig_out.0 as usize].def =
-                    Def::Merge(arm_outs_per_output[k].clone());
+                trace.values[orig_out.0 as usize].def = Def::Merge(arm_outs_per_output[k].clone());
                 report.merges_created += 1;
             }
         }
@@ -540,11 +543,31 @@ mod tests {
         let bad_splits = vec![RegimeSplit {
             op_name: "elemwise.cast".into(),
             arms: vec![
-                RegimeArm { pred: RegimePred::TokensLe(1), binding: b0, prepare: None },
-                RegimeArm { pred: RegimePred::TokensLe(4), binding: b0, prepare: None },
-                RegimeArm { pred: RegimePred::TokensLe(16), binding: b0, prepare: None },
-                RegimeArm { pred: RegimePred::TokensLe(64), binding: b0, prepare: None },
-                RegimeArm { pred: RegimePred::TokensGt(64), binding: b0, prepare: None },
+                RegimeArm {
+                    pred: RegimePred::TokensLe(1),
+                    binding: b0,
+                    prepare: None,
+                },
+                RegimeArm {
+                    pred: RegimePred::TokensLe(4),
+                    binding: b0,
+                    prepare: None,
+                },
+                RegimeArm {
+                    pred: RegimePred::TokensLe(16),
+                    binding: b0,
+                    prepare: None,
+                },
+                RegimeArm {
+                    pred: RegimePred::TokensLe(64),
+                    binding: b0,
+                    prepare: None,
+                },
+                RegimeArm {
+                    pred: RegimePred::TokensGt(64),
+                    binding: b0,
+                    prepare: None,
+                },
             ],
             whole_batch_fallback: b0,
         }];

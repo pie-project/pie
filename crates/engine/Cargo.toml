@@ -18,11 +18,10 @@ path = "src/lib.rs"
 [dependencies]
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 state = { path = "../state" }
+comm = { path = "../comm" }
 profile = { package = "pie-profile", path = "../profile" }
 
 eta-ir = { package = "pie-eta-ir", path = "../eta-ir", features = ["serde"] }
-
-eta-compiler = { path = "../eta-compiler" }
 
 serde = { version = "1.0", features = ["derive"] }
 

@@ -172,10 +172,12 @@ pub(crate) fn prepare_family(
                 batch_hash,
                 mangled,
             }) => {
-                indexed_hits
-                    .entry(batch_hash)
-                    .or_default()
-                    .push((idx, instantiation, mangled, key));
+                indexed_hits.entry(batch_hash).or_default().push((
+                    idx,
+                    instantiation,
+                    mangled,
+                    key,
+                ));
             }
             None => {
                 misses.push((idx, instantiation, key));
@@ -424,11 +426,17 @@ enum DiskEntry {
 
 fn disk_path(key: &str) -> Option<PathBuf> {
     let digest = crate::kernels_cuda::source::fnv1a64(key.as_bytes());
-    Some(crate::kernels_cuda::disk::dir(crate::kernels_cuda::disk::CUBINS)?.join(format!("{digest:016x}.cubin")))
+    Some(
+        crate::kernels_cuda::disk::dir(crate::kernels_cuda::disk::CUBINS)?
+            .join(format!("{digest:016x}.cubin")),
+    )
 }
 
 fn batch_cubin_path(batch_hash: u64) -> Option<PathBuf> {
-    Some(crate::kernels_cuda::disk::dir(crate::kernels_cuda::disk::CUBINS)?.join(format!("b_{batch_hash:016x}.cubin")))
+    Some(
+        crate::kernels_cuda::disk::dir(crate::kernels_cuda::disk::CUBINS)?
+            .join(format!("b_{batch_hash:016x}.cubin")),
+    )
 }
 
 fn read_disk_entry(key: &str) -> Option<DiskEntry> {

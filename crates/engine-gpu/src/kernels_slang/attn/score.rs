@@ -16,7 +16,9 @@
 
 use dtype::Dtype;
 
-use crate::kernels_slang::encode::{Arg, ArgValue, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
+use crate::kernels_slang::encode::{
+    Arg, ArgValue, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::{KvPool, Tensor};
 

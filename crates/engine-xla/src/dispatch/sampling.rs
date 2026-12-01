@@ -105,7 +105,9 @@ impl Run<'_> {
                     l.land(picks, v)
                 })
             }
-            Sampling::MarkovWalk { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Sampling::MarkovWalk { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

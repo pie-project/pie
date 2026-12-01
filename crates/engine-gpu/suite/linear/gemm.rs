@@ -7,8 +7,8 @@
 //! one, and the f32 lane form at every weight and result dtype (f32 results
 //! only on WGSL).
 
-use kernels_slang::Tensor;
-use kernels_slang::linear::gemm::{self, Tactic};
+use engine_gpu::kernels_slang::Tensor;
+use engine_gpu::kernels_slang::linear::gemm::{self, Tactic};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -56,34 +56,111 @@ fn the_dense_matmuls_answer_the_reference() {
             3usize,
             21usize,
             60usize,
-            kernels_slang::Tier::Baseline,
+            engine_gpu::kernels_slang::Tier::Baseline,
             4u32,
             false,
         ),
-        (2, 22, 61, kernels_slang::Tier::Baseline, 4, false),
+        (
+            2,
+            22,
+            61,
+            engine_gpu::kernels_slang::Tier::Baseline,
+            4,
+            false,
+        ),
         // The plain vector kernel past four rows.
-        (9, 22, 61, kernels_slang::Tier::Baseline, 16, false),
-        (40, 50, 70, kernels_slang::Tier::Baseline, 0, false),
-        (70, 66, 33, kernels_slang::Tier::Baseline, 0, false),
+        (
+            9,
+            22,
+            61,
+            engine_gpu::kernels_slang::Tier::Baseline,
+            16,
+            false,
+        ),
+        (
+            40,
+            50,
+            70,
+            engine_gpu::kernels_slang::Tier::Baseline,
+            0,
+            false,
+        ),
+        (
+            70,
+            66,
+            33,
+            engine_gpu::kernels_slang::Tier::Baseline,
+            0,
+            false,
+        ),
         // The register tile, part-filled and past one tile: its 64- and
         // 32-column forms; the 32 x 32 tile past one register tile.
-        (130, 70, 48, kernels_slang::Tier::Baseline, 0, true),
-        (5, 96, 32, kernels_slang::Tier::Baseline, 0, true),
-        (300, 96, 32, kernels_slang::Tier::Baseline, 0, true),
-        (300, 66, 32, kernels_slang::Tier::Baseline, 0, false),
+        (
+            130,
+            70,
+            48,
+            engine_gpu::kernels_slang::Tier::Baseline,
+            0,
+            true,
+        ),
+        (
+            5,
+            96,
+            32,
+            engine_gpu::kernels_slang::Tier::Baseline,
+            0,
+            true,
+        ),
+        (
+            300,
+            96,
+            32,
+            engine_gpu::kernels_slang::Tier::Baseline,
+            0,
+            true,
+        ),
+        (
+            300,
+            66,
+            32,
+            engine_gpu::kernels_slang::Tier::Baseline,
+            0,
+            false,
+        ),
     ];
     // The eight-column kernel at 1 to 16 rows on each workgroup's rows:
     // a block of them, the last part-filled, past them.
     for m in 1..=16 {
-        for vector in kernels_slang::linear::gemm::VECTOR_ROWS {
-            cases.push((m, 22, 64, kernels_slang::Tier::Baseline, vector, false));
+        for vector in engine_gpu::kernels_slang::linear::gemm::VECTOR_ROWS {
+            cases.push((
+                m,
+                22,
+                64,
+                engine_gpu::kernels_slang::Tier::Baseline,
+                vector,
+                false,
+            ));
         }
     }
     if gpu.subgroup() >= 32 {
-        cases.push((3, 22, 64, kernels_slang::Tier::Subgroup, 4, false));
+        cases.push((
+            3,
+            22,
+            64,
+            engine_gpu::kernels_slang::Tier::Subgroup,
+            4,
+            false,
+        ));
     }
     if gpu.coopmat() {
-        cases.push((70, 64, 96, kernels_slang::Tier::Coopmat, 0, false));
+        cases.push((
+            70,
+            64,
+            96,
+            engine_gpu::kernels_slang::Tier::Coopmat,
+            0,
+            false,
+        ));
     }
     for (m, n, k, tier, vector, wide) in cases {
         if !crate::gpu::lands(n) {
@@ -92,7 +169,7 @@ fn the_dense_matmuls_answer_the_reference() {
         let (x, xr) = gpu.up(&noise(1 + m as u64, m * k));
         let (w, wr) = gpu.up(&noise(2 + n as u64, n * k));
         let (xt, wt) = (t(x, m, k, Dtype::Bf16), t(w, n, k, Dtype::Bf16));
-        let op: fn(f64) -> f64 = if tier == kernels_slang::Tier::Coopmat {
+        let op: fn(f64) -> f64 = if tier == engine_gpu::kernels_slang::Tier::Coopmat {
             half
         } else {
             |v| v
@@ -110,7 +187,14 @@ fn the_dense_matmuls_answer_the_reference() {
                 let y = t(o[0].0, m, n, Dtype::Bf16);
                 let tactic = Tactic { tier, vector, wide };
                 g.run(|c| {
-                    gemm::matmul(c, tactic, xt, wt, y, kernels_slang::ssm::RowSpan::whole(xt))
+                    gemm::matmul(
+                        c,
+                        tactic,
+                        xt,
+                        wt,
+                        y,
+                        engine_gpu::kernels_slang::ssm::RowSpan::whole(xt),
+                    )
                 });
             },
         );

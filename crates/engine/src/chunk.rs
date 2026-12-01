@@ -901,7 +901,7 @@ impl ChunkFacts {
 /// stream-ordered before the next fire. Logical and physical ids are a
 /// permutation of `0..total_chunks`, so a free logical chunk always has a
 /// physical chunk to be moved onto.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkTable {
     physical: Vec<u32>,
     logical: Vec<u32>,

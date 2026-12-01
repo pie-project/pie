@@ -130,8 +130,13 @@ pub fn mlps(trace: &poem_ir::Trace, weights: &crate::weights::Weights) -> Vec<Ml
 /// Returns `true` if `w` belongs to an MLP already claimed for ANE MLP
 /// splitting (`gate_up` or `down`), so plain projection splitting must not
 /// claim it or overwrite `Key::Mlp` in `Private::keys`.
-pub(crate) fn is_claimed_by_mlp(w: poem_ir::ValueId, claimed: &[(poem_ir::ValueId, poem_ir::ValueId)]) -> bool {
-    claimed.iter().any(|&(gate_up, down)| w == gate_up || w == down)
+pub(crate) fn is_claimed_by_mlp(
+    w: poem_ir::ValueId,
+    claimed: &[(poem_ir::ValueId, poem_ir::ValueId)],
+) -> bool {
+    claimed
+        .iter()
+        .any(|&(gate_up, down)| w == gate_up || w == down)
 }
 
 /// A plain projection the Neural Engine may take trailing columns of.

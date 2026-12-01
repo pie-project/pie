@@ -36,10 +36,10 @@ fn the_port_cast_answers_the_reference() {
         }
         gpu.run(|c| {
             for (cell, at, v) in &cells {
-                kernels_slang::runtime::port::cast(
+                engine_gpu::kernels_slang::runtime::port::cast(
                     c,
-                    kernels_slang::Tensor::new(*cell, 1, v.len() as u32, Dtype::F32),
-                    kernels_slang::Tensor::new(store, 1, STORE as u32, Dtype::Bf16),
+                    engine_gpu::kernels_slang::Tensor::new(*cell, 1, v.len() as u32, Dtype::F32),
+                    engine_gpu::kernels_slang::Tensor::new(store, 1, STORE as u32, Dtype::Bf16),
                     *at as u32,
                 )?;
             }

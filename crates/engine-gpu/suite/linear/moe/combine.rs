@@ -2,7 +2,7 @@
 //! f64 host reference: the weighted sum, the bias sum and the sigmoid-gated
 //! add over an odd width.
 
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -45,7 +45,7 @@ fn the_moe_combines_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::linear::moe::combine::weighted_sum(
+                engine_gpu::kernels_slang::linear::moe::combine::weighted_sum(
                     c,
                     b16(routed, rows * k, w),
                     t(rwb, rows, k, Dtype::F32),
@@ -84,7 +84,7 @@ fn the_moe_combines_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::linear::moe::combine::bias_sum(
+                engine_gpu::kernels_slang::linear::moe::combine::bias_sum(
                     c,
                     b16(x, rows, w),
                     b16(eb, experts, w),
@@ -106,7 +106,7 @@ fn the_moe_combines_answer_the_reference() {
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::linear::moe::combine::sigmoid_gate_add(
+                engine_gpu::kernels_slang::linear::moe::combine::sigmoid_gate_add(
                     c,
                     b16(x, rows, w),
                     b16(sh, rows, w),

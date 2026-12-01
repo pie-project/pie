@@ -1,0 +1,69 @@
+//! `pie shard`: Headless remote Shard daemon (`pie shard --listen --auth-token-file`).
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::Result;
+
+#[derive(clap::Args, Debug)]
+pub struct ShardArgs {
+    /// Listen address for TLS 1.3 shard connections (e.g. `127.0.0.1:9100`).
+    #[arg(long, value_name = "ADDR")]
+    pub listen: SocketAddr,
+
+    /// Path to the shared-secret bearer token file authenticating incoming coordinators.
+    #[arg(long, value_name = "PATH")]
+    pub auth_token_file: PathBuf,
+
+    /// Execution backend hosted by this shard (`cpu`, `cuda`, `vulkan`, `wgpu`).
+    #[arg(long, default_value = "cpu", value_name = "ENGINE")]
+    pub engine: String,
+
+    /// Device selector for GPU shard backends (e.g. `cuda:0`, `vulkan:0`, `wgpu:0`).
+    #[arg(long, value_name = "DEV")]
+    pub device: Option<String>,
+
+    /// Optional deterministic weight seed for CPU shard testing without a `.zt` file.
+    #[arg(long, value_name = "SEED")]
+    pub seed: Option<u64>,
+
+    /// Optional local checkpoint artifact/snapshot override for heterogeneous PP stages.
+    #[arg(long, value_name = "PATH")]
+    pub checkpoint: Option<PathBuf>,
+
+    /// Teardown grace (`ABORT_GRACE`) in milliseconds before POSIX `_exit(2)` on fatal peer loss.
+    #[arg(long, default_value_t = 2000, value_name = "MS")]
+    pub abort_grace_ms: u64,
+}
+
+pub async fn run_shard(global: crate::args::GlobalArgs, args: ShardArgs) -> Result<ExitCode> {
+    let ctx = crate::daemon::init(
+        crate::daemon::BootSpec::pie().version(env!("CARGO_PKG_VERSION")),
+        global,
+    )?;
+
+    let cfg = server::shard_host::ShardHostConfig {
+        listen: args.listen,
+        auth_token_file: args.auth_token_file,
+        engine: args.engine.clone(),
+        device: args.device,
+        seed: args.seed,
+        checkpoint: args.checkpoint,
+        abort_grace: Duration::from_millis(args.abort_grace_ms),
+        exit_on_fatal_disconnect: true,
+        home: crate::paths::pie_home(),
+    };
+
+    let server = server::shard_host::start(cfg)?;
+    let bound = server.bound_addr();
+    tracing::info!(%bound, engine = %args.engine, "pie shard TLS 1.3 daemon listening");
+    println!("✓ Shard ready at tls://{bound} (engine={})", args.engine);
+
+    Ok(ctx
+        .run_until_signal(async move {
+            server.shutdown();
+        })
+        .await)
+}

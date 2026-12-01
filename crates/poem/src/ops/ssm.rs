@@ -1,5 +1,5 @@
-use super::*;
 pub use super::compat::ssm::gdn_gates;
+use super::*;
 
 pub fn causal_conv1d(
     x: &Value,

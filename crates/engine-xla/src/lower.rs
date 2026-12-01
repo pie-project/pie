@@ -208,7 +208,11 @@ impl Lower<'_, '_> {
         let old = self.cx.read(t)?;
         let f = self.cx.func();
         let r = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, 0, &[]);
-        let c = f.const_i(crate::lower::stablehlo::hlo::Elem::I32, i64::from(column), &[]);
+        let c = f.const_i(
+            crate::lower::stablehlo::hlo::Elem::I32,
+            i64::from(column),
+            &[],
+        );
         let merged = f.dynamic_update_slice(old, v, &[r, c])?;
         self.cx.write(t, merged)
     }

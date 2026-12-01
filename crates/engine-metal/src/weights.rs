@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::kernels_metal::Tensor;
 use checkpoint::contract::{ModelContract, TensorContract};
 use checkpoint::error::Error as LoadError;
 use checkpoint::executor::{Execution, sink::TensorSink};
@@ -13,7 +14,6 @@ use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{LoadPlan, StorageTarget, compile};
 use checkpoint::serving::{self, Stamp};
 use checkpoint::types::{BackendKind, ScaleForm, TensorId};
-use crate::kernels_metal::Tensor;
 use poem_ir::{Dtype, ParamSource, Trace};
 
 use crate::device::{Buffer, Context, Handles};
@@ -37,6 +37,9 @@ pub const ADAPTER_IDS: u32 = 256;
 
 #[derive(Debug)]
 pub struct Weights {
+    /// The tensor-parallel share this load landed, `(rank, world)`: a reload
+    /// lands the same share.
+    partition: (u32, u32),
     store: Store,
     mapped: Vec<Buffer>,
     table: WeightTable,
@@ -129,7 +132,9 @@ impl Weights {
             (zt::parse(path)?, path.parent().unwrap_or(Path::new(".")))
         };
 
-        let target = StorageTarget::for_backend(BackendKind::Metal, 0, 1);
+        // A tensor-parallel rank lands its share of each cut weight.
+        let (rank, world) = plan.partition();
+        let target = StorageTarget::for_backend(BackendKind::Metal, rank, world);
         let landing = compile(&metadata, contract, target.clone())?;
 
         let places = places(trace)?;
@@ -261,19 +266,22 @@ impl Weights {
                 // bf16. The decode-in-dot kernel keys off `codes.dtype == Ptq1_0`
                 // and never touches `scales`/`group`/`bits`, so the codes plane
                 // doubles as the (unused) scales placeholder.
-                None if place.dtype == Dtype::Ptq1_0 => WeightRow::Planes(crate::kernels_metal::Bank {
-                    codes: dense(at)?,
-                    scales: dense(at)?,
-                    biases: None,
-                    group: 128,
-                    bits: 2,
-                    mpp_codes: None,
-                    ld: place.width,
-                }),
+                None if place.dtype == Dtype::Ptq1_0 => {
+                    WeightRow::Planes(crate::kernels_metal::Bank {
+                        codes: dense(at)?,
+                        scales: dense(at)?,
+                        biases: None,
+                        group: 128,
+                        bits: 2,
+                        mpp_codes: None,
+                        ld: place.width,
+                    })
+                }
                 None => WeightRow::Dense(dense(at)?),
             }));
         }
         Ok(Weights {
+            partition: (rank, world),
             store,
             mapped: Vec::new(),
             table: WeightTable(weight_table, Vec::new()),
@@ -438,7 +446,8 @@ impl Weights {
                 })
             })
             .collect();
-        let target = StorageTarget::for_backend(BackendKind::Metal, 0, 1);
+        let target =
+            StorageTarget::for_backend(BackendKind::Metal, self.partition.0, self.partition.1);
         let overwrite = Overwrite::plan(path, contract, target, &held)?;
         let (store, places) = (&mut self.store, &self.places);
         *torn = true;
@@ -1029,6 +1038,7 @@ fn warm(
     if path.is_dir() {
         return Err(None);
     }
+    let partition = (target.tp_rank, target.tp_size);
     let artifact = Artifact::open(path).map_err(|_| None)?;
     let spans = artifact.spans();
     let align = serving::alignment(&spans);
@@ -1346,6 +1356,7 @@ fn warm(
         table.push(Some(entry));
     }
     Ok(Weights {
+        partition,
         store,
         mapped: files,
         table: WeightTable(table, Vec::new()),

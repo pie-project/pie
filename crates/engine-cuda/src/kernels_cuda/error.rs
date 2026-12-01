@@ -4,15 +4,26 @@ use dtype::Dtype;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    Unsupported { op: &'static str },
+    Unsupported {
+        op: &'static str,
+    },
 
-    DtypeUnsupported { op: &'static str, dtype: Dtype },
+    DtypeUnsupported {
+        op: &'static str,
+        dtype: Dtype,
+    },
 
-    Backend { op: &'static str, detail: String },
+    Backend {
+        op: &'static str,
+        detail: String,
+    },
 
     /// A scratch slab request exceeded the pre-laid workspace (`Fault::Unplaced`),
     /// allowing callers like expanded MLA to fall back cleanly without string matching.
-    Unplaced { op: &'static str, detail: String },
+    Unplaced {
+        op: &'static str,
+        detail: String,
+    },
 }
 
 impl Error {

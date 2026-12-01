@@ -150,7 +150,9 @@ pub(crate) static OPS: &[Op] = &[
             let perm: Vec<u32> = a.next()?;
             let perm_u8: Vec<u8> = perm
                 .into_iter()
-                .map(|p| u8::try_from(p).map_err(|_| anyhow::anyhow!("transpose axis {p} out of range")))
+                .map(|p| {
+                    u8::try_from(p).map_err(|_| anyhow::anyhow!("transpose axis {p} out of range"))
+                })
                 .collect::<anyhow::Result<_>>()?;
             result(
                 heap,

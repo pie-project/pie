@@ -246,7 +246,8 @@ pub fn lo_dsds(
 pub fn tape_words(own: i64) -> u32 {
     #[allow(clippy::cast_possible_truncation)]
     let margin = crate::kernels_cerebras::compile::search::MARGIN as i64;
-    let room = PE_BYTES - own - i64::from(crate::kernels_cerebras::compile::build::STACK_ROOM) - margin;
+    let room =
+        PE_BYTES - own - i64::from(crate::kernels_cerebras::compile::build::STACK_ROOM) - margin;
     u32::try_from(room.max(0) / 4).unwrap_or(0)
 }
 
@@ -969,6 +970,15 @@ pub(crate) fn written(p: &Placed, own: &[(String, String)], routes: Option<Route
     }
 }
 
+/// Findings of a program's own rules, added to its report ([`written`]).
+pub(crate) fn found(errors: impl IntoIterator<Item = String>) {
+    LAST.with(|l| {
+        if let Some(rep) = l.borrow_mut().as_mut() {
+            rep.errors.extend(errors);
+        }
+    });
+}
+
 /// The check of the program written last (since [`keep`]), once.
 pub fn last() -> Option<Report> {
     LAST.with(|l| l.borrow_mut().take())
@@ -1153,8 +1163,11 @@ mod tests {
                 .parse(m)
                 .unwrap_or_else(|| panic!("{m} parses"))
                 .trace(poem_ir::Platform::Cerebras);
-            let p = crate::kernels_cerebras::compile::target::plan(&t, &crate::kernels_cerebras::compile::target::Ask::default())
-                .unwrap_or_else(|e| panic!("{m}: {e}"));
+            let p = crate::kernels_cerebras::compile::target::plan(
+                &t,
+                &crate::kernels_cerebras::compile::target::Ask::default(),
+            )
+            .unwrap_or_else(|e| panic!("{m}: {e}"));
             plans.push((m.to_string(), p.plan));
         }
         keep();
@@ -1165,11 +1178,18 @@ mod tests {
                 crate::kernels_cerebras::compile::cost::memory::anchor(&plan.shape),
             );
             let levers =
-                crate::kernels_cerebras::compile::emit::params::Levers::of(&plan.levers, "").expect("levers");
-            let prog =
-                crate::kernels_cerebras::compile::program::Program::of(plan).unwrap_or_else(|e| panic!("{m}: {e}"));
-            crate::kernels_cerebras::compile::build::emit(&prog, &levers, None, &out, &crate::kernels_cerebras::compile::build::EMITS)
+                crate::kernels_cerebras::compile::emit::params::Levers::of(&plan.levers, "")
+                    .expect("levers");
+            let prog = crate::kernels_cerebras::compile::program::Program::of(plan)
                 .unwrap_or_else(|e| panic!("{m}: {e}"));
+            crate::kernels_cerebras::compile::build::emit(
+                &prog,
+                &levers,
+                None,
+                &out,
+                &crate::kernels_cerebras::compile::build::EMITS,
+            )
+            .unwrap_or_else(|e| panic!("{m}: {e}"));
             let mut rep = last().expect("the build's check");
             rep.model_room = Some(room as i64);
             eprintln!("{m}: {}", rep.line());

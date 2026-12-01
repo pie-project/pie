@@ -80,7 +80,13 @@ pub(super) fn bank_operand(
     x: Tensor,
     bank: GluBank,
     n: u32,
-) -> Option<(crate::kernels_cuda::linear::gemm_sm100::Operand, u32, u64, u64, Dtype)> {
+) -> Option<(
+    crate::kernels_cuda::linear::gemm_sm100::Operand,
+    u32,
+    u64,
+    u64,
+    Dtype,
+)> {
     use crate::kernels_cuda::linear::gemm_sm100;
     Some(match bank {
         GluBank::Bf16(b) => (

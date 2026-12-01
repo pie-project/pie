@@ -457,6 +457,10 @@ pub struct FireBindings {
     /// Where the fire's capturing lanes write their readers' rows; `None`
     /// where the load captures none.
     pub score_rows: Option<crate::kernels_cuda::attn::score::CaptureRows>,
+
+    /// Contiguous `[lanes, context]` `f32` cross-PP score staging buffer pointer
+    /// and whether this stage is an intermediate (non-Eta) PP stage.
+    pub score_staged: Option<(u64, bool)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -648,6 +652,27 @@ pub(crate) struct Fp8Rows {
     pub scales: Tensor,
 }
 
+/// Execution mode for host-bridged `comm` collectives (`Send`/`Recv` and
+/// remote/heterogeneous TCP/SHM collectives) inside [`Run`].
+#[derive(Clone, Copy)]
+pub enum HostCommMode<'c> {
+    Disabled,
+    DryNoOp,
+    Live(&'c comm::HostBridge),
+}
+
+/// Execution mode for direct GPU-to-GPU `comm::GpuComm` (`CudaIpc` / `Nccl`)
+/// collectives inside [`Run`].
+#[derive(Clone, Copy)]
+pub enum GpuCommMode<'c> {
+    Disabled,
+    /// Arming walk: emits real GPU transport ops ONLY while the stream is
+    /// actively capturing a CUDA Graph (`is_capturing == true`), and acts as a
+    /// no-op during non-capturing warm fires so ranks arm independently.
+    CaptureOnly(&'c comm::GpuComm),
+    Live(&'c comm::GpuComm),
+}
+
 pub struct Run<'c> {
     ctx: &'c Ctx,
 
@@ -706,6 +731,16 @@ pub struct Run<'c> {
     /// This rank's expert-parallel group, where the trace dispatches.
     ep: Option<&'c crate::ep::EpRank>,
 
+    /// Optional host-bridged `comm` mode.
+    host_comm: HostCommMode<'c>,
+
+    /// Optional GPU-to-GPU (`CudaIpc` / `Nccl`) `comm` mode.
+    gpu_comm: GpuCommMode<'c>,
+
+    /// Rank of the Eta owner (`Stage P-1, TP Rank 0`) in the `OverlayFeedback`
+    /// GPU communicator.
+    overlay_root: u32,
+
     /// The node launching works on the received rows (an expert region's,
     /// past its dispatch): its kernels see no window of this rank's.
     received: Cell<bool>,
@@ -746,6 +781,7 @@ pub(crate) struct HeldAct {
 impl<'c> Run<'c> {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
+    #[inline]
     pub fn new(
         ctx: &'c Ctx,
         values: &'c [ValueDecl],
@@ -783,6 +819,9 @@ impl<'c> Run<'c> {
             regions: &crate::synth::NONE,
             packs: None,
             ep: None,
+            host_comm: HostCommMode::Disabled,
+            gpu_comm: GpuCommMode::Disabled,
+            overlay_root: 0,
             received: Cell::new(false),
             #[cfg(feature = "rocm")]
             fp8_rows: Vec::new(),
@@ -831,8 +870,6 @@ impl<'c> Run<'c> {
         r
     }
 
-
-
     /// The planes [`Run::hold_e4m3`] gave `act`'s producer, when `act` (at
     /// `t`) is the value they hold, on this stream.
     #[cfg(feature = "cuda")]
@@ -874,6 +911,96 @@ impl<'c> Run<'c> {
     pub fn ep(mut self, ep: Option<&'c crate::ep::EpRank>) -> Self {
         self.ep = ep;
         self
+    }
+
+    #[must_use]
+    pub fn with_host_comm(mut self, host_comm: HostCommMode<'c>) -> Self {
+        self.host_comm = host_comm;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn host_comm(&self) -> HostCommMode<'c> {
+        self.host_comm
+    }
+
+    #[must_use]
+    pub fn with_gpu_comm(mut self, gpu_comm: GpuCommMode<'c>) -> Self {
+        self.gpu_comm = gpu_comm;
+        self
+    }
+
+    #[must_use]
+    pub fn with_overlay_root(mut self, root: u32) -> Self {
+        self.overlay_root = root;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn gpu_comm(&self) -> GpuCommMode<'c> {
+        self.gpu_comm
+    }
+
+    /// True when an `OverlayFeedback` GPU channel (`CudaIpc` / `Nccl`) is active
+    /// and should be captured as the leading node of every CUDA Graph body.
+    #[must_use]
+    pub(crate) fn has_gpu_overlay(&self) -> bool {
+        match self.gpu_comm {
+            GpuCommMode::CaptureOnly(gc) | GpuCommMode::Live(gc) => gc
+                .channel_of_kind(comm::CommGroupKind::OverlayFeedback)
+                .is_some(),
+            GpuCommMode::Disabled => false,
+        }
+    }
+
+    /// Broadcasts the Eta owner's staged device token buffer (`handles.tokens`)
+    /// to every shard over the `OverlayFeedback` GPU communicator on the active
+    /// CUDA stream, with zero host synchronization.
+    ///
+    /// During `GpuCommMode::CaptureOnly` (arming), emits real GPU ops ONLY while
+    /// the stream is capturing a CUDA Graph (`is_capturing == true`), and acts
+    /// as a no-op during non-capturing warm fires so ranks arm independently.
+    pub(crate) fn lay_overlay(&self) -> Result<(), crate::kernels_cuda::Error> {
+        if crate::sizing::active() {
+            return Ok(());
+        }
+        let gc = match self.gpu_comm {
+            GpuCommMode::CaptureOnly(gc)
+                if gc
+                    .channel_of_kind(comm::CommGroupKind::OverlayFeedback)
+                    .is_some() =>
+            {
+                if !crate::device::graph::is_capturing(self.ctx.stream()) {
+                    return Ok(());
+                }
+                gc
+            }
+            GpuCommMode::Live(gc)
+                if gc
+                    .channel_of_kind(comm::CommGroupKind::OverlayFeedback)
+                    .is_some() =>
+            {
+                gc
+            }
+            _ => return Ok(()),
+        };
+        let rows = self.ceilings.pads[poem_ir::RowAxis::Tokens]
+            .bucket
+            .max(self.fire.tokens.rows);
+        let bytes = (rows as usize).saturating_mul(4);
+        if bytes == 0 {
+            return Ok(());
+        }
+        gc.broadcast_overlay(
+            self.overlay_root,
+            self.fire.tokens.ptr,
+            bytes,
+            self.ctx.stream() as usize as u64,
+        )
+        .map_err(|e| crate::kernels_cuda::Error::Backend {
+            op: "comm::overlay",
+            detail: e.to_string(),
+        })
     }
 
     /// Notes whether `node` works on the received rows: it makes an expert
@@ -1130,11 +1257,13 @@ impl<'c> Run<'c> {
                 op,
                 detail: "the extended recurrent run of a fire with no buffered plane".to_string(),
             })?;
-        let scratch = seat.scratch.ok_or_else(|| crate::kernels_cuda::Error::Backend {
-            op,
-            detail: "the extended recurrent run of a fire the shell grew no scratch for"
-                .to_string(),
-        })?;
+        let scratch = seat
+            .scratch
+            .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                op,
+                detail: "the extended recurrent run of a fire the shell grew no scratch for"
+                    .to_string(),
+            })?;
         Ok((seat, scratch))
     }
 
@@ -1196,14 +1325,20 @@ impl<'c> Run<'c> {
     }
 
     /// The extended rows' boundaries: what an extended op reads its lanes by.
-    pub(crate) fn rs_ext_csr(&self, op: &'static str) -> Result<Tensor, crate::kernels_cuda::Error> {
+    pub(crate) fn rs_ext_csr(
+        &self,
+        op: &'static str,
+    ) -> Result<Tensor, crate::kernels_cuda::Error> {
         Ok(self.rs_laid(op)?.csr)
     }
 
     /// The stream context an extended op launches on: armed with the
     /// extended rows' live words, which carry the window's place in the
     /// fire's extended run.
-    pub(crate) fn rs_ext_ctx(&self, op: &'static str) -> Result<&'c Ctx, crate::kernels_cuda::Error> {
+    pub(crate) fn rs_ext_ctx(
+        &self,
+        op: &'static str,
+    ) -> Result<&'c Ctx, crate::kernels_cuda::Error> {
         let layout = self.rs_laid(op)?;
         let ctx = self.ctx();
         ctx.arm_stage(layout.ext_win);
@@ -1424,7 +1559,8 @@ impl<'c> Run<'c> {
         &self,
         op: &'static str,
         planes: &[crate::store::rs::Plane],
-    ) -> Result<Option<(crate::kernels_cuda::ssm::Carry, Tensor, u32)>, crate::kernels_cuda::Error> {
+    ) -> Result<Option<(crate::kernels_cuda::ssm::Carry, Tensor, u32)>, crate::kernels_cuda::Error>
+    {
         let Some(seat) = self.rs.as_ref() else {
             return Ok(None);
         };
@@ -1499,7 +1635,6 @@ impl<'c> Run<'c> {
     pub(crate) fn at_region(&self) -> u32 {
         self.place.region.get()
     }
-
 
     pub(crate) fn uncut(&self, id: ValueId) -> Tensor {
         self.whole(id)
@@ -2070,7 +2205,9 @@ impl<'c> Run<'c> {
     pub(crate) fn resolvable(&self, id: ValueId) -> bool {
         let at = id.0 as usize;
         match self.values.get(at).map(|decl| &decl.def) {
-            Some(Def::Op(_) | Def::Merge(_)) => self.arena.slots.get(at).copied().flatten().is_some(),
+            Some(Def::Op(_) | Def::Merge(_)) => {
+                self.arena.slots.get(at).copied().flatten().is_some()
+            }
             Some(Def::Weight(w)) => matches!(
                 self.weights.0.get(*w as usize).copied().flatten(),
                 Some(WeightRow::Dense(_) | WeightRow::Ordered(_))
@@ -2273,11 +2410,15 @@ impl<'c> Run<'c> {
                     None => panic!("value {at} is weight {row}, which the shell has not bound"),
                 }
             }
-            Def::Op(_) | Def::Merge(_) => {
-                self.arena.slots.get(at).copied().flatten().unwrap_or_else(|| {
+            Def::Op(_) | Def::Merge(_) => self
+                .arena
+                .slots
+                .get(at)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| {
                     panic!("value {at} has no arena slot, which the compiler should have cut")
-                })
-            }
+                }),
             Def::Cache(_) => panic!(
                 "value {at} is a cache row; it resolves to a pool through `Run::pool`, \
                  never to a tensor"
@@ -2615,7 +2756,6 @@ impl<'c> Run<'c> {
             ),
         }
     }
-
 
     pub(crate) fn pool_absolute(&self, id: ValueId) -> KvPool {
         let pool = self.pool(id);
@@ -3133,12 +3273,7 @@ impl<'c> Run<'c> {
     /// Whether unified `Attn::Plan` should build a `DecodePlan` vs. a
     /// `PrefillPlan` for this window, subsuming the retired `grouped_decode.rs`
     /// wide-GQA rewrite in-place at dispatch time.
-    pub(crate) fn plan_as_decode(
-        &self,
-        plan: ValueId,
-        shape: Shape,
-        window: Option<u32>,
-    ) -> bool {
+    pub(crate) fn plan_as_decode(&self, plan: ValueId, shape: Shape, window: Option<u32>) -> bool {
         use poem_ir::{Attn, Operation};
         let mut any_reader = false;
         let mut all_readout_rows = true;
@@ -3191,9 +3326,8 @@ impl<'c> Run<'c> {
             let _ = window;
             if plain_for_grouped && shape.num_kv_heads > 0 {
                 let group = shape.num_q_heads / shape.num_kv_heads;
-                let vector_lds_bytes = (u64::from(group) * u64::from(shape.head_dim) * 2
-                    + u64::from(group) * 2)
-                    * 4;
+                let vector_lds_bytes =
+                    (u64::from(group) * u64::from(shape.head_dim) * 2 + u64::from(group) * 2) * 4;
                 if group > 16 && (!has_lse || vector_lds_bytes > 65_536) {
                     return false;
                 }

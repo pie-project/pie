@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use client_api::props::{self, Props};
+use client::props::{self, Props};
 
 use crate::inferlet::process::ProcessId;
 use crate::store::kv::{KvStore, hash};

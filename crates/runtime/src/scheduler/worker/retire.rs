@@ -119,7 +119,7 @@ impl BatchScheduler {
         in_flight_launches: &mut VecDeque<PendingLaunchBatch>,
         instances: &mut HashMap<::engine::InstanceId, TrackedInstance>,
         stats: &Arc<SchedulerStats>,
-        frame_policy: &mut FramePolicy,
+        frame_policy: &mut CohortScheduler,
         held: &mut Vec<HeldForPlacement>,
         refused_once: &mut HashSet<u32>,
         engine_id: EngineId,
@@ -149,7 +149,8 @@ impl BatchScheduler {
                 "fire retired"
             );
             tracing::debug!("retire lanes={}", retired.requests.len(),);
-            frame_policy.on_frame_retired(retired.requests.iter().filter_map(|r| r.pipeline_id));
+            let faulted = launch_failure.is_some() || matches!(result, Some(Err(_)));
+            frame_policy.on_frame_retired_wave(retired.wave_slot, &retired.step_lanes, faulted);
             for request in &retired.requests {
                 if let Some(instance) = instances.get_mut(&request.instance_id) {
                     instance.in_flight = instance.in_flight.saturating_sub(1);
@@ -339,7 +340,7 @@ impl BatchScheduler {
         in_flight_launches: &mut VecDeque<PendingLaunchBatch>,
         instances: &mut HashMap<::engine::InstanceId, TrackedInstance>,
         in_flight_control: &mut InFlightControls,
-        frame_policy: &mut FramePolicy,
+        frame_policy: &mut CohortScheduler,
         rollback_tx: &SchedTx,
         engine_id: EngineId,
     ) {
@@ -368,7 +369,7 @@ impl BatchScheduler {
         commit: LaneCommit,
         in_flight_control: &mut InFlightControls,
         instances: &mut HashMap<::engine::InstanceId, TrackedInstance>,
-        frame_policy: &mut FramePolicy,
+        frame_policy: &mut CohortScheduler,
         rollback_tx: &SchedTx,
         engine_id: EngineId,
     ) {

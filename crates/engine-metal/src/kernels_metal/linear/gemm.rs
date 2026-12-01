@@ -306,7 +306,9 @@ fn mpp(
     (bm, bn): (u32, u32),
 ) -> Result<(), Error> {
     let simdgroups = 4;
-    let entry = crate::kernels_metal::linear::qmm::symbol(&format!("dense_gemm_mpp_m{bm}_n{bn}_s{simdgroups}"));
+    let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
+        "dense_gemm_mpp_m{bm}_n{bn}_s{simdgroups}"
+    ));
     let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
         "PIE_DENSE_MPP_POINT(\"{entry}\",{bm},{bn},{simdgroups})"
     ));

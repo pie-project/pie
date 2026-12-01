@@ -21,7 +21,13 @@ impl Exports {
     ) -> Result<Exports> {
         let outputs = poem_exec::feeds::class_outputs(trace, compiled, context, page_size)
             .map_err(Fault::Recipe)?;
-        if outputs.is_empty() {
+        let has_pp_send = trace.nodes.iter().any(|n| {
+            matches!(
+                n.op,
+                poem_ir::Operation::Collective(poem_ir::Collective::Send { .. })
+            )
+        });
+        if outputs.is_empty() && !has_pp_send {
             return Err(Fault::Unbound {
                 what: "no output, so a fire would compute nothing a reader can take".to_string(),
             });
@@ -267,9 +273,7 @@ pub(crate) fn plain_of(
             .iter()
             .any(|out| out.classes.contains(class) && !plain_names.contains(out.decl.name.as_str()))
     };
-    poem_ir::ClassSet::of((0..landing.len()).filter(|&class| {
-        plain(class) || (landing[class].iter().any(drafts_only) && drafter(class))
-    }))
+    engine::load::armed::lattice_classes(landing, drafter)
 }
 
 /// The classes only adapted requests land in: their lanes run the
@@ -280,13 +284,6 @@ pub(crate) fn adapted_of(landing: &[Vec<poem_ir::Request>]) -> poem_ir::ClassSet
     poem_ir::ClassSet::of((0..landing.len()).filter(|&class| {
         !landing[class].is_empty() && landing[class].iter().all(poem_ir::Request::has_adapter)
     }))
-}
-
-/// Whether only its query length and its reading the pass's drafts set
-/// this request apart.
-#[must_use]
-pub(crate) fn drafts_only(request: &poem_ir::Request) -> bool {
-    request.drafts() && request.departures() == usize::from(request.query_len() != 1) + 1
 }
 
 #[must_use]
@@ -330,7 +327,10 @@ pub(crate) fn regions_shifting(trace: &Trace, compiled: &CompiledModel) -> Vec<b
         .iter()
         .map(|region| {
             region.nodes.clone().all(|node| {
-                covered_shifting.get(node as usize).copied().unwrap_or(false)
+                covered_shifting
+                    .get(node as usize)
+                    .copied()
+                    .unwrap_or(false)
                     || trace.nodes.get(node as usize).is_some_and(|node| {
                         let name = poem_ir::Operands::name(&node.op);
                         crate::shifted(&node.op) || crate::PLANNED.contains(&name)
@@ -377,6 +377,64 @@ pub(crate) fn regions_staging(trace: &Trace, compiled: &CompiledModel) -> Vec<bo
             })
         })
         .collect()
+}
+
+/// Classifies a collective region's execution capability:
+/// - Device-transport collectives (`CudaIpc`, `HipIpc`, `Nccl`, `Rccl`) are
+///   [`poem_ir::ExecCapability::CaptureSafe`] and capture directly inside CUDA/HIP graphs.
+/// - Host-staged collectives routed over [`comm::HostBridge`] are
+///   [`poem_ir::ExecCapability::EagerOnly`] and run as `Admit::Island` stretches.
+#[must_use]
+pub(crate) fn collective_exec_capability(host_staged: bool) -> poem_ir::ExecCapability {
+    if host_staged {
+        poem_ir::ExecCapability::EagerOnly
+    } else {
+        poem_ir::ExecCapability::CaptureSafe
+    }
+}
+
+/// Regions containing host-bridged `comm` collectives (`Send`/`Recv` or
+/// `AllReduce`/`AllGather`/`ReduceScatter` routed over [`comm::HostBridge`]).
+/// Classified as [`poem_ir::ExecCapability::EagerOnly`] and admitted as
+/// [`crate::window::Admit::Island`] so surrounding compute layers capture and
+/// replay as graphs while host-side network/SHM I/O executes in place between
+/// captured graph stretches.
+#[must_use]
+pub(crate) fn regions_host_comm(
+    trace: &Trace,
+    compiled: &CompiledModel,
+    host_comm: Option<&comm::HostBridge>,
+) -> Vec<bool> {
+    let Some(hc) = host_comm else {
+        return Vec::new();
+    };
+    let flags: Vec<bool> = compiled
+        .template()
+        .iter()
+        .map(|region| {
+            let host_staged = region.nodes.clone().any(|node| {
+                trace
+                    .nodes
+                    .get(node as usize)
+                    .is_some_and(|node| match &node.op {
+                        poem_ir::Operation::Collective(
+                            poem_ir::Collective::Send { comm, .. }
+                            | poem_ir::Collective::Recv { comm, .. }
+                            | poem_ir::Collective::AllReduce { comm, .. }
+                            | poem_ir::Collective::AllGather { comm, .. }
+                            | poem_ir::Collective::ReduceScatter { comm, .. },
+                        ) => hc.has_channel(*comm),
+                        _ => false,
+                    })
+            });
+            collective_exec_capability(host_staged) == poem_ir::ExecCapability::EagerOnly
+        })
+        .collect();
+    if flags.contains(&true) {
+        flags
+    } else {
+        Vec::new()
+    }
 }
 
 #[must_use]

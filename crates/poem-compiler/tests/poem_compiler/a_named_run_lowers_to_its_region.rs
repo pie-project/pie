@@ -2,10 +2,10 @@
 //! forms over it: flux2-mini's rotation over four position axes and its gated MLP's activation
 //! over the packed `[gate | up]` row.
 
-use poem_loop::Shape;
-use poem_loop::interp::{Arg, eval};
 use poem_compiler::fuse::chain::{chains, lower_run};
 use poem_ir::{Elemwise, Operation, Platform, Trace};
+use poem_loop::Shape;
+use poem_loop::interp::{Arg, eval};
 
 fn flux2_mini() -> Trace {
     poem_compiler::catalog::repository()
@@ -56,10 +56,9 @@ fn a_rotation_over_position_axes_lowers_with_its_positions_as_scalars() {
     // at position 0 every pair turns by nothing
     let zero = run(&vec![0.0; axes]);
     assert!(
-        zero.iter()
-            .zip(&x)
-            .all(|(a, b)| (a - poem_loop::skeleton::round_bf16(*b)).abs()
-                <= 1e-6 * b.abs().max(1.0))
+        zero.iter().zip(&x).all(
+            |(a, b)| (a - poem_loop::skeleton::round_bf16(*b)).abs() <= 1e-6 * b.abs().max(1.0)
+        )
     );
     // else each interleaved pair of an axis at theta^(-2w / dim) times its position
     let pos = [0.0, 3.0, 5.0, 7.0];

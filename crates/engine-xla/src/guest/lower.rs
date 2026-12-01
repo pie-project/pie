@@ -16,10 +16,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use crate::lower::stablehlo::hlo::{Cmp, Elem, Fold, Func, Malformed, ScatterDims, Ty, Val};
 use eta_compiler::codegen::launch::{LaunchOp, LaunchPackage, ValueOrigin};
 use eta_ir::op::tags;
 use eta_ir::{Dtype, RngKind, rng};
-use crate::lower::stablehlo::hlo::{Cmp, Elem, Fold, Func, Malformed, ScatterDims, Ty, Val};
 
 /// Why a stage has no StableHLO form.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2147,27 +2147,31 @@ impl Lower<'_> {
                 // level's lanes up to a pivot index. Both are found by
                 // bisection, a masked reduce a round, without a sort
                 // (v6e census, sampled c64: the sort was most of the step).
-                let cut = Box::new(move |f: &mut Func| -> crate::lower::stablehlo::hlo::Built<Vec<Val>> {
-                    let keep = nucleus_prefix(f, x, key, p, per_row, &grid)?;
-                    Ok(vec![f.convert(keep, Elem::I32)])
-                })
+                let cut = Box::new(
+                    move |f: &mut Func| -> crate::lower::stablehlo::hlo::Built<Vec<Val>> {
+                        let keep = nucleus_prefix(f, x, key, p, per_row, &grid)?;
+                        Ok(vec![f.convert(keep, Elem::I32)])
+                    },
+                )
                     as Box<dyn FnOnce(&mut Func) -> crate::lower::stablehlo::hlo::Built<Vec<Val>>>;
                 // With a negative lane the mass before a lane need not grow:
                 // the lanes in order, their verdicts sorted back by index.
-                let general = Box::new(move |f: &mut Func| -> crate::lower::stablehlo::hlo::Built<Vec<Val>> {
-                    let index = f.iota(Elem::I32, &grid, 2);
-                    let sorted = f.sort(&[key, index], 2, true, |f, a, b| {
-                        f.compare(Cmp::Gt, a[0], b[0])
-                    })?;
-                    let values = key_value_of(f, sorted[0])?;
-                    let before = scan_sum_exclusive(f, values)?;
-                    let kept = f.compare(Cmp::Lt, before, p)?;
-                    let kept = f.convert(kept, Elem::I32);
-                    let back = f.sort(&[sorted[1], kept], 2, false, |f, a, b| {
-                        f.compare(Cmp::Lt, a[0], b[0])
-                    })?;
-                    Ok(vec![back[1]])
-                })
+                let general = Box::new(
+                    move |f: &mut Func| -> crate::lower::stablehlo::hlo::Built<Vec<Val>> {
+                        let index = f.iota(Elem::I32, &grid, 2);
+                        let sorted = f.sort(&[key, index], 2, true, |f, a, b| {
+                            f.compare(Cmp::Gt, a[0], b[0])
+                        })?;
+                        let values = key_value_of(f, sorted[0])?;
+                        let before = scan_sum_exclusive(f, values)?;
+                        let kept = f.compare(Cmp::Lt, before, p)?;
+                        let kept = f.convert(kept, Elem::I32);
+                        let back = f.sort(&[sorted[1], kept], 2, false, |f, a, b| {
+                            f.compare(Cmp::Lt, a[0], b[0])
+                        })?;
+                        Ok(vec![back[1]])
+                    },
+                )
                     as Box<dyn FnOnce(&mut Func) -> crate::lower::stablehlo::hlo::Built<Vec<Val>>>;
                 let verdict = self.f.case(branch, &[out_ty], vec![cut, general])?;
                 let zero = self.f.const_i(Elem::I32, 0, &grid);

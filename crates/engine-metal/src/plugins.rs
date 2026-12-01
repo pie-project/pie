@@ -127,6 +127,13 @@ impl LoadedMetalPacks {
         let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
             return Ok(false);
         };
+        // On a recurrent window the gate prep lands over the extended rows,
+        // or hands itself to the scan that reads it (`DispatchFused`'s arm):
+        // a launch over the window's own rows would do neither, and the scan
+        // would find no extended gates.
+        if spec.symbol == "fused.gdn_gates" && run.rs_seat().is_some() {
+            return Ok(false);
+        }
 
         let bucket_rows = rows.max(1);
         let cache_key = plan_key(run, call, spec_idx, bucket_rows);
@@ -156,6 +163,25 @@ impl LoadedMetalPacks {
         let Some(plan) = plan_opt else {
             return Ok(false);
         };
+        // A kernel that updates its output in place reads it as the input it
+        // declares it may share: where the plan did not admit that alias (the
+        // input is held, or read past the match), the output is its own
+        // memory and starts as a copy of the input, as the Rust arms copy it.
+        let slots = self.slots.get(&call.symbol);
+        for (out_slot, in_slot) in &spec.inplace {
+            let (Some(out_v), Some(in_v)) = (
+                find_out_slot(call, slots, out_slot),
+                find_in_slot(call, slots, in_slot),
+            ) else {
+                continue;
+            };
+            let src = run.tensor(in_v).map_err(crate::error::kernel)?;
+            let dst = run.tensor(out_v).map_err(crate::error::kernel)?;
+            if !run.same_rows(src, dst) {
+                let copied = crate::kernels_metal::gather::concat_cols(run.ctx(), &[src], dst);
+                run.settled(copied).map_err(crate::error::kernel)?;
+            }
+        }
         self.execute_plan(run, call, cfg, &plan, bucket_rows)
     }
 
@@ -449,9 +475,25 @@ fn build_call_snapshot_from_run(
     Ok(snap)
 }
 
+/// How many rows of the call's first output one token takes: a value laid
+/// `k` rows a token (an expert select's routes) fans `k` (`call.fan`), as
+/// CUDA's `plane_fan` reads it.
+fn call_fan(run: &Run<'_>, call: &BoundCall) -> u32 {
+    let Some(out) = call.outs.iter().flatten().next() else {
+        return 1;
+    };
+    match run.values().get(out.0 as usize).map(|decl| &decl.ty) {
+        Some(poem_ir::Ty::Tensor { shape, .. }) => match shape.first() {
+            Some(poem_ir::Dim::TokensTimes(k)) => (*k).max(1),
+            _ => 1,
+        },
+        _ => 1,
+    }
+}
+
 /// What `configure(call, dev)` reads of a call, hashed: the spec, the bucket,
-/// each operand's id, width (or rows, for a column), and dtype, and every
-/// attribute. Every input of [`build_call_snapshot_from_run`] is in it, so a
+/// the fan, each operand's id, width (or rows, for a column), and dtype, and
+/// every attribute. Every input of [`build_call_snapshot_from_run`] is in it, so a
 /// cached plan is the plan this call would configure.
 /// How many rows of the call's first output one token takes: a value laid
 /// `k` rows a token (an expert select's routes) fans `k` (`call.fan`).
@@ -529,10 +571,104 @@ fn find_attr<'a>(
     call.attrs.get(idx)
 }
 
+/// Resolves a Metal kernel `(file, entrypoint)` registered in `kernels/metal/**/*.poem`
+/// via `PoemConfigure` (no hardcoded `.metal` file paths at call sites), memoized by
+/// `(symbol, slot, dtype)`.
+pub(crate) fn resolve_manifest_fire(
+    symbol: &'static str,
+    slot: &'static str,
+    dtype: ::dtype::Dtype,
+) -> Result<Fire, crate::kernels_metal::error::Error> {
+    type ManifestKey = (&'static str, &'static str, ::dtype::Dtype);
+    type ManifestCache = HashMap<ManifestKey, (&'static str, &'static str)>;
+    static CACHE: LazyLock<Mutex<ManifestCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Some(&(file, entry)) = CACHE
+        .lock()
+        .expect("metal manifest cache lock")
+        .get(&(symbol, slot, dtype))
+    {
+        return Ok(Fire::at(file, entry));
+    }
+
+    let specs = poem_compiler::kernels::builtin_specs("metal");
+    let spec = specs
+        .iter()
+        .find(|s| s.symbol == symbol)
+        .ok_or(crate::kernels_metal::error::Error::Unsupported { op: symbol })?;
+    let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+        return Err(crate::kernels_metal::error::Error::Unsupported { op: symbol });
+    };
+    let mut call = CallSnapshot {
+        symbol: symbol.to_owned(),
+        bucket_rows: 1,
+        ..Default::default()
+    };
+    call.dtypes.insert(slot.to_owned(), dtype);
+    call.cols.insert(slot.to_owned(), 1);
+    let dev = metal_dev_snapshot();
+    let plan = eval_configure_variants(cfg, &call, &dev)
+        .map_err(|_| crate::kernels_metal::error::Error::Unsupported { op: symbol })?
+        .ok_or(crate::kernels_metal::error::Error::DtypeUnsupported { op: symbol, dtype })?;
+    let Some(PassOp::Launch(pass)) = plan.passes.first() else {
+        return Err(crate::kernels_metal::error::Error::Unsupported { op: symbol });
+    };
+    let canonical_file = crate::kernels_metal::sources::SOURCES
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|&name| name == pass.source || name.ends_with(&format!("/{}", pass.source)))
+        .unwrap_or_else(|| intern_static(&pass.source));
+    let entry = intern_static(&pass.entry);
+    CACHE
+        .lock()
+        .expect("metal manifest cache lock")
+        .insert((symbol, slot, dtype), (canonical_file, entry));
+    Ok(Fire::at(canonical_file, entry))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use poem_ir::Dtype;
+
+    /// The covers `kernels/metal/arms.poem` declares for engine-metal's Rust
+    /// arms (a configure that launches nothing): a stopgap each real manifest
+    /// replaces, so the list changes only by an edit here.
+    #[test]
+    fn the_rust_arm_declarations_are_the_pinned_list() {
+        let mut declared: Vec<&str> = crate::specs()
+            .iter()
+            .filter(|spec| {
+                matches!(&spec.impl_, KernelImpl::PoemConfigure(cfg)
+                    if cfg.variants.iter().any(|v| v.configure_fn == "_metal_arm"))
+            })
+            .map(|spec| spec.symbol.as_str())
+            .collect();
+        declared.sort_unstable();
+        assert_eq!(
+            declared,
+            [
+                "fused.hadamard",
+                "fused.hc_collapse",
+                "fused.hc_fold",
+                "fused.hc_gates",
+                "fused.index_layernorm_rope",
+                "fused.index_rope",
+                "fused.matmul_swiglu_matmul",
+                "fused.mla_latents_rope",
+                "fused.moe_bias_sum",
+                "fused.moe_sigmoid_gate_add",
+                "fused.norm_gate",
+                "fused.res_blend",
+            ]
+        );
+        // Each is one an arm fires.
+        for symbol in declared {
+            assert!(
+                crate::dispatch::fires_symbol(symbol),
+                "{symbol} is declared for a Rust arm none has"
+            );
+        }
+    }
 
     /// Every `.metal` file a built-in Metal manifest names (as `source = ...`
     /// or bound to a name first) resolves, with its includes, through the key
@@ -623,5 +759,33 @@ mod tests {
                 (2, crate::kernels_metal::encode::FunctionConst::Bool(true)),
             ]
         );
+    }
+
+    #[test]
+    fn metal_tp_and_embed_vocab_shard_resolve_via_manifest() {
+        let f_copy =
+            resolve_manifest_fire("collective.tp_copy", "x", Dtype::Bf16).expect("tp_copy bf16");
+        assert_eq!(f_copy.file, "tp/exchange.metal");
+        assert_eq!(f_copy.entrypoint, "tp_copy_bfloat16");
+
+        let f_sum =
+            resolve_manifest_fire("collective.tp_sum", "x", Dtype::F32).expect("tp_sum f32");
+        assert_eq!(f_sum.file, "tp/exchange.metal");
+        assert_eq!(f_sum.entrypoint, "tp_sum_float32");
+
+        let f_gather =
+            resolve_manifest_fire("collective.tp_gather", "x", Dtype::U32).expect("tp_gather u32");
+        assert_eq!(f_gather.file, "tp/exchange.metal");
+        assert_eq!(f_gather.entrypoint, "tp_gather_uint32");
+
+        let f_rows = resolve_manifest_fire("collective.tp_gather_rows", "x", Dtype::F16)
+            .expect("tp_gather_rows f16");
+        assert_eq!(f_rows.file, "tp/exchange.metal");
+        assert_eq!(f_rows.entrypoint, "tp_gather_rows_float16");
+
+        let f_embed = resolve_manifest_fire("gather.embed_vocab_shard", "x", Dtype::Bf16)
+            .expect("embed_vocab_shard bf16");
+        assert_eq!(f_embed.file, "gather/embed.metal");
+        assert_eq!(f_embed.entrypoint, "embed_vocab_shard_bfloat16");
     }
 }

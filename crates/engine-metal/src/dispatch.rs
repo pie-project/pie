@@ -4,7 +4,7 @@ mod attn;
 mod collective;
 mod custom;
 #[cfg(test)]
-pub(crate) use custom::refuses_symbol;
+pub(crate) use custom::{fires_symbol, refuses_symbol};
 mod elemwise;
 mod gather;
 mod linear;

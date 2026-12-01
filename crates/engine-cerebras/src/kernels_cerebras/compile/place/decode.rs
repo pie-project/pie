@@ -3,7 +3,9 @@
 //! [`Solution`].
 
 use super::{BlockKind, NetKind, Problem, Solution};
-use crate::kernels_cerebras::compile::block::{band, head, head_groups, ple, shared_kv, token_loop, units};
+use crate::kernels_cerebras::compile::block::{
+    band, head, head_groups, ple, shared_kv, token_loop, units,
+};
 use crate::kernels_cerebras::compile::floor::{Coord, Floor, Grid};
 use crate::kernels_cerebras::compile::role::PeRole;
 use crate::kernels_cerebras::compile::wiring::{Link, Wiring};
@@ -13,7 +15,8 @@ type R<T> = Result<T, String>;
 /// A link's net kind, by its classes.
 fn kind(l: &Link) -> NetKind {
     let cs = l.classes();
-    let any = |of: &[crate::kernels_cerebras::compile::wiring::Class]| cs.iter().any(|c| of.contains(c));
+    let any =
+        |of: &[crate::kernels_cerebras::compile::wiring::Class]| cs.iter().any(|c| of.contains(c));
     if any(&[
         units::HANDOFF_OUT,
         units::HANDOFF_IN,
@@ -137,10 +140,14 @@ pub fn floor(p: &Problem, floor: &Floor, s: &Solution) -> R<Floor> {
         out.head.root = super::shift(floor.head.root, d)?;
         out.head.ctl = match floor.head.ctl {
             crate::kernels_cerebras::compile::floor::CtlLine::Column(x) => {
-                crate::kernels_cerebras::compile::floor::CtlLine::Column(super::shift(Coord::new(x, 0), (d.0, 0))?.x)
+                crate::kernels_cerebras::compile::floor::CtlLine::Column(
+                    super::shift(Coord::new(x, 0), (d.0, 0))?.x,
+                )
             }
             crate::kernels_cerebras::compile::floor::CtlLine::Row(y) => {
-                crate::kernels_cerebras::compile::floor::CtlLine::Row(super::shift(Coord::new(0, y), (0, d.1))?.y)
+                crate::kernels_cerebras::compile::floor::CtlLine::Row(
+                    super::shift(Coord::new(0, y), (0, d.1))?.y,
+                )
             }
         };
     }

@@ -27,11 +27,11 @@
 //! instance. It names pool pages only, never a physical page, so a restored
 //! search continues as it was.
 
+use crate::kernels_slang::runtime::beam as kb;
 use engine::program::ScratchPlace;
 use eta_compiler::codegen::launch::LaunchPackage;
-use crate::kernels_slang::runtime::beam as kb;
 
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::guest::state::{BeamLayout, Placed};
 use crate::inputs::BeamRoom;
@@ -67,7 +67,7 @@ pub fn lanes_of(package: &LaunchPackage) -> Option<u32> {
 
 /// A beam group's resident state where the runtime placed it.
 #[derive(Debug, Clone)]
-pub struct Resident<B: Backend> {
+pub struct Resident<B: GpuApi> {
     placed: Placed<B>,
     layout: BeamLayout,
 }
@@ -85,7 +85,7 @@ fn one_span(place: &ScratchPlace, what: &str) -> Result<()> {
     }
 }
 
-impl<B: Backend> Resident<B> {
+impl<B: GpuApi> Resident<B> {
     /// The state of `layout` at the head of `place` (the binding's place),
     /// cleared: room another owner left until then, and the first fire
     /// primes a state of zeros.
@@ -162,7 +162,7 @@ impl<B: Backend> Resident<B> {
 /// that put them landed into it), or the device cell a pass still on the
 /// queue writes, copied into the store behind it.
 #[derive(Debug)]
-pub enum Parents<B: Backend> {
+pub enum Parents<B: GpuApi> {
     Host(Vec<u32>),
     Cell(DeviceCell<B>),
 }
@@ -170,7 +170,7 @@ pub enum Parents<B: Backend> {
 /// A beam group of a fire: one instance's lanes, beam `b` its lane
 /// `lanes[b]` of the fire.
 #[derive(Debug)]
-pub struct Group<B: Backend> {
+pub struct Group<B: GpuApi> {
     pub instance: engine::InstanceId,
     /// Its state's first word in the pool, and its layout.
     pub state: u32,
@@ -236,7 +236,7 @@ pub struct RsStaged<'a> {
 /// What a fire's beam groups have the device run, and the store words the
 /// host writes for them.
 #[derive(Debug)]
-pub struct Planned<'a, B: Backend> {
+pub struct Planned<'a, B: GpuApi> {
     /// Words the host writes, each run from its first word in the store.
     pub writes: Vec<(u32, Vec<u32>)>,
     /// Device cells copied into the store ahead of the step: the cell and
@@ -262,7 +262,7 @@ pub struct Planned<'a, B: Backend> {
     pub top_page: Option<u32>,
 }
 
-impl<B: Backend> Planned<'_, B> {
+impl<B: GpuApi> Planned<'_, B> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.steps == 0
@@ -325,7 +325,7 @@ impl Part {
 /// Plans `groups` over the fire as `staged`: `seat(lane)` a beam's lane as
 /// staged, `translation(refs)` a working set's table's slot refs as page
 /// ids.
-pub fn plan<'a, B: Backend>(
+pub fn plan<'a, B: GpuApi>(
     groups: &'a [Group<B>],
     staged: &Staged<'_>,
     seat: &dyn Fn(usize) -> Option<Seat>,

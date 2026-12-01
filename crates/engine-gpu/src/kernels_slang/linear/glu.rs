@@ -2,7 +2,9 @@
 //! forms, `linear.glu` packed and split, `linear.gelu_tanh`) from
 //! `kernels/linear/glu.slang`, a pair of columns a lane.
 
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, elementwise_rows, refuse};
+use crate::kernels_slang::encode::{
+    Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, elementwise_rows, refuse,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 

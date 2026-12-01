@@ -15,9 +15,9 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::emit::{Cx, Emit, Env};
 use crate::handle::Tensor;
-use dtype::Dtype;
 use crate::lower::stablehlo::elem_of;
 use crate::lower::stablehlo::hlo::{Func, Ty, Val, bf16_bits};
+use dtype::Dtype;
 
 use crate::pjrt::{Arg, Client, ElementType};
 
@@ -268,7 +268,9 @@ impl Bench {
             return Ok(None);
         };
         let tracer = Tracer {
-            tuning: self.tuning.unwrap_or(crate::lower::stablehlo::tuning::Tuning::DEFAULT),
+            tuning: self
+                .tuning
+                .unwrap_or(crate::lower::stablehlo::tuning::Tuning::DEFAULT),
             func: RefCell::new(Func::new("main")),
             env: RefCell::new(Roots {
                 shapes: self
@@ -381,7 +383,9 @@ impl Bench {
             return Ok(false);
         };
         let tracer = Tracer {
-            tuning: self.tuning.unwrap_or(crate::lower::stablehlo::tuning::Tuning::DEFAULT),
+            tuning: self
+                .tuning
+                .unwrap_or(crate::lower::stablehlo::tuning::Tuning::DEFAULT),
             func: RefCell::new(Func::new("main")),
             env: RefCell::new(Roots {
                 shapes: self
@@ -451,7 +455,12 @@ impl Env for Roots {
         Ok(v)
     }
 
-    fn write(&mut self, f: &mut Func, t: Tensor, v: Val) -> Result<(), crate::lower::stablehlo::Error> {
+    fn write(
+        &mut self,
+        f: &mut Func,
+        t: Tensor,
+        v: Val,
+    ) -> Result<(), crate::lower::stablehlo::Error> {
         let (dtype, rows, width) = self.shapes[t.buf as usize];
         let want = Ty::new(
             elem_of("bench.write", dtype)?,

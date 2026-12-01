@@ -3,11 +3,13 @@ resolver = "3"
 members = [
     "crates/builtins",
     "crates/runtime",
-    "crates/runtime-sys",
+    "crates/tune",
     "crates/controller",
     "crates/units",
     "crates/gateway",
-    "crates/worker",
+    "crates/node",
+    "crates/pool",
+    "crates/server",
     "crates/client",
     "crates/transport",
     "crates/tokenizer",
@@ -15,15 +17,16 @@ members = [
     "crates/waker",
     "crates/ids",
     "crates/state",
+    "crates/comm",
     "crates/engine-cpu",
+    "crates/backend-cpu",
     "crates/dtype",
     "crates/profile",
     "crates/profile-macros",
 
-    "crates/client-api",
-    "crates/controller-api",
-    "crates/worker-api",
+    "crates/fabric",
     "crates/engine",
+    "crates/shard",
 
     "crates/poem-exec",
     "crates/eta-exec",
@@ -38,11 +41,12 @@ members = [
 
     "crates/inferlet",
     "crates/inferlet-macros",
-    "crates/plex-host",
+    "crates/policy",
     "crates/wasmtime-web",
 
     "crates/poem-ir",
     "crates/poem-ir-macros",
+    "crates/comm",
     "crates/poem",
     "crates/poem-compiler",
     "crates/pie-kernel-abi",
@@ -67,11 +71,13 @@ members = [
 default-members = [
     "crates/builtins",
     "crates/runtime",
-    "crates/runtime-sys",
+    "crates/tune",
     "crates/controller",
     "crates/units",
     "crates/gateway",
-    "crates/worker",
+    "crates/node",
+    "crates/pool",
+    "crates/server",
     "crates/client",
     "crates/transport",
     "crates/tokenizer",
@@ -79,18 +85,20 @@ default-members = [
     "crates/waker",
     "crates/ids",
     "crates/state",
+    "crates/comm",
     "crates/engine-cpu",
+    "crates/backend-cpu",
     "crates/dtype",
     "crates/profile",
     "crates/profile-macros",
-    "crates/client-api",
-    "crates/controller-api",
-    "crates/worker-api",
+    "crates/fabric",
     "crates/engine",
+    "crates/shard",
     "crates/poem-exec",
     "crates/eta-exec",
     "crates/poem-ir",
     "crates/poem-ir-macros",
+    "crates/comm",
     "crates/poem",
     "crates/poem-compiler",
     "crates/pie-kernel-abi",
@@ -113,7 +121,6 @@ exclude = [
     "examples",
     "crates/builtins/inferlets",
     "crates/builtins/policies",
-    "crates/plex-sdk",
     ".claude",
 ]
 
@@ -144,29 +151,25 @@ name = "pie-gateway"
 path = "src/bin/pie-gateway.rs"
 
 [[bin]]
-name = "pie-worker"
-path = "src/bin/pie-worker.rs"
-
-[[bin]]
 name = "pie-pool"
 path = "src/bin/pie-pool.rs"
 
 [features]
 default = []
-cuda = ["engine-cuda", "worker/cuda"]
-rocm = ["engine-cuda", "worker/rocm"]
+cuda = ["engine-cuda", "server/cuda", "tune/cuda"]
+rocm = ["engine-cuda", "server/rocm", "tune/rocm"]
 # engine-cuda is built in, under `cuda` or `rocm`.
-engine-cuda = ["worker/engine-cuda"]
-metal = ["worker/metal"]
-vulkan = ["worker/vulkan"]
-wgpu = ["worker/wgpu"]
-xla = ["worker/xla"]
-cerebras = ["worker/cerebras"]
-profile-fire = ["worker/profile-fire"]
+engine-cuda = ["server/engine-cuda", "tune/engine-cuda"]
+metal = ["server/metal", "tune/metal"]
+vulkan = ["server/vulkan", "tune/vulkan"]
+wgpu = ["server/wgpu", "tune/wgpu"]
+xla = ["server/xla", "tune/xla"]
+cerebras = ["server/cerebras", "tune/cerebras"]
+profile-fire = ["server/profile-fire"]
 # Test fills of memory nothing should read; for a golden run of a release build.
-test-slot-fill = ["worker/test-slot-fill"]
+test-slot-fill = ["server/test-slot-fill"]
 # Reads peers' kv in place over NIXL (needs NIXL_PREFIX at build).
-nixl = ["worker/nixl"]
+nixl = ["server/nixl"]
 
 [dependencies]
 dirs = "7.0"
@@ -174,11 +177,13 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "tls1
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 controller = { path = "crates/controller" }
 gateway = { path = "crates/gateway" }
+node = { path = "crates/node" }
 builtins = { path = "crates/builtins" }
 tar = "0.4"
 flate2 = "1"
-worker = { path = "crates/worker", default-features = false, features = ["standalone"] }
+server = { path = "crates/server", default-features = false, features = ["standalone"] }
 runtime = { path = "crates/runtime" }
+tune = { path = "crates/tune" }
 profile = { package = "pie-profile", path = "crates/profile" }
 poem = { package = "pie-poem", path = "crates/poem" }
 poem-ir = { package = "pie-poem-ir", path = "crates/poem-ir" }
@@ -190,7 +195,7 @@ ztensor = { workspace = true }
 tokenizer = { path = "crates/tokenizer" }
 client = { package = "pie-client", path = "crates/client" }
 ids = { path = "crates/ids" }
-controller-api = { path = "crates/controller-api" }
+fabric = { path = "crates/fabric", features = ["client", "links"] }
 
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
@@ -204,10 +209,19 @@ serde_bytes = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 sha1 = "0.11"
 sha2 = "0.11"
-toml_edit = "0.25.13"
+mimalloc = { version = "0.1", features = ["local_dynamic_tls", "no_thp"] }
+tokio-util = "0.7"
 
 [dev-dependencies]
+backend-cpu = { path = "crates/backend-cpu" }
+comm = { path = "crates/comm" }
+engine = { path = "crates/engine" }
+poem-compiler = { package = "pie-poem-compiler", path = "crates/poem-compiler" }
+pool = { path = "crates/pool" }
+shard = { path = "crates/shard" }
+state = { path = "crates/state" }
 tempfile = "3"
+transport = { path = "crates/transport", features = ["tcp"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -239,3 +253,8 @@ dbg_macro = "deny"
 inherits = "release"
 lto = "thin"
 strip = "symbols"
+
+[profile.dist]
+inherits = "release-min"
+lto = "fat"
+codegen-units = 1

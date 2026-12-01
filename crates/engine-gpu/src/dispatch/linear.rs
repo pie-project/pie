@@ -1,18 +1,21 @@
 use poem_exec::{DispatchLinear, KernelError};
 use poem_ir::{Linear, Operands, ValueId};
 
-use crate::backend::{Backend, Tactics as _};
-use crate::run::Run;
+use crate::backend::{GpuApi, Tactics as _};
 use crate::kernels_slang::linear::moe::select;
+use crate::run::Run;
 
-impl<B: Backend> DispatchLinear for Run<'_, B> {
+impl<B: GpuApi> DispatchLinear for Run<'_, B> {
     fn dispatch(&mut self, op: &Linear) -> Result<(), KernelError> {
         self.linear(op).map_err(crate::error::kernel)
     }
 }
 
-impl<B: Backend> Run<'_, B> {
-    pub(super) fn glu_op(&mut self, op: &poem_ir::GluMatch) -> Result<(), crate::kernels_slang::Error> {
+impl<B: GpuApi> Run<'_, B> {
+    pub(super) fn glu_op(
+        &mut self,
+        op: &poem_ir::GluMatch,
+    ) -> Result<(), crate::kernels_slang::Error> {
         match op {
             poem_ir::GluMatch {
                 packed: Some(packed),
@@ -199,7 +202,9 @@ impl<B: Backend> Run<'_, B> {
             );
             skip += bytes.next_multiple_of(256);
             let ladder = self.qmm_ladder(act, run, bank, capacity);
-            crate::kernels_slang::linear::qmm::lm_head(self.ctx, &ladder, act, bank, run, capacity)?;
+            crate::kernels_slang::linear::qmm::lm_head(
+                self.ctx, &ladder, act, bank, run, capacity,
+            )?;
             runs.push(run);
         }
         crate::kernels_slang::gather::rows::concat_cols(self.ctx, &runs, y)
@@ -218,9 +223,12 @@ impl<B: Backend> Run<'_, B> {
                 let (act_t, w_t, y_t) = (self.tensor(*act), self.tensor(*w), self.tensor(*y));
                 if w_t.dtype == poem_ir::Dtype::F32
                     && y_t.dtype == poem_ir::Dtype::F32
-                    && let Some(m) = (1..=8u32).find(|&m| w_t.rows == 2 * m + m * m || w_t.rows == m)
+                    && let Some(m) =
+                        (1..=8u32).find(|&m| w_t.rows == 2 * m + m * m || w_t.rows == m)
                 {
-                    crate::kernels_slang::elemwise::hc_project::project(self.ctx, act_t, w_t, m, y_t)
+                    crate::kernels_slang::elemwise::hc_project::project(
+                        self.ctx, act_t, w_t, m, y_t,
+                    )
                 } else {
                     crate::kernels_slang::linear::gemm::lane(
                         self.ctx,
@@ -243,7 +251,9 @@ impl<B: Backend> Run<'_, B> {
                     let capacity = self.capacity(*act).min(self.capacity(*y));
                     let (act, y) = (self.tensor(*act), self.tensor(*y));
                     let ladder = self.qmm_ladder(act, y, bank, capacity);
-                    crate::kernels_slang::linear::qmm::matmul(self.ctx, &ladder, act, bank, y, capacity)
+                    crate::kernels_slang::linear::qmm::matmul(
+                        self.ctx, &ladder, act, bank, y, capacity,
+                    )
                 }
 
                 None => match self.maybe_stored(*w) {
@@ -283,7 +293,9 @@ impl<B: Backend> Run<'_, B> {
                         return self.logits_by_pieces(act, pieces, y, capacity);
                     }
                     let ladder = self.qmm_ladder(act, y, bank, capacity);
-                    crate::kernels_slang::linear::qmm::lm_head(self.ctx, &ladder, act, bank, y, capacity)
+                    crate::kernels_slang::linear::qmm::lm_head(
+                        self.ctx, &ladder, act, bank, y, capacity,
+                    )
                 }
 
                 None => match self.maybe_stored(*w) {
@@ -334,7 +346,9 @@ impl<B: Backend> Run<'_, B> {
                 ..
             } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             // The forms no builder makes.
-            Linear::Matmul { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            Linear::Matmul { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
             Linear::MoeRoute {
                 logits,
                 experts,
@@ -484,7 +498,9 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*weights),
             ),
             // The forms no builder makes.
-            Linear::MoeRoute { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            Linear::MoeRoute { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
             Linear::GroupRoutes { groups, routes } => {
                 crate::kernels_slang::linear::moe::route::group_routes(
                     self.ctx,
@@ -504,10 +520,12 @@ impl<B: Backend> Run<'_, B> {
                 self.tuning().routed_tier(self.tier()),
                 self.tensor(*x),
                 match self.banked(*w) {
-                    Some(bank) => crate::kernels_slang::linear::moe::select::GroupedPlane::Bank(bank),
-                    None => {
-                        crate::kernels_slang::linear::moe::select::GroupedPlane::Dense(self.tensor(*w))
+                    Some(bank) => {
+                        crate::kernels_slang::linear::moe::select::GroupedPlane::Bank(bank)
                     }
+                    None => crate::kernels_slang::linear::moe::select::GroupedPlane::Dense(
+                        self.tensor(*w),
+                    ),
                 },
                 self.tensor(*routes),
                 *groups,
@@ -632,7 +650,9 @@ impl<B: Backend> Run<'_, B> {
             }
 
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            Linear::MoeSelect { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
             Linear::LoraCorrect {
                 x,
                 bank_a,
@@ -663,12 +683,14 @@ impl<B: Backend> Run<'_, B> {
             ),
 
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            Linear::MoeCombine { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     /// A dense matmul from `act` by the weight `w` at its plane's tactic at
     /// the rows ([`crate::dense`]). A naming sink is told every way it goes: `matmul`
     /// at each tactic some fire of up to the load's most rows takes, each
@@ -677,7 +699,9 @@ impl<B: Backend> Run<'_, B> {
         &self,
         act: ValueId,
         w: ValueId,
-        matmul: impl Fn(crate::kernels_slang::linear::gemm::Tactic) -> Result<(), crate::kernels_slang::Error>,
+        matmul: impl Fn(
+            crate::kernels_slang::linear::gemm::Tactic,
+        ) -> Result<(), crate::kernels_slang::Error>,
     ) -> Result<(), crate::kernels_slang::Error> {
         let Some(names) = self.ctx.naming() else {
             let (rows, plane) = (self.tactic_rows(act), self.tensor(w));
@@ -743,7 +767,7 @@ impl<B: Backend> Run<'_, B> {
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     /// A routed matmul of `pairs` pairs: `batched` over sorted expert tiles
     /// at the device's tile rows, sort width and tier where the load
     /// reserved the routed scratch and the shape serves it (it answers
@@ -756,7 +780,10 @@ impl<B: Backend> Run<'_, B> {
         capacity: u32,
         pairs: u32,
         experts: u32,
-        batched: impl Fn(select::RoutedScratch, select::Batch) -> Result<bool, crate::kernels_slang::Error>,
+        batched: impl Fn(
+            select::RoutedScratch,
+            select::Batch,
+        ) -> Result<bool, crate::kernels_slang::Error>,
         select: impl FnOnce() -> Result<(), crate::kernels_slang::Error>,
     ) -> Result<(), crate::kernels_slang::Error> {
         let Some(scratch) = self.routed_scratch() else {

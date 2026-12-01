@@ -84,7 +84,10 @@ fn run_whole(
     name: &str,
     ins: &[(i64, i64, Vec<f32>)],
     out: (i64, i64),
-    body: impl FnOnce(&mut Body, &engine_xla::lower::stablehlo::mosaic::Blocks) -> engine_xla::lower::stablehlo::hlo::Built<()>,
+    body: impl FnOnce(
+        &mut Body,
+        &engine_xla::lower::stablehlo::mosaic::Blocks,
+    ) -> engine_xla::lower::stablehlo::hlo::Built<()>,
 ) -> Option<Vec<f32>> {
     let kernel = Kernel {
         name: name.into(),
@@ -301,7 +304,10 @@ fn run_whole3(
     name: &str,
     ins: &[(Vec<i64>, Vec<f32>)],
     out: &[i64],
-    body: impl FnOnce(&mut Body, &engine_xla::lower::stablehlo::mosaic::Blocks) -> engine_xla::lower::stablehlo::hlo::Built<()>,
+    body: impl FnOnce(
+        &mut Body,
+        &engine_xla::lower::stablehlo::mosaic::Blocks,
+    ) -> engine_xla::lower::stablehlo::hlo::Built<()>,
 ) -> Option<Vec<f32>> {
     let op = |d: &[i64]| Operand {
         array: d.to_vec(),

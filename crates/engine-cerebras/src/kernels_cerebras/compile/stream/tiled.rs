@@ -1149,7 +1149,8 @@ pub fn place_with(
 
 /// Tape PE `k`'s spans: its words of the stream (zeros past the stream's end).
 pub fn tape_spans(p: &TileProgram, k: u32) -> Vec<Span> {
-    let lo = 2 * u64::from(k) * u64::from(crate::kernels_cerebras::compile::emit::tiled::tape_words());
+    let lo =
+        2 * u64::from(k) * u64::from(crate::kernels_cerebras::compile::emit::tiled::tape_words());
     let hi = lo + 2 * u64::from(crate::kernels_cerebras::compile::emit::tiled::tape_words());
     let mut out: Vec<Span> = Vec::new();
     let mut at = 0u64; // in halves
@@ -1426,7 +1427,9 @@ pub fn emulate(p: &TileProgram, get: &dyn Fn(u32) -> R<Rows>) -> R<BTreeMap<u32,
             let b = x.to_bits();
             f32::from_bits(b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000)
         } else {
-            crate::kernels_cerebras::compile::stream::host::half_f32(crate::kernels_cerebras::compile::stream::host::half_bits(x))
+            crate::kernels_cerebras::compile::stream::host::half_f32(
+                crate::kernels_cerebras::compile::stream::host::half_bits(x),
+            )
         }
     };
     let h16 = |x: u32| -> f32 {

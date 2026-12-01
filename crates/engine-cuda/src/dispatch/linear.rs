@@ -18,8 +18,6 @@ impl DispatchLinear for Run<'_> {
 }
 
 impl Run<'_> {
-
-
     /// A `fused.anchored`: the contraction of `act` and the dense bank `w`
     /// with the epilogue the load loaded for `key` filled in, its inputs'
     /// planes read as the epilogue's kinds say, on whichever candidate the
@@ -200,19 +198,12 @@ impl Run<'_> {
             } if self.tensor(*act).dtype == Dtype::F32 => {
                 let act_t = self.tensor(*act);
                 let mut y_t = self.tensor(*y);
-                let weight = self.dense_or_decoded(
-                    "linear.matmul",
-                    *w,
-                    y_t.width,
-                    act_t.width,
-                )?;
+                let weight = self.dense_or_decoded("linear.matmul", *w, y_t.width, act_t.width)?;
                 if y_t.dtype == Dtype::F32
                     && weight.dtype == Dtype::F32
                     && let Some(streams) = (1..=crate::kernels_cuda::elemwise::hc::MAX_HC_MULT)
                         .find(|&m| {
-                            weight.rows == 2 * m + m * m
-                                || weight.rows == 2 * m
-                                || weight.rows == m
+                            weight.rows == 2 * m + m * m || weight.rows == 2 * m || weight.rows == m
                         })
                 {
                     return crate::kernels_cuda::elemwise::hc_project::project(
@@ -223,13 +214,7 @@ impl Run<'_> {
                         &mut y_t,
                     );
                 }
-                linear::lane_gemm::act_x_wt(
-                    self.ctx(),
-                    "linear.matmul",
-                    act_t,
-                    weight,
-                    &mut y_t,
-                )
+                linear::lane_gemm::act_x_wt(self.ctx(), "linear.matmul", act_t, weight, &mut y_t)
             }
             Linear::Matmul {
                 act,
@@ -453,8 +438,7 @@ impl Run<'_> {
                             usize::try_from(u64::from(per_slot_rows) * u64::from(out_dim) * 2)
                                 .unwrap_or(usize::MAX);
                         let scratch = self.ctx().scratch_stream(OP, "indexed_slots", bytes)? as u64;
-                        let mut per_slot =
-                            Tensor::new(scratch, per_slot_rows, out_dim, y_t.dtype);
+                        let mut per_slot = Tensor::new(scratch, per_slot_rows, out_dim, y_t.dtype);
                         linear::moe::matmul_select(
                             self.ctx(),
                             act_t,
@@ -565,7 +549,9 @@ impl Run<'_> {
                 &mut self.tensor(*weights),
             ),
             // The forms no builder makes.
-            Linear::MoeRoute { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
+            Linear::MoeRoute { .. } => {
+                Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
+            }
             Linear::GroupRoutes { groups, routes } => {
                 linear::moe::group_routes(self.ctx(), *groups, &mut self.tensor(*routes))
             }
@@ -701,10 +687,18 @@ impl Run<'_> {
                     }
                 }
                 let rows = x.rows * groups_nz;
-                let x =
-                    crate::kernels_cuda::tensor::Tensor::new(x.ptr, rows, x.width / groups_nz, x.dtype);
-                let mut y =
-                    crate::kernels_cuda::tensor::Tensor::new(y.ptr, rows, y.width / groups_nz, y.dtype);
+                let x = crate::kernels_cuda::tensor::Tensor::new(
+                    x.ptr,
+                    rows,
+                    x.width / groups_nz,
+                    x.dtype,
+                );
+                let mut y = crate::kernels_cuda::tensor::Tensor::new(
+                    y.ptr,
+                    rows,
+                    y.width / groups_nz,
+                    y.dtype,
+                );
                 let (bank, experts) = bank_of(self)?;
                 // One "expert" a group: the plane viewed `[groups, n * k]`, so
                 // a select that lays routes out by expert (the grouped and
@@ -712,7 +706,9 @@ impl Run<'_> {
                 let span = u64::from(bank.rows) * u64::from(bank.width);
                 let bank = match u32::try_from(span / u64::from(groups_nz)) {
                     Ok(per) if span % u64::from(groups_nz) == 0 => {
-                        crate::kernels_cuda::tensor::Tensor::new(bank.ptr, groups_nz, per, bank.dtype)
+                        crate::kernels_cuda::tensor::Tensor::new(
+                            bank.ptr, groups_nz, per, bank.dtype,
+                        )
                     }
                     _ => bank,
                 };
@@ -851,7 +847,9 @@ impl Run<'_> {
                 ..
             } => self.select_act_quant(*x, *bank, *routes, *quant, *input_scales, *y),
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
+            Linear::MoeSelect { .. } => {
+                Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
+            }
             Linear::MoeCombine {
                 routed,
                 weights: Some(weights),
@@ -865,7 +863,9 @@ impl Run<'_> {
                 &mut self.tensor(*y),
             ),
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
+            Linear::MoeCombine { .. } => {
+                Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
+            }
             Linear::LoraCorrect {
                 x,
                 bank_a,
@@ -884,14 +884,6 @@ impl Run<'_> {
             ),
         }
     }
-
-
-
-
-
-
-
-
 
     /// A quantized bank's select of `x`.
     fn select_quant(
@@ -1808,7 +1800,10 @@ fn fp8_bank_gran(atoms: Tensor, k: u32) -> Option<u32> {
 }
 
 /// A per-tensor e4m3 plane is a gathered table's, which no product reads.
-fn per_tensor_e4m3_is_a_table(op: &'static str, codes: Tensor) -> Result<(), crate::kernels_cuda::Error> {
+fn per_tensor_e4m3_is_a_table(
+    op: &'static str,
+    codes: Tensor,
+) -> Result<(), crate::kernels_cuda::Error> {
     if codes.dtype == Dtype::E4m3tensor {
         return Err(crate::kernels_cuda::Error::Backend {
             op,
@@ -1944,26 +1939,27 @@ impl Run<'_> {
                 staged.rows,
             ))
         };
-        let stage = |plane: Tensor, (at, run): (u64, u64)| -> Result<Tensor, crate::kernels_cuda::Error> {
-            let width = u64::from(plane.width);
-            let need = unique.len() as u64 * width;
-            if need > run {
-                return Err(over("an expert plane", need, run));
-            }
-            for (slot, expert) in unique.iter().enumerate() {
-                copy(
-                    at + slot as u64 * width,
-                    plane.ptr + u64::from(*expert as u32) * width,
-                    plane.width as usize,
-                )?;
-            }
-            Ok(Tensor::new(
-                at,
-                unique.len() as u32,
-                plane.width,
-                plane.dtype,
-            ))
-        };
+        let stage =
+            |plane: Tensor, (at, run): (u64, u64)| -> Result<Tensor, crate::kernels_cuda::Error> {
+                let width = u64::from(plane.width);
+                let need = unique.len() as u64 * width;
+                if need > run {
+                    return Err(over("an expert plane", need, run));
+                }
+                for (slot, expert) in unique.iter().enumerate() {
+                    copy(
+                        at + slot as u64 * width,
+                        plane.ptr + u64::from(*expert as u32) * width,
+                        plane.width as usize,
+                    )?;
+                }
+                Ok(Tensor::new(
+                    at,
+                    unique.len() as u32,
+                    plane.width,
+                    plane.dtype,
+                ))
+            };
         let staged_codes = stage(codes, lane[0])?;
         let staged_scales = stage(scales, lane[1])?;
         let staged_biases = match biases {
@@ -1988,7 +1984,6 @@ impl Run<'_> {
         )))
     }
 }
-
 
 /// The bf16 of a plane requantized to fp8b128 at load, for a fire too wide
 /// for the fp8 kernel; one a stream.

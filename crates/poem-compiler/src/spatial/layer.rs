@@ -740,10 +740,8 @@ pub fn lower(
     let name = &trace.name;
     let running: Vec<bool> = trace.nodes.iter().map(|n| runs(&n.guard)).collect();
     let (embed, partitioned) = super::partition::partition_trunk(trace, &running);
-    let block_ordinals: Vec<Option<u32>> = partitioned
-        .iter()
-        .map(|b| b.map(|id| id.ordinal))
-        .collect();
+    let block_ordinals: Vec<Option<u32>> =
+        partitioned.iter().map(|b| b.map(|id| id.ordinal)).collect();
     let first = block_ordinals.iter().position(Option::is_some);
     let embed = embed.ok_or_else(|| format!("{name}: no token embedding"))?;
     let (table, vocab, hidden) = match &trace.nodes[embed].op {

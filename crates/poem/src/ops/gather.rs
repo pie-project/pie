@@ -517,7 +517,10 @@ pub fn transpose(x: &Value, perm: &[u8]) -> Value {
         perm[1..]
             .iter()
             .map(|&p| {
-                assert!(p >= 1, "`gather.transpose` cannot move the leading row axis");
+                assert!(
+                    p >= 1,
+                    "`gather.transpose` cannot move the leading row axis"
+                );
                 p - 1
             })
             .collect()
@@ -530,10 +533,17 @@ pub fn transpose(x: &Value, perm: &[u8]) -> Value {
     let mut seen = vec![false; n];
     for &p in &trailing {
         let idx = usize::from(p);
-        assert!(idx < n && !seen[idx], "`gather.transpose` invalid permutation {perm:?}");
+        assert!(
+            idx < n && !seen[idx],
+            "`gather.transpose` invalid permutation {perm:?}"
+        );
         seen[idx] = true;
     }
-    if trailing.iter().enumerate().all(|(i, &p)| usize::from(p) == i) {
+    if trailing
+        .iter()
+        .enumerate()
+        .all(|(i, &p)| usize::from(p) == i)
+    {
         return x.clone();
     }
     let dims_u32: Vec<u32> = static_dims

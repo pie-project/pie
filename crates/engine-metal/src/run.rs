@@ -188,6 +188,16 @@ pub enum StructSlot {
     Mla(MlaPlan),
 }
 
+/// The shell's shared staging for host-bridged collectives (see
+/// [`Run::host_staged`]).
+#[derive(Clone, Copy)]
+pub(crate) struct HostStaging<'c> {
+    pub device: &'c crate::device::Context,
+    pub slot: &'c std::cell::RefCell<Option<crate::device::Buffer>>,
+    /// Host-bridged collectives this walk ran.
+    pub ran: &'c std::cell::Cell<u64>,
+}
+
 pub struct Run<'c> {
     ctx: &'c Ctx<'c>,
 
@@ -221,6 +231,19 @@ pub struct Run<'c> {
     ane: Option<&'c crate::ane::Ane>,
     /// The encode's frame is dropped: its splits hand nothing over.
     dry: bool,
+    /// True when host-bridged `comm` handles `Collective::Send`/`Recv` outside
+    /// the compute command buffer (pre-blit before forward, post-blit after).
+    host_comm: Option<std::sync::Arc<comm::HostBridge>>,
+    /// The shell's shared (host-visible) staging a host-bridged collective
+    /// blits a private operand through: the device that mints it and the
+    /// buffer it keeps across fires.
+    host_staging: Option<HostStaging<'c>>,
+    /// The tensor-parallel group this walk's collectives exchange through.
+    #[cfg(target_vendor = "apple")]
+    tp: Option<&'c crate::tp::TpGroup>,
+    /// This shard's rank in its tensor-parallel group (0 alone): where its
+    /// band of a vocab-split table starts.
+    tp_rank: u32,
 
     /// The chip profile and model facts this load's kernels run under.
     tuning: &'c crate::kernels_metal::Tuning,
@@ -398,6 +421,11 @@ impl<'c> Run<'c> {
             scratch,
             ane: None,
             dry: false,
+            host_comm: None,
+            host_staging: None,
+            #[cfg(target_vendor = "apple")]
+            tp: None,
+            tp_rank: 0,
             tuning,
             chain: std::cell::Cell::new(None),
             tiles: std::cell::Cell::new(None),
@@ -407,6 +435,94 @@ impl<'c> Run<'c> {
             deferred: std::cell::Cell::new(None),
             regions: None,
         }
+    }
+
+    /// Whether this walk encodes a dry frame (load-time pipeline warmup).
+    #[must_use]
+    pub(crate) fn is_dry(&self) -> bool {
+        self.dry
+    }
+
+    /// Attaches the host-bridged `comm` handle servicing collectives around this walk.
+    #[must_use]
+    pub(crate) fn with_host_comm(mut self, hc: Option<std::sync::Arc<comm::HostBridge>>) -> Self {
+        self.host_comm = hc;
+        self
+    }
+
+    /// Attaches the tensor-parallel group this walk's collectives exchange
+    /// through (a live walk's; a dry one's builds their kernels only).
+    #[cfg(target_vendor = "apple")]
+    #[must_use]
+    pub(crate) fn with_tp(mut self, tp: Option<&'c crate::tp::TpGroup>) -> Self {
+        self.tp = tp;
+        self
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn tp(&self) -> Option<&'c crate::tp::TpGroup> {
+        self.tp
+    }
+
+    /// This shard's tensor-parallel rank (see `tp_rank`).
+    #[must_use]
+    pub(crate) fn with_tp_rank(mut self, rank: u32) -> Self {
+        self.tp_rank = rank;
+        self
+    }
+
+    pub(crate) fn tp_rank(&self) -> u32 {
+        self.tp_rank
+    }
+
+    /// Attaches the shell's shared staging for host-bridged collectives.
+    #[must_use]
+    pub(crate) fn with_host_staging(mut self, staging: Option<HostStaging<'c>>) -> Self {
+        self.host_staging = staging;
+        self
+    }
+
+    /// A shared (host-visible) buffer of at least `bytes`, bound: the handle
+    /// a host-bridged collective stages a private operand through.
+    pub(crate) fn host_staged(&self, bytes: u64) -> Ran<u32> {
+        let staging = self.host_staging.as_ref().ok_or_else(|| {
+            run_fault(
+                "a host-bridged collective's operand is private and this walk has no shared \
+                 staging"
+                    .to_string(),
+            )
+        })?;
+        let mut slot = staging.slot.borrow_mut();
+        if slot.as_ref().is_none_or(|buf| buf.bytes() < bytes) {
+            *slot = Some(
+                crate::device::Buffer::zeroed(staging.device, bytes.max(64))
+                    .map_err(|fault| run_fault(format!("host collective staging: {fault}")))?,
+            );
+        }
+        let buf = slot.as_ref().expect("staging seated above");
+        // Handle rows are minted a fire at a time: bound for this one.
+        self.handles
+            .bind(buf, 0, buf.bytes())
+            .map_err(|fault| run_fault(format!("host collective staging: {fault}")))
+    }
+
+    /// One more host-bridged collective run by this walk (a host round trip).
+    pub(crate) fn note_host_bridged(&self) {
+        if let Some(staging) = self.host_staging.as_ref() {
+            staging.ran.set(staging.ran.get() + 1);
+        }
+    }
+
+    /// Whether host-bridged `comm` services collectives around this walk.
+    #[must_use]
+    pub(crate) fn host_comm_active(&self) -> bool {
+        self.host_comm.is_some()
+    }
+
+    /// Returns the attached host-bridged `comm` handle, if any.
+    #[must_use]
+    pub(crate) fn host_comm(&self) -> Option<&comm::HostBridge> {
+        self.host_comm.as_deref()
     }
 
     /// The single node that reads `value`, if exactly one does.
@@ -509,12 +625,7 @@ impl<'c> Run<'c> {
         else {
             return None;
         };
-        if !nodes.contains(&at)
-            || !nodes.contains(&at2)
-            || d2 != head_dim
-            || e2 != eps
-            || x2 == y
-        {
+        if !nodes.contains(&at) || !nodes.contains(&at2) || d2 != head_dim || e2 != eps || x2 == y {
             return None;
         }
         let span = |v: ValueId| {
@@ -574,7 +685,8 @@ impl<'c> Run<'c> {
             return None;
         }
         let (cols, k) = (i32::try_from(columns).ok()?, i32::try_from(x.width).ok()?);
-        let split = crate::kernels_metal::linear::qmm::sg::register_split(cols, k, self.tuning.cores());
+        let split =
+            crate::kernels_metal::linear::qmm::sg::register_split(cols, k, self.tuning.cores());
         Some(if split > 1 { columns / 64 } else { 0 })
     }
 
@@ -616,33 +728,31 @@ impl<'c> Run<'c> {
         let &[glu_at] = self.readers_of(y) else {
             return Ok(Sorted::default());
         };
-        let (packed, hidden) = match poem_ir::decode_glu_prefix(
-            &self.nodes[glu_at as usize..],
-            self.values,
-        ) {
-            Some((
-                _,
-                poem_ir::GluMatch {
-                    packed: Some(packed),
-                    y: hidden,
-                    gate: None,
-                    weights: None,
-                    limit: None,
-                    act: poem_ir::GluAct::Swiglu | poem_ir::GluAct::GegluTanh,
-                    ..
-                }
-                | poem_ir::GluMatch {
-                    packed: Some(packed),
-                    y: hidden,
-                    gate: None,
-                    weights: None,
-                    limit: Some(_),
-                    act: poem_ir::GluAct::SwigluAlpha { .. },
-                    ..
-                },
-            )) => (packed, hidden),
-            _ => return Ok(Sorted::default()),
-        };
+        let (packed, hidden) =
+            match poem_ir::decode_glu_prefix(&self.nodes[glu_at as usize..], self.values) {
+                Some((
+                    _,
+                    poem_ir::GluMatch {
+                        packed: Some(packed),
+                        y: hidden,
+                        gate: None,
+                        weights: None,
+                        limit: None,
+                        act: poem_ir::GluAct::Swiglu | poem_ir::GluAct::GegluTanh,
+                        ..
+                    }
+                    | poem_ir::GluMatch {
+                        packed: Some(packed),
+                        y: hidden,
+                        gate: None,
+                        weights: None,
+                        limit: Some(_),
+                        act: poem_ir::GluAct::SwigluAlpha { .. },
+                        ..
+                    },
+                )) => (packed, hidden),
+                _ => return Ok(Sorted::default()),
+            };
         let Some(Operation::Linear(Linear::MoeSelect {
             x: down_x,
             bank: down_bank,
@@ -783,7 +893,9 @@ impl<'c> Run<'c> {
     }
 
     /// The register expert tiles' rooms, which overlap the precast room.
-    pub(crate) fn register_rooms(&self) -> Ran<Option<crate::kernels_metal::linear::moe::RegisterRooms>> {
+    pub(crate) fn register_rooms(
+        &self,
+    ) -> Ran<Option<crate::kernels_metal::linear::moe::RegisterRooms>> {
         self.table.set(None);
         self.scratch
             .register(self.handles)
@@ -1036,21 +1148,15 @@ impl<'c> Run<'c> {
         else {
             return None;
         };
-        let Operation::Elemwise(poem_ir::Elemwise::Cast {
-            x: routed, y: rf,
-        }) = &at(next + 1)?.op
+        let Operation::Elemwise(poem_ir::Elemwise::Cast { x: routed, y: rf }) = &at(next + 1)?.op
         else {
             return None;
         };
-        let Operation::Elemwise(poem_ir::Elemwise::Cast {
-            x: shared, y: sf,
-        }) = &at(next + 2)?.op
+        let Operation::Elemwise(poem_ir::Elemwise::Cast { x: shared, y: sf }) = &at(next + 2)?.op
         else {
             return None;
         };
-        let Operation::Elemwise(poem_ir::Elemwise::Cast {
-            x: gated, y: gf,
-        }) = &at(next + 3)?.op
+        let Operation::Elemwise(poem_ir::Elemwise::Cast { x: gated, y: gf }) = &at(next + 3)?.op
         else {
             return None;
         };
@@ -1080,10 +1186,7 @@ impl<'c> Run<'c> {
         else {
             return None;
         };
-        let Operation::Elemwise(poem_ir::Elemwise::Cast {
-            x: c_in,
-            y: out,
-        }) = &at(next + 7)?.op
+        let Operation::Elemwise(poem_ir::Elemwise::Cast { x: c_in, y: out }) = &at(next + 7)?.op
         else {
             return None;
         };
@@ -1966,7 +2069,10 @@ impl<'c> Run<'c> {
 
     /// The tables a quantized routed bank `id` is read through, where the
     /// weight cache streams it an expert at a time.
-    pub(crate) fn bank_table(&self, id: ValueId) -> Option<crate::kernels_metal::linear::moe::BankTable> {
+    pub(crate) fn bank_table(
+        &self,
+        id: ValueId,
+    ) -> Option<crate::kernels_metal::linear::moe::BankTable> {
         match self.streamed(id)? {
             crate::store::streamed::Streamed::Bank(table) => Some(table),
             _ => None,

@@ -14,7 +14,7 @@
 
 use engine::chunk::ShapeId;
 
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::store::Pools;
 
@@ -32,7 +32,7 @@ fn refused(why: String) -> Fault {
 /// Bytes `[at, at + bytes)` of slot ref `slot` of `shape` (the first of a
 /// run of `run` slots), as a kernel binds them: `buffer` at `offset`.
 #[derive(Debug, Clone)]
-pub struct Held<B: Backend> {
+pub struct Held<B: GpuApi> {
     shape: ShapeId,
     slot: u32,
     run: u32,
@@ -42,7 +42,7 @@ pub struct Held<B: Backend> {
     offset: u64,
 }
 
-impl<B: Backend> Held<B> {
+impl<B: GpuApi> Held<B> {
     /// Bytes `[at, at + bytes)` of slot ref `slot` of `shape`.
     pub fn in_slot(
         pools: &Pools<B>,
@@ -225,7 +225,7 @@ pub fn item_slots(bytes: u64, slot_bytes: u64, per_chunk: u32) -> Option<(u32, b
 
 /// What an instance's tables of `sizes` take in `shape`'s slots; refused
 /// where they would not fit one chunk.
-pub fn table_footprint<B: Backend>(
+pub fn table_footprint<B: GpuApi>(
     pools: &Pools<B>,
     shape: ShapeId,
     sizes: &[u64],
@@ -248,7 +248,7 @@ pub fn table_footprint<B: Backend>(
 /// Places `tables` (sizes in [`TableLayout`] order) in `slots`, slot refs of
 /// `shape` (one run, in order), and writes their bytes in one write through
 /// the queue. Each table's span.
-pub fn place_tables<B: Backend>(
+pub fn place_tables<B: GpuApi>(
     pools: &Pools<B>,
     shape: ShapeId,
     slots: &[u32],

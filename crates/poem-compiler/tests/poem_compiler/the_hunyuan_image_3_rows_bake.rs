@@ -246,7 +246,10 @@ fn the_canvas_reads_a_bidirectional_masked_attention_over_the_frozen_prefix() {
         }
         let layers = d.layers as usize;
         assert_eq!(masked, layers, "{deployment}: one masked read a layer");
-        assert_eq!(causal_ar, layers, "{deployment}: one causal AR paged arm a layer");
+        assert_eq!(
+            causal_ar, layers,
+            "{deployment}: one causal AR paged arm a layer"
+        );
         assert_eq!(
             appends, layers,
             "{deployment}: one kv append a layer, arm-blind"

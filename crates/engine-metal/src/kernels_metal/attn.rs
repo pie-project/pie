@@ -1719,7 +1719,11 @@ pub mod mla {
         if pool.page_size <= 0 {
             return Err(refuse(op, "the kv page size is zero"));
         }
-        let heads = crate::kernels_metal::encode::nonzero(op, "the head count this attention states", heads)?;
+        let heads = crate::kernels_metal::encode::nonzero(
+            op,
+            "the head count this attention states",
+            heads,
+        )?;
         let rows = crate::kernels_metal::encode::nonzero(op, "rows", q.rows)?;
         let ckv = latent_strip(op, "latent rank", kv_lora_rank, MAX_CKV)?;
         if !q_pe.width.is_multiple_of(heads) {
@@ -2066,7 +2070,9 @@ pub mod mla {
 pub mod index {
     use dtype::Dtype;
 
-    use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
+    use crate::kernels_metal::encode::{
+        Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated,
+    };
     use crate::kernels_metal::error::Error;
     use crate::kernels_metal::tensor::{KvPool, Tensor};
 
@@ -2881,7 +2887,9 @@ pub mod index {
 pub mod pool {
     use dtype::Dtype;
 
-    use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
+    use crate::kernels_metal::encode::{
+        Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated,
+    };
     use crate::kernels_metal::error::Error;
     use crate::kernels_metal::tensor::{KvPool, RaggedTensor, Tensor};
 

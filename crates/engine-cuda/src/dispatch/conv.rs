@@ -36,7 +36,9 @@ fn rule(rule: GridRule) -> crate::kernels_cuda::elemwise::posenc::GridRule {
         GridRule::Shuffle { r, trim_t } => {
             crate::kernels_cuda::elemwise::posenc::GridRule::Shuffle { r, trim_t }
         }
-        GridRule::Unshuffle { r } => crate::kernels_cuda::elemwise::posenc::GridRule::Unshuffle { r },
+        GridRule::Unshuffle { r } => {
+            crate::kernels_cuda::elemwise::posenc::GridRule::Unshuffle { r }
+        }
         GridRule::AvgDown { factor } => {
             crate::kernels_cuda::elemwise::posenc::GridRule::AvgDown { factor }
         }
@@ -46,12 +48,14 @@ fn rule(rule: GridRule) -> crate::kernels_cuda::elemwise::posenc::GridRule {
 impl Run<'_> {
     fn conv(&mut self, op: &Conv) -> Result<(), crate::kernels_cuda::Error> {
         match op {
-            Conv::Grid { grid, rule: how, y } => crate::kernels_cuda::elemwise::posenc::derive_grid(
-                self.ctx(),
-                self.tensor(*grid),
-                rule(*how),
-                &mut self.tensor(*y),
-            ),
+            Conv::Grid { grid, rule: how, y } => {
+                crate::kernels_cuda::elemwise::posenc::derive_grid(
+                    self.ctx(),
+                    self.tensor(*grid),
+                    rule(*how),
+                    &mut self.tensor(*y),
+                )
+            }
             Conv::Conv3d {
                 x,
                 grid,

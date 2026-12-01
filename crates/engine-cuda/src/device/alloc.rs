@@ -1581,6 +1581,42 @@ pub fn copy_d2h_on(stream: *mut core::ffi::c_void, at: u64, into: &mut [u8]) -> 
     }
 }
 
+/// Writes `bytes` to `at` on `stream`, behind whatever it holds, and waits for
+/// it to land before returning so the caller may drop `bytes`.
+pub fn copy_h2d_on(stream: *mut core::ffi::c_void, at: u64, bytes: &[u8]) -> Result<()> {
+    if crate::sizing::active() && crate::sizing::stands_in(at as usize) {
+        return Ok(());
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "device")]
+    {
+        use crate::device::rt;
+
+        // SAFETY: `at` is a live device tensor span and `bytes` stays live
+        // until `sync(stream)` completes below.
+        unsafe {
+            crate::device::ctx::check(
+                "cudaMemcpyAsync",
+                rt::cudaMemcpyAsync(
+                    at as *mut core::ffi::c_void,
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    rt::cudaMemcpyKind::cudaMemcpyHostToDevice,
+                    stream.cast(),
+                ),
+            )?;
+        }
+        crate::device::ctx::sync(stream)
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = (stream, at, bytes);
+        Err(Fault::Runtimeless)
+    }
+}
+
 #[must_use]
 pub fn free_bytes() -> Option<u64> {
     #[cfg(feature = "device")]

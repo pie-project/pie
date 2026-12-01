@@ -490,3 +490,59 @@ kernel(
     stage = "pre",
     variants = [variant(when = {"qg.dtype": dtype.bf16}, configure = _rocm_q_gate_norm_rope_append)],
 )
+
+# ---------------------------------------------------------------------------
+# Score Capture Staging (`score.hip`): cross-TP/PP score row gather & scatter
+# ---------------------------------------------------------------------------
+
+def _rocm_score_gather(call, dev):
+    lanes = max(call.bucket_rows, 1)
+    lane_offset = call.attr("lane_offset", 0)
+    context = call.attr("context", 1)
+    if context <= 0:
+        return None
+    return launch(
+        source = "score.hip",
+        entry = "pie_score_gather",
+        grid = [lanes, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("keys_at", offset = False),
+            OUT("staged", offset = False),
+            lane_offset,
+            context,
+        ],
+    )
+
+kernel(
+    "attn.score_gather",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(configure = _rocm_score_gather)],
+)
+
+def _rocm_score_scatter(call, dev):
+    lanes = max(call.bucket_rows, 1)
+    lane_offset = call.attr("lane_offset", 0)
+    context = call.attr("context", 1)
+    if context <= 0:
+        return None
+    return launch(
+        source = "score.hip",
+        entry = "pie_score_scatter",
+        grid = [lanes, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("staged", offset = False),
+            OUT("keys_at", offset = False),
+            lane_offset,
+            context,
+        ],
+    )
+
+kernel(
+    "attn.score_scatter",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(configure = _rocm_score_scatter)],
+)

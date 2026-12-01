@@ -1529,12 +1529,16 @@ impl Walk<'_, '_> {
         let (out, hit) = store.get_or_build(key, compute)?;
         if hit {
             self.blob_stats.cache_hits += 1;
-            self.blob_stats.cached_bytes_read =
-                self.blob_stats.cached_bytes_read.saturating_add(out.len() as u64);
+            self.blob_stats.cached_bytes_read = self
+                .blob_stats
+                .cached_bytes_read
+                .saturating_add(out.len() as u64);
         } else {
             self.blob_stats.cache_misses += 1;
-            self.blob_stats.cached_bytes_written =
-                self.blob_stats.cached_bytes_written.saturating_add(out.len() as u64);
+            self.blob_stats.cached_bytes_written = self
+                .blob_stats
+                .cached_bytes_written
+                .saturating_add(out.len() as u64);
         }
         Ok(out)
     }

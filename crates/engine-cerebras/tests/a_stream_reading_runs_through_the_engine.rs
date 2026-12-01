@@ -52,7 +52,8 @@ fn compile(trace: &Trace, dir: &Path, gold: Option<&Path>) {
         taps: Vec::new(),
         anneal: Default::default(),
     };
-    engine_cerebras::kernels_cerebras::compile::stream::compile(trace, &o, dir, gold).expect("the program compiles");
+    engine_cerebras::kernels_cerebras::compile::stream::compile(trace, &o, dir, gold)
+        .expect("the program compiles");
 }
 
 /// The step engine-cpu's test runs, its lanes the reading's classes.
@@ -144,10 +145,11 @@ fn flux_2_minis_statics_are_the_checkpoints() {
             assert!(b.entry.is_some(), "`{}`: no words and no entry", b.sym);
             continue;
         };
-        let want =
-            engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(a.file.as_deref().expect("on file"))
-                .expect("an h2d file")
-                .1;
+        let want = engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(
+            a.file.as_deref().expect("on file"),
+        )
+        .expect("an h2d file")
+        .1;
         let want: Vec<u32> = want.iter().map(|x| x.to_bits()).collect();
         assert_eq!(got, &want, "`{}` at ({}, {})", b.sym, b.rect.x, b.rect.y);
         if b.statics.is_some() {
@@ -185,8 +187,12 @@ fn capture(
                 Values::F32(v) => v.clone(),
                 Values::I32(v) => v.iter().map(|&x| x as f32).collect(),
             };
-            engine_cerebras::kernels_cerebras::compile::npy::write_f32(&dir.join(&name), &[c.rows, c.width], &v)
-                .expect("a capture file");
+            engine_cerebras::kernels_cerebras::compile::npy::write_f32(
+                &dir.join(&name),
+                &[c.rows, c.width],
+                &v,
+            )
+            .expect("a capture file");
             files.push(format!("\"{name}\": {}", c.value.0));
         }
         if !files.is_empty() {
@@ -349,8 +355,11 @@ fn a_batch_of_twos_entries_are_its_requests_in_turn() {
             continue;
         }
         let (sa, mut va) =
-            engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(&ca.join(&name)).expect("a");
-        let (_, vb) = engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(&cb.join(&name)).expect("b");
+            engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(&ca.join(&name))
+                .expect("a");
+        let (_, vb) =
+            engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(&cb.join(&name))
+                .expect("b");
         va.extend(vb);
         let mut shape = sa.clone();
         shape[0] *= 2;
@@ -365,11 +374,22 @@ fn a_batch_of_twos_entries_are_its_requests_in_turn() {
         taps: Vec::new(),
         anneal: Default::default(),
     };
-    let p = engine_cerebras::kernels_cerebras::compile::stream::gemm::program(&trace, &o, &[], None, (762, 1172), 2)
-        .expect("a batch of two places");
+    let p = engine_cerebras::kernels_cerebras::compile::stream::gemm::program(
+        &trace,
+        &o,
+        &[],
+        None,
+        (762, 1172),
+        2,
+    )
+    .expect("a batch of two places");
     let dir = tmp.path().join("prog");
-    engine_cerebras::kernels_cerebras::compile::stream::gemm::compile_program(&p, &dir, Some(&gold))
-        .expect("it compiles");
+    engine_cerebras::kernels_cerebras::compile::stream::gemm::compile_program(
+        &p,
+        &dir,
+        Some(&gold),
+    )
+    .expect("it compiles");
     let reading = Reading::open(&dir).expect("its host.json");
     assert_eq!(reading.batch, 2);
     let mut host = Forward::host(trace.clone());
@@ -380,10 +400,11 @@ fn a_batch_of_twos_entries_are_its_requests_in_turn() {
     let mut seen = 0;
     for (arr, got) in reading.h2d.iter().zip(&entries) {
         let Some(got) = got else { continue };
-        let want =
-            engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(arr.file.as_deref().expect("on file"))
-                .expect("the compile's entry")
-                .1;
+        let want = engine_cerebras::kernels_cerebras::compile::npy::read_f32_or_i32(
+            arr.file.as_deref().expect("on file"),
+        )
+        .expect("the compile's entry")
+        .1;
         assert_eq!(got.len(), want.len(), "`{}`", arr.sym);
         for (x, y) in got.iter().zip(&want) {
             assert!(

@@ -2436,7 +2436,9 @@ impl Mamba2 {
     /// The gated output's group norm, in place.
     fn norm(&self, ctx: &Ctx, op: &'static str, y: &mut Tensor) -> Result<(), Error> {
         let group = y.width / self.groups;
-        crate::kernels_cuda::elemwise::norm::rmsnorm_grouped(ctx, op, *y, self.norm, group, self.eps, false, y)
+        crate::kernels_cuda::elemwise::norm::rmsnorm_grouped(
+            ctx, op, *y, self.norm, group, self.eps, false, y,
+        )
     }
 }
 

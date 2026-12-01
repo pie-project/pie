@@ -136,9 +136,11 @@ impl BlobStore {
         fs::create_dir_all(&self.dir).map_err(io_err)?;
         let final_path = self.path_of(key);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self
-            .dir
-            .join(format!(".tmp-{}-{seq}-{}.blob", std::process::id(), key.hex()));
+        let tmp_path = self.dir.join(format!(
+            ".tmp-{}-{seq}-{}.blob",
+            std::process::id(),
+            key.hex()
+        ));
 
         let hash = xxh3_128(payload);
         let len = payload.len() as u64;

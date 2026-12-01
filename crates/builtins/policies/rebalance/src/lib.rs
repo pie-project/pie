@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cluster_defaults::{Defaults, decode_workers, move_row, named, tied, wake};
-use plex::prelude::*;
+use policy::prelude::*;
 
 #[derive(Default)]
 struct Rebalance {
@@ -87,4 +87,4 @@ impl Policy for Rebalance {
     }
 }
 
-plex::export!(Rebalance);
+policy::export!(Rebalance);

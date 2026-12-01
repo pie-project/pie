@@ -3,16 +3,16 @@ use poem_exec::{DispatchElemwise, KernelError};
 use poem_ir::{Elemwise, MropeForm, Operands};
 use poem_ir::{NormAxis, NormWeight};
 
-use crate::backend::Backend;
+use crate::backend::GpuApi;
 use crate::run::Run;
 
-impl<B: Backend> DispatchElemwise for Run<'_, B> {
+impl<B: GpuApi> DispatchElemwise for Run<'_, B> {
     fn dispatch(&mut self, op: &Elemwise) -> Result<(), KernelError> {
         self.elemwise(op).map_err(crate::error::kernel)
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), crate::kernels_slang::Error> {
         match op {
             // A rotation at its own frequencies (a checkpoint's rope scaling) is
@@ -59,10 +59,18 @@ impl<B: Backend> Run<'_, B> {
                 op: binary,
             } => {
                 let bop = match binary {
-                    poem_ir::BinaryOp::Add => crate::kernels_slang::elemwise::pointwise::BinaryOp::Add,
-                    poem_ir::BinaryOp::Mul => crate::kernels_slang::elemwise::pointwise::BinaryOp::Mul,
-                    poem_ir::BinaryOp::Div => crate::kernels_slang::elemwise::pointwise::BinaryOp::Div,
-                    poem_ir::BinaryOp::Mod => crate::kernels_slang::elemwise::pointwise::BinaryOp::Mod,
+                    poem_ir::BinaryOp::Add => {
+                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Add
+                    }
+                    poem_ir::BinaryOp::Mul => {
+                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Mul
+                    }
+                    poem_ir::BinaryOp::Div => {
+                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Div
+                    }
+                    poem_ir::BinaryOp::Mod => {
+                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Mod
+                    }
                     _ => return Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
                 };
                 crate::kernels_slang::elemwise::pointwise::binary(
@@ -90,7 +98,9 @@ impl<B: Backend> Run<'_, B> {
             | Elemwise::Reduce { .. }
             | Elemwise::Iota { .. }
             | Elemwise::Peer { .. }
-            | Elemwise::BitUnpack { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            | Elemwise::BitUnpack { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
             Elemwise::Act {
                 x,
                 x_out: _,
@@ -123,8 +133,12 @@ impl<B: Backend> Run<'_, B> {
                         poem_ir::RopeForm::Interleaved => {
                             crate::kernels_slang::elemwise::rope::RopeForm::Interleaved
                         }
-                        poem_ir::RopeForm::Neox => crate::kernels_slang::elemwise::rope::RopeForm::Neox,
-                        poem_ir::RopeForm::Split => crate::kernels_slang::elemwise::rope::RopeForm::Split,
+                        poem_ir::RopeForm::Neox => {
+                            crate::kernels_slang::elemwise::rope::RopeForm::Neox
+                        }
+                        poem_ir::RopeForm::Split => {
+                            crate::kernels_slang::elemwise::rope::RopeForm::Split
+                        }
                         poem_ir::RopeForm::SplitLadder => {
                             crate::kernels_slang::elemwise::rope::RopeForm::SplitLadder
                         }
@@ -151,7 +165,11 @@ impl<B: Backend> Run<'_, B> {
                 s: None,
                 act: poem_ir::ActFn::Silu,
                 ..
-            } => crate::kernels_slang::elemwise::pointwise::silu_scaled(self.ctx, *s, self.tensor(*x)),
+            } => crate::kernels_slang::elemwise::pointwise::silu_scaled(
+                self.ctx,
+                *s,
+                self.tensor(*x),
+            ),
             Elemwise::Act {
                 scale: Some(s),
                 x,
@@ -159,7 +177,9 @@ impl<B: Backend> Run<'_, B> {
                 s: None,
                 act: poem_ir::ActFn::Identity,
                 ..
-            } => crate::kernels_slang::elemwise::pointwise::mul_scalar(self.ctx, *s, self.tensor(*x)),
+            } => {
+                crate::kernels_slang::elemwise::pointwise::mul_scalar(self.ctx, *s, self.tensor(*x))
+            }
             Elemwise::Act {
                 s: Some(s),
                 x,
@@ -443,21 +463,28 @@ impl<B: Backend> Run<'_, B> {
             }
 
             // The pairs no builder makes.
-            Elemwise::Rope { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            Elemwise::Rope { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
         }
     }
 
-    pub(super) fn rmsnorm_op(&self, m: &poem_ir::RmsnormMatch) -> Result<(), crate::kernels_slang::Error> {
+    pub(super) fn rmsnorm_op(
+        &self,
+        m: &poem_ir::RmsnormMatch,
+    ) -> Result<(), crate::kernels_slang::Error> {
         let ([x, y], window) = self.windowed([m.x, m.y]);
         match (m.weight, m.axis) {
-            (NormWeight::Scale(weight), NormAxis::Row) => crate::kernels_slang::elemwise::norm::rmsnorm(
-                self.ctx,
-                x,
-                self.tensor(weight),
-                m.eps,
-                y,
-                window,
-            ),
+            (NormWeight::Scale(weight), NormAxis::Row) => {
+                crate::kernels_slang::elemwise::norm::rmsnorm(
+                    self.ctx,
+                    x,
+                    self.tensor(weight),
+                    m.eps,
+                    y,
+                    window,
+                )
+            }
             (NormWeight::Scale(weight), NormAxis::Head(head_dim)) => {
                 crate::kernels_slang::elemwise::norm::rmsnorm_per_head(
                     self.ctx,
@@ -527,9 +554,9 @@ impl<B: Backend> Run<'_, B> {
                 y,
                 window,
             ),
-            (None, None) => {
-                crate::kernels_slang::elemwise::norm::layernorm_no_scale(self.ctx, x, m.eps, y, window)
-            }
+            (None, None) => crate::kernels_slang::elemwise::norm::layernorm_no_scale(
+                self.ctx, x, m.eps, y, window,
+            ),
             _ => Err(crate::kernels_slang::Error::Unsupported {
                 op: "elemwise.layernorm",
             }),
@@ -593,7 +620,7 @@ impl<B: Backend> Run<'_, B> {
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     fn stacked_blocks(
         &self,
         blocks: &[poem_ir::ValueId],

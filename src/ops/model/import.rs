@@ -15,7 +15,7 @@ use checkpoint::plan::{CONVERT_TILE_MAP_MASK, LoadPlan, StorageInstr, StorageTar
 use checkpoint::types::{CheckpointFormat, Encoding, FileId, TensorDecl, TensorId, Visibility};
 use checkpoint::verify::ContractView;
 use runtime::engine::load::Platform;
-use worker::weights::CONFIG_OBJECT;
+use server::weights::CONFIG_OBJECT;
 
 pub const AUX_PREFIX: &str = "aux.";
 
@@ -382,7 +382,7 @@ pub fn run(
 
     let stamp = stamp_of_deployment(deployment, platform)?;
     let trace = runtime::engine::load::trace(deployment, platform)?;
-    let ranked = runtime::engine::load::sequence(&trace);
+    let ranked = tune::serving_sequence(&trace);
     let groups = groups_of(&landing, &trace)?;
     let entries = merge_order(
         plan.as_ref(),
@@ -452,7 +452,10 @@ pub fn run(
             ))
         )));
     }
-
+    if let Some(marker) = consume.then(|| consuming_marker(&source.path)) {
+        std::fs::write(&marker, out_file.to_string_lossy().as_bytes())
+            .with_context(|| format!("cannot mark {} as being consumed", marker.display()))?;
+    }
     let mut spool = match &plan {
         Some(plan) if !ordered => {
             let mut spool = Spool::create(&out_file)?;
@@ -502,9 +505,6 @@ pub fn run(
                 "the source files"
             }
         );
-        let marker = consuming_marker(&source.path);
-        std::fs::write(&marker, out_file.to_string_lossy().as_bytes())
-            .with_context(|| format!("cannot mark {} as being consumed", marker.display()))?;
     }
     let head = overlay.as_mut().and_then(|overlay| overlay.fetched.take());
     let consumed = consume.then(|| Consumed {
@@ -686,7 +686,7 @@ fn overlay_onto_artifact(
     let copy_bytes: u64 = copies.iter().map(|copy| copy.raw.span_bytes).sum();
     let stamp = stamp_of_deployment(deployment, platform)?;
     let trace = runtime::engine::load::trace(deployment, platform)?;
-    let ranked = runtime::engine::load::sequence(&trace);
+    let ranked = tune::serving_sequence(&trace);
     let groups = groups_of(&landing, &trace)?;
     let entries = merge_order(plan.as_ref(), &copies, &[], ranked.as_deref(), &groups);
     let ordered = plan.as_ref().is_none_or(|plan| {
@@ -1603,26 +1603,24 @@ fn refuse_a_source_no_deployment_in_this_build_claims(checkpoint: &Path) -> anyh
 /// The backend an artifact is written for: the engine the config names
 /// (`engine.type`), which is the one that boots it, else this build's own.
 fn engine_or_refuse(global: &crate::args::GlobalArgs) -> Result<Platform> {
-    let (path, origin) = crate::args::config_path(global);
-    let doc = match std::fs::read_to_string(&path) {
-        Ok(doc) => Some(doc),
-        Err(why)
-            if why.kind() == std::io::ErrorKind::NotFound
-                && origin == crate::args::Origin::Default =>
-        {
-            None
+    let (doc, label) = match crate::args::config_path(global) {
+        Some((path, origin)) => {
+            let doc = std::fs::read_to_string(&path).map_err(|why| {
+                anyhow!(
+                    "cannot read the config ({}) {}: {why}",
+                    origin.describe(),
+                    path.display()
+                )
+            })?;
+            (Some(doc), Some(path))
         }
-        Err(why) => {
-            return Err(anyhow!(
-                "cannot read the config ({}) {}: {why}",
-                origin.describe(),
-                path.display()
-            ));
-        }
+        None => (None, None),
     };
-    let platform = configured_platform(doc.as_deref())
-        .with_context(|| format!("the config at {}", path.display()))?;
-    let Some(platform) = platform.or_else(runtime::engine::load::this_box) else {
+    let platform = configured_platform(doc.as_deref()).with_context(|| match &label {
+        Some(path) => format!("the config at {}", path.display()),
+        None => "engine selection".to_string(),
+    })?;
+    let Some(platform) = platform.or_else(tune::this_box) else {
         bail!(
             "this pie binary carries no engine, so it cannot say which setup to convert \
              for — and an artifact IS a setup: the backend is stamped in it and printed \
@@ -1631,10 +1629,14 @@ fn engine_or_refuse(global: &crate::args::GlobalArgs) -> Result<Platform> {
         );
     };
     if !compiled_in(platform) {
+        let source = label
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "the build".to_string());
         bail!(
             "the config at {} names the {} engine and this pie binary carries none; \
              rebuild with --features {}",
-            path.display(),
+            source,
             platform.backend(),
             platform.backend()
         );
@@ -1645,12 +1647,12 @@ fn engine_or_refuse(global: &crate::args::GlobalArgs) -> Result<Platform> {
 /// The platform the config document `doc` names in `engine.type`; `None`
 /// where there is no document or it names no engine.
 fn configured_platform(doc: Option<&str>) -> Result<Option<Platform>> {
-    use worker::config::EngineKind;
+    use server::config::EngineKind;
     let Some(doc) = doc else {
         return Ok(None);
     };
     let file: toml::Value = toml::from_str(doc).context("the config is not TOML")?;
-    let Some(kind) = worker::config::schema::lookup(&file, "engine.type") else {
+    let Some(kind) = server::config::schema::lookup(&file, "engine.type") else {
         return Ok(None);
     };
     let kind: EngineKind = kind
@@ -1664,12 +1666,13 @@ fn configured_platform(doc: Option<&str>) -> Result<Option<Platform>> {
         EngineKind::Wgpu => Platform::Wgpu,
         EngineKind::Xla => Platform::Xla,
         EngineKind::Cerebras => Platform::Cerebras,
+        EngineKind::Cpu => Platform::Cuda,
     }))
 }
 
 /// Whether this build carries `platform`'s engine.
 fn compiled_in(platform: Platform) -> bool {
-    worker::backend::flavor::compiled_embedded()
+    server::backend::flavor::compiled_embedded()
         .iter()
         .any(|&(name, built)| built && name == platform.backend())
 }
@@ -2368,6 +2371,7 @@ mod tests {
         a_banks_planes_publish_in_schedule_order_not_declaration_order();
         the_dry_run_states_one_checkpoint_of_peak_when_the_decode_releases();
         a_store_archive_takes_its_name_from_its_directory();
+        #[cfg(unix)]
         a_destination_that_is_the_source_is_recognized_through_a_symlink();
         the_row_override_parses_as_a_name_and_is_absent_by_default();
         an_unknown_deployment_name_is_refused_with_the_catalog();

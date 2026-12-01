@@ -457,7 +457,10 @@ pub fn short_conv_chunked(
 }
 
 /// A conv's per-channel bias (Mamba-2's), added before the activation.
-fn conv_bias(ctx: &Ctx<'_>, bias: Option<Tensor>) -> Result<crate::kernels_metal::encode::ArgValue, Error> {
+fn conv_bias(
+    ctx: &Ctx<'_>,
+    bias: Option<Tensor>,
+) -> Result<crate::kernels_metal::encode::ArgValue, Error> {
     match bias {
         Some(b) => Ok(b.arg()),
         None => ctx.absent(),
@@ -1441,7 +1444,10 @@ fn corrected_args(
     })
 }
 
-fn paged_args(ctx: &Ctx<'_>, paged: Option<Paged>) -> Result<[crate::kernels_metal::encode::ArgValue; 6], Error> {
+fn paged_args(
+    ctx: &Ctx<'_>,
+    paged: Option<Paged>,
+) -> Result<[crate::kernels_metal::encode::ArgValue; 6], Error> {
     Ok(match paged {
         Some(paged) => [
             paged.slab.arg_mut(),
@@ -1749,7 +1755,9 @@ pub fn gated_delta_carried(
         let holds = u64::from(k_heads) * u64::from(table.rows) * 4 >= record;
         // The prepared form where the profile's `kernel.gdn.carried` picks it
         // at these lanes ([`crate::kernels_metal::tuning::GdnCarried`]).
-        if holds && tuning.gdn_carried(lanes, table.max_rep) == crate::kernels_metal::tuning::GdnCarried::Prepared
+        if holds
+            && tuning.gdn_carried(lanes, table.max_rep)
+                == crate::kernels_metal::tuning::GdnCarried::Prepared
         {
             let args = |table_arg| -> Result<Vec<_>, Error> {
                 Ok(vec![

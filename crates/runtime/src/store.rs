@@ -8,8 +8,8 @@ pub(crate) mod rs;
 pub mod segments;
 pub mod shared;
 pub mod slots;
+pub mod vm;
 pub mod waiting;
-pub mod weights;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PipelineScopeId(u128);
@@ -246,6 +246,7 @@ pub static CACHED_FROM_BELOW_TOKENS: std::sync::atomic::AtomicU64 =
 pub(crate) fn reset() {
     registry::reset();
     shared::reset();
+    vm::reset();
     waiting::reset();
     *KV_TOKENS_LAST.lock().unwrap() = None;
     CACHED_FROM_BELOW_TOKENS.store(0, std::sync::atomic::Ordering::Relaxed);

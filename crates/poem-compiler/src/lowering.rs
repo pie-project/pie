@@ -90,9 +90,10 @@ pub(crate) fn lower(
         if claimed[at] {
             continue;
         }
-        // Effect::Collective(CommId::Ep) (and any collective region today)
-        // must never be wrapped in a batch-class `If` guard: EP ranks execute
-        // independent batches (including FireIdle) and would deadlock.
+        // A collective region (an expert exchange, a TP reduction, and any
+        // collective the IR adds) must never be wrapped in a batch-class `If`
+        // guard: its peers issue it whatever their batch (EP ranks execute
+        // independent batches, including FireIdle) and would deadlock.
         if region.collective || region.ep_collective {
             continue;
         }
@@ -233,8 +234,8 @@ fn fire_exclusive(classes: &ClassTable, merge: ValueId, budget: &Budget) -> bool
 #[cfg(test)]
 mod tests {
     use poem_ir::{
-        Collective, CommId, Def, Dim, Dtype, Guard, Node, Operation, RuntimeInput, Trace,
-        Ty, ValueDecl, ValueId,
+        Collective, Def, Dim, Dtype, Guard, Node, Operation, RuntimeInput, Trace, Ty, ValueDecl,
+        ValueId,
     };
 
     use crate::{Budget, DeviceProfile, Lowering, compile};
@@ -267,8 +268,18 @@ mod tests {
             });
             id
         };
-        let x = add_val(Def::Input(RuntimeInput::Tokens), Dim::Tokens, 8, Dtype::Bf16);
-        let routes = add_val(Def::Input(RuntimeInput::Positions), Dim::Tokens, 2, Dtype::I32);
+        let x = add_val(
+            Def::Input(RuntimeInput::Tokens),
+            Dim::Tokens,
+            8,
+            Dtype::Bf16,
+        );
+        let routes = add_val(
+            Def::Input(RuntimeInput::Positions),
+            Dim::Tokens,
+            2,
+            Dtype::I32,
+        );
         let guard = Guard::Fact(0);
 
         let rows = add_val(Def::Op(0), Dim::Tokens, 8, Dtype::Bf16);
@@ -284,13 +295,14 @@ mod tests {
             slots: 4,
             top_k: 2,
             layer: 0,
+            comm: poem_ir::CommId(1),
             rows,
             local,
             row_weights: None,
             origin,
             counts,
         };
-        assert_eq!(dispatch.comm(), CommId::Ep);
+        assert!(dispatch.is_expert_exchange());
         trace.nodes.push(Node {
             op: Operation::Collective(dispatch),
             guard: guard.clone(),
@@ -303,9 +315,10 @@ mod tests {
             local,
             ep: 2,
             top_k: 2,
+            comm: poem_ir::CommId(1),
             routed,
         };
-        assert_eq!(combine.comm(), CommId::Ep);
+        assert!(combine.is_expert_exchange());
         trace.nodes.push(Node {
             op: Operation::Collective(combine),
             guard: guard.clone(),
@@ -353,6 +366,83 @@ mod tests {
             .collect();
         assert!(!ep_regions.is_empty(), "expected EP collective region");
         for region in ep_regions {
+            assert_eq!(region.lowering, Lowering::AlwaysLaunch);
+        }
+    }
+
+    /// A TP `AllReduce` under a batch-class guard, beside a region on the
+    /// complementary guard so both classes are active and lowering runs.
+    fn guarded_tp_collective_trace() -> Trace {
+        let mut trace = guarded_ep_collective_trace();
+        trace.nodes.clear();
+        trace.values.truncate(1);
+        trace.outputs.clear();
+        let mut add_val = |def: Def| -> ValueId {
+            let id = ValueId(trace.values.len() as u32);
+            trace.values.push(ValueDecl {
+                def,
+                ty: Ty::Tensor {
+                    shape: vec![Dim::Tokens, Dim::Const(8)],
+                    dtype: Dtype::Bf16,
+                },
+            });
+            id
+        };
+        let x = ValueId(0);
+        let guard = Guard::Fact(0);
+        let h = add_val(Def::Op(0));
+        let reduced = add_val(Def::Op(1));
+        let other = add_val(Def::Op(2));
+        let out = add_val(Def::Merge(vec![
+            (reduced, guard.clone()),
+            (other, !Guard::Fact(0)),
+        ]));
+        trace.nodes.push(Node {
+            op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, y: h }),
+            guard: guard.clone(),
+        });
+        trace.nodes.push(Node {
+            op: Operation::Collective(Collective::AllReduce {
+                buf: h,
+                comm: poem_ir::CommId::DEFAULT_TP,
+                buf_out: reduced,
+            }),
+            guard: guard.clone(),
+        });
+        trace.nodes.push(Node {
+            op: Operation::Elemwise(poem_ir::Elemwise::Cast { x, y: other }),
+            guard: !guard,
+        });
+        trace.outputs.push(poem_ir::Output {
+            name: "out".into(),
+            value: out,
+            grid: None,
+            planes: Vec::new(),
+        });
+        trace
+    }
+
+    /// Every collective makes a collective region, which is never wrapped in a
+    /// batch-class guard: a TP reduction as well as an EP exchange. A TP
+    /// reduction is not an expert exchange.
+    #[test]
+    fn tp_collectives_are_collective_regions_never_wrapped() {
+        let trace = guarded_tp_collective_trace();
+        let profile = DeviceProfile {
+            fat_region_us: 0.0,
+            cond_fixed_us: 0.0,
+            cond_per_arm_us: 0.0,
+            empty_launch_us: 100.0,
+            ..DeviceProfile::default()
+        };
+        let compiled = compile(&trace, &Budget::new(1, 16), &profile).expect("compiles");
+        let tp_regions: Vec<_> = compiled.regions.iter().filter(|r| r.collective).collect();
+        assert!(!tp_regions.is_empty(), "expected a collective region");
+        for region in tp_regions {
+            assert!(
+                !region.ep_collective,
+                "a TP reduction is not an expert exchange"
+            );
             assert_eq!(region.lowering, Lowering::AlwaysLaunch);
         }
     }

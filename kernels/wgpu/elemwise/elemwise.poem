@@ -245,7 +245,7 @@ kernel(
 )
 
 def _wgpu_gate_sigmoid_mul_bf16(call, dev):
-    if not _wgpu_ok(dev, 2, 0) or call.attr("heads", False):
+    if not _wgpu_ok(dev, 2, 0) or call.attr("per_head", False):
         return None
     w = call.cols("x")
     rows = call.bucket_rows

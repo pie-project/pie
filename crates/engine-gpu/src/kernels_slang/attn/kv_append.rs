@@ -5,7 +5,9 @@
 use dtype::Dtype;
 
 use super::pairs;
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, head_grid, refuse, stated};
+use crate::kernels_slang::encode::{
+    Arg, Ctx, Fire, Grid, dtype_dispatch, head_grid, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::ssm::RowSpan;
 use crate::kernels_slang::tensor::{KvPool, Tensor};

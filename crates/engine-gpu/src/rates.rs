@@ -56,8 +56,8 @@
 //! the device, and every estimate is read at its time over the probe's
 //! first (measurements are kept at that first clock).
 
-use engine::rates::{SCAN_SHAPE, Touched, attn_flops, gemm_flops, scan_elements, weights_at};
 use crate::kernels_slang::{KvPool, Tensor};
+use engine::rates::{SCAN_SHAPE, Touched, attn_flops, gemm_flops, scan_elements, weights_at};
 use poem_ir::Dtype;
 use profile::rates::Rates;
 
@@ -519,7 +519,7 @@ const ATTN_SETS_MOST: usize = 256;
 /// How a backend times a committed frame: `(adapter ns where it has
 /// timestamps, host ns around the submit and the wait)`.
 pub type Timer<'a, B> =
-    &'a dyn Fn(<B as crate::backend::Backend>::Frame) -> Result<(Option<u64>, u64)>;
+    &'a dyn Fn(<B as crate::backend::GpuApi>::Frame) -> Result<(Option<u64>, u64)>;
 
 /// The kinds of work a rates step's fires do: a first fire's estimate is
 /// grown from measured fires of its own kind ([`grown`]).
@@ -729,7 +729,9 @@ impl crate::kernels_slang::Encode for Recording<'_, '_> {
         self.inner.fire(fire, args)
     }
 
-    fn absent(&self) -> std::result::Result<crate::kernels_slang::ArgValue, crate::kernels_slang::Error> {
+    fn absent(
+        &self,
+    ) -> std::result::Result<crate::kernels_slang::ArgValue, crate::kernels_slang::Error> {
         self.inner.absent()
     }
 
@@ -1759,7 +1761,9 @@ pub fn measure_shapes<B: Serve, T: Tactics + ?Sized>(
         // among its kernels (so of every kernel's), and no narrower.
         let floor = timed
             .iter()
-            .map(|t| crate::kernels_slang::linear::gemm::tile_for(B::TARGET, t.tactic, n, k).col_tile())
+            .map(|t| {
+                crate::kernels_slang::linear::gemm::tile_for(B::TARGET, t.tactic, n, k).col_tile()
+            })
             .max()
             .unwrap_or(1);
         let slice = |split: u32| n.div_ceil(floor).div_ceil(split) * floor;
@@ -2888,7 +2892,8 @@ fn elementwise<B: Serve>(rig: &mut Rig<'_, B>, timer: Timer<'_, B>, launch: f64)
             crate::kernels_slang::ssm::RowSpan::whole(x),
         )
         .map_err(fault("rates: rmsnorm"))?;
-        crate::kernels_slang::linear::glu::swiglu(sink, packed, width, y).map_err(fault("rates: swiglu"))
+        crate::kernels_slang::linear::glu::swiglu(sink, packed, width, y)
+            .map_err(fault("rates: swiglu"))
     })?;
     engine::rates::rate_from(
         "per-row ops",

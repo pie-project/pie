@@ -348,13 +348,7 @@ fn hadamard_sign_dtype_faults(act: Dtype, sign: Dtype) -> bool {
                     dtype: act,
                 },
             );
-            let s = p.value(
-                "s",
-                poem_ir::Ty::Tensor {
-                    shape,
-                    dtype: sign,
-                },
-            );
+            let s = p.value("s", poem_ir::Ty::Tensor { shape, dtype: sign });
             let _ = poem::ops::elemwise::hadamard(&x, 128, Some(&s));
         });
     })

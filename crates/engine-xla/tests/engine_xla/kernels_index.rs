@@ -30,10 +30,11 @@ fn cell(req: usize, pos: usize) -> usize {
 }
 
 /// Index pages at `3p + 1` of the plane, garbage between.
-const KEY_MAP: engine_xla::lower::stablehlo::tensor::PageMap = engine_xla::lower::stablehlo::tensor::PageMap {
-    stride: 3,
-    offset: 1,
-};
+const KEY_MAP: engine_xla::lower::stablehlo::tensor::PageMap =
+    engine_xla::lower::stablehlo::tensor::PageMap {
+        stride: 3,
+        offset: 1,
+    };
 
 /// The plane pages a `map` lays the pool's 5 pages over, one more as a sink.
 fn laid_pages(map: engine_xla::lower::stablehlo::tensor::PageMap) -> usize {
@@ -55,7 +56,11 @@ fn lay(plane: &[f32], w: usize, map: engine_xla::lower::stablehlo::tensor::PageM
 }
 
 /// A laid plane read back as its 5 pages, and whether the garbage stood.
-fn unlay(laid: &[f32], w: usize, map: engine_xla::lower::stablehlo::tensor::PageMap) -> (Vec<f32>, bool) {
+fn unlay(
+    laid: &[f32],
+    w: usize,
+    map: engine_xla::lower::stablehlo::tensor::PageMap,
+) -> (Vec<f32>, bool) {
     let mut out = vec![0.0f32; 5 * PS * w];
     let mut held = vec![false; laid_pages(map)];
     for p in 0..5 {
@@ -83,33 +88,34 @@ fn a_mapped_index_plane_files_and_averages_what_the_identity_one_does() {
     let woff = [3u32, 0, 1, 2];
     let bpos = [3i32, -1, 11, 1, 7];
     let breq = [0i32, 0, 0, 1, 1];
-    let run = |map: engine_xla::lower::stablehlo::tensor::PageMap| -> Option<(Vec<f32>, bool, Vec<f32>)> {
-        let mut b = Bench::new();
-        let kt = b.bf16(4, hd as u32, &k);
-        let rows = (laid_pages(map) * PS) as u32;
-        let keys = b.bf16(rows, hd as u32, &lay(&keys0, hd, map));
-        let wp = b.u32(4, 1, &wpage);
-        let wo = b.u32(4, 1, &woff);
-        let bp = b.i32(5, 1, &bpos);
-        let br = b.i32(5, 1, &breq);
-        let out = b.zeros(Dtype::Bf16, 5, hd as u32);
-        let pool = KvPool {
-            keys_map: map,
-            values_map: map,
-            ..kv_pool(&mut b, keys)
+    let run =
+        |map: engine_xla::lower::stablehlo::tensor::PageMap| -> Option<(Vec<f32>, bool, Vec<f32>)> {
+            let mut b = Bench::new();
+            let kt = b.bf16(4, hd as u32, &k);
+            let rows = (laid_pages(map) * PS) as u32;
+            let keys = b.bf16(rows, hd as u32, &lay(&keys0, hd, map));
+            let wp = b.u32(4, 1, &wpage);
+            let wo = b.u32(4, 1, &woff);
+            let bp = b.i32(5, 1, &bpos);
+            let br = b.i32(5, 1, &breq);
+            let out = b.zeros(Dtype::Bf16, 5, hd as u32);
+            let pool = KvPool {
+                keys_map: map,
+                values_map: map,
+                ..kv_pool(&mut b, keys)
+            };
+            if !b
+                .run(|ctx| {
+                    index::kv_append(ctx, kt, &pool, wp, wo)?;
+                    index::block_mean(ctx, bp, br, &pool, hd as u32, 4, out)
+                })
+                .unwrap()
+            {
+                return None;
+            }
+            let (plane, clean) = unlay(&b.read_f32(keys), hd, map);
+            Some((plane, clean, b.read_f32(out)))
         };
-        if !b
-            .run(|ctx| {
-                index::kv_append(ctx, kt, &pool, wp, wo)?;
-                index::block_mean(ctx, bp, br, &pool, hd as u32, 4, out)
-            })
-            .unwrap()
-        {
-            return None;
-        }
-        let (plane, clean) = unlay(&b.read_f32(keys), hd, map);
-        Some((plane, clean, b.read_f32(out)))
-    };
     let Some(want) = run(engine_xla::lower::stablehlo::tensor::PageMap::IDENTITY) else {
         return;
     };

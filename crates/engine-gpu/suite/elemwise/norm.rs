@@ -3,7 +3,7 @@
 //! `elemwise.rmsnorm` folds, over rows wider and narrower than a workgroup.
 
 use crate::gpu::{Gpu, bf16, close, noise, widen};
-use kernels_slang::Tensor;
+use engine_gpu::kernels_slang::Tensor;
 use poem_ir::Dtype;
 
 /// `x / rms(x)` over each `run`-wide slice, times `scale(i)` at column `i`
@@ -48,9 +48,9 @@ fn the_norms_answer_the_reference() {
 
         // The same norms from the one Slang tree (kernels-slang), on the
         // same device.
-        use kernels_slang::elemwise::norm as slang;
+        use engine_gpu::kernels_slang::elemwise::norm as slang;
         let st = |buf: u32, rows: usize, width: usize| {
-            kernels_slang::Tensor::new(buf, rows as u32, width as u32, Dtype::Bf16)
+            engine_gpu::kernels_slang::Tensor::new(buf, rows as u32, width as u32, Dtype::Bf16)
         };
         let cases: [Case<'_>; 6] = [
             ("rmsnorm", width, Box::new(|c| f64::from(wv[c]))),
@@ -82,7 +82,7 @@ fn the_norms_answer_the_reference() {
                     st(w, 1, width),
                     eps,
                     ys,
-                    kernels_slang::ssm::RowSpan::whole(xs),
+                    engine_gpu::kernels_slang::ssm::RowSpan::whole(xs),
                 ),
                 1 => slang::rmsnorm_plus_one(
                     s,
@@ -90,7 +90,7 @@ fn the_norms_answer_the_reference() {
                     st(w, 1, width),
                     eps,
                     ys,
-                    kernels_slang::ssm::RowSpan::whole(xs),
+                    engine_gpu::kernels_slang::ssm::RowSpan::whole(xs),
                 ),
                 2 => slang::rmsnorm_per_head(
                     s,
@@ -99,7 +99,7 @@ fn the_norms_answer_the_reference() {
                     head as u32,
                     eps,
                     ys,
-                    kernels_slang::ssm::RowSpan::whole(xs),
+                    engine_gpu::kernels_slang::ssm::RowSpan::whole(xs),
                 ),
                 3 => slang::rmsnorm_per_head_plus_one(
                     s,
@@ -108,7 +108,7 @@ fn the_norms_answer_the_reference() {
                     head as u32,
                     eps,
                     ys,
-                    kernels_slang::ssm::RowSpan::whole(xs),
+                    engine_gpu::kernels_slang::ssm::RowSpan::whole(xs),
                 ),
                 4 => slang::rmsnorm_grouped_plus_one(
                     s,
@@ -117,7 +117,7 @@ fn the_norms_answer_the_reference() {
                     head as u32,
                     eps,
                     ys,
-                    kernels_slang::ssm::RowSpan::whole(xs),
+                    engine_gpu::kernels_slang::ssm::RowSpan::whole(xs),
                 ),
                 _ => slang::rmsnorm_no_scale(
                     s,
@@ -125,7 +125,7 @@ fn the_norms_answer_the_reference() {
                     head as u32,
                     eps,
                     ys,
-                    kernels_slang::ssm::RowSpan::whole(xs),
+                    engine_gpu::kernels_slang::ssm::RowSpan::whole(xs),
                 ),
             });
             close(
@@ -185,7 +185,7 @@ fn the_gated_norms_answer_the_reference() {
                 let y = gpu.zeros(n);
                 gpu.run(|s| {
                     for &span in &spans {
-                        kernels_slang::elemwise::norm::rmsnorm_gated(
+                        engine_gpu::kernels_slang::elemwise::norm::rmsnorm_gated(
                             s,
                             f32t(x, width),
                             bt(z),
@@ -214,7 +214,7 @@ fn the_gated_norms_answer_the_reference() {
             let y = gpu.zeros(n);
             gpu.run(|s| {
                 for &span in &spans {
-                    kernels_slang::elemwise::norm::rmsnorm_gated_by(
+                    engine_gpu::kernels_slang::elemwise::norm::rmsnorm_gated_by(
                         s,
                         f32t(x, width),
                         bt(z),
@@ -265,13 +265,13 @@ fn the_sums_answer_the_reference() {
         let shape = format!("{rows} x {width}");
         let (y, _) = gpu.up(&yv);
         let (yt, xt) = (bt(y, rows, width), bt(x, rows, width));
-        gpu.run(|s| kernels_slang::elemwise::pointwise::residual_add(s, xt, yt));
+        gpu.run(|s| engine_gpu::kernels_slang::elemwise::pointwise::residual_add(s, xt, yt));
 
         close(&gpu.down(y, n), &sum, &format!("residual add bf16 {shape}"));
         let (y, _) = gpu.up(&yv);
         let (b, _) = gpu.up(&bv);
         let (yt, b) = (bt(y, rows, width), bt(b, 1, width));
-        gpu.run(|s| kernels_slang::elemwise::pointwise::add_bias(s, b, yt));
+        gpu.run(|s| engine_gpu::kernels_slang::elemwise::pointwise::add_bias(s, b, yt));
 
         close(&gpu.down(y, n), &biased, &format!("add bias bf16 {shape}"));
     }
@@ -286,7 +286,7 @@ fn the_sums_answer_the_reference() {
         let x = gpu.up_f32(&xv);
         let y = gpu.up_f32(&yv);
         gpu.run(|s| {
-            kernels_slang::elemwise::pointwise::residual_add(
+            engine_gpu::kernels_slang::elemwise::pointwise::residual_add(
                 s,
                 ft(x, rows, width),
                 ft(y, rows, width),
@@ -308,7 +308,11 @@ fn the_sums_answer_the_reference() {
         let y = gpu.up_f32(&yv);
         let b = gpu.up_f32(&bv);
         gpu.run(|s| {
-            kernels_slang::elemwise::pointwise::add_bias(s, ft(b, 1, width), ft(y, rows, width))
+            engine_gpu::kernels_slang::elemwise::pointwise::add_bias(
+                s,
+                ft(b, 1, width),
+                ft(y, rows, width),
+            )
         });
         close(&gpu.down_f32(y, n), &want, &format!("add bias f32 {shape}"));
         if width % 2 == 0 {
@@ -322,7 +326,9 @@ fn the_sums_answer_the_reference() {
             .collect();
         let y = gpu.up_f32(&yv);
         let bias = Tensor::new(b, 1, width as u32, Dtype::Bf16);
-        gpu.run(|s| kernels_slang::elemwise::pointwise::add_bias(s, bias, ft(y, rows, width)));
+        gpu.run(|s| {
+            engine_gpu::kernels_slang::elemwise::pointwise::add_bias(s, bias, ft(y, rows, width))
+        });
         close(
             &gpu.down_f32(y, n),
             &want,
@@ -377,26 +383,26 @@ fn the_layernorms_answer_the_reference() {
         let want = layernorm_reference(&xr, width, eps, Some((&wr, &br)));
         let y = gpu.zeros(n);
         gpu.run(|s| {
-            kernels_slang::elemwise::norm::layernorm(
+            engine_gpu::kernels_slang::elemwise::norm::layernorm(
                 s,
                 bt(x, rows),
                 bt(w, 1),
                 bt(b, 1),
                 eps,
                 bt(y, rows),
-                kernels_slang::ssm::RowSpan::whole(bt(x, rows)),
+                engine_gpu::kernels_slang::ssm::RowSpan::whole(bt(x, rows)),
             )
         });
         close(&gpu.down(y, n), &want, &format!("layernorm {shape}"));
         let want = layernorm_reference(&xr, width, eps, None);
         let y = gpu.zeros(n);
         gpu.run(|s| {
-            kernels_slang::elemwise::norm::layernorm_no_scale(
+            engine_gpu::kernels_slang::elemwise::norm::layernorm_no_scale(
                 s,
                 bt(x, rows),
                 eps,
                 bt(y, rows),
-                kernels_slang::ssm::RowSpan::whole(bt(x, rows)),
+                engine_gpu::kernels_slang::ssm::RowSpan::whole(bt(x, rows)),
             )
         });
         close(
@@ -415,12 +421,12 @@ fn the_layernorms_answer_the_reference() {
         let x = gpu.up_f32(&xv);
         let y = gpu.zeros(2 * n);
         gpu.run(|s| {
-            kernels_slang::elemwise::norm::layernorm_no_scale(
+            engine_gpu::kernels_slang::elemwise::norm::layernorm_no_scale(
                 s,
                 ft(x),
                 eps,
                 ft(y),
-                kernels_slang::ssm::RowSpan::whole(ft(x)),
+                engine_gpu::kernels_slang::ssm::RowSpan::whole(ft(x)),
             )
         });
         let want = layernorm_reference(&xv, width, eps, None);
@@ -450,7 +456,14 @@ fn standardize_answers_the_reference() {
             .collect();
         let shape = format!("{rows} x {width}");
         let (y, _) = gpu.up(&xv);
-        gpu.run(|k| kernels_slang::elemwise::norm::standardize(k, bt(b, 1), bt(s, 1), bt(y, rows)));
+        gpu.run(|k| {
+            engine_gpu::kernels_slang::elemwise::norm::standardize(
+                k,
+                bt(b, 1),
+                bt(s, 1),
+                bt(y, rows),
+            )
+        });
         close(&gpu.down(y, n), &want, &format!("standardize {shape}"));
     }
 }
@@ -493,7 +506,7 @@ fn the_scalars_answer_the_reference() {
         let shape = format!("{rows} x {width}");
         let even = n % 2 == 0;
         let (x, _) = gpu.up(&xv);
-        gpu.run(|k| kernels_slang::elemwise::pointwise::mul_scalar(k, s, bt(x)));
+        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::mul_scalar(k, s, bt(x)));
 
         close(
             &gpu.down(x, n + 1),
@@ -502,11 +515,11 @@ fn the_scalars_answer_the_reference() {
         );
         let (x, _) = gpu.up(&xv);
         let sv = Tensor::new(sbuf, 1, 1, Dtype::Bf16);
-        gpu.run(|k| kernels_slang::elemwise::pointwise::scale(k, sv, bt(x)));
+        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::scale(k, sv, bt(x)));
 
         close(&gpu.down(x, n + 1), &read, &format!("scale bf16 {shape}"));
         let (x, _) = gpu.up(&xv);
-        gpu.run(|k| kernels_slang::elemwise::pointwise::silu_scaled(k, s, bt(x)));
+        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::silu_scaled(k, s, bt(x)));
 
         close(
             &gpu.down(x, n + 1),
@@ -522,7 +535,9 @@ fn the_scalars_answer_the_reference() {
                 .collect();
             want[n] = f64::from(yr[n]);
             let (x, _) = gpu.up(&xv);
-            gpu.run(|k| kernels_slang::elemwise::pointwise::residual_add(k, bt(x), bt(y)));
+            gpu.run(|k| {
+                engine_gpu::kernels_slang::elemwise::pointwise::residual_add(k, bt(x), bt(y))
+            });
             close(
                 &gpu.down(y, n + 1),
                 &want,
@@ -531,7 +546,7 @@ fn the_scalars_answer_the_reference() {
         }
         let ft = |buf: u32| Tensor::new(buf, rows as u32, width as u32, Dtype::F32);
         let x = gpu.up_f32(&xv);
-        gpu.run(|k| kernels_slang::elemwise::pointwise::mul_scalar(k, s, ft(x)));
+        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::mul_scalar(k, s, ft(x)));
         let mut want: Vec<f64> = xv.iter().map(|v| f64::from(*v) * f64::from(s)).collect();
         want[n] = 7.0;
         close(
@@ -540,7 +555,7 @@ fn the_scalars_answer_the_reference() {
             &format!("mul scalar f32 {shape}"),
         );
         let x = gpu.up_f32(&xv);
-        gpu.run(|k| kernels_slang::elemwise::pointwise::silu_scaled(k, s, ft(x)));
+        gpu.run(|k| engine_gpu::kernels_slang::elemwise::pointwise::silu_scaled(k, s, ft(x)));
         let mut want: Vec<f64> = xv
             .iter()
             .map(|v| silu(f64::from(*v) * f64::from(s)))
@@ -624,7 +639,7 @@ fn res_blend_answers_the_reference() {
         let shape = format!("{rows} x {hidden}, {n_blocks} blocks");
         let y = gpu.zeros(n);
         gpu.run(|k| {
-            kernels_slang::elemwise::norm::res_blend(
+            engine_gpu::kernels_slang::elemwise::norm::res_blend(
                 k,
                 t(prefix, rows),
                 &blocks,

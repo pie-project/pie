@@ -199,12 +199,8 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
     let catalog = kernels::builtin_catalog("cuda");
     let run_full_cuda_pipeline = |raw: Trace| -> Trace {
         let locked = BTreeMap::new();
-        let t = select::annotate_specs_where(
-            raw,
-            &catalog,
-            |s| s.stage == KernelStage::Pre,
-            &locked,
-        );
+        let t =
+            select::annotate_specs_where(raw, &catalog, |s| s.stage == KernelStage::Pre, &locked);
         let (t, _) = cover::annotate_anchors(t, &|_, _, _| true);
         let t = select::annotate_specs_where(
             t,
@@ -245,7 +241,10 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
         let mut uncovered_reduces = Vec::new();
         for (idx, node) in covered.nodes.iter().enumerate() {
             if owner[idx].is_none()
-                && matches!(node.op, Operation::Elemwise(poem_ir::Elemwise::Reduce { .. }))
+                && matches!(
+                    node.op,
+                    Operation::Elemwise(poem_ir::Elemwise::Reduce { .. })
+                )
             {
                 uncovered_reduces.push((idx, node.op.name()));
             }
@@ -326,7 +325,10 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
             .enumerate()
             .filter(|(idx, node)| {
                 owner[*idx].is_none()
-                    && matches!(node.op, Operation::Elemwise(poem_ir::Elemwise::Reduce { .. }))
+                    && matches!(
+                        node.op,
+                        Operation::Elemwise(poem_ir::Elemwise::Reduce { .. })
+                    )
             })
             .count();
         if uncovered_reduces > 0 {

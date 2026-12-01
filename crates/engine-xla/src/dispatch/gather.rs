@@ -384,7 +384,9 @@ impl Run<'_> {
                 let v = gather::concat_cols(l.f(), &vals, o_y.landing())?;
                 l.land(o_y, v)
             }),
-            Gather::SplitQkvPadded { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Gather::SplitQkvPadded { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
             Gather::GridTaps {
                 positions,
                 grids,
@@ -463,7 +465,9 @@ impl Run<'_> {
             }),
 
             // The forms no builder makes.
-            Gather::Embed { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Gather::Embed { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
             Gather::ScatterRows {
                 src,
                 routes,

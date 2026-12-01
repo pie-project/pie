@@ -1,13 +1,26 @@
 # Metal Linear Kernel Manifest (`kernels/metal/linear/linear.poem`).
 # Composes Metal GEMM (`blas_gemm`) + real MSL epilogues aligned 1:1 with `[[buffer(0..N-1)]]`.
 
+# The rows a call runs over: a routed value (an expert select's k rows a
+# token) holds `fan` rows a token.
+def _rows(call):
+    return call.bucket_rows * call.fan
+
 def _tg(width):
     return 128 if width <= 512 else 256
+
+# The widest threadgroup, at most 256, that divides `n`: a kernel of one
+# thread per element bounds no index, so its lanes are exactly `n`.
+def _div_tg(n):
+    for t in [256, 128, 64, 32, 16, 8, 4, 2]:
+        if n % t == 0:
+            return t
+    return 1
 
 def _metal_matmul_bias_bf16(call, dev):
     if call.attr("quant") != None or call.dtype("w") != dtype.bf16 or call.dtype("bias") != dtype.bf16:
         return None
-    m = call.bucket_rows
+    m = _rows(call)
     k = call.cols("act")
     n = call.cols("y_out")
     if m <= 0 or n <= 0 or k <= 0:
@@ -17,8 +30,9 @@ def _metal_matmul_bias_bf16(call, dev):
         launch(
             source = "../elemwise/pointwise.metal",
             entry = "add_bias_bfloat16",
-            grid = [m, 1, 1],
-            block = [_tg(n), 1, 1],
+            # A thread per column (x) of each row (y), no bound on the column.
+            grid = [n // _div_tg(n), m, 1],
+            block = [_div_tg(n), 1, 1],
             args = [OUT("y_out"), IN("bias", offset = False), n],
         ),
     ])
@@ -30,18 +44,10 @@ kernel(
     variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _metal_matmul_bias_bf16)],
 )
 
-# The widest threadgroup, at most 256, that divides `n`: a kernel of one
-# thread per element bounds no index, so its lanes are exactly `n`.
-def _lanes_tg(n):
-    for t in [256, 128, 64, 32, 16, 8, 4, 2]:
-        if n % t == 0:
-            return t
-    return 1
-
 def _metal_matmul_softcap_bf16(call, dev):
     if call.attr("quant") != None or call.dtype("w") != dtype.bf16:
         return None
-    m = call.bucket_rows
+    m = _rows(call)
     k = call.cols("act")
     n = call.cols("y_out")
     if m <= 0 or n <= 0 or k <= 0:
@@ -53,8 +59,9 @@ def _metal_matmul_softcap_bf16(call, dev):
         launch(
             source = "../attn/logit_softcap.metal",
             entry = "logit_softcap_bfloat16",
-            grid = [m * n // _lanes_tg(m * n), 1, 1],
-            block = [_lanes_tg(m * n), 1, 1],
+            # A thread per element, flat, no bound.
+            grid = [m * n // _div_tg(n), 1, 1],
+            block = [_div_tg(n), 1, 1],
             args = [OUT("y_out"), OUT("y_out"), cap],
         ),
     ])
@@ -65,3 +72,4 @@ kernel(
     stage = "post_chain",
     variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _metal_matmul_softcap_bf16)],
 )
+

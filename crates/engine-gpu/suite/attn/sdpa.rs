@@ -9,8 +9,8 @@
 //! workgroup (the few-rows arm), with and without its LSE, its second
 //! request masked past a boundary.
 
-use kernels_slang::Tensor;
-use kernels_slang::attn::sdpa;
+use engine_gpu::kernels_slang::Tensor;
+use engine_gpu::kernels_slang::attn::sdpa;
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, close, noise};
@@ -323,9 +323,9 @@ fn paged_attention_answers_the_reference() {
                         }
                         let tactic = sdpa::Tactic {
                             tier: if subgroup {
-                                kernels_slang::Tier::Subgroup
+                                engine_gpu::kernels_slang::Tier::Subgroup
                             } else {
-                                kernels_slang::Tier::Baseline
+                                engine_gpu::kernels_slang::Tier::Baseline
                             },
                             narrow,
                             decode_threads: threads,
@@ -347,7 +347,7 @@ fn paged_attention_answers_the_reference() {
                                 ..tactic
                             };
                             let fire =
-                                |c: &kernels_slang::Ctx<'_>,
+                                |c: &engine_gpu::kernels_slang::Ctx<'_>,
                                  tables: &sdpa::Tables,
                                  ot: Tensor,
                                  lse: Option<Tensor>| match form {

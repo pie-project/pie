@@ -7,7 +7,9 @@
 
 use super::BLOCK;
 use crate::kernels_cuda::error::Error;
-use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Kernel, Launch, aligned16, kernel, nonzero, refuse};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Kernel, Launch, aligned16, kernel, nonzero, refuse,
+};
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
 

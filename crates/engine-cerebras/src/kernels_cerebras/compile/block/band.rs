@@ -7,12 +7,16 @@
 //! Wants unit 0 on the band, the last unit on it or above it, and the band's rows = the units'
 //! rows <= their MoE columns.
 
-use crate::kernels_cerebras::compile::floor::{Coord, CtlLine, Floor, FloorBuilder, HeadBlock, Rect, skip};
+use crate::kernels_cerebras::compile::floor::{
+    Coord, CtlLine, Floor, FloorBuilder, HeadBlock, Rect, skip,
+};
 use crate::kernels_cerebras::compile::plan::Plan;
 use crate::kernels_cerebras::compile::program::Program;
 use crate::kernels_cerebras::compile::role::{Kind, PeRole, Place};
 use crate::kernels_cerebras::compile::weights::{Copies, Slice, Transform, chunks};
-use crate::kernels_cerebras::compile::wiring::{Chain, Class, Multicast, Path, Slot, Wiring, level2, loopback};
+use crate::kernels_cerebras::compile::wiring::{
+    Chain, Class, Multicast, Path, Slot, Wiring, level2, loopback,
+};
 
 use super::Block;
 use super::head::{self, HEAD_COL_CAST, HEAD_IN, HEAD_ROW_REDUCE, HEAD_ROW_WORD};

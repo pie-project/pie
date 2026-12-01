@@ -1,7 +1,9 @@
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, refuse, stated,
+};
 use crate::kernels_cuda::linear::affine::Affine;
 use crate::kernels_cuda::linear::affine::OffsetKind;
 use crate::kernels_cuda::linear::affine::affine;

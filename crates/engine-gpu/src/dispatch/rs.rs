@@ -1,7 +1,7 @@
 use crate::kernels_slang::{Error, Tensor};
 use poem_ir::ValueId;
 
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::rs::Seat;
 use crate::run::Run;
 
@@ -27,7 +27,7 @@ struct Arenas {
     bound: Vec<(u64, Tensor)>,
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     /// Where byte `at` of handle `handle`'s binding lies among `arenas`: its
     /// arena buffer (bound whole, the first two a fire names) and its word.
     fn arena_place(
@@ -168,7 +168,12 @@ impl<B: Backend> Run<'_, B> {
         // the pool's buffer would overlap it. An arena named twice (one
         // buffer only) binds once.
         if let Some(pool) = seat.one_buffer {
-            let nil = crate::kernels_slang::Tensor::new(crate::kernels_slang::ABSENT, 1, 1, poem_ir::Dtype::U32);
+            let nil = crate::kernels_slang::Tensor::new(
+                crate::kernels_slang::ABSENT,
+                1,
+                1,
+                poem_ir::Dtype::U32,
+            );
             let in_pool = |slab: u64| slab == pool;
             let remap = |space: Space| match space {
                 Space::ArenaA if in_pool(first) => Space::Segment(0),
@@ -230,7 +235,14 @@ impl<B: Backend> Run<'_, B> {
                 seat.run_most,
             );
         }
-        crate::kernels_slang::gather::rows::copy_runs(self.ctx, a, b, seat.pool_whole, runs, seat.run_most)
+        crate::kernels_slang::gather::rows::copy_runs(
+            self.ctx,
+            a,
+            b,
+            seat.pool_whole,
+            runs,
+            seat.run_most,
+        )
     }
 
     fn kernel(fault: crate::error::Fault, op: &'static str) -> Error {

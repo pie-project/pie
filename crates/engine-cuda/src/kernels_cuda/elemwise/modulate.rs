@@ -32,7 +32,8 @@ pub fn norm_gate(
         return Err(refuse(OP, "a residual comes with its f32 gate"));
     }
     let rows = nonzero(OP, "rows", y.rows)?;
-    let absent = |t: Option<Tensor>| t.map_or(crate::kernels_cuda::jit::ArgValue::ABSENT, |t| t.arg());
+    let absent =
+        |t: Option<Tensor>| t.map_or(crate::kernels_cuda::jit::ArgValue::ABSENT, |t| t.arg());
     // A 16-byte run a thread, the row in the block's registers.
     let threads = y.width / 8;
     let planes = [

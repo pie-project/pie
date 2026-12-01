@@ -40,9 +40,9 @@ mod ssm {
     use engine_xla::emit::Ctx;
     use engine_xla::handle::Committed;
     use engine_xla::handle::{RaggedTensor, RecurrentPool, Tensor};
-    use engine_xla::lower::{Lower, lower};
     use engine_xla::lower::stablehlo::Error;
     use engine_xla::lower::stablehlo::tensor::Operand;
+    use engine_xla::lower::{Lower, lower};
 
     pub use engine_xla::lower::stablehlo::ssm::dyn_conv;
 
@@ -68,8 +68,15 @@ mod ssm {
     ) -> Result<(), Error> {
         lower(ctx, |l| {
             let (x, w, bank, slots) = (l.read(x)?, l.read(w)?, l.read(p.conv_state)?, l.slots(p)?);
-            let (yv, next) =
-                engine_xla::lower::stablehlo::ssm::short_conv(l.f(), x, w, bank, slots, k, y.landing())?;
+            let (yv, next) = engine_xla::lower::stablehlo::ssm::short_conv(
+                l.f(),
+                x,
+                w,
+                bank,
+                slots,
+                k,
+                y.landing(),
+            )?;
             l.land(y, yv)?;
             l.land(p.new_conv_state, next)
         })
@@ -534,7 +541,10 @@ mod ssm {
         pub state_dim: u32,
     }
 
-    fn banks(l: &mut Lower<'_, '_>, m: &Mamba2) -> Result<engine_xla::lower::stablehlo::ssm::Mamba2, Error> {
+    fn banks(
+        l: &mut Lower<'_, '_>,
+        m: &Mamba2,
+    ) -> Result<engine_xla::lower::stablehlo::ssm::Mamba2, Error> {
         Ok(engine_xla::lower::stablehlo::ssm::Mamba2 {
             a_log: l.read(m.a_log)?,
             dt_bias: l.read(m.dt_bias)?,
@@ -562,8 +572,17 @@ mod ssm {
             let slab = l.read(p.state)?;
             let slots = l.slots(p)?;
             let tuning = l.tuning();
-            let (yv, next) =
-                engine_xla::lower::stablehlo::ssm::mamba2(l.f(), xbc, dt, z, mb, slab, slots, y.landing(), tuning)?;
+            let (yv, next) = engine_xla::lower::stablehlo::ssm::mamba2(
+                l.f(),
+                xbc,
+                dt,
+                z,
+                mb,
+                slab,
+                slots,
+                y.landing(),
+                tuning,
+            )?;
             l.land(y, yv)?;
             l.land(p.state, next)
         })

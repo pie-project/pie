@@ -74,7 +74,12 @@ pub struct StreamShape {
 pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShape> {
     let name = &trace.name;
     let analysis = poem_compiler::analysis::analyze(trace).map_err(|e| format!("{name}: {e}"))?;
-    let prog = program::lower_with(trace, &analysis, classes, &crate::kernels_cerebras::kernel::claims)?;
+    let prog = program::lower_with(
+        trace,
+        &analysis,
+        classes,
+        &crate::kernels_cerebras::kernel::claims,
+    )?;
     let runs = |g: &poem_ir::Guard| classes.iter().any(|c| g.holds(c.word));
     let (mut attn, mut rope, mut glu, mut eps) = (None, None, None, None);
     let (mut qk_norm, modulations) = (false, Vec::new());
@@ -161,7 +166,8 @@ pub fn shape(trace: &Trace, reading: &str, classes: &[RowClass]) -> R<StreamShap
                 }
             }
             Operation::Elemwise(Elemwise::Cast { .. }) => {
-                if let Some((_, m)) = poem_ir::decode_rmsnorm_prefix(&trace.nodes[at..], &trace.values)
+                if let Some((_, m)) =
+                    poem_ir::decode_rmsnorm_prefix(&trace.nodes[at..], &trace.values)
                 {
                     eps.get_or_insert(m.eps);
                     qk_norm |= matches!(m.axis, NormAxis::Head(_));
@@ -424,9 +430,10 @@ pub fn compile_whole(
     // (the GEMM regime's batch by price: a request's share of its step)
     let gm = gemm::batched(trace, o, class_rows, (b.w, b.h), BATCH_MOST);
     // (each regime's price, a request's)
-    let sc = st
-        .as_ref()
-        .map_or(f64::MAX, crate::kernels_cerebras::compile::cost::stream::expected);
+    let sc = st.as_ref().map_or(
+        f64::MAX,
+        crate::kernels_cerebras::compile::cost::stream::expected,
+    );
     let gc = gm.as_ref().map_or(f64::MAX, |g| {
         crate::kernels_cerebras::compile::cost::gemm::expected(g) / f64::from(g.l.batch.max(1))
     });
@@ -470,7 +477,8 @@ pub enum Regime {
 }
 
 /// Whether programs of these sizes (w, h) place together, or by how much they miss.
-pub type Fit = dyn Fn(&[(u32, u32)]) -> Result<(), crate::kernels_cerebras::compile::place::pack::Miss>;
+pub type Fit =
+    dyn Fn(&[(u32, u32)]) -> Result<(), crate::kernels_cerebras::compile::place::pack::Miss>;
 
 /// The readings compiled together with their points, and those refused with why.
 pub type Together = (Vec<(String, Point)>, Vec<(String, String)>);
@@ -553,7 +561,8 @@ pub fn points(trace: &Trace, o: &Options, class_rows: &[(String, u32)]) -> R<Vec
                             },
                             w,
                             h,
-                            cycles: crate::kernels_cerebras::compile::cost::gemm::expected(&g) / f64::from(batch),
+                            cycles: crate::kernels_cerebras::compile::cost::gemm::expected(&g)
+                                / f64::from(batch),
                         }
                     }));
                 }
@@ -654,7 +663,11 @@ pub fn choose(readings: &[(String, Vec<Point>, f64)], fit: &Fit) -> R<Vec<usize>
         combos = next;
     }
     combos.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut nearest: Option<(crate::kernels_cerebras::compile::place::pack::Miss, f64, Vec<usize>)> = None;
+    let mut nearest: Option<(
+        crate::kernels_cerebras::compile::place::pack::Miss,
+        f64,
+        Vec<usize>,
+    )> = None;
     for (cy, at) in combos {
         let sizes: Vec<(u32, u32)> = readings
             .iter()
@@ -797,12 +810,12 @@ pub fn compile_grid(
     let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
     let t = tiled::program(trace, reading, clip, round16, None, Some((b.w, b.h)));
     let g = grid::program(trace, reading, clip, round16);
-    let tc = t
-        .as_ref()
-        .map_or(f64::MAX, |p| crate::kernels_cerebras::compile::cost::tiled::time(p).cycles);
-    let gc = g
-        .as_ref()
-        .map_or(f64::MAX, |g| crate::kernels_cerebras::compile::cost::grid::time(g).cycles);
+    let tc = t.as_ref().map_or(f64::MAX, |p| {
+        crate::kernels_cerebras::compile::cost::tiled::time(p).cycles
+    });
+    let gc = g.as_ref().map_or(f64::MAX, |g| {
+        crate::kernels_cerebras::compile::cost::grid::time(g).cycles
+    });
     match (t, g) {
         (Ok(p), Err(_)) => {
             tiled::compile_program(&p, out)?;

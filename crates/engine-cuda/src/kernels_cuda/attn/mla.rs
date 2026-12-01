@@ -295,21 +295,8 @@ pub fn batched_matmul(
         // hold `heads` matrices of `tokens x k`, `n x k` (or `k x n`), and `tokens x n`.
         unsafe {
             absorb(
-                handle,
-                op_a,
-                w.ptr,
-                act.ptr,
-                y.ptr,
-                n_i,
-                tokens,
-                k_i,
-                lda,
-                stride_a,
-                ldb,
-                stride_b,
-                ldc,
-                stride_c,
-                heads_i,
+                handle, op_a, w.ptr, act.ptr, y.ptr, n_i, tokens, k_i, lda, stride_a, ldb,
+                stride_b, ldc, stride_c, heads_i,
             )
         }
         .map_err(|status| cublas_refused(OP, status))

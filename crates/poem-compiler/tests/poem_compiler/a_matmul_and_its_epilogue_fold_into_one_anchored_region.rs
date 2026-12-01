@@ -5,14 +5,14 @@
 //! backend serves it. The product keeps its accumulator through a bias
 //! alone, and the interpreter lands what the ops do over it.
 
-use poem_loop::anchor::{Given, eval};
-use poem_loop::skeleton::round_bf16;
-use poem_loop::{Anchored, Input, Layout};
 use poem::ops::{attn, elemwise, linear};
 use poem::pattern::{Pattern, concrete_trace};
 use poem_compiler::fuse::anchor::{Anchor, anchors};
 use poem_compiler::fuse::cover::annotate_anchors;
 use poem_ir::{Binding, Dtype, GluAct, Trace};
+use poem_loop::anchor::{Given, eval};
+use poem_loop::skeleton::round_bf16;
+use poem_loop::{Anchored, Input, Layout};
 
 const K: u64 = 32;
 const N: u64 = 16;
@@ -196,9 +196,9 @@ fn a_fold_lands_one_op_where_the_backend_serves_it() {
 /// position one a row; the cache write after it reads the pieces it lands.
 #[test]
 fn a_packed_qkvs_split_norms_and_turn_are_one_epilogue_of_windows() {
-    use poem_loop::Window;
     use poem::ops::gather;
     use poem_ir::Turn;
+    use poem_loop::Window;
     const D: u32 = 16;
     let (qw, kvw) = (2 * D, D);
     let t = trace(|p| {
@@ -305,9 +305,9 @@ fn a_rows_norm_over_a_piece_is_no_ones_span() {
 /// value landed.
 #[test]
 fn a_kv_append_lands_k_and_v_in_the_caches_pages() {
-    use poem_loop::{CacheDtype, CachePlane, Paged};
     use poem::ops::gather;
     use poem_ir::Turn;
+    use poem_loop::{CacheDtype, CachePlane, Paged};
     const D: u32 = 16;
     let (qw, kvw) = (2 * D, D);
     let build = |_: bool| {
@@ -390,9 +390,9 @@ fn a_kv_append_lands_k_and_v_in_the_caches_pages() {
 /// product (a head of every two), k and v the cache's planes.
 #[test]
 fn a_gated_qs_heads_are_head_major_windows_of_the_product() {
-    use poem_loop::Window;
     use poem::ops::gather;
     use poem_ir::Turn;
+    use poem_loop::Window;
     const D: u32 = 16;
     let (qg, kvw) = (4 * D, D);
     let mut t = trace(|p| {
@@ -448,9 +448,9 @@ fn a_gated_qs_heads_are_head_major_windows_of_the_product() {
 /// gate's heads its products as they are summed.
 #[test]
 fn a_gated_qs_windows_land_its_norms_and_partial_turn() {
-    use poem_loop::Window;
     use poem::ops::gather;
     use poem_ir::Turn;
+    use poem_loop::Window;
     const D: u32 = 16;
     const ROTARY: u32 = 8;
     const SPAN: u32 = 4;

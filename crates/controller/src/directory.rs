@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use controller_api::{DirectoryView, GroupView, Key, OffDevice, StateReport};
+use fabric::control::{DirectoryView, GroupView, Key, OffDevice, StateReport};
 use ids::WorkerId;
 
 #[derive(Clone, Default)]

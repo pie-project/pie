@@ -5,9 +5,9 @@
 //! a token and a row a route; at the baseline and at the subgroup tier where
 //! every subgroup is 32 lanes.
 
-use kernels_slang::Tier;
-use kernels_slang::linear::moe::select;
-use kernels_slang::{Bank, Tensor};
+use engine_gpu::kernels_slang::Tier;
+use engine_gpu::kernels_slang::linear::moe::select;
+use engine_gpu::kernels_slang::{Bank, Tensor};
 use poem_ir::Dtype;
 
 use crate::gpu::{Gpu, landed, noise};
@@ -220,9 +220,9 @@ fn the_routed_selects_answer_the_reference() {
 /// rows the device's profile picks (and the cooperative-matrix tier where
 /// the device has one).
 mod batched {
-    use kernels_slang::Tier;
-    use kernels_slang::linear::moe::select::{self, Batch, RoutedScratch};
-    use kernels_slang::{Bank, Tensor};
+    use engine_gpu::kernels_slang::Tier;
+    use engine_gpu::kernels_slang::linear::moe::select::{self, Batch, RoutedScratch};
+    use engine_gpu::kernels_slang::{Bank, Tensor};
     use poem_ir::Dtype;
 
     use crate::gpu::{Gpu, landed, noise};

@@ -201,8 +201,12 @@ fn kernel(
                 None => None,
             }
         }
-        Qmm::OneRow { lanes, rows } => Some(crate::kernels_slang::linear::qmv::row_kernel(op, b, lanes, rows)?),
-        Qmm::Qmv { vecs } => Some(crate::kernels_slang::linear::qmv::kernel(target, op, b, vecs)?),
+        Qmm::OneRow { lanes, rows } => Some(crate::kernels_slang::linear::qmv::row_kernel(
+            op, b, lanes, rows,
+        )?),
+        Qmm::Qmv { vecs } => Some(crate::kernels_slang::linear::qmv::kernel(
+            target, op, b, vecs,
+        )?),
     })
 }
 
@@ -249,7 +253,10 @@ fn breaks(rung: Qmm, capacity_rows: u32) -> Vec<u32> {
 }
 
 /// The tiled rung's arguments, in binding order.
-fn args(op: &'static str, b: &Bounds) -> Result<[crate::kernels_slang::encode::ArgValue; 8], Error> {
+fn args(
+    op: &'static str,
+    b: &Bounds,
+) -> Result<[crate::kernels_slang::encode::ArgValue; 8], Error> {
     Ok([
         b.w.codes.arg(),
         b.w.scales.arg(),

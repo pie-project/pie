@@ -67,7 +67,12 @@ pub fn record_patchable_kernel_node(entry: PatchableKernelNode) {
 /// Returns the current capturing `CUgraph` and its node list on `stream`,
 /// or `None` if `stream` is not capturing.
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-pub fn capture_graph_nodes(stream: *mut c_void) -> Option<(crate::device::dr::CUgraph, Vec<crate::device::dr::CUgraphNode>)> {
+pub fn capture_graph_nodes(
+    stream: *mut c_void,
+) -> Option<(
+    crate::device::dr::CUgraph,
+    Vec<crate::device::dr::CUgraphNode>,
+)> {
     use crate::device::dr;
     let mut status = dr::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
     let mut id: u64 = 0;
@@ -191,7 +196,28 @@ impl Graph {
     pub fn raw(&self) -> *mut c_void {
         self.raw
     }
+}
 
+/// Returns true if `stream` is currently recording a CUDA graph capture.
+#[must_use]
+pub fn is_capturing(stream: *mut c_void) -> bool {
+    #[cfg(feature = "device")]
+    {
+        use crate::device::rt;
+        let mut status = rt::cudaStreamCaptureStatus::cudaStreamCaptureStatusNone;
+        // SAFETY: `status` is a live out-parameter; `stream` is live.
+        let rc = unsafe { rt::cudaStreamIsCapturing(stream.cast(), &raw mut status) };
+        rc == rt::cudaError::cudaSuccess
+            && status == rt::cudaStreamCaptureStatus::cudaStreamCaptureStatusActive
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = stream;
+        false
+    }
+}
+
+impl Graph {
     pub fn debug_dot(&self, path: &str) -> bool {
         #[cfg(feature = "device")]
         {

@@ -276,7 +276,8 @@ impl Scratch {
             .max()
             .map(|n| {
                 // MPP splits up to twice `split_rows` rows, padded to 32.
-                let crate::kernels_metal::tuning::QmmMpp { split_rows, .. } = tuning.qmm_mpp_tiles();
+                let crate::kernels_metal::tuning::QmmMpp { split_rows, .. } =
+                    tuning.qmm_mpp_tiles();
                 let mpp_rows = u64::from(2 * split_rows).div_ceil(32) * 32;
                 let slices = u64::from(tuning.qmm_splitk_max());
                 split_partial_room(

@@ -120,6 +120,13 @@ pub struct KvSuspendHandle {
 }
 
 impl KvSuspendHandle {
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        Self {
+            lifecycle: Weak::new(),
+        }
+    }
+
     pub fn fence(&self) {
         if let Some(lifecycle) = self.lifecycle.upgrade() {
             lifecycle.suspend_fence.store(true, Ordering::SeqCst);

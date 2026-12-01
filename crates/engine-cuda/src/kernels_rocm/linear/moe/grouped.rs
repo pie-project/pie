@@ -424,7 +424,9 @@ pub(super) mod ordered {
         grouped_worth, route_order, select_grouped_launch, selected, takes_tall, weighted_sum,
     };
     use crate::kernels_cuda::error::Error;
-    use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, stated};
+    use crate::kernels_cuda::jit::{
+        Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, stated,
+    };
     use crate::kernels_cuda::tensor::Tensor;
 
     /// The routed swiglu MLP in expert order, when both legs are the grouped

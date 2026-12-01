@@ -1914,7 +1914,9 @@ fn floorplan(p: u32, attn: Option<&Attention>, reading: &str) -> R<(Stream, Pale
     } else {
         Vec::new()
     };
-    let pya = attn.map_or(crate::kernels_cerebras::compile::stream::build::PYA, |a| a.pya);
+    let pya = attn.map_or(crate::kernels_cerebras::compile::stream::build::PYA, |a| {
+        a.pya
+    });
     let stream = Stream::of(&requests, p, &asks, &blocks, 1, pya, 1, Bounds::system())?;
     let wiring = stream.wiring();
     let floor = stream.floor();
@@ -2073,15 +2075,21 @@ pub(crate) fn host_arrays(
                     n += s.len();
                 }
                 let file = format!("statics/{k}.npy");
-                crate::kernels_cerebras::compile::npy::write_u32(&out.join(&file), &[n, 8], &spans)?;
+                crate::kernels_cerebras::compile::npy::write_u32(
+                    &out.join(&file),
+                    &[n, 8],
+                    &spans,
+                )?;
                 item["static"] = json!(file);
             }
             GridFill::Entry(_) => {
                 let mut words: Vec<u32> = Vec::new();
                 // (each row's PEs taking the same words, the row's first PE's: a write of a
                 // row's words, broadcast along it, `rowbcast`)
-                let mut rows: BTreeMap<u32, &Vec<crate::kernels_cerebras::compile::stream::host::Word>> =
-                    BTreeMap::new();
+                let mut rows: BTreeMap<
+                    u32,
+                    &Vec<crate::kernels_cerebras::compile::stream::host::Word>,
+                > = BTreeMap::new();
                 let mut along = w > 1;
                 for &m in &members {
                     let GridFill::Entry(v) = &ins[m].fill else {
@@ -2201,7 +2209,9 @@ pub fn emulate(g: &GridProgram, get: &dyn Fn(u32) -> R<Rows>) -> R<BTreeMap<u32,
             let b = x.to_bits();
             f32::from_bits(b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000)
         } else {
-            crate::kernels_cerebras::compile::stream::host::half_f32(crate::kernels_cerebras::compile::stream::host::half_bits(x))
+            crate::kernels_cerebras::compile::stream::host::half_f32(
+                crate::kernels_cerebras::compile::stream::host::half_bits(x),
+            )
         }
     };
     let mut vals: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
@@ -2325,15 +2335,22 @@ pub fn emulate(g: &GridProgram, get: &dyn Fn(u32) -> R<Rows>) -> R<BTreeMap<u32,
                             if piece.is_empty() || slice.is_empty() {
                                 continue;
                             }
-                            let sp = crate::kernels_cerebras::compile::emit::grid::tile_spans(g, *mi, i, j);
-                            let words = crate::kernels_cerebras::compile::stream::host::apply_spans(&sp, &wget)?;
+                            let sp = crate::kernels_cerebras::compile::emit::grid::tile_spans(
+                                g, *mi, i, j,
+                            );
+                            let words =
+                                crate::kernels_cerebras::compile::stream::host::apply_spans(
+                                    &sp, &wget,
+                                )?;
                             let tile: Vec<f32> = words
                                 .iter()
                                 .map(|&x| {
                                     if g.round16 {
                                         f32::from_bits(x << 16)
                                     } else {
-                                        crate::kernels_cerebras::compile::stream::host::half_f32(x as u16)
+                                        crate::kernels_cerebras::compile::stream::host::half_f32(
+                                            x as u16,
+                                        )
                                     }
                                 })
                                 .collect();

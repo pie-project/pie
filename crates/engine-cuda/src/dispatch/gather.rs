@@ -447,7 +447,9 @@ impl Run<'_> {
                 perm,
                 &mut self.tensor(*y),
             ),
-            Gather::CodebookLut { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
+            Gather::CodebookLut { .. } => {
+                Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

@@ -1,0 +1,44 @@
+[package]
+name = "comm"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@icloud.com>"]
+description = "Collective, P2P, host-collective, stage-scoped EP rendezvous, and MoE rebalance contracts and UDS+SHM/TCP transports for distributed Pie execution. Pure leaf crate with zero GPU SDK hard dependencies."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[lib]
+name = "comm"
+crate-type = ["rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rmp-serde = "1.3"
+libloading = { version = "0.9", optional = true }
+cudarc = { version = "0.19.8", optional = true, default-features = false, features = [
+    "std",
+    "driver",
+    "runtime",
+    "nccl",
+    "fallback-dynamic-loading",
+] }
+
+[features]
+default = []
+cuda = ["dep:cudarc", "cudarc/cuda-13000"]
+rocm = ["dep:libloading"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[lints]
+workspace = true

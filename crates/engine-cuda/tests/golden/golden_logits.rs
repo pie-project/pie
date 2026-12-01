@@ -575,10 +575,7 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
 
 #[test]
 fn golden_cache_cap_evicts_before_write_and_respects_budget() {
-    let dir = std::env::temp_dir().join(format!(
-        "pie-golden-cap-test-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("pie-golden-cap-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -600,8 +597,14 @@ fn golden_cache_cap_evicts_before_write_and_respects_budget() {
     // = 9 KiB <= 10 KiB while keeping `hot-0000.zt`.
     prune_fixtures_dir(&dir, "newmodel", "newmodel-1111.zt", 5120, 10240);
     assert!(!dir.join("old-0000.zt").exists(), "oldest fixture evicted");
-    assert!(!dir.join("mid-0000.zt").exists(), "second-oldest fixture evicted");
-    assert!(dir.join("hot-0000.zt").exists(), "most-recent fixture retained");
+    assert!(
+        !dir.join("mid-0000.zt").exists(),
+        "second-oldest fixture evicted"
+    );
+    assert!(
+        dir.join("hot-0000.zt").exists(),
+        "most-recent fixture retained"
+    );
 
     // Verify stale `.floats.zt` is also cleaned before write.
     std::fs::write(dir.join("stale-0000.floats.zt"), vec![0u8; 2048]).unwrap();
@@ -4347,9 +4350,21 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
 
     // Budget 8192 bytes: stale qwen key is pruned first, then oldest other (`llama`) is evicted
     // so `fresh_qwen` + `newer_other` fit within 8192 bytes.
-    prune_fixtures_dir(&dir, "qwen3-micro-text", "qwen3-micro-text-00000000000000bb.zt", 0, 8192);
-    assert!(!stale_qwen.exists(), "stale key for same model must be pruned");
-    assert!(!old_other.exists(), "oldest fixture must be evicted to satisfy size cap");
+    prune_fixtures_dir(
+        &dir,
+        "qwen3-micro-text",
+        "qwen3-micro-text-00000000000000bb.zt",
+        0,
+        8192,
+    );
+    assert!(
+        !stale_qwen.exists(),
+        "stale key for same model must be pruned"
+    );
+    assert!(
+        !old_other.exists(),
+        "oldest fixture must be evicted to satisfy size cap"
+    );
     assert!(newer_other.exists(), "newer fixture within cap must remain");
     assert!(fresh_qwen.exists(), "active fixture must never be evicted");
 
@@ -4377,7 +4392,10 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
     let big_new = dir.join("nemotron-00000000000000ee.zt");
     std::fs::write(&big_new, vec![7u8; 6144]).unwrap();
     prune_fixtures_dir(&dir, "nemotron", "nemotron-00000000000000ee.zt", 0, 8192);
-    assert!(!stale_floats.exists(), "leftover `.floats.zt` must be pruned");
+    assert!(
+        !stale_floats.exists(),
+        "leftover `.floats.zt` must be pruned"
+    );
     assert!(big_new.exists(), "active fixture must never be evicted");
     let remaining_bytes: u64 = std::fs::read_dir(&dir)
         .unwrap()

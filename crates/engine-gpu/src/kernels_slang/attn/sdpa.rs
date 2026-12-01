@@ -651,7 +651,9 @@ pub fn prefill(
     // SPIR-V only: WGSL drops the unread segment bindings, and its chain an
     // element reads the one segment as fast.
     let one_segment = ctx.target() == Target::Spirv
-        && pool.pool.bufs[1..].iter().all(|&buf| buf == crate::kernels_slang::ABSENT);
+        && pool.pool.bufs[1..]
+            .iter()
+            .all(|&buf| buf == crate::kernels_slang::ABSENT);
     let name = format!(
         "attn_sdpa_{}{}{}{}{}_bf16_d_{head_dim}",
         if lse.is_some() { "tiled_lse" } else { "tiled" },

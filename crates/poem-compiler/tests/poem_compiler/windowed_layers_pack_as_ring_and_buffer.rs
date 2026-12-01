@@ -245,7 +245,7 @@ fn each_rank_holds_each_layer_ring_at_its_own_layers_cut() {
         })
         .unwrap();
     if let CacheRow::Kv { shard, .. } = &mut kept.caches[first] {
-        *shard = poem_ir::Shard::Replicated;
+        *shard = poem_ir::Split::Replicated;
     }
     let recipe = plan(&kept, &Plain(256));
     let windowed = recipe.windowed.as_ref().unwrap();

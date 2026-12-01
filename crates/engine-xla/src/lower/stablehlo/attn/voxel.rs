@@ -2,7 +2,9 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use crate::lower::stablehlo::conv::{add_k, div_k, lanes_of, mul_k, nonzero, place, spread, zero_invalid};
+use crate::lower::stablehlo::conv::{
+    add_k, div_k, lanes_of, mul_k, nonzero, place, spread, zero_invalid,
+};
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Cmp, Elem, Fold, Func, Val};
 use crate::lower::stablehlo::tensor::{Landing, Operand, Stored};

@@ -28,7 +28,7 @@ impl DispatchAttn for Run<'_> {
 impl Run<'_> {
     /// Where a capturing lane's rows lie: its reader's, through the fire's
     /// tables (`crate::scores`).
-    fn capture_rows(
+    pub(crate) fn capture_rows(
         &self,
         op: &'static str,
     ) -> Result<crate::kernels_cuda::attn::score::CaptureRows, crate::kernels_cuda::Error> {
@@ -182,8 +182,7 @@ impl Run<'_> {
                                     seat.workspace,
                                 )?;
                                 built.mask_origin = self.mask_origin();
-                                if let Some(wanted) =
-                                    crate::serve::diag::on().plan_trace.as_deref()
+                                if let Some(wanted) = crate::serve::diag::on().plan_trace.as_deref()
                                     && (wanted == "all" || wanted == seat.rows.to_string())
                                 {
                                     let ints: Vec<i32> = built
@@ -401,7 +400,8 @@ impl Run<'_> {
                     Some(m) => self.is_port_value(m),
                 };
                 let span_rows = self.window().span().rows;
-                let use_poem_paged = self.is_decode_plan(*plan) || (span_rows > 0 && span_rows <= 16);
+                let use_poem_paged =
+                    self.is_decode_plan(*plan) || (span_rows > 0 && span_rows <= 16);
                 if mask_supported
                     && use_poem_paged
                     && let Some(packs) = self.loaded_packs()
@@ -943,12 +943,12 @@ impl Run<'_> {
             } => {
                 // Each row's request against the whole fire's tables, as
                 // the window that reads these ends does.
-                let pool = self
-                    .pool_whole(*cache)
-                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                        op: "attn.kv_ends",
-                        detail: "a cache over gathered seats".to_string(),
-                    })?;
+                let pool =
+                    self.pool_whole(*cache)
+                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                            op: "attn.kv_ends",
+                            detail: "a cache over gathered seats".to_string(),
+                        })?;
                 crate::kernels_cuda::attn::kv_window::kv_ends(
                     self.ctx(),
                     self.tensor(*request_of_token),
@@ -970,12 +970,12 @@ impl Run<'_> {
                 const OP: &str = "attn.window_sink";
                 // Each row reads its request's pages against the whole
                 // fire's tables, as DeepSeek's fused decode does.
-                let pool = self
-                    .pool_whole(*cache)
-                    .ok_or_else(|| crate::kernels_cuda::Error::Backend {
-                        op: OP,
-                        detail: "a window over gathered seats".to_string(),
-                    })?;
+                let pool =
+                    self.pool_whole(*cache)
+                        .ok_or_else(|| crate::kernels_cuda::Error::Backend {
+                            op: OP,
+                            detail: "a window over gathered seats".to_string(),
+                        })?;
                 let q = self.tensor(*q);
                 crate::kernels_cuda::attn::compressed::decode::decode(
                     self.ctx(),

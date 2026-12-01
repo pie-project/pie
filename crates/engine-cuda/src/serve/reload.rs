@@ -138,7 +138,12 @@ impl Shell {
         //    so any validation error leaves `self` completely untouched.
         let paging = self.pools.paging();
         let context = paging.pages_per_slot.saturating_mul(paging.page_size);
-        let exports = Exports::of(&proposed_trace, &proposed_compiled, context, paging.page_size)?;
+        let exports = Exports::of(
+            &proposed_trace,
+            &proposed_compiled,
+            context,
+            paging.page_size,
+        )?;
         let feeds = Feeds::of(&proposed_trace, &proposed_compiled);
         if let Some(value) = feeds.unlanded.first() {
             return Err(Fault::Unbound {

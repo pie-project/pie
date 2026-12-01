@@ -1,10 +1,10 @@
 use poem_exec::{DispatchFused, KernelError};
 use poem_ir::Operands;
 
-use crate::backend::Backend;
+use crate::backend::GpuApi;
 use crate::run::Run;
 
-impl<B: Backend> DispatchFused for Run<'_, B> {
+impl<B: GpuApi> DispatchFused for Run<'_, B> {
     fn cover(
         &mut self,
         _trace: &poem_ir::Trace,
@@ -16,7 +16,9 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
             crate::kernels_slang::encode::Target::Wgsl => "wgpu",
         };
         static VK_PACKS: std::sync::LazyLock<crate::plugins::LoadedGpuPacks> =
-            std::sync::LazyLock::new(|| crate::plugins::LoadedGpuPacks::builtin("vulkan", 16, 49152));
+            std::sync::LazyLock::new(|| {
+                crate::plugins::LoadedGpuPacks::builtin("vulkan", 16, 49152)
+            });
         static WG_PACKS: std::sync::LazyLock<crate::plugins::LoadedGpuPacks> =
             std::sync::LazyLock::new(|| {
                 crate::plugins::LoadedGpuPacks::builtin(
@@ -114,7 +116,9 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
                     {
                         crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                             .and_then(|()| {
-                                crate::kernels_slang::elemwise::pointwise::clamp(self.ctx, lo, hi, dst)
+                                crate::kernels_slang::elemwise::pointwise::clamp(
+                                    self.ctx, lo, hi, dst,
+                                )
                             })
                             .map_err(crate::error::kernel)?;
                         return Ok(true);
@@ -510,13 +514,13 @@ impl<B: Backend> DispatchFused for Run<'_, B> {
     }
 }
 
-impl<B: Backend> poem_exec::DispatchConv for Run<'_, B> {
+impl<B: GpuApi> poem_exec::DispatchConv for Run<'_, B> {
     fn dispatch(&mut self, op: &poem_ir::Conv) -> Result<(), KernelError> {
         self.conv(op).map_err(crate::error::kernel)
     }
 }
 
-impl<B: Backend> Run<'_, B> {
+impl<B: GpuApi> Run<'_, B> {
     fn conv(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_slang::Error> {
         use crate::kernels_slang::conv::{conv3d, group_norm, resample, rule};
         use poem_ir::Conv;
@@ -746,12 +750,14 @@ impl<B: Backend> Run<'_, B> {
                 t(*y),
                 self.grid_base(*tgrid, *y),
             ),
-            Conv::CacheStore { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            Conv::CacheStore { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }
 
-impl<B: Backend> poem_exec::DispatchProbe for Run<'_, B> {
+impl<B: GpuApi> poem_exec::DispatchProbe for Run<'_, B> {
     fn probe(&mut self, node: &poem_ir::Node) {
         self.split_at(node);
     }

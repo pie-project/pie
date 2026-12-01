@@ -75,8 +75,11 @@ pub struct GemmForm {
     pub what_price: &'static str,
     /// Op `i`'s cycles on the busiest PE (past every op's own, `cost::gemm::OP`), its terms
     /// (`cost::gemm::OpCost::terms`) where it states them.
-    pub price:
-        fn(p: &crate::kernels_cerebras::compile::stream::gemm::GemmProgram, i: usize, terms: &mut [f64; 5]) -> f64,
+    pub price: fn(
+        p: &crate::kernels_cerebras::compile::stream::gemm::GemmProgram,
+        i: usize,
+        terms: &mut [f64; 5],
+    ) -> f64,
     /// Why it leaves the row drifted where it does not order it (H2's message).
     pub drift: &'static str,
     /// The same, with ops after it (H4's message).
@@ -89,7 +92,8 @@ pub struct TiledForm {
     /// It, as the price's ops name it (`conv`, `norm`, `up`, `attend`).
     pub what: &'static str,
     /// Op `i`'s cycles on the busiest PE (past every op's own, `cost::tiled::OP`).
-    pub price: fn(p: &crate::kernels_cerebras::compile::stream::tiled::TileProgram, i: usize) -> f64,
+    pub price:
+        fn(p: &crate::kernels_cerebras::compile::stream::tiled::TileProgram, i: usize) -> f64,
     /// Its sends towards the hub before its receive off the hub's broadcast, where it has any.
     pub hub: Option<HubSend>,
 }
@@ -110,7 +114,9 @@ pub struct HubSend {
 /// The tiled form of the kernel a tiled-regime op is (a conv's, a group norm's, an upsampling's,
 /// a voxel attention's); none for the host's ins and outs and a printed region.
 #[must_use]
-pub fn tiled_form(op: &crate::kernels_cerebras::compile::stream::tiled::TOp) -> Option<&'static TiledForm> {
+pub fn tiled_form(
+    op: &crate::kernels_cerebras::compile::stream::tiled::TOp,
+) -> Option<&'static TiledForm> {
     use crate::kernels_cerebras::compile::stream::tiled::TOp;
     let k = match op {
         TOp::Conv { .. } => by_op("conv.conv3d"),
@@ -223,7 +229,9 @@ pub trait Column: Sync {
 
 /// The column that runs `j` (the reading's attention where a column has none of its own).
 pub fn column(j: Option<&Joint>) -> R<&'static dyn Column> {
-    let j = j.copied().unwrap_or(crate::kernels_cerebras::attn::column::UNSTATED);
+    let j = j
+        .copied()
+        .unwrap_or(crate::kernels_cerebras::attn::column::UNSTATED);
     KERNELS
         .iter()
         .filter_map(|k| k.column())
@@ -247,7 +255,9 @@ pub static KERNELS: &[&dyn Kernel] = &[
 /// The GEMM form of the kernel a GEMM-regime op is (`linear.matmul`'s GEMM, an attention's);
 /// none for the host's ins and outs and a printed region.
 #[must_use]
-pub fn gemm_form(op: &crate::kernels_cerebras::compile::stream::gemm::GOp) -> Option<&'static GemmForm> {
+pub fn gemm_form(
+    op: &crate::kernels_cerebras::compile::stream::gemm::GOp,
+) -> Option<&'static GemmForm> {
     use crate::kernels_cerebras::compile::stream::gemm::GOp;
     let k = match op {
         GOp::Gemm { .. } => by_op("linear.matmul"),

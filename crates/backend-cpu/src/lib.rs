@@ -1,0 +1,1727 @@
+//! Reference CPU backend implementing [`engine::wire::Backend`] over
+//! [`engine_cpu::Forward`] and [`eta_exec`] for deterministic GPU-less CI
+//! verification and real end-to-end CPU `PP x TP` serving (Rev 7 §2.2).
+
+mod guest;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use engine::caps::{
+    Capabilities, DeviceFacts, FireLimits, GuestCost, HostOps, LibraryForms, MixedLanes, PoolFacts,
+};
+use engine::chunk::{
+    ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape,
+};
+use engine::error::{Error, Result};
+use engine::fire::{FireId, FireTicket, LaneReadout, Readout};
+use engine::load::{Checkpoint, FireCeiling, LoadFacts, Loaded};
+use engine::program::{FireFacts, ReadoutFacts};
+use engine::transfer::MemoryDomain;
+use engine::wire::{
+    ApplyAck, ApplyResult, Backend, ControlPlan, EventSink, FrameAck, FramePacket, PageKind,
+    ShardEvent, ShardFacts, ShardLoadPlan, ShardMutation, StepControl, UnpinMode,
+};
+use engine::{StatedSteps, StepDone, StepOutcome};
+use engine_cpu::exchange::MeshComm;
+use engine_cpu::forward::{Forward, Values};
+use eta_exec::Value as EtaValue;
+use eta_ir::registry::{GeometryClass, PortMask, Stage};
+use poem_ir::Trace;
+
+use guest::GuestPlane;
+
+/// Weight source supplying dense f32 planes for a [`Trace`].
+pub type WeightFn = Arc<dyn Fn(&str, usize) -> Vec<f32> + Send + Sync>;
+
+/// Deterministic pseudo-random weight generator keyed by `(name, element_index)`
+/// so GPU-less CI tests get reproducible non-trivial activations across ranks.
+#[must_use]
+pub fn deterministic_weights(seed: u64) -> WeightFn {
+    Arc::new(move |name: &str, count: usize| {
+        let mut h = seed ^ 0xcbf2_9ce4_8422_2325u64;
+        for &b in name.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut state = h.max(1);
+        for _ in 0..count {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Small bounded values in [-0.05, 0.05] to keep activations numerically well-scaled.
+            let unit = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            out.push((unit * 2.0 - 1.0) * 0.05);
+        }
+        out
+    })
+}
+
+/// Decodes an IEEE-754 binary16 (f16) bit pattern into f32.
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    let fbits = match exp {
+        0 => {
+            if mant == 0 {
+                sign
+            } else {
+                // Subnormal
+                let mut m = mant;
+                let mut e = 127i32 - 14;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x03ff;
+                sign | ((e as u32) << 23) | (m << 13)
+            }
+        }
+        31 => sign | (0xff << 23) | (mant << 13),
+        _ => sign | ((exp + (127 - 15)) << 23) | (mant << 13),
+    };
+    f32::from_bits(fbits)
+}
+
+/// Decodes raw little-endian tensor bytes from a `.zt` file into dense `Vec<f32>`.
+fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Result<Vec<f32>> {
+    fn decode<const N: usize>(
+        tag: &str,
+        bytes: &[u8],
+        expected: usize,
+        f: impl Fn([u8; N]) -> f32,
+    ) -> Result<Vec<f32>> {
+        let need = expected * N;
+        if bytes.len() < need {
+            return Err(Error::Load(format!(
+                "ztensor {tag} plane short: {} bytes for {expected} elements",
+                bytes.len()
+            )));
+        }
+        Ok(bytes[..need]
+            .as_chunks::<N>()
+            .0
+            .iter()
+            .copied()
+            .map(f)
+            .collect())
+    }
+    match leaf {
+        ztensor::Leaf::F32 => decode::<4>("F32", bytes, expected, f32::from_le_bytes),
+        ztensor::Leaf::BF16 => decode::<2>("BF16", bytes, expected, |c| {
+            f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16)
+        }),
+        ztensor::Leaf::F16 => decode::<2>("F16", bytes, expected, |c| {
+            f16_to_f32(u16::from_le_bytes(c))
+        }),
+        ztensor::Leaf::F64 => decode::<8>("F64", bytes, expected, |c| f64::from_le_bytes(c) as f32),
+        other => Err(Error::Load(format!(
+            "cpu backend does not yet decode ztensor leaf {other:?}"
+        ))),
+    }
+}
+
+/// Loads all checkpoint parameters referenced by `trace` directly from a canonical
+/// `.zt` file into a shared `WeightFn` (zero extra disk cache bytes).
+///
+/// Always decodes the full unsharded checkpoint plane (`tensor.entry().shape`) via
+/// `ztensor::Tensor::bytes()` so `engine_cpu::Forward::with_mesh` can apply exact
+/// per-rank `Split::Cut` slicing for any `TP >= 1`.
+pub fn weights_from_zt(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
+    let src = ztensor::Source::open(path)
+        .map_err(|e| Error::Load(format!("cannot open ztensor {}: {e}", path.display())))?;
+
+    let mut decoded: BTreeMap<String, Arc<Vec<f32>>> = BTreeMap::new();
+    let mut weight_bytes = 0u64;
+
+    for param in &trace.params {
+        if param.source != poem_ir::ParamSource::Checkpoint || decoded.contains_key(&param.name) {
+            continue;
+        }
+        let tensor = src.tensor(&param.name).map_err(|e| {
+            Error::Load(format!(
+                "checkpoint {} missing parameter `{}`: {e}",
+                path.display(),
+                param.name
+            ))
+        })?;
+        let slice = tensor.bytes().map_err(|e| {
+            Error::Load(format!(
+                "checkpoint {} cannot decode `{}`: {e}",
+                path.display(),
+                param.name
+            ))
+        })?;
+        let expected: usize = tensor.entry().shape.iter().copied().product::<u64>() as usize;
+        let leaf = match tensor.term() {
+            Some(ztensor::Term::Leaf(l)) => *l,
+            other => {
+                return Err(Error::Load(format!(
+                    "cpu backend expects dense leaf tensor for `{}`, got {other:?}",
+                    param.name
+                )));
+            }
+        };
+        let vals = decode_zt_leaf_f32(leaf, &slice, expected)?;
+        weight_bytes = weight_bytes.saturating_add(slice.len() as u64);
+        decoded.insert(param.name.clone(), Arc::new(vals));
+    }
+
+    let decoded = Arc::new(decoded);
+    let weight_fn: WeightFn = Arc::new(move |name: &str, count: usize| {
+        if let Some(v) = decoded.get(name) {
+            debug_assert_eq!(v.len(), count);
+            return (**v).clone();
+        }
+        vec![0.0f32; count]
+    });
+    Ok((weight_fn, weight_bytes))
+}
+
+/// Logical page residency state tracked for Phase 0b Pin/Unpin verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageState {
+    Pinned,
+    Unpinned(UnpinMode),
+}
+
+/// Reference CPU [`Backend`] wrapping per-slot [`engine_cpu::Forward`] runners,
+/// host-interpreted [`GuestPlane`] (solely on Stage `P-1` Rank 0), and logical
+/// VM `Pin`/`Unpin` state tracking.
+pub struct CpuBackend {
+    weights: Option<WeightFn>,
+    mesh: Option<MeshComm>,
+    auth_token: Option<String>,
+    trace: Option<Trace>,
+    owns_eta: bool,
+    pp_stage: u32,
+    /// Stage-local direct-exit bulk output ports (`PortKind::BulkOutput`, Rev 7 §2.3).
+    bulk_output_ports: BTreeMap<String, poem_ir::PortId>,
+    guest: GuestPlane,
+    page_size: u32,
+    max_context: u32,
+    max_fire_tokens: u32,
+    /// Shared template `Forward` built once at `Open` so slots fork `Arc`-backed
+    /// weights in O(1) without reloading or duplicating f32 weight tensors.
+    template_forward: Option<Forward>,
+    /// Per-lane-slot stateful `Forward` instances (each keeps its own KV/conv state).
+    slots: BTreeMap<u32, Forward>,
+    /// Physical page IDs currently hydrated in `slots[slot]`.
+    slot_pages: BTreeMap<u32, Vec<u32>>,
+    /// Per-page serialized KV (+ hybrid recurrent) bytes keyed by physical `page_id`
+    /// in canonical [`state::ShardLayout`] order for `Shard -> Pool -> Shard` P/D.
+    kv_page_store: BTreeMap<u32, Vec<u8>>,
+    /// Canonical per-shard layout populated at `Open`.
+    shard_layout: Option<state::ShardLayout>,
+    /// Per-`WaveSlot` last staged [`StepControl`].
+    wave_controls: BTreeMap<u32, StepControl>,
+    /// Logical pages tracked per [`PageKind`].
+    pages: BTreeMap<(PageKind, u32), PageState>,
+    /// Logical records tracked by ID.
+    records: BTreeMap<u32, PageState>,
+    /// Simulated device page capacity for budget/eviction testing.
+    target_capacity_pages: u32,
+    next_fire_id: u64,
+    /// Optional deterministic fault injected on a specific `FrameId` (for fault-isolation tests).
+    fault_on_frame: Option<(u64, String)>,
+    /// Instances whose `Stage::Prologue` already ran during `ResolveStepControl` for the upcoming fire.
+    resolved_prologues: BTreeSet<engine::program::InstanceId>,
+    sink: Option<EventSink>,
+    events: Vec<ShardEvent>,
+}
+
+impl CpuBackend {
+    /// Creates a [`CpuBackend`] that loads its weights from the canonical `.zt`
+    /// checkpoint path supplied in `ShardLoadPlan::request.checkpoint`.
+    #[must_use]
+    pub fn from_checkpoint() -> Self {
+        Self {
+            weights: None,
+            mesh: None,
+            auth_token: None,
+            trace: None,
+            owns_eta: true,
+            pp_stage: 0,
+            bulk_output_ports: BTreeMap::new(),
+            guest: GuestPlane::default(),
+            page_size: 16,
+            max_context: 4096,
+            max_fire_tokens: 2048,
+            template_forward: None,
+            slots: BTreeMap::new(),
+            slot_pages: BTreeMap::new(),
+            kv_page_store: BTreeMap::new(),
+            shard_layout: None,
+            wave_controls: BTreeMap::new(),
+            pages: BTreeMap::new(),
+            records: BTreeMap::new(),
+            target_capacity_pages: 4096,
+            next_fire_id: 1,
+            fault_on_frame: None,
+            resolved_prologues: BTreeSet::new(),
+            sink: None,
+            events: Vec::new(),
+        }
+    }
+
+    /// Creates a checkpoint-backed [`CpuBackend`] wired into a `PP x TP x EP` [`MeshComm`] grid.
+    #[must_use]
+    pub fn from_checkpoint_with_mesh(mesh: MeshComm) -> Self {
+        Self {
+            mesh: Some(mesh),
+            ..Self::from_checkpoint()
+        }
+    }
+
+    /// Creates a [`CpuBackend`] backed by a custom weight generator.
+    #[must_use]
+    pub fn with_weights(weights: WeightFn) -> Self {
+        Self {
+            weights: Some(weights),
+            ..Self::from_checkpoint()
+        }
+    }
+
+    /// Creates a [`CpuBackend`] wired into an in-process `PP x TP x EP` [`MeshComm`] grid.
+    #[must_use]
+    pub fn with_mesh(weights: WeightFn, mesh: MeshComm) -> Self {
+        Self {
+            weights: Some(weights),
+            mesh: Some(mesh),
+            ..Self::from_checkpoint()
+        }
+    }
+
+    /// Configures a deterministic fault returned when firing `frame_id` (testing helper).
+    #[must_use]
+    pub fn with_fault_on_frame(mut self, frame_id: u64, reason: impl Into<String>) -> Self {
+        self.fault_on_frame = Some((frame_id, reason.into()));
+        self
+    }
+
+    /// Configures the local shared-secret bearer token used to authenticate to
+    /// cross-process `comm::HostCoordinator` channels described in `ShardLoadPlan::comm`.
+    #[must_use]
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Self {
+        self.auth_token = Some(token.into());
+        self
+    }
+
+    /// Creates a [`CpuBackend`] with deterministic pseudo-random weights.
+    #[must_use]
+    pub fn deterministic(seed: u64) -> Self {
+        Self::with_weights(deterministic_weights(seed))
+    }
+
+    /// Last [`StepControl`] executed on `wave_slot`.
+    #[must_use]
+    pub fn last_control(&self, wave_slot: u32) -> Option<&StepControl> {
+        self.wave_controls.get(&wave_slot)
+    }
+
+    fn emit(&mut self, event: ShardEvent) {
+        if let Some(sink) = &self.sink {
+            sink(event);
+        } else {
+            self.events.push(event);
+        }
+    }
+
+    fn build_forward(&self, trace: Trace) -> Result<Forward> {
+        let weights = self
+            .weights
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Error::Load("CpuBackend has no weights loaded".into()))?;
+        let fwd = if let Some(mesh) = &self.mesh {
+            Forward::with_mesh(trace, mesh.clone(), &move |name, n| weights(name, n))
+        } else {
+            Forward::new(trace, None, &move |name, n| weights(name, n))
+        }
+        .map_err(Error::Device)?;
+        Ok(fwd.at_context(self.max_context, self.page_size))
+    }
+
+    fn ensure_slot(&mut self, slot: u32) -> Result<&mut Forward> {
+        if !self.slots.contains_key(&slot) {
+            let fwd = self
+                .template_forward
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("CpuBackend fired before Open".into()))?
+                .fork_empty_state();
+            self.slots.insert(slot, fwd);
+        }
+        Ok(self.slots.get_mut(&slot).expect("slot just inserted"))
+    }
+
+    fn reclaim_droppable_if_over_budget(&mut self) {
+        let total = u32::try_from(self.pages.len()).unwrap_or(u32::MAX);
+        if total <= self.target_capacity_pages {
+            return;
+        }
+        let excess = (total - self.target_capacity_pages) as usize;
+        let mut to_evict: BTreeMap<PageKind, Vec<u32>> = BTreeMap::new();
+        let mut removed = 0usize;
+        for (&(kind, page), &state) in &self.pages {
+            if removed >= excess {
+                break;
+            }
+            if state == PageState::Unpinned(UnpinMode::Droppable) {
+                to_evict.entry(kind).or_default().push(page);
+                removed += 1;
+            }
+        }
+        for (kind, pages) in to_evict {
+            for &p in &pages {
+                self.pages.remove(&(kind, p));
+                if kind == PageKind::Kv {
+                    self.kv_page_store.remove(&p);
+                }
+            }
+            self.emit(ShardEvent::EvictedDroppable { kind, pages });
+        }
+    }
+
+    fn pinned_page_count(&self) -> u32 {
+        u32::try_from(
+            self.pages
+                .values()
+                .filter(|&&s| s == PageState::Pinned)
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
+    }
+
+    fn resolve_step_control(
+        &mut self,
+        step: &engine::fire::Step,
+        ctrl: &mut StepControl,
+        pre_fire: bool,
+    ) -> Result<()> {
+        for att in &step.attachments {
+            let already_resolved = self.resolved_prologues.remove(&att.instance);
+            if !already_resolved && self.guest.prologue_runs(att.instance) {
+                self.guest
+                    .fire_interpreted(att.instance, &[], Stage::Prologue)?;
+            }
+            if pre_fire {
+                self.resolved_prologues.insert(att.instance);
+            }
+            if already_resolved {
+                continue;
+            }
+            for rel_lane in 0..att.lanes as usize {
+                let abs_lane = att.lane as usize + rel_lane;
+                if abs_lane + 1 >= ctrl.qo_indptr.len() {
+                    continue;
+                }
+                let start_row = ctrl.qo_indptr[abs_lane] as usize;
+                let end_row = ctrl.qo_indptr[abs_lane + 1] as usize;
+                let rows = end_row.saturating_sub(start_row);
+                if rows == 0 {
+                    continue;
+                }
+                if let Some(tokens) = self.guest.envelope_tokens(att.instance, rows, rel_lane)? {
+                    ctrl.tokens[start_row..end_row].copy_from_slice(&tokens);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_chunk_facts(&self, page_size: u32) -> ChunkFacts {
+        let page_bytes = u64::from(page_size) * 4;
+        // 2 MiB chunks (matching GPU pool granularity) so guest Eta samplers
+        // over large vocabularies (e.g. 152K+ logits) always fit in state room.
+        let chunk_bytes = page_bytes.max(2 * 1024 * 1024);
+        let slots_per_chunk = u32::try_from(chunk_bytes / page_bytes.max(1))
+            .unwrap_or(1)
+            .max(1);
+        let kv_chunks = self.target_capacity_pages.div_ceil(slots_per_chunk).max(32);
+        let total_chunks = 1u32.saturating_add(kv_chunks);
+        let kv_shape = SlotShape {
+            id: ShapeId(0),
+            kind: SlotKind::List {
+                tokens: page_size,
+                rate: 1,
+                window: None,
+            },
+            slot_bytes: page_bytes,
+            slots_per_chunk,
+            sets_per_working_set: 1,
+            rows: Vec::new(),
+            pinned: None,
+            role: SlotRole::State,
+        };
+        ChunkFacts {
+            chunk_bytes,
+            total_chunks,
+            segment_chunks: total_chunks,
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                growth: Growth::Fixed,
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![kv_shape],
+            ..ChunkFacts::default()
+        }
+    }
+}
+
+fn select_readout(out: &engine_cpu::forward::Output, readout: &Readout) -> Option<LaneReadout> {
+    if matches!(readout, Readout::None) {
+        return None;
+    }
+    let values: Vec<f32> = match &out.values {
+        Values::F32(v) => v.clone(),
+        Values::I32(v) => v.iter().map(|&x| x as f32).collect(),
+    };
+    let width = out.width;
+    if width == 0 || out.rows == 0 {
+        return Some(LaneReadout {
+            output: out.name.clone(),
+            rows: 0,
+            width: u32::try_from(width).unwrap_or(u32::MAX),
+            values: Vec::new(),
+            clips: Vec::new(),
+        });
+    }
+    let selected_rows: Vec<usize> = match readout {
+        Readout::Last => vec![out.rows - 1],
+        Readout::Rows(idxs) => idxs
+            .iter()
+            .filter_map(|&idx| {
+                let i = idx as usize;
+                (i < out.rows).then_some(i)
+            })
+            .collect(),
+        Readout::None => Vec::new(),
+    };
+    let mut picked = Vec::with_capacity(selected_rows.len() * width);
+    for r in &selected_rows {
+        let start = r * width;
+        if start + width <= values.len() {
+            picked.extend_from_slice(&values[start..start + width]);
+        }
+    }
+    Some(LaneReadout {
+        output: out.name.clone(),
+        rows: u32::try_from(selected_rows.len()).unwrap_or(u32::MAX),
+        width: u32::try_from(width).unwrap_or(u32::MAX),
+        values: picked,
+        clips: Vec::new(),
+    })
+}
+
+fn output_to_le_bytes(out: &engine_cpu::forward::Output) -> Vec<u8> {
+    match &out.values {
+        Values::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        Values::I32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+    }
+}
+
+fn last_row_eta_value(out: &engine_cpu::forward::Output) -> EtaValue {
+    let w = out.width;
+    let s = out.rows.saturating_sub(1).saturating_mul(w);
+    let slice = |len: usize| {
+        if w > 0 && s + w <= len {
+            s..s + w
+        } else {
+            0..len
+        }
+    };
+    match &out.values {
+        Values::F32(v) => EtaValue::F32(v[slice(v.len())].to_vec()),
+        Values::I32(v) => EtaValue::I32(v[slice(v.len())].to_vec()),
+    }
+}
+
+/// Compiles whole-model `LaneClasses` and guest `InputDecl`s for `trace` under `budgets`.
+pub fn compile_trace_metadata(
+    trace: &Trace,
+    budgets: &engine::load::Budgets,
+) -> (poem_ir::LaneClasses, Vec<poem_ir::InputDecl>) {
+    let max_lanes = budgets.max_lanes.max(1);
+    let max_tokens = budgets.max_tokens.max(1);
+    let mut b = poem_compiler::Budget {
+        max_lanes,
+        max_tokens,
+        buckets: budgets.buckets.clone(),
+        max_adapters: budgets.max_adapters,
+        readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+    };
+    if b.buckets.is_empty() {
+        b.buckets = std::iter::successors(Some(1u32), |r| r.checked_mul(2))
+            .take_while(|&r| r < max_tokens)
+            .chain(std::iter::once(max_tokens))
+            .collect();
+    }
+    let axes = poem_compiler::Budgets::of(b);
+    let Ok(compiled) =
+        poem_compiler::compile_axes(trace, &axes, &poem_compiler::DeviceProfile::default())
+    else {
+        return (poem_ir::LaneClasses::default(), Vec::new());
+    };
+    let Ok(exports) = poem_exec::feeds::class_outputs(
+        trace,
+        &compiled,
+        budgets.max_context.max(budgets.page_size.max(1)),
+        budgets.page_size.max(1),
+    ) else {
+        return (poem_ir::LaneClasses::default(), Vec::new());
+    };
+    let classes = poem_exec::feeds::lane_classes(trace, &compiled, &exports);
+    let inputs = poem_exec::feeds::Feeds::of(trace, &compiled).decls(trace, &compiled);
+    (classes, inputs)
+}
+
+impl Backend for CpuBackend {
+    fn kind(&self) -> &str {
+        "cpu"
+    }
+
+    fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
+        plan.handshake
+            .verify(&engine::wire::ShardHandshake::default())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.mesh.is_none() && !plan.comm.channels.is_empty() {
+            let mesh =
+                MeshComm::from_comm_config(plan.coord, &plan.comm, self.auth_token.as_deref())
+                    .map_err(Error::Load)?;
+            self.mesh = Some(mesh);
+        }
+        let page_size = plan.request.budgets.page_size.max(1);
+        let max_context = plan.request.budgets.max_context.max(page_size);
+        let max_lanes = plan.request.budgets.max_lanes.max(1);
+        let max_tokens = plan.request.budgets.max_tokens.max(1);
+        let trace_name = plan.request.trace.name.clone();
+
+        let mut weight_bytes = 0u64;
+        if self.weights.is_none() {
+            match &plan.request.checkpoint {
+                Checkpoint::Path(path) => {
+                    let (wfn, bytes) = weights_from_zt(path, &plan.request.trace)?;
+                    self.weights = Some(wfn);
+                    weight_bytes = bytes;
+                }
+                Checkpoint::Remote {
+                    local_path,
+                    stream_addr,
+                    model_tag,
+                } => {
+                    let resolved = if local_path.is_file() {
+                        local_path.clone()
+                    } else {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let cache_dir = std::env::temp_dir().join("pie-blob-cache");
+                            let params = plan
+                                .request
+                                .trace
+                                .params
+                                .iter()
+                                .filter(|p| p.source == poem_ir::ParamSource::Checkpoint)
+                                .map(|p| checkpoint::stream::ParamSliceRequest {
+                                    name: p.name.clone(),
+                                    block_group: 1,
+                                    cut: match &p.shard {
+                                        poem_ir::Split::Cut {
+                                            axis,
+                                            segments,
+                                            heads,
+                                        } => Some(checkpoint::stream::ParamCut {
+                                            axis: *axis,
+                                            segments: segments.clone(),
+                                            heads: heads.clone(),
+                                        }),
+                                        _ => None,
+                                    },
+                                })
+                                .collect();
+                            let req = checkpoint::stream::RankSliceRequest {
+                                model_tag: model_tag.clone(),
+                                tp_rank: plan.coord.tp_rank,
+                                tp_world: plan.coord.tp_size.max(1),
+                                params,
+                                have_key: None,
+                                auth_token: self.auth_token.clone(),
+                                target_backend: Some("cpu".into()),
+                            };
+                            let mat = checkpoint::stream::fetch_rank_slices_to_cache(
+                                stream_addr,
+                                &req,
+                                &cache_dir,
+                                checkpoint::stream::DEFAULT_BLOB_CACHE_BYTES,
+                            )
+                            .map_err(|e| Error::Load(format!("remote weight slice stream: {e}")))?;
+                            mat.path
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let _ = (stream_addr, model_tag);
+                            return Err(Error::Load(
+                                "remote weight streaming is unavailable on wasm32".into(),
+                            ));
+                        }
+                    };
+                    let (wfn, bytes) = weights_from_zt(&resolved, &plan.request.trace)?;
+                    self.weights = Some(wfn);
+                    weight_bytes = bytes;
+                }
+                Checkpoint::None => {
+                    self.weights = Some(deterministic_weights(1));
+                }
+            }
+        }
+
+        self.page_size = page_size;
+        self.max_context = max_context;
+        self.max_fire_tokens = max_tokens;
+
+        // Build shared template Forward once at Open time so every slot forks Arc weights in O(1).
+        let template = self
+            .build_forward(plan.request.trace.clone())
+            .map_err(|e| Error::Load(e.to_string()))?;
+        self.template_forward = Some(template);
+
+        let (classes, inputs) = compile_trace_metadata(&plan.request.trace, &plan.request.budgets);
+        let facts = plan.request.trace.facts.clone();
+        let owns_eta = plan.coord.owns_eta();
+
+        let shard_layout = Some(engine::wire::shard_layout_from_trace(
+            &plan.request.trace,
+            plan.coord,
+            page_size,
+        ));
+
+        self.trace = Some(plan.request.trace);
+        self.shard_layout = shard_layout.clone();
+        self.owns_eta = owns_eta;
+        self.pp_stage = plan.coord.pp_stage;
+        self.bulk_output_ports.clear();
+        if let Some(ga) = &plan.global_analysis {
+            for port in &ga.ports {
+                if port.kind == poem_ir::PortKind::BulkOutput
+                    && port.producer_stage == Some(plan.coord.pp_stage)
+                {
+                    self.bulk_output_ports.insert(port.name.clone(), port.id);
+                }
+            }
+        }
+        self.slots.clear();
+        self.slot_pages.clear();
+        self.kv_page_store.clear();
+        self.wave_controls.clear();
+        self.resolved_prologues.clear();
+
+        self.emit(ShardEvent::CapacityChanged {
+            target_capacity_pages: self.target_capacity_pages,
+            pinned_pages: 0,
+            max_fire_tokens: self.max_fire_tokens,
+            pressure: 0.0,
+            host_room: None,
+        });
+
+        let chunks = self.build_chunk_facts(page_size);
+        let device = DeviceFacts {
+            backend: "cpu".into(),
+            domain: MemoryDomain::HostPinned,
+            sms: 1,
+            unified_memory: true,
+            fp8_native: false,
+            native_mxfp4_moe: false,
+            storage_alignment: 64,
+            storage_max_tile_bytes: u64::MAX,
+            codegen_backend: None,
+            library_forms: LibraryForms::ALL,
+        };
+        let step_facts = engine::StepFacts::of(
+            &chunks,
+            max_lanes,
+            max_tokens,
+            0,
+            engine::Attachments::served(false, !inputs.is_empty(), false),
+        );
+        let steps = StatedSteps {
+            shapes: engine::StepShapes::of(&plan.request.steps, &step_facts),
+            eager: Vec::new(),
+        };
+        let frames_in_flight = u32::from(plan.request.frames_in_flight.max(1));
+
+        let caps = Capabilities {
+            device: device.clone(),
+            pools: PoolFacts::default(),
+            chunks,
+            limits: FireLimits {
+                max_lanes,
+                max_tokens,
+                max_page_refs: max_context.div_ceil(page_size).max(1) * max_lanes,
+                max_context,
+                prefill_rows: 0,
+                prefill_lanes: 0,
+                max_readouts: 0,
+                replayed_rows: 0,
+                dispatch_depth: frames_in_flight,
+            },
+            ports: PortMask::DECODE_ENVELOPE,
+            geometry: GeometryClass::DecodeEnvelope,
+            kv_handle: None,
+            media_encode: false,
+            rs_verbs: false,
+            windowed_state: false,
+            rs_snapshots: 0,
+            bidirectional_attention: false,
+            adapter_attachments: false,
+            has_lora: false,
+            has_attn_page_mask: false,
+            draft_block: 0,
+            draft_mask_token: 0,
+            draft_proposals_from: 0,
+            facts,
+            inputs,
+            classes,
+            guest_cost: GuestCost::default(),
+            frames_in_flight,
+            mixed_lanes: MixedLanes::default(),
+            host_ops: HostOps::default(),
+            steps,
+            pages_per_lane: false,
+            hold_for_arrivals: false,
+        };
+
+        Ok(ShardFacts {
+            kind: "cpu".into(),
+            page_size,
+            loaded: Loaded {
+                facts: LoadFacts {
+                    trace_name,
+                    weight_bytes,
+                    ..LoadFacts::default()
+                },
+                caps,
+            },
+            device_facts: Some(device),
+            readout_facts: ReadoutFacts::default(),
+            fire_ceiling: Some(FireCeiling {
+                lanes: max_lanes,
+                tokens: max_tokens,
+                page_size: Some(page_size),
+                context_binds: false,
+            }),
+            tap_groups: Some(vec![vec![(0, u64::from(page_size) * 4)]]),
+            cover_fingerprint: None,
+            kernel_consensus_digest: None,
+            committed_covers: Vec::new(),
+            skips_measuring: true,
+            measured_at_load: Vec::new(),
+            asynchronous: false,
+            disk_kv_tier: false,
+            supports_programs: owns_eta,
+            supports_channels: owns_eta,
+            channel_hold_policy: if owns_eta {
+                engine::wire::ChannelHoldPolicy::All
+            } else {
+                engine::wire::ChannelHoldPolicy::None
+            },
+            supports_peers: true,
+            supports_taps: true,
+            supports_vm_memory: true,
+            vm_swap_pages: 0,
+            shard_layout,
+        })
+    }
+
+    fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+        let saved_pages = self.pages.clone();
+        let saved_records = self.records.clone();
+        let res = self.apply_inner(mutations);
+        if res.is_err() {
+            self.pages = saved_pages;
+            self.records = saved_records;
+        }
+        res
+    }
+
+    fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        let res = self.fire_inner(packet);
+        // Never leave sticky prologue markers behind if fire() failed mid-step.
+        self.resolved_prologues.clear();
+        res
+    }
+
+    fn drain_events(&mut self) -> Vec<ShardEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn set_event_sink(&mut self, sink: EventSink) {
+        self.sink = Some(sink);
+    }
+
+    fn live(&self) -> engine::live::Live {
+        self.guest.live()
+    }
+}
+
+impl CpuBackend {
+    fn apply_inner(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+        let mut results = Vec::with_capacity(mutations.len());
+        for m in mutations {
+            let res = match m {
+                ShardMutation::AllocPages {
+                    kind: PageKind::Record,
+                    pages,
+                } => {
+                    for id in pages {
+                        self.records.insert(id, PageState::Pinned);
+                    }
+                    ApplyResult::Unit
+                }
+                ShardMutation::AllocPages { kind, pages } => {
+                    for p in pages {
+                        self.pages.insert((kind, p), PageState::Pinned);
+                    }
+                    ApplyResult::Unit
+                }
+                ShardMutation::ClonePages {
+                    kind: PageKind::Record,
+                    pairs,
+                } => {
+                    for (src, dst) in pairs {
+                        if !self.records.contains_key(&src) {
+                            return Err(Error::Invalid(format!("unknown source record {src}")));
+                        }
+                        self.records.insert(dst, PageState::Pinned);
+                    }
+                    ApplyResult::Unit
+                }
+                ShardMutation::ClonePages { kind, pairs } => {
+                    for (src, dst) in pairs {
+                        if !self.pages.contains_key(&(kind, src)) {
+                            return Err(Error::Invalid(format!(
+                                "ClonePages({kind:?}, {src} -> {dst}): unknown source page"
+                            )));
+                        }
+                        self.pages.insert((kind, dst), PageState::Pinned);
+                        if kind == PageKind::Kv
+                            && let Some(data) = self.kv_page_store.get(&src).cloned()
+                        {
+                            self.kv_page_store.insert(dst, data);
+                        }
+                    }
+                    ApplyResult::Unit
+                }
+                ShardMutation::UnpinPages {
+                    kind: PageKind::Record,
+                    pages,
+                    mode,
+                } => {
+                    for id in pages {
+                        if let Some(state) = self.records.get_mut(&id) {
+                            *state = PageState::Unpinned(mode);
+                        }
+                    }
+                    ApplyResult::Unit
+                }
+                ShardMutation::UnpinPages { kind, pages, mode } => {
+                    for p in pages {
+                        if let Some(state) = self.pages.get_mut(&(kind, p)) {
+                            *state = PageState::Unpinned(mode);
+                        }
+                    }
+                    self.reclaim_droppable_if_over_budget();
+                    ApplyResult::Unit
+                }
+                ShardMutation::PinPages {
+                    kind: PageKind::Record,
+                    pages,
+                } => {
+                    if pages.iter().any(|id| !self.records.contains_key(id)) {
+                        return Err(Error::Exhausted {
+                            resource: "state_slots",
+                            wanted: 1,
+                            available: 0,
+                        });
+                    }
+                    for id in pages {
+                        self.records.insert(id, PageState::Pinned);
+                    }
+                    ApplyResult::Unit
+                }
+                ShardMutation::PinPages { kind, pages } => {
+                    if pages.iter().any(|&p| !self.pages.contains_key(&(kind, p))) {
+                        return Err(Error::Exhausted {
+                            resource: "kv_pages",
+                            wanted: 1,
+                            available: 0,
+                        });
+                    }
+                    for p in pages {
+                        self.pages.insert((kind, p), PageState::Pinned);
+                    }
+                    ApplyResult::Unit
+                }
+                ShardMutation::FreePages {
+                    kind: PageKind::Record,
+                    pages,
+                } => {
+                    for id in pages {
+                        self.records.remove(&id);
+                    }
+                    ApplyResult::Unit
+                }
+                ShardMutation::FreePages { kind, pages } => {
+                    for p in pages {
+                        self.pages.remove(&(kind, p));
+                        if kind == PageKind::Kv {
+                            self.kv_page_store.remove(&p);
+                        }
+                    }
+                    ApplyResult::Unit
+                }
+                ShardMutation::EnsureFireTokens(min_tokens) => {
+                    self.max_fire_tokens = self.max_fire_tokens.max(min_tokens);
+                    ApplyResult::U32(self.max_fire_tokens)
+                }
+                ShardMutation::UpdateBudget {
+                    device_bytes,
+                    yield_ratio,
+                } => {
+                    if let Some(bytes) = device_bytes {
+                        self.target_capacity_pages =
+                            u32::try_from((bytes / 4096).max(1)).unwrap_or(u32::MAX);
+                    }
+                    self.reclaim_droppable_if_over_budget();
+                    let pinned = self.pinned_page_count();
+                    self.emit(ShardEvent::CapacityChanged {
+                        target_capacity_pages: self.target_capacity_pages,
+                        pinned_pages: pinned,
+                        max_fire_tokens: self.max_fire_tokens,
+                        pressure: yield_ratio.clamp(0.0, 1.0),
+                        host_room: None,
+                    });
+                    ApplyResult::Unit
+                }
+                ShardMutation::RegisterProgram { reg, prewarm_only } if self.owns_eta => {
+                    if prewarm_only {
+                        self.guest.prewarm(&[reg])?;
+                        ApplyResult::Unit
+                    } else {
+                        ApplyResult::ProgramRegistered {
+                            id: self.guest.register(&reg)?,
+                            fire_facts: FireFacts::default(),
+                        }
+                    }
+                }
+                ShardMutation::CloseProgram(id) if self.owns_eta => {
+                    self.guest.close_program(id)?;
+                    ApplyResult::Unit
+                }
+                ShardMutation::BindInstance(b) if self.owns_eta => {
+                    ApplyResult::BoundInstance(self.guest.bind(&b)?)
+                }
+                ShardMutation::CloseInstance(id) if self.owns_eta => {
+                    ApplyResult::U64(self.guest.close_instance(id)?)
+                }
+                ShardMutation::OpenChannel(reg) if self.owns_eta => {
+                    ApplyResult::RegisteredChannel(self.guest.open_channel(&reg)?)
+                }
+                ShardMutation::CloseChannel(id) if self.owns_eta => {
+                    self.guest.close_channel(id)?;
+                    ApplyResult::Unit
+                }
+                ShardMutation::PublishChannel {
+                    instance,
+                    channel,
+                    cell,
+                } if self.owns_eta => {
+                    ApplyResult::Bool(self.guest.publish(instance, channel, &cell)?)
+                }
+                ShardMutation::TakeChannel { instance, channel } if self.owns_eta => {
+                    ApplyResult::OptBytes(self.guest.take(instance, channel)?)
+                }
+                ShardMutation::ResolveStepControl { step, mut control } if self.owns_eta => {
+                    self.resolve_step_control(&step, &mut control, true)?;
+                    ApplyResult::StepControl(Box::new(control))
+                }
+                ShardMutation::ResolveStepControl { control, .. } => {
+                    ApplyResult::StepControl(Box::new(control))
+                }
+                ShardMutation::ExportKvToPool {
+                    pool_addr,
+                    logical_keys,
+                    pages,
+                } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let layout = self.shard_layout.clone().ok_or_else(|| {
+                            Error::Invalid(
+                                "ExportKvToPool before Open (missing shard_layout)".into(),
+                            )
+                        })?;
+                        if logical_keys.len() != pages.len() {
+                            return Err(Error::Invalid(format!(
+                                "ExportKvToPool: {} keys != {} pages",
+                                logical_keys.len(),
+                                pages.len()
+                            )));
+                        }
+                        let (_, page_bytes) = transport::reshard::shard_layer_offsets(&layout);
+                        let mut data = Vec::with_capacity(page_bytes * pages.len());
+                        for &p in &pages {
+                            let bytes = self.kv_page_store.get(&p).ok_or_else(|| {
+                                Error::Invalid(format!(
+                                    "CpuBackend ExportKvToPool: page {p} not present in shard KV store"
+                                ))
+                            })?;
+                            if bytes.len() != page_bytes {
+                                return Err(Error::Invalid(format!(
+                                    "CpuBackend ExportKvToPool: page {p} has {} B, expected {page_bytes} B",
+                                    bytes.len()
+                                )));
+                            }
+                            data.extend_from_slice(bytes);
+                        }
+                        let transferred = transport::reshard::push_shard_to_pool_sync(
+                            &pool_addr,
+                            &layout,
+                            &logical_keys,
+                            data,
+                        )
+                        .map_err(Error::Device)?;
+                        ApplyResult::KvExported {
+                            bytes_transferred: transferred,
+                            layout: Box::new(layout),
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = (pool_addr, logical_keys, pages);
+                        return Err(Error::unsupported("cpu", "export_kv_to_pool"));
+                    }
+                }
+                ShardMutation::ImportKvFromPool {
+                    pool_addr,
+                    src_layouts,
+                    logical_keys,
+                    local_pages,
+                } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let layout = self.shard_layout.clone().ok_or_else(|| {
+                            Error::Invalid(
+                                "ImportKvFromPool before Open (missing shard_layout)".into(),
+                            )
+                        })?;
+                        if logical_keys.len() != local_pages.len() {
+                            return Err(Error::Invalid(format!(
+                                "ImportKvFromPool: {} keys != {} local_pages",
+                                logical_keys.len(),
+                                local_pages.len()
+                            )));
+                        }
+                        let (_, page_bytes) = transport::reshard::shard_layer_offsets(&layout);
+                        let (buf, transferred) =
+                            transport::reshard::fetch_resharded_from_pool_sync(
+                                &pool_addr,
+                                &src_layouts,
+                                &layout,
+                                &logical_keys,
+                            )
+                            .map_err(Error::Device)?;
+                        if buf.len() != page_bytes * local_pages.len() {
+                            return Err(Error::Invalid(format!(
+                                "CpuBackend ImportKvFromPool: resharded {} B != expected {} B",
+                                buf.len(),
+                                page_bytes * local_pages.len()
+                            )));
+                        }
+                        for (idx, &page_id) in local_pages.iter().enumerate() {
+                            self.kv_page_store.insert(
+                                page_id,
+                                buf[idx * page_bytes..(idx + 1) * page_bytes].to_vec(),
+                            );
+                        }
+                        ApplyResult::KvImported {
+                            bytes_transferred: transferred,
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = (pool_addr, src_layouts, logical_keys, local_pages);
+                        return Err(Error::unsupported("cpu", "import_kv_from_pool"));
+                    }
+                }
+                _ => return Err(Error::unsupported("cpu", "apply_mutation")),
+            };
+            results.push(res);
+        }
+        Ok(ApplyAck { results })
+    }
+
+    fn fire_inner(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        if let Some((fault_frame, reason)) = &self.fault_on_frame
+            && packet.frame_id.0 == *fault_frame
+        {
+            let msg = reason.clone();
+            if let Some(mesh) = &self.mesh {
+                mesh.abort_outgoing(&msg);
+            }
+            self.emit(ShardEvent::Fault(msg.clone()));
+            return Err(Error::Device(msg));
+        }
+        if packet.steps.is_empty() {
+            return Err(Error::Invalid("FramePacket carries no steps".into()));
+        }
+        let mut tickets = Vec::with_capacity(packet.steps.len());
+
+        for (step_idx, step_pkt) in packet.steps.into_iter().enumerate() {
+            let overlay_mask = match &step_pkt.control {
+                ControlPlan::Overlay {
+                    device_lane_mask, ..
+                } => Some(device_lane_mask.clone()),
+                ControlPlan::Inline(_) => None,
+            };
+            let mut ctrl = step_pkt.control.base().clone();
+            if ctrl.lanes() != step_pkt.step.lanes.len() {
+                return Err(Error::Invalid(format!(
+                    "StepControl lane count ({}) != Step lane count ({})",
+                    ctrl.lanes(),
+                    step_pkt.step.lanes.len()
+                )));
+            }
+            let total_rows = ctrl.rows();
+            if total_rows > self.max_fire_tokens {
+                return Err(Error::Exhausted {
+                    resource: "chunks",
+                    wanted: u64::from(total_rows),
+                    available: u64::from(self.max_fire_tokens),
+                });
+            }
+
+            if self.owns_eta {
+                for (instance, channel, cell) in &step_pkt.inbound_cells {
+                    let _ = self.guest.publish(*instance, *channel, cell)?;
+                }
+                self.resolve_step_control(&step_pkt.step, &mut ctrl, false)?;
+                // `ControlPlan::Overlay` (`ControlSource::CommRecv`): broadcast ONLY the
+                // device-fed lanes selected by `device_lane_mask` to upstream/TP peer shards.
+                if let Some(mask) = &overlay_mask
+                    && let Some(mesh) = &self.mesh
+                {
+                    let mut overlay_tokens = Vec::new();
+                    for lane_idx in 0..ctrl.lanes() {
+                        let word = lane_idx / 64;
+                        let bit = lane_idx % 64;
+                        if mask.get(word).is_some_and(|w| (w & (1u64 << bit)) != 0) {
+                            let s = ctrl.qo_indptr[lane_idx] as usize;
+                            let e = ctrl.qo_indptr[lane_idx + 1] as usize;
+                            overlay_tokens.extend_from_slice(&ctrl.tokens[s..e]);
+                        }
+                    }
+                    mesh.send_control_overlay(packet.wave_slot.0, &overlay_tokens);
+                }
+            } else if let Some(mask) = &overlay_mask
+                && let Some(mesh) = &self.mesh
+            {
+                let incoming = mesh
+                    .recv_control_overlay(packet.wave_slot.0)
+                    .map_err(Error::Device)?;
+                let mut cursor = 0usize;
+                for lane_idx in 0..ctrl.lanes() {
+                    let word = lane_idx / 64;
+                    let bit = lane_idx % 64;
+                    if mask.get(word).is_some_and(|w| (w & (1u64 << bit)) != 0) {
+                        let s = ctrl.qo_indptr[lane_idx] as usize;
+                        let e = ctrl.qo_indptr[lane_idx + 1] as usize;
+                        let need = e.saturating_sub(s);
+                        if cursor + need > incoming.len() {
+                            return Err(Error::Device(format!(
+                                "ControlPlan::Overlay short payload: need {} tokens, got {}",
+                                cursor + need,
+                                incoming.len()
+                            )));
+                        }
+                        ctrl.tokens[s..e].copy_from_slice(&incoming[cursor..cursor + need]);
+                        cursor += need;
+                    }
+                }
+            }
+
+            let mut seen_slots = BTreeSet::new();
+            let mut step_readouts = Vec::new();
+            let mut lane_outputs: Vec<Vec<engine_cpu::forward::Output>> =
+                Vec::with_capacity(step_pkt.step.lanes.len());
+            for (lane_idx, lane) in step_pkt.step.lanes.iter().enumerate() {
+                if !lane.kv_less && !seen_slots.insert(lane.slot) {
+                    return Err(Error::Invalid(format!(
+                        "slot {} appears twice in step {step_idx}",
+                        lane.slot
+                    )));
+                }
+                let start_row = ctrl.qo_indptr[lane_idx] as usize;
+                let end_row = ctrl.qo_indptr[lane_idx + 1] as usize;
+                let tokens = &ctrl.tokens[start_row..end_row];
+                let start_pos = ctrl
+                    .positions
+                    .get(start_row)
+                    .copied()
+                    .unwrap_or(lane.kv.held);
+
+                // Fresh sequence starting at position 0 resets the slot's Forward KV state in place
+                // (retaining Arc-shared weights with zero re-allocation).
+                if start_pos == 0 && lane.kv.held == 0 {
+                    if let Some(fwd) = self.slots.get_mut(&lane.slot) {
+                        fwd.reset_state();
+                    }
+                    self.slot_pages.remove(&lane.slot);
+                }
+
+                let lane_pages: &[u32] = lane
+                    .tables
+                    .first()
+                    .map(|(_, ids)| ids.as_slice())
+                    .unwrap_or(&[]);
+                let prefix_pages = (start_pos / self.page_size.max(1)) as usize;
+                let needs_hydrate = start_pos > 0
+                    && !lane_pages.is_empty()
+                    && prefix_pages <= lane_pages.len()
+                    && self.slot_pages.get(&lane.slot).is_none_or(|loaded| {
+                        loaded.len() < prefix_pages
+                            || loaded[..prefix_pages] != lane_pages[..prefix_pages]
+                    });
+                if needs_hydrate && let Some(layout) = self.shard_layout.clone() {
+                    let all_present = lane_pages[..prefix_pages]
+                        .iter()
+                        .all(|p| self.kv_page_store.contains_key(p));
+                    if all_present {
+                        let page_size = self.page_size;
+                        let imported: Vec<(usize, Vec<u8>)> = (0..prefix_pages)
+                            .map(|p_idx| (p_idx, self.kv_page_store[&lane_pages[p_idx]].clone()))
+                            .collect();
+                        let fwd = self.ensure_slot(lane.slot)?;
+                        fwd.reset_state();
+                        for (p_idx, bytes) in imported {
+                            fwd.import_kv_page(p_idx, page_size, &layout, &bytes);
+                        }
+                        self.slot_pages
+                            .insert(lane.slot, lane_pages[..prefix_pages].to_vec());
+                    }
+                }
+
+                let page_size = self.page_size.max(1);
+                let layout_opt = self.shard_layout.clone();
+                let fwd = self.ensure_slot(lane.slot)?;
+                tracing::debug!(
+                    slot = lane.slot,
+                    start_pos,
+                    kv_held = lane.kv.held,
+                    word = lane.word,
+                    n_tokens = tokens.len(),
+                    first_tokens = ?&tokens[..tokens.len().min(6)],
+                    "cpu forward step"
+                );
+                let outs = fwd
+                    .step(tokens, start_pos, lane.word)
+                    .map_err(Error::Device)?;
+                if !lane_pages.is_empty()
+                    && let Some(layout) = layout_opt
+                {
+                    let end_pos = start_pos.saturating_add(tokens.len() as u32);
+                    let first_p = (start_pos / page_size) as usize;
+                    let last_p = end_pos.div_ceil(page_size) as usize;
+                    let mut exported = Vec::new();
+                    for (p_idx, &page_id) in lane_pages
+                        .iter()
+                        .enumerate()
+                        .skip(first_p)
+                        .take(last_p.saturating_sub(first_p))
+                    {
+                        exported.push((page_id, fwd.export_kv_page(p_idx, page_size, &layout)));
+                    }
+                    for (page_id, bytes) in exported {
+                        self.kv_page_store.insert(page_id, bytes);
+                    }
+                    self.slot_pages.insert(lane.slot, lane_pages.to_vec());
+                }
+                let mut direct_taps: Vec<engine::Tapped> = Vec::new();
+                for out in &outs {
+                    if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
+                        direct_taps.push(engine::Tapped {
+                            tag: packet.frame_id.0,
+                            group: port_id.0,
+                            bytes: Ok(output_to_le_bytes(out)),
+                        });
+                    } else if let Some(ro) = select_readout(out, &lane.readout) {
+                        step_readouts.push(ro);
+                    }
+                }
+                if let Some(tap) = &lane.tap {
+                    let mut raw = Vec::new();
+                    raw.extend_from_slice(&self.pp_stage.to_le_bytes());
+                    raw.extend_from_slice(&lane.slot.to_le_bytes());
+                    for &tok in tokens {
+                        raw.extend_from_slice(&tok.to_le_bytes());
+                    }
+                    direct_taps.push(engine::Tapped {
+                        tag: tap.tag,
+                        group: self.pp_stage,
+                        bytes: Ok(raw),
+                    });
+                }
+                for tapped in direct_taps {
+                    self.emit(ShardEvent::Tapped(tapped));
+                }
+                lane_outputs.push(outs);
+            }
+
+            let mut outcome = StepOutcome::committed();
+            if self.owns_eta {
+                for att in &step_pkt.step.attachments {
+                    let wanted = self.guest.outputs_of(att.instance);
+                    let mut pass_outputs: Vec<(String, u32, EtaValue)> = Vec::new();
+                    for (name, rel_lane) in wanted {
+                        let abs_lane = (att.lane + rel_lane) as usize;
+                        if let Some(outs) = lane_outputs.get(abs_lane)
+                            && let Some(out) = outs.iter().find(|o| o.name == name)
+                        {
+                            pass_outputs.push((name, rel_lane, last_row_eta_value(out)));
+                        }
+                    }
+                    if let Err(err) =
+                        self.guest
+                            .fire_interpreted(att.instance, &pass_outputs, Stage::Epilogue)
+                    {
+                        outcome.fault_lanes(
+                            att.lane..att.lane + att.lanes,
+                            Some(att.instance),
+                            &err.to_string(),
+                        );
+                    }
+                }
+            }
+
+            self.wave_controls.insert(packet.wave_slot.0, ctrl);
+            self.guest.live().fired(step_pkt.step.shape);
+            let fire_id = FireId(self.next_fire_id);
+            self.next_fire_id = self.next_fire_id.wrapping_add(1).max(1);
+            tickets.push(FireTicket {
+                id: fire_id,
+                readouts: step_readouts,
+            });
+
+            self.emit(ShardEvent::StepSettled {
+                done: StepDone {
+                    frame: packet.frame_id,
+                    step: u32::try_from(step_idx).unwrap_or(u32::MAX),
+                },
+                outcome,
+                outbound_cells: Vec::new(),
+                outbound_drained: false,
+            });
+        }
+
+        Ok(FrameAck {
+            frame_id: packet.frame_id,
+            steps: tickets,
+            refused: Vec::new(),
+            live_tallies: self.guest.live().snapshot(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::fire::{FrameSubmission, KvDelta, Lane, Step};
+    use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
+    use engine::wire::{ControlPlan, ShardCoord, ShardHandshake, StepPacket, WaveSlot};
+    use engine::{FrameId, StepRules};
+    use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops};
+    use shard::Shard;
+
+    const VOCAB: u32 = 32;
+    const WIDTH: u64 = 32;
+    const HEAD_DIM: u32 = 16;
+    const HEADS: u32 = 2;
+    const PAGE: u32 = 16;
+
+    struct TinyCausal;
+
+    impl ForwardHybrid for TinyCausal {
+        fn states(&self) -> StateRows {
+            let mut spec = StateRows::new();
+            let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
+            spec.kv("kv", Dtype::F32, [plane, plane], HEAD_DIM);
+            spec
+        }
+
+        fn forward(&self, inputs: Input) {
+            let w = |name: &str, out: u64, inner: u64| Weight::sym(name, [out, inner], Dtype::F32);
+            let plane = u64::from(HEADS) * u64::from(HEAD_DIM);
+            let table = w("embed", u64::from(VOCAB), WIDTH);
+            let x = ops::gather::embed(&inputs.tokens(), &table, VOCAB);
+            let q = ops::linear::matmul(&x, &w("q", plane, WIDTH));
+            let k = ops::linear::matmul(&x, &w("k", plane, WIDTH));
+            let v = ops::linear::matmul(&x, &w("v", plane, WIDTH));
+            ops::attn::kv_append(
+                &k,
+                Some(&v),
+                inputs.kv("kv"),
+                &inputs.write_page("kv"),
+                &inputs.write_offset("kv"),
+            );
+            let a = ops::attn::attend(
+                &q, &inputs, "kv", HEADS, HEADS, HEAD_DIM, 0.25, None, None, None, true, None,
+                None, false, false,
+            );
+            let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
+            let y = ops::elemwise::residual_add(&x, &h);
+            let logits = ops::linear::lm_head(&y, &table);
+            poem::output("logits", &logits, None);
+        }
+    }
+
+    fn load_request(trace: Trace) -> LoadRequest {
+        LoadRequest {
+            trace,
+            checkpoint: Checkpoint::None,
+            budgets: Budgets {
+                max_lanes: 4,
+                max_tokens: 64,
+                buckets: vec![1, 16, 64],
+                max_adapters: 0,
+                page_size: PAGE,
+                max_context: 128,
+                context_declared: false,
+                slots: 4,
+                max_patches: None,
+                max_images: None,
+                max_voxels: None,
+                max_clips: None,
+            },
+            residency: Residency::default(),
+            ordinal: 0,
+            frames_in_flight: 1,
+            steps: StepRules::default(),
+        }
+    }
+
+    fn step_for(slot: u32, tokens: Vec<u32>, positions: Vec<u32>, held: u32) -> Step {
+        Step {
+            lanes: vec![Lane {
+                slot,
+                tokens,
+                positions,
+                kv: KvDelta {
+                    held,
+                    ..Default::default()
+                },
+                readout: Readout::Last,
+                ..Lane::default()
+            }],
+            ..Step::default()
+        }
+    }
+
+    #[test]
+    fn cpu_backend_local_and_loopback_match_reference_forward_bitwise() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        let weights = deterministic_weights(42);
+
+        // Reference direct `engine_cpu::Forward`.
+        let mut reference =
+            Forward::new(trace.clone(), None, &|n, c| weights(n, c)).expect("reference forward");
+        reference = reference.at_context(128, PAGE);
+        let prompt = vec![1u32, 4, 9, 12];
+        let ref_prefill = reference.step(&prompt, 0, 0).expect("ref prefill");
+        let Values::F32(ref_p_vals) = &ref_prefill[0].values else {
+            panic!("expected f32 logits");
+        };
+        let ref_p_last = &ref_p_vals[(prompt.len() - 1) * VOCAB as usize..];
+        let ref_decode = reference.step(&[7], 4, 0).expect("ref decode");
+        let Values::F32(ref_d_vals) = &ref_decode[0].values else {
+            panic!("expected f32 logits");
+        };
+
+        // Shard::local over CpuBackend.
+        let mut local = Shard::local(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
+        local.load(load_request(trace.clone())).expect("local load");
+        let t1 = local
+            .submit(&FrameSubmission::of(step_for(
+                0,
+                prompt.clone(),
+                vec![0, 1, 2, 3],
+                0,
+            )))
+            .expect("local prefill");
+        assert_eq!(t1.steps[0].readouts[0].values.as_slice(), ref_p_last);
+        let t2 = local
+            .submit(&FrameSubmission::of(step_for(0, vec![7], vec![4], 4)))
+            .expect("local decode");
+        assert_eq!(
+            t2.steps[0].readouts[0].values.as_slice(),
+            ref_d_vals.as_slice()
+        );
+
+        // Shard::loopback over CpuBackend (dedicated thread + compact binary wire framing).
+        let mut loopback =
+            Shard::loopback(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
+        loopback.load(load_request(trace)).expect("loopback load");
+        let l1 = loopback
+            .submit(&FrameSubmission::of(step_for(
+                0,
+                prompt,
+                vec![0, 1, 2, 3],
+                0,
+            )))
+            .expect("loopback prefill");
+        assert_eq!(l1.steps[0].readouts[0].values.as_slice(), ref_p_last);
+        let l2 = loopback
+            .submit(&FrameSubmission::of(step_for(0, vec![7], vec![4], 4)))
+            .expect("loopback decode");
+        assert_eq!(
+            l2.steps[0].readouts[0].values.as_slice(),
+            ref_d_vals.as_slice()
+        );
+    }
+
+    #[test]
+    fn cpu_backend_vm_pin_unpin_eviction_and_budget_events() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        let mut backend = CpuBackend::deterministic(7);
+        backend
+            .open(ShardLoadPlan {
+                handshake: ShardHandshake::default(),
+                coord: ShardCoord::default(),
+                request: load_request(trace),
+                comm: Default::default(),
+                global_analysis: None,
+            })
+            .expect("open");
+        let _ = backend.drain_events();
+
+        // Allocate 6 KV pages, mark 4 as Droppable, shrink budget to 3 pages -> 3 evicted!
+        backend
+            .apply(vec![
+                ShardMutation::AllocPages {
+                    kind: PageKind::Kv,
+                    pages: vec![10, 11, 12, 13, 14, 15],
+                },
+                ShardMutation::UnpinPages {
+                    kind: PageKind::Kv,
+                    pages: vec![12, 13, 14, 15],
+                    mode: UnpinMode::Droppable,
+                },
+                ShardMutation::UpdateBudget {
+                    device_bytes: Some(3 * 4096),
+                    yield_ratio: 0.75,
+                },
+            ])
+            .expect("apply budget shrink");
+
+        let events = backend.drain_events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ShardEvent::EvictedDroppable {
+                kind: PageKind::Kv,
+                pages
+            } if pages.len() == 3
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ShardEvent::CapacityChanged {
+                target_capacity_pages: 3,
+                pinned_pages: 2,
+                ..
+            }
+        )));
+
+        // Re-pinning an evicted page fails cleanly with Error::Exhausted.
+        let err = backend
+            .apply(vec![ShardMutation::PinPages {
+                kind: PageKind::Kv,
+                pages: vec![12],
+            }])
+            .expect_err("evicted page must fail PinPages");
+        assert!(matches!(err, Error::Exhausted { .. }));
+
+        // Fire with explicit StepControl on WaveSlot(2) records control cleanly.
+        let step = step_for(0, vec![1, 2], vec![0, 1], 0);
+        let ctrl = StepControl::from_step(&step, PAGE);
+        let ack = backend
+            .fire(FramePacket {
+                frame_id: FrameId(9),
+                wave_slot: WaveSlot(2),
+                steps: vec![StepPacket {
+                    step,
+                    control: ControlPlan::Inline(ctrl.clone()),
+                    inbound_cells: Vec::new(),
+                }],
+                barrier: false,
+            })
+            .expect("fire");
+        assert_eq!(ack.frame_id, FrameId(9));
+        assert_eq!(backend.last_control(2), Some(&ctrl));
+    }
+
+    #[test]
+    fn apply_rolls_back_on_error_and_free_evicts_kv_page_store() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        let mut backend = CpuBackend::deterministic(7);
+        backend
+            .open(ShardLoadPlan {
+                handshake: ShardHandshake::default(),
+                coord: ShardCoord::default(),
+                request: load_request(trace),
+                comm: Default::default(),
+                global_analysis: None,
+            })
+            .expect("open");
+
+        // Transactional apply: AllocPages followed by failing PinPages rolls back AllocPages.
+        let err = backend
+            .apply(vec![
+                ShardMutation::AllocPages {
+                    kind: PageKind::Kv,
+                    pages: vec![42],
+                },
+                ShardMutation::PinPages {
+                    kind: PageKind::Kv,
+                    pages: vec![999],
+                },
+            ])
+            .expect_err("PinPages(999) must fail");
+        assert!(matches!(err, Error::Exhausted { .. }));
+        assert!(
+            !backend.pages.contains_key(&(PageKind::Kv, 42)),
+            "failed apply batch must roll back earlier AllocPages(42)"
+        );
+
+        // FreePages must evict stale bytes from kv_page_store.
+        backend.kv_page_store.insert(42, vec![1, 2, 3, 4]);
+        backend
+            .apply(vec![
+                ShardMutation::AllocPages {
+                    kind: PageKind::Kv,
+                    pages: vec![42],
+                },
+                ShardMutation::FreePages {
+                    kind: PageKind::Kv,
+                    pages: vec![42],
+                },
+            ])
+            .unwrap();
+        assert!(
+            !backend.kv_page_store.contains_key(&42),
+            "FreePages must evict kv_page_store entry"
+        );
+    }
+}

@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 
+use serde::{Deserialize, Serialize};
+
 use crate::check::V;
 use crate::ops::{Attn, Conv, Gather, Ssm};
 use crate::{Def, Guard, Operands, Operation, Trace, ValueId};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Class {
     pub words: Vec<u64>,
     pub live: Vec<u32>,
@@ -18,7 +20,7 @@ impl Class {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClassSet {
     words: Vec<u64>,
 }
@@ -72,7 +74,7 @@ impl ClassSet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassTable {
     pub classes: Vec<Class>,
     pub node_mask: Vec<ClassSet>,
@@ -523,6 +525,7 @@ fn writes_cache(op: &Operation) -> bool {
             _ => false,
         },
         Operation::Gather(Gather::NgramIds { .. }) => true,
+        Operation::Collective(crate::Collective::Send { .. }) => true,
         Operation::Linear(_)
         | Operation::Elemwise(_)
         | Operation::Gather(_)
@@ -626,7 +629,7 @@ mod tests {
                         name: "state".to_string(),
                         slab: vec![1],
                         dtype: crate::Dtype::Bf16,
-                        shard: crate::trace::Shard::Replicated,
+                        shard: crate::trace::Split::Replicated,
                     }],
                     values: Vec::new(),
                     nodes: Vec::new(),
@@ -841,7 +844,11 @@ mod tests {
             .resolve()
             .expect("exact one-hot switch merge resolves cleanly");
         assert_eq!(classes.classes.len(), 3);
-        let words: Vec<u64> = classes.classes.iter().flat_map(|cl| cl.words.iter().copied()).collect();
+        let words: Vec<u64> = classes
+            .classes
+            .iter()
+            .flat_map(|cl| cl.words.iter().copied())
+            .collect();
         assert_eq!(words, vec![0b001, 0b010, 0b100]);
     }
 
@@ -862,9 +869,15 @@ mod tests {
         let m = b.merge(&[(a, ga), (bv, gb), (c, rest)]);
         b.out(m);
 
-        let classes = b.resolve().expect("subset switch resolves without multi-hot 0b11");
+        let classes = b
+            .resolve()
+            .expect("subset switch resolves without multi-hot 0b11");
         assert_eq!(classes.classes.len(), 3);
-        let words: Vec<u64> = classes.classes.iter().flat_map(|cl| cl.words.iter().copied()).collect();
+        let words: Vec<u64> = classes
+            .classes
+            .iter()
+            .flat_map(|cl| cl.words.iter().copied())
+            .collect();
         assert_eq!(words, vec![0b00, 0b01, 0b10]);
     }
 }

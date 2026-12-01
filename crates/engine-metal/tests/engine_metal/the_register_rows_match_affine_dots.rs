@@ -469,7 +469,8 @@ fn a_swiglu_lays_the_table_its_down_reads() {
             let yh = bind(&upload(&vec![0x5a; (m * n * 2) as usize]));
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
-            engine_metal::kernels_metal::linear::mlp::swiglu(&sink, packed_t, k, plain).expect("swiglu");
+            engine_metal::kernels_metal::linear::mlp::swiglu(&sink, packed_t, k, plain)
+                .expect("swiglu");
             engine_metal::kernels_metal::linear::mlp::swiglu_table(
                 &sink,
                 packed_t,
@@ -636,7 +637,8 @@ fn a_gate_lays_the_table_its_out_projection_reads() {
             let th = bind(&upload(&vec![0xa5; (table_rows * k * 2) as usize]));
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
-            engine_metal::kernels_metal::elemwise::gate::sigmoid_mul(&sink, gate, plain).expect("gate");
+            engine_metal::kernels_metal::elemwise::gate::sigmoid_mul(&sink, gate, plain)
+                .expect("gate");
             engine_metal::kernels_metal::elemwise::gate::sigmoid_mul_table(
                 &sink,
                 gate,
@@ -696,7 +698,9 @@ fn a_plain_norm_lays_the_table_its_projections_read() {
             let frame = device.frame().expect("frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
             if plus_one {
-                engine_metal::kernels_metal::elemwise::norm::rmsnorm_plus_one(&sink, x_t, w_t, 1e-6, plain)
+                engine_metal::kernels_metal::elemwise::norm::rmsnorm_plus_one(
+                    &sink, x_t, w_t, 1e-6, plain,
+                )
             } else {
                 engine_metal::kernels_metal::elemwise::norm::rmsnorm(&sink, x_t, w_t, 1e-6, plain)
             }

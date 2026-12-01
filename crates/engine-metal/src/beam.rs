@@ -16,10 +16,10 @@
 
 use crate::error::{Fault, Result};
 use crate::inputs::{BeamAddresses, BeamRecords};
-use crate::program::BeamLayout;
 use crate::kernels_metal::runtime::beam::{
     self as kbeam, BeamListRun, BeamRsRun, BeamStepRun, PageCopyRun, RsCopyRun,
 };
+use crate::program::BeamLayout;
 
 /// A beam group of a fire: one instance's lanes.
 #[derive(Clone, Debug)]

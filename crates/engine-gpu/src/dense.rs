@@ -19,10 +19,10 @@
 //! Candidates that tie are told apart by the rows a workgroup carries, the
 //! fewest taken.
 
-use engine::load::Counts;
-use engine::roofline::Constants;
 use crate::kernels_slang::Target;
 use crate::kernels_slang::linear::gemm::{self, Tactic};
+use engine::load::Counts;
+use engine::roofline::Constants;
 
 /// The tactic a matmul of some rows runs: at each of the model's planes its
 /// own pick, else the pick weighed over the model's planes together.

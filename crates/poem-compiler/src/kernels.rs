@@ -41,9 +41,8 @@ static SPECS_WGPU: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
 static SPECS_CEREBRAS: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_SPECS_CEREBRAS_BYTES).expect("cerebras specs")
 });
-static SPECS_XLA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_SPECS_XLA_BYTES).expect("xla specs")
-});
+static SPECS_XLA: LazyLock<Vec<KernelSpec>> =
+    LazyLock::new(|| rmp_serde::from_slice(generated::BUILTIN_SPECS_XLA_BYTES).expect("xla specs"));
 
 /// Looks up an embedded kernel source asset (e.g. `"cuda/elemwise/norm_k1.cu"`).
 #[must_use]
@@ -303,8 +302,8 @@ pub fn try_overlay_user_dir(
             .collect();
         files.sort();
         for path in files {
-            let src = std::fs::read_to_string(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let src =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let fname = path.file_name().unwrap().to_string_lossy();
             let user_pats = poem::star::pattern::eval_pattern_source(
                 &fname,
@@ -350,8 +349,7 @@ pub fn try_overlay_user_dir(
     }
     optim_files.sort();
     for path in optim_files {
-        let src = std::fs::read_to_string(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let fname = path.to_string_lossy();
         let base_dir = path.parent().unwrap_or(dir);
         let user_specs =
@@ -459,12 +457,8 @@ fn resolve_impl_rec(
         }
         poem_ir::KernelImpl::MosaicCall(m) => {
             let resolved = resolve_path(base_dir, &m.mlir_path);
-            let body = std::fs::read_to_string(&resolved).map_err(|e| {
-                format!(
-                    "failed to read Mosaic MLIR `{}`: {e}",
-                    resolved.display()
-                )
-            })?;
+            let body = std::fs::read_to_string(&resolved)
+                .map_err(|e| format!("failed to read Mosaic MLIR `{}`: {e}", resolved.display()))?;
             hasher.update(b":mosaic:");
             hasher.update(body.as_bytes());
             m.mlir_path = resolved.to_string_lossy().into_owned();
@@ -549,7 +543,11 @@ mod tests {
             }
             n
         }
-        assert_eq!(count_star(&root), 0, "zero .star files allowed under kernels/");
+        assert_eq!(
+            count_star(&root),
+            0,
+            "zero .star files allowed under kernels/"
+        );
     }
 
     #[test]
@@ -563,7 +561,9 @@ mod tests {
                 .entry(name)
                 .and_modify(|cur| {
                     if row.model.layers < cur.model.layers
-                        || (row.model.layers == cur.model.layers && row.model.mini && !cur.model.mini)
+                        || (row.model.layers == cur.model.layers
+                            && row.model.mini
+                            && !cur.model.mini)
                     {
                         *cur = row;
                     }
@@ -579,7 +579,8 @@ mod tests {
             let Ok(base) = row.try_trace(poem_ir::Platform::Cuda) else {
                 continue;
             };
-            let fused_a = crate::fuse::select::annotate_specs(base.clone(), &all_cat, &BTreeMap::new());
+            let fused_a =
+                crate::fuse::select::annotate_specs(base.clone(), &all_cat, &BTreeMap::new());
             let fused_b = crate::fuse::select::annotate_specs(base, &all_cat, &BTreeMap::new());
             assert_eq!(
                 poem_ir::cover::verify_laminar(&fused_a.covers, fused_a.nodes.len()),
@@ -603,8 +604,15 @@ mod tests {
                 }
             }
         }
-        assert!(total_covers > 500, "expected >500 covers, got {total_covers}");
-        assert!(seen_symbols.len() >= 30, "expected >=30 distinct symbols, got {}", seen_symbols.len());
+        assert!(
+            total_covers > 500,
+            "expected >500 covers, got {total_covers}"
+        );
+        assert!(
+            seen_symbols.len() >= 30,
+            "expected >=30 distinct symbols, got {}",
+            seen_symbols.len()
+        );
     }
 
     #[test]
@@ -618,7 +626,9 @@ mod tests {
                 .entry(name)
                 .and_modify(|cur| {
                     if row.model.layers < cur.model.layers
-                        || (row.model.layers == cur.model.layers && row.model.mini && !cur.model.mini)
+                        || (row.model.layers == cur.model.layers
+                            && row.model.mini
+                            && !cur.model.mini)
                     {
                         *cur = row;
                     }
@@ -686,6 +696,12 @@ mod tests {
                         spec.symbol
                     );
                 };
+                // `kernels/metal/arms.poem` declares covers engine-metal's Rust
+                // arms fire: its configure launches nothing by design (a
+                // stopgap its own test pins, each entry to become a manifest).
+                if target == "metal" && cfg.manifest_path.ends_with("arms.poem") {
+                    continue;
+                }
                 let mut call = CallSnapshot {
                     symbol: spec.symbol.clone(),
                     bucket_rows: 16,
@@ -710,7 +726,9 @@ mod tests {
                 call.dtypes.insert("beta".into(), Dtype::F32);
                 call.dtypes.insert("a_log".into(), Dtype::F32);
                 call.dtypes.insert("gates".into(), Dtype::F32);
-                if spec.symbol == "fused.rmsnorm_gated" && matches!(target, "vulkan" | "wgpu") {
+                if spec.symbol == "fused.rmsnorm_gated"
+                    && matches!(target, "vulkan" | "wgpu" | "metal")
+                {
                     call.dtypes.insert("x".into(), Dtype::F32);
                     call.dtypes.insert("weight".into(), Dtype::F32);
                 }
@@ -740,12 +758,15 @@ mod tests {
                 call.attrs.insert("heads".into(), BoundAttr::U32(2));
                 call.attrs.insert("streams".into(), BoundAttr::U32(4));
                 call.attrs.insert("hidden".into(), BoundAttr::U32(128));
-                call.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+                call.attrs
+                    .insert("kv_lora_rank".into(), BoundAttr::U32(512));
                 call.attrs.insert("pe_dim".into(), BoundAttr::U32(64));
                 call.attrs.insert("top_k".into(), BoundAttr::U32(2));
                 call.attrs.insert("experts".into(), BoundAttr::U32(8));
-                call.attrs.insert("score_kind".into(), BoundAttr::Str("softmax".into()));
-                call.attrs.insert("renormalize".into(), BoundAttr::Bool(false));
+                call.attrs
+                    .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+                call.attrs
+                    .insert("renormalize".into(), BoundAttr::Bool(false));
                 call.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
                 call.attrs.insert("world_size".into(), BoundAttr::U32(2));
                 call.attrs.insert("scale".into(), BoundAttr::F32(0.5));
@@ -754,13 +775,16 @@ mod tests {
                 call.attrs.insert("lo".into(), BoundAttr::F32(-5.0));
                 call.attrs.insert("hi".into(), BoundAttr::F32(5.0));
                 call.attrs.insert("inter".into(), BoundAttr::U32(128));
-                call.attrs.insert("intermediate".into(), BoundAttr::U32(128));
-                call.attrs.insert("act".into(), BoundAttr::Str("swiglu".into()));
-                call.attrs.insert("form".into(), BoundAttr::Str("scale_shift".into()));
+                call.attrs
+                    .insert("intermediate".into(), BoundAttr::U32(128));
+                call.attrs
+                    .insert("act".into(), BoundAttr::Str("swiglu".into()));
+                call.attrs
+                    .insert("form".into(), BoundAttr::Str("scale_shift".into()));
                 call.attrs.insert("causal".into(), BoundAttr::Bool(true));
                 call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
                 if spec.symbol == "fused.gate_sigmoid_mul" {
-                    call.attrs.insert("heads".into(), BoundAttr::Bool(false));
+                    call.attrs.insert("per_head".into(), BoundAttr::Bool(false));
                 }
                 call.attrs.insert("threshold".into(), BoundAttr::F32(8.0));
                 if spec.symbol == "fused.res_blend" {
@@ -789,7 +813,9 @@ mod tests {
                 let mut call_b1 = call.clone();
                 call_b1.bucket_rows = 1;
                 let plan = eval_configure_variants(cfg, &call, &dev)
-                    .unwrap_or_else(|e| panic!("[{target}] `{}` configure() errored: {e}", spec.symbol))
+                    .unwrap_or_else(|e| {
+                        panic!("[{target}] `{}` configure() errored: {e}", spec.symbol)
+                    })
                     .or_else(|| {
                         eval_configure_variants(cfg, &call_b1, &dev).unwrap_or_else(|e| {
                             panic!("[{target}] `{}` configure(b=1) errored: {e}", spec.symbol)
@@ -801,7 +827,10 @@ mod tests {
                         })
                     })
                     .unwrap_or_else(|| {
-                        panic!("[{target}] `{}` had 0 matching variants on synthetic input", spec.symbol)
+                        panic!(
+                            "[{target}] `{}` had 0 matching variants on synthetic input",
+                            spec.symbol
+                        )
                     });
                 assert!(
                     !plan.passes.is_empty(),
@@ -871,13 +900,18 @@ mod tests {
                             pass.entry
                         ),
                         "metal" => {
-                            let stem = pass
-                                .entry
-                                .split("_bfloat16")
-                                .next()
-                                .unwrap_or(&pass.entry);
+                            let stem = pass.entry.split("_bfloat16").next().unwrap_or(&pass.entry);
+                            // A macro instantiation: `host_name("P_" #name)`
+                            // with `name` the rest of the entry
+                            // (`instantiate_x(f32_bfloat16, ...)`).
+                            let pasted = pass.entry.match_indices('_').any(|(at, _)| {
+                                let (prefix, suffix) = (&pass.entry[..=at], &pass.entry[at + 1..]);
+                                src.contains(&format!("\"{prefix}\" #"))
+                                    && src.contains(&format!("({suffix},"))
+                            });
                             assert!(
                                 src.contains(&pass.entry)
+                                    || pasted
                                     || src.contains(&format!("\"{stem}_\""))
                                     || src.contains(&format!("void {stem}("))
                                     || src.contains(&format!("void {stem}<")),
@@ -920,7 +954,10 @@ mod tests {
                     for extra_call in abi_check::extra_gpu_snapshots(&spec.symbol, &call) {
                         if let Some(extra_plan) = eval_configure_variants(cfg, &extra_call, &dev)
                             .unwrap_or_else(|e| {
-                                panic!("[{target}] `{}` extra configure() errored: {e}", spec.symbol)
+                                panic!(
+                                    "[{target}] `{}` extra configure() errored: {e}",
+                                    spec.symbol
+                                )
                             })
                         {
                             for op in &extra_plan.passes {
@@ -1255,10 +1292,8 @@ mod tests {
         ) -> Option<SlangLayout> {
             let slangc = std::env::var_os("PIE_SLANGC")
                 .map_or_else(|| PathBuf::from("slangc"), PathBuf::from);
-            let tmp_dir = std::env::temp_dir().join(format!(
-                "pie-slang-refl-{}",
-                std::process::id()
-            ));
+            let tmp_dir =
+                std::env::temp_dir().join(format!("pie-slang-refl-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&tmp_dir);
             let out_bin = tmp_dir.join(format!(
                 "{}.{}",
@@ -1336,10 +1371,10 @@ mod tests {
                         for b in bs {
                             if b.get("kind").and_then(serde_json::Value::as_str) == Some("uniform")
                             {
-                                let off = b
-                                    .get("offset")
-                                    .and_then(serde_json::Value::as_u64)
-                                    .unwrap_or(0) as usize;
+                                let off =
+                                    b.get("offset")
+                                        .and_then(serde_json::Value::as_u64)
+                                        .unwrap_or(0) as usize;
                                 let sz = b
                                     .get("size")
                                     .and_then(serde_json::Value::as_u64)
@@ -1364,17 +1399,25 @@ mod tests {
                 //    `elementVarLayout.binding.size` up to a 16-byte multiple
                 //    (e.g., a 6x4 = 24 B Params struct reports uniform size 32),
                 //    whereas manifests pack the unpadded scalar fields.
-                let span = fields_span(elem_ty.and_then(|t| t.get("fields")))
-                    .max(fields_span(evl.and_then(|e| e.get("type")).and_then(|t| t.get("fields"))));
+                let span = fields_span(elem_ty.and_then(|t| t.get("fields"))).max(fields_span(
+                    evl.and_then(|e| e.get("type"))
+                        .and_then(|t| t.get("fields")),
+                ));
                 if span > 0 {
                     return span;
                 }
                 // 2. Direct outer elementVarLayout uniform binding size (when
                 //    reflection omits individual struct `fields`).
-                if let Some(sz) = u64_size(evl.and_then(|e| e.get("binding")).and_then(|b| b.get("size"))) {
+                if let Some(sz) = u64_size(
+                    evl.and_then(|e| e.get("binding"))
+                        .and_then(|b| b.get("size")),
+                ) {
                     return sz;
                 }
-                if let Some(bs) = evl.and_then(|e| e.get("bindings")).and_then(serde_json::Value::as_array) {
+                if let Some(bs) = evl
+                    .and_then(|e| e.get("bindings"))
+                    .and_then(serde_json::Value::as_array)
+                {
                     for b in bs {
                         if b.get("kind").and_then(serde_json::Value::as_str) == Some("uniform")
                             && let Some(sz) = u64_size(b.get("size"))
@@ -1390,7 +1433,13 @@ mod tests {
                         .and_then(|t| t.get("layout"))
                         .and_then(|l| l.get("size")),
                 )
-                .or_else(|| u64_size(elem_ty.and_then(|t| t.get("binding")).and_then(|b| b.get("size"))))
+                .or_else(|| {
+                    u64_size(
+                        elem_ty
+                            .and_then(|t| t.get("binding"))
+                            .and_then(|b| b.get("size")),
+                    )
+                })
                 .or_else(|| u64_size(elem_ty.and_then(|t| t.get("size"))))
                 .or_else(|| u64_size(evl.and_then(|e| e.get("size"))))
                 {
@@ -1443,7 +1492,10 @@ mod tests {
             }
 
             let mut threads = [256u32, 1, 1];
-            if let Some(eps) = root.get("entryPoints").and_then(serde_json::Value::as_array) {
+            if let Some(eps) = root
+                .get("entryPoints")
+                .and_then(serde_json::Value::as_array)
+            {
                 for ep in eps {
                     if let Some(arr) = ep
                         .get("threadGroupSize")
@@ -1580,7 +1632,10 @@ mod tests {
             let slang_root = kernels_root.join("include/slang_common");
             let slang_file = kernels_root.join(full_rel);
             let slang_src = std::fs::read_to_string(&slang_file).unwrap_or_else(|e| {
-                panic!("[{target}] `{symbol}` cannot read {}: {e}", slang_file.display())
+                panic!(
+                    "[{target}] `{symbol}` cannot read {}: {e}",
+                    slang_file.display()
+                )
             });
             let defines = slang_defines_for_entry(&slang_src, &pass.entry).unwrap_or_else(|| {
                 panic!(
@@ -1621,7 +1676,9 @@ mod tests {
                     out.push(unscaled);
 
                     let mut grouped = base.clone();
-                    grouped.attrs.insert("axis".into(), BoundAttr::Str("grouped".into()));
+                    grouped
+                        .attrs
+                        .insert("axis".into(), BoundAttr::Str("grouped".into()));
                     grouped.attrs.insert("group_dim".into(), BoundAttr::U32(64));
                     out.push(grouped);
                 }
@@ -1643,7 +1700,8 @@ mod tests {
                 }
                 "fused.glu" => {
                     let mut situ = base.clone();
-                    situ.attrs.insert("act".into(), BoundAttr::Str("situ".into()));
+                    situ.attrs
+                        .insert("act".into(), BoundAttr::Str("situ".into()));
                     situ.attrs.insert("param".into(), BoundAttr::F32(2.0));
                     situ.attrs.insert("up_cap".into(), BoundAttr::F32(10.0));
                     out.push(situ);
@@ -1651,7 +1709,9 @@ mod tests {
                     let mut geglu = base.clone();
                     geglu.dtypes.remove("packed");
                     geglu.cols.remove("packed");
-                    geglu.attrs.insert("act".into(), BoundAttr::Str("geglu_tanh".into()));
+                    geglu
+                        .attrs
+                        .insert("act".into(), BoundAttr::Str("geglu_tanh".into()));
                     out.push(geglu);
                 }
                 "fused.residual_add" => {
@@ -1700,10 +1760,8 @@ mod tests {
         // 3. Valid `$PIE_HOME/kernels/` overlay matches across identical ranks,
         //    and mutating the overlay `.cu` source on Rank 1 deterministically
         //    changes `impl_hash` and `catalog_consensus_digest` (catching rank drift).
-        let tmp = std::env::temp_dir().join(format!(
-            "pie-k4-consensus-overlay-{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("pie-k4-consensus-overlay-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let rank0_dir = tmp.join("rank0/cuda/elemwise");
         let rank1_dir = tmp.join("rank1/cuda/elemwise");
@@ -1737,12 +1795,19 @@ kernel(
         let mut s0 = builtin_specs("cuda").to_vec();
         try_overlay_user_dir(&tmp.join("rank0"), "cuda", &mut p0, &mut s0).expect("rank0 overlay");
         let d0 = catalog_consensus_digest("cuda", &s0);
-        assert_ne!(d0, base_digest, "overlay must change consensus digest vs built-in");
+        assert_ne!(
+            d0, base_digest,
+            "overlay must change consensus digest vs built-in"
+        );
 
         let mut p1 = builtin_patterns().to_vec();
         let mut s1 = builtin_specs("cuda").to_vec();
         try_overlay_user_dir(&tmp.join("rank1"), "cuda", &mut p1, &mut s1).expect("rank1 overlay");
-        assert_eq!(d0, catalog_consensus_digest("cuda", &s1), "identical ranks must agree");
+        assert_eq!(
+            d0,
+            catalog_consensus_digest("cuda", &s1),
+            "identical ranks must agree"
+        );
 
         // Mutate ONLY the `.cu` file on Rank 1 -> consensus MUST diverge!
         std::fs::write(rank1_dir.join("custom_softcap.cu"), "// rank 1 DRIFT v2\n").unwrap();
@@ -1761,7 +1826,11 @@ kernel(
         let bad_dir = tmp.join("broken/cuda/elemwise");
         std::fs::create_dir_all(&bad_dir).unwrap();
         std::fs::write(bad_dir.join("01_valid.poem"), overlay_poem).unwrap();
-        std::fs::write(bad_dir.join("02_broken.poem"), "def broken(:\n    return ???\n").unwrap();
+        std::fs::write(
+            bad_dir.join("02_broken.poem"),
+            "def broken(:\n    return ???\n",
+        )
+        .unwrap();
         let mut p_err = builtin_patterns().to_vec();
         let mut s_err = builtin_specs("cuda").to_vec();
         assert!(
@@ -1889,66 +1958,90 @@ kernel(
             "dots3-note-mini-bf16-kv-bf16",
         ];
         let targets = [
-            ("cuda", Platform::Cuda, poem::star::pattern::DevSnapshot {
-                target: "cuda".into(),
-                sm_major: 12,
-                sm_minor: 0,
-                sm_count: 142,
-                max_smem: 49152,
-                max_smem_optin: 101376,
-                ipc_p2p: false,
-                max_storage_buffers: 16,
-            }),
-            ("rocm", Platform::Cuda, poem::star::pattern::DevSnapshot {
-                target: "rocm".into(),
-                sm_major: 9,
-                sm_minor: 4,
-                sm_count: 304,
-                max_smem: 65536,
-                max_smem_optin: 65536,
-                ipc_p2p: false,
-                max_storage_buffers: 16,
-            }),
-            ("metal", Platform::Metal, poem::star::pattern::DevSnapshot {
-                target: "metal".into(),
-                sm_major: 3,
-                sm_minor: 0,
-                sm_count: 40,
-                max_smem: 32768,
-                max_smem_optin: 32768,
-                ipc_p2p: false,
-                max_storage_buffers: 31,
-            }),
-            ("vulkan", Platform::Vulkan, poem::star::pattern::DevSnapshot {
-                target: "vulkan".into(),
-                sm_major: 1,
-                sm_minor: 3,
-                sm_count: 64,
-                max_smem: 32768,
-                max_smem_optin: 32768,
-                ipc_p2p: false,
-                max_storage_buffers: 16,
-            }),
-            ("wgpu", Platform::Wgpu, poem::star::pattern::DevSnapshot {
-                target: "wgpu".into(),
-                sm_major: 1,
-                sm_minor: 0,
-                sm_count: 32,
-                max_smem: 16384,
-                max_smem_optin: 16384,
-                ipc_p2p: false,
-                max_storage_buffers: 8,
-            }),
-            ("cerebras", Platform::Cuda, poem::star::pattern::DevSnapshot {
-                target: "cerebras".into(),
-                sm_major: 3,
-                sm_minor: 0,
-                sm_count: 900_000,
-                max_smem: 49152,
-                max_smem_optin: 49152,
-                ipc_p2p: false,
-                max_storage_buffers: 16,
-            }),
+            (
+                "cuda",
+                Platform::Cuda,
+                poem::star::pattern::DevSnapshot {
+                    target: "cuda".into(),
+                    sm_major: 12,
+                    sm_minor: 0,
+                    sm_count: 142,
+                    max_smem: 49152,
+                    max_smem_optin: 101376,
+                    ipc_p2p: false,
+                    max_storage_buffers: 16,
+                },
+            ),
+            (
+                "rocm",
+                Platform::Cuda,
+                poem::star::pattern::DevSnapshot {
+                    target: "rocm".into(),
+                    sm_major: 9,
+                    sm_minor: 4,
+                    sm_count: 304,
+                    max_smem: 65536,
+                    max_smem_optin: 65536,
+                    ipc_p2p: false,
+                    max_storage_buffers: 16,
+                },
+            ),
+            (
+                "metal",
+                Platform::Metal,
+                poem::star::pattern::DevSnapshot {
+                    target: "metal".into(),
+                    sm_major: 3,
+                    sm_minor: 0,
+                    sm_count: 40,
+                    max_smem: 32768,
+                    max_smem_optin: 32768,
+                    ipc_p2p: false,
+                    max_storage_buffers: 31,
+                },
+            ),
+            (
+                "vulkan",
+                Platform::Vulkan,
+                poem::star::pattern::DevSnapshot {
+                    target: "vulkan".into(),
+                    sm_major: 1,
+                    sm_minor: 3,
+                    sm_count: 64,
+                    max_smem: 32768,
+                    max_smem_optin: 32768,
+                    ipc_p2p: false,
+                    max_storage_buffers: 16,
+                },
+            ),
+            (
+                "wgpu",
+                Platform::Wgpu,
+                poem::star::pattern::DevSnapshot {
+                    target: "wgpu".into(),
+                    sm_major: 1,
+                    sm_minor: 0,
+                    sm_count: 32,
+                    max_smem: 16384,
+                    max_smem_optin: 16384,
+                    ipc_p2p: false,
+                    max_storage_buffers: 8,
+                },
+            ),
+            (
+                "cerebras",
+                Platform::Cuda,
+                poem::star::pattern::DevSnapshot {
+                    target: "cerebras".into(),
+                    sm_major: 3,
+                    sm_minor: 0,
+                    sm_count: 900_000,
+                    max_smem: 49152,
+                    max_smem_optin: 49152,
+                    ipc_p2p: false,
+                    max_storage_buffers: 16,
+                },
+            ),
         ];
 
         type PatternSlots<'a> = (&'a [String], &'a [String], &'a [String]);
@@ -2004,10 +2097,8 @@ kernel(
                                 };
                                 for (i, opt_vid) in call.ins.iter().enumerate() {
                                     let Some(vid) = opt_vid else { continue };
-                                    let name = in_names
-                                        .get(i)
-                                        .cloned()
-                                        .unwrap_or_else(|| i.to_string());
+                                    let name =
+                                        in_names.get(i).cloned().unwrap_or_else(|| i.to_string());
                                     if let Some(Ty::Tensor { dtype, shape }) =
                                         annotated.values.get(vid.0 as usize).map(|v| &v.ty)
                                     {
@@ -2079,6 +2170,9 @@ kernel(
                 }
             }
         }
-        assert!(total_checked > 50, "expected >50 catalog bound calls checked, got {total_checked}");
+        assert!(
+            total_checked > 50,
+            "expected >50 catalog bound calls checked, got {total_checked}"
+        );
     }
 }

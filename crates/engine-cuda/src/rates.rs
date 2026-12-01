@@ -1261,7 +1261,8 @@ mod on_device {
                 exec.launch(stream).map_err(say("the launch's graph"))
             })
         };
-        let unsupported = |e: crate::kernels_cuda::Error| crate::error::Fault::Unsupported(e.to_string());
+        let unsupported =
+            |e: crate::kernels_cuda::Error| crate::error::Fault::Unsupported(e.to_string());
         let mut gaps = Vec::new();
         for n in engine::rates::LAUNCH_CHAINS {
             let chain = timed(&|| {

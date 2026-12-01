@@ -1,6 +1,4 @@
-use poem_ir::{
-    Attn, Collective, Conv, Elemwise, Gather, Linear, Node, Operation, Sampling, Ssm,
-};
+use poem_ir::{Attn, Collective, Conv, Elemwise, Gather, Linear, Node, Operation, Sampling, Ssm};
 
 use crate::error::KernelError;
 

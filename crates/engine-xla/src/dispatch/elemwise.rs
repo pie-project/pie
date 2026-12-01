@@ -256,7 +256,12 @@ impl Run<'_> {
                     poem_ir::Dtype::U32 => Elem::U32,
                     _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
-                let bcast = |f: &mut crate::lower::stablehlo::hlo::Func, v: crate::lower::stablehlo::hlo::Val| -> Result<crate::lower::stablehlo::hlo::Val, crate::lower::stablehlo::Error> {
+                let bcast = |f: &mut crate::lower::stablehlo::hlo::Func,
+                             v: crate::lower::stablehlo::hlo::Val|
+                 -> Result<
+                    crate::lower::stablehlo::hlo::Val,
+                    crate::lower::stablehlo::Error,
+                > {
                     let v = f.convert(v, Elem::F32);
                     let d = f.dims(v).to_vec();
                     if d == [rows, width] {
@@ -404,7 +409,12 @@ impl Run<'_> {
                     poem_ir::Dtype::F16 => Elem::F16,
                     _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
-                let bcast = |f: &mut crate::lower::stablehlo::hlo::Func, v: crate::lower::stablehlo::hlo::Val| -> Result<crate::lower::stablehlo::hlo::Val, crate::lower::stablehlo::Error> {
+                let bcast = |f: &mut crate::lower::stablehlo::hlo::Func,
+                             v: crate::lower::stablehlo::hlo::Val|
+                 -> Result<
+                    crate::lower::stablehlo::hlo::Val,
+                    crate::lower::stablehlo::Error,
+                > {
                     let v = f.convert(v, Elem::F32);
                     let d = f.dims(v).to_vec();
                     if d == [rows, width] {
@@ -522,7 +532,9 @@ impl Run<'_> {
                 let v = l.f().convert(i, Elem::F32);
                 l.land(o_y, v)
             }),
-            Elemwise::BitUnpack { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Elemwise::BitUnpack { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
             Elemwise::Peer { x, at, y } => crate::lower::lower(self.ctx(), |l| {
                 use crate::lower::stablehlo::hlo::{Elem, GatherDims};
                 let x_v = l.read(self.tensor(*x))?.val;
@@ -634,7 +646,9 @@ impl Run<'_> {
                 l.land(o_x, v)
             }),
             // The forms no builder makes.
-            Elemwise::Act { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Elemwise::Act { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
 
             Elemwise::Rope {
                 q,
@@ -956,15 +970,18 @@ impl Run<'_> {
             }),
 
             // The pairs no builder makes.
-            Elemwise::Rope { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            Elemwise::Rope { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
         }
     }
 
-    pub(super) fn rmsnorm_op(&mut self, m: &poem_ir::RmsnormMatch) -> Result<(), crate::lower::stablehlo::Error> {
-        if let (
-            weight @ (NormWeight::Scale(_) | NormWeight::PlusOne(_)),
-            NormAxis::Head(head_dim),
-        ) = (m.weight, m.axis)
+    pub(super) fn rmsnorm_op(
+        &mut self,
+        m: &poem_ir::RmsnormMatch,
+    ) -> Result<(), crate::lower::stablehlo::Error> {
+        if let (weight @ (NormWeight::Scale(_) | NormWeight::PlusOne(_)), NormAxis::Head(head_dim)) =
+            (m.weight, m.axis)
             && let Some(n) = self.norm_src.get_mut(m.y.0 as usize)
         {
             *n = Some((m.x, weight, m.eps, head_dim));
@@ -994,31 +1011,30 @@ impl Run<'_> {
                     let x_v = l.read(self.tensor(m.x))?;
                     let weight_v = l.read(self.tensor(weight))?;
                     let o_y = self.tensor(m.y);
-                    let v = elemwise::norm::rmsnorm_per_head(l.f(), x_v, weight_v, head_dim, m.eps)?;
+                    let v =
+                        elemwise::norm::rmsnorm_per_head(l.f(), x_v, weight_v, head_dim, m.eps)?;
                     l.land(o_y, v)
                 })
             }
-            (NormWeight::PlusOne(weight), NormAxis::Row) => {
-                crate::lower::lower(self.ctx(), |l| {
-                    let x_v = l.read(self.tensor(m.x))?;
-                    let t = l.tuning();
-                    let dot = self.dot_out.get(m.x.0 as usize).copied().unwrap_or(false);
-                    let x_v = norm_landed(l.f(), x_v, dot, t.norm_land_from, t.norm_land_below);
-                    let weight_v = l.read(self.tensor(weight))?;
-                    let o_y = self.tensor(m.y);
-                    let v = elemwise::norm::rmsnorm_plus_one(l.f(), x_v, weight_v, m.eps)?;
-                    let v = rows_landed(
-                        l.f(),
-                        v,
-                        o_y.rows,
-                        o_y.width,
-                        !dot,
-                        t.norm_land_from,
-                        t.norm_land_below,
-                    );
-                    l.land(o_y, v)
-                })
-            }
+            (NormWeight::PlusOne(weight), NormAxis::Row) => crate::lower::lower(self.ctx(), |l| {
+                let x_v = l.read(self.tensor(m.x))?;
+                let t = l.tuning();
+                let dot = self.dot_out.get(m.x.0 as usize).copied().unwrap_or(false);
+                let x_v = norm_landed(l.f(), x_v, dot, t.norm_land_from, t.norm_land_below);
+                let weight_v = l.read(self.tensor(weight))?;
+                let o_y = self.tensor(m.y);
+                let v = elemwise::norm::rmsnorm_plus_one(l.f(), x_v, weight_v, m.eps)?;
+                let v = rows_landed(
+                    l.f(),
+                    v,
+                    o_y.rows,
+                    o_y.width,
+                    !dot,
+                    t.norm_land_from,
+                    t.norm_land_below,
+                );
+                l.land(o_y, v)
+            }),
             (NormWeight::PlusOne(weight), NormAxis::Head(head_dim)) => {
                 crate::lower::lower(self.ctx(), |l| {
                     let x_v = l.read(self.tensor(m.x))?;
@@ -1034,24 +1050,18 @@ impl Run<'_> {
                     l.land(o_y, v)
                 })
             }
-            (NormWeight::None, NormAxis::Head(head_dim)) => {
-                crate::lower::lower(self.ctx(), |l| {
-                    let x_t = self.tensor(m.x);
-                    let x_v = l.read(x_t)?;
-                    let o_y = self.tensor(m.y);
-                    let v = match l.sums(x_t) {
-                        Some(s) => elemwise::norm::rmsnorm_no_scale_from_sums(
-                            l.f(),
-                            x_v,
-                            s,
-                            head_dim,
-                            m.eps,
-                        )?,
-                        None => elemwise::norm::rmsnorm_no_scale(l.f(), x_v, head_dim, m.eps)?,
-                    };
-                    l.land(o_y, v)
-                })
-            }
+            (NormWeight::None, NormAxis::Head(head_dim)) => crate::lower::lower(self.ctx(), |l| {
+                let x_t = self.tensor(m.x);
+                let x_v = l.read(x_t)?;
+                let o_y = self.tensor(m.y);
+                let v = match l.sums(x_t) {
+                    Some(s) => {
+                        elemwise::norm::rmsnorm_no_scale_from_sums(l.f(), x_v, s, head_dim, m.eps)?
+                    }
+                    None => elemwise::norm::rmsnorm_no_scale(l.f(), x_v, head_dim, m.eps)?,
+                };
+                l.land(o_y, v)
+            }),
             (NormWeight::PlusOne(weight), NormAxis::Group(group)) => {
                 crate::lower::lower(self.ctx(), |l| {
                     let x_v = l.read(self.tensor(m.x))?;

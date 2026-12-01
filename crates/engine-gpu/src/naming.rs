@@ -21,9 +21,11 @@ impl Kernel {
     /// The kernel `fire` asks for; refused where it is not instantiated at
     /// the fire's tier, in the words a backend's sink refuses it.
     pub fn of(fire: Fire) -> Result<Kernel, Error> {
-        let key = crate::kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| Error::Backend {
-            op: fire.entrypoint,
-            detail: format!("not instantiated at the {} tier", fire.tier.name()),
+        let key = crate::kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| {
+            Error::Backend {
+                op: fire.entrypoint,
+                detail: format!("not instantiated at the {} tier", fire.tier.name()),
+            }
         })?;
         Ok(Kernel {
             unit: fire.file,

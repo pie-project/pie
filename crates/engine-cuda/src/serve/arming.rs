@@ -1,4 +1,4 @@
-mod targets;
+pub(super) mod targets;
 use self::targets::*;
 mod golden;
 mod synthetic;

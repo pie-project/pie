@@ -19,15 +19,15 @@
 //! chunk through its [`ChunkTable`], so emptying the top segment
 //! ([`Pool::evacuate`]) moves bytes and never renames a held slot.
 
-use engine::chunk::{ChunkTable, Evacuation, Growth};
 use crate::kernels_slang::{SEGMENTS, Segments};
+use engine::chunk::{ChunkTable, Evacuation, Growth};
 
-use crate::backend::{Backend, Buffer as _, Frame as _};
+use crate::backend::{Buffer as _, Frame as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::handles::Handles;
 
 #[derive(Debug)]
-pub struct Pool<B: Backend> {
+pub struct Pool<B: GpuApi> {
     segments: Vec<Option<B::Buffer>>,
     /// A buffer of a few bytes for each segment, bound in its place while
     /// it is not backed: what a fire binds of the pool is the same places
@@ -36,7 +36,7 @@ pub struct Pool<B: Backend> {
     /// load's first commit.
     stand_ins: Vec<B::Buffer>,
     /// Whether segments commit and release while serving: the backend's
-    /// statement ([`Backend::RESIZES_POOL`]), unless its device lays the
+    /// statement ([`GpuApi::RESIZES_POOL`]), unless its device lays the
     /// pool whole ([`Pool::lay_whole`]).
     resizes: bool,
     chunk_bytes: u64,
@@ -248,7 +248,7 @@ fn segment_words(chunk_bytes: u64, segment_chunks: u32) -> Result<u32> {
     })
 }
 
-impl<B: Backend> Pool<B> {
+impl<B: GpuApi> Pool<B> {
     /// A pool of `total_chunks` chunks of `chunk_bytes`, segments of
     /// `segment_chunks`, the top `span` the activation's; nothing committed.
     pub fn reserve(

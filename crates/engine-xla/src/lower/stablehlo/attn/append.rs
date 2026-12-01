@@ -11,7 +11,9 @@
 //! rows long; the first `total` runs are live.
 
 use crate::lower::stablehlo::hlo::{Built, Elem, Func, Val};
-use crate::lower::stablehlo::mosaic::{Body, Grid, ICmp, Kernel, MTy, Operand, Sem, Space, V, Window};
+use crate::lower::stablehlo::mosaic::{
+    Body, Grid, ICmp, Kernel, MTy, Operand, Sem, Space, V, Window,
+};
 use crate::lower::stablehlo::tensor::PageMap;
 
 /// Where the kernel lands the rows: two planes of their own, or the keys
@@ -417,12 +419,29 @@ mod tests {
     #[test]
     fn the_kernel_writes_both_planes_in_place() {
         let mut f = Func::new("main");
-        let k = f.param(crate::lower::stablehlo::hlo::Ty::new(Elem::Bf16, &[1616, 1024]), None);
-        let v = f.param(crate::lower::stablehlo::hlo::Ty::new(Elem::Bf16, &[1616, 1024]), None);
-        let keys = f.param(crate::lower::stablehlo::hlo::Ty::new(Elem::Bf16, &[4096, 1024]), None);
-        let values = f.param(crate::lower::stablehlo::hlo::Ty::new(Elem::Bf16, &[4096, 1024]), None);
+        let k = f.param(
+            crate::lower::stablehlo::hlo::Ty::new(Elem::Bf16, &[1616, 1024]),
+            None,
+        );
+        let v = f.param(
+            crate::lower::stablehlo::hlo::Ty::new(Elem::Bf16, &[1616, 1024]),
+            None,
+        );
+        let keys = f.param(
+            crate::lower::stablehlo::hlo::Ty::new(Elem::Bf16, &[4096, 1024]),
+            None,
+        );
+        let values = f.param(
+            crate::lower::stablehlo::hlo::Ty::new(Elem::Bf16, &[4096, 1024]),
+            None,
+        );
         let runs: Vec<Val> = (0..4)
-            .map(|_| f.param(crate::lower::stablehlo::hlo::Ty::new(Elem::I32, &[165]), None))
+            .map(|_| {
+                f.param(
+                    crate::lower::stablehlo::hlo::Ty::new(Elem::I32, &[165]),
+                    None,
+                )
+            })
             .collect();
         let total = f.param(crate::lower::stablehlo::hlo::Ty::new(Elem::I32, &[1]), None);
         assert!(fits(1616, 1024, 4096, 16, 165, 110 << 20));

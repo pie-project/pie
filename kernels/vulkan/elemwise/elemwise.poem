@@ -242,7 +242,7 @@ kernel(
 )
 
 def _vk_gate_sigmoid_mul_bf16(call, dev):
-    if call.attr("heads", False):
+    if call.attr("per_head", False):
         return None
     w = call.cols("x")
     rows = call.bucket_rows

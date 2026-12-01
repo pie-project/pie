@@ -17,6 +17,7 @@ use crate::kernels_cerebras::compile::block::head_groups::HeadGroups;
 use crate::kernels_cerebras::compile::block::moe::{MoeCopies, Router};
 use crate::kernels_cerebras::compile::block::ple::Ple;
 use crate::kernels_cerebras::compile::block::row_runs::RunCopies;
+use crate::kernels_cerebras::compile::block::seats::Seats;
 use crate::kernels_cerebras::compile::block::segments::{Onorm, Scores};
 use crate::kernels_cerebras::compile::block::shared_kv::SharedKv;
 use crate::kernels_cerebras::compile::block::token_loop::TokenLoop;
@@ -63,17 +64,10 @@ pub struct Needs {
 /// the q / k / v projections, the output projection, the router; `None`: none the kernels know.
 #[must_use]
 pub fn bias_on(name: &str) -> Option<BiasOn> {
-    let mut parts = name.rsplit('.');
-    let last = parts.next().unwrap_or(name);
-    let owner = if last == "bias" {
-        parts.next()
-    } else {
-        last.strip_suffix("_bias")
-    };
-    match owner? {
-        "q" | "k" | "v" | "qkv" | "q_proj" | "k_proj" | "v_proj" => Some(BiasOn::Qkv),
-        "o" | "o_proj" => Some(BiasOn::O),
-        "router" => Some(BiasOn::Router),
+    match name.rsplit('.').next().unwrap_or(name) {
+        "q_bias" | "k_bias" | "v_bias" | "qkv_bias" => Some(BiasOn::Qkv),
+        "o_bias" => Some(BiasOn::O),
+        "router_bias" => Some(BiasOn::Router),
         _ => None,
     }
 }
@@ -89,9 +83,7 @@ pub enum BiasOn {
 /// Whether the param named `name` is a q / k head norm's weight, by its last name.
 #[must_use]
 pub fn head_norm(name: &str) -> bool {
-    name.rsplit('.')
-        .find(|p| *p != "w" && *p != "weight")
-        .is_some_and(|p| matches!(p, "q_norm" | "k_norm"))
+    matches!(name.rsplit('.').next().unwrap_or(name), "q_norm" | "k_norm")
 }
 
 impl Needs {
@@ -119,15 +111,7 @@ impl Needs {
                     mixer: Mixer::Gdn { .. },
                     ..
                 } => n.gdn = true,
-                Phase::SideIn { ops } => {
-                    for o in ops {
-                        if o.op == "gather.embed" && o.params.iter().any(|p| p.ends_with("bias")) {
-                            n.expert_bias = true;
-                        } else if matches!(o.op, "gather.select" | "gather.embed") {
-                            n.side_in = true;
-                        }
-                    }
-                }
+                Phase::SideIn { .. } => n.side_in = true,
                 Phase::Matvec {
                     experts: Some(_),
                     weights,
@@ -142,7 +126,7 @@ impl Needs {
                 Phase::Root { ops, .. } => {
                     for o in ops {
                         match o.op {
-                            "elemwise.binary" => {
+                            "elemwise.add_bias" => {
                                 for b in o.params.iter().filter_map(|p| bias_on(p)) {
                                     match b {
                                         BiasOn::Qkv => n.attn_bias = true,
@@ -150,35 +134,19 @@ impl Needs {
                                         BiasOn::Router => n.router_bias = true,
                                     }
                                 }
+                            }
+                            "elemwise.rmsnorm" => {
                                 n.qk_norm |= o.params.iter().any(|p| head_norm(p));
                             }
-                            "elemwise.cast" | "elemwise.rmsnorm" => {
-                                n.qk_norm |= o.params.iter().any(|p| head_norm(p));
-                            }
+                            "linear.moe_bias_sum" => n.expert_bias = true,
                             _ => {}
                         }
                     }
                     let at = |op: &str| ops.iter().position(|o| o.op == op);
-                    let add = ops
-                        .iter()
-                        .position(|o| o.op == "elemwise.binary" && o.params.is_empty());
-                    if let (Some(norm), Some(add)) = (at("elemwise.rmsnorm"), add) {
-                        n.deferred_norm |= norm < add;
-                    } else if let Some(red) = at("elemwise.reduce")
-                        && let Some(w_off) = ops[red + 1..].iter().position(|o| {
-                            !o.params.is_empty()
-                                && o.params
-                                    .iter()
-                                    .all(|p| !head_norm(p) && bias_on(p).is_none())
-                        })
-                        && let Some(cast_off) = ops[red + 1 + w_off + 1..]
-                            .iter()
-                            .position(|o| o.op == "elemwise.cast")
+                    if let (Some(norm), Some(add)) =
+                        (at("elemwise.rmsnorm"), at("elemwise.residual_add"))
                     {
-                        let after_norm = red + 1 + w_off + 1 + cast_off + 1;
-                        n.deferred_norm |= ops[after_norm..]
-                            .iter()
-                            .any(|o| o.op == "elemwise.binary" && o.params.is_empty());
+                        n.deferred_norm |= norm < add;
                     }
                 }
                 _ => {}
@@ -318,7 +286,8 @@ fn take<T>(c: Option<T>, what: &str) -> R<T> {
 }
 
 /// The blocks of `plan`'s floorplan, in order: the units, the segments over them, the feature
-/// blocks beside them (side-input storage, shared caches' line), the head, the token loop.
+/// blocks beside them (side-input storage, shared caches' line), the head, the token loop, the
+/// seats.
 pub fn blocks(plan: &Plan, set: KernelSet, fp: &Floorplan) -> R<Vec<Box<dyn Block>>> {
     let copies = copies::of(plan, set)?;
     let shape = &fp.units.shape;
@@ -384,6 +353,8 @@ pub fn blocks(plan: &Plan, set: KernelSet, fp: &Floorplan) -> R<Vec<Box<dyn Bloc
             }
         }
     }
+    let ple = fp.aux.iter().any(|a| matches!(a, Aux::Store(_)));
+    out.push(Box::new(Seats { m: plan.seats, ple }));
     Ok(out)
 }
 
@@ -414,7 +385,9 @@ mod tests {
         let sc = Program::of(p.clone()).unwrap().schedule;
         let fp = Floorplan::of(
             &p,
-            &crate::kernels_cerebras::compile::floorplan::Requests::of(&Needs::of(&program(&trace(name)))),
+            &crate::kernels_cerebras::compile::floorplan::Requests::of(&Needs::of(&program(
+                &trace(name),
+            ))),
         );
         assert_eq!(
             Schedule::of(&program(&trace(name)), &fp.unwrap()),
@@ -463,8 +436,9 @@ mod tests {
         // ... and keeps every class's preferred colour: the colouring changes no shipping palette
         let check = |p: crate::kernels_cerebras::compile::plan::Plan, what: &str| {
             let prog = Program::of(p).unwrap_or_else(|e| panic!("{what}: {e}"));
-            let declared =
-                crate::kernels_cerebras::compile::fabric::Palette::of(prog.blocks.iter().flat_map(|b| b.colours()));
+            let declared = crate::kernels_cerebras::compile::fabric::Palette::of(
+                prog.blocks.iter().flat_map(|b| b.colours()),
+            );
             assert_eq!(prog.palette.map, declared.map, "{what}");
         };
         for name in SHIPPING {

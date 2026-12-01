@@ -54,11 +54,11 @@ impl Target {
             device: context.ordinal() as u64,
             rtc: rtc_version()?,
             #[cfg(feature = "rocm")]
-            arch: crate::kernels_cuda::jit::cache::arch(context.ordinal()).ok_or(Fault::Compile(
-                Failure::Retryable {
+            arch: crate::kernels_cuda::jit::cache::arch(context.ordinal()).ok_or(
+                Fault::Compile(Failure::Retryable {
                     reason: format!("device {} answered no gfx architecture", context.ordinal()),
-                },
-            ))?,
+                }),
+            )?,
         })
     }
 

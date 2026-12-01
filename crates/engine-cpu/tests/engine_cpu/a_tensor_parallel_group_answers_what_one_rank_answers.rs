@@ -216,9 +216,8 @@ fn a_tensor_parallel_group_answers_what_one_rank_answers() {
             "{ranks} ranks: each layer all-reduces q and k's partial sums"
         );
         assert!(
-            (split.params.iter())
-                .any(|p| p.name == "layers.0.attn.q_norm"
-                    && matches!(p.shard, poem_ir::Shard::Cut { .. })),
+            (split.params.iter()).any(|p| p.name == "layers.0.attn.q_norm"
+                && matches!(p.shard, poem_ir::Split::Cut { .. })),
             "{ranks} ranks: q's norm is cut with q's heads"
         );
         let got = group(&split, ranks as usize);

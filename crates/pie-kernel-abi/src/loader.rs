@@ -2,9 +2,9 @@
 //! registry (for `wasm32`, iOS, and single-binary builds).
 
 use std::collections::HashMap;
-use std::ffi::{CStr, c_void};
 #[cfg(unix)]
 use std::ffi::CString;
+use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -32,11 +32,17 @@ pub enum PluginError {
     },
     #[error("plugin `{symbol}` returned a null PieKernelVtable pointer")]
     NullVtable { symbol: String },
-    #[error("PieKernelVtable ABI version mismatch: engine expects {expected}, plugin reports {found}")]
+    #[error(
+        "PieKernelVtable ABI version mismatch: engine expects {expected}, plugin reports {found}"
+    )]
     AbiVersionMismatch { expected: u32, found: u32 },
-    #[error("PieKernelVtable struct_size mismatch: engine expects {expected} B, plugin reports {found} B")]
+    #[error(
+        "PieKernelVtable struct_size mismatch: engine expects {expected} B, plugin reports {found} B"
+    )]
     StructSizeMismatch { expected: u32, found: u32 },
-    #[error("dynamic `.so` plugin loading is unsupported on this target (`wasm32`/non-unix); link statically via rlib")]
+    #[error(
+        "dynamic `.so` plugin loading is unsupported on this target (`wasm32`/non-unix); link statically via rlib"
+    )]
     DynamicLoadingUnsupported,
 }
 
@@ -109,15 +115,16 @@ impl KernelPlugin {
         #[cfg(unix)]
         {
             let path_str = path.to_string_lossy().into_owned();
-            let c_path =
-                CString::new(path_str.as_str()).map_err(|_| PluginError::InvalidPath(path_str.clone()))?;
+            let c_path = CString::new(path_str.as_str())
+                .map_err(|_| PluginError::InvalidPath(path_str.clone()))?;
             let c_sym = CString::new(entry_symbol)
                 .map_err(|_| PluginError::InvalidSymbol(entry_symbol.to_owned()))?;
 
             // SAFETY: `c_path` is a valid NUL-terminated path. `RTLD_NOW | RTLD_LOCAL`
             // resolves all undefined symbols immediately and isolates C++/CUTLASS/Mirage
             // template symbols from the global namespace.
-            let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            let handle =
+                unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
             if handle.is_null() {
                 let detail = last_dlerror();
                 return Err(PluginError::DlopenFailed {
@@ -298,7 +305,9 @@ fn last_dlerror() -> String {
         "unknown dynamic linker error".to_owned()
     } else {
         // SAFETY: `ptr` is non-null and NUL-terminated.
-        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -307,10 +316,7 @@ mod tests {
     use super::*;
     use crate::{PIE_KERNEL_ABI_VERSION, PieBackendHandles, PieTensorView};
 
-    unsafe extern "C" fn add_one_plan(
-        _req: *const PiePlanRequest,
-        out: *mut PiePlanResult,
-    ) -> i32 {
+    unsafe extern "C" fn add_one_plan(_req: *const PiePlanRequest, out: *mut PiePlanResult) -> i32 {
         crate::ffi_guard!({
             // SAFETY: `out` is non-null by contract.
             let res = unsafe { &mut *out };

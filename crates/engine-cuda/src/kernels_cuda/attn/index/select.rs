@@ -132,7 +132,8 @@ fn ranks(ctx: &Ctx, entry: &'static Kernel, rows: u32, stride: u32) -> Option<u3
         .smem_per_block_optin()
         .unwrap_or(227 * 1024)
         .saturating_sub(HEADER);
-    let clusters = crate::kernels_cuda::jit::compute_capability_major().is_some_and(|major| major >= 9);
+    let clusters =
+        crate::kernels_cuda::jit::compute_capability_major().is_some_and(|major| major >= 9);
     let widest = if clusters { MAX_RANKS } else { 1 };
     let mut least = 1;
     while chunk(stride, least) * 4 > room {

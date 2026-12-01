@@ -113,9 +113,7 @@ impl Shell {
                                             {
                                                 let op = format!("{:?}", held.op);
                                                 let head: String = op.chars().take(90).collect();
-                                                eprintln!(
-                                                    "[golden-probe]     node {node}: {head}"
-                                                );
+                                                eprintln!("[golden-probe]     node {node}: {head}");
                                             }
                                         }
                                     }

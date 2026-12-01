@@ -7,7 +7,13 @@ macro_rules! csl {
     ($family:literal, $file:literal) => {
         (
             $file,
-            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../kernels/cerebras/", $family, "/", $file)),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../kernels/cerebras/",
+                $family,
+                "/",
+                $file
+            )),
         )
     };
 }
@@ -44,6 +50,7 @@ pub const OPS: &[(&str, &str)] = &[
     csl!("linear", "mv.csl"),
     csl!("collective", "red.csl"),
     csl!("elemwise", "rope.csl"),
+    csl!("runtime", "seats.csl"),
     csl!("collective", "seg.csl"),
     csl!("attn", "swa.csl"),
     csl!("prim", "wpe.csl"),

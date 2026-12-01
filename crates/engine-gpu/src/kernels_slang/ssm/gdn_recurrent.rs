@@ -4,7 +4,9 @@
 use dtype::Dtype;
 
 use super::{Carry, CarryPlane, Committed, Csr, RowSpan, StatePool, head_width};
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, Tier, dtype_dispatch, every, nonzero, refuse, stated};
+use crate::kernels_slang::encode::{
+    Arg, Ctx, Fire, Grid, Tier, dtype_dispatch, every, nonzero, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
 

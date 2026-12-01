@@ -1,15 +1,26 @@
 # Metal SSM / Gated DeltaNet Manifest (`kernels/metal/ssm/ssm.poem`).
 
+# The rows a call runs over: a routed value (an expert select's k rows a
+# token) holds `fan` rows a token.
+def _rows(call):
+    return call.bucket_rows * call.fan
+
 def _metal_gdn_gates(call, dev):
     total = call.cols("ba")
     if total <= 0 or total % 2 != 0:
         return None
     v_heads = total // 2
+    # One thread per (value head, row), x the head and y the row, with no
+    # bound on the head: the threadgroup divides the heads.
+    tg = 1
+    for t in [256, 128, 64, 32, 16, 8, 4, 2]:
+        if tg == 1 and v_heads % t == 0:
+            tg = t
     return launch(
         source = "gdn_prep.metal",
         entry = "gdn_prep_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [64 if v_heads <= 64 else 128, 1, 1],
+        grid = [v_heads // tg, _rows(call), 1],
+        block = [tg, 1, 1],
         args = [IN("ba"), IN("a_log", offset = False), IN("dt_bias", offset = False), OUT("gates"), v_heads],
     )
 

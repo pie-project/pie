@@ -73,8 +73,8 @@
 //! ([`SubmitBound::ratio_now`]), so a slowing device's next steps are split
 //! before they reach the bound.
 
-use engine::load::{FireEstimate, RungFacts};
 use crate::kernels_slang::Tensor;
+use engine::load::{FireEstimate, RungFacts};
 use poem_ir::Dtype;
 
 use crate::backend::Buffer as _;
@@ -370,7 +370,12 @@ impl<B: Serve> Probe<B> {
         frame: &B::Frame,
         pipelines: &B::Pipelines,
         handles: &Handles<B>,
-        (tactic, act, weight, out): (crate::kernels_slang::linear::gemm::Tactic, Tensor, Tensor, Tensor),
+        (tactic, act, weight, out): (
+            crate::kernels_slang::linear::gemm::Tactic,
+            Tensor,
+            Tensor,
+            Tensor,
+        ),
         times: u32,
     ) -> crate::error::Result<()> {
         let sink = B::sink(device, frame, pipelines, handles);

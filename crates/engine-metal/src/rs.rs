@@ -2,8 +2,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use engine::rs::{LanePlan, Run};
 use crate::kernels_metal::Tensor;
+use engine::rs::{LanePlan, Run};
 use poem_ir::{Def, Dim, Dtype, Gather, Operation, Ssm, Trace, Ty, ValueId};
 
 use crate::device::{Buffer, Handles};
@@ -873,7 +873,8 @@ impl Seat {
             rows_ext,
             pages,
             page_ints,
-            folds: folds.map(|(table, count)| crate::kernels_metal::ssm::GroupFolds { table, count }),
+            folds: folds
+                .map(|(table, count)| crate::kernels_metal::ssm::GroupFolds { table, count }),
             ext: RefCell::new(HashMap::new()),
             prepped: RefCell::new(HashMap::new()),
         })
@@ -881,7 +882,11 @@ impl Seat {
 
     /// The buffer of the plane `value` is read into, as a verify arm reads
     /// it through the page table; `None` without a page table or a plane.
-    pub fn paged(&self, handles: &Handles, value: ValueId) -> Option<crate::kernels_metal::ssm::Paged> {
+    pub fn paged(
+        &self,
+        handles: &Handles,
+        value: ValueId,
+    ) -> Option<crate::kernels_metal::ssm::Paged> {
         let pages = self.pages?;
         let plane = *self.layout.in_of.get(&value.0)?;
         let at = self.plane_at[plane];

@@ -33,11 +33,7 @@ fn quant_str(q: Option<ActQuant>) -> BoundAttr {
     }
 }
 
-fn glu_attrs(
-    act: GluAct,
-    limit: Option<f32>,
-    inter: u32,
-) -> [BoundAttr; 5] {
+fn glu_attrs(act: GluAct, limit: Option<f32>, inter: u32) -> [BoundAttr; 5] {
     let (name, param, up_cap) = match act {
         GluAct::Swiglu => ("swiglu", None, None),
         GluAct::SwigluAlpha { alpha } => ("swiglu_alpha", Some(alpha), None),
@@ -297,7 +293,14 @@ fn rope_last_attrs(op: &Operation) -> Option<(u32, u32, f32, bool, bool, Option<
                     yarn,
                 },
             ..
-        }) => Some((*head_dim, *rotary_dim, *theta, *interleaved, *inverse, *yarn)),
+        }) => Some((
+            *head_dim,
+            *rotary_dim,
+            *theta,
+            *interleaved,
+            *inverse,
+            *yarn,
+        )),
         _ => None,
     }
 }
@@ -333,12 +336,7 @@ pub(super) enum BindOutcome {
 /// symbols, returning [`BindOutcome::Unknown`] for external / drop-in `.star`
 /// symbols and [`BindOutcome::Declined`] if a built-in pattern match fails to
 /// decode cleanly.
-pub(super) fn bind_call_builtin(
-    sym: &str,
-    form: &str,
-    alt: usize,
-    m: &Match,
-) -> BindOutcome {
+pub(super) fn bind_call_builtin(sym: &str, form: &str, alt: usize, m: &Match) -> BindOutcome {
     let mut unknown = false;
     match try_bind_builtin(sym, form, alt, m, &mut unknown) {
         Some(call) => BindOutcome::Bound(call),
@@ -455,7 +453,11 @@ fn try_bind_builtin(
             build(
                 sym,
                 alt,
-                vec![Some(m.value("x")), Some(m.value("y")), Some(m.value("weight"))],
+                vec![
+                    Some(m.value("x")),
+                    Some(m.value("y")),
+                    Some(m.value("weight")),
+                ],
                 vec![Some(m.value("y_out")), Some(m.value("out"))],
                 vec![BoundAttr::Bool(plus_one), BoundAttr::F32(rm.eps)],
             )
@@ -693,11 +695,7 @@ fn try_bind_builtin(
             build(
                 sym,
                 alt,
-                vec![
-                    Some(m.value("x")),
-                    Some(m.value("m")),
-                    m.get("lane_of_row"),
-                ],
+                vec![Some(m.value("x")), Some(m.value("m")), m.get("lane_of_row")],
                 vec![Some(m.value("y"))],
                 vec![BoundAttr::Str(form.into()), BoundAttr::Bool(by_lane)],
             )
@@ -745,7 +743,8 @@ fn try_bind_builtin(
             vec![Some(m.value("streams"))],
             vec![Some(m.value("y"))],
             vec![BoundAttr::F32(
-                m.get_f32("eps").unwrap_or_else(|| find_hc_rmsnorm_eps(&nodes)),
+                m.get_f32("eps")
+                    .unwrap_or_else(|| find_hc_rmsnorm_eps(&nodes)),
             )],
         ),
         "fused.hc_collapse" => {
@@ -895,7 +894,10 @@ fn try_bind_builtin(
                 vec![Some(m.value("streams")), Some(m.value("weight"))],
                 vec![Some(m.value("mixes"))],
                 vec![
-                    BoundAttr::F32(m.get_f32("eps").unwrap_or_else(|| find_hc_rmsnorm_eps(&nodes))),
+                    BoundAttr::F32(
+                        m.get_f32("eps")
+                            .unwrap_or_else(|| find_hc_rmsnorm_eps(&nodes)),
+                    ),
                     BoundAttr::U32(streams),
                 ],
             )
@@ -1051,7 +1053,13 @@ fn try_bind_builtin(
             build(
                 sym,
                 alt,
-                vec![Some(m.value("act")), Some(m.value("w")), *bias, *scale, *hint],
+                vec![
+                    Some(m.value("act")),
+                    Some(m.value("w")),
+                    *bias,
+                    *scale,
+                    *hint,
+                ],
                 vec![Some(m.value("routes")), Some(m.value("weights"))],
                 vec![
                     BoundAttr::U32(*experts),
@@ -1186,9 +1194,9 @@ fn try_bind_builtin(
         "fused.moe_experts" => {
             let (bias, bank_in_s, bank_q, bank_qt) = select_info(m.op("packed"));
             let (down_bias, down_in_s, down_q, down_qt) = select_info(m.op("routed"));
-            let has_relu2 = !nodes.iter().any(|n| {
-                matches!(n.op, Operation::Gather(Gather::SplitRows { .. }))
-            });
+            let has_relu2 = !nodes
+                .iter()
+                .any(|n| matches!(n.op, Operation::Gather(Gather::SplitRows { .. })));
             let (glu_a, weights_first) = if has_relu2 {
                 (
                     [
@@ -1202,7 +1210,10 @@ fn try_bind_builtin(
                 )
             } else {
                 let gm = find_glu(nodes.get(1..)?, values)?;
-                (glu_attrs(gm.act, gm.limit, gm.intermediate), gm.weights.is_some())
+                (
+                    glu_attrs(gm.act, gm.limit, gm.intermediate),
+                    gm.weights.is_some(),
+                )
             };
             let (norm_eps, norm_gate_scale) = if m.get("route_scale").is_some() {
                 let mut found = (Some(1e-5f32), 1.0f32);
@@ -1799,11 +1810,7 @@ fn try_bind_builtin(
                     Some(m.value("a_log")),
                     Some(m.value("state")),
                 ],
-                vec![
-                    Some(m.value("qkv")),
-                    Some(m.value("z")),
-                    Some(m.value("y")),
-                ],
+                vec![Some(m.value("qkv")), Some(m.value("z")), Some(m.value("y"))],
                 vec![
                     BoundAttr::U32(qkv_width),
                     BoundAttr::U32(conv_width),

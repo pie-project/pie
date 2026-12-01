@@ -490,8 +490,9 @@ impl Package {
         crate::star::formats::JOINED_READ.with(|j| j.set(false));
         let probe = self.import_lowered(id, deploy, src, platform, &crate::Lowering::default());
         let read_joins = crate::star::formats::JOINED_READ.with(std::cell::Cell::get);
-        if let Err(err @ (crate::import::Error::Missing(_) | crate::import::Error::Illegible { .. })) =
-            probe
+        if let Err(
+            err @ (crate::import::Error::Missing(_) | crate::import::Error::Illegible { .. }),
+        ) = probe
             && !read_joins
         {
             return Err(err);

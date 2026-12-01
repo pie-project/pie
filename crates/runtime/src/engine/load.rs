@@ -26,28 +26,6 @@ pub fn trace(name: &str, platform: Platform) -> Result<Trace> {
         .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))
 }
 
-/// What the deployment `name` needs of this Mac's GPU to hold one sequence
-/// of `context` tokens, where the operator states no budget: the rule a boot
-/// admits by, run before any weight is read. Beside it, this Mac's physical
-/// memory.
-#[cfg(all(feature = "metal", target_vendor = "apple"))]
-pub fn need(name: &str, context: u32) -> Result<(engine_metal::store::accounting::Need, u64)> {
-    let trace = trace(name, Platform::Metal)?;
-    let device = engine_metal::Context::bind().map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
-    let caches = device
-        .hold_resident(std::iter::empty(), true)
-        .map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
-    let need = engine_metal::store::accounting::Need::of(
-        &trace,
-        context,
-        device.working_set(),
-        device.allocated(),
-        caches,
-    )
-    .map_err(|why| anyhow!("`{name}` at {context} tokens: {why}"))?;
-    Ok((need, engine_metal::Context::physical_memory()))
-}
-
 fn no_such_deployment(name: &str) -> String {
     format!(
         "{name:?} names no deployment of a model this build ships; it lists:\n  {}",
@@ -144,6 +122,36 @@ fn carried_config(artifact: &Path) -> Option<Vec<u8>> {
         .flatten()
 }
 
+/// Expected trunk layer count (`num_hidden_layers` from `config.json` / carried
+/// `.zt` metadata, or `deploy.layers` / `model.layers` from the embedded catalog)
+/// for validating PP block recovery before cutting stages.
+#[must_use]
+pub fn expected_layers(checkpoint: &Path, deployment_name: &str) -> Option<u32> {
+    let config_bytes = if checkpoint.is_dir() {
+        std::fs::read(checkpoint.join("config.json")).ok()
+    } else {
+        carried_config(checkpoint)
+    };
+    if let Some(bytes) = config_bytes
+        && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(n) = doc
+            .get("num_hidden_layers")
+            .or_else(|| {
+                doc.get("text_config")
+                    .and_then(|t| t.get("num_hidden_layers"))
+            })
+            .and_then(serde_json::Value::as_u64)
+        && let Ok(n) = u32::try_from(n)
+        && n > 0
+    {
+        return Some(n);
+    }
+    deployment(deployment_name)
+        .ok()
+        .map(|d| d.deploy.layers.unwrap_or(d.model.layers))
+        .filter(|&n| n > 0)
+}
+
 /// The deployment `base` becomes under `overrides`, checked on `platform`.
 pub fn compose(base: &str, overrides: &Overrides, platform: Platform) -> Result<String> {
     let base = deployment(base)?;
@@ -234,6 +242,15 @@ pub fn packaged(
     overrides: &Overrides,
     platform: Platform,
 ) -> Result<(String, u32, Trace)> {
+    packaged_inner(artifact, overrides, platform, true)
+}
+
+fn packaged_inner(
+    artifact: &Path,
+    overrides: &Overrides,
+    platform: Platform,
+    lower: bool,
+) -> Result<(String, u32, Trace)> {
     let package = carried(artifact)?;
     let stamp =
         stamp_of(artifact)?.ok_or_else(|| anyhow!("{artifact:?} carries no serving stamp"))?;
@@ -258,6 +275,9 @@ pub fn packaged(
     let trace = package
         .trace(&model.id, &deploy, &name, platform)
         .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why:#}"))?;
+    if !lower {
+        return Ok((name, deploy.tp, trace));
+    }
     let replicas = overrides.expert_replicas.unwrap_or(0);
     let trace = poem_compiler::catalog::lowered_with(trace, &deploy, replicas).map_err(|why| {
         anyhow!(
@@ -340,68 +360,12 @@ fn first_fit(
     Err(misses)
 }
 
-#[must_use]
-pub fn this_box() -> Option<Platform> {
-    #[cfg(feature = "engine-cuda")]
-    {
-        return Some(Platform::Cuda);
-    }
-    #[cfg(all(
-        not(feature = "engine-cuda"),
-        feature = "metal",
-        target_vendor = "apple"
-    ))]
-    {
-        return Some(Platform::Metal);
-    }
-    #[cfg(all(
-        not(feature = "engine-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        feature = "vulkan"
-    ))]
-    {
-        return Some(Platform::Vulkan);
-    }
-    #[cfg(all(
-        not(feature = "engine-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        not(feature = "vulkan"),
-        feature = "wgpu"
-    ))]
-    {
-        return Some(Platform::Wgpu);
-    }
-    #[cfg(all(
-        not(feature = "engine-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        not(feature = "vulkan"),
-        not(feature = "wgpu"),
-        feature = "xla"
-    ))]
-    {
-        return Some(Platform::Xla);
-    }
-    #[cfg(all(
-        not(feature = "engine-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        not(feature = "vulkan"),
-        not(feature = "wgpu"),
-        not(feature = "xla"),
-        feature = "cerebras"
-    ))]
-    {
-        return Some(Platform::Cerebras);
-    }
-    #[allow(unreachable_code)]
-    None
-}
-
 pub fn verify_artifact(artifact: &Path, platform: Platform) -> Result<String> {
     let (name, tp, trace) = packaged(artifact, &Overrides::default(), platform)?;
     let source = open_source(artifact)?;
     let metadata = checkpoint_metadata(artifact)?;
-    let contract = poem::import::own_contract(&source, &trace.params, tp, platform).map_err(
-        |why| {
+    let contract =
+        poem::import::own_contract(&source, &trace.params, tp, platform).map_err(|why| {
             if let poem::import::Error::Missing(ref missing) = why {
                 let stale_digest = checkpoint::file::serve::stamp_of(artifact)
                     .ok()
@@ -422,8 +386,7 @@ pub fn verify_artifact(artifact: &Path, platform: Platform) -> Result<String> {
                 }
             }
             anyhow!("{artifact:?} does not hold every plane of `{name}`: {why}")
-        },
-    )?;
+        })?;
     let target = checkpoint::plan::StorageTarget::for_backend(backend_of(platform), 0, 1);
     checkpoint::plan::compile(&metadata, &contract, target)
         .map_err(|why| anyhow!("{artifact:?} does not land as `{name}`: {why}"))?;
@@ -538,8 +501,56 @@ pub fn request(
     ordinal: i32,
     frames_in_flight: u8,
 ) -> Result<LoadRequest> {
+    request_inner(
+        overrides,
+        checkpoint,
+        platform,
+        budgets,
+        residency,
+        ordinal,
+        frames_in_flight,
+        true,
+    )
+}
+
+/// Like [`request`], but returns the canonical pre-TP/pre-tile [`Trace`]
+/// (preserving `Split::Inferred`) for distributed PP / heterogeneous-TP
+/// projection via `poem_compiler::project::project_all_stages`.
+#[allow(clippy::too_many_arguments)]
+pub fn request_unlowered(
+    overrides: &Overrides,
+    checkpoint: &Path,
+    platform: Platform,
+    budgets: Budgets,
+    residency: Residency,
+    ordinal: i32,
+    frames_in_flight: u8,
+) -> Result<LoadRequest> {
+    request_inner(
+        overrides,
+        checkpoint,
+        platform,
+        budgets,
+        residency,
+        ordinal,
+        frames_in_flight,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_inner(
+    overrides: &Overrides,
+    checkpoint: &Path,
+    platform: Platform,
+    budgets: Budgets,
+    residency: Residency,
+    ordinal: i32,
+    frames_in_flight: u8,
+    lower: bool,
+) -> Result<LoadRequest> {
     let trace = if stamp_of(checkpoint)?.is_some() {
-        let (mut name, _, mut trace) = packaged(checkpoint, overrides, platform)?;
+        let (mut name, _, mut trace) = packaged_inner(checkpoint, overrides, platform, lower)?;
         // A YaRN the checkpoint's config.json states and its package does
         // not turn on its own is served as the deployment's stretch, where
         // the package takes one; never twice.
@@ -551,7 +562,7 @@ pub fn request(
                 yarn: Some(factor),
                 ..overrides.clone()
             };
-            match packaged(checkpoint, &stretched, platform) {
+            match packaged_inner(checkpoint, &stretched, platform, lower) {
                 Ok((n, _, t)) => {
                     tracing::info!(
                         deployment = n,
@@ -574,7 +585,14 @@ pub fn request(
         let base = identify(checkpoint, platform)?;
         let name = compose(&base, overrides, platform)?;
         tracing::info!(deployment = name, identified = base, ?checkpoint, "serving");
-        self::trace(&name, platform)?
+        if lower {
+            self::trace(&name, platform)?
+        } else {
+            let dep = deployment(&name)?;
+            dep.package
+                .trace(&dep.model.id, &dep.deploy, &dep.name, platform)
+                .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))?
+        }
     };
     Ok(LoadRequest {
         trace,
@@ -587,44 +605,6 @@ pub fn request(
         // compositions it will be sent from them before its arm walk.
         steps: ::engine::StepRules::runtime(),
     })
-}
-
-#[cfg(feature = "engine-cuda")]
-#[must_use]
-pub fn sequence(trace: &Trace) -> Option<Vec<String>> {
-    let at: std::collections::BTreeMap<&str, usize> = trace
-        .params
-        .iter()
-        .enumerate()
-        .map(|(at, param)| (param.name.as_str(), at))
-        .collect();
-    let mut pairings = engine_cuda::experts::Attachments::new();
-    for (codes, param) in trace.params.iter().enumerate() {
-        let mut companions = Vec::new();
-        if let Some(&scales) = at.get(poem::scales_name(&param.name).as_str()) {
-            companions.push(scales);
-        }
-        if let Some(&biases) = at.get(poem::biases_name(&param.name).as_str()) {
-            companions.push(biases);
-        }
-        if !companions.is_empty() {
-            pairings.insert(codes, companions);
-        }
-    }
-    let order = engine_cuda::experts::serving_order(trace, &pairings).ok()?;
-    Some(
-        order
-            .into_iter()
-            .filter_map(|param| trace.params.get(param))
-            .map(|param| param.name.clone())
-            .collect(),
-    )
-}
-
-#[cfg(not(feature = "engine-cuda"))]
-#[must_use]
-pub fn sequence(_trace: &Trace) -> Option<Vec<String>> {
-    None
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ tempfile = "3"
 toml = "1.1"
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 poem = { package = "pie-poem", path = "../poem" }
+comm = { path = "../comm" }
 engine = { path = "../engine" }
 engine-cpu = { path = "../engine-cpu" }
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }

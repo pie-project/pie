@@ -290,7 +290,13 @@ pub fn all_gather(ctx: &Ctx, x: Tensor, y: &mut Tensor) -> Result<(), Error> {
             }
         };
         answered(OP, "ncclAllGather", code)?;
-        crate::kernels_cuda::gather::gather_width_concat(ctx, stage as usize as u64, y, x.width, world)
+        crate::kernels_cuda::gather::gather_width_concat(
+            ctx,
+            stage as usize as u64,
+            y,
+            x.width,
+            world,
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {

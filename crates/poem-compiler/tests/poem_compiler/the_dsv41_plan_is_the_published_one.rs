@@ -120,11 +120,7 @@ fn the_dsv41_plan_is_the_published_one() {
                 layer20_sources += 1;
             }
             Operation::Attn(Attn::PoolBoundary { .. }) => {
-                assert!(
-                    runs_skipped,
-                    "`{}` skips encoder-only rows",
-                    node.op.name()
-                );
+                assert!(runs_skipped, "`{}` skips encoder-only rows", node.op.name());
             }
             Operation::Attn(Attn::Paged {
                 floor,
@@ -139,7 +135,10 @@ fn the_dsv41_plan_is_the_published_one() {
             _ => {}
         }
     }
-    assert!(layer20_sources > 0, "layer 20 writes its pool/index sources");
+    assert!(
+        layer20_sources > 0,
+        "layer 20 writes its pool/index sources"
+    );
     assert_eq!(windows.len(), 40, "20 encoder + 20 decoder windowed layers");
     let mut floored = 0;
     for (i, &(_, has_floor, runs_skipped)) in windows.iter().enumerate() {

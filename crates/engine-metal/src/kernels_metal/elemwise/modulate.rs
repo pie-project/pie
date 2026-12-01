@@ -1,6 +1,8 @@
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, ArgValue, Ctx, Fire, Grid, elementwise_rows, nonzero, refuse};
+use crate::kernels_metal::encode::{
+    Arg, ArgValue, Ctx, Fire, Grid, elementwise_rows, nonzero, refuse,
+};
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::Tensor;
 

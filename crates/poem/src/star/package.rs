@@ -200,7 +200,8 @@ fn freeze(
     let globals = globals();
     let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
         {
-            let _stage = crate::star::module::StageGuard::enter(crate::star::module::Stage::TopLevel);
+            let _stage =
+                crate::star::module::StageGuard::enter(crate::star::module::Stage::TopLevel);
             let mut eval = Evaluator::new(&module);
             eval.set_loader(&loader);
             eval.eval_module(ast, globals)

@@ -399,7 +399,10 @@ mod tests {
         want.moe_gmm_glu = true;
         want.moe_gmm_fuse_from = 1024;
         assert_eq!(
-            crate::lower::stablehlo::tuning::Tuning::on(&profile, Tpu::of("TPU v6 lite").vmem_bytes()),
+            crate::lower::stablehlo::tuning::Tuning::on(
+                &profile,
+                Tpu::of("TPU v6 lite").vmem_bytes()
+            ),
             want
         );
         assert_eq!(

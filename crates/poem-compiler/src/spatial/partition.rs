@@ -264,7 +264,10 @@ fn mixer_skip_adds(
         }
         ins.clear();
         node.op.inputs(&mut ins);
-        if ins.iter().any(|&v| value_in_set(trace, running, v, &after_m)) {
+        if ins
+            .iter()
+            .any(|&v| value_in_set(trace, running, v, &after_m))
+        {
             outs.clear();
             node.op.outputs(&mut outs);
             for v in outs.drain(..) {
@@ -589,9 +592,7 @@ pub fn partition(trace: &Trace, running: &[bool]) -> Vec<Option<BlockId>> {
             let prev = &blocks[k - 1];
             let has_between_row_op = ((prev.end + 1)..blk.start).any(|at| {
                 running[at]
-                    && !(at >= floor
-                        && at < blk.first_mixer
-                        && shared_before[k][at - floor])
+                    && !(at >= floor && at < blk.first_mixer && shared_before[k][at - floor])
                     && !matches!(
                         trace.nodes[at].op,
                         Operation::Attn(Attn::Plan { .. } | Attn::MlaPlan { .. })
@@ -697,8 +698,18 @@ mod tests {
             } else {
                 partition_trunk(&t, &running).1
             };
-            let blocks = p.iter().flatten().map(|b| b.ordinal).max().map_or(0, |m| m + 1);
-            let stacks = p.iter().flatten().map(|b| b.stack).max().map_or(0, |m| m + 1);
+            let blocks = p
+                .iter()
+                .flatten()
+                .map(|b| b.ordinal)
+                .max()
+                .map_or(0, |m| m + 1);
+            let stacks = p
+                .iter()
+                .flatten()
+                .map(|b| b.stack)
+                .max()
+                .map_or(0, |m| m + 1);
             assert_eq!(blocks, expected_blocks, "{name} block count");
             assert_eq!(stacks, expected_stacks, "{name} stack count");
         }

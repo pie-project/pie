@@ -935,7 +935,12 @@ fn stage_pages(
     // The fire's lanes' fault words, zero before its kernels write them.
     crate::device::zero_span_on(stream, base + faults, work.faults.len() * 4)?;
     let width = groups.iter().map(|group| group.lanes).max().unwrap_or(1);
-    crate::kernels_cuda::runtime::channel::beam_step(device.ctx(), groups_at, groups.len() as u32, width)?;
+    crate::kernels_cuda::runtime::channel::beam_step(
+        device.ctx(),
+        groups_at,
+        groups.len() as u32,
+        width,
+    )?;
     crate::kernels_cuda::runtime::channel::copy_pages(
         device.ctx(),
         copies_at,
@@ -1138,8 +1143,10 @@ impl Inputs {
         };
         let mask_bits = take(mask_bytes);
         // A lane feeds its tokens, and its mask, from the device in one run.
-        let inject_runs = take(lanes * size_of::<crate::kernels_cuda::runtime::channel::WordRun>() as u64);
-        let mask_runs = take(lanes * size_of::<crate::kernels_cuda::runtime::channel::BitRun>() as u64);
+        let inject_runs =
+            take(lanes * size_of::<crate::kernels_cuda::runtime::channel::WordRun>() as u64);
+        let mask_runs =
+            take(lanes * size_of::<crate::kernels_cuda::runtime::channel::BitRun>() as u64);
         let pages_at = {
             use crate::kernels_cuda::runtime::channel::{
                 BeamListRun, BeamStepRun, PageCopyRun, PagePlane, RsCopyRun, RsRows,

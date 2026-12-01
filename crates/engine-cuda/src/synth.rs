@@ -15,9 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use poem_loop::{Anchored, Region};
 use poem_ir::{Def, Dtype, Ty, ValueDecl};
 use poem_ir::{RegionRead, Trace, ValueId};
+use poem_loop::{Anchored, Region};
 
 use crate::error::{Fault, Result};
 

@@ -882,7 +882,9 @@ fn batched_point(
             entry: crate::kernels_metal::linear::qmm::tiled::routed_fp16_point(op, bm, bn)?,
             stamp: "",
         })),
-        (true, group, bits, false) if crate::kernels_metal::linear::qmm::tiled::qmm_stamps_width(bits) => {
+        (true, group, bits, false)
+            if crate::kernels_metal::linear::qmm::tiled::qmm_stamps_width(bits) =>
+        {
             Ok(Some(crate::kernels_metal::linear::qmm::tiled::qmm_point(
                 op,
                 "_routed",
@@ -971,7 +973,13 @@ pub fn sorted_stack(
 
 /// A 64-row tile only where the MXFP4 MPP kernel multiplies it whole; any other kernel
 /// multiplies at most 32 rows at a time, and the wider tile would only pad more.
-fn bank_tile(x: Tensor, bank: Bank, y: Tensor, tile: u32, tuning: &crate::kernels_metal::Tuning) -> u32 {
+fn bank_tile(
+    x: Tensor,
+    bank: Bank,
+    y: Tensor,
+    tile: u32,
+    tuning: &crate::kernels_metal::Tuning,
+) -> u32 {
     if tile == MOE_TILE_ROWS[3] && mxfp4_mpp_point(x, bank, y, tile, tuning).is_none() {
         MOE_TILE_ROWS[2]
     } else {

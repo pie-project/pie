@@ -204,7 +204,7 @@ fn lower_ep_before_shard_tp_propagates_ep_collectives_cleanly() {
         .trace(Platform::Cuda);
     let ep_trace = poem_compiler::expert::lower(whole, 2, 0).expect("lower_ep(2) succeeds");
     let ep_tp_trace = poem_compiler::shard::shard(ep_trace, 2)
-        .expect("shard_tp(2) propagates pre-existing CommId::Ep collectives");
+        .expect("shard_tp(2) propagates pre-existing expert-exchange collectives");
     poem_ir::check::check(&ep_tp_trace)
         .unwrap_or_else(|faults| panic!("ep->tp trace checks: {faults:?}"));
 
@@ -222,5 +222,8 @@ fn lower_ep_before_shard_tp_propagates_ep_collectives_cleanly() {
         .any(|n| matches!(n.op, Operation::Collective(Collective::AllReduce { .. })));
     assert!(has_ep_dispatch, "EP dispatch preserved after TP sharding");
     assert!(has_ep_combine, "EP combine preserved after TP sharding");
-    assert!(has_tp_allreduce, "TP all-reduce emitted alongside EP collectives");
+    assert!(
+        has_tp_allreduce,
+        "TP all-reduce emitted alongside EP collectives"
+    );
 }

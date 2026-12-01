@@ -146,8 +146,10 @@ impl Plan {
         in_: ArgValue,
         out: ArgValue,
     ) -> Result<(), Error> {
-        let entry =
-            crate::kernels_slang::encode::instantiated(self.op, format!("collective_band_{arm}_{}", self.suffix))?;
+        let entry = crate::kernels_slang::encode::instantiated(
+            self.op,
+            format!("collective_band_{arm}_{}", self.suffix),
+        )?;
         ctx.fire(
             Fire::at(BAND, entry).threads([n.div_ceil(2), 1, 1], [GROUP, 1, 1]),
             &[

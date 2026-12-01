@@ -12,7 +12,7 @@
 //! it after. Each arrival's host sequence
 //! number is kept beside the gateway's own, and a gateway's `heard` is its
 //! highest arrival whose host number the host has heard
-//! ([`plex_host::host::Host::heard`]).
+//! ([`::policy::host::Host::heard`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,15 +20,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use client_api::props::{PROMPT_BLOCK_BYTES, TOKENS_PER_BYTE};
-use controller_api::{
-    DirectoryView, GatewayDecisions, Health, PlacementView, ProcessEvent, ReplicateOrder, Role,
-    RoutingTable, ShareGrants,
+use ::policy::host::{Config, Delta, Host as PlexHost};
+use ::policy::runtime::wit::Tier;
+use ::policy::tables::{self, Refusal, Subject, Value};
+use client::props::{PROMPT_BLOCK_BYTES, TOKENS_PER_BYTE};
+use fabric::control::{
+    BudgetDirective, BudgetDirectives, BudgetScope, BudgetTarget, DirectoryView, GatewayDecisions,
+    Health, PlacementView, ProcessEvent, ReplicateOrder, Role, RoutingTable, ShareGrants,
 };
 use ids::{GatewayId, WorkerId};
-use plex_host::host::{Config, Delta, Host as PlexHost};
-use plex_host::runtime::wit::Tier;
-use plex_host::tables::{self, Refusal, Subject, Value};
 use tokio::sync::watch;
 
 /// The columns a cluster of pie gateways enacts. Every worker that links to
@@ -38,6 +38,7 @@ const SUPPORTED: &[&str] = &[
     tables::PLACEMENT_HELPERS,
     tables::REPLICATION_WORKERS,
     tables::SHARE_GROUPS,
+    tables::MEMORY_BUDGETS,
 ];
 
 /// The time one call of a policy may take, and so what one that decides
@@ -122,13 +123,17 @@ struct Tables {
     /// Notes on a process, passed on with it: the worker plane reads them
     /// as `cluster/note/<writer>/<name>`.
     notes: HashMap<String, BTreeMap<String, String>>,
-    /// `pie:plex-ext/share-groups` rows: a group's tenants and its grant's
+    /// `pie:policy/share-groups` rows: a group's tenants and its grant's
     /// id, and the default's.
     share: BTreeMap<String, (Vec<String>, u64)>,
     share_default: Option<(Vec<String>, u64)>,
     /// Bumped by every change to the grants. A grant's id is the version
     /// it was made at, so a revoke or a re-grant is a new id everywhere.
     share_version: u64,
+    /// `pie:policy/memory-budgets` rows and default, versioned.
+    budgets: BTreeMap<BudgetTarget, BudgetDirective>,
+    budgets_default: Option<BudgetDirective>,
+    budgets_version: u64,
 }
 
 struct Shared {
@@ -375,6 +380,15 @@ fn decisions_of(shared: &Shared, gateway: GatewayId, courier: bool) -> GatewayDe
             .collect(),
         default: tables.share_default.clone(),
     };
+    let budgets = BudgetDirectives {
+        version: tables.budgets_version,
+        rows: tables
+            .budgets
+            .iter()
+            .map(|(target, directive)| (target.clone(), *directive))
+            .collect(),
+        default: tables.budgets_default,
+    };
     drop(tables);
     let terminated = shared
         .terminated
@@ -403,6 +417,7 @@ fn decisions_of(shared: &Shared, gateway: GatewayId, courier: bool) -> GatewayDe
         terminated,
         replicate: if courier { orders(shared) } else { Vec::new() },
         share,
+        budgets,
     }
 }
 
@@ -424,7 +439,7 @@ fn orders(shared: &Shared) -> Vec<ReplicateOrder> {
             .find(|(w, _)| *w == worker)
             .map(|(_, peer)| peer.clone())
     };
-    let page = |group: &controller_api::GroupView| {
+    let page = |group: &fabric::control::GroupView| {
         group
             .sites
             .iter()
@@ -466,7 +481,7 @@ fn orders(shared: &Shared) -> Vec<ReplicateOrder> {
             }
         }
     }
-    let groups: HashMap<String, &controller_api::GroupView> = directory
+    let groups: HashMap<String, &fabric::control::GroupView> = directory
         .groups
         .iter()
         .map(|(key, group)| (hex(key), group))
@@ -661,7 +676,7 @@ impl Port {
                 let prompt_tokens = prompt.map(|blocks| (blocks.len() as f64 * per_block) as u32);
                 let max_tokens = props
                     .iter()
-                    .find(|(name, _)| name == client_api::props::MAX_TOKENS)
+                    .find(|(name, _)| name == client::props::MAX_TOKENS)
                     .and_then(|(_, json)| json.parse::<u32>().ok());
                 let hints = props
                     .iter()
@@ -715,9 +730,9 @@ impl Port {
             ProcessEvent::Exited { req, outcome } => {
                 let id = pid(gateway, req);
                 let outcome = match outcome {
-                    controller_api::Outcome::Completed => "completed",
-                    controller_api::Outcome::Failed => "failed",
-                    controller_api::Outcome::Cancelled => "cancelled",
+                    fabric::control::Outcome::Completed => "completed",
+                    fabric::control::Outcome::Failed => "failed",
+                    fabric::control::Outcome::Cancelled => "cancelled",
                 };
                 host.exited(&id, outcome, None, None, 0);
                 if let Some(live) = self.shared.live.lock().unwrap().get_mut(&gateway) {
@@ -848,8 +863,8 @@ impl Port {
                         .map(|(_, tier)| *tier);
                     // A pool keeps what it holds in host memory.
                     let tier = match off {
-                        Some(controller_api::OffDevice::Disk) => Tier::Disk,
-                        Some(controller_api::OffDevice::Host) => Tier::Host,
+                        Some(fabric::control::OffDevice::Disk) => Tier::Disk,
+                        Some(fabric::control::OffDevice::Host) => Tier::Host,
                         None if pools.contains(w) => Tier::Host,
                         None => Tier::Device,
                     };
@@ -944,12 +959,41 @@ impl Port {
             let id = tables.share_version;
             tables.share_default = default.map(|tenants| (tenants, id));
         }
+        let to_wire_target = |t: tables::BudgetTarget| BudgetTarget {
+            worker: t.worker,
+            scope: match t.scope {
+                tables::BudgetScope::All => BudgetScope::All,
+                tables::BudgetScope::Shard(s) => BudgetScope::Shard(s),
+                tables::BudgetScope::Node(n) => BudgetScope::Node(n),
+            },
+        };
+        let to_wire_directive = |d: tables::BudgetDirective| BudgetDirective {
+            device_bytes: d.device_bytes,
+            yield_ratio: d.yield_ratio,
+            lease_ms: d.lease_ms,
+        };
+        for (target, row) in delta.memory_budgets.rows {
+            tables.budgets_version += 1;
+            let target = to_wire_target(target);
+            match row {
+                Some(directive) => {
+                    tables.budgets.insert(target, to_wire_directive(directive));
+                }
+                None => {
+                    tables.budgets.remove(&target);
+                }
+            }
+        }
+        if let Some(default) = delta.memory_budgets.default {
+            tables.budgets_version += 1;
+            tables.budgets_default = default.map(to_wire_directive);
+        }
         for (writer, subject, name, value) in delta.notes {
             tracing::debug!(%writer, subject = %format!("{}/{}", subject.kind(), subject.id()), %name, ?value, "cluster policy note");
             let Subject::Process(id) = subject else {
                 continue;
             };
-            let name = format!("{}note/{writer}/{name}", client_api::props::CLUSTER_PREFIX);
+            let name = format!("{}note/{writer}/{name}", client::props::CLUSTER_PREFIX);
             let notes = tables.notes.entry(id).or_default();
             match value {
                 Some(value) => {
@@ -993,7 +1037,7 @@ impl Port {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use controller_api::GroupView;
+    use fabric::control::GroupView;
 
     fn shared(tables: Tables, directory: DirectoryView) -> Shared {
         Shared {
@@ -1047,7 +1091,7 @@ mod tests {
                 .iter()
                 .map(|(name, json)| (name.to_string(), json.to_string()))
                 .collect(),
-            prompt: prompt.map(client_api::props::prompt_blocks),
+            prompt: prompt.map(client::props::prompt_blocks),
             connection: None,
             tied: None,
         }
@@ -1090,7 +1134,7 @@ mod tests {
 
         let exited = ProcessEvent::Exited {
             req: 7,
-            outcome: controller_api::Outcome::Cancelled,
+            outcome: fabric::control::Outcome::Cancelled,
         };
         port.apply(one, exited.clone());
         assert_eq!(decisions_of(&port.shared, two, false).terminated.len(), 1);
@@ -1123,7 +1167,7 @@ mod tests {
         let table = RoutingTable {
             epoch: 1,
             author: None,
-            workers: vec![controller_api::RoutableWorker {
+            workers: vec![fabric::control::RoutableWorker {
                 id: WorkerId(1),
                 addr: String::new(),
                 role: Role::Decode,
@@ -1131,6 +1175,7 @@ mod tests {
                 engine: String::new(),
                 health: Health::Healthy,
                 coarse_load: Default::default(),
+                ep_group: None,
             }],
         };
         let host = Host::start(
@@ -1157,7 +1202,7 @@ mod tests {
         let table = RoutingTable {
             epoch: 1,
             author: None,
-            workers: vec![controller_api::RoutableWorker {
+            workers: vec![fabric::control::RoutableWorker {
                 id: WorkerId(1),
                 addr: String::new(),
                 role: Role::Decode,
@@ -1165,6 +1210,7 @@ mod tests {
                 engine: String::new(),
                 health: Health::Healthy,
                 coarse_load: Default::default(),
+                ep_group: None,
             }],
         };
         let host = Host::start(

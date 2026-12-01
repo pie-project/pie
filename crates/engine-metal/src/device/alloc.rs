@@ -470,6 +470,50 @@ impl Buffer {
         }
     }
 
+    /// Zero-copy read-only borrow of unified-memory (`StorageModeShared`) bytes.
+    pub fn as_slice(&self, offset: u64, len: usize) -> Result<&[u8]> {
+        self.hosted("as_slice")?;
+        self.span(offset, len as u64)?;
+        #[cfg(target_vendor = "apple")]
+        {
+            if len == 0 {
+                return Ok(&[]);
+            }
+            let ptr = self.host_span(offset, len as u64)?;
+            // SAFETY: `host_span` validated `[offset, offset + len)` lies within
+            // the live `StorageModeShared` buffer, and `&self` prevents aliasing
+            // mutable host access.
+            Ok(unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) })
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (offset, len);
+            Err(Fault::Deviceless)
+        }
+    }
+
+    /// Zero-copy mutable borrow of unified-memory (`StorageModeShared`) bytes.
+    pub fn as_mut_slice(&mut self, offset: u64, len: usize) -> Result<&mut [u8]> {
+        self.writable("as_mut_slice")?;
+        self.span(offset, len as u64)?;
+        #[cfg(target_vendor = "apple")]
+        {
+            if len == 0 {
+                return Ok(&mut []);
+            }
+            let ptr = self.host_span(offset, len as u64)?;
+            // SAFETY: `host_span` validated `[offset, offset + len)` lies within
+            // the live writable `StorageModeShared` buffer, and `&mut self`
+            // guarantees exclusive host access.
+            Ok(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) })
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (offset, len);
+            Err(Fault::Deviceless)
+        }
+    }
+
     pub fn span(&self, offset: u64, len: u64) -> Result<()> {
         let end = offset.checked_add(len).ok_or(Fault::Ceiling {
             what: "bytes of a device reservation",

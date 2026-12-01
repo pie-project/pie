@@ -474,7 +474,8 @@ pub fn plan_shape(shape: Shape, ask: &Ask) -> R<Planned> {
         positions: ask.positions,
         set: ask.set.clone(),
     };
-    crate::kernels_cerebras::compile::search::search(&shape, &asked, 1).map(|mut f| f.remove(0).planned)
+    crate::kernels_cerebras::compile::search::search(&shape, &asked, 1)
+        .map(|mut f| f.remove(0).planned)
 }
 
 /// What a plan is asked for beyond the model: overrides of its keys (`K=V,...`) and the positions

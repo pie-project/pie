@@ -38,12 +38,12 @@
 
 use std::collections::BTreeMap;
 
-use poem_loop::build::{self, Ops};
-use poem_loop::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
     ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, Operands, Operation, ReduceAxis, ReduceOp,
     RopeForm, Trace, Turn, Ty, UnaryOp, ValueId,
 };
+use poem_loop::build::{self, Ops};
+use poem_loop::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 
 /// The most ops one chain holds.
 pub const MAX_CHAIN: usize = 128;
@@ -627,8 +627,7 @@ fn joins(trace: &Trace, run: &[u32], node: u32, row: Rows) -> bool {
     }
     let first = &trace.nodes[run[0] as usize];
     let next = &trace.nodes[node as usize];
-    next.guard == first.guard
-        && (reads_from(trace, run, node) || joins_generator(trace, run, node))
+    next.guard == first.guard && (reads_from(trace, run, node) || joins_generator(trace, run, node))
 }
 
 /// How a value a chain touches is laid out.
@@ -652,7 +651,8 @@ pub(super) fn axes_of(trace: &Trace, v: ValueId) -> Option<u32> {
     let Ty::Tensor { shape, dtype } = &decl.ty else {
         return None;
     };
-    if matches!(decl.def, Def::Weight(_)) || !matches!(dtype, Dtype::I32 | Dtype::Bf16 | Dtype::F32) {
+    if matches!(decl.def, Def::Weight(_)) || !matches!(dtype, Dtype::I32 | Dtype::Bf16 | Dtype::F32)
+    {
         return None;
     }
     match shape.as_slice() {

@@ -276,7 +276,10 @@ fn wire_peers(ordinals: &[i32]) -> Result<Option<Vec<crate::kernels_cuda::collec
 /// other's, once each pair of devices reaches the other and a handshake
 /// through the mapping finds what was posted.
 #[cfg(feature = "cuda")]
-fn mapped(ordinals: &[i32], stage_bytes: u64) -> Result<Vec<crate::kernels_cuda::collective::Peers>> {
+fn mapped(
+    ordinals: &[i32],
+    stage_bytes: u64,
+) -> Result<Vec<crate::kernels_cuda::collective::Peers>> {
     use crate::device::rt;
 
     use crate::device::ctx::check;

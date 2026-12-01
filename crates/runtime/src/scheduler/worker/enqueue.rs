@@ -13,7 +13,7 @@ impl BatchScheduler {
         limits: SchedulerLimits,
         page_size: u32,
         stopping: &mut bool,
-        frame_policy: &mut FramePolicy,
+        frame_policy: &mut CohortScheduler,
         item: SchedulerItem,
     ) {
         match item {

@@ -10,7 +10,7 @@ impl BatchScheduler {
         in_flight_launches: &VecDeque<PendingLaunchBatch>,
         in_flight_control: &InFlightControls,
         instances: &HashMap<::engine::InstanceId, TrackedInstance>,
-        frame_policy: &FramePolicy,
+        frame_policy: &CohortScheduler,
     ) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();

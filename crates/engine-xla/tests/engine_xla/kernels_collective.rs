@@ -25,25 +25,29 @@ fn one_replica_reduces_to_itself_and_copies_its_band() {
     let two = b.zeros(Dtype::Bf16, 3, 20);
     if !b
         .run(|ctx| {
-            collective::all_reduce(buf)?;
+            engine_xla::lower::lower(ctx, |l| {
+                let x_v = l.read(buf)?;
+                let v = collective::all_reduce(l.f(), x_v, 1, None)?;
+                l.land(buf, v)
+            })?;
             engine_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(buf)?;
                 let o_y = y;
-                let v = collective::all_gather(l.f(), x_v, o_y.landing())?;
+                let v = collective::all_gather(l.f(), x_v, o_y.landing(), 1, None)?;
                 l.land(o_y, v)
             })?;
             engine_xla::lower::lower(ctx, |l| {
                 let x_v = l.read(buf)?;
                 let o_y = z;
-                let v = collective::reduce_scatter(l.f(), x_v, o_y.landing())?;
+                let v = collective::reduce_scatter(l.f(), x_v, o_y.landing(), 1, None)?;
                 l.land(o_y, v)
             })?;
-            // A two-rank gather is refused, not approximated.
+            // A two-rank gather is refused on a single-replica compile, not approximated.
             assert!(
                 engine_xla::lower::lower(ctx, |l| {
                     let x_v = l.read(buf)?;
                     let o_y = two;
-                    let v = collective::all_gather(l.f(), x_v, o_y.landing())?;
+                    let v = collective::all_gather(l.f(), x_v, o_y.landing(), 1, None)?;
                     l.land(o_y, v)
                 })
                 .is_err()

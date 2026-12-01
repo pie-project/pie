@@ -273,7 +273,9 @@ pub fn combine(root: &Path, names: &[String]) -> R<Vec<Placed>> {
 
 /// Whether readings of these sizes (w, h) are placed together on a system's fabric as
 /// [`combine`] places them ([`crate::kernels_cerebras::compile::place::pack_within`]); where not, by how much they miss.
-pub fn fits(sizes: &[(u32, u32)]) -> Result<(), crate::kernels_cerebras::compile::place::pack::Miss> {
+pub fn fits(
+    sizes: &[(u32, u32)],
+) -> Result<(), crate::kernels_cerebras::compile::place::pack::Miss> {
     use crate::kernels_cerebras::compile::place::{BlockKind, NetKind, Problem, pack};
     let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
     let mut x = 0;
@@ -396,7 +398,8 @@ mod tests {
             anneal: Default::default(),
         };
         let (w0, _) =
-            crate::kernels_cerebras::compile::stream::compile_reading(&mini, &o, &dir.join("text")).unwrap();
+            crate::kernels_cerebras::compile::stream::compile_reading(&mini, &o, &dir.join("text"))
+                .unwrap();
         let q = poem_compiler::catalog::repository()
             .parse("qwen3-0.6b-bf16-kv-bf16-l1")
             .expect("qwen3 parses")

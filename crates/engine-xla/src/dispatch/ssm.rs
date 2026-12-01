@@ -1,9 +1,9 @@
 use crate::handle::Committed;
 use crate::handle::{RecurrentPool, Tensor};
-use crate::lower::{Lower, lower};
-use crate::run::Run;
 use crate::lower::stablehlo::ssm;
 use crate::lower::stablehlo::tensor::Operand;
+use crate::lower::{Lower, lower};
+use crate::run::Run;
 use poem_exec::{DispatchSsm, KernelError};
 use poem_ir::{Operands, Ssm};
 

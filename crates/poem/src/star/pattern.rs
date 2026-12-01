@@ -22,7 +22,9 @@ use poem_ir::{
     RowSource, ScratchSpec, StepPrepareSpec, StructKind, TensorReq, WhenValue,
 };
 use starlark::any::ProvidesStaticType;
-use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, Methods, MethodsBuilder, Module};
+use starlark::environment::{
+    FrozenModule, Globals, GlobalsBuilder, Methods, MethodsBuilder, Module,
+};
 use starlark::eval::{Evaluator, ReturnFileLoader};
 use starlark::starlark_simple_value;
 use starlark::syntax::{AstModule, Dialect};
@@ -481,7 +483,11 @@ pub struct DevInfoValue(#[allocative(skip)] pub DevSnapshot);
 starlark_simple_value!(DevInfoValue);
 impl fmt::Display for DevInfoValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "dev({}, sm={}{})", self.0.target, self.0.sm_major, self.0.sm_minor)
+        write!(
+            f,
+            "dev({}, sm={}{})",
+            self.0.target, self.0.sm_major, self.0.sm_minor
+        )
     }
 }
 #[starlark_value(type = "dev_info")]
@@ -601,7 +607,10 @@ fn unpack_u32<'v>(v: Star<'v>) -> anyhow::Result<u32> {
     if let Some(n) = v.unpack_i32() {
         return u32::try_from(n).map_err(|_| anyhow::anyhow!("dim must be >= 0, got {n}"));
     }
-    anyhow::bail!("expected concrete int for grid/block dim, got {}", v.get_type())
+    anyhow::bail!(
+        "expected concrete int for grid/block dim, got {}",
+        v.get_type()
+    )
 }
 
 fn unpack_dim3<'v>(v: Star<'v>) -> anyhow::Result<[u32; 3]> {
@@ -610,7 +619,11 @@ fn unpack_dim3<'v>(v: Star<'v>) -> anyhow::Result<[u32; 3]> {
         return match items.len() {
             1 => Ok([unpack_u32(items[0])?, 1, 1]),
             2 => Ok([unpack_u32(items[0])?, unpack_u32(items[1])?, 1]),
-            3 => Ok([unpack_u32(items[0])?, unpack_u32(items[1])?, unpack_u32(items[2])?]),
+            3 => Ok([
+                unpack_u32(items[0])?,
+                unpack_u32(items[1])?,
+                unpack_u32(items[2])?,
+            ]),
             n => anyhow::bail!("grid/block tuple must have 1..=3 dims, got {n}"),
         };
     }
@@ -619,7 +632,11 @@ fn unpack_dim3<'v>(v: Star<'v>) -> anyhow::Result<[u32; 3]> {
         return match items.len() {
             1 => Ok([unpack_u32(items[0])?, 1, 1]),
             2 => Ok([unpack_u32(items[0])?, unpack_u32(items[1])?, 1]),
-            3 => Ok([unpack_u32(items[0])?, unpack_u32(items[1])?, unpack_u32(items[2])?]),
+            3 => Ok([
+                unpack_u32(items[0])?,
+                unpack_u32(items[1])?,
+                unpack_u32(items[2])?,
+            ]),
             n => anyhow::bail!("grid/block list must have 1..=3 dims, got {n}"),
         };
     }
@@ -679,7 +696,8 @@ fn unpack_constants<'v>(
     };
     let mut out = Vec::with_capacity(dict.entries.len());
     for (idx, val) in dict.entries {
-        let idx = u32::try_from(idx).map_err(|_| anyhow::anyhow!("negative constant index {idx}"))?;
+        let idx =
+            u32::try_from(idx).map_err(|_| anyhow::anyhow!("negative constant index {idx}"))?;
         let cv = if let Some(b) = val.unpack_bool() {
             ConstantValue::Bool(b)
         } else if let Some(n) = val.unpack_i32() {
@@ -759,7 +777,9 @@ fn unpack_scratch<'v>(v: NoneOr<Star<'v>>) -> anyhow::Result<ScratchSpec> {
         NoneOr::Other(s) => s
             .downcast_ref::<ScratchSpecValue>()
             .map(|x| x.0.clone())
-            .ok_or_else(|| anyhow::anyhow!("`scratch` must be `scratch(...)`, got {}", s.get_type())),
+            .ok_or_else(|| {
+                anyhow::anyhow!("`scratch` must be `scratch(...)`, got {}", s.get_type())
+            }),
     }
 }
 
@@ -900,7 +920,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] shared_plan_key: NoneOr<String>,
     ) -> anyhow::Result<ScratchSpecValue> {
         Ok(ScratchSpecValue(ScratchSpec {
-            ephemeral_bytes: u64::try_from(ephemeral).map_err(|_| anyhow::anyhow!("negative scratch"))?,
+            ephemeral_bytes: u64::try_from(ephemeral)
+                .map_err(|_| anyhow::anyhow!("negative scratch"))?,
             ephemeral_per_row_bytes: u64::try_from(ephemeral_per_row)
                 .map_err(|_| anyhow::anyhow!("negative ephemeral_per_row"))?,
             zeroed_bytes: u64::try_from(zeroed).map_err(|_| anyhow::anyhow!("negative zeroed"))?,
@@ -1167,9 +1188,9 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         let step_prepare = match step_prepare {
             NoneOr::None => None,
             NoneOr::Other(v) => {
-                let lp = v
-                    .downcast_ref::<LaunchPassValue>()
-                    .ok_or_else(|| anyhow::anyhow!("`step_prepare` must be `launch(key=..., ...)`"))?;
+                let lp = v.downcast_ref::<LaunchPassValue>().ok_or_else(|| {
+                    anyhow::anyhow!("`step_prepare` must be `launch(key=..., ...)`")
+                })?;
                 let key = lp
                     .step_key
                     .clone()
@@ -1267,16 +1288,13 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 b.default_target.clone(),
             )
         });
-        let target_str = target
-            .into_option()
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if ctx_target.is_empty() {
-                    "cuda".to_owned()
-                } else {
-                    ctx_target
-                }
-            });
+        let target_str = target.into_option().map(str::to_owned).unwrap_or_else(|| {
+            if ctx_target.is_empty() {
+                "cuda".to_owned()
+            } else {
+                ctx_target
+            }
+        });
 
         let impl_ = if let NoneOr::Other(v) = r#impl {
             v.downcast_ref::<KernelImplValue>()
@@ -1381,9 +1399,19 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
         #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
     ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::CudaLaunch(build_generic_launch(
-            binary, entry, grid, block, max_dynamic_smem, shared_mem_bytes, args, passes, scratch,
-        )?)))
+        Ok(KernelImplValue(KernelImpl::CudaLaunch(
+            build_generic_launch(
+                binary,
+                entry,
+                grid,
+                block,
+                max_dynamic_smem,
+                shared_mem_bytes,
+                args,
+                passes,
+                scratch,
+            )?,
+        )))
     }
 
     fn rocm_launch<'v>(
@@ -1397,9 +1425,19 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
         #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
     ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::RocmLaunch(build_generic_launch(
-            binary, entry, grid, block, max_dynamic_smem, shared_mem_bytes, args, passes, scratch,
-        )?)))
+        Ok(KernelImplValue(KernelImpl::RocmLaunch(
+            build_generic_launch(
+                binary,
+                entry,
+                grid,
+                block,
+                max_dynamic_smem,
+                shared_mem_bytes,
+                args,
+                passes,
+                scratch,
+            )?,
+        )))
     }
 
     fn metal_launch<'v>(
@@ -1413,9 +1451,19 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
         #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
     ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::MetalLaunch(build_generic_launch(
-            binary, entry, grid, block, max_dynamic_smem, shared_mem_bytes, args, passes, scratch,
-        )?)))
+        Ok(KernelImplValue(KernelImpl::MetalLaunch(
+            build_generic_launch(
+                binary,
+                entry,
+                grid,
+                block,
+                max_dynamic_smem,
+                shared_mem_bytes,
+                args,
+                passes,
+                scratch,
+            )?,
+        )))
     }
 
     fn wgsl_launch<'v>(
@@ -1427,9 +1475,9 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
         #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
     ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::GpuLaunch(build_generic_launch(
-            binary, entry, grid, block, 0, 0, args, passes, scratch,
-        )?)))
+        Ok(KernelImplValue(KernelImpl::GpuLaunch(
+            build_generic_launch(binary, entry, grid, block, 0, 0, args, passes, scratch)?,
+        )))
     }
 
     fn spv_launch<'v>(
@@ -1441,9 +1489,9 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] passes: NoneOr<UnpackList<Star<'v>>>,
         #[starlark(default = NoneOr::None)] scratch: NoneOr<Star<'v>>,
     ) -> anyhow::Result<KernelImplValue> {
-        Ok(KernelImplValue(KernelImpl::GpuLaunch(build_generic_launch(
-            binary, entry, grid, block, 0, 0, args, passes, scratch,
-        )?)))
+        Ok(KernelImplValue(KernelImpl::GpuLaunch(
+            build_generic_launch(binary, entry, grid, block, 0, 0, args, passes, scratch)?,
+        )))
     }
 
     fn mosaic_call(
@@ -1478,7 +1526,9 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         for (max_r, impl_val) in arms.items {
             let max_rows = match max_r {
                 NoneOr::None => None,
-                NoneOr::Other(n) => Some(u32::try_from(n).map_err(|_| anyhow::anyhow!("negative max_rows"))?),
+                NoneOr::Other(n) => {
+                    Some(u32::try_from(n).map_err(|_| anyhow::anyhow!("negative max_rows"))?)
+                }
             };
             let kimpl = impl_val
                 .downcast_ref::<KernelImplValue>()
@@ -1737,7 +1787,11 @@ pub fn eval_pattern_source(
         visiting.push(name.to_owned());
         let ast = AstModule::parse(name, src.to_owned(), &star_dialect())
             .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-        let deps: Vec<String> = ast.loads().into_iter().map(|l| l.module_id.to_owned()).collect();
+        let deps: Vec<String> = ast
+            .loads()
+            .into_iter()
+            .map(|l| l.module_id.to_owned())
+            .collect();
         for dep in deps {
             if let Some(&dep_src) = lib_sources.get(dep.as_str()) {
                 ensure_loaded(&dep, dep_src, lib_sources, frozen_libs, globals, visiting)?;
@@ -1745,10 +1799,8 @@ pub fn eval_pattern_source(
         }
         let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
             {
-                let loader_map: HashMap<&str, &FrozenModule> = frozen_libs
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v))
-                    .collect();
+                let loader_map: HashMap<&str, &FrozenModule> =
+                    frozen_libs.iter().map(|(k, v)| (k.as_str(), v)).collect();
                 let loader = ReturnFileLoader {
                     modules: &loader_map,
                 };
@@ -1786,10 +1838,8 @@ pub fn eval_pattern_source(
 
     let prev = COLLECTED_PATTERNS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let eval_res = Module::with_temp_heap(|module| -> anyhow::Result<()> {
-        let loader_map: HashMap<&str, &FrozenModule> = frozen_libs
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
+        let loader_map: HashMap<&str, &FrozenModule> =
+            frozen_libs.iter().map(|(k, v)| (k.as_str(), v)).collect();
         let loader = ReturnFileLoader {
             modules: &loader_map,
         };
@@ -1872,10 +1922,8 @@ pub fn eval_manifest_source(
     });
 
     let eval_res = Module::with_temp_heap(|module| -> anyhow::Result<()> {
-        let loader_map: HashMap<&str, &FrozenModule> = frozen_libs
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
+        let loader_map: HashMap<&str, &FrozenModule> =
+            frozen_libs.iter().map(|(k, v)| (k.as_str(), v)).collect();
         let loader = ReturnFileLoader {
             modules: &loader_map,
         };
@@ -1993,21 +2041,21 @@ pub fn eval_configure_variants(
 
         for var in matching {
             let invoke_src = format!("{}(__pie_call, __pie_dev)", var.configure_fn);
-            let invoke_ast = AstModule::parse(
-                &spec.manifest_path,
-                invoke_src,
-                &star_dialect(),
-            )
-            .map_err(|e| anyhow::anyhow!("{}: invalid configure fn `{}`: {e}", spec.manifest_path, var.configure_fn))?;
-            let out = eval
-                .eval_module(invoke_ast, globals)
+            let invoke_ast = AstModule::parse(&spec.manifest_path, invoke_src, &star_dialect())
                 .map_err(|e| {
                     anyhow::anyhow!(
-                        "{}: `{}()` failed: {e}",
+                        "{}: invalid configure fn `{}`: {e}",
                         spec.manifest_path,
                         var.configure_fn
                     )
                 })?;
+            let out = eval.eval_module(invoke_ast, globals).map_err(|e| {
+                anyhow::anyhow!(
+                    "{}: `{}()` failed: {e}",
+                    spec.manifest_path,
+                    var.configure_fn
+                )
+            })?;
             if out.is_none() {
                 continue;
             }

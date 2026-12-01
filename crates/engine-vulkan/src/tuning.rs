@@ -402,7 +402,11 @@ impl engine_gpu::backend::Tactics for Tuning {
     }
 
     /// Cooperative-matrix tiles where the profile takes them at `rows`.
-    fn gemm(&self, _tier: engine_gpu::kernels_slang::Tier, rows: u32) -> engine_gpu::kernels_slang::linear::gemm::Tactic {
+    fn gemm(
+        &self,
+        _tier: engine_gpu::kernels_slang::Tier,
+        rows: u32,
+    ) -> engine_gpu::kernels_slang::linear::gemm::Tactic {
         gemm_tactic(self.gemm_coopmat(rows))
     }
 
@@ -422,7 +426,11 @@ impl engine_gpu::backend::Tactics for Tuning {
         tactics
     }
 
-    fn batch(&self, pairs: u32, experts: u32) -> engine_gpu::kernels_slang::linear::moe::select::Batch {
+    fn batch(
+        &self,
+        pairs: u32,
+        experts: u32,
+    ) -> engine_gpu::kernels_slang::linear::moe::select::Batch {
         engine_gpu::kernels_slang::linear::moe::select::Batch {
             tile: self.moe_tile_rows(pairs, experts),
             padded: self.moe_sorted_rows(pairs, experts),
@@ -435,7 +443,10 @@ impl engine_gpu::backend::Tactics for Tuning {
         }
     }
 
-    fn routed_tier(&self, _tier: engine_gpu::kernels_slang::Tier) -> engine_gpu::kernels_slang::Tier {
+    fn routed_tier(
+        &self,
+        _tier: engine_gpu::kernels_slang::Tier,
+    ) -> engine_gpu::kernels_slang::Tier {
         engine_gpu::kernels_slang::Tier::Baseline
     }
 
@@ -447,7 +458,11 @@ impl engine_gpu::backend::Tactics for Tuning {
     /// subgroup holds a row and the workgroup its 256 invocations (3.5x the
     /// 32-lane tile on an RTX 4090), else 32 lanes a row through workgroup
     /// memory.
-    fn sdpa(&self, _tier: engine_gpu::kernels_slang::Tier, head_dim: u32) -> engine_gpu::kernels_slang::attn::sdpa::Tactic {
+    fn sdpa(
+        &self,
+        _tier: engine_gpu::kernels_slang::Tier,
+        head_dim: u32,
+    ) -> engine_gpu::kernels_slang::attn::sdpa::Tactic {
         let limits = self.limits;
         let shuffles = limits.lanes >= 16 && limits.invocations >= 256;
         engine_gpu::kernels_slang::attn::sdpa::Tactic {
@@ -533,7 +548,10 @@ mod tests {
             .map(|fire| (fire.entrypoint, fire.tier))
             .collect::<Vec<_>>()
         };
-        let coopmat = ("linear_gemm_tiled_bm_64_bf16", engine_gpu::kernels_slang::Tier::Coopmat);
+        let coopmat = (
+            "linear_gemm_tiled_bm_64_bf16",
+            engine_gpu::kernels_slang::Tier::Coopmat,
+        );
         for capacity in [95, 96, 256] {
             let named: Vec<_> = t
                 .gemm_tactics(tier, capacity)

@@ -88,7 +88,7 @@ fn check_pie_compatibility(repo_dir: &Path) -> (bool, String) {
     if !weights {
         return (false, "no safetensors".to_string());
     }
-    let Some(platform) = runtime::engine::load::this_box() else {
+    let Some(platform) = tune::this_box() else {
         return (false, "no engine".to_string());
     };
     match runtime::engine::load::identify(&snap, platform) {

@@ -2,7 +2,9 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::attn::kv;
-use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated};
+use crate::kernels_cuda::jit::{
+    Arg, ArgValue, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated,
+};
 use crate::kernels_cuda::tensor::{KvPool, RaggedTensor, Tensor};
 
 const FILE: &str = "attn/index.hip";
@@ -171,7 +173,11 @@ pub fn topk(
     let top_k = count(OP, "the selection budget this ranking states", top_k)?;
 
     // The keys a row each (`page_size / ratio` a page) in a compact pool.
-    let compact = crate::kernels_cuda::attn::compressed::pool::compact(keys, ratio.max(1), i64::from(head_dim));
+    let compact = crate::kernels_cuda::attn::compressed::pool::compact(
+        keys,
+        ratio.max(1),
+        i64::from(head_dim),
+    );
     if !compact {
         pool_pitch(OP, keys, head_dim)?;
     }

@@ -3,7 +3,7 @@ use crate::kernels_slang::Tensor;
 use poem_compiler::Budget;
 use poem_ir::Dtype;
 
-use crate::backend::{Backend, Buffer as _};
+use crate::backend::{Buffer as _, GpuApi};
 use crate::error::{Fault, Result};
 use crate::store::TableSeat;
 use crate::store::kv::{Geometry, Paging};
@@ -352,7 +352,7 @@ pub struct BeamRoom {
 }
 
 #[derive(Debug)]
-pub struct Inputs<B: Backend> {
+pub struct Inputs<B: GpuApi> {
     store: B::Buffer,
     laid: Laid,
     /// Staged apart from the store: their size is the groups', not the load's.
@@ -564,7 +564,8 @@ impl Laid {
         let ring = rings.map(|rings| {
             let most = crate::ring::most_jobs(budget.max_tokens, budget.max_tokens);
             let lanes_at = take(lanes * (crate::ring::LANE_INTS as u64 + u64::from(pieces)) * 4);
-            let layer_ints = u64::from(rings) * u64::from(crate::kernels_slang::attn::ring::LAYER_INTS);
+            let layer_ints =
+                u64::from(rings) * u64::from(crate::kernels_slang::attn::ring::LAYER_INTS);
             let jobs_at = take((layer_ints + 1 + 4 * u64::from(most)) * 4);
             (lanes_at, jobs_at, most, rings)
         });
@@ -660,7 +661,7 @@ impl Laid {
     }
 }
 
-impl<B: Backend> Inputs<B> {
+impl<B: GpuApi> Inputs<B> {
     /// An arm's inputs, its store laid at `laid`.
     pub fn reserve(device: &B::Context, laid: Laid) -> Result<Inputs<B>> {
         Ok(Inputs {
@@ -865,7 +866,8 @@ impl<B: Backend> Inputs<B> {
         };
         let ring_jobs = match self.laid.ring {
             Some((lanes_at, jobs_at, most, rings)) => {
-                let layer_ints = rings as usize * crate::kernels_slang::attn::ring::LAYER_INTS as usize;
+                let layer_ints =
+                    rings as usize * crate::kernels_slang::attn::ring::LAYER_INTS as usize;
                 if fire.ring_lanes.len()
                     > (crate::ring::LANE_INTS as u32 + self.laid.pieces) as usize * lanes as usize
                     || fire.ring_jobs.len() > 1 + 4 * most as usize
@@ -1571,7 +1573,7 @@ pub fn rs_carry_ints(lanes: u64, rows: u64, page_tokens: u32) -> u64 {
     lanes * u64::from(crate::kernels_slang::ssm::CARRY_HEADER) + rows + pages
 }
 
-fn i32s<B: Backend>(
+fn i32s<B: GpuApi>(
     handles: &crate::handles::Handles<B>,
     store: &B::Buffer,
     at: u64,
@@ -1583,7 +1585,7 @@ fn i32s<B: Backend>(
 }
 
 /// `rows` entries of `width` i32 units each: a slot table.
-fn entries<B: Backend>(
+fn entries<B: GpuApi>(
     handles: &crate::handles::Handles<B>,
     store: &B::Buffer,
     at: u64,
@@ -1595,7 +1597,7 @@ fn entries<B: Backend>(
     Ok(Tensor::new(buf, rows, width, Dtype::I32))
 }
 
-fn u32s<B: Backend>(
+fn u32s<B: GpuApi>(
     handles: &crate::handles::Handles<B>,
     store: &B::Buffer,
     at: u64,

@@ -1,6 +1,6 @@
+pub use super::compat::attn::{attend, logit_softcap, merge_lse};
 use super::conv::{expect_grid, expect_voxels};
 use super::*;
-pub use super::compat::attn::{attend, logit_softcap, merge_lse};
 use crate::forward::Input;
 use poem_ir::{Blocks, Relative, VoxelSegment};
 

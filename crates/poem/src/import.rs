@@ -1,7 +1,7 @@
 pub mod format;
 mod int4;
 
-use crate::{Dtype, Platform, Shard, Weight};
+use crate::{Dtype, Platform, Split, Weight};
 use checkpoint::contract::{Expr, ModelContract, Scales, TensorContract, TensorType};
 use checkpoint::types::{
     Axis, DType, Encoding, QuantGranularity, QuantScheme, QuantSpec, RepackLayout, ScaleForm,
@@ -2458,8 +2458,8 @@ fn banding(w: &Weight, tp: u32) -> Option<Bands> {
     match &w.shard {
         // A weight whose cut was left to the compiler and reaches the
         // import without one is read whole, as one stated whole is.
-        Shard::Replicated | Shard::Inferred => None,
-        Shard::Cut {
+        Split::Replicated | Split::Inferred => None,
+        Split::Cut {
             axis,
             segments,
             heads,
@@ -2480,7 +2480,7 @@ fn banding(w: &Weight, tp: u32) -> Option<Bands> {
 /// The ways `tp` ranks cut a segment of `heads` heads.
 fn cut_parts(w: &Weight, heads: Option<u64>, tp: u32) -> u32 {
     let parts =
-        Shard::parts(heads, u64::from(tp)).unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
+        Split::parts(heads, u64::from(tp)).unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
     u32::try_from(parts).expect("no more parts than ranks")
 }
 
@@ -2599,8 +2599,8 @@ fn whole(w: &Weight, tp: u32) -> Vec<i64> {
     if let Some((axis, bands)) = banding(w, tp) {
         let at = axis as usize;
         let seams: u64 = match &w.shard {
-            Shard::Cut { segments, .. } => segments.iter().sum(),
-            Shard::Replicated | Shard::Inferred => unreachable!("a band is a cut's"),
+            Split::Cut { segments, .. } => segments.iter().sum(),
+            Split::Replicated | Split::Inferred => unreachable!("a band is a cut's"),
         };
         let dim = dims
             .get_mut(at)
@@ -2704,8 +2704,8 @@ fn channel_axis(w: &Weight) -> u8 {
 /// but NVFP4) was refused at import.
 fn pack_axis(w: &Weight) -> u8 {
     match &w.shard {
-        Shard::Replicated | Shard::Inferred => 0,
-        Shard::Cut { axis, .. } => as_axis(*axis, &w.name),
+        Split::Replicated | Split::Inferred => 0,
+        Split::Cut { axis, .. } => as_axis(*axis, &w.name),
     }
 }
 
@@ -2930,7 +2930,7 @@ mod tests {
         let param = crate::Param {
             name: "bank".into(),
             shape: vec![3, 2, 2],
-            shard: crate::Shard::Replicated,
+            shard: crate::Split::Replicated,
             dtype: Dtype::Bf16,
             source: crate::ParamSource::Checkpoint,
             layout: poem_ir::ParamLayout::Natural,

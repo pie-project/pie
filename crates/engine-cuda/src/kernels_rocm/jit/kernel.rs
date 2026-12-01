@@ -169,7 +169,11 @@ impl Kernel {
     /// compute unit's (`hipModuleOccupancyMaxActiveBlocksPerMultiprocessor`),
     /// loading the kernel first.
     #[allow(unsafe_code)]
-    pub fn resident_blocks(&'static self, threads: u32, smem: u32) -> Result<u32, crate::kernels_cuda::Error> {
+    pub fn resident_blocks(
+        &'static self,
+        threads: u32,
+        smem: u32,
+    ) -> Result<u32, crate::kernels_cuda::Error> {
         const OP: &str = "jit.occupancy";
         let function = self.resolve().map_err(|fault| fault.at(OP))?.function;
         let mut blocks: i32 = 0;

@@ -1117,7 +1117,9 @@ impl Run<'_> {
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
             | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            | Attn::PagedReadout { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

@@ -1668,6 +1668,91 @@ impl KvPageTable {
         self.device_pages_freed(&self.unused_cache_roots())
     }
 
+    /// Returns true if any owned resident page along `terminal`'s trie path
+    /// matches a shard-evicted page ID in `evicted`.
+    pub fn path_holds_any_device_page(&self, terminal: NodeId, evicted: &HashSet<u32>) -> bool {
+        let mut cursor = Some(terminal);
+        while let Some(node_id) = cursor {
+            let Some(node) = self.nodes.get(node_id) else {
+                break;
+            };
+            if let Pages::Owned { backings, .. } = &node.pages {
+                for b in backings {
+                    if let KvPageBacking::Resident(pid) = b
+                        && evicted.contains(&pid.0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            cursor = node.parent;
+        }
+        false
+    }
+
+    /// Resident device page IDs held exclusively by idle cache roots (zero live
+    /// working sets), used by Phase 0b VM `Pin`/`Unpin` to lazily mark cached
+    /// prefix pages `Unpinned(Droppable)`.
+    pub fn unused_cache_device_page_ids(&self) -> Vec<u32> {
+        let roots = self.unused_cache_roots();
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        let (through, exact) = self.anchors(&roots);
+        let mut out = Vec::new();
+        for (&node, &dropped) in &through {
+            let Some(entry) = self.nodes.get(node) else {
+                continue;
+            };
+            let Pages::Owned { backings, .. } = &entry.pages else {
+                continue;
+            };
+            if entry.path_anchors == dropped {
+                for b in backings {
+                    if let KvPageBacking::Resident(pid) = b {
+                        out.push(pid.0);
+                    }
+                }
+                continue;
+            }
+            if entry.exact_anchors != exact.get(&node).copied().unwrap_or(0)
+                || self
+                    .swap_locations
+                    .iter()
+                    .any(|location| location.node == node)
+            {
+                continue;
+            }
+            let mut taken = Vec::new();
+            let mut has_owned_child = false;
+            for child in &entry.children {
+                let child_entry = self.nodes.get(*child).expect("live child");
+                if child_entry.path_anchors == through.get(child).copied().unwrap_or(0) {
+                    continue;
+                }
+                match &child_entry.pages {
+                    Pages::ParentSelection { runs } => taken.extend(runs.iter().cloned()),
+                    Pages::Owned { .. } => {
+                        has_owned_child = true;
+                        break;
+                    }
+                }
+            }
+            if has_owned_child {
+                continue;
+            }
+            let kept: HashSet<u32> = union(taken).into_iter().flatten().collect();
+            for (idx, b) in backings.iter().enumerate() {
+                if let KvPageBacking::Resident(pid) = b
+                    && !kept.contains(&(idx as u32))
+                {
+                    out.push(pid.0);
+                }
+            }
+        }
+        out
+    }
+
     #[cfg(test)]
     pub fn drop_unused_cache_leases(&mut self) -> (usize, Vec<KvPageBacking>) {
         self.rev += 1;

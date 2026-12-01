@@ -20,7 +20,7 @@ mod tests;
 use std::collections::BTreeMap;
 
 use poem_ir::{
-    CacheRow, Collective, Def, Dim, Node, Operands, Operation, Shard, Trace, Ty, ValueDecl, ValueId,
+    CacheRow, Collective, Def, Dim, Node, Operands, Operation, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -68,8 +68,17 @@ impl Dist {
     }
 }
 
-/// The trace each of `world` ranks runs.
+/// The trace each of `world` ranks runs on the default TP communicator.
 pub fn shard(trace: Trace, world: u32) -> Result<Trace, Unshardable> {
+    shard_with_comm(trace, world, poem_ir::CommId::DEFAULT_TP)
+}
+
+/// The trace each of `world` ranks runs, stamping `comm` on all inserted TP collectives.
+pub fn shard_with_comm(
+    trace: Trace,
+    world: u32,
+    comm: poem_ir::CommId,
+) -> Result<Trace, Unshardable> {
     if world == 1 {
         return Ok(trace);
     }
@@ -79,7 +88,7 @@ pub fn shard(trace: Trace, world: u32) -> Result<Trace, Unshardable> {
         world,
         why,
     };
-    let mut pass = Pass::new(trace, world);
+    let mut pass = Pass::new(trace, world, comm);
     pass.propagate().map_err(unshardable)?;
     pass.finish().map_err(unshardable)
 }
@@ -113,7 +122,7 @@ pub struct Distribution {
 pub fn distribution(trace: Trace, world: u32) -> Result<Distribution, Unshardable> {
     let name = trace.name.clone();
     let values = trace.values.len();
-    let mut pass = Pass::new(trace, world);
+    let mut pass = Pass::new(trace, world, poem_ir::CommId::DEFAULT_TP);
     pass.propagate().map_err(|why| Unshardable {
         trace: name,
         world,
@@ -149,6 +158,7 @@ pub fn distribution(trace: Trace, world: u32) -> Result<Distribution, Unshardabl
 
 struct Pass {
     world: u32,
+    comm: poem_ir::CommId,
     trace: Trace,
     dists: Vec<Option<Dist>>,
     /// Each node of the input trace, rewritten for one rank, the ops a
@@ -163,7 +173,7 @@ struct Pass {
 }
 
 impl Pass {
-    fn new(trace: Trace, world: u32) -> Pass {
+    fn new(trace: Trace, world: u32, comm: poem_ir::CommId) -> Pass {
         let n = trace.nodes.len();
         let mut readers = vec![0u32; trace.values.len()];
         let mut buf = Vec::new();
@@ -188,6 +198,7 @@ impl Pass {
         }
         Pass {
             world,
+            comm,
             dists: vec![None; trace.values.len()],
             nodes: vec![None; n],
             before: vec![Vec::new(); n],
@@ -206,7 +217,7 @@ impl Pass {
             let node = self.trace.nodes[at].clone();
             if matches!(
                 &node.op,
-                Operation::Collective(c) if c.comm() == poem_ir::CommId::Tp
+                Operation::Collective(c) if c.is_tp_reduce()
             ) {
                 return Err("the trace already states a tensor-parallel collective".into());
             }
@@ -276,7 +287,7 @@ impl Pass {
         };
         let param = &self.trace.params[p as usize];
         match &param.shard {
-            Shard::Cut {
+            Split::Cut {
                 axis,
                 segments,
                 heads,
@@ -287,15 +298,15 @@ impl Pass {
                     .map(|(i, width)| {
                         Ok(Block {
                             width: *width,
-                            parts: Shard::parts(heads.get(i).copied(), u64::from(self.world))
+                            parts: Split::parts(heads.get(i).copied(), u64::from(self.world))
                                 .map_err(|why| format!("`{}`: {why}", param.name))?,
                         })
                     })
                     .collect::<Result<_, String>>()?;
                 Ok(Some((*axis, blocks)))
             }
-            Shard::Replicated => Ok(None),
-            Shard::Inferred => Err(format!(
+            Split::Replicated => Ok(None),
+            Split::Inferred => Err(format!(
                 "`{}` leaves its cut to inference, which has not run",
                 param.name
             )),
@@ -312,7 +323,7 @@ impl Pass {
                 name,
                 planes,
                 head_dim,
-                shard: Shard::Cut { .. },
+                shard: Split::Cut { .. },
                 ..
             } => kv_parts(planes, *head_dim, u64::from(self.world))
                 .map(Some)
@@ -364,10 +375,10 @@ impl Pass {
         Some(matches!(
             &self.trace.caches[c as usize],
             CacheRow::Kv {
-                shard: Shard::Cut { .. },
+                shard: Split::Cut { .. },
                 ..
             } | CacheRow::State {
-                shard: Shard::Cut { .. },
+                shard: Split::Cut { .. },
                 ..
             }
         ))
@@ -398,6 +409,12 @@ impl Pass {
     /// Whether `v` was already made whole by an earlier collective (`self.whole`).
     fn already_whole(&self, v: ValueId) -> bool {
         self.whole.contains_key(&v)
+    }
+
+    #[allow(dead_code)]
+    fn is_folded_whole(&self, v: ValueId) -> bool {
+        self.whole.contains_key(&v)
+            && matches!(self.dists.get(v.0 as usize), Some(Some(Dist::Partial)))
     }
 
     /// `v` made whole on every rank: itself, or the output of the
@@ -456,9 +473,14 @@ impl Pass {
             Dist::Partial => Collective::AllReduce {
                 buf: v,
                 buf_out: out,
+                comm: self.comm,
             },
             Dist::Split(blocks) if blocks.len() == 1 && dist.is_even(self.world) => {
-                Collective::AllGather { x: v, y: out }
+                Collective::AllGather {
+                    x: v,
+                    y: out,
+                    comm: self.comm,
+                }
             }
             Dist::Split(blocks) => {
                 return Err(format!(
@@ -518,7 +540,7 @@ impl Pass {
         // Each param's cut extent, whole and one rank's share.
         let mut shares = vec![None; self.trace.params.len()];
         for (at, param) in self.trace.params.iter_mut().enumerate() {
-            if let Shard::Cut {
+            if let Split::Cut {
                 axis,
                 segments,
                 heads,
@@ -526,7 +548,7 @@ impl Pass {
             {
                 let whole: u64 = segments.iter().sum();
                 for (i, segment) in segments.iter_mut().enumerate() {
-                    let parts = Shard::parts(heads.get(i).copied(), world)
+                    let parts = Split::parts(heads.get(i).copied(), world)
                         .map_err(|why| format!("`{}`: {why}", param.name))?;
                     *segment = split(*segment, parts, &param.name)?;
                 }
@@ -567,7 +589,7 @@ impl Pass {
                     name,
                     planes,
                     head_dim,
-                    shard: Shard::Cut { segments, .. },
+                    shard: Split::Cut { segments, .. },
                     ..
                 } => {
                     let parts = kv_parts(planes, *head_dim, world)
@@ -580,7 +602,7 @@ impl Pass {
                 CacheRow::State {
                     name,
                     slab,
-                    shard: Shard::Cut { axis, segments, .. },
+                    shard: Split::Cut { axis, segments, .. },
                     ..
                 } => {
                     let extent = &mut slab[*axis as usize];
@@ -604,7 +626,7 @@ fn kv_parts(planes: &[u64], head_dim: u32, world: u64) -> Result<u64, String> {
         .map(|plane| (head_dim > 0 && plane.is_multiple_of(head_dim)).then(|| plane / head_dim))
         .min()
         .flatten();
-    Shard::parts(heads, world)
+    Split::parts(heads, world)
 }
 
 fn split(whole: u64, world: u64, name: &str) -> Result<u64, String> {

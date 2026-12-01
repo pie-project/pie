@@ -21,7 +21,10 @@ impl DispatchAttn for Run<'_> {
 
 impl Run<'_> {
     /// What this fire appended to `cache`, for a prefill reading it.
-    fn fresh(&self, cache: poem_ir::ValueId) -> Option<crate::lower::stablehlo::attn::flash::Appended> {
+    fn fresh(
+        &self,
+        cache: poem_ir::ValueId,
+    ) -> Option<crate::lower::stablehlo::attn::flash::Appended> {
         self.appended
             .iter()
             .find(|(c, _)| *c == cache)
@@ -1241,7 +1244,9 @@ impl Run<'_> {
             | Attn::MlaDecode { .. }
             | Attn::MlaPrefill { .. }
             | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+            | Attn::PagedReadout { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            }
         }
     }
 }

@@ -2,8 +2,28 @@
 # Tier-1 `configure(call, dev)` aligned 1:1 with real MSL `[[kernel]]` / `[[host_name]]`
 # entrypoints and `[[buffer(0..N-1)]]` layouts in `kernels/metal/`.
 
+# The rows a call runs over: a routed value (an expert select's k rows a
+# token) holds `fan` rows a token.
+def _rows(call):
+    return call.bucket_rows * call.fan
+
 def _tg(width):
     return 128 if width <= 512 else 256
+
+# A per-element kernel's launch: `_flat` runs `n` threads in one dimension,
+# `_cols` a thread per column (x) of each of `rows` rows (y). A kernel that
+# bounds no index gets exactly that many (its threadgroup divides the
+# extent); `_cols_bounded` rounds the columns up to whole groups of 256 for a
+# kernel that returns past its width.
+def _flat(n):
+    return [n // _div_tg(n), 1, 1], [_div_tg(n), 1, 1]
+
+def _cols(w, rows):
+    return [w // _div_tg(w), rows, 1], [_div_tg(w), 1, 1]
+
+def _cols_bounded(w, rows):
+    tg = min(256, w)
+    return [(w + tg - 1) // tg, rows, 1], [tg, 1, 1]
 
 # The widest threadgroup, at most 256, that divides `n`: a kernel of one
 # thread per element bounds no index, so its lanes are exactly `n`.
@@ -30,7 +50,7 @@ def _metal_rmsnorm_bf16(call, dev):
         return launch(
             source = "norm.metal",
             entry = "vnorm_single_row_bfloat16",
-            grid = [call.bucket_rows * heads, 1, 1],
+            grid = [_rows(call) * heads, 1, 1],
             block = [tg, 1, 1],
             args = [IN("x"), OUT("y"), eps, axis_size],
         )
@@ -40,14 +60,14 @@ def _metal_rmsnorm_bf16(call, dev):
         return launch(
             source = "norm.metal",
             entry = "rms_grouped_row_bfloat16",
-            grid = [call.bucket_rows * heads, 1, 1],
+            grid = [_rows(call) * heads, 1, 1],
             block = [tg, 1, 1],
             args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, heads],
         )
     return launch(
         source = "norm.metal",
         entry = "rms_single_row_bfloat16",
-        grid = [call.bucket_rows * heads, 1, 1],
+        grid = [_rows(call) * heads, 1, 1],
         block = [tg, 1, 1],
         args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0],
     )
@@ -72,8 +92,8 @@ def _metal_residual_add_bf16(call, dev):
         return launch(
             source = "modulate.metal",
             entry = "gated_residual_add_bfloat16",
-            grid = [call.bucket_rows, 1, 1],
-            block = [_tg(w), 1, 1],
+            grid = _cols_bounded(w, _rows(call))[0],
+            block = _cols_bounded(w, _rows(call))[1],
             args = [
                 IN("y"),
                 IN("g", offset = not has_lanes),
@@ -88,8 +108,8 @@ def _metal_residual_add_bf16(call, dev):
     return launch(
         source = "pointwise.metal",
         entry = "residual_add_bfloat16",
-        grid = [call.bucket_rows * (w // _div_tg(w)), 1, 1],
-        block = [_div_tg(w), 1, 1],
+        grid = _flat(w * _rows(call))[0],
+        block = _flat(w * _rows(call))[1],
         args = [IN("x"), IN("y"), OUT("y_out")],
     )
 
@@ -113,7 +133,7 @@ def _metal_residual_add_rmsnorm_bf16(call, dev):
     return launch(
         source = "norm.metal",
         entry = "residual_add_rms_single_row_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
+        grid = [_rows(call), 1, 1],
         block = [tg, 1, 1],
         args = [IN("x"), OUT("y_out"), IN("weight", offset = False), OUT("out"), eps, w, 1, plus_one, 1.0],
     )
@@ -135,8 +155,8 @@ def _metal_softcap_bf16(call, dev):
     return launch(
         source = "../attn/logit_softcap.metal",
         entry = "logit_softcap_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(w), 1, 1],
+        grid = _flat(w * _rows(call))[0],
+        block = _flat(w * _rows(call))[1],
         args = [IN("x"), OUT("y_out"), call.attr("cap", 30.0)],
     )
 
@@ -156,8 +176,8 @@ def _metal_relu2_bf16(call, dev):
     return launch(
         source = "../linear/glu_split.metal",
         entry = "mlp_relu2_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(w), 1, 1],
+        grid = _flat(w * _rows(call))[0],
+        block = _flat(w * _rows(call))[1],
         args = [IN("x"), OUT("y")],
     )
 
@@ -180,16 +200,16 @@ def _metal_clamp_bf16(call, dev):
         return launch(
             source = "pointwise.metal",
             entry = "clamp_bounds_bfloat16",
-            grid = [call.bucket_rows, 1, 1],
-            block = [_tg(w), 1, 1],
+            grid = _flat(w * _rows(call))[0],
+            block = _flat(w * _rows(call))[1],
             args = [OUT("y"), lo_attr, hi_attr],
         )
     if call.has("lo") and call.has("hi"):
         return launch(
             source = "pointwise.metal",
             entry = "clamp_learned_bfloat16",
-            grid = [call.bucket_rows, 1, 1],
-            block = [_tg(w), 1, 1],
+            grid = _flat(w * _rows(call))[0],
+            block = _flat(w * _rows(call))[1],
             args = [OUT("y"), IN("lo", offset = False), IN("hi", offset = False)],
         )
     return None
@@ -211,8 +231,8 @@ def _metal_add_bias_bf16(call, dev):
     return launch(
         source = "pointwise.metal",
         entry = "add_bias_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(w), 1, 1],
+        grid = _cols(w, _rows(call))[0],
+        block = _cols(w, _rows(call))[1],
         args = [OUT("y_out"), IN("bias", offset = False), w],
     )
 
@@ -236,7 +256,7 @@ def _metal_layernorm_bf16(call, dev):
         return launch(
             source = "norm.metal",
             entry = "layernorm_bfloat16",
-            grid = [call.bucket_rows, 1, 1],
+            grid = [_rows(call), 1, 1],
             block = [tg, 1, 1],
             args = [IN("x"), IN("weight", offset = False), IN("bias", offset = False), OUT("y"), eps, w],
         )
@@ -244,7 +264,7 @@ def _metal_layernorm_bf16(call, dev):
         return launch(
             source = "norm.metal",
             entry = "layernorm_no_scale_bfloat16",
-            grid = [call.bucket_rows, 1, 1],
+            grid = [_rows(call), 1, 1],
             block = [tg, 1, 1],
             args = [IN("x"), OUT("y"), eps, w],
         )
@@ -260,21 +280,23 @@ kernel(
 
 # 9. fused.rmsnorm_gated
 def _metal_rmsnorm_gated_bf16(call, dev):
-    if not call.has("weight"):
+    # norm.metal's scaled gated norm reads f32 rows and an f32 weight.
+    if not call.has("weight") or call.dtype("x") != dtype.f32 or call.dtype("weight") != dtype.f32:
         return None
     w = call.cols("x")
     hd = call.attr("head_dim", w)
-    if hd <= 0 or w % hd != 0:
+    if hd <= 0 or hd > 1024 or w % hd != 0:
         return None
     heads = w // hd
-    tg = _tg(hd)
     sigmoid_gate = call.attr("act", "silu") == "sigmoid"
-    entry = "gated_rms_sigmoid_bfloat16" if sigmoid_gate else "gated_rms_bfloat16"
+    entry = "gated_rms_sigmoid_f32_bfloat16" if sigmoid_gate else "gated_rms_f32_bfloat16"
+    # One thread per element of a head (it scales by w[lid]); one group per
+    # (head, row), which the kernel reads as its y and z.
     return launch(
         source = "norm.metal",
         entry = entry,
-        grid = [call.bucket_rows * heads, 1, 1],
-        block = [tg, 1, 1],
+        grid = [1, heads, _rows(call)],
+        block = [hd, 1, 1],
         args = [IN("x"), IN("gate"), IN("weight", offset = False), OUT("y"), call.attr("eps", 1e-5), hd],
     )
 
@@ -292,23 +314,28 @@ def _metal_gate_sigmoid_mul_bf16(call, dev):
     gw = call.cols("gate")
     if w <= 0 or gw <= 0:
         return None
-    if call.attr("heads", False):
+    # Both kernels run one thread per element, x the column and y the row.
+    if call.attr("per_head", False):
+        # The heads kernel bounds its column; the flat one does not, so its
+        # threadgroup divides the row.
         if w % gw != 0:
             return None
-        # A thread a column (bounded by the shader), a row of them a row.
+        tg = min(256, w)
         return launch(
             source = "gate.metal",
             entry = "gate_sigmoid_mul_heads_bfloat16",
-            grid = [(w + _tg(w) - 1) // _tg(w), call.bucket_rows, 1],
-            block = [_tg(w), 1, 1],
+            grid = [(w + tg - 1) // tg, _rows(call), 1],
+            block = [tg, 1, 1],
             args = [OUT("y"), IN("gate"), gw, w // gw, call.attr("scale", 1.0)],
         )
-    # A thread an element, unbounded: exactly `w` lanes a row.
+    if gw != w:
+        return None
+    tg = _div_tg(w)
     return launch(
         source = "gate.metal",
         entry = "gate_bfloat16",
-        grid = [w // _div_tg(w), call.bucket_rows, 1],
-        block = [_div_tg(w), 1, 1],
+        grid = [w // tg, _rows(call), 1],
+        block = [tg, 1, 1],
         args = [OUT("y"), IN("gate"), w],
     )
 
@@ -329,8 +356,8 @@ def _metal_standardize_bf16(call, dev):
     return launch(
         source = "norm.metal",
         entry = "standardize_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(w), 1, 1],
+        grid = _cols(w, _rows(call))[0],
+        block = _cols(w, _rows(call))[1],
         args = [OUT("y"), IN("bias", offset = False), IN("scale", offset = False), w],
     )
 
@@ -351,8 +378,8 @@ def _metal_snake_bf16(call, dev):
     return launch(
         source = "pointwise.metal",
         entry = "act_snake_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(w), 1, 1],
+        grid = _flat(w * _rows(call))[0],
+        block = _flat(w * _rows(call))[1],
         args = [OUT("y"), IN("alpha", offset = False), IN("beta", offset = False), w],
     )
 
@@ -374,8 +401,8 @@ def _metal_merge_lse_bf16(call, dev):
     return launch(
         source = "../attn/merge.metal",
         entry = "merge_lse_combine_bfloat16",
-        grid = [call.bucket_rows, heads, 1],
-        block = [_tg(hd), 1, 1],
+        grid = [hd // _div_tg(hd), heads, _rows(call)],
+        block = [_div_tg(hd), 1, 1],
         args = [IN("o1"), IN("lse1"), IN("o2"), IN("lse2"), OUT("o"), OUT("lse")],
     )
 
@@ -401,7 +428,7 @@ def _metal_glu_bf16(call, dev):
             return launch(
                 source = "../linear/glu_packed.metal",
                 entry = "packed_swiglu_bfloat16",
-                grid = [inter // _div_tg(inter), call.bucket_rows * call.fan, 1],
+                grid = [inter // _div_tg(inter), _rows(call), 1],
                 block = [_div_tg(inter), 1, 1],
                 args = [IN("packed"), OUT("y"), inter],
             )
@@ -409,7 +436,7 @@ def _metal_glu_bf16(call, dev):
             return launch(
                 source = "../linear/glu_packed.metal",
                 entry = "packed_geglu_tanh_bfloat16",
-                grid = [inter // _div_tg(inter), call.bucket_rows * call.fan, 1],
+                grid = [inter // _div_tg(inter), _rows(call), 1],
                 block = [_div_tg(inter), 1, 1],
                 args = [IN("packed"), OUT("y"), inter],
             )
@@ -417,7 +444,7 @@ def _metal_glu_bf16(call, dev):
             return launch(
                 source = "../linear/glu_packed.metal",
                 entry = "packed_situ_bfloat16",
-                grid = [inter // _div_tg(inter), call.bucket_rows * call.fan, 1],
+                grid = [inter // _div_tg(inter), _rows(call), 1],
                 block = [_div_tg(inter), 1, 1],
                 args = [IN("packed"), OUT("y"), inter, call.attr("param", 2.0), call.attr("up_cap", 0.0)],
             )
@@ -426,7 +453,7 @@ def _metal_glu_bf16(call, dev):
         return launch(
             source = "../linear/glu_split.metal",
             entry = "geglu_tanh_bfloat16",
-            grid = [inter * call.bucket_rows * call.fan // _div_tg(inter), 1, 1],
+            grid = [inter * _rows(call) // _div_tg(inter), 1, 1],
             block = [_div_tg(inter), 1, 1],
             args = [IN("gate"), IN("up"), OUT("y")],
         )
@@ -449,7 +476,7 @@ def _metal_hc_rmsnorm_f32(call, dev):
     return launch(
         source = "hc.metal",
         entry = "hc_rmsnorm_f32_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
+        grid = [_rows(call), 1, 1],
         block = [tg, 1, 1],
         args = [IN("streams"), OUT("y"), w, call.attr("eps", 1e-6)],
     )
@@ -471,9 +498,9 @@ def _metal_hc_mix_bf16(call, dev):
     return launch(
         source = "hc.metal",
         entry = "hc_mix_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(hidden), 1, 1],
-        args = [IN("gates"), IN("normed"), OUT("y"), call.bucket_rows, streams, hidden],
+        grid = _cols_bounded(hidden, _rows(call))[0],
+        block = _cols_bounded(hidden, _rows(call))[1],
+        args = [IN("gates"), IN("normed"), OUT("y"), _rows(call), streams, hidden],
     )
 
 kernel(
@@ -492,9 +519,9 @@ def _metal_hc_inject_bf16(call, dev):
     return launch(
         source = "hc.metal",
         entry = "hc_inject_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(hidden * streams), 1, 1],
-        args = [IN("o"), IN("gates"), OUT("y"), call.bucket_rows, streams, hidden],
+        grid = _cols_bounded(hidden, _rows(call))[0],
+        block = _cols_bounded(hidden, _rows(call))[1],
+        args = [IN("o"), IN("gates"), OUT("y"), _rows(call), streams, hidden],
     )
 
 kernel(
@@ -514,7 +541,8 @@ def _metal_ple_gate_bf16(call, dev):
     return launch(
         source = "hc.metal",
         entry = "ple_gate_bfloat16",
-        grid = [call.bucket_rows, streams, 1],
+        # A group per (row, stream), its index flat: row * streams + stream.
+        grid = [_rows(call) * streams, 1, 1],
         block = [_tg(hidden), 1, 1],
         args = [IN("key"), IN("query"), IN("value"), OUT("y"), streams, hidden],
     )
@@ -538,8 +566,8 @@ def _metal_modulate_bf16(call, dev):
     return launch(
         source = "modulate.metal",
         entry = "modulate_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_tg(w), 1, 1],
+        grid = _cols_bounded(w, _rows(call))[0],
+        block = _cols_bounded(w, _rows(call))[1],
         args = [
             IN("x"),
             IN("m", offset = not has_lanes),

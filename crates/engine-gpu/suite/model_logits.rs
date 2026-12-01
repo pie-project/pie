@@ -1431,7 +1431,10 @@ fn narrowed(model: &str, layers: Option<u32>, rule: &str, variant: &str) -> Fixt
         })
         .collect();
     assert!(matched, "{model}'s package states `{target:?}`");
-    let refs: Vec<(&str, &str)> = files.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
     let narrowed = poem::star::Package::new(package.name(), &refs)
         .unwrap_or_else(|why| panic!("the narrowed package loads: {why:#}"));
     fixture_in(&narrowed, model, layers, variant)

@@ -318,7 +318,10 @@ impl Ctx {
     }
 
     /// Lay the device's measured product times on this context.
-    pub fn set_routes(&mut self, routes: std::sync::Arc<crate::kernels_cuda::linear::routes::Routes>) {
+    pub fn set_routes(
+        &mut self,
+        routes: std::sync::Arc<crate::kernels_cuda::linear::routes::Routes>,
+    ) {
         self.routes = Some(routes);
     }
 
@@ -362,7 +365,10 @@ impl Ctx {
     /// Every pointer in `peers` must stay live, and mapped on this context's
     /// device, for as long as this context fires collectives.
     #[must_use]
-    pub const unsafe fn with_peers(mut self, peers: crate::kernels_cuda::collective::Peers) -> Self {
+    pub const unsafe fn with_peers(
+        mut self,
+        peers: crate::kernels_cuda::collective::Peers,
+    ) -> Self {
         self.peers = Some(peers);
         self
     }
@@ -371,6 +377,10 @@ impl Ctx {
     pub const fn with_rank(mut self, rank: Option<u32>) -> Self {
         self.rank = rank;
         self
+    }
+
+    pub const fn set_rank(&mut self, rank: Option<u32>) {
+        self.rank = rank;
     }
 
     #[must_use]
@@ -425,8 +435,14 @@ impl Ctx {
     ) -> Result<*mut c_void, Error> {
         #[cfg(feature = "cuda")]
         {
-            crate::kernels_cuda::jit::device::take(self.slabs.0, self.stream, name, self.region.get(), bytes)
-                .map_err(|fault| fault.at(op))
+            crate::kernels_cuda::jit::device::take(
+                self.slabs.0,
+                self.stream,
+                name,
+                self.region.get(),
+                bytes,
+            )
+            .map_err(|fault| fault.at(op))
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -620,7 +636,9 @@ impl Ctx {
         }
         self.issue(op, fire.kernel, fire.launch, args)?;
         // A size-only walk launches nothing.
-        if COUNTING.load(std::sync::atomic::Ordering::Relaxed) && !crate::kernels_cuda::sizing::active() {
+        if COUNTING.load(std::sync::atomic::Ordering::Relaxed)
+            && !crate::kernels_cuda::sizing::active()
+        {
             *FIRES
                 .lock()
                 .expect("fire count lock poisoned")
@@ -677,7 +695,12 @@ impl Ctx {
         // device address is not checked here: `fire` takes it on trust from
         // its caller.
         let fired = unsafe {
-            crate::kernels_cuda::jit::launch::issue(resolved.function, launch, bound.slots_mut(), self.stream)
+            crate::kernels_cuda::jit::launch::issue(
+                resolved.function,
+                launch,
+                bound.slots_mut(),
+                self.stream,
+            )
         };
         match fired {
             Ok(()) => Ok(()),
@@ -775,7 +798,11 @@ pub(crate) fn mismatch_widths(params: &[usize], widths: &[usize]) -> Option<Stri
 /// module does not load, or its launch is refused): a fault naming the op,
 /// the unit and the instantiation, never a fallback that serves in its place.
 #[cfg(feature = "cuda")]
-pub(crate) fn unfireable_pub(op: &'static str, kernel: &Kernel, why: &crate::kernels_cuda::jit::Fault) -> Error {
+pub(crate) fn unfireable_pub(
+    op: &'static str,
+    kernel: &Kernel,
+    why: &crate::kernels_cuda::jit::Fault,
+) -> Error {
     unfireable(op, kernel, why)
 }
 
@@ -887,7 +914,9 @@ mod tests {
             .expect_err("validate_footprint must reject unresolvable kernel");
         assert!(
             err.to_string().contains("test.broken_sym")
-                && err.to_string().contains("definitely_does_not_exist_symbol_xyz"),
+                && err
+                    .to_string()
+                    .contains("definitely_does_not_exist_symbol_xyz"),
             "expected op + kernel name in error, got: {err}"
         );
 
@@ -900,7 +929,14 @@ mod tests {
         );
         assert!(silu.root.is_some());
         crate::kernels_cuda::sizing::begin();
-        let first = ctx.fire("test.bad_arity", Fire { kernel: silu, launch }, &[]);
+        let first = ctx.fire(
+            "test.bad_arity",
+            Fire {
+                kernel: silu,
+                launch,
+            },
+            &[],
+        );
         let fp2 = crate::kernels_cuda::sizing::end();
         let abi_err = match first {
             Err(e) => e,
@@ -916,7 +952,14 @@ mod tests {
         // Now that `silu` is resolved on-device, even a direct `ctx.fire` in
         // sizing mode catches the ABI mismatch immediately.
         crate::kernels_cuda::sizing::begin();
-        let immediate = ctx.fire("test.bad_arity_cached", Fire { kernel: silu, launch }, &[]);
+        let immediate = ctx.fire(
+            "test.bad_arity_cached",
+            Fire {
+                kernel: silu,
+                launch,
+            },
+            &[],
+        );
         let _ = crate::kernels_cuda::sizing::end();
         assert!(
             immediate.is_err(),
