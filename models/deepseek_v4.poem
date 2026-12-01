@@ -34,6 +34,10 @@ SPECS = [
         schema = [
             schema(weights = dtype.u4g64, kv = dtype.bf16),
             schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            # The release's experts as stored (MXFP4) beside u4g64 projections
+            # widened from its fp8, the Engram tables kept MXFP8 as released:
+            # a few rows a token, read where they are held.
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
             # V4.1's release as DeepSeek serves it: MXFP8 projections (32x32 blocks)
             # and MXFP4 experts, each against e4m3 activations in 1x32 blocks.
             schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.bf16),
@@ -104,6 +108,7 @@ SPECS = [
         vocab = 129280,
         schema = [
             schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
         ],
         variant = "v41",
         hidden = 5120,
@@ -166,6 +171,7 @@ SPECS = [
         schema = [
             schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.bf16),
             schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
             schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.nvfp4),
             schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.nvfp4, drafter = "dspark"),
         ],
@@ -1398,10 +1404,13 @@ def model(c, deploy):
         )
 
     else:
+        table_dt = None
         if deploy.weights == [dtype.u4g64] and deploy.drafter == None:
             w_dt, quant, banks_dt = dtype.u4g64, None, dtype.u4g64
         elif deploy.weights == [dtype.bf16, dtype.mxfp4] and deploy.drafter == None:
             w_dt, quant, banks_dt = dtype.bf16, None, dtype.mxfp4
+        elif deploy.weights == [dtype.u4g64, dtype.mxfp4] and deploy.drafter == None:
+            w_dt, quant, banks_dt, table_dt = dtype.u4g64, None, dtype.mxfp4, dtype.mxfp8
         elif (deploy.weights == [dtype.fp8b32a8g32, dtype.mxfp4a8g32]
               and deploy.drafter in [None, "dspark"]):
             w_dt, quant, banks_dt = dtype.bf16, dtype.fp8b32a8g32, dtype.mxfp4a8g32
@@ -1466,7 +1475,7 @@ def model(c, deploy):
             )
             selection_mode = {"swa": "none", "full": "own", "reindex": "own", "reuse": "shared"}[csa]
             engram_mod = (
-                engram_memory(c, l, dtype.mxfp8 if quant != None else dense, q_dt)
+                engram_memory(c, l, table_dt or (dtype.mxfp8 if quant != None else dense), q_dt)
                 if l in c.engram_layers
                 else None
             )
