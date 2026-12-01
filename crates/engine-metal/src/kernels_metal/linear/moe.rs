@@ -257,6 +257,72 @@ pub fn topk_sigmoid_biased(
     )
 }
 
+/// Inkling's router: sigmoid top-k over the routed experts (picked by the
+/// score plus `bias` where given), then the `sink` experts past them always
+/// taken, every weight scaled by `scaling * scale / (sum + 1e-20)`.
+#[allow(clippy::too_many_arguments)]
+pub fn topk_sigmoid_sink(
+    ctx: &Ctx<'_>,
+    logits: Tensor,
+    bias: Option<Tensor>,
+    scale: Option<Tensor>,
+    experts: u32,
+    top_k: u32,
+    sink: u32,
+    scaling: f32,
+    routes: Tensor,
+    weights: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "linear.moe_route";
+    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "router_topk_sigmoid_sink" });
+    if logits.width != experts + sink {
+        return Err(refuse(
+            OP,
+            format!(
+                "the router's row is {} wide, not {experts} routed and {sink} sink experts",
+                logits.width
+            ),
+        ));
+    }
+    if let Some(b) = bias {
+        debug_assert_eq!(b.dtype, Dtype::F32, "`{OP}` reads an f32 correction bias");
+    }
+    if let Some(s) = scale {
+        debug_assert_eq!(s.dtype, Dtype::F32, "`{OP}` reads an f32 global scale");
+    }
+    ranked_planes(OP, logits, top_k + sink, routes, weights);
+    nonzero(OP, "the fan-out this router states", top_k)?;
+    if experts > ROUTER_MAX_EXPERTS || top_k > ROUTER_MAX_TOP_K {
+        return Err(refuse(
+            OP,
+            format!(
+                "{experts} experts and a fan-out of {top_k} exceed this router's \
+                 {ROUTER_MAX_EXPERTS} lanes and {ROUTER_MAX_TOP_K} staged picks"
+            ),
+        ));
+    }
+    let lanes = router_lanes(OP, experts)?;
+    nonzero(OP, "rows", logits.rows)?;
+    let absent = ctx.absent()?;
+    ctx.fire(
+        Fire::at("linear/moe/route.metal", entry)
+            .apply(Grid::of([lanes, logits.rows, 1], [lanes, 1, 1])),
+        &[
+            logits.arg(),
+            bias.map_or(absent, |b| b.arg()),
+            scale.map_or(absent, |s| s.arg()),
+            routes.arg_mut(),
+            weights.arg_mut(),
+            experts.arg(),
+            top_k.arg(),
+            sink.arg(),
+            scaling.arg(),
+            u32::from(bias.is_some()).arg(),
+            u32::from(scale.is_some()).arg(),
+        ],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn topk_sqrt_softplus(
     ctx: &Ctx<'_>,

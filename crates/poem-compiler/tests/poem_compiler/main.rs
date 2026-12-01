@@ -56,6 +56,7 @@ mod the_gpt_oss_rows_mask_and_score;
 mod the_hunyuan_image_3_rows_bake;
 mod the_inkling_2_import_reads_the_release;
 mod the_inkling_2_rows_bake;
+mod the_inkling_small_import_reads_the_nvfp4_release;
 mod the_ltx_2_rows_bake;
 mod the_ltx_2_vae_bakes;
 mod the_minimax_h3_import_reads_the_fl2va_index;

@@ -219,7 +219,8 @@ impl Run<'_> {
                 &|rows, width| self.partials_for(rows, width),
             ),
             // Inkling's: a relative bias and log scale, the log-sum-exp
-            // landed for the row's sinks.
+            // landed where the row's sinks read it (Inkling 2's), else not
+            // (Inkling 1's).
             Attn::Paged {
                 q,
                 plan,
@@ -229,7 +230,7 @@ impl Run<'_> {
                 kv_heads: _,
                 sm_scale,
                 o,
-                lse: Some(lse),
+                lse,
                 floor: _,
                 mask: _,
                 selection: None,
@@ -252,7 +253,7 @@ impl Run<'_> {
                 self.tensor(*bias)?,
                 *rel,
                 self.tensor(*o)?,
-                self.tensor(*lse)?,
+                lse.map(|lse| self.tensor(lse)).transpose()?,
             ),
             Attn::Paged {
                 q,
@@ -263,7 +264,7 @@ impl Run<'_> {
                 kv_heads,
                 sm_scale,
                 o,
-                lse: Some(lse),
+                lse,
                 floor: _,
                 mask: None,
                 selection: None,
@@ -283,7 +284,7 @@ impl Run<'_> {
                 self.tensor(*bias)?,
                 *rel,
                 self.tensor(*o)?,
-                self.tensor(*lse)?,
+                lse.map(|lse| self.tensor(lse)).transpose()?,
             ),
             Attn::ReplayFloor {
                 positions,

@@ -1973,6 +1973,62 @@ impl Run<'_> {
                 self.put_ints(routes, rows, k, picks);
                 self.put(weights, rows, ws)
             }
+            // Sigmoid scores, the top-k routed experts picked by them plus
+            // the bias where given, then the `sink` experts past them always
+            // taken; every weight the expert's score, times
+            // `scaling · scale / (Σ + 1e-20)` (`moe_topk_sigmoid_sink`).
+            Linear::MoeRoute {
+                ids: None,
+                table: None,
+                logits,
+                bias,
+                scale,
+                hint: None,
+                experts,
+                top_k,
+                score: RouteScore::SigmoidSink { sink, scaling },
+                routes,
+                weights,
+            } => {
+                let l = self.floats(logits)?;
+                let bias = self.opt_floats(bias)?.map(|b| b.v.to_vec());
+                let gain = self.opt_floats(scale)?.map_or(1.0, |g| g.v[0]);
+                let (e, k, s) = (experts as usize, top_k as usize, sink as usize);
+                if l.width != e + s {
+                    return Err(format!(
+                        "the router's row is {} wide, not {e} routed and {s} sink experts",
+                        l.width
+                    ));
+                }
+                let (mut picks, mut ws) = (Vec::new(), Vec::new());
+                for t in 0..l.rows {
+                    let scores: Vec<f32> = l.row(t).iter().map(|v| sigmoid(*v)).collect();
+                    let mut keyed: Vec<f32> = (scores[..e].iter().enumerate())
+                        .map(|(i, s)| s + bias.as_ref().map_or(0.0, |b| b[i]))
+                        .collect();
+                    let mut taken = Vec::with_capacity(k + s);
+                    for _ in 0..k {
+                        let (at, _) = (keyed.iter().copied().enumerate()).fold(
+                            (usize::MAX, f32::NEG_INFINITY),
+                            |b, (i, v)| {
+                                if v > b.1 { (i, v) } else { b }
+                            },
+                        );
+                        keyed[at] = f32::NEG_INFINITY;
+                        taken.push(at);
+                    }
+                    taken.extend(e..e + s);
+                    let sum: f32 = taken.iter().map(|at| scores[*at]).sum();
+                    let factor = scaling * gain / (sum + 1e-20);
+                    for at in taken {
+                        picks.push(at as i32);
+                        ws.push(scores[at] * factor);
+                    }
+                }
+                let rows = l.rows;
+                self.put_ints(routes, rows, k + s, picks);
+                self.put(weights, rows, ws)
+            }
             Linear::MoeSelect {
                 x,
                 bank,

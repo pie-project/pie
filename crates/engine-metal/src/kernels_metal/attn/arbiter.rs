@@ -518,7 +518,7 @@ pub fn relative_prefill_lse(
     bias: Tensor,
     rel: poem_ir::Relative,
     o: Tensor,
-    lse: Tensor,
+    lse: Option<Tensor>,
 ) -> Result<(), Error> {
     kv_heads_agree("attn.paged", pool, head_dim, kv_heads)?;
     super::relative_lse(

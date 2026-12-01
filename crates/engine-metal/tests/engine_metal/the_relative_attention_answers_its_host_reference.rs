@@ -179,7 +179,7 @@ fn the_relative_attention_answers_its_host_reference() {
                 tensor(&bb, m, qh * extent, Dtype::F32),
                 rel,
                 tensor(&y, m, qh * d, Dtype::Bf16),
-                tensor(&lse_plane, m, qh, Dtype::F32),
+                Some(tensor(&lse_plane, m, qh, Dtype::F32)),
             )
             .unwrap();
             frame.commit().unwrap();
@@ -207,6 +207,33 @@ fn the_relative_attention_answers_its_host_reference() {
             assert!(
                 rms < 0.008,
                 "d={d} rows={m} window={window:?} {rel:?}: relative rms {rms}"
+            );
+            // Inkling 1's form lands no log-sum-exp: the same rows.
+            let bare = upload(&vec![0xa5; q.len() * 2 + 64]);
+            let frame = dev.frame().unwrap();
+            attn::arbiter::relative_prefill_lse(
+                &Sink::new(&dev, &frame, &pipes, &handles),
+                RaggedTensor {
+                    data: tensor(&qb, m, qh * d, Dtype::Bf16),
+                    indptr: tensor(&qp, 2, 1, Dtype::I32),
+                },
+                &plan,
+                &pool,
+                window,
+                d as u32,
+                kh as u32,
+                scale,
+                tensor(&bb, m, qh * extent, Dtype::F32),
+                rel,
+                tensor(&bare, m, qh * d, Dtype::Bf16),
+                None,
+            )
+            .unwrap();
+            frame.commit().unwrap();
+            let unlanded = handles.read(bind(&bare), bare.bytes()).unwrap();
+            assert_eq!(
+                unlanded, raw,
+                "d={d} rows={m} window={window:?} {rel:?}: the lse-free form lands other rows"
             );
         }
     }

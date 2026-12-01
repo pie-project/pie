@@ -566,8 +566,9 @@ template <typename T, int D, int V = D>
 }
 
 // `sdpa_paged_decode_lse` with Inkling's relative bias and log scale
-// (`sdpa_paged_decode_body`'s `REL`).
-template <typename T, int D, int V = D>
+// (`sdpa_paged_decode_body`'s `REL`); without `LSE` (Inkling 1's, which
+// folds no sink) the log-sum-exp is not landed and `lse` is not read.
+template <typename T, int D, int V = D, bool LSE = true>
 [[kernel]] [[max_total_threads_per_threadgroup(1024)]] void sdpa_paged_decode_rel(
     const device T* queries     [[buffer(0)]],
     const device T* k_pages     [[buffer(1)]],
@@ -605,7 +606,7 @@ template <typename T, int D, int V = D>
   threadgroup float sum_exp_scores[BN];
   threadgroup float factors[BN];
   threadgroup float final_sum[1];
-  sdpa_paged_decode_body<T, D, V, false, true, 0, false, BN, false, false, true>(
+  sdpa_paged_decode_body<T, D, V, false, LSE, 0, false, BN, false, false, true>(
       queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
       kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
@@ -1220,9 +1221,9 @@ instantiate_sdpa_paged_lse(bfloat16, bfloat, 256, 256)
 instantiate_sdpa_paged_lse(bfloat16, bfloat, 512, 512)
 
 
-#define instantiate_sdpa_paged_rel(name, itype, d, v)                      \
-  template [[host_name("sdpa_paged_decode_rel_" #name "_d_" #d)]]          \
-  [[kernel]] void sdpa_paged_decode_rel<itype, d, v>(                      \
+#define instantiate_sdpa_paged_rel_as(host, lse, name, itype, d, v)      \
+  template [[host_name(host #name "_d_" #d)]]                              \
+  [[kernel]] void sdpa_paged_decode_rel<itype, d, v, lse>(                 \
       const device itype*, const device itype*, const device itype*,       \
       device itype*, const constant int&, const device int*,               \
       const device int*, const device uint*, const device uint*,           \
@@ -1231,6 +1232,9 @@ instantiate_sdpa_paged_lse(bfloat16, bfloat, 512, 512)
       const constant int&, const device itype*, device float*,             \
       PIE_KV_LAYOUT_TYPES const device float*, const constant int&,        \
       const constant float&, const constant float&, uint3, uint3, uint, uint);
+#define instantiate_sdpa_paged_rel(name, itype, d, v)                      \
+  instantiate_sdpa_paged_rel_as("sdpa_paged_decode_rel_", true, name, itype, d, v) \
+  instantiate_sdpa_paged_rel_as("sdpa_paged_decode_rel_nolse_", false, name, itype, d, v)
 
 instantiate_sdpa_paged_rel(bfloat16, bfloat, 64, 64)
 instantiate_sdpa_paged_rel(bfloat16, bfloat, 128, 128)

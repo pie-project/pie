@@ -112,6 +112,10 @@ SPECS = [
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.e4m3),
+            # Attention, norms, convs, the router and the tables in bf16;
+            # the MLPs (dense, routed and shared) as 4-bit affine codes, from
+            # the bf16 or NVFP4 release alike.
+            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
         ],
     ),
     spec(
@@ -147,6 +151,7 @@ SPECS = [
         schema = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
         ],
     ),
 ]
@@ -177,7 +182,7 @@ def dense_mlp(c, w):
 
     return module(s, forward)
 
-def moe_mlp(c, w):
+def moe_mlp(c, w, bank_dt):
     bank = c.experts + c.sink
     mi = c.moe_inter
     fan = c.top_k + c.sink
@@ -185,9 +190,9 @@ def moe_mlp(c, w):
         router = linear(c.hidden, bank, w),
         bias = weight([c.experts], dtype.f32),
         scale = weight([1], dtype.f32),
-        gate = expert_bank(bank, mi, c.hidden, w),
-        up = expert_bank(bank, mi, c.hidden, w),
-        down = expert_bank(bank, c.hidden, mi, w),
+        # Each expert's gate rows, then its up rows.
+        gate_up = expert_bank(bank, 2 * mi, c.hidden, bank_dt),
+        down = expert_bank(bank, c.hidden, mi, bank_dt),
     )
 
     def forward(s, x):
@@ -199,13 +204,13 @@ def moe_mlp(c, w):
             bias = s.bias,
             scale = s.scale,
         )
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, fan)
-        hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, fan))
+        gate_up = ops.linear.moe_matmul_select(x, s.gate_up, routes, fan)
+        hidden = glu(gate_up, gating.swiglu(), mi)
         return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, routes, fan), weights)
 
     return module(s, forward)
 
-def decoder_layer(l, c, w, kv_dt):
+def decoder_layer(l, c, w, mlp_dt, kv_dt):
     hd = c.head_dim
     q_w = c.heads * hd
     r_w = c.heads * c.d_rel
@@ -235,7 +240,7 @@ def decoder_layer(l, c, w, kv_dt):
         # A layer's keys and values, two planes of its kv heads a token.
         kv = state([tokens, 2, kv_heads, hd], kv_dt),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = dense_mlp(c, w) if l < c.dense_layers else moe_mlp(c, w),
+        mlp = dense_mlp(c, mlp_dt) if l < c.dense_layers else moe_mlp(c, w, mlp_dt),
         lora_a = lora_a,
         lora_b = lora_b,
     )
@@ -283,7 +288,10 @@ def decoder_layer(l, c, w, kv_dt):
 # experts with sink experts always taken.
 
 def model(c, deploy):
-    w = roles(deploy, "w", exact = True).w
+    # One dtype for every weight, or attention's and the tables' then the
+    # MLPs' (dense, routed and shared).
+    r = roles(deploy, "w", "mlp")
+    w, mlp_dt = r.w, r.mlp
     head_scale = f32(1.0 / f32(c.mup))
     n_layers = deploy.layers or c.layers
     has_local = n_layers > 0 and c.global_every > 1
@@ -296,7 +304,7 @@ def model(c, deploy):
     s = struct(
         embed = embed(c.embed_vocab, c.hidden, w),
         embed_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        layers = [decoder_layer(l, c, w, deploy.kv) for l in range(n_layers)],
+        layers = [decoder_layer(l, c, w, mlp_dt, deploy.kv) for l in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         unembed = linear(c.hidden, c.vocab, w),
     )
@@ -319,6 +327,31 @@ def model(c, deploy):
 
 # How an Inkling checkpoint is laid out: the language model under
 # `model.llm.`, its MLPs' gate and up projections interleaved row by row.
+
+# An NVFP4 expert bank (ModelOpt's: e2m1 codes two a byte, an e4m3 scale a
+# 16 along each row, an f32 scale an expert), its first `count` experts and,
+# with `rows`, those rows of each in that order, widened to bf16, one kernel
+# op a tensor:
+# the codes times their block scales (exact in bf16), times the expert's
+# scale, rounded once.
+
+def nvfp4_widened(reads, name, count, rows = None):
+    dims = shape(name)
+    out_rows = dims[1] if rows == None else len(rows)
+    kept = lambda expr: expr if count == dims[0] else expr.slice(0, 0, count)
+    cut = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
+    at = name
+    F32 = raw(dtype.f32)
+    BF16 = raw(dtype.bf16)
+    reads.push(tensor(at + ".codes", cut(src(name)), raw(dtype.u8), internal = True))
+    codes = out(at + ".codes").transmute([count, out_rows, 2 * dims[2]], encoding(dtype.nvfp4))
+    reads.extend([
+        tensor(at + ".scales", cut(src(name + ".scale")).cast(F32), F32, internal = True),
+        tensor(at + ".blocked", codes.scale_by(out(at + ".scales")), BF16, internal = True),
+        tensor(at + ".gain", kept(src(name + ".scale2")).transmute([count, 1, 1], F32), F32, shape = [count, 1, 1], internal = True),
+        tensor(at + ".bf16", out(at + ".blocked").scale_by(out(at + ".gain")), BF16, internal = True),
+    ])
+    return out(at + ".bf16")
 
 def checkpoints(m):
     c = m.spec
@@ -357,15 +390,32 @@ def checkpoints(m):
                 reads.read(f.down, n("mlp.w2_md.weight"))
                 reads.read(f.scale, n("mlp.global_scale"))
                 continue
-            reads.read(f.router, n("mlp.gate.weight"))
-            reads.read(f.bias, n("mlp.gate.bias"))
+            # A miniature's first experts, and the router's sink rows after
+            # the release's every expert.
+            stored = shape(n("mlp.gate.bias"))[0]
+            first = lambda expr: expr if c.experts == stored else expr.slice(0, 0, c.experts)
+            router = src(n("mlp.gate.weight"))
+            if c.experts == stored:
+                reads.read_expr(f.router, router)
+            else:
+                reads.read_expr(f.router, concat(0, [router.slice(0, 0, c.experts), router.slice(0, stored, c.sink)]))
+            reads.read_expr(f.bias, first(src(n("mlp.gate.bias"))))
             reads.read(f.scale, n("mlp.gate.global_scale"))
-            w13 = [src(n("mlp.experts.w13_weight")), src(n("mlp.shared_experts.shared_w13_weight"))]
-            reads.read_expr(f.gate, concat(0, [x.stride(1, 0, c.moe_inter, 2) for x in w13]))
-            reads.read_expr(f.up, concat(0, [x.stride(1, 1, c.moe_inter, 2) for x in w13]))
-            reads.read_expr(f.down, concat(0, [
-                src(n("mlp.experts.w2_weight")),
-                src(n("mlp.shared_experts.shared_w2_weight")),
-            ]))
+            shared_w13 = src(n("mlp.shared_experts.shared_w13_weight"))
+            shared_w2 = src(n("mlp.shared_experts.shared_w2_weight"))
+            w13, w2 = n("mlp.experts.w13_weight"), n("mlp.experts.w2_weight")
+            # A w13's gate rows (its even ones), then its up rows.
+            apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
+            if has(w13 + ".scale"):
+                # NVFP4 (the release's routed experts past layer 2): the rows
+                # gathered from the stored codes and scales, widened.
+                gate_up = nvfp4_widened(reads, w13, c.experts, apart)
+                down = nvfp4_widened(reads, w2, c.experts)
+            else:
+                gate_up = first(src(w13)).gather(1, apart)
+                down = first(src(w2))
+            # The routed experts, then the shared ones.
+            reads.read_expr(f.gate_up, concat(0, [gate_up, shared_w13.gather(1, apart)]))
+            reads.read_expr(f.down, concat(0, [down, shared_w2]))
 
     return [checkpoint("hf", extra = huggingface)]

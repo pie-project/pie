@@ -60,6 +60,13 @@ const SDPA_DECODE_REL: [&str; 4] = [
     "",
 ];
 
+const SDPA_DECODE_REL_NOLSE: [&str; 4] = [
+    "sdpa_paged_decode_rel_nolse_bfloat16_d_64",
+    "sdpa_paged_decode_rel_nolse_bfloat16_d_128",
+    "sdpa_paged_decode_rel_nolse_bfloat16_d_256",
+    "",
+];
+
 const SDPA_TILED_LSE: [&str; 4] = [
     "sdpa_paged_tiled_lse_bfloat16_d_64",
     "sdpa_paged_tiled_lse_bfloat16_d_128",
@@ -512,7 +519,7 @@ pub fn relative_lse(
     bias: Tensor,
     rel: poem_ir::Relative,
     o: Tensor,
-    lse: Tensor,
+    lse: Option<Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "attn.paged";
     dtype_dispatch!(OP, q.dtype, { Bf16 => () });
@@ -523,7 +530,12 @@ pub fn relative_lse(
         ));
     }
     let shape = Paged::of(OP, q, pool, window, true, head_dim)?;
-    let entry = SDPA_DECODE_REL[head_point(OP, head_dim, &SDPA_WIDTHS)?];
+    let table = if lse.is_some() {
+        &SDPA_DECODE_REL
+    } else {
+        &SDPA_DECODE_REL_NOLSE
+    };
+    let entry = table[head_point(OP, head_dim, &SDPA_WIDTHS)?];
     if entry.is_empty() {
         return Err(refuse(
             OP,
@@ -536,7 +548,13 @@ pub fn relative_lse(
             && u64::from(bias.width) == u64::from(shape.q_heads) * u64::from(rel.extent),
         "`{OP}`'s relative bias is `extent` f32 a head a row"
     );
-    lse_plane(OP, lse, &shape);
+    if let Some(lse) = lse {
+        lse_plane(OP, lse, &shape);
+    }
+    let lse_arg = match lse {
+        Some(lse) => lse.arg_mut(),
+        None => ctx.absent()?,
+    };
     let mut args = vec![
         q.arg(),
         pool.keys.arg(),
@@ -555,7 +573,7 @@ pub fn relative_lse(
         plan.mask_enabled.arg(),
         shape.window.arg(),
         ctx.absent()?,
-        lse.arg_mut(),
+        lse_arg,
     ];
     args.extend(pool.page_args());
     args.extend([

@@ -960,11 +960,32 @@ impl Run<'_> {
             }
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
+            // Inkling's: sink experts past the routed top-k, always taken.
+            Linear::MoeRoute {
+                ids: None,
+                table: None,
+                logits,
+                bias,
+                scale,
+                hint: None,
+                experts,
+                top_k,
+                score: poem_ir::RouteScore::SigmoidSink { sink, scaling },
+                routes,
+                weights,
+            } => linear::moe::topk_sigmoid_sink(
+                self.ctx(),
+                self.tensor(*logits)?,
+                bias.map(|b| self.tensor(b)).transpose()?,
+                scale.map(|s| self.tensor(s)).transpose()?,
+                *experts,
+                *top_k,
+                *sink,
+                *scaling,
+                self.tensor(*routes)?,
+                self.tensor(*weights)?,
+            ),
             Linear::BatchedMatmul { .. }
-            | Linear::MoeRoute {
-                score: poem_ir::RouteScore::SigmoidSink { .. },
-                ..
-            }
             | Linear::Matmul {
                 quant: Some(_),
                 logits: false,
