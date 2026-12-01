@@ -335,7 +335,7 @@ struct Staged {
     mrope: Option<crate::kernels_cuda::Tensor>,
     group_masks: Vec<crate::inputs::GroupMaskHandles>,
     inputs: Vec<crate::run::InputBinding>,
-    slots: SlotTable,
+    slots: std::sync::Arc<SlotTable>,
     caches: CacheTable,
     paging: Paging,
 }
@@ -746,8 +746,11 @@ impl FireCtx<'_> {
         )?;
         self.lay_capture(p)?;
         if let Some(ep) = self.ep {
-            ep.seats(forked)
-                .seat(ep.wire(), p.composition.bucket(), &mut slots);
+            ep.seats(forked).seat(
+                ep.wire(),
+                p.composition.bucket(),
+                std::sync::Arc::make_mut(&mut slots),
+            );
         }
         for land in &p.merge_lands {
             let Some(column) = slots.slots[land.merge.0 as usize] else {
