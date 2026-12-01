@@ -66,6 +66,15 @@ pub struct Recorder {
     /// A fire arming makes to learn a stated composition's key, not to
     /// capture it (`Bodies::state_eager`).
     stating: bool,
+    /// What each body weighed when this load first captured it. A re-arm of
+    /// the same lattice (`Shell::rearm_bodies`, the measuring refit) is
+    /// allowed exactly what the arming before it took, and re-captures the
+    /// same graphs: weighed again, a peer process sharing the card would
+    /// move the figure (its own captures land beside them), and a re-arm
+    /// held to the old total would give back its widest buckets. A bucket
+    /// re-armed for a new kernel choice (`Bodies::forget_bodies_at`) is
+    /// weighed afresh.
+    weighed: HashMap<BodyKey, usize>,
 }
 
 /// Whether a sealed-map decline is worth a log line: the first fire of each
@@ -969,6 +978,8 @@ impl Bodies {
     pub fn forget_bodies_at(&mut self, bucket: u32) {
         self.map.forget_bucket(bucket);
         self.recorder.sealed_seen.retain(|key| key.bucket != bucket);
+        // Re-armed for another kernel choice: its graphs are new, weighed anew.
+        self.recorder.weighed.retain(|key, _| key.bucket != bucket);
     }
 
     /// Parks all recorded bodies and capture-refusal metadata for `buckets`
@@ -1390,6 +1401,8 @@ impl Bodies {
         // The body is not launched again here: a fire that folds rows into
         // a recurrent state (or appends to anything in place) would fold
         // them twice.
+        // A body this load weighed before keeps that weight.
+        let bytes = bytes.map(|took| *self.recorder.weighed.entry(key.clone()).or_insert(took));
         self.insert_body(
             key,
             Body {
