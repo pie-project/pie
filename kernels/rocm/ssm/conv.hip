@@ -340,4 +340,91 @@ __global__ void ssm_conv1d_state_commit(const bf16* __restrict__ x, StateRows ro
     }
 }
 
+// The short conv with each row's own taps (Inkling 2's dynamic conv on its
+// full-attention layers' keys and values): `own` holds `groups` runs of `K`
+// taps a row, each run added to the weight's taps of one of `groups` equal
+// runs of channels; the sum lands with the row's input added back
+// (`conv(x) + x`). `ssm_conv1d_chunked`'s walk at dilation 1; its window is
+// committed after by `ssm_conv1d_state_commit`, as that kernel's is.
+template <class T>
+__global__ void ssm_short_conv_own_chunked(const T* __restrict__ x, const T* __restrict__ weight,
+                                           const T* __restrict__ own, int groups, T* __restrict__ y,
+                                           StateRows rows, const u32* __restrict__ indptr, int C, int K,
+                                           const int* __restrict__ commit_len, const int* __restrict__ begin_at,
+                                           const u32* __restrict__ win, int lanes_stated) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int lanes = win != nullptr ? static_cast<int>(win[2]) : lanes_stated;
+    if (lanes <= 0) return;
+    const int total = static_cast<int>(indptr[lanes]);
+    const int tile0 = blockIdx.y * kConvRows;
+    if (tile0 >= total) return;
+    const int tile_end = min(tile0 + kConvRows, total);
+    const long long row0 = win != nullptr ? static_cast<long long>(win[1]) : 0;
+    const int g = c / (C / groups);
+
+    int lo = 0, hi = lanes - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (static_cast<int>(indptr[mid]) <= tile0) lo = mid; else hi = mid - 1;
+    }
+    for (int r = lo; r < lanes; ++r) {
+        if (static_cast<int>(indptr[r]) >= tile_end) break;
+        const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
+        const Span s = span_of(indptr, r, rl, commit_len, begin_at);
+        if (s.n <= 0) continue;
+        const i32* rid = rows.row(rl);
+        if (rid[0] < 0) continue;
+        const T* xr = x + (s.t0 + row0) * C;
+        T* yr = y + (s.t0 + row0) * C;
+        const T* ownr = own + (s.t0 + row0) * groups * K;
+        const int cs = rows.atoms;
+        const int ci = c % cs;
+        const T* state = rows.piece<const T>(rid, c / cs);
+        for (int t = max(tile0, s.t0) - s.t0; t < min(tile_end, s.t0 + s.n) - s.t0; ++t) {
+            const T* taps = ownr + (static_cast<long long>(t) * groups + g) * K;
+            float acc = 0.f;
+            for (int k = 0; k < K; ++k) {
+                const int src = t - (K - 1 - k);
+                const float xv = src < 0 ? to_f32(state[(K + src) * cs + ci])
+                                         : to_f32(xr[static_cast<long long>(src) * C + c]);
+                acc += (to_f32(weight[c * K + k]) + to_f32(taps[k])) * xv;
+            }
+            const float xn = to_f32(xr[static_cast<long long>(t) * C + c]);
+            yr[static_cast<long long>(t) * C + c] = from_f32<T>(acc + xn);
+        }
+    }
+}
+
+// `ssm_conv1d_update` (a row a lane, dilation 1) with each row's own taps,
+// as above.
+template <class T>
+__global__ void ssm_short_conv_own_update(const T* __restrict__ x, const T* __restrict__ weight,
+                                          const T* __restrict__ own, int groups, StateRows rows,
+                                          T* __restrict__ y, int R, int C, int K, bool write_state,
+                                          const u8* __restrict__ mask, const u32* __restrict__ win) {
+    const int r = blockIdx.y;
+    if (r >= R || (win != nullptr && r >= static_cast<int>(win[0]))) return;
+    const long long row = win != nullptr ? r + static_cast<long long>(win[1]) : r;
+    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
+    const i32* rid = rows.row(rl);
+    if (rid[0] < 0) return;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int cs = rows.atoms;
+    const int ci = c % cs;
+    T* state = rows.piece<T>(rid, c / cs);
+    const T* taps = own + (row * groups + c / (C / groups)) * K;
+    const float xn = to_f32(x[row * C + c]);
+    float acc = 0.f;
+    for (int k = 0; k < K; ++k) {
+        const float xv = k < K - 1 ? to_f32(state[(k + 1) * cs + ci]) : xn;
+        acc += (to_f32(weight[c * K + k]) + to_f32(taps[k])) * xv;
+    }
+    y[row * C + c] = from_f32<T>(acc + xn);
+    if (!folds(write_state, mask, rl)) return;
+    for (int k = 0; k < K - 1; ++k) state[k * cs + ci] = state[(k + 1) * cs + ci];
+    state[(K - 1) * cs + ci] = from_f32<T>(xn);
+}
+
 }  // namespace pie::attn

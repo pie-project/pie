@@ -600,37 +600,166 @@ pub fn causal_conv1d_chunked(
     )
 }
 
-/// `kernels_cuda::ssm::short_conv_own`: a short conv with each row's own
-/// taps (`coeff`) added to the weight's per channel group. No HIP kernel
-/// carries per-row taps yet; refused by name.
-pub fn short_conv_own(
-    _ctx: &Ctx,
-    _x: Tensor,
-    _weight: Tensor,
-    _coeff: Tensor,
-    _state: &RecurrentPool,
-    _conv_width: u32,
-    _y: &mut Tensor,
-) -> Result<(), Error> {
-    Err(Error::Unsupported {
-        op: "ssm.short_conv",
-    })
+/// The taps a row carries for each of `groups` equal runs of channels:
+/// `coeff` is the rows' dtype, `[rows, groups * conv_width]`.
+fn own_taps(op: &'static str, coeff: Tensor, x: Tensor, conv_width: u32) -> Result<i32, Error> {
+    let groups = coeff.width / conv_width.max(1);
+    if coeff.dtype != x.dtype
+        || coeff.rows != x.rows
+        || groups == 0
+        || !coeff.width.is_multiple_of(conv_width)
+        || !x.width.is_multiple_of(groups)
+        || conv_width > 8
+    {
+        return Err(refuse(
+            op,
+            format!(
+                "a row's own taps are the rows' dtype, a run of {conv_width} (at most 8) for each \
+                 of an equal split of {} channels; these are {:?} [{}, {}]",
+                x.width, coeff.dtype, coeff.rows, coeff.width
+            ),
+        ));
+    }
+    stated(op, groups)
 }
 
-/// `kernels_cuda::ssm::short_conv_own_chunked`: [`short_conv_own`] over a
-/// ragged prefill. Refused by name, as it is.
-pub fn short_conv_own_chunked(
-    _ctx: &Ctx,
-    _x: RaggedTensor,
-    _weight: Tensor,
-    _coeff: Tensor,
-    _state: &RecurrentPool,
-    _conv_width: u32,
-    _y: &mut Tensor,
+/// [`short_conv`] with each row's own taps added to the weight's (Inkling 2's
+/// dynamic conv): a row a lane.
+pub fn short_conv_own(
+    ctx: &Ctx,
+    x: Tensor,
+    weight: Tensor,
+    coeff: Tensor,
+    state: &RecurrentPool,
+    conv_width: u32,
+    y: &mut Tensor,
 ) -> Result<(), Error> {
-    Err(Error::Unsupported {
-        op: "ssm.short_conv_chunked",
-    })
+    const OP: &str = "ssm.short_conv";
+    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
+    let (channels, c, k) = conv_extents(OP, x, y, conv_width)?;
+    let groups = own_taps(OP, coeff, x, conv_width)?;
+    let n = nonzero(OP, "rows", x.rows)?;
+    seated(
+        OP,
+        state,
+        "ssm_causal_conv1d_update_batched",
+        true,
+        false,
+        false,
+    )?;
+    let rows = state.rows(OP, state.conv_slab, state.conv_stride, channels)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            CONV_FILE,
+            "::pie::attn::ssm_short_conv_own_update<::pie::bf16>",
+        ))
+        .apply(Launch::grid(
+            [channels.div_ceil(CONV_UPDATE_BLOCK), n, 1],
+            [CONV_UPDATE_BLOCK, 1, 1],
+        )),
+        &[
+            x.arg(),
+            weight.arg(),
+            coeff.arg(),
+            groups.arg(),
+            rows.arg(),
+            y.arg(),
+            stated(OP, n)?.arg(),
+            c.arg(),
+            k.arg(),
+            state.write_state.arg(),
+            state.write_state_mask.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+/// [`short_conv_own`] over a ragged prefill: the rows convolve with their
+/// own taps, and the window is committed after as the plain conv's is.
+pub fn short_conv_own_chunked(
+    ctx: &Ctx,
+    x: RaggedTensor,
+    weight: Tensor,
+    coeff: Tensor,
+    state: &RecurrentPool,
+    conv_width: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.short_conv_chunked";
+    const TILE_BLOCK: u32 = 128;
+    const CONV_TT: u32 = 32;
+    dtype_dispatch!(OP, x.data.dtype, { Bf16 => () });
+    let (channels, c, k) = conv_extents(OP, x.data, y, conv_width)?;
+    let groups = own_taps(OP, coeff, x.data, conv_width)?;
+    let lanes = requests(OP, x)?;
+    seated(
+        OP,
+        state,
+        "ssm_causal_conv1d_chunked_batched",
+        true,
+        true,
+        true,
+    )?;
+    let rows = state.rows(OP, state.conv_slab, state.conv_stride, channels)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            CONV_FILE,
+            "::pie::attn::ssm_short_conv_own_chunked<::pie::bf16>",
+        ))
+        .apply(Launch::grid(
+            [
+                channels.div_ceil(TILE_BLOCK),
+                x.data.rows.div_ceil(CONV_TT).max(1),
+                1,
+            ],
+            [TILE_BLOCK, 1, 1],
+        )),
+        &[
+            x.data.arg(),
+            weight.arg(),
+            coeff.arg(),
+            groups.arg(),
+            y.arg(),
+            rows.arg(),
+            x.indptr.arg(),
+            c.arg(),
+            k.arg(),
+            state.commit_len.arg(),
+            state.begin_at.arg(),
+            ctx.stage(),
+            stated(OP, lanes)?.arg(),
+        ],
+    )?;
+    if !state.write_state {
+        return Ok(());
+    }
+    let one = stated(OP, 1u32)?;
+    let [snap, snap_rows, snap_slots] = state.snapshots.args();
+    ctx.fire(
+        OP,
+        Fire::at(kernel(CONV_FILE, "::pie::attn::ssm_conv1d_state_commit")).apply(Launch::grid(
+            [channels.div_ceil(TILE_BLOCK), lanes, 1],
+            [TILE_BLOCK, 1, 1],
+        )),
+        &[
+            x.data.arg(),
+            rows.arg(),
+            x.indptr.arg(),
+            c.arg(),
+            k.arg(),
+            one.arg(),
+            state.write_state_mask.arg(),
+            state.commit_len.arg(),
+            state.begin_at.arg(),
+            snap,
+            snap_rows,
+            snap_slots,
+            ctx.stage(),
+            stated(OP, lanes)?.arg(),
+        ],
+    )
 }
 
 pub fn short_conv_chunked(
