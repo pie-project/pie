@@ -11,7 +11,6 @@ impl DispatchSsm for Run<'_> {
 }
 
 impl Run<'_> {
-    #[cfg(not(feature = "rocm"))]
     fn try_ssm_primitive(
         &mut self,
         op: &'static str,
@@ -41,7 +40,6 @@ impl Run<'_> {
             })
     }
 
-    #[cfg(not(feature = "rocm"))]
     fn plain_state(pool: &crate::kernels_cuda::RecurrentPool) -> bool {
         pool.write_state_mask.is_absent()
             && pool.commit_len.is_absent()
@@ -49,7 +47,6 @@ impl Run<'_> {
             && pool.snapshots.count == 0
     }
 
-    #[cfg(not(feature = "rocm"))]
     #[allow(clippy::too_many_arguments)]
     fn try_causal_conv1d_primitive(
         &mut self,
@@ -130,7 +127,6 @@ impl Run<'_> {
                         );
                     }
                     let pool = one_token(self.recurrent_absolute(*state));
-                    #[cfg(not(feature = "rocm"))]
                     if self.try_causal_conv1d_primitive(
                         *x,
                         *weight,
@@ -171,7 +167,6 @@ impl Run<'_> {
                 }
                 self.rs_move("ssm.causal_conv1d", *x, self.tensor(*x))?;
                 let tail = self.recurrent_tail_absolute(*state);
-                #[cfg(not(feature = "rocm"))]
                 if tail.is_none() {
                     let r_lanes = self.ragged_lanes(*x);
                     let r_q = self.ragged_q(*x);
@@ -278,7 +273,6 @@ impl Run<'_> {
             } => {
                 if self.is_step_window() {
                     let pool = one_token(self.recurrent_absolute(*state));
-                    #[cfg(not(feature = "rocm"))]
                     if self.try_causal_conv1d_primitive(
                         *x,
                         *weight,
@@ -305,7 +299,6 @@ impl Run<'_> {
                 }
                 self.rs_move("ssm.causal_conv1d", *x, self.tensor(*x))?;
                 let tail = self.recurrent_tail_absolute(*state);
-                #[cfg(not(feature = "rocm"))]
                 if tail.is_none() {
                     let r_lanes = self.ragged_lanes(*x);
                     let r_q = self.ragged_q(*x);
@@ -383,7 +376,6 @@ impl Run<'_> {
                         );
                     }
                     let pool = one_token(self.recurrent_absolute(*state));
-                    #[cfg(not(feature = "rocm"))]
                     if Self::plain_state(&pool)
                         && pool.slab.dtype == dtype::Dtype::Bf16
                         && *k_dim > 0
@@ -456,7 +448,6 @@ impl Run<'_> {
                     self.rs_move("ssm.gated_delta", ba, self.tensor(ba))?;
                 }
                 let tail = self.recurrent_tail_absolute(*state);
-                #[cfg(not(feature = "rocm"))]
                 if tail.is_none() && self.rs_planes().is_none() && *k_dim > 0 && *v_heads > 0 {
                     let r_lanes = self.ragged_lanes(*qkv);
                     let r_q = self.ragged_q(*qkv);
@@ -572,7 +563,6 @@ impl Run<'_> {
                         );
                     }
                     let pool = one_token(self.recurrent(*state));
-                    #[cfg(not(feature = "rocm"))]
                     if Self::plain_state(&pool)
                         && pool.slab.dtype == dtype::Dtype::F32
                         && self.try_ssm_primitive(
@@ -637,7 +627,6 @@ impl Run<'_> {
                 self.rs_move("ssm.kda", *f, self.tensor(*f))?;
                 self.rs_move("ssm.kda", *b, self.tensor(*b))?;
                 let tail = self.recurrent_tail_absolute(*state);
-                #[cfg(not(feature = "rocm"))]
                 if tail.is_none() && self.rs_planes().is_none() {
                     let r_lanes = self.ragged_lanes(*mixed);
                     let r_q = self.ragged_q(*mixed);
@@ -766,7 +755,6 @@ impl Run<'_> {
                 let (dt_t, z_t) = (self.tensor(*dt), self.tensor(*z));
                 if !chunked {
                     let pool = one_token(self.recurrent(*state));
-                    #[cfg(not(feature = "rocm"))]
                     if Self::plain_state(&pool)
                         && pool.slab.dtype == dtype::Dtype::F32
                         && self.try_ssm_primitive(
@@ -810,7 +798,6 @@ impl Run<'_> {
                         &mut self.tensor(*y),
                     );
                 }
-                #[cfg(not(feature = "rocm"))]
                 if self.recurrent_tail_absolute(*state).is_none() && self.rs_planes().is_none() {
                     let r_lanes = self.ragged_lanes(*xbc);
                     let r_q = self.ragged_q(*xbc);
@@ -885,7 +872,6 @@ impl Run<'_> {
                 group,
                 y,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 {
                     let r_win = self.ragged(*x);
                     let r_q = self.ragged_q(*x);

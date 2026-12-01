@@ -28,7 +28,6 @@ impl DispatchElemwise for Run<'_> {
 }
 
 impl Run<'_> {
-    #[cfg(not(feature = "rocm"))]
     fn try_elemwise_primitive(
         &mut self,
         op: &'static str,
@@ -65,7 +64,6 @@ impl Run<'_> {
             })
     }
 
-    #[cfg(not(feature = "rocm"))]
     #[allow(clippy::too_many_arguments)]
     fn try_elemwise_rope(
         &mut self,
@@ -201,8 +199,6 @@ impl Run<'_> {
         op: &Elemwise,
         unwindowed: bool,
     ) -> Result<(), crate::kernels_cuda::Error> {
-        #[cfg(feature = "rocm")]
-        let _ = unwindowed;
         match op {
             Elemwise::Rope {
                 q,
@@ -304,7 +300,6 @@ impl Run<'_> {
                 let k_out_id = k_out.unwrap_or(*k);
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
                 let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
-                #[cfg(not(feature = "rocm"))]
                 if self.try_elemwise_rope(
                     *q_out,
                     Some(k_out_id),
@@ -354,7 +349,6 @@ impl Run<'_> {
                 let k_out_id = k_out.unwrap_or(*k);
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
                 let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
-                #[cfg(not(feature = "rocm"))]
                 if self.try_elemwise_rope(
                     *q_out,
                     Some(k_out_id),
@@ -420,12 +414,11 @@ impl Run<'_> {
                 let k_out_id = k_out.unwrap_or(*k);
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
                 let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
-                #[cfg(not(feature = "rocm"))]
                 {
                     let mode = match form {
                         MropeForm::Interleaved => "mrope_interleaved",
                         MropeForm::Blocked => "mrope_blocked",
-                        MropeForm::Split => unreachable!(),
+                        MropeForm::Split => "mrope_split",
                     };
                     if self.try_elemwise_rope(
                         *q_out,
@@ -475,7 +468,6 @@ impl Run<'_> {
                 ..
             } => {
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
-                #[cfg(not(feature = "rocm"))]
                 if self.try_elemwise_rope(
                     *q_out,
                     None,
@@ -525,7 +517,6 @@ impl Run<'_> {
                 ..
             } => {
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
-                #[cfg(not(feature = "rocm"))]
                 {
                     let yarn_params = match yarn {
                         Some(y)
@@ -614,7 +605,6 @@ impl Run<'_> {
                 let k_out_id = k_out.unwrap_or(*k);
                 let mut q_dst = self.inplace_target("elemwise.rope", *q, *q_out)?;
                 let mut k_dst = self.inplace_target("elemwise.rope", *k, k_out_id)?;
-                #[cfg(not(feature = "rocm"))]
                 if *original_max_position > 0
                     && i32::try_from(*head_dim).is_ok()
                     && i32::try_from(*original_max_position).is_ok()
@@ -673,7 +663,6 @@ impl Run<'_> {
                 bidirectional,
                 y,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 {
                     let directional_buckets = if *bidirectional {
                         *num_buckets / 2
@@ -729,7 +718,6 @@ impl Run<'_> {
                     && xt.width == zt.width
                     && yt.rows == zt.rows
                     && yt.width == zt.width;
-                #[cfg(not(feature = "rocm"))]
                 if same_shape_dtype {
                     let op_name = match binary {
                         poem_ir::BinaryOp::Add => Some("add"),
@@ -787,7 +775,6 @@ impl Run<'_> {
             Elemwise::Cast { x, y } => {
                 let src = self.tensor(*x);
                 let mut dst = self.tensor(*y);
-                #[cfg(not(feature = "rocm"))]
                 {
                     let aligned16 = (src.ptr & 15) == 0 && (dst.ptr & 15) == 0;
                     if self.try_elemwise_primitive(
@@ -818,7 +805,6 @@ impl Run<'_> {
                         xt.dtype,
                         poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16 | poem_ir::Dtype::F32
                     );
-                #[cfg(not(feature = "rocm"))]
                 if fast_dt {
                     let op_name = match op {
                         poem_ir::UnaryOp::Silu => Some("silu"),
@@ -916,7 +902,6 @@ impl Run<'_> {
                 head_dim,
                 x_out,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 {
                     let form_id = match form {
                         RopeForm::Interleaved => 0u32,

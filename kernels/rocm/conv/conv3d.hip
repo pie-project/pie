@@ -132,12 +132,12 @@ __device__ __forceinline__ void gather8(const bf16* __restrict__ row, int c, int
 // A 64x64 output tile a block of 256 threads, 4x4 a thread; K staged 32 at a
 // time through LDS as f32.
 template <bool VEC>
-__global__ __launch_bounds__(kDirectThreads) void conv3d_direct(const bf16* __restrict__ x,
-                                                                const int* __restrict__ grid,
-                                                                const bf16* __restrict__ w,
-                                                                const float* __restrict__ bias,
-                                                                const bf16* __restrict__ cache, bf16* __restrict__ o,
-                                                                const int* __restrict__ o_grid, ConvGeom g) {
+__device__ __forceinline__ void conv3d_direct_impl(const bf16* __restrict__ x,
+                                                   const int* __restrict__ grid,
+                                                   const bf16* __restrict__ w,
+                                                   const float* __restrict__ bias,
+                                                   const bf16* __restrict__ cache, bf16* __restrict__ o,
+                                                   const int* __restrict__ o_grid, ConvGeom g) {
     __shared__ __attribute__((aligned(16))) float As[kDirectBK][kDirectTM];
     __shared__ __attribute__((aligned(16))) float Bs[kDirectBK][kDirectTN];
 
@@ -234,6 +234,16 @@ __global__ __launch_bounds__(kDirectThreads) void conv3d_direct(const bf16* __re
     }
 }
 
+template <bool VEC>
+__global__ __launch_bounds__(kDirectThreads) void conv3d_direct(const bf16* __restrict__ x,
+                                                                const int* __restrict__ grid,
+                                                                const bf16* __restrict__ w,
+                                                                const float* __restrict__ bias,
+                                                                const bf16* __restrict__ cache, bf16* __restrict__ o,
+                                                                const int* __restrict__ o_grid, ConvGeom g) {
+    conv3d_direct_impl<VEC>(x, grid, w, bias, cache, o, o_grid, g);
+}
+
 constexpr int kMfmaTM = 64;
 constexpr int kMfmaTN = 64;
 constexpr int kMfmaBK = 32;
@@ -248,11 +258,11 @@ typedef u32 Stage8 __attribute__((ext_vector_type(4)));
 // A 64x64 output tile a block of four wavefronts, 32x32 (2x2 MFMA tiles) a
 // wavefront; K staged 32 at a time through LDS as bf16. Needs C_in % 8 == 0
 // and 16-byte planes: an 8-channel chunk is then wholly in or out of range.
-__global__ __launch_bounds__(kMfmaThreads) void conv3d_mfma(const bf16* __restrict__ x, const int* __restrict__ grid,
-                                                            const bf16* __restrict__ w,
-                                                            const float* __restrict__ bias,
-                                                            const bf16* __restrict__ cache, bf16* __restrict__ o,
-                                                            const int* __restrict__ o_grid, ConvGeom g) {
+__device__ __forceinline__ void conv3d_mfma_impl(const bf16* __restrict__ x, const int* __restrict__ grid,
+                                                 const bf16* __restrict__ w,
+                                                 const float* __restrict__ bias,
+                                                 const bf16* __restrict__ cache, bf16* __restrict__ o,
+                                                 const int* __restrict__ o_grid, ConvGeom g) {
     __shared__ __attribute__((aligned(16))) bf16 As[kMfmaTM * kMfmaLd];
     __shared__ __attribute__((aligned(16))) bf16 Bs[kMfmaTN * kMfmaLd];
     __shared__ int row_live[kMfmaTM];
@@ -341,6 +351,14 @@ __global__ __launch_bounds__(kMfmaThreads) void conv3d_mfma(const bf16* __restri
     }
 }
 
+__global__ __launch_bounds__(kMfmaThreads) void conv3d_mfma(const bf16* __restrict__ x, const int* __restrict__ grid,
+                                                            const bf16* __restrict__ w,
+                                                            const float* __restrict__ bias,
+                                                            const bf16* __restrict__ cache, bf16* __restrict__ o,
+                                                            const int* __restrict__ o_grid, ConvGeom g) {
+    conv3d_mfma_impl(x, grid, w, bias, cache, o, o_grid, g);
+}
+
 // A checkpoint's `[C_out, C_in·taps]` (channel-major) weight relabelled to
 // `[C_out, taps·C_in]` (taps-major), the order the kernels above read.
 __global__ void conv_weight_taps_major(const bf16* __restrict__ src, bf16* __restrict__ dst, int c_out, int c_in,
@@ -357,3 +375,29 @@ __global__ void conv_weight_taps_major(const bf16* __restrict__ src, bf16* __res
 }
 
 }  // namespace pie::conv
+
+extern "C" __global__ __launch_bounds__(::pie::conv::kMfmaThreads) void pie_conv3d_mfma(
+    const ::pie::bf16* __restrict__ x, const int* __restrict__ grid,
+    const ::pie::bf16* __restrict__ w, const float* __restrict__ bias,
+    const ::pie::bf16* __restrict__ cache, ::pie::bf16* __restrict__ o,
+    const int* __restrict__ o_grid,
+    int c_in, int c_out, int kt, int kh, int kw, int st, int sh, int sw,
+    int pt, int ph, int pw, int causal, int replicate, int lanes, int rows_out,
+    int x_base, int o_base) {
+    ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw,
+                            causal, replicate, lanes, rows_out, x_base, o_base};
+    ::pie::conv::conv3d_mfma_impl(x, grid, w, bias, cache, o, o_grid, g);
+}
+
+extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_conv3d_direct(
+    const ::pie::bf16* __restrict__ x, const int* __restrict__ grid,
+    const ::pie::bf16* __restrict__ w, const float* __restrict__ bias,
+    const ::pie::bf16* __restrict__ cache, ::pie::bf16* __restrict__ o,
+    const int* __restrict__ o_grid,
+    int c_in, int c_out, int kt, int kh, int kw, int st, int sh, int sw,
+    int pt, int ph, int pw, int causal, int replicate, int lanes, int rows_out,
+    int x_base, int o_base) {
+    ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw,
+                            causal, replicate, lanes, rows_out, x_base, o_base};
+    ::pie::conv::conv3d_direct_impl<false>(x, grid, w, bias, cache, o, o_grid, g);
+}

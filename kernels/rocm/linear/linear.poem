@@ -479,3 +479,444 @@ kernel(
     stage = "pre",
     variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_matmul_swiglu_matmul_bf16)],
 )
+
+# ---------------------------------------------------------------------------
+# Tier-1 Direct Primitives (`linear.*`)
+# ---------------------------------------------------------------------------
+
+def _bf16_f16(dt):
+    if dt == dtype.bf16:
+        return "::pie::bf16"
+    if dt == dtype.f16:
+        return "::pie::f16"
+    return None
+
+def _f32_bf16_f16(dt):
+    if dt == dtype.f32:
+        return "float"
+    return _bf16_f16(dt)
+
+def _is_hc_rows(n):
+    for s in range(1, 9):
+        if n == 2 * s + s * s or n == 2 * s or n == s:
+            return True
+    return False
+
+# 1. linear.matmul (dense BF16 / F32-out / LmHead via blas_gemm; F32 non-HC via lane_gemm)
+def _rocm_linear_matmul_bf16(call, dev):
+    if not call.has("act") or not call.has("w") or not call.has("y"):
+        return None
+    if call.dtype("act") != dtype.bf16 or call.dtype("w") != dtype.bf16:
+        return None
+    m = call.rows("y")
+    n = call.cols("y")
+    k = call.cols("act")
+    if m <= 0 or n <= 0 or k <= 0 or call.rows("act") != m:
+        return None
+    logits = call.attr("logits", False)
+    y_dt = call.dtype("y")
+    if logits:
+        if y_dt != dtype.bf16:
+            return None
+        return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "lm_head")])
+    if y_dt == dtype.f32:
+        return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "f32_out")])
+    if y_dt == dtype.bf16:
+        return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "bf16")])
+    return None
+
+def _rocm_linear_matmul_f32(call, dev):
+    if call.attr("logits", False):
+        return None
+    if not call.has("act") or not call.has("w") or not call.has("y"):
+        return None
+    act_dt = call.dtype("act")
+    w_dt = call.dtype("w")
+    y_dt = call.dtype("y")
+    ta = _f32_bf16_f16(act_dt)
+    tw = _f32_bf16_f16(w_dt)
+    ty = _f32_bf16_f16(y_dt)
+    if ta == None or tw == None or ty == None:
+        return None
+    rows = call.rows("y")
+    n = call.cols("y")
+    k = call.cols("act")
+    if rows <= 0 or n <= 0 or k <= 0 or call.rows("act") < rows:
+        return None
+    w_rows = call.rows("w")
+    w_cols = call.cols("w")
+    # Leave HC projections (`m`, `2m`, `2m + m^2` f32 rows) to `hc_project`.
+    if act_dt == dtype.f32 and w_dt == dtype.f32 and y_dt == dtype.f32 and _is_hc_rows(n):
+        return None
+    if w_rows != n or w_cols != k:
+        return None
+    return launch(
+        source = "rocm/linear/lane_gemm.hip",
+        entry = "::pie::linear::lane_gemm<{}, {}, {}>".format(ta, tw, ty),
+        grid = [(n + 3) // 4, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("act", offset = False),
+            IN("w", offset = False),
+            OUT("y", offset = False),
+            i32_val(rows),
+            i32_val(n),
+            i32_val(k),
+        ],
+    )
+
+kernel(
+    "linear.matmul",
+    target = "rocm",
+    stage = "pre",
+    ins = ["act", "w"],
+    outs = ["y"],
+    attrs = ["logits", "aligned16"],
+    variants = [
+        variant(when = {"act.dtype": dtype.bf16}, configure = _rocm_linear_matmul_bf16),
+        variant(when = {"act.dtype": dtype.f32}, configure = _rocm_linear_matmul_f32),
+    ],
+)
+
+# 2. linear.rel_bias
+def _rocm_linear_rel_bias(call, dev):
+    if not call.has("x") or not call.has("w") or not call.has("y"):
+        return None
+    dt = call.dtype("x")
+    t = _bf16_f16(dt)
+    if t == None or call.dtype("w") != dt or call.dtype("y") != dtype.f32:
+        return None
+    rows = call.rows("x")
+    heads = call.attr("heads", 0)
+    d_rel = call.attr("d_rel", 0)
+    extent = call.attr("extent", 0)
+    if rows <= 0 or heads <= 0 or d_rel <= 0 or extent <= 0:
+        return None
+    if call.cols("x") != heads * d_rel:
+        return None
+    w_rows = call.rows("w")
+    w_cols = call.cols("w")
+    w_ok = (w_rows == d_rel and w_cols == extent) or (extent == 1 and w_rows == 1 and w_cols == d_rel)
+    if not w_ok:
+        return None
+    if call.rows("y") != rows or call.cols("y") != heads * extent:
+        return None
+    return launch(
+        source = "rocm/linear/rel_bias.hip",
+        entry = "::pie::linear::rel_bias<{}>".format(t),
+        grid = [(extent + 255) // 256, heads, rows],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("w", offset = False),
+            OUT("y", offset = False),
+            i32_val(rows),
+            i32_val(heads),
+            i32_val(d_rel),
+            i32_val(extent),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "linear.rel_bias",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "w"],
+    outs = ["y"],
+    attrs = ["heads", "d_rel", "extent"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_linear_rel_bias),
+        variant(when = {"x.dtype": dtype.f16}, configure = _rocm_linear_rel_bias),
+    ],
+)
+
+# 3. linear.group_routes
+def _rocm_linear_group_routes(call, dev):
+    if not call.has("routes") or call.dtype("routes") != dtype.i32:
+        return None
+    rows = call.rows("routes")
+    groups = call.attr("groups", 0)
+    if rows <= 0 or groups <= 0 or call.cols("routes") != groups:
+        return None
+    if rows > 2147483647 // groups:
+        return None
+    lanes = rows * groups
+    return launch(
+        source = "rocm/linear/moe_route.hip",
+        entry = "::pie::linear::group_routes",
+        grid = [(lanes + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            OUT("routes", offset = False),
+            i32_val(rows),
+            i32_val(groups),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "linear.group_routes",
+    target = "rocm",
+    stage = "pre",
+    ins = [],
+    outs = ["routes"],
+    attrs = ["groups"],
+    variants = [
+        variant(when = {"routes.dtype": dtype.i32}, configure = _rocm_linear_group_routes),
+    ],
+)
+
+# 4. linear.moe_route (all 6 score variants in moe.hip & moe_route.hip)
+def _rocm_linear_moe_route(call, dev):
+    if not call.has("logits") or not call.has("routes") or not call.has("weights"):
+        return None
+    if call.dtype("routes") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    sk = call.attr("score_kind", "")
+    experts = call.attr("experts", 0)
+    top_k = call.attr("top_k", 0)
+    rows = call.rows("logits")
+    if rows <= 0 or top_k <= 0 or call.rows("routes") != rows or call.rows("weights") != rows:
+        return None
+    logits_dt = call.dtype("logits")
+
+    if sk == "softmax" or sk == "softmax_scaled":
+        t = _bf16_f16(logits_dt)
+        if t == None or experts <= 0 or experts > 512 or call.cols("logits") != experts:
+            return None
+        if call.cols("routes") != top_k or call.cols("weights") != top_k:
+            return None
+        has_scale = call.has("scale")
+        if sk == "softmax_scaled" and not has_scale:
+            return None
+        if has_scale and call.dtype("scale") != logits_dt:
+            return None
+        scale_arg = IN("scale", offset = False) if has_scale else NULL_PTR
+        entry = (
+            "::pie::linear::moe_topk_softmax_scaled<{}>".format(t)
+            if has_scale
+            else "::pie::linear::moe_topk_softmax<{}>".format(t)
+        )
+        return launch(
+            source = "rocm/linear/moe.hip",
+            entry = entry,
+            grid = [rows, 1, 1],
+            block = [64, 1, 1],
+            args = [
+                IN("logits", offset = False),
+                NULL_PTR,
+                scale_arg,
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                i32_val(experts),
+                i32_val(top_k),
+                i32_val(0),
+                WINDOW,
+            ],
+        )
+
+    if sk == "sigmoid" or sk == "sqrt_softplus":
+        t = _f32_bf16_f16(logits_dt)
+        softplus = (sk == "sqrt_softplus")
+        if t == None or experts <= 0 or experts > 512 or call.cols("logits") != experts:
+            return None
+        if call.cols("routes") != top_k or call.cols("weights") != top_k:
+            return None
+        has_bias = call.has("bias")
+        if softplus and not has_bias:
+            return None
+        if has_bias and call.dtype("bias") != dtype.f32:
+            return None
+        renorm = 1 if call.attr("renormalize", False) else 0
+        scaling = call.attr("scaling", 1.0)
+        entry = (
+            "::pie::linear::moe_topk_sqrt_softplus<{}>".format(t)
+            if softplus
+            else "::pie::linear::moe_topk_sigmoid<{}>".format(t)
+        )
+        return launch(
+            source = "rocm/linear/moe.hip",
+            entry = entry,
+            grid = [rows, 1, 1],
+            block = [64, 1, 1],
+            args = [
+                IN("logits", offset = False),
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                IN("bias", offset = False) if has_bias else NULL_PTR,
+                i32_val(experts),
+                i32_val(top_k),
+                u32_val(renorm),
+                f32_val(scaling),
+                WINDOW,
+            ],
+        )
+
+    if sk == "sigmoid_sink":
+        t = _bf16_f16(logits_dt)
+        sink = call.attr("sink", 0)
+        if t == None or experts <= 0 or sink < 0:
+            return None
+        width = experts + sink
+        fan = top_k + sink
+        if width > 512 or call.cols("logits") != width:
+            return None
+        if call.cols("routes") != fan or call.cols("weights") != fan:
+            return None
+        has_bias = call.has("bias")
+        has_scale = call.has("scale")
+        if has_bias and call.dtype("bias") != dtype.f32:
+            return None
+        if has_scale and call.dtype("scale") != dtype.f32:
+            return None
+        scaling = call.attr("scaling", 1.0)
+        return launch(
+            source = "rocm/linear/moe.hip",
+            entry = "::pie::linear::moe_topk_sigmoid_sink<{}>".format(t),
+            grid = [rows, 1, 1],
+            block = [64, 1, 1],
+            args = [
+                IN("logits", offset = False),
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                IN("bias", offset = False) if has_bias else NULL_PTR,
+                IN("scale", offset = False) if has_scale else NULL_PTR,
+                i32_val(experts),
+                i32_val(sink),
+                i32_val(top_k),
+                f32_val(scaling),
+                WINDOW,
+            ],
+        )
+
+    if sk == "hash":
+        if logits_dt != dtype.bf16 or not call.has("ids") or not call.has("table"):
+            return None
+        ids_dt = call.dtype("ids")
+        if (ids_dt != dtype.i32 and ids_dt != dtype.u32) or call.dtype("table") != dtype.i64:
+            return None
+        vocab = call.attr("vocab", 0)
+        n_experts = call.cols("logits")
+        if vocab <= 0 or n_experts <= 0 or call.rows("ids") != rows:
+            return None
+        if call.cols("routes") != top_k or call.cols("weights") != top_k:
+            return None
+        renorm = 1 if call.attr("renormalize", False) else 0
+        scaling = call.attr("scaling", 1.0)
+        return launch(
+            source = "rocm/linear/moe_route.hip",
+            entry = "::pie::linear::hash_route_gather",
+            grid = [(rows + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("ids", offset = False),
+                IN("table", offset = False),
+                IN("logits", offset = False),
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                i32_val(rows),
+                i32_val(vocab),
+                i32_val(n_experts),
+                i32_val(top_k),
+                i32_val(renorm),
+                f32_val(scaling),
+                WINDOW,
+            ],
+        )
+
+    return None
+
+kernel(
+    "linear.moe_route",
+    target = "rocm",
+    stage = "pre",
+    ins = ["logits", "bias", "scale", "ids", "table"],
+    outs = ["routes", "weights"],
+    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "sink", "vocab"],
+    variants = [
+        variant(when = {"logits.dtype": dtype.bf16}, configure = _rocm_linear_moe_route),
+        variant(when = {"logits.dtype": dtype.f16}, configure = _rocm_linear_moe_route),
+        variant(when = {"logits.dtype": dtype.f32}, configure = _rocm_linear_moe_route),
+    ],
+)
+
+# 5. linear.moe_combine (moe_weighted_sum<T, VEC> & moe_sum_add<T, VEC>)
+def _rocm_linear_moe_combine(call, dev):
+    if not call.has("routed") or not call.has("y"):
+        return None
+    dt = call.dtype("routed")
+    t = _bf16_f16(dt)
+    if t == None or call.dtype("y") != dt:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    routed_rows = call.rows("routed")
+    if rows <= 0 or width <= 0 or routed_rows <= 0 or routed_rows % rows != 0:
+        return None
+    if call.cols("routed") != width:
+        return None
+    top_k = routed_rows // rows
+
+    has_weights = call.has("weights")
+    has_shared = call.has("shared")
+    vec = 8 if (width % 8 == 0 and call.attr("aligned16", False)) else 1
+    threads = (width // 8) if vec == 8 else width
+    if has_weights and not has_shared:
+        if call.dtype("weights") != dtype.f32:
+            return None
+        if call.rows("weights") != rows or call.cols("weights") != top_k:
+            return None
+        return launch(
+            source = "rocm/linear/moe.hip",
+            entry = "::pie::linear::moe_weighted_sum<{}, {}>".format(t, vec),
+            grid = [rows, (threads + 255) // 256, 1],
+            block = [256, 1, 1],
+            args = [
+                OUT("y", offset = False),
+                IN("routed", offset = False),
+                IN("weights", offset = False),
+                i32_val(top_k),
+                i32_val(width),
+                NULL_PTR,
+                NULL_PTR,
+                i32_val(0),
+                WINDOW,
+                NULL_PTR,
+                NULL_PTR,
+                i32_val(0),
+            ],
+        )
+
+    if has_shared and not has_weights:
+        if call.dtype("shared") != dt or call.rows("shared") != rows or call.cols("shared") != width:
+            return None
+        return launch(
+            source = "rocm/linear/moe.hip",
+            entry = "::pie::linear::moe_sum_add<{}, {}>".format(t, vec),
+            grid = [rows, (threads + 255) // 256, 1],
+            block = [256, 1, 1],
+            args = [
+                OUT("y", offset = False),
+                IN("routed", offset = False),
+                IN("shared", offset = False),
+                i32_val(top_k),
+                i32_val(width),
+                WINDOW,
+            ],
+        )
+
+    return None
+
+kernel(
+    "linear.moe_combine",
+    target = "rocm",
+    stage = "pre",
+    ins = ["routed", "weights", "shared"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"routed.dtype": dtype.bf16}, configure = _rocm_linear_moe_combine),
+        variant(when = {"routed.dtype": dtype.f16}, configure = _rocm_linear_moe_combine),
+    ],
+)

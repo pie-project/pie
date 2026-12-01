@@ -4,6 +4,20 @@ use poem_ir::{Gather, Operands};
 
 use crate::run::Run;
 
+fn gather_comm_rank(
+    ctx: &crate::kernels_cuda::Ctx,
+    op: &'static str,
+) -> Result<u32, crate::kernels_cuda::Error> {
+    #[cfg(feature = "rocm")]
+    {
+        gather::rows::comm_rank(ctx, op)
+    }
+    #[cfg(not(feature = "rocm"))]
+    {
+        gather::comm_rank(ctx, op)
+    }
+}
+
 impl DispatchGather for Run<'_> {
     fn dispatch(&mut self, op: &Gather) -> Result<(), KernelError> {
         self.gather(op).map_err(crate::error::kernel)
@@ -11,7 +25,6 @@ impl DispatchGather for Run<'_> {
 }
 
 impl Run<'_> {
-    #[cfg(not(feature = "rocm"))]
     fn try_gather_primitive(
         &mut self,
         op: &'static str,
@@ -41,7 +54,6 @@ impl Run<'_> {
             })
     }
 
-    #[cfg(not(feature = "rocm"))]
     fn push_u64_lo_hi_slices(
         attrs: &mut Vec<poem_ir::BoundAttr>,
         mults: &[u64],
@@ -80,7 +92,6 @@ impl Run<'_> {
         }
     }
 
-    #[cfg(not(feature = "rocm"))]
     #[allow(clippy::too_many_arguments)]
     fn try_gather_embed(
         &mut self,
@@ -127,7 +138,6 @@ impl Run<'_> {
         width: u32,
         y: poem_ir::ValueId,
     ) -> Result<(), crate::kernels_cuda::Error> {
-        #[cfg(not(feature = "rocm"))]
         if self.try_gather_primitive(
             "gather.slice",
             vec![Some(x)],
@@ -157,7 +167,6 @@ impl Run<'_> {
                 ngram_ids,
             } => {
                 if self.is_step_window() {
-                    #[cfg(not(feature = "rocm"))]
                     if mults.len() >= 2
                         && mults.len() <= 4
                         && primes.len() == offsets.len()
@@ -213,7 +222,6 @@ impl Run<'_> {
                     );
                 }
                 let tail = self.recurrent_tail_absolute(*state);
-                #[cfg(not(feature = "rocm"))]
                 if tail.is_none()
                     && mults.len() >= 2
                     && mults.len() <= 4
@@ -377,11 +385,10 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 ),
                 None if self.tensor(*table).rows < *vocab => {
-                    #[cfg(not(feature = "rocm"))]
                     {
                         let tbl = self.tensor(*table);
                         if tbl.rows > 0 {
-                            let vocab_offset = gather::comm_rank(self.ctx(), "gather.embed")?
+                            let vocab_offset = gather_comm_rank(self.ctx(), "gather.embed")?
                                 .saturating_mul(tbl.rows);
                             if self.try_gather_embed(
                                 *ids,
@@ -412,7 +419,6 @@ impl Run<'_> {
                     )
                 }
                 None => {
-                    #[cfg(not(feature = "rocm"))]
                     {
                         let rows_at = self.row_table(*table);
                         if rows_at.table == 0 {
@@ -459,7 +465,6 @@ impl Run<'_> {
                 weights: None,
                 concat: true,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 {
                     let ids_t = self.tensor(*ids);
                     let tbl = self.tensor(*table);
@@ -616,12 +621,11 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 ),
                 None => {
-                    #[cfg(not(feature = "rocm"))]
                     {
                         let tbl = self.tensor(*table);
                         let held = tbl.rows.min(*vocab);
                         let vocab_offset = if held < *vocab {
-                            gather::comm_rank(self.ctx(), "gather.embed")?.saturating_mul(held)
+                            gather_comm_rank(self.ctx(), "gather.embed")?.saturating_mul(held)
                         } else {
                             0
                         };
@@ -663,7 +667,6 @@ impl Run<'_> {
                 k,
                 v,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 {
                     let aligned16 = [
                         self.tensor(*packed).ptr,
@@ -710,7 +713,6 @@ impl Run<'_> {
                 right,
             } => {
                 let src = self.tensor(*x);
-                #[cfg(not(feature = "rocm"))]
                 {
                     let aligned16 = [src.ptr, self.tensor(*left).ptr, self.tensor(*right).ptr]
                         .iter()
@@ -754,7 +756,6 @@ impl Run<'_> {
                 let src = self.tensor(*x);
                 match (widths.as_slice(), outs.as_slice()) {
                     ([w0, _], [left, right]) => {
-                        #[cfg(not(feature = "rocm"))]
                         {
                             let aligned16 =
                                 [src.ptr, self.tensor(*left).ptr, self.tensor(*right).ptr]
@@ -781,7 +782,6 @@ impl Run<'_> {
                     ([q_width, kv_width, kv_width2], [q, k, v])
                         if kv_width == kv_width2 && src.dtype == poem_ir::Dtype::Bf16 =>
                     {
-                        #[cfg(not(feature = "rocm"))]
                         {
                             let aligned16 = [
                                 src.ptr,
@@ -831,7 +831,6 @@ impl Run<'_> {
                 concat: false,
                 ..
             } => {
-                #[cfg(not(feature = "rocm"))]
                 if self.try_gather_embed(
                     *ids,
                     *table,
@@ -867,7 +866,6 @@ impl Run<'_> {
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Gather::PoolRows { x, side, y } => {
-                #[cfg(not(feature = "rocm"))]
                 if self.try_gather_primitive(
                     "gather.pool_rows",
                     vec![Some(*x)],
@@ -888,7 +886,6 @@ impl Run<'_> {
                 )
             }
             Gather::MergeRows { x, side, y } => {
-                #[cfg(not(feature = "rocm"))]
                 if self.try_gather_primitive(
                     "gather.merge_rows",
                     vec![Some(*x)],
@@ -917,7 +914,6 @@ impl Run<'_> {
                 temporal,
                 y,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 if self.try_gather_primitive(
                     "gather.pixels",
                     vec![Some(*x)],
@@ -957,7 +953,6 @@ impl Run<'_> {
                 lanes,
                 y,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 if self.try_gather_primitive(
                     "gather.group_rows",
                     vec![Some(*csr), Some(*groups), Some(*lanes)],
@@ -985,7 +980,6 @@ impl Run<'_> {
                 lanes,
                 y,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 if self.try_gather_primitive(
                     "gather.group_first",
                     vec![Some(*x), Some(*csr), Some(*groups), Some(*lanes)],
@@ -1011,7 +1005,6 @@ impl Run<'_> {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x0 = self.tensor(xs[0]);
                     if x0.dtype == poem_ir::Dtype::Bf16 {
-                        #[cfg(not(feature = "rocm"))]
                         if self.try_gather_primitive(
                             "gather.concat_cols",
                             vec![Some(xs[0]), None, None, None],
@@ -1033,7 +1026,6 @@ impl Run<'_> {
                         );
                     }
                 }
-                #[cfg(not(feature = "rocm"))]
                 if !xs.is_empty()
                     && self
                         .loaded_packs()
@@ -1101,7 +1093,6 @@ impl Run<'_> {
                 ids,
                 weights,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 if self.try_gather_primitive(
                     "gather.grid_taps",
                     vec![Some(*positions), Some(*grids), Some(*segments)],
@@ -1134,7 +1125,6 @@ impl Run<'_> {
                 y,
                 y_out: _,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 if self.try_gather_primitive(
                     "gather.scatter_live_rows",
                     vec![Some(*src), Some(*routes)],
@@ -1152,7 +1142,6 @@ impl Run<'_> {
                 )
             }
             Gather::PackRows { x, perm, y } => {
-                #[cfg(not(feature = "rocm"))]
                 {
                     let wide = self.fire_wide(*x);
                     let yt = self.tensor(*y);
@@ -1181,7 +1170,6 @@ impl Run<'_> {
             Gather::UnpackRows { x, perm, y } => {
                 let packed = self.tensor(*x);
                 let whole = self.fire_wide(*y);
-                #[cfg(not(feature = "rocm"))]
                 {
                     let aligned16 = (packed.ptr & 15) == 0 && (whole.ptr & 15) == 0;
                     let aligned4 = (packed.ptr & 3) == 0 && (whole.ptr & 3) == 0;
@@ -1217,7 +1205,6 @@ impl Run<'_> {
                 } else {
                     self.tensor(*x)
                 };
-                #[cfg(not(feature = "rocm"))]
                 {
                     let yt = self.tensor(*y);
                     let aligned16 = (wide.ptr & 15) == 0 && (yt.ptr & 15) == 0;
@@ -1248,7 +1235,6 @@ impl Run<'_> {
                 y,
             } => self.dispatch_gather_slice(*x, *offset, *width, *y),
             Gather::Transpose { x, dims, perm, y } => {
-                #[cfg(not(feature = "rocm"))]
                 if dims.len() == perm.len() && !dims.is_empty() && dims.len() <= 4 {
                     let rank = dims.len();
                     let mut in_strides = vec![1u32; rank];

@@ -18,7 +18,6 @@ impl Run<'_> {
                 values,
                 indices,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("sampling.top_k")
                 {
@@ -55,7 +54,6 @@ impl Run<'_> {
             Sampling::Argmax { xs, y } => {
                 for (column, x) in xs.iter().enumerate() {
                     let col = u32::try_from(column).expect("a draft depth inside u32");
-                    #[cfg(not(feature = "rocm"))]
                     if let Some(packs) = self.loaded_packs()
                         && packs.has_primitive("sampling.argmax")
                     {
@@ -101,7 +99,6 @@ impl Run<'_> {
                 biased,
                 picks,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("sampling.markov_walk")
                 {
@@ -161,7 +158,6 @@ impl Run<'_> {
                 first,
                 picks,
             } => {
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("sampling.selector_walk")
                 {

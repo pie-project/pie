@@ -5932,3 +5932,1096 @@ mod rocm_attn_manifest_tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "rocm", feature = "probe"))]
+mod rocm_primitive_manifest_tests {
+    use super::join_kernel_source;
+    use dtype::Dtype;
+    use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+    use poem_ir::{BoundAttr, KernelImpl, PassOp};
+
+    fn mi300x() -> DevSnapshot {
+        DevSnapshot {
+            target: "rocm".to_owned(),
+            sm_major: 9,
+            sm_minor: 4,
+            sm_count: 304,
+            max_smem: 65536,
+            max_smem_optin: 65536,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
+            rows_vec: false,
+        }
+    }
+
+    fn set_slot(call: &mut CallSnapshot, name: &str, dt: Dtype, rows: u32, cols: u32) {
+        call.dtypes.insert(name.into(), dt);
+        call.rows.insert(name.into(), rows);
+        call.cols.insert(name.into(), cols);
+    }
+
+    fn eval_and_verify(
+        specs: &[poem_ir::KernelSpec],
+        dev: &DevSnapshot,
+        symbol: &str,
+        call: &CallSnapshot,
+        expect_zero_scratch: bool,
+    ) -> poem_ir::ConcreteLaunchPlan {
+        let matching: Vec<_> = specs.iter().filter(|s| s.symbol == symbol).collect();
+        assert!(
+            !matching.is_empty(),
+            "rocm builtin catalog missing `{symbol}`"
+        );
+        for spec in &matching {
+            let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+                continue;
+            };
+            if let Some(plan) = eval_configure_variants(cfg, call, dev)
+                .unwrap_or_else(|e| panic!("configure `{symbol}` errored: {e}"))
+            {
+                assert!(
+                    !plan.passes.is_empty(),
+                    "`{symbol}` returned empty pass list"
+                );
+                if expect_zero_scratch {
+                    assert_eq!(
+                        plan.scratch_bytes, 0,
+                        "`{symbol}` unexpectedly requested {} bytes of scratch",
+                        plan.scratch_bytes
+                    );
+                }
+                for op in &plan.passes {
+                    if let PassOp::Launch(p) = op {
+                        assert!(p.grid[0] > 0 && p.block[0] > 0, "`{symbol}` zero grid/block");
+                        let rel = join_kernel_source(&cfg.base_dir, &p.source);
+                        let stripped = rel.strip_prefix("rocm/").unwrap_or(&rel);
+                        assert!(
+                            crate::kernels_cuda::source::text_of(stripped).is_some(),
+                            "`{symbol}` launch source `{}` (resolved `{stripped}`) missing from ROCm kernel library",
+                            p.source
+                        );
+                    }
+                }
+                return plan;
+            }
+        }
+        panic!("rocm configure unexpectedly declined `{symbol}` for {call:?}");
+    }
+
+    #[test]
+    fn rocm_sampling_and_elemwise_primitives_resolve_and_configure() {
+        let specs = poem_compiler::kernels::builtin_specs("rocm");
+        let dev = mi300x();
+
+        // sampling.argmax
+        let mut c = CallSnapshot {
+            symbol: "sampling.argmax".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 32768);
+        set_slot(&mut c, "y", Dtype::I32, 16, 4);
+        c.attrs.insert("column".into(), BoundAttr::U32(0));
+        eval_and_verify(&specs, &dev, "sampling.argmax", &c, true);
+
+        // sampling.top_k
+        let mut c = CallSnapshot {
+            symbol: "sampling.top_k".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 32768);
+        set_slot(&mut c, "values", Dtype::F32, 16, 8);
+        set_slot(&mut c, "indices", Dtype::I32, 16, 8);
+        c.attrs.insert("k".into(), BoundAttr::U32(8));
+        eval_and_verify(&specs, &dev, "sampling.top_k", &c, true);
+
+        // sampling.selector_walk
+        let mut c = CallSnapshot {
+            symbol: "sampling.selector_walk".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "cand", Dtype::I32, 16, 8);
+        set_slot(&mut c, "unary", Dtype::F32, 16, 8);
+        set_slot(&mut c, "hp", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "tokens", Dtype::I32, 16, 1);
+        set_slot(&mut c, "pred", Dtype::Bf16, 128, 64);
+        set_slot(&mut c, "succ", Dtype::Bf16, 128, 64);
+        set_slot(&mut c, "picks", Dtype::I32, 16, 1);
+        c.attrs.insert("first".into(), BoundAttr::U32(1));
+        c.attrs.insert("lanes".into(), BoundAttr::U32(4));
+        eval_and_verify(&specs, &dev, "sampling.selector_walk", &c, true);
+
+        // elemwise.unary
+        let mut c = CallSnapshot {
+            symbol: "elemwise.unary".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 1024);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 1024);
+        c.attrs.insert("op".into(), BoundAttr::Str("silu".into()));
+        c.attrs.insert("fan".into(), BoundAttr::U32(1));
+        eval_and_verify(&specs, &dev, "elemwise.unary", &c, true);
+
+        // elemwise.binary
+        let mut c = CallSnapshot {
+            symbol: "elemwise.binary".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 1024);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 1024);
+        set_slot(&mut c, "z", Dtype::Bf16, 16, 1024);
+        c.attrs.insert("op".into(), BoundAttr::Str("add".into()));
+        eval_and_verify(&specs, &dev, "elemwise.binary", &c, true);
+
+        // elemwise.cast (bf16->bf16, f32->bf16, bf16->f32)
+        for (src_dt, dst_dt) in [
+            (Dtype::Bf16, Dtype::Bf16),
+            (Dtype::F32, Dtype::Bf16),
+            (Dtype::Bf16, Dtype::F32),
+        ] {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.cast".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "x", src_dt, 16, 128);
+            set_slot(&mut c, "y", dst_dt, 16, 128);
+            c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+            eval_and_verify(&specs, &dev, "elemwise.cast", &c, true);
+        }
+
+        // elemwise.rope across all modes
+        for mode in [
+            "full",
+            "partial",
+            "mrope_interleaved",
+            "mrope_blocked",
+            "mrope_split",
+            "last",
+            "yarn",
+        ] {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.rope".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "q", Dtype::Bf16, 16, 256);
+            if mode != "last" {
+                set_slot(&mut c, "k", Dtype::Bf16, 16, 128);
+                set_slot(&mut c, "k_out", Dtype::Bf16, 16, 128);
+            }
+            let pos_cols = if mode.starts_with("mrope") { 3 } else { 1 };
+            set_slot(&mut c, "positions", Dtype::I32, 16, pos_cols);
+            set_slot(&mut c, "q_out", Dtype::Bf16, 16, 256);
+            c.attrs.insert("mode".into(), BoundAttr::Str(mode.into()));
+            c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+            c.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+            c.attrs.insert("span".into(), BoundAttr::U32(32));
+            c.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+            c.attrs.insert("interleaved".into(), BoundAttr::Bool(false));
+            c.attrs.insert("inverse".into(), BoundAttr::Bool(false));
+            c.attrs.insert("s0".into(), BoundAttr::U32(16));
+            c.attrs.insert("s1".into(), BoundAttr::U32(8));
+            c.attrs.insert("s2".into(), BoundAttr::U32(8));
+            c.attrs.insert("factor".into(), BoundAttr::F32(2.0));
+            c.attrs.insert("low_dim".into(), BoundAttr::F32(4.0));
+            c.attrs.insert("high_dim".into(), BoundAttr::F32(16.0));
+            c.attrs.insert("attention_factor".into(), BoundAttr::F32(1.0));
+            c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+            eval_and_verify(&specs, &dev, "elemwise.rope", &c, true);
+        }
+
+        // elemwise.rope_axes
+        let mut c = CallSnapshot {
+            symbol: "elemwise.rope_axes".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "positions", Dtype::F32, 16, 2);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+        c.attrs.insert("d0".into(), BoundAttr::U32(32));
+        c.attrs.insert("d1".into(), BoundAttr::U32(32));
+        c.attrs.insert("d2".into(), BoundAttr::U32(0));
+        c.attrs.insert("d3".into(), BoundAttr::U32(0));
+        c.attrs.insert("t0".into(), BoundAttr::F32(10000.0));
+        c.attrs.insert("t1".into(), BoundAttr::F32(10000.0));
+        c.attrs.insert("t2".into(), BoundAttr::F32(10000.0));
+        c.attrs.insert("t3".into(), BoundAttr::F32(10000.0));
+        c.attrs.insert("form".into(), BoundAttr::U32(0));
+        c.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+        c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+        eval_and_verify(&specs, &dev, "elemwise.rope_axes", &c, true);
+
+        // elemwise.relative_bucket_bias
+        let mut c = CallSnapshot {
+            symbol: "elemwise.relative_bucket_bias".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "embedding", Dtype::Bf16, 32, 8);
+        set_slot(&mut c, "y", Dtype::F32, 8, 31);
+        c.attrs.insert("max_len".into(), BoundAttr::U32(16));
+        c.attrs.insert("num_buckets".into(), BoundAttr::U32(32));
+        c.attrs.insert("bidirectional".into(), BoundAttr::Bool(true));
+        c.attrs.insert("log_ratio".into(), BoundAttr::F32(2.7725887));
+        eval_and_verify(&specs, &dev, "elemwise.relative_bucket_bias", &c, true);
+    }
+
+    #[test]
+    fn rocm_gather_and_conv_primitives_resolve_and_configure() {
+        let specs = poem_compiler::kernels::builtin_specs("rocm");
+        let dev = mi300x();
+
+        // gather.split_heads (both equal and unequal/MLA)
+        for (l_w, r_w) in [(64u32, 64u32), (128, 64)] {
+            let mut c = CallSnapshot {
+                symbol: "gather.split_heads".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "x", Dtype::Bf16, 16, 8 * (l_w + r_w));
+            set_slot(&mut c, "left", Dtype::Bf16, 16, 8 * l_w);
+            set_slot(&mut c, "right", Dtype::Bf16, 16, 8 * r_w);
+            c.attrs.insert("heads".into(), BoundAttr::U32(8));
+            c.attrs.insert("left_dim".into(), BoundAttr::U32(l_w));
+            c.attrs.insert("right_dim".into(), BoundAttr::U32(r_w));
+            c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+            eval_and_verify(&specs, &dev, "gather.split_heads", &c, true);
+        }
+
+        // gather.split_cols
+        let mut c = CallSnapshot {
+            symbol: "gather.split_cols".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 384);
+        set_slot(&mut c, "o0", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "o1", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "o2", Dtype::Bf16, 16, 128);
+        c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        eval_and_verify(&specs, &dev, "gather.split_cols", &c, true);
+
+        // gather.split_qkv_padded
+        let mut c = CallSnapshot {
+            symbol: "gather.split_qkv_padded".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "packed", Dtype::Bf16, 16, 256);
+        set_slot(&mut c, "q", Dtype::Bf16, 16, 256);
+        set_slot(&mut c, "k", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "v", Dtype::Bf16, 16, 128);
+        c.attrs.insert("q_heads".into(), BoundAttr::U32(2));
+        c.attrs.insert("kv_heads".into(), BoundAttr::U32(1));
+        c.attrs.insert("qk_width".into(), BoundAttr::U32(64));
+        c.attrs.insert("v_width".into(), BoundAttr::U32(64));
+        c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        eval_and_verify(&specs, &dev, "gather.split_qkv_padded", &c, true);
+
+        // gather.concat_cols
+        let mut c = CallSnapshot {
+            symbol: "gather.concat_cols".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x0", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "x1", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+        c.attrs.insert("repeat".into(), BoundAttr::U32(0));
+        c.attrs.insert("base_byte_off".into(), BoundAttr::U32(0));
+        c.attrs.insert("align_mask".into(), BoundAttr::U32(3));
+        eval_and_verify(&specs, &dev, "gather.concat_cols", &c, true);
+
+        // gather.rows / slice / transpose / scatter_live_rows / pack / unpack
+        let mut c = CallSnapshot {
+            symbol: "gather.rows".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 32, 128);
+        set_slot(&mut c, "rows", Dtype::I32, 16, 1);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+        c.attrs.insert("wide_x".into(), BoundAttr::Bool(false));
+        c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        c.attrs.insert("aligned4".into(), BoundAttr::Bool(true));
+        eval_and_verify(&specs, &dev, "gather.rows", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.slice".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
+        c.attrs.insert("offset".into(), BoundAttr::U32(0));
+        c.attrs.insert("width".into(), BoundAttr::U32(64));
+        eval_and_verify(&specs, &dev, "gather.slice", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.transpose".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+        for (k, v) in [
+            ("d0", 1i32),
+            ("d1", 1),
+            ("d2", 8),
+            ("d3", 16),
+            ("s0", 0),
+            ("s1", 0),
+            ("s2", 1),
+            ("s3", 8),
+        ] {
+            c.attrs.insert(k.into(), BoundAttr::I32(v));
+        }
+        eval_and_verify(&specs, &dev, "gather.transpose", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.scatter_live_rows".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "src", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "routes", Dtype::I32, 16, 1);
+        set_slot(&mut c, "y", Dtype::Bf16, 32, 128);
+        eval_and_verify(&specs, &dev, "gather.scatter_live_rows", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.pack_rows".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 32, 128);
+        set_slot(&mut c, "perm", Dtype::I32, 16, 1);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+        c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        c.attrs.insert("aligned4".into(), BoundAttr::Bool(true));
+        eval_and_verify(&specs, &dev, "gather.pack_rows", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.unpack_rows".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "perm", Dtype::I32, 16, 1);
+        set_slot(&mut c, "y", Dtype::Bf16, 32, 128);
+        c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        c.attrs.insert("aligned4".into(), BoundAttr::Bool(true));
+        eval_and_verify(&specs, &dev, "gather.unpack_rows", &c, true);
+
+        // gather.group_rows / group_first / pool_rows / merge_rows / pixels / grid_taps / embed / ngram_ids
+        let mut c = CallSnapshot {
+            symbol: "gather.group_rows".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "csr", Dtype::I32, 5, 1);
+        set_slot(&mut c, "groups", Dtype::I32, 4, 1);
+        set_slot(&mut c, "lanes", Dtype::I32, 16, 1);
+        set_slot(&mut c, "y", Dtype::F32, 16, 1);
+        eval_and_verify(&specs, &dev, "gather.group_rows", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.group_first".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::F32, 8, 4);
+        set_slot(&mut c, "csr", Dtype::I32, 5, 1);
+        set_slot(&mut c, "groups", Dtype::I32, 4, 1);
+        set_slot(&mut c, "lanes", Dtype::I32, 16, 1);
+        set_slot(&mut c, "y", Dtype::F32, 16, 4);
+        eval_and_verify(&specs, &dev, "gather.group_first", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.pool_rows".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 4, 128);
+        c.attrs.insert("side".into(), BoundAttr::U32(2));
+        eval_and_verify(&specs, &dev, "gather.pool_rows", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.merge_rows".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 4, 512);
+        c.attrs.insert("side".into(), BoundAttr::U32(2));
+        eval_and_verify(&specs, &dev, "gather.merge_rows", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.pixels".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::U8, 16, 12);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 24);
+        c.attrs.insert("patch".into(), BoundAttr::U32(2));
+        c.attrs.insert("order".into(), BoundAttr::U32(0));
+        c.attrs.insert("temporal".into(), BoundAttr::U32(2));
+        c.attrs.insert("mean0".into(), BoundAttr::F32(0.5));
+        c.attrs.insert("mean1".into(), BoundAttr::F32(0.5));
+        c.attrs.insert("mean2".into(), BoundAttr::F32(0.5));
+        c.attrs.insert("std0".into(), BoundAttr::F32(0.5));
+        c.attrs.insert("std1".into(), BoundAttr::F32(0.5));
+        c.attrs.insert("std2".into(), BoundAttr::F32(0.5));
+        eval_and_verify(&specs, &dev, "gather.pixels", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.grid_taps".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "positions", Dtype::I32, 16, 3);
+        set_slot(&mut c, "grids", Dtype::I32, 2, 3);
+        set_slot(&mut c, "segments", Dtype::I32, 3, 1);
+        set_slot(&mut c, "ids", Dtype::I32, 16, 4);
+        set_slot(&mut c, "weights", Dtype::F32, 16, 4);
+        c.attrs.insert("bilinear".into(), BoundAttr::Bool(true));
+        c.attrs.insert("side".into(), BoundAttr::U32(16));
+        eval_and_verify(&specs, &dev, "gather.grid_taps", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.embed".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "ids", Dtype::I32, 16, 1);
+        set_slot(&mut c, "table", Dtype::Bf16, 128, 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+        c.attrs.insert("mode".into(), BoundAttr::U32(0));
+        c.attrs.insert("vocab".into(), BoundAttr::U32(128));
+        c.attrs.insert("concat".into(), BoundAttr::Bool(false));
+        c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        c.attrs.insert("vocab_offset".into(), BoundAttr::U32(0));
+        c.attrs.insert("band".into(), BoundAttr::U32(0));
+        c.attrs.insert("group".into(), BoundAttr::U32(0));
+        c.attrs.insert("code_bits".into(), BoundAttr::U32(0));
+        c.attrs.insert("codes_lo".into(), BoundAttr::U32(0));
+        c.attrs.insert("codes_hi".into(), BoundAttr::U32(0));
+        eval_and_verify(&specs, &dev, "gather.embed", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "gather.ngram_ids".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "ids", Dtype::I32, 16, 1);
+        set_slot(&mut c, "state", Dtype::I32, 4, 2);
+        set_slot(&mut c, "ngram_ids", Dtype::I32, 16, 8);
+        c.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+        c.attrs.insert("lanes".into(), BoundAttr::U32(0));
+        c.attrs.insert("ngram".into(), BoundAttr::U32(3));
+        c.attrs.insert("heads".into(), BoundAttr::U32(8));
+        c.attrs.insert("heads_per_ngram".into(), BoundAttr::U32(4));
+        c.attrs.insert("eos".into(), BoundAttr::U32(0));
+        c.attrs.insert("atoms".into(), BoundAttr::U32(1));
+        c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+        eval_and_verify(&specs, &dev, "gather.ngram_ids", &c, true);
+
+        // conv.upsample
+        let mut c = CallSnapshot {
+            symbol: "conv.upsample".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
+        c.attrs.insert("ft".into(), BoundAttr::U32(1));
+        c.attrs.insert("fh".into(), BoundAttr::U32(2));
+        c.attrs.insert("fw".into(), BoundAttr::U32(2));
+        c.attrs.insert("keep_first".into(), BoundAttr::Bool(false));
+        eval_and_verify(&specs, &dev, "conv.upsample", &c, true);
+
+        // conv.pixel_shuffle / unpatchify
+        for sym in ["conv.pixel_shuffle", "conv.unpatchify"] {
+            let mut c = CallSnapshot {
+                symbol: sym.into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+            set_slot(&mut c, "y", Dtype::Bf16, 16, 16);
+            set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+            set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
+            c.attrs.insert("r1".into(), BoundAttr::U32(2));
+            c.attrs.insert("r2".into(), BoundAttr::U32(2));
+            c.attrs.insert("r3".into(), BoundAttr::U32(2));
+            c.attrs.insert("trim_t".into(), BoundAttr::U32(0));
+            eval_and_verify(&specs, &dev, sym, &c, true);
+        }
+
+        // conv.pixel_unshuffle / patchify
+        for sym in ["conv.pixel_unshuffle", "conv.patchify"] {
+            let mut c = CallSnapshot {
+                symbol: sym.into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "x", Dtype::Bf16, 16, 16);
+            set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+            set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+            set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
+            c.attrs.insert("r1".into(), BoundAttr::U32(2));
+            c.attrs.insert("r2".into(), BoundAttr::U32(2));
+            c.attrs.insert("r3".into(), BoundAttr::U32(2));
+            eval_and_verify(&specs, &dev, sym, &c, true);
+        }
+
+        // conv.avg_down
+        let mut c = CallSnapshot {
+            symbol: "conv.avg_down".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 32);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
+        c.attrs.insert("r1".into(), BoundAttr::U32(2));
+        c.attrs.insert("r2".into(), BoundAttr::U32(2));
+        c.attrs.insert("r3".into(), BoundAttr::U32(2));
+        c.attrs.insert("group".into(), BoundAttr::U32(4));
+        eval_and_verify(&specs, &dev, "conv.avg_down", &c, true);
+
+        // conv.cache_store
+        let mut c = CallSnapshot {
+            symbol: "conv.cache_store".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "cache_in", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "cache", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "x_out", Dtype::Bf16, 16, 128);
+        c.attrs.insert("frames".into(), BoundAttr::U32(2));
+        c.attrs.insert("atoms".into(), BoundAttr::U32(4));
+        c.attrs.insert("row_elems".into(), BoundAttr::U32(512));
+        c.attrs.insert("clip_lanes_lo".into(), BoundAttr::U32(0));
+        c.attrs.insert("clip_lanes_hi".into(), BoundAttr::U32(0));
+        c.attrs.insert("lane_base".into(), BoundAttr::U32(0));
+        eval_and_verify(&specs, &dev, "conv.cache_store", &c, true);
+
+        // conv.conv3d
+        let mut c = CallSnapshot {
+            symbol: "conv.conv3d".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 16);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 32);
+        set_slot(&mut c, "w", Dtype::Bf16, 32, 16);
+        set_slot(&mut c, "bias", Dtype::F32, 1, 32);
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
+        c.attrs.insert("kt".into(), BoundAttr::U32(1));
+        c.attrs.insert("kh".into(), BoundAttr::U32(1));
+        c.attrs.insert("kw".into(), BoundAttr::U32(1));
+        c.attrs.insert("st".into(), BoundAttr::U32(1));
+        c.attrs.insert("sh".into(), BoundAttr::U32(1));
+        c.attrs.insert("sw".into(), BoundAttr::U32(1));
+        c.attrs.insert("pt".into(), BoundAttr::U32(0));
+        c.attrs.insert("ph".into(), BoundAttr::U32(0));
+        c.attrs.insert("pw".into(), BoundAttr::U32(0));
+        c.attrs.insert("causal".into(), BoundAttr::Bool(false));
+        c.attrs.insert("replicate".into(), BoundAttr::Bool(false));
+        c.attrs.insert("dt".into(), BoundAttr::U32(1));
+        c.attrs.insert("dh".into(), BoundAttr::U32(1));
+        c.attrs.insert("dw".into(), BoundAttr::U32(1));
+        c.attrs.insert("depthwise".into(), BoundAttr::Bool(false));
+        c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        eval_and_verify(&specs, &dev, "conv.conv3d", &c, true);
+
+        // conv.grid & conv.cells
+        let mut c = CallSnapshot {
+            symbol: "conv.grid".into(),
+            bucket_rows: 2,
+            ..Default::default()
+        };
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "y", Dtype::I32, 2, 4);
+        for (k, v) in [
+            ("kind", 0u32),
+            ("a0", 3),
+            ("a1", 3),
+            ("a2", 3),
+            ("b0", 1),
+            ("b1", 1),
+            ("b2", 1),
+            ("c0", 1),
+            ("c1", 1),
+            ("c2", 1),
+            ("d0", 1),
+            ("d1", 1),
+            ("d2", 1),
+            ("flag", 0),
+        ] {
+            c.attrs.insert(k.into(), BoundAttr::U32(v));
+        }
+        eval_and_verify(&specs, &dev, "conv.grid", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "conv.cells".into(),
+            bucket_rows: 2,
+            ..Default::default()
+        };
+        set_slot(&mut c, "tgrid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut c, "y", Dtype::F32, 16, 6);
+        c.attrs.insert("axis".into(), BoundAttr::U32(0));
+        eval_and_verify(&specs, &dev, "conv.cells", &c, true);
+    }
+
+    #[test]
+    fn rocm_linear_ssm_and_attn_primitives_resolve_and_configure() {
+        let specs = poem_compiler::kernels::builtin_specs("rocm");
+        let dev = mi300x();
+
+        // linear.matmul: dense BF16, F32Out, LmHead (BlasGemm) + F32 (lane_gemm)
+        for (act_dt, w_dt, y_dt, logits, expect_blas) in [
+            (Dtype::Bf16, Dtype::Bf16, Dtype::Bf16, false, true),
+            (Dtype::Bf16, Dtype::Bf16, Dtype::F32, false, true),
+            (Dtype::Bf16, Dtype::Bf16, Dtype::Bf16, true, true),
+            (Dtype::F32, Dtype::F32, Dtype::F32, false, false),
+        ] {
+            let mut c = CallSnapshot {
+                symbol: "linear.matmul".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "act", act_dt, 16, 256);
+            set_slot(&mut c, "w", w_dt, 128, 256);
+            set_slot(&mut c, "y", y_dt, 16, 128);
+            c.attrs.insert("logits".into(), BoundAttr::Bool(logits));
+            let plan = eval_and_verify(&specs, &dev, "linear.matmul", &c, true);
+            assert_eq!(
+                matches!(plan.passes[0], PassOp::BlasGemm(_)),
+                expect_blas,
+                "linear.matmul ({act_dt:?}, {w_dt:?} -> {y_dt:?}, logits={logits}) pass kind mismatch"
+            );
+        }
+
+        // linear.rel_bias
+        let mut c = CallSnapshot {
+            symbol: "linear.rel_bias".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 8 * 32);
+        set_slot(&mut c, "w", Dtype::Bf16, 32, 64);
+        set_slot(&mut c, "y", Dtype::F32, 16, 8 * 64);
+        c.attrs.insert("heads".into(), BoundAttr::U32(8));
+        c.attrs.insert("d_rel".into(), BoundAttr::U32(32));
+        c.attrs.insert("extent".into(), BoundAttr::U32(64));
+        eval_and_verify(&specs, &dev, "linear.rel_bias", &c, true);
+
+        // linear.group_routes
+        let mut c = CallSnapshot {
+            symbol: "linear.group_routes".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "routes", Dtype::I32, 16, 4);
+        c.attrs.insert("groups".into(), BoundAttr::U32(4));
+        eval_and_verify(&specs, &dev, "linear.group_routes", &c, true);
+
+        // linear.moe_route
+        let mut c = CallSnapshot {
+            symbol: "linear.moe_route".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "logits", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "routes", Dtype::I32, 16, 4);
+        set_slot(&mut c, "weights", Dtype::F32, 16, 4);
+        c.attrs
+            .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+        c.attrs.insert("experts".into(), BoundAttr::U32(64));
+        c.attrs.insert("top_k".into(), BoundAttr::U32(4));
+        eval_and_verify(&specs, &dev, "linear.moe_route", &c, true);
+
+        // linear.moe_combine (weighted_sum & sum_add)
+        for sum_add in [false, true] {
+            let mut c = CallSnapshot {
+                symbol: "linear.moe_combine".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "routed", Dtype::Bf16, 64, 256);
+            if sum_add {
+                set_slot(&mut c, "shared", Dtype::Bf16, 16, 256);
+            } else {
+                set_slot(&mut c, "weights", Dtype::F32, 16, 4);
+            }
+            set_slot(&mut c, "y", Dtype::Bf16, 16, 256);
+            c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+            eval_and_verify(&specs, &dev, "linear.moe_combine", &c, true);
+        }
+
+        // ssm.dyn_conv
+        let mut c = CallSnapshot {
+            symbol: "ssm.dyn_conv".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "coeff", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "base", Dtype::Bf16, 8, 64);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
+        c.attrs.insert("side".into(), BoundAttr::U32(0));
+        c.attrs.insert("taps".into(), BoundAttr::U32(4));
+        c.attrs.insert("group".into(), BoundAttr::U32(8));
+        c.attrs.insert("lanes".into(), BoundAttr::U32(2));
+        eval_and_verify(&specs, &dev, "ssm.dyn_conv", &c, true);
+
+        // ssm.causal_conv1d (decode + chunked)
+        for chunked in [false, true] {
+            let mut c = CallSnapshot {
+                symbol: "ssm.causal_conv1d".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+            set_slot(&mut c, "weight", Dtype::Bf16, 128, 4);
+            set_slot(&mut c, "bias", Dtype::Bf16, 1, 128);
+            set_slot(&mut c, "state", Dtype::Bf16, 16, 512);
+            set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+            c.attrs.insert("conv_width".into(), BoundAttr::U32(4));
+            c.attrs.insert("dilation".into(), BoundAttr::U32(1));
+            c.attrs.insert("residual".into(), BoundAttr::Bool(false));
+            c.attrs.insert("chunked".into(), BoundAttr::Bool(chunked));
+            c.attrs
+                .insert("lanes".into(), BoundAttr::U32(if chunked { 2 } else { 0 }));
+            c.attrs.insert("atoms".into(), BoundAttr::U32(128));
+            c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+            c.attrs.insert("vec8_ok".into(), BoundAttr::Bool(true));
+            eval_and_verify(&specs, &dev, "ssm.causal_conv1d", &c, true);
+        }
+
+        // ssm.gated_delta (decode + chunked)
+        for chunked in [false, true] {
+            let mut c = CallSnapshot {
+                symbol: "ssm.gated_delta".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "qkv", Dtype::Bf16, 16, 512);
+            set_slot(&mut c, "gates", Dtype::F32, 16, 4);
+            set_slot(&mut c, "state", Dtype::Bf16, 16, 128);
+            set_slot(&mut c, "y", Dtype::F32, 16, 256);
+            c.attrs.insert("k_heads".into(), BoundAttr::U32(1));
+            c.attrs.insert("v_heads".into(), BoundAttr::U32(2));
+            c.attrs.insert("k_dim".into(), BoundAttr::U32(128));
+            c.attrs.insert("v_dim".into(), BoundAttr::U32(128));
+            c.attrs.insert("q_scale".into(), BoundAttr::F32(0.08838835));
+            c.attrs.insert("chunked".into(), BoundAttr::Bool(chunked));
+            c.attrs
+                .insert("lanes".into(), BoundAttr::U32(if chunked { 2 } else { 0 }));
+            c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+            c.attrs.insert("fused_decay".into(), BoundAttr::Bool(false));
+            c.attrs.insert("fused_ok".into(), BoundAttr::Bool(true));
+            c.attrs.insert("fla_aligned".into(), BoundAttr::Bool(true));
+            eval_and_verify(&specs, &dev, "ssm.gated_delta", &c, !chunked);
+        }
+
+        // ssm.kda (decode + chunked)
+        for chunked in [false, true] {
+            let mut c = CallSnapshot {
+                symbol: "ssm.kda".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "mixed", Dtype::Bf16, 16, 768);
+            set_slot(&mut c, "f", Dtype::Bf16, 16, 256);
+            set_slot(&mut c, "b", Dtype::Bf16, 16, 2);
+            set_slot(&mut c, "dt_bias", Dtype::F32, 1, 256);
+            set_slot(&mut c, "a_log", Dtype::F32, 1, 2);
+            set_slot(&mut c, "state", Dtype::F32, 16, 128);
+            set_slot(&mut c, "y", Dtype::F32, 16, 256);
+            c.attrs.insert("heads".into(), BoundAttr::U32(2));
+            c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+            c.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
+            c.attrs.insert("gate_floor".into(), BoundAttr::F32(0.0));
+            c.attrs.insert("chunked".into(), BoundAttr::Bool(chunked));
+            c.attrs
+                .insert("lanes".into(), BoundAttr::U32(if chunked { 2 } else { 0 }));
+            c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+            eval_and_verify(&specs, &dev, "ssm.kda", &c, !chunked);
+        }
+
+        // ssm.mamba2 (decode + chunked)
+        for chunked in [false, true] {
+            let mut c = CallSnapshot {
+                symbol: "ssm.mamba2".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "xbc", Dtype::Bf16, 16, 512);
+            set_slot(&mut c, "dt", Dtype::Bf16, 16, 4);
+            set_slot(&mut c, "z", Dtype::Bf16, 16, 256);
+            set_slot(&mut c, "a_log", Dtype::F32, 1, 4);
+            set_slot(&mut c, "dt_bias", Dtype::F32, 1, 4);
+            set_slot(&mut c, "d", Dtype::F32, 1, 4);
+            set_slot(&mut c, "norm", Dtype::Bf16, 1, 256);
+            set_slot(&mut c, "state", Dtype::F32, 16, 128);
+            set_slot(&mut c, "y", Dtype::Bf16, 16, 256);
+            c.attrs.insert("heads".into(), BoundAttr::U32(4));
+            c.attrs.insert("groups".into(), BoundAttr::U32(1));
+            c.attrs.insert("state_dim".into(), BoundAttr::U32(128));
+            c.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
+            c.attrs.insert("chunked".into(), BoundAttr::Bool(chunked));
+            c.attrs
+                .insert("lanes".into(), BoundAttr::U32(if chunked { 2 } else { 0 }));
+            c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+            eval_and_verify(&specs, &dev, "ssm.mamba2", &c, true);
+        }
+
+        // attn.kv_append
+        let mut c = CallSnapshot {
+            symbol: "attn.kv_append".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "k", Dtype::Bf16, 16, 1024);
+        set_slot(&mut c, "v", Dtype::Bf16, 16, 1024);
+        set_slot(&mut c, "write_page", Dtype::U32, 16, 1);
+        set_slot(&mut c, "write_offset", Dtype::U32, 16, 1);
+        c.attrs.insert("k_rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
+        c.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
+        c.attrs.insert("kv_fp8".into(), BoundAttr::Bool(false));
+        c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        c.attrs
+            .insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
+        c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        c.attrs.insert("kv_head_stride".into(), BoundAttr::U32(128));
+        c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(1024));
+        c.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 1024));
+        c.attrs
+            .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 1024));
+        eval_and_verify(&specs, &dev, "attn.kv_append", &c, true);
+
+        // attn.dense
+        let mut c = CallSnapshot {
+            symbol: "attn.dense".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "q", Dtype::Bf16, 16, 1024);
+        set_slot(&mut c, "k", Dtype::Bf16, 16, 512);
+        set_slot(&mut c, "v", Dtype::Bf16, 16, 512);
+        set_slot(&mut c, "segments", Dtype::I32, 3, 1);
+        set_slot(&mut c, "o", Dtype::Bf16, 16, 1024);
+        c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+        c.attrs.insert("q_rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("num_segments".into(), BoundAttr::U32(2));
+        eval_and_verify(&specs, &dev, "attn.dense", &c, true);
+
+        // attn.voxel
+        let mut c = CallSnapshot {
+            symbol: "attn.voxel".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "q", Dtype::Bf16, 16, 256);
+        set_slot(&mut c, "k", Dtype::Bf16, 16, 256);
+        set_slot(&mut c, "v", Dtype::Bf16, 16, 256);
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "o", Dtype::Bf16, 16, 256);
+        c.attrs.insert("seg_frames".into(), BoundAttr::I32(0));
+        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.0625));
+        c.attrs.insert("q_rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("lanes".into(), BoundAttr::U32(2));
+        c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        eval_and_verify(&specs, &dev, "attn.voxel", &c, true);
+
+        // attn.replay_floor & attn.kv_ends
+        let mut c = CallSnapshot {
+            symbol: "attn.replay_floor".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut c, "floor", Dtype::I32, 16, 1);
+        c.attrs.insert("mark".into(), BoundAttr::Bool(true));
+        c.attrs.insert("lanes".into(), BoundAttr::U32(4));
+        c.attrs.insert("atoms".into(), BoundAttr::U32(1));
+        c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+        eval_and_verify(&specs, &dev, "attn.replay_floor", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "attn.kv_ends".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "request_of_token", Dtype::I32, 16, 1);
+        set_slot(&mut c, "ends", Dtype::I32, 16, 1);
+        c.attrs.insert("rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        eval_and_verify(&specs, &dev, "attn.kv_ends", &c, true);
+
+        // attn.mla_kv_append & attn.index_kv_append & attn.index_block_mean
+        let mut c = CallSnapshot {
+            symbol: "attn.mla_kv_append".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "kv_c", Dtype::Bf16, 16, 512);
+        set_slot(&mut c, "k_pe", Dtype::Bf16, 16, 64);
+        c.attrs.insert("ckv_rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
+        c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        c.attrs
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        c.attrs
+            .insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
+        c.attrs.insert("kv_keys_width".into(), BoundAttr::U32(512));
+        c.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+        c.attrs
+            .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
+        eval_and_verify(&specs, &dev, "attn.mla_kv_append", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "attn.index_kv_append".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "k", Dtype::Bf16, 16, 128);
+        c.attrs.insert("k_rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
+        c.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
+        c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
+        c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        c.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+        c.attrs
+            .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 128));
+        eval_and_verify(&specs, &dev, "attn.index_kv_append", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "attn.index_block_mean".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "boundary_pos", Dtype::I32, 16, 1);
+        set_slot(&mut c, "boundary_req", Dtype::I32, 16, 1);
+        set_slot(&mut c, "entries", Dtype::Bf16, 16, 128);
+        c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("ratio".into(), BoundAttr::U32(4));
+        c.attrs.insert("rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
+        c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
+        c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        c.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+        eval_and_verify(&specs, &dev, "attn.index_block_mean", &c, true);
+
+        // attn.pool_boundary & attn.pool_kv_append & attn.pool_lse & attn.selected
+        let mut c = CallSnapshot {
+            symbol: "attn.pool_boundary".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut c, "row_valid", Dtype::U8, 16, 1);
+        set_slot(&mut c, "boundary_pos", Dtype::I32, 16, 1);
+        set_slot(&mut c, "boundary_req", Dtype::I32, 16, 1);
+        set_slot(&mut c, "boundary_rope", Dtype::I32, 16, 1);
+        c.attrs.insert("ratio".into(), BoundAttr::U32(4));
+        c.attrs.insert("rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("is_step".into(), BoundAttr::Bool(true));
+        c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
+        eval_and_verify(&specs, &dev, "attn.pool_boundary", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "attn.pool_kv_append".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "entries", Dtype::Bf16, 16, 512);
+        set_slot(&mut c, "boundary_pos", Dtype::I32, 16, 1);
+        set_slot(&mut c, "boundary_req", Dtype::I32, 16, 1);
+        c.attrs.insert("rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
+        c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
+        c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        c.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+        eval_and_verify(&specs, &dev, "attn.pool_kv_append", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "attn.pool_lse".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "q", Dtype::Bf16, 16, 16 * 128);
+        set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut c, "request_of_token", Dtype::I32, 16, 1);
+        set_slot(&mut c, "o", Dtype::Bf16, 16, 16 * 128);
+        set_slot(&mut c, "lse", Dtype::F32, 16, 16);
+        c.attrs.insert("ratio".into(), BoundAttr::U32(4));
+        c.attrs.insert("top_k".into(), BoundAttr::U32(0));
+        c.attrs.insert("heads".into(), BoundAttr::U32(16));
+        c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+        c.attrs.insert("o_rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(32));
+        c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        c.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 32));
+        eval_and_verify(&specs, &dev, "attn.pool_lse", &c, true);
+
+        let mut c = CallSnapshot {
+            symbol: "attn.selected".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "q", Dtype::Bf16, 16, 32 * 128);
+        set_slot(&mut c, "selection", Dtype::I32, 16, 64);
+        set_slot(&mut c, "o", Dtype::Bf16, 16, 32 * 128);
+        c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("kv_heads".into(), BoundAttr::U32(4));
+        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+        c.attrs.insert("ratio".into(), BoundAttr::U32(16));
+        c.attrs.insert("per_head".into(), BoundAttr::Bool(false));
+        c.attrs.insert("o_rows".into(), BoundAttr::U32(16));
+        c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
+        c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+        c.attrs
+            .insert("kv_max_pages_per_request".into(), BoundAttr::U32(128));
+        c.attrs.insert(
+            "kv_page_stride_k_elems".into(),
+            BoundAttr::U32(16 * 4 * 128),
+        );
+        c.attrs.insert(
+            "kv_page_stride_v_elems".into(),
+            BoundAttr::U32(16 * 4 * 128),
+        );
+        eval_and_verify(&specs, &dev, "attn.selected", &c, false);
+    }
+}

@@ -155,8 +155,6 @@ impl Run<'_> {
                 }
             }
             Collective::AllReduce { buf, buf_out, comm } => {
-                #[cfg(feature = "rocm")]
-                let _ = buf_out;
                 if crate::sizing::active() {
                     return Ok(());
                 }
@@ -199,7 +197,6 @@ impl Run<'_> {
                     }
                     _ => {}
                 }
-                #[cfg(not(feature = "rocm"))]
                 if let Some(peers) = self.ctx().peers()
                     && peers.world >= 2
                     && let Some(packs) = self.loaded_packs()

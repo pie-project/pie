@@ -49,7 +49,6 @@ impl Run<'_> {
     fn conv(&mut self, op: &Conv) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Conv::Grid { grid, rule: how, y } => {
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.grid")
                 {
@@ -148,7 +147,6 @@ impl Run<'_> {
                     });
                 }
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
-                #[cfg(not(feature = "rocm"))]
                 if cache.is_none()
                     && let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.conv3d")
@@ -308,7 +306,6 @@ impl Run<'_> {
                 y,
             } => {
                 let base = self.grid_base(*grid, *x);
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.group_norm")
                 {
@@ -365,7 +362,6 @@ impl Run<'_> {
                 y,
             } => {
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.upsample")
                 {
@@ -421,7 +417,6 @@ impl Run<'_> {
                 y,
             } => {
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.pixel_shuffle")
                 {
@@ -476,7 +471,6 @@ impl Run<'_> {
                 y,
             } => {
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.pixel_unshuffle")
                 {
@@ -530,7 +524,6 @@ impl Run<'_> {
                 y,
             } => {
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.avg_down")
                 {
@@ -584,8 +577,6 @@ impl Run<'_> {
                 cache,
                 x_out,
             } => {
-                #[cfg(feature = "rocm")]
-                let _ = x_out;
                 let base = self.grid_base(*grid, *x);
                 let x_t = self.tensor(*x);
                 let grid_t = self.tensor(*grid);
@@ -598,7 +589,6 @@ impl Run<'_> {
                             "a frame-cache store needs the fire's clip lane table, which no lane                              of it staged"
                                 .to_string(),
                     })?;
-                #[cfg(not(feature = "rocm"))]
                 if pool.slab.dtype == dtype::Dtype::Bf16
                     && clip_lanes.dtype == dtype::Dtype::I32
                     && clip_lanes.elements() >= u64::from(grid_t.rows)
@@ -661,7 +651,6 @@ impl Run<'_> {
                 y,
             } => {
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*tgrid, *y)];
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.patchify")
                 {
@@ -714,7 +703,6 @@ impl Run<'_> {
                 y,
             } => {
                 let bases = [self.grid_base(*tgrid, *x), self.grid_base(*grid, *y)];
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.unpatchify")
                 {
@@ -766,7 +754,6 @@ impl Run<'_> {
                 y,
             } => {
                 let base = self.grid_base(*tgrid, *y);
-                #[cfg(not(feature = "rocm"))]
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.cells")
                 {

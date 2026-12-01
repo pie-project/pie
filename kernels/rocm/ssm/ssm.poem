@@ -25,3 +25,796 @@ kernel(
         variant(when = {"ba.dtype": dtype.f32}, configure = _rocm_gdn_gates),
     ],
 )
+
+def _align16(n):
+    return ((n + 15) // 16) * 16
+
+# 1. ssm.dyn_conv
+def _rocm_dyn_conv(call, dev):
+    if call.dtype("coeff") != dtype.bf16 or call.dtype("base") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    channels = call.cols("x")
+    rows = call.rows("x")
+    side = call.attr("side", 0)
+    taps = call.attr("taps", 0)
+    group = call.attr("group", 0)
+    lanes = call.attr("lanes", 0)
+    if channels <= 0 or rows <= 0 or taps <= 0 or group <= 0 or lanes <= 0:
+        return None
+    if side < 0 or side > 1 or channels % group != 0:
+        return None
+    groups = channels // group
+    if call.rows("coeff") != rows or call.cols("coeff") != 2 * taps * groups:
+        return None
+    if call.rows("base") != 2 * taps or call.cols("base") != channels:
+        return None
+    if call.rows("y") != rows or call.cols("y") != channels:
+        return None
+    blk = channels if channels < 256 else 256
+    return launch(
+        source = "dyn_conv.hip",
+        entry = "::pie::attn::block_dyn_conv<::pie::bf16>",
+        grid = [(channels + 255) // 256, lanes, 1],
+        block = [blk, 1, 1],
+        args = [
+            IN("x", offset = False),
+            RAGGED_INDPTR("x"),
+            IN("coeff", offset = False),
+            IN("base", offset = False),
+            OUT("y", offset = False),
+            channels,
+            side,
+            taps,
+            group,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "ssm.dyn_conv",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "coeff", "base"],
+    outs = ["y"],
+    attrs = ["side", "taps", "group", "lanes"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_dyn_conv),
+    ],
+)
+
+# 2. ssm.causal_conv1d (ConvOut::Silu and ConvOut::Residual, decode + chunked)
+def _rocm_causal_conv1d(call, dev):
+    if call.dtype("y") != dtype.bf16 or call.dtype("weight") != dtype.bf16:
+        return None
+    channels = call.cols("x")
+    rows = call.rows("x")
+    conv_width = call.attr("conv_width", 0)
+    dilation = call.attr("dilation", 1)
+    residual = call.attr("residual", False)
+    chunked = call.attr("chunked", False)
+    write_state = call.attr("write_state", True)
+    vec8_ok = call.attr("vec8_ok", False)
+    if channels <= 0 or rows <= 0 or conv_width <= 0 or dilation <= 0:
+        return None
+    if call.rows("y") != rows or call.cols("y") != channels:
+        return None
+    if residual and (call.has("bias") or dilation != 1):
+        return None
+    targs = "<::pie::bf16, false, true>" if residual else "<::pie::bf16>"
+    bias_arg = IN("bias", offset = False) if call.has("bias") else NULL_PTR
+    ws_int = 1 if write_state else 0
+
+    if not chunked:
+        return launch(
+            source = "conv.hip",
+            entry = "::pie::attn::ssm_conv1d_update{}".format(targs),
+            grid = [(channels + 255) // 256, rows, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("x", offset = False),
+                IN("weight", offset = False),
+                bias_arg,
+                STATE_ROWS("state", conv = True, atoms_attr = "atoms"),
+                OUT("y", offset = False),
+                rows,
+                channels,
+                conv_width,
+                dilation,
+                ws_int,
+                NULL_PTR,
+                WINDOW,
+            ],
+        )
+
+    lanes = call.attr("lanes", 0)
+    if lanes <= 0:
+        return None
+    tile_rows = (rows + 31) // 32
+    if tile_rows < 1:
+        tile_rows = 1
+    if vec8_ok and dilation == 1 and 2 <= conv_width and conv_width <= 4 and channels % 8 == 0:
+        v8_targs = "<::pie::bf16, {}, false, true>".format(conv_width) if residual else "<::pie::bf16, {}>".format(conv_width)
+        p1 = launch(
+            source = "conv.hip",
+            entry = "::pie::attn::ssm_conv1d_chunked_v8{}".format(v8_targs),
+            grid = [((channels // 8) + 127) // 128, tile_rows, 1],
+            block = [128, 1, 1],
+            args = [
+                IN("x", offset = False),
+                IN("weight", offset = False),
+                bias_arg,
+                OUT("y", offset = False),
+                STATE_ROWS("state", conv = True, atoms_attr = "atoms"),
+                RAGGED_INDPTR("x"),
+                channels,
+                NULL_PTR,
+                NULL_PTR,
+                WINDOW,
+                lanes,
+            ],
+        )
+    else:
+        p1 = launch(
+            source = "conv.hip",
+            entry = "::pie::attn::ssm_conv1d_chunked{}".format(targs),
+            grid = [(channels + 127) // 128, tile_rows, 1],
+            block = [128, 1, 1],
+            args = [
+                IN("x", offset = False),
+                IN("weight", offset = False),
+                bias_arg,
+                OUT("y", offset = False),
+                STATE_ROWS("state", conv = True, atoms_attr = "atoms"),
+                RAGGED_INDPTR("x"),
+                channels,
+                conv_width,
+                dilation,
+                ws_int,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                WINDOW,
+                lanes,
+            ],
+        )
+    if not write_state:
+        return p1
+    p2 = launch(
+        source = "conv.hip",
+        entry = "::pie::attn::ssm_conv1d_state_commit",
+        grid = [(channels + 127) // 128, lanes, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("x", offset = False),
+            STATE_ROWS("state", conv = True, atoms_attr = "atoms"),
+            RAGGED_INDPTR("x"),
+            channels,
+            conv_width,
+            dilation,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            WINDOW,
+            lanes,
+        ],
+    )
+    return plan(passes = [p1, p2])
+
+kernel(
+    "ssm.causal_conv1d",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "weight", "bias", "state"],
+    outs = ["y"],
+    attrs = [
+        "conv_width",
+        "dilation",
+        "residual",
+        "chunked",
+        "lanes",
+        "atoms",
+        "write_state",
+        "vec8_ok",
+    ],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_causal_conv1d),
+    ],
+)
+
+# 3. ssm.gated_delta (decode rows/step, chunked MFMA 3-pass + staged scan)
+def _rocm_gated_delta(call, dev):
+    if call.dtype("gates") != dtype.f32 or call.dtype("y") != dtype.f32:
+        return None
+    n = call.rows("qkv")
+    conv_dim = call.cols("qkv")
+    k_heads = call.attr("k_heads", 0)
+    v_heads = call.attr("v_heads", 0)
+    k_dim = call.attr("k_dim", 0)
+    v_dim = call.attr("v_dim", 0)
+    chunked = call.attr("chunked", False)
+    write_state = call.attr("write_state", True)
+    ws_int = 1 if write_state else 0
+    if n <= 0 or k_heads <= 0 or v_heads <= 0 or k_dim <= 0 or v_dim <= 0:
+        return None
+    if v_heads % k_heads != 0:
+        return None
+    if conv_dim != 2 * k_heads * k_dim + v_heads * v_dim:
+        return None
+    if call.rows("gates") != n or call.cols("gates") != 2 * v_heads:
+        return None
+    if call.rows("y") != n or call.cols("y") != v_heads * v_dim:
+        return None
+
+    if not chunked:
+        fused_ok = call.attr("fused_ok", False)
+        if not fused_ok:
+            return None
+        if k_dim == 128 and v_dim == 128 and conv_dim % 8 == 0:
+            return launch(
+                source = "gdn.hip",
+                entry = "::pie::attn::ssm_gdn_decode_rows<128, 128, 256>",
+                grid = [v_heads, n, 1],
+                block = [256, 1, 1],
+                args = [
+                    IN("qkv", offset = False),
+                    IN("gates", offset = False),
+                    STATE_ROWS("state", atoms_attr = "v_heads"),
+                    OUT("y", offset = False),
+                    k_heads,
+                    v_heads,
+                    conv_dim,
+                    ATTR("q_scale"),
+                    ws_int,
+                    NULL_PTR,
+                    WINDOW,
+                ],
+            )
+        if conv_dim % 8 == 0 and (k_heads * k_dim) % 8 == 0 and v_dim % 16 == 0 and (k_dim * v_dim) % 8 == 0 and k_dim <= 128:
+            return launch(
+                source = "gdn.hip",
+                entry = "::pie::attn::ssm_gdn_decode_step<16>",
+                grid = [v_dim // 16, n, v_heads],
+                block = [256, 1, 1],
+                args = [
+                    IN("qkv", offset = False),
+                    IN("gates", offset = False),
+                    STATE_ROWS("state", atoms_attr = "v_heads"),
+                    OUT("y", offset = False),
+                    k_heads,
+                    v_heads,
+                    k_dim,
+                    v_dim,
+                    conv_dim,
+                    ATTR("q_scale"),
+                    ws_int,
+                    NULL_PTR,
+                    WINDOW,
+                ],
+            )
+        return None
+
+    # Chunked scan
+    lanes = call.attr("lanes", 0)
+    if lanes <= 0:
+        return None
+
+    if k_dim == 128 and v_dim == 128:
+        ch = 64
+        slots = (n + ch - 1) // ch + lanes
+        padded_n = n + ch
+        off_gcum = 0
+        off_qb = _align16(off_gcum + n * v_heads * 4)
+        off_kb = _align16(off_qb + padded_n * k_heads * k_dim * 2)
+        off_kt = _align16(off_kb + padded_n * k_heads * k_dim * 2)
+        off_w = _align16(off_kt + slots * k_heads * k_dim * ch * 2)
+        off_u = _align16(off_w + padded_n * v_heads * k_dim * 2)
+        off_vnt = _align16(off_u + slots * v_heads * v_dim * ch * 2)
+        off_hct = _align16(off_vnt + slots * v_heads * v_dim * ch * 2)
+        scratch_bytes = _align16(off_hct + slots * v_heads * v_dim * k_dim * 2)
+        if scratch_bytes <= 0 or scratch_bytes > 2147483647:
+            return None
+        from_slices = call.tuning("ssm_gdn_wide_from", 0)
+        slices = lanes * v_heads * (v_dim // 16)
+        bvt = 32 if (from_slices > 0 and slices >= from_slices) else 16
+        p_wu = launch(
+            source = "gdn.hip",
+            entry = "::pie::attn::ssm_gdn_chunk_wu<128, 128>",
+            grid = [slots, v_heads, 1],
+            block = [512, 1, 1],
+            args = [
+                IN("qkv", offset = False),
+                IN("gates", offset = False),
+                STATE_ROWS("state", atoms_attr = "v_heads"),
+                RAGGED_INDPTR("qkv"),
+                NULL_PTR,
+                NULL_PTR,
+                SCRATCH_AT(off_gcum),
+                SCRATCH_AT(off_qb),
+                SCRATCH_AT(off_kb),
+                SCRATCH_AT(off_kt),
+                SCRATCH_AT(off_w),
+                SCRATCH_AT(off_u),
+                lanes,
+                k_heads,
+                v_heads,
+                conv_dim,
+                ATTR("q_scale"),
+                NULL_PTR,
+                NULL_PTR,
+                WINDOW,
+            ],
+        )
+        p_h = launch(
+            source = "gdn.hip",
+            entry = "::pie::attn::ssm_gdn_chunk_h<128, 128, {}>".format(bvt),
+            grid = [lanes * v_heads * (v_dim // bvt), 1, 1],
+            block = [256, 1, 1],
+            args = [
+                SCRATCH_AT(off_gcum),
+                SCRATCH_AT(off_kt),
+                SCRATCH_AT(off_w),
+                SCRATCH_AT(off_u),
+                SCRATCH_AT(off_vnt),
+                SCRATCH_AT(off_hct),
+                STATE_ROWS("state", atoms_attr = "v_heads"),
+                RAGGED_INDPTR("qkv"),
+                NULL_PTR,
+                NULL_PTR,
+                ws_int,
+                NULL_PTR,
+                lanes,
+                k_heads,
+                v_heads,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                WINDOW,
+            ],
+        )
+        p_o = launch(
+            source = "gdn.hip",
+            entry = "::pie::attn::ssm_gdn_chunk_o<128, 128>",
+            grid = [slots, v_heads, 1],
+            block = [256, 1, 1],
+            args = [
+                SCRATCH_AT(off_gcum),
+                SCRATCH_AT(off_qb),
+                SCRATCH_AT(off_kb),
+                SCRATCH_AT(off_vnt),
+                SCRATCH_AT(off_hct),
+                STATE_ROWS("state", atoms_attr = "v_heads"),
+                RAGGED_INDPTR("qkv"),
+                NULL_PTR,
+                NULL_PTR,
+                OUT("y", offset = False),
+                lanes,
+                k_heads,
+                v_heads,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                WINDOW,
+            ],
+        )
+        return plan(passes = [p_wu, p_h, p_o], scratch_bytes = scratch_bytes)
+
+    if k_dim > 256:
+        return None
+    key_bytes = n * k_heads * k_dim * 4
+    val_bytes = n * v_heads * v_dim * 4
+    dec_bytes = n * v_heads * 4
+    off_q = 0
+    off_k = _align16(off_q + key_bytes)
+    off_v = _align16(off_k + key_bytes)
+    off_g = _align16(off_v + val_bytes)
+    off_b = _align16(off_g + dec_bytes)
+    scratch_bytes = _align16(off_b + dec_bytes)
+    if scratch_bytes <= 0 or scratch_bytes > 2147483647:
+        return None
+    bk = 128 if k_dim <= 128 else 256
+    bv = v_dim if v_dim < 128 else 128
+    fused_decay = 1 if call.attr("fused_decay", False) else 0
+    p_qk = launch(
+        source = "gdn.hip",
+        entry = "::pie::attn::ssm_gdn_prep_qk_norm<128>",
+        grid = [n, k_heads, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("qkv", offset = False),
+            SCRATCH_AT(off_q),
+            SCRATCH_AT(off_k),
+            k_heads,
+            k_dim,
+            conv_dim,
+            ATTR("q_scale"),
+            WINDOW,
+        ],
+    )
+    p_vg = launch(
+        source = "gdn.hip",
+        entry = "::pie::attn::ssm_gdn_prep_v_gates<128>",
+        grid = [n, v_heads, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("qkv", offset = False),
+            IN("gates", offset = False),
+            SCRATCH_AT(off_v),
+            SCRATCH_AT(off_g),
+            SCRATCH_AT(off_b),
+            k_heads,
+            v_heads,
+            k_dim,
+            v_dim,
+            conv_dim,
+            WINDOW,
+        ],
+    )
+    p_scan = launch(
+        source = "gdn.hip",
+        entry = "::pie::attn::ssm_gdn_scan<{}, {}>".format(bk, bv),
+        grid = [(v_dim + bv - 1) // bv, lanes, v_heads],
+        block = [bv, 1, 1],
+        args = [
+            SCRATCH_AT(off_q),
+            SCRATCH_AT(off_k),
+            SCRATCH_AT(off_v),
+            SCRATCH_AT(off_g),
+            SCRATCH_AT(off_b),
+            STATE_ROWS("state", atoms_attr = "v_heads"),
+            RAGGED_INDPTR("qkv"),
+            OUT("y", offset = False),
+            k_heads,
+            v_heads,
+            k_dim,
+            v_dim,
+            ws_int,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            fused_decay,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            WINDOW,
+        ],
+    )
+    return plan(passes = [p_qk, p_vg, p_scan], scratch_bytes = scratch_bytes)
+
+kernel(
+    "ssm.gated_delta",
+    target = "rocm",
+    stage = "pre",
+    ins = ["qkv", "gates", "state"],
+    outs = ["y"],
+    attrs = [
+        "k_heads",
+        "v_heads",
+        "k_dim",
+        "v_dim",
+        "q_scale",
+        "chunked",
+        "lanes",
+        "write_state",
+        "fused_decay",
+        "fused_ok",
+        "fla_aligned",
+    ],
+    variants = [
+        variant(when = {"qkv.dtype": dtype.bf16}, configure = _rocm_gated_delta),
+    ],
+)
+
+# 4. ssm.kda (decode batched, chunked MFMA 2-pass + staged)
+def _rocm_kda(call, dev):
+    if call.dtype("dt_bias") != dtype.f32 or call.dtype("a_log") != dtype.f32 or call.dtype("y") != dtype.f32:
+        return None
+    if call.dtype("f") != dtype.bf16 or call.dtype("b") != dtype.bf16:
+        return None
+    n = call.rows("mixed")
+    heads = call.attr("heads", 0)
+    head_dim = call.attr("head_dim", 0)
+    chunked = call.attr("chunked", False)
+    write_state = call.attr("write_state", True)
+    ws_int = 1 if write_state else 0
+    if n <= 0 or heads <= 0 or head_dim <= 0 or head_dim % 32 != 0 or head_dim > 128:
+        return None
+    width = heads * head_dim
+    if call.cols("mixed") != 3 * width or call.rows("f") != n or call.cols("f") != width:
+        return None
+    if call.rows("b") != n or call.cols("b") != heads or call.rows("y") != n or call.cols("y") != width:
+        return None
+
+    if not chunked:
+        rows_tile = head_dim if (n * heads >= 256) else 32
+        return launch(
+            source = "kda.hip",
+            entry = "::pie::attn::ssm_kda_step_batched<{}, {}>".format(head_dim, rows_tile),
+            grid = [heads, n, head_dim // rows_tile],
+            block = [256, 1, 1],
+            args = [
+                IN("mixed", offset = False),
+                IN("f", offset = False),
+                IN("b", offset = False),
+                IN("a_log", offset = False),
+                IN("dt_bias", offset = False),
+                STATE_ROWS("state", atoms_attr = "heads"),
+                OUT("y", offset = False),
+                heads,
+                ATTR("norm_eps"),
+                ATTR("gate_floor"),
+                ws_int,
+                NULL_PTR,
+                WINDOW,
+            ],
+        )
+
+    lanes = call.attr("lanes", 0)
+    if lanes <= 0:
+        return None
+    if head_dim == 128:
+        ch = 64
+        slots = (n + ch - 1) // ch + lanes
+        off_kt = 0
+        off_w = _align16(off_kt + slots * heads * 128 * ch * 2)
+        off_ut = _align16(off_w + slots * heads * ch * 128 * 2)
+        off_qg = _align16(off_ut + slots * heads * 128 * ch * 2)
+        off_p = _align16(off_qg + slots * heads * ch * 128 * 2)
+        off_gl = _align16(off_p + slots * heads * ch * ch * 2)
+        scratch_bytes = _align16(off_gl + slots * heads * 128 * 4)
+        if scratch_bytes <= 0 or scratch_bytes > 2147483647:
+            return None
+        p_wu = launch(
+            source = "kda.hip",
+            entry = "::pie::attn::ssm_kda_chunk_wu<128>",
+            grid = [slots, heads, 1],
+            block = [512, 1, 1],
+            args = [
+                IN("mixed", offset = False),
+                IN("f", offset = False),
+                IN("b", offset = False),
+                IN("a_log", offset = False),
+                IN("dt_bias", offset = False),
+                STATE_ROWS("state", atoms_attr = "heads"),
+                RAGGED_INDPTR("mixed"),
+                NULL_PTR,
+                NULL_PTR,
+                SCRATCH_AT(off_kt),
+                SCRATCH_AT(off_w),
+                SCRATCH_AT(off_ut),
+                SCRATCH_AT(off_qg),
+                SCRATCH_AT(off_p),
+                SCRATCH_AT(off_gl),
+                lanes,
+                heads,
+                ATTR("norm_eps"),
+                ATTR("gate_floor"),
+                NULL_PTR,
+                NULL_PTR,
+                WINDOW,
+            ],
+        )
+        p_ho = launch(
+            source = "kda.hip",
+            entry = "::pie::attn::ssm_kda_chunk_ho<128>",
+            grid = [lanes * heads * (128 // 16), 1, 1],
+            block = [256, 1, 1],
+            args = [
+                SCRATCH_AT(off_kt),
+                SCRATCH_AT(off_w),
+                SCRATCH_AT(off_ut),
+                SCRATCH_AT(off_gl),
+                SCRATCH_AT(off_qg),
+                SCRATCH_AT(off_p),
+                OUT("y", offset = False),
+                STATE_ROWS("state", atoms_attr = "heads"),
+                RAGGED_INDPTR("mixed"),
+                NULL_PTR,
+                NULL_PTR,
+                ws_int,
+                NULL_PTR,
+                lanes,
+                heads,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                WINDOW,
+            ],
+        )
+        return plan(passes = [p_wu, p_ho], scratch_bytes = scratch_bytes)
+
+    # Staged chunked scan (head_dim in 32, 64, 96)
+    wide_bytes = n * width * 4
+    dec_bytes = n * heads * 4
+    off_q = 0
+    off_k = _align16(off_q + wide_bytes)
+    off_v = _align16(off_k + wide_bytes)
+    off_g = _align16(off_v + wide_bytes)
+    off_b = _align16(off_g + wide_bytes)
+    scratch_bytes = _align16(off_b + dec_bytes)
+    if scratch_bytes <= 0 or scratch_bytes > 2147483647:
+        return None
+    p_qkv = launch(
+        source = "kda.hip",
+        entry = "::pie::attn::ssm_kda_qkv_prep<128>",
+        grid = [n, 3, (heads + 7) // 8],
+        block = [128, 1, 1],
+        args = [
+            IN("mixed", offset = False),
+            SCRATCH_AT(off_q),
+            SCRATCH_AT(off_k),
+            SCRATCH_AT(off_v),
+            width,
+            head_dim,
+            ATTR("norm_eps"),
+            WINDOW,
+        ],
+    )
+    p_gb = launch(
+        source = "kda.hip",
+        entry = "::pie::attn::ssm_kda_gate_beta",
+        grid = [n, (width + 511) // 512, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("f", offset = False),
+            IN("b", offset = False),
+            IN("a_log", offset = False),
+            IN("dt_bias", offset = False),
+            SCRATCH_AT(off_g),
+            SCRATCH_AT(off_b),
+            n,
+            heads,
+            head_dim,
+            ATTR("gate_floor"),
+            WINDOW,
+        ],
+    )
+    p_chunk = launch(
+        source = "kda.hip",
+        entry = "::pie::attn::ssm_kda_chunked_batched<{}>".format(head_dim),
+        grid = [lanes, heads, 1],
+        block = [8 * head_dim, 1, 1],
+        args = [
+            SCRATCH_AT(off_q),
+            SCRATCH_AT(off_k),
+            SCRATCH_AT(off_v),
+            SCRATCH_AT(off_g),
+            SCRATCH_AT(off_b),
+            STATE_ROWS("state", atoms_attr = "heads"),
+            RAGGED_INDPTR("mixed"),
+            OUT("y", offset = False),
+            heads,
+            head_dim,
+            ws_int,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            WINDOW,
+        ],
+    )
+    return plan(passes = [p_qkv, p_gb, p_chunk], scratch_bytes = scratch_bytes)
+
+kernel(
+    "ssm.kda",
+    target = "rocm",
+    stage = "pre",
+    ins = ["mixed", "f", "b", "dt_bias", "a_log", "state"],
+    outs = ["y"],
+    attrs = ["heads", "head_dim", "norm_eps", "gate_floor", "chunked", "lanes", "write_state"],
+    variants = [
+        variant(when = {"mixed.dtype": dtype.bf16}, configure = _rocm_kda),
+    ],
+)
+
+# 5. ssm.mamba2 (decode + chunked, followed by in-place grouped RMSNorm)
+def _rocm_mamba2(call, dev):
+    if call.dtype("dt") != dtype.bf16 or call.dtype("z") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    if call.dtype("norm") != dtype.bf16:
+        return None
+    heads = call.attr("heads", 0)
+    groups = call.attr("groups", 0)
+    state_dim = call.attr("state_dim", 0)
+    chunked = call.attr("chunked", False)
+    write_state = call.attr("write_state", True)
+    ws_int = 1 if write_state else 0
+    n = call.rows("xbc")
+    inner = heads * 64
+    if n <= 0 or state_dim != 128 or heads <= 0 or groups <= 0 or heads % groups != 0:
+        return None
+    if call.cols("xbc") != inner + 2 * groups * state_dim:
+        return None
+    if call.cols("dt") != heads or call.cols("z") != inner or call.cols("y") != inner:
+        return None
+    if call.rows("y") != n:
+        return None
+
+    group_w = inner // groups
+    p_norm = launch(
+        source = "rocm/elemwise/norm.hip",
+        entry = "::pie::elemwise::rmsnorm_grouped<::pie::bf16, 256, false>",
+        grid = [n * groups, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            OUT("y", offset = False),
+            IN("norm", offset = False),
+            OUT("y", offset = False),
+            group_w,
+            groups,
+            ATTR("eps"),
+            WINDOW,
+        ],
+    )
+
+    if not chunked:
+        p_step = launch(
+            source = "mamba2.hip",
+            entry = "::pie::attn::ssm_mamba2_step",
+            grid = [n, heads, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("xbc", offset = False),
+                IN("dt", offset = False),
+                IN("z", offset = False),
+                IN("a_log", offset = False),
+                IN("dt_bias", offset = False),
+                IN("d", offset = False),
+                STATE_ROWS("state", atoms_attr = "heads"),
+                OUT("y", offset = False),
+                heads,
+                groups,
+                ws_int,
+                NULL_PTR,
+                WINDOW,
+            ],
+        )
+        return plan(passes = [p_step, p_norm])
+
+    lanes = call.attr("lanes", 0)
+    if lanes <= 0:
+        return None
+    p_scan = launch(
+        source = "mamba2.hip",
+        entry = "::pie::attn::ssm_mamba2_scan",
+        grid = [lanes, heads, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("xbc", offset = False),
+            IN("dt", offset = False),
+            IN("z", offset = False),
+            IN("a_log", offset = False),
+            IN("dt_bias", offset = False),
+            IN("d", offset = False),
+            STATE_ROWS("state", atoms_attr = "heads"),
+            RAGGED_INDPTR("xbc"),
+            NULL_PTR,
+            NULL_PTR,
+            ws_int,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            OUT("y", offset = False),
+            heads,
+            groups,
+            WINDOW,
+        ],
+    )
+    return plan(passes = [p_scan, p_norm])
+
+kernel(
+    "ssm.mamba2",
+    target = "rocm",
+    stage = "pre",
+    ins = ["xbc", "dt", "z", "a_log", "dt_bias", "d", "norm", "state"],
+    outs = ["y"],
+    attrs = ["heads", "groups", "state_dim", "eps", "chunked", "lanes", "write_state"],
+    variants = [
+        variant(when = {"xbc.dtype": dtype.bf16}, configure = _rocm_mamba2),
+    ],
+)
