@@ -655,5 +655,24 @@ fn tp_x_pp_shard_sigkill_mid_decode_answers_with_an_error() {
             mesh.serve.logs_raw()
         ),
     }
+    // A fatal shard fault ends the coordinator non-zero once its error frames
+    // are flushed, within the drain grace, for a supervisor to warm-restart it.
+    let within = server::DRAIN_GRACE + Duration::from_secs(10);
+    let status = mesh.serve.wait_exit(within);
+    eprintln!(
+        "{} pie serve after the shard's death: {status:?} (within {within:?})",
+        BACKEND.label
+    );
+    match status {
+        Some(status) => assert!(
+            !status.success(),
+            "pie serve exited 0 after a fatal shard fault\n{}",
+            mesh.serve.logs_raw()
+        ),
+        None => panic!(
+            "pie serve still ran {within:?} after a fatal shard fault\n{}",
+            mesh.serve.logs_raw()
+        ),
+    }
     mesh.stop();
 }
