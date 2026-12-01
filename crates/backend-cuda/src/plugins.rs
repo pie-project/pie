@@ -2825,7 +2825,18 @@ impl LoadedPacks {
                         if matches!(bg.kind, BlasGemmKind::StridedBatched { batch: 0 }) {
                             return Ok(false);
                         }
-                        if crate::sizing::active() {
+                        // A size-only walk runs a plain product's own path, which
+                        // plans it and launches nothing (`hip/lt.rs`, `hip/blas.rs`,
+                        // `cublas.rs` under `sizing::active()`), so the slabs it takes
+                        // (`linear.lt_workspace`) are sized under the key the built-in
+                        // arm takes them by. Skipped, the walk laid the workspace at
+                        // 0 bytes and the first served fire refused the product.
+                        if crate::sizing::active()
+                            && !matches!(
+                                bg.kind,
+                                BlasGemmKind::Bf16 | BlasGemmKind::F32Out | BlasGemmKind::LmHead
+                            )
+                        {
                             continue;
                         }
                         let mut run_gemm = || match bg.kind {
@@ -5433,6 +5444,20 @@ mod rocm_attn_manifest_tests {
         assert_eq!(
             pass_entry(&dsv4_pre.passes[0]),
             "::pie::attn::pie_paged_prefill_wide_mfma<512, false, true, false>"
+        );
+        // A masked head-512 prefill (Gemma 4's global layers) declines: the
+        // wide MFMA kernel spills 20-28 B/lane under a mask, and the built-in
+        // `paged_prefill_wide_masked<512>` serves it at 0 scratch. Head 64
+        // keeps its masked MFMA instantiation (0 scratch).
+        let mut masked_512 = dsv4_call.clone();
+        masked_512
+            .attrs
+            .insert("has_mask".into(), BoundAttr::Bool(true));
+        assert!(
+            eval_configure_variants(cfg, &masked_512, &mi300x)
+                .expect("masked 512 configure evaluates")
+                .is_none(),
+            "a masked head-512 prefill must decline to the built-in masked kernel"
         );
 
         // 4. Softcap fallback: must fall back cleanly to `pie_paged_attn_bf16`.
