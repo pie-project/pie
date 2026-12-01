@@ -128,8 +128,17 @@ struct ClientHello {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum ServerHello {
-    Accepted { backend_kind: String },
-    Rejected { code: RejectCode, reason: String },
+    Accepted {
+        backend_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        comm_advertise: Vec<String>,
+    },
+    Rejected {
+        code: RejectCode,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +168,12 @@ pub struct RemoteServerConfig {
     pub abort_grace: Duration,
     pub exit_on_fatal_disconnect: bool,
     pub handshake_timeout: Duration,
+    /// Optional base TCP port advertised to peer shards for direct P2P /
+    /// stage-local communicators (non-`Star` topologies).
+    pub data_port: Option<u16>,
+    /// Optional interface IPs advertised to peers (repeatable for multi-subnet
+    /// TB5 point-to-point links).
+    pub comm_advertise: Vec<String>,
 }
 
 impl RemoteServerConfig {
@@ -170,6 +185,8 @@ impl RemoteServerConfig {
             abort_grace: DEFAULT_ABORT_GRACE,
             exit_on_fatal_disconnect: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            data_port: None,
+            comm_advertise: Vec::new(),
         }
     }
 }
@@ -442,9 +459,19 @@ enum ClientInReply {
     Disconnected(String),
 }
 
+struct HandshakeMeta {
+    backend_kind: String,
+    data_port: Option<u16>,
+    comm_advertise: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    proto: ProtocolVersion,
+}
+
 pub(crate) struct RemoteClient {
     addr: String,
     backend_kind: String,
+    data_port: Option<u16>,
+    comm_advertise: Vec<String>,
     #[cfg(test)]
     tls_version: ProtocolVersion,
     out_tx: tokio_mpsc::UnboundedSender<ClientOutMsg>,
@@ -462,11 +489,7 @@ async fn connect_and_handshake(
     addr: &str,
     tls_cfg: Arc<rustls::ClientConfig>,
     cfg: &RemoteConnectConfig,
-) -> Result<(
-    tokio_rustls::client::TlsStream<TcpStream>,
-    String,
-    ProtocolVersion,
-)> {
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, HandshakeMeta)> {
     let tcp = timed_io(
         cfg.connect_timeout,
         &format!("connect {addr}"),
@@ -520,7 +543,19 @@ async fn connect_and_handshake(
     )
     .await?;
     match resp {
-        ServerHello::Accepted { backend_kind } => Ok((tls, backend_kind, proto)),
+        ServerHello::Accepted {
+            backend_kind,
+            data_port,
+            comm_advertise,
+        } => Ok((
+            tls,
+            HandshakeMeta {
+                backend_kind,
+                data_port,
+                comm_advertise,
+                proto,
+            },
+        )),
         ServerHello::Rejected { code, reason } => Err(Error::Load(format!(
             "remote shard {addr} rejected ({code:?}): {reason}"
         ))),
@@ -534,7 +569,7 @@ impl RemoteClient {
         let addr_owned = addr.to_string();
         let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<ClientOutMsg>();
         let (reply_tx, reply_rx) = mpsc::channel::<ClientInReply>();
-        let (init_tx, init_rx) = mpsc::channel::<Result<(String, ProtocolVersion)>>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<HandshakeMeta>>();
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let (sink, events, disconnected) = (
@@ -551,11 +586,11 @@ impl RemoteClient {
         );
 
         let io_task = rt.spawn(async move {
-            let (tls, backend_kind, proto) = match connect_and_handshake(&addr_io, tls_cfg, &cfg).await {
+            let (tls, meta) = match connect_and_handshake(&addr_io, tls_cfg, &cfg).await {
                 Ok(v) => v,
                 Err(e) => { let _ = init_tx.send(Err(e)); let _ = done_tx.send(()); return; }
             };
-            let _ = init_tx.send(Ok((backend_kind, proto)));
+            let _ = init_tx.send(Ok(meta));
             let (mut rd, mut wr) = tokio::io::split(tls);
             let tx_bytes_since_rx = Arc::new(AtomicUsize::new(0));
             let tx_bytes_wr = Arc::clone(&tx_bytes_since_rx);
@@ -688,14 +723,16 @@ impl RemoteClient {
             let _ = done_tx.send(());
         });
 
-        let (backend_kind, _tls_version) = init_rx.recv().map_err(|_| {
+        let meta = init_rx.recv().map_err(|_| {
             Error::Disconnected("shard remote io task exited during handshake".into())
         })??;
         Ok(Self {
             addr: addr_owned,
-            backend_kind,
+            backend_kind: meta.backend_kind,
+            data_port: meta.data_port,
+            comm_advertise: meta.comm_advertise,
             #[cfg(test)]
-            tls_version: _tls_version,
+            tls_version: meta.proto,
             out_tx,
             reply_rx,
             sink,
@@ -710,6 +747,12 @@ impl RemoteClient {
 
     pub(crate) fn backend_kind(&self) -> &str {
         &self.backend_kind
+    }
+    pub(crate) fn data_port(&self) -> Option<u16> {
+        self.data_port
+    }
+    pub(crate) fn comm_advertise(&self) -> &[String] {
+        &self.comm_advertise
     }
     #[cfg(test)]
     pub(crate) fn tls_version(&self) -> ProtocolVersion {
@@ -995,6 +1038,8 @@ async fn handle_connection(
         &mut tls,
         &ServerHello::Accepted {
             backend_kind: backend_kind.clone(),
+            data_port: cfg.data_port,
+            comm_advertise: cfg.comm_advertise.clone(),
         },
     )
     .await
@@ -1215,6 +1260,8 @@ mod tests {
                     &mut tls,
                     &ServerHello::Accepted {
                         backend_kind: "cpu".into(),
+                        data_port: None,
+                        comm_advertise: Vec::new(),
                     },
                 )
                 .await;
@@ -1261,6 +1308,8 @@ mod tests {
                     &mut tls,
                     &ServerHello::Accepted {
                         backend_kind: "cpu".into(),
+                        data_port: None,
+                        comm_advertise: Vec::new(),
                     },
                 )
                 .await

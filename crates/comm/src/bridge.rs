@@ -12,9 +12,10 @@ use poem_ir::CommId;
 
 use crate::handshake::CommHandshake;
 use crate::host::{HostClient, TransportAddr};
+use crate::p2p::P2pMesh;
 use crate::{
     CollectiveBackend, CommAuth, CommChannelConfig, CommConfig, CommError, CommGroupKind,
-    CommResult, CommTransportKind, ReduceOp,
+    CommResult, CommTopology, CommTransportKind, ReduceOp,
 };
 
 /// Parses a `PeerEndpoint::address` string into a [`TransportAddr`].
@@ -49,11 +50,17 @@ pub fn format_transport_addr(addr: &TransportAddr) -> String {
     }
 }
 
-/// Lazy-connecting registry of cross-process [`HostClient`]s keyed by [`CommId`].
+enum BridgeChannel {
+    Star(Arc<HostClient>),
+    P2p(Arc<P2pMesh>),
+}
+
+/// Lazy-connecting registry of cross-process [`HostClient`] / [`P2pMesh`]
+/// communicators keyed by [`CommId`].
 pub struct HostBridge {
     channels: BTreeMap<CommId, CommChannelConfig>,
     auth_token: Option<String>,
-    clients: Mutex<BTreeMap<CommId, Arc<HostClient>>>,
+    clients: Mutex<BTreeMap<CommId, BridgeChannel>>,
 }
 
 impl std::fmt::Debug for HostBridge {
@@ -73,7 +80,7 @@ impl HostBridge {
             .filter(|ch| {
                 matches!(
                     ch.transport,
-                    CommTransportKind::Tcp | CommTransportKind::Shm
+                    CommTransportKind::Tcp | CommTransportKind::Shm | CommTransportKind::TbRdma
                 )
             })
             .map(|ch| (ch.id, ch.clone()))
@@ -118,40 +125,70 @@ impl HostBridge {
                 world: cfg.world_size,
             });
         }
-        let mut gathered = vec![0u8; buf.len() * world];
-        self.all_gather_bytes(comm, buf, &mut gathered)?;
-        let start = (root as usize) * buf.len();
-        buf.copy_from_slice(&gathered[start..start + buf.len()]);
-        Ok(())
+        match self.connect_or_get(comm)?.1 {
+            BridgeChannel::P2p(mesh) => mesh.broadcast_bytes(comm, root, buf),
+            BridgeChannel::Star(_) => {
+                let mut gathered = vec![0u8; buf.len() * world];
+                self.all_gather_bytes(comm, buf, &mut gathered)?;
+                let start = (root as usize) * buf.len();
+                buf.copy_from_slice(&gathered[start..start + buf.len()]);
+                Ok(())
+            }
+        }
     }
 
-    fn connect_or_get(&self, comm: CommId) -> CommResult<(&CommChannelConfig, Arc<HostClient>)> {
+    fn connect_or_get(&self, comm: CommId) -> CommResult<(&CommChannelConfig, BridgeChannel)> {
         let ch = self
             .channels
             .get(&comm)
             .ok_or(CommError::UnknownChannel(comm))?;
+        {
+            let guard = self.clients.lock().unwrap();
+            if let Some(existing) = guard.get(&comm) {
+                return Ok((
+                    ch,
+                    match existing {
+                        BridgeChannel::Star(c) => BridgeChannel::Star(Arc::clone(c)),
+                        BridgeChannel::P2p(m) => BridgeChannel::P2p(Arc::clone(m)),
+                    },
+                ));
+            }
+        }
+        let connected = match &ch.topology {
+            CommTopology::Star => {
+                let peer = ch.peers.first().ok_or_else(|| {
+                    CommError::InvalidConfig(format!(
+                        "host-bridged channel {comm:?} has no coordinator peer endpoint"
+                    ))
+                })?;
+                let addr = parse_transport_addr(ch.transport, &peer.address)?;
+                let mut hs = CommHandshake::new(ch.id, ch.local_rank, ch.world_size);
+                if let CommAuth::SharedSecret { token_id } = &ch.auth {
+                    let secret = self.auth_token.as_deref().ok_or_else(|| {
+                        CommError::Auth(format!(
+                            "channel {comm:?} requires shared secret `{token_id}`"
+                        ))
+                    })?;
+                    hs.credential = Some(secret.to_string());
+                }
+                BridgeChannel::Star(Arc::new(HostClient::connect(&addr, hs)?))
+            }
+            CommTopology::FullMesh | CommTopology::Ring { .. } | CommTopology::BridgeBroadcast => {
+                BridgeChannel::P2p(Arc::new(P2pMesh::connect(ch, self.auth_token.as_deref())?))
+            }
+        };
         let mut guard = self.clients.lock().unwrap();
-        if let Some(client) = guard.get(&comm) {
-            return Ok((ch, Arc::clone(client)));
-        }
-        let peer = ch.peers.first().ok_or_else(|| {
-            CommError::InvalidConfig(format!(
-                "host-bridged channel {comm:?} has no coordinator peer endpoint"
-            ))
-        })?;
-        let addr = parse_transport_addr(ch.transport, &peer.address)?;
-        let mut hs = CommHandshake::new(ch.id, ch.local_rank, ch.world_size);
-        if let CommAuth::SharedSecret { token_id } = &ch.auth {
-            let secret = self.auth_token.as_deref().ok_or_else(|| {
-                CommError::Auth(format!(
-                    "channel {comm:?} requires shared secret `{token_id}`"
-                ))
-            })?;
-            hs.credential = Some(secret.to_string());
-        }
-        let client = Arc::new(HostClient::connect(&addr, hs)?);
-        guard.insert(comm, Arc::clone(&client));
-        Ok((ch, client))
+        let entry = guard.entry(comm).or_insert_with(|| match &connected {
+            BridgeChannel::Star(c) => BridgeChannel::Star(Arc::clone(c)),
+            BridgeChannel::P2p(m) => BridgeChannel::P2p(Arc::clone(m)),
+        });
+        Ok((
+            ch,
+            match entry {
+                BridgeChannel::Star(c) => BridgeChannel::Star(Arc::clone(c)),
+                BridgeChannel::P2p(m) => BridgeChannel::P2p(Arc::clone(m)),
+            },
+        ))
     }
 
     fn peer_rank(ch: &CommChannelConfig, pp_default: u32) -> CommResult<u32> {
@@ -170,34 +207,96 @@ impl HostBridge {
             .channels
             .get(&comm)
             .ok_or(CommError::UnknownChannel(comm))?;
-        // Passive non-zero TP rank on a sending PP stage: rank 0 already fans out
+        // Passive non-zero TP rank on a sending PP stage: rank 0 already sends
         // the replicated boundary tensor to Stage s+1, so other ranks are no-ops.
         if matches!(ch.kind, CommGroupKind::PpEdge { .. }) && ch.peers.is_empty() {
             return Ok(());
         }
-        let (ch, client) = self.connect_or_get(comm)?;
-        if matches!(ch.kind, CommGroupKind::PpEdge { .. }) && ch.world_size > 2 {
-            for dst_rank in 1..ch.world_size {
-                client.send_bytes(comm, dst_rank, tag, data)?;
+        let (ch, chan) = self.connect_or_get(comm)?;
+        match chan {
+            BridgeChannel::Star(client) => {
+                if matches!(ch.kind, CommGroupKind::PpEdge { .. }) && ch.world_size > 2 {
+                    for dst_rank in 1..ch.world_size {
+                        client.send_bytes(comm, dst_rank, tag, data)?;
+                    }
+                    return Ok(());
+                }
+                client.send_bytes(comm, Self::peer_rank(ch, 1)?, tag, data)
             }
-            return Ok(());
+            BridgeChannel::P2p(mesh) => {
+                if matches!(ch.kind, CommGroupKind::PpEdge { .. })
+                    && ch.topology != CommTopology::BridgeBroadcast
+                    && ch.world_size > 2
+                {
+                    for dst_rank in 1..ch.world_size {
+                        mesh.send_bytes(comm, dst_rank, tag, data)?;
+                    }
+                    return Ok(());
+                }
+                mesh.send_bytes(comm, Self::peer_rank(ch, 1)?, tag, data)
+            }
         }
-        client.send_bytes(comm, Self::peer_rank(ch, 1)?, tag, data)
     }
 
     pub fn recv_bytes(&self, comm: CommId, tag: u32) -> CommResult<Vec<u8>> {
-        let (ch, client) = self.connect_or_get(comm)?;
-        client.recv_bytes_vec(comm, Self::peer_rank(ch, 0)?, tag)
+        let ch = self
+            .channels
+            .get(&comm)
+            .ok_or(CommError::UnknownChannel(comm))?;
+        // BridgeBroadcast on receiving Stage s+1:
+        // - rank 0 (`!peers.is_empty()`) receives 1x over the PP bridge and broadcasts
+        //   locally across Stage s+1's `COMM_TP` group.
+        // - rank t > 0 (`peers.is_empty()`) receives from Stage s+1's local `COMM_TP`
+        //   broadcast without touching the cross-island bridge link.
+        if matches!(ch.kind, CommGroupKind::PpEdge { .. })
+            && ch.topology == CommTopology::BridgeBroadcast
+        {
+            if ch.peers.is_empty() {
+                let mut len_buf = [0u8; 8];
+                self.broadcast_bytes(CommId::DEFAULT_TP, 0, &mut len_buf)?;
+                let len = u64::from_le_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                if len > 0 {
+                    self.broadcast_bytes(CommId::DEFAULT_TP, 0, &mut payload)?;
+                }
+                return Ok(payload);
+            }
+            let (ch, chan) = self.connect_or_get(comm)?;
+            let src = Self::peer_rank(ch, 0)?;
+            let mut payload = match chan {
+                BridgeChannel::Star(client) => client.recv_bytes_vec(comm, src, tag)?,
+                BridgeChannel::P2p(mesh) => mesh.recv_bytes_vec(comm, src, tag)?,
+            };
+            if self.has_channel(CommId::DEFAULT_TP) {
+                let mut len_buf = (payload.len() as u64).to_le_bytes();
+                self.broadcast_bytes(CommId::DEFAULT_TP, 0, &mut len_buf)?;
+                if !payload.is_empty() {
+                    self.broadcast_bytes(CommId::DEFAULT_TP, 0, &mut payload)?;
+                }
+            }
+            return Ok(payload);
+        }
+
+        let (ch, chan) = self.connect_or_get(comm)?;
+        let src = Self::peer_rank(ch, 0)?;
+        match chan {
+            BridgeChannel::Star(client) => client.recv_bytes_vec(comm, src, tag),
+            BridgeChannel::P2p(mesh) => mesh.recv_bytes_vec(comm, src, tag),
+        }
     }
 
     pub fn all_reduce_f32(&self, comm: CommId, op: ReduceOp, buf: &mut [f32]) -> CommResult<()> {
-        self.connect_or_get(comm)?.1.all_reduce_f32(comm, op, buf)
+        match self.connect_or_get(comm)?.1 {
+            BridgeChannel::Star(client) => client.all_reduce_f32(comm, op, buf),
+            BridgeChannel::P2p(mesh) => mesh.all_reduce_f32(comm, op, buf),
+        }
     }
 
     pub fn all_gather_bytes(&self, comm: CommId, send: &[u8], recv: &mut [u8]) -> CommResult<()> {
-        self.connect_or_get(comm)?
-            .1
-            .all_gather_bytes(comm, send, recv)
+        match self.connect_or_get(comm)?.1 {
+            BridgeChannel::Star(client) => client.all_gather_bytes(comm, send, recv),
+            BridgeChannel::P2p(mesh) => mesh.all_gather_bytes(comm, send, recv),
+        }
     }
 
     pub fn reduce_scatter_f32(
@@ -207,9 +306,10 @@ impl HostBridge {
         send: &[f32],
         recv: &mut [f32],
     ) -> CommResult<()> {
-        self.connect_or_get(comm)?
-            .1
-            .reduce_scatter_f32(comm, op, send, recv)
+        match self.connect_or_get(comm)?.1 {
+            BridgeChannel::Star(client) => client.reduce_scatter_f32(comm, op, send, recv),
+            BridgeChannel::P2p(mesh) => mesh.reduce_scatter_f32(comm, op, send, recv),
+        }
     }
 }
 
@@ -310,6 +410,8 @@ mod tests {
                         local_rank,
                         peers,
                         auth: CommAuth::None,
+                        topology: CommTopology::Star,
+                        listen_addr: None,
                     }],
                 },
                 None,
@@ -321,6 +423,7 @@ mod tests {
             node_id: "local".into(),
             address,
             device_ordinal: None,
+            trunks: Vec::new(),
         };
         let sender = mk_bridge(
             0,
@@ -347,5 +450,145 @@ mod tests {
         s_res.expect("fan-out send");
         assert_eq!(r0_res.expect("recv0"), payload);
         assert_eq!(r1_res.expect("recv1"), payload);
+    }
+
+    #[test]
+    fn bridge_broadcast_3x3_triangle_crosses_bridge_once_with_no_star_hub() {
+        use std::net::TcpListener;
+
+        let free = || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .to_string()
+        };
+        let pp_comm = CommId(100);
+        let tp_comm = CommId::DEFAULT_TP;
+
+        // Stage 0 (M1) -> Stage 1 (M4) single multi-trunk bridge (2 trunks),
+        // then Stage 1 (M4, M5, M6) broadcasts locally over a 3-node FullMesh COMM_TP.
+        let bridge_m4_addr = free();
+        let s1_tp_addrs = [free(), free(), free()];
+
+        let mk_peer = |rank: u32, address: String, trunks: Vec<crate::LinkEndpoint>| PeerEndpoint {
+            rank,
+            node_id: format!("m{rank}"),
+            address,
+            device_ordinal: None,
+            trunks,
+        };
+
+        let s0_r0 = HostBridge::new(
+            &CommConfig {
+                channels: vec![CommChannelConfig {
+                    id: pp_comm,
+                    kind: CommGroupKind::PpEdge {
+                        src_stage: 0,
+                        dst_stage: 1,
+                    },
+                    transport: CommTransportKind::Tcp,
+                    world_size: 2,
+                    local_rank: 0,
+                    peers: vec![mk_peer(
+                        1,
+                        bridge_m4_addr.clone(),
+                        vec![
+                            crate::LinkEndpoint::tcp(bridge_m4_addr.clone()),
+                            crate::LinkEndpoint::tcp(bridge_m4_addr.clone()),
+                        ],
+                    )],
+                    auth: CommAuth::None,
+                    topology: CommTopology::BridgeBroadcast,
+                    listen_addr: None,
+                }],
+            },
+            None,
+        );
+
+        let s1_bridges: Vec<HostBridge> = (0..3u32)
+            .map(|r| {
+                let tp_peers = (0..3u32)
+                    .filter(|&p| p != r)
+                    .map(|p| mk_peer(p, s1_tp_addrs[p as usize].clone(), Vec::new()))
+                    .collect();
+                let pp_channel = if r == 0 {
+                    CommChannelConfig {
+                        id: pp_comm,
+                        kind: CommGroupKind::PpEdge {
+                            src_stage: 0,
+                            dst_stage: 1,
+                        },
+                        transport: CommTransportKind::Tcp,
+                        world_size: 2,
+                        local_rank: 1,
+                        peers: vec![mk_peer(
+                            0,
+                            "0.0.0.0:0".into(),
+                            vec![
+                                crate::LinkEndpoint::tcp("0.0.0.0:0"),
+                                crate::LinkEndpoint::tcp("0.0.0.0:0"),
+                            ],
+                        )],
+                        auth: CommAuth::None,
+                        topology: CommTopology::BridgeBroadcast,
+                        listen_addr: Some(bridge_m4_addr.clone()),
+                    }
+                } else {
+                    // Non-zero Stage 1 ranks have empty PP peers: they receive purely
+                    // via Stage 1's local COMM_TP broadcast!
+                    CommChannelConfig {
+                        id: pp_comm,
+                        kind: CommGroupKind::PpEdge {
+                            src_stage: 0,
+                            dst_stage: 1,
+                        },
+                        transport: CommTransportKind::Tcp,
+                        world_size: 2,
+                        local_rank: 1,
+                        peers: Vec::new(),
+                        auth: CommAuth::None,
+                        topology: CommTopology::BridgeBroadcast,
+                        listen_addr: None,
+                    }
+                };
+                HostBridge::new(
+                    &CommConfig {
+                        channels: vec![
+                            CommChannelConfig {
+                                id: tp_comm,
+                                kind: CommGroupKind::Tp,
+                                transport: CommTransportKind::Tcp,
+                                world_size: 3,
+                                local_rank: r,
+                                peers: tp_peers,
+                                auth: CommAuth::None,
+                                topology: CommTopology::FullMesh,
+                                listen_addr: Some(s1_tp_addrs[r as usize].clone()),
+                            },
+                            pp_channel,
+                        ],
+                    },
+                    None,
+                )
+            })
+            .collect();
+
+        // Large > 64 KiB payload to exercise 2-trunk bridge striping + local triangle broadcast.
+        let payload: Vec<u8> = (0..(96 * 1024 + 13))
+            .map(|i| ((i * 19) % 251) as u8)
+            .collect();
+        let received: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let send_h = s.spawn(|| s0_r0.send_bytes(pp_comm, 42, &payload).unwrap());
+            let recv_hs: Vec<_> = s1_bridges
+                .iter()
+                .map(|b| s.spawn(move || b.recv_bytes(pp_comm, 42).unwrap()))
+                .collect();
+            send_h.join().unwrap();
+            recv_hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (r, got) in received.iter().enumerate() {
+            assert_eq!(got, &payload, "Stage 1 rank {r} bridge-broadcast mismatch");
+        }
     }
 }

@@ -747,6 +747,7 @@ pub fn comm_channel(
             node_id: "coord".into(),
             address: address.to_string(),
             device_ordinal: None,
+            trunks: Vec::new(),
         }],
         auth: if with_auth {
             comm::CommAuth::SharedSecret {
@@ -755,6 +756,8 @@ pub fn comm_channel(
         } else {
             comm::CommAuth::None
         },
+        topology: comm::CommTopology::Star,
+        listen_addr: None,
     }
 }
 
