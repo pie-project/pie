@@ -468,6 +468,230 @@ impl<D: DeviceDriver> ShardCore<D> {
     }
 }
 
+impl<D: DeviceDriver> ShardCore<D> {
+    fn fire_local_inner(
+        &mut self,
+        client_frame_id: engine::fire::FrameId,
+        frame: &FrameSubmission,
+        page_size: u32,
+        barrier: bool,
+    ) -> Result<engine::fire::FrameTicket> {
+        let _ = page_size;
+        if frame.steps.is_empty() {
+            return Err(Error::Invalid("FrameSubmission carries no steps".into()));
+        }
+        if self.vm_pool.is_initialized() {
+            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
+        }
+        let needs_rewrite = self.vm_pool.is_initialized()
+            || (!self.stated_steps.shapes.is_empty()
+                && frame.steps.iter().any(|s| s.shape.is_none()));
+        let rewritten;
+        let submission: &FrameSubmission = if needs_rewrite {
+            let mut steps = frame.steps.clone();
+            for step in &mut steps {
+                if self.vm_pool.is_initialized() {
+                    self.vm_pool.translate_step(step)?;
+                }
+                if step.shape.is_none() && !self.stated_steps.shapes.is_empty() {
+                    let comp = engine::StepComposition::of(&step.lanes);
+                    let shape = self.stated_steps.shapes.fire_shape(&comp).map_err(|gap| {
+                        Error::Invalid(format!(
+                            "shard {} has no covering recorded rung for step: {gap}",
+                            self.driver.kind()
+                        ))
+                    })?;
+                    if self.stated_steps.eager.contains(&shape.id) {
+                        return Err(Error::Invalid(format!(
+                            "shard {} matched eager rung {} for step {comp}",
+                            self.driver.kind(),
+                            shape.id
+                        )));
+                    }
+                    step.shape = Some(shape);
+                }
+            }
+            rewritten = FrameSubmission { steps };
+            &rewritten
+        } else {
+            frame
+        };
+
+        let sync_settle = !self.asynchronous || barrier;
+        if self.has_completion {
+            for s in &submission.steps {
+                self.driver.expect_fire(s);
+            }
+        }
+        if sync_settle {
+            self.sync_emitted.store(0, Ordering::Release);
+            self.sync_frame.store(client_frame_id.0, Ordering::Release);
+        }
+        let mut ticket = match self.driver.submit(client_frame_id, submission) {
+            Ok(t) => {
+                let live = self.driver.live();
+                for step in submission.steps.iter().take(t.steps.len()) {
+                    live.fired(step.shape);
+                }
+                t
+            }
+            Err(err) => {
+                if sync_settle {
+                    self.sync_frame.store(u64::MAX, Ordering::Release);
+                }
+                return Err(err);
+            }
+        };
+        if sync_settle {
+            let settle_res = self.driver.settle_frame(&mut ticket);
+            if settle_res.is_ok() && self.has_completion {
+                let _ = self.driver.publish_landed();
+            }
+            self.sync_frame.store(u64::MAX, Ordering::Release);
+            settle_res?;
+            let already = self.sync_emitted.load(Ordering::Acquire) as usize;
+            for idx in already..ticket.steps.len() {
+                self.emit(ShardEvent::StepSettled {
+                    done: StepDone {
+                        frame: client_frame_id,
+                        step: u32::try_from(idx).unwrap_or(u32::MAX),
+                    },
+                    outcome: StepOutcome::committed(),
+                    outbound_cells: Vec::new(),
+                    outbound_drained: false,
+                });
+            }
+        }
+        Ok(engine::fire::FrameTicket {
+            id: client_frame_id,
+            steps: ticket.steps,
+            refused: ticket.refused,
+        })
+    }
+}
+
+impl<D: DeviceDriver> ShardCore<D> {
+    fn fire_packet(&mut self, packet: FramePacket) -> Result<FrameAck> {
+        if packet.steps.is_empty() {
+            return Err(Error::Invalid("FramePacket carries no steps".into()));
+        }
+        if self.multi_shard {
+            self.driver.bind_thread()?;
+        }
+        // Shard-local OS-pressure memory governor tick (2ns no-op when yield=0 and no host_room).
+        if self.vm_pool.is_initialized() {
+            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
+        }
+
+        let client_frame_id = packet.frame_id;
+        let mut steps = Vec::with_capacity(packet.steps.len());
+        for mut sp in packet.steps {
+            let ctrl = sp.control.base();
+            if ctrl.lanes() != sp.step.lanes.len() {
+                return Err(Error::Invalid(format!(
+                    "StepControl lane count ({}) != Step lanes ({})",
+                    ctrl.lanes(),
+                    sp.step.lanes.len()
+                )));
+            }
+            if self.multi_shard
+                && sp.step.attachments.is_empty()
+                && !ctrl.tokens.is_empty()
+                && ctrl.qo_indptr.len() == sp.step.lanes.len() + 1
+            {
+                for (i, lane) in sp.step.lanes.iter_mut().enumerate() {
+                    let (s, e) = (ctrl.qo_indptr[i] as usize, ctrl.qo_indptr[i + 1] as usize);
+                    if e <= ctrl.tokens.len() && e >= s {
+                        lane.tokens.clear();
+                        lane.tokens.extend_from_slice(&ctrl.tokens[s..e]);
+                    }
+                }
+            }
+            if self.vm_pool.is_initialized() {
+                self.vm_pool.translate_step(&mut sp.step)?;
+            }
+            if sp.step.shape.is_none() && !self.stated_steps.shapes.is_empty() {
+                let comp = engine::StepComposition::of(&sp.step.lanes);
+                let shape = self.stated_steps.shapes.fire_shape(&comp).map_err(|gap| {
+                    Error::Invalid(format!(
+                        "shard {} has no covering recorded rung for step: {gap}",
+                        self.driver.kind()
+                    ))
+                })?;
+                if self.stated_steps.eager.contains(&shape.id) {
+                    return Err(Error::Invalid(format!(
+                        "shard {} matched eager rung {} for step {comp}",
+                        self.driver.kind(),
+                        shape.id
+                    )));
+                }
+                sp.step.shape = Some(shape);
+            }
+            for (instance, channel, cell) in sp.inbound_cells {
+                let _ = self.driver.publish_channel(instance, channel, &cell)?;
+            }
+            steps.push(sp.step);
+        }
+
+        let sync_settle = !self.asynchronous || packet.barrier;
+        if self.has_completion {
+            for s in &steps {
+                self.driver.expect_fire(s);
+            }
+        }
+        if sync_settle {
+            self.sync_emitted.store(0, Ordering::Release);
+            self.sync_frame.store(client_frame_id.0, Ordering::Release);
+        }
+        let step_shapes: Vec<_> = steps.iter().map(|s| s.shape).collect();
+        let mut ticket = match self
+            .driver
+            .submit(client_frame_id, &FrameSubmission { steps })
+        {
+            Ok(t) => {
+                let live = self.driver.live();
+                for shape in step_shapes.into_iter().take(t.steps.len()) {
+                    live.fired(shape);
+                }
+                t
+            }
+            Err(err) => {
+                if sync_settle {
+                    self.sync_frame.store(u64::MAX, Ordering::Release);
+                }
+                return Err(err);
+            }
+        };
+
+        if sync_settle {
+            let settle_res = self.driver.settle_frame(&mut ticket);
+            if settle_res.is_ok() && self.has_completion {
+                let _ = self.driver.publish_landed();
+            }
+            self.sync_frame.store(u64::MAX, Ordering::Release);
+            settle_res?;
+            let already = self.sync_emitted.load(Ordering::Acquire) as usize;
+            for idx in already..ticket.steps.len() {
+                self.emit(ShardEvent::StepSettled {
+                    done: StepDone {
+                        frame: client_frame_id,
+                        step: u32::try_from(idx).unwrap_or(u32::MAX),
+                    },
+                    outcome: StepOutcome::committed(),
+                    outbound_cells: Vec::new(),
+                    outbound_drained: false,
+                });
+            }
+        }
+        Ok(FrameAck {
+            frame_id: client_frame_id,
+            steps: ticket.steps,
+            refused: ticket.refused,
+            live_tallies: self.driver.live().snapshot(),
+        })
+    }
+}
+
 impl<D: DeviceDriver> Backend for ShardCore<D> {
     fn kind(&self) -> &str {
         self.driver.kind()
@@ -674,123 +898,18 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
     }
 
     fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {
-        if packet.steps.is_empty() {
-            return Err(Error::Invalid("FramePacket carries no steps".into()));
-        }
-        if self.multi_shard {
-            self.driver.bind_thread()?;
-        }
-        // Shard-local OS-pressure memory governor tick (2ns no-op when yield=0 and no host_room).
-        if self.vm_pool.is_initialized() {
-            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
-        }
-
-        let client_frame_id = packet.frame_id;
-        let mut steps = Vec::with_capacity(packet.steps.len());
-        for mut sp in packet.steps {
-            let ctrl = sp.control.base();
-            if ctrl.lanes() != sp.step.lanes.len() {
-                return Err(Error::Invalid(format!(
-                    "StepControl lane count ({}) != Step lanes ({})",
-                    ctrl.lanes(),
-                    sp.step.lanes.len()
-                )));
-            }
-            if self.multi_shard
-                && sp.step.attachments.is_empty()
-                && !ctrl.tokens.is_empty()
-                && ctrl.qo_indptr.len() == sp.step.lanes.len() + 1
-            {
-                for (i, lane) in sp.step.lanes.iter_mut().enumerate() {
-                    let (s, e) = (ctrl.qo_indptr[i] as usize, ctrl.qo_indptr[i + 1] as usize);
-                    if e <= ctrl.tokens.len() && e >= s {
-                        lane.tokens.clear();
-                        lane.tokens.extend_from_slice(&ctrl.tokens[s..e]);
-                    }
-                }
-            }
-            if self.vm_pool.is_initialized() {
-                self.vm_pool.translate_step(&mut sp.step)?;
-            }
-            if sp.step.shape.is_none() && !self.stated_steps.shapes.is_empty() {
-                let comp = engine::StepComposition::of(&sp.step.lanes);
-                let shape = self.stated_steps.shapes.fire_shape(&comp).map_err(|gap| {
-                    Error::Invalid(format!(
-                        "shard {} has no covering recorded rung for step: {gap}",
-                        self.driver.kind()
-                    ))
-                })?;
-                if self.stated_steps.eager.contains(&shape.id) {
-                    return Err(Error::Invalid(format!(
-                        "shard {} matched eager rung {} for step {comp}",
-                        self.driver.kind(),
-                        shape.id
-                    )));
-                }
-                sp.step.shape = Some(shape);
-            }
-            for (instance, channel, cell) in sp.inbound_cells {
-                let _ = self.driver.publish_channel(instance, channel, &cell)?;
-            }
-            steps.push(sp.step);
-        }
-
-        let sync_settle = !self.asynchronous || packet.barrier;
-        if self.has_completion {
-            for s in &steps {
-                self.driver.expect_fire(s);
-            }
-        }
-        if sync_settle {
-            self.sync_emitted.store(0, Ordering::Release);
-            self.sync_frame.store(client_frame_id.0, Ordering::Release);
-        }
-        let step_shapes: Vec<_> = steps.iter().map(|s| s.shape).collect();
-        let mut ticket = match self
-            .driver
-            .submit(client_frame_id, &FrameSubmission { steps })
+        let res = self.fire_packet(packet);
+        if let Err(e) = &res
+            && self.multi_shard
         {
-            Ok(t) => {
-                let live = self.driver.live();
-                for shape in step_shapes.into_iter().take(t.steps.len()) {
-                    live.fired(shape);
-                }
-                t
-            }
-            Err(err) => {
-                if sync_settle {
-                    self.sync_frame.store(u64::MAX, Ordering::Release);
-                }
-                return Err(err);
-            }
-        };
-
-        if sync_settle {
-            let settle_res = self.driver.settle_frame(&mut ticket);
-            if settle_res.is_ok() && self.has_completion {
-                let _ = self.driver.publish_landed();
-            }
-            self.sync_frame.store(u64::MAX, Ordering::Release);
-            settle_res?;
-            let already = self.sync_emitted.load(Ordering::Acquire) as usize;
-            for idx in already..ticket.steps.len() {
-                self.emit(ShardEvent::StepSettled {
-                    done: StepDone {
-                        frame: client_frame_id,
-                        step: u32::try_from(idx).unwrap_or(u32::MAX),
-                    },
-                    outcome: StepOutcome::committed(),
-                    outbound_cells: Vec::new(),
-                    outbound_drained: false,
-                });
-            }
+            // This rank leaves the step here; ranks mid-collective with it
+            // would otherwise wait on a healthy link for bytes it never sends.
+            // Fail its communicators on both ends so they error out at once.
+            tracing::error!(error = %e, "shard fire failed; aborting its cross-rank comm");
+            self.driver
+                .abort_comm(&format!("peer shard fire failed: {e}"));
         }
-        Ok(FrameAck {
-            frame_id: client_frame_id,
-            steps: ticket.steps,
-            refused: ticket.refused,
-            live_tallies: self.driver.live().snapshot(),
-        })
+        res
     }
 
     #[inline]
@@ -798,99 +917,18 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         &mut self,
         client_frame_id: engine::fire::FrameId,
         frame: &FrameSubmission,
-        _page_size: u32,
+        page_size: u32,
         barrier: bool,
     ) -> Result<engine::fire::FrameTicket> {
-        if frame.steps.is_empty() {
-            return Err(Error::Invalid("FrameSubmission carries no steps".into()));
+        let res = self.fire_local_inner(client_frame_id, frame, page_size, barrier);
+        if let Err(e) = &res
+            && self.multi_shard
+        {
+            tracing::error!(error = %e, "shard fire failed; aborting its cross-rank comm");
+            self.driver
+                .abort_comm(&format!("peer shard fire failed: {e}"));
         }
-        if self.vm_pool.is_initialized() {
-            let _ = self.run_vm(|vm, d, evs| vm.tick_pressure(d, evs));
-        }
-        let needs_rewrite = self.vm_pool.is_initialized()
-            || (!self.stated_steps.shapes.is_empty()
-                && frame.steps.iter().any(|s| s.shape.is_none()));
-        let rewritten;
-        let submission: &FrameSubmission = if needs_rewrite {
-            let mut steps = frame.steps.clone();
-            for step in &mut steps {
-                if self.vm_pool.is_initialized() {
-                    self.vm_pool.translate_step(step)?;
-                }
-                if step.shape.is_none() && !self.stated_steps.shapes.is_empty() {
-                    let comp = engine::StepComposition::of(&step.lanes);
-                    let shape = self.stated_steps.shapes.fire_shape(&comp).map_err(|gap| {
-                        Error::Invalid(format!(
-                            "shard {} has no covering recorded rung for step: {gap}",
-                            self.driver.kind()
-                        ))
-                    })?;
-                    if self.stated_steps.eager.contains(&shape.id) {
-                        return Err(Error::Invalid(format!(
-                            "shard {} matched eager rung {} for step {comp}",
-                            self.driver.kind(),
-                            shape.id
-                        )));
-                    }
-                    step.shape = Some(shape);
-                }
-            }
-            rewritten = FrameSubmission { steps };
-            &rewritten
-        } else {
-            frame
-        };
-
-        let sync_settle = !self.asynchronous || barrier;
-        if self.has_completion {
-            for s in &submission.steps {
-                self.driver.expect_fire(s);
-            }
-        }
-        if sync_settle {
-            self.sync_emitted.store(0, Ordering::Release);
-            self.sync_frame.store(client_frame_id.0, Ordering::Release);
-        }
-        let mut ticket = match self.driver.submit(client_frame_id, submission) {
-            Ok(t) => {
-                let live = self.driver.live();
-                for step in submission.steps.iter().take(t.steps.len()) {
-                    live.fired(step.shape);
-                }
-                t
-            }
-            Err(err) => {
-                if sync_settle {
-                    self.sync_frame.store(u64::MAX, Ordering::Release);
-                }
-                return Err(err);
-            }
-        };
-        if sync_settle {
-            let settle_res = self.driver.settle_frame(&mut ticket);
-            if settle_res.is_ok() && self.has_completion {
-                let _ = self.driver.publish_landed();
-            }
-            self.sync_frame.store(u64::MAX, Ordering::Release);
-            settle_res?;
-            let already = self.sync_emitted.load(Ordering::Acquire) as usize;
-            for idx in already..ticket.steps.len() {
-                self.emit(ShardEvent::StepSettled {
-                    done: StepDone {
-                        frame: client_frame_id,
-                        step: u32::try_from(idx).unwrap_or(u32::MAX),
-                    },
-                    outcome: StepOutcome::committed(),
-                    outbound_cells: Vec::new(),
-                    outbound_drained: false,
-                });
-            }
-        }
-        Ok(engine::fire::FrameTicket {
-            id: client_frame_id,
-            steps: ticket.steps,
-            refused: ticket.refused,
-        })
+        res
     }
 
     fn drain_events(&mut self) -> Vec<ShardEvent> {
@@ -1193,6 +1231,50 @@ mod tests {
             .expect("coalesced prewarm apply");
         assert_eq!(ack.results.len(), 3);
         assert_eq!(*batch_sizes.lock().unwrap(), vec![3]);
+    }
+
+    #[test]
+    fn a_failed_fire_aborts_the_shards_comm_only_in_a_multi_shard_group() {
+        struct AbortDriver {
+            aborts: Arc<Mutex<Vec<String>>>,
+        }
+        impl DeviceDriver for AbortDriver {
+            fn kind(&self) -> &'static str {
+                "metal"
+            }
+            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
+                Err(Error::unsupported("metal", "load"))
+            }
+            fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
+                Err(Error::Invalid("never submitted".into()))
+            }
+            fn abort_comm(&mut self, reason: &str) {
+                self.aborts.lock().unwrap().push(reason.to_string());
+            }
+        }
+        let bad = || FramePacket {
+            frame_id: FrameId(7),
+            wave_slot: engine::wire::WaveSlot(0),
+            steps: Vec::new(), // refused: a step-less packet fails the fire
+            barrier: false,
+        };
+        for multi in [false, true] {
+            let aborts = Arc::new(Mutex::new(Vec::new()));
+            let mut core = ShardCore::new(AbortDriver {
+                aborts: Arc::clone(&aborts),
+            });
+            core.multi_shard = multi;
+            assert!(Backend::fire(&mut core, bad()).is_err());
+            let empty = FrameSubmission { steps: Vec::new() };
+            assert!(Backend::fire_local(&mut core, FrameId(8), &empty, 16, true).is_err());
+            let got = aborts.lock().unwrap().clone();
+            if multi {
+                assert_eq!(got.len(), 2, "both fire paths abort: {got:?}");
+                assert!(got.iter().all(|r| r.starts_with("peer shard fire failed")));
+            } else {
+                assert!(got.is_empty(), "a lone shard has no peers to fail: {got:?}");
+            }
+        }
     }
 
     #[test]

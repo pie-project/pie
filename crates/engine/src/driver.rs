@@ -70,6 +70,11 @@ pub trait DeviceDriver: Send {
         Ok(())
     }
 
+    /// Fails every cross-rank communicator this shard holds, on both ends, so
+    /// peers mid-collective with a rank that faulted out of a step error out
+    /// instead of waiting on a healthy link. Idempotent; no-op without comm.
+    fn abort_comm(&mut self, _reason: &str) {}
+
     fn load(&mut self, request: LoadRequest) -> Result<DriverLoaded>;
 
     fn live(&self) -> Live {
@@ -250,6 +255,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
         auth_token: Option<&str>,
     ) -> Result<()> {
         (**self).configure_shard(coord, comm, auth_token)
+    }
+    fn abort_comm(&mut self, reason: &str) {
+        (**self).abort_comm(reason);
     }
     fn load(&mut self, request: LoadRequest) -> Result<DriverLoaded> {
         (**self).load(request)
@@ -463,6 +471,9 @@ macro_rules! impl_device_driver_for_engine {
                 auth_token: Option<&str>,
             ) -> $crate::Result<()> {
                 $crate::Engine::configure_shard(self, coord, comm, auth_token)
+            }
+            fn abort_comm(&mut self, reason: &str) {
+                $crate::Engine::abort_comm(self, reason);
             }
             fn load(&mut self, request: $crate::load::LoadRequest) -> $crate::Result<$crate::driver::DriverLoaded> {
                 let loaded = $crate::Engine::load(self, request)?;
