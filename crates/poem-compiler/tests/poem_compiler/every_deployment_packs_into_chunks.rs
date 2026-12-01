@@ -610,6 +610,11 @@ fn qwen38_flash_next_mini_buffers_its_ngram_ids_as_an_rs_row_beside_the_others()
             "{preset}: three delta layers, the PLE conv and the ids"
         );
         assert_eq!(recipe.rs.run(*id).unwrap().per_token, 4);
+        assert_eq!(
+            runs.last().map(|r| r.row),
+            Some(*id),
+            "{preset}: n-gram ids window must follow every buffered recurrence run"
+        );
         // The PLE conv commits only as a fold does: its input is an rs row of
         // its own (`poem_compiler::rs::buffered_convs`, `Feeds::Alone`).
         let conv: Vec<_> = recipe
