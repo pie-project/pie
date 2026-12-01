@@ -60,7 +60,7 @@ impl Run<'_> {
             Linear::Matmul { .. } | Linear::RelBias { .. } | Linear::LoraCorrect { .. } => {
                 self.linear_matmul(op)
             }
-            Linear::BatchedMatmul { .. } | Linear::MatmulIndexed { .. } => {
+            Linear::BatchedMatmul { .. } => {
                 Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
             }
             Linear::MoeRoute { .. } | Linear::GroupRoutes { .. } => self.linear_moe_route(op),

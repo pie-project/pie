@@ -78,7 +78,6 @@ pub fn default_token_regime_splits() -> Vec<poem_ir::RegimeSplit> {
     use poem_ir::{BindingId, RegimeArm, RegimeSplit};
     const OPS: &[&str] = &[
         "ssm.causal_conv1d",
-        "ssm.short_conv",
         "ssm.gated_delta",
         "ssm.kda",
         "ssm.mamba2",

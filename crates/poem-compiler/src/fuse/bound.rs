@@ -1760,8 +1760,10 @@ fn try_bind_builtin(
                 Operation::Ssm(Ssm::CausalConv1d {
                     conv_width,
                     dilation,
+                    epilogue: poem_ir::ConvOut::Silu,
                     ..
                 }) => (*conv_width, *dilation),
+                Operation::Ssm(Ssm::CausalConv1d { .. }) => return None,
                 _ => (m.u32("conv_width"), m.u32("dilation")),
             };
             build(

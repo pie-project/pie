@@ -781,43 +781,44 @@ pub fn concat_cols(f: &mut Func, xs: &[Operand], y: Landing) -> Result<Val, Erro
     Ok(f.concat(&vals, 1)?)
 }
 
-/// `y = table[:, layer * width .. (layer + 1) * width]` over `y`'s rows.
-pub fn select(
+/// `y = x[:, offset .. offset + width]` over `y`'s rows.
+pub fn slice(
     f: &mut Func,
-    table: Operand,
-    layer: u32,
+    x: Operand,
+    offset: u32,
     width: u32,
     y: Landing,
 ) -> Result<Val, Error> {
-    const OP: &str = "gather.select";
-    nonzero(OP, "the slice width this select states", width)?;
-    same_dtype(OP, table, y)?;
+    const OP: &str = "gather.slice";
+    nonzero(OP, "slice width", width)?;
+    same_dtype(OP, x, y)?;
     if y.width != width {
         return Err(refuse(
             OP,
             format!(
-                "the landing is {} wide, and the select states {width}",
+                "the landing is {} wide, and the slice states {width}",
                 y.width
             ),
         ));
     }
-    let offset = u64::from(layer) * u64::from(width);
-    if offset + u64::from(width) > u64::from(table.width) {
+    let offset = u64::from(offset);
+    if offset + u64::from(width) > u64::from(x.width) {
         return Err(refuse(
             OP,
             format!(
-                "the {}-wide relayed row does not reach layer {layer}'s slice at {offset}",
-                table.width
+                "slice {offset}..{} exceeds row width {}",
+                offset + u64::from(width),
+                x.width
             ),
         ));
     }
-    if y.rows > table.rows {
+    if y.rows > x.rows {
         return Err(refuse(
             OP,
-            format!("{} rows selected from {}", y.rows, table.rows),
+            format!("{} rows sliced from {}", y.rows, x.rows),
         ));
     }
-    let t = table.val;
+    let t = x.val;
     let t = top_rows(f, t, y.rows)?;
     let s = f.slice_axis(t, 1, offset as i64, (offset + u64::from(width)) as i64)?;
     Ok(s)

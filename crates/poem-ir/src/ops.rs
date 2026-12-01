@@ -29,7 +29,7 @@ pub use extern_op::{Extern, ExternOp};
 pub use gather::{Gather, PixelOrder, TapKind};
 pub use linear::{ActQuant, GluAct, GluMatch, Linear, RouteScore, decode_glu, decode_glu_prefix};
 pub use sampling::Sampling;
-pub use ssm::{GdnGatesMatch, Ssm, decode_gdn_gates, gdn_gates_of, gdn_gates_of_slices};
+pub use ssm::{ConvOut, GdnGatesMatch, Ssm, gdn_gates_of, gdn_gates_of_slices};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Operation {

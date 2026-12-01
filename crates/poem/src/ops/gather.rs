@@ -251,21 +251,6 @@ pub fn group_first(x: &Value, csr: &Value, groups: &Value, lanes: &Value) -> Val
     y
 }
 
-pub fn select(table: &Value, layer: u32, width: u32) -> Value {
-    let r = table.rec();
-    let y = r.fresh(tensor(table.rows(), width, table.dtype()));
-    r.push(
-        Gather::Select {
-            table: table.id(),
-            layer,
-            width,
-            y: y.id(),
-        },
-        &[table],
-    );
-    y
-}
-
 pub fn pool_rows(x: &Value, side: u32) -> Value {
     let r = x.rec();
     let y = r.fresh(x.ty().clone());
@@ -319,21 +304,6 @@ pub fn scatter_live_rows(src: &Value, routes: &Value, y: &Value) -> Value {
     let y_out = r.fresh(y.ty().clone());
     r.push(
         Gather::ScatterLiveRows {
-            src: src.id(),
-            routes: routes.id(),
-            y: y.id(),
-            y_out: y_out.id(),
-        },
-        &[src, routes, y],
-    );
-    y_out
-}
-
-pub fn scatter_rows(src: &Value, routes: &Value, y: &Value) -> Value {
-    let r = y.rec();
-    let y_out = r.fresh(y.ty().clone());
-    r.push(
-        Gather::ScatterRows {
             src: src.id(),
             routes: routes.id(),
             y: y.id(),

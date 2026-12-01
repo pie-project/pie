@@ -22,11 +22,11 @@ pub use fact::Predicate;
 pub use forward::*;
 pub use ops::elemwise::ModulateForm;
 pub use poem_ir::{
-    Attn, BlockDrafter, CacheRow, Collective, Def, Dim, Dtype, Elemwise, GateActivation, Gather,
-    GeomKind, Guard, IndexScore, InputAxis, KernelSpec, KernelStage, Linear, MropeForm, Operands,
-    Operation, Param, ParamSource, PatternAlt, PatternSpec, PixelOrder, PlanDigest, Platform,
-    RaggedMask, RopeForm, RuntimeInput, Sampling, Selection, Shard, TapKind, TensorReq, Trace, Ty,
-    ValueId, VoxelSegment, resolve_classes,
+    Attn, BlockDrafter, CacheRow, Collective, ConvOut, Def, Dim, Dtype, Elemwise, GateActivation,
+    Gather, GeomKind, Guard, IndexScore, InputAxis, KernelSpec, KernelStage, Linear, MropeForm,
+    Operands, Operation, Param, ParamSource, PatternAlt, PatternSpec, PixelOrder, PlanDigest,
+    Platform, RaggedMask, RopeForm, RuntimeInput, Sampling, Selection, Shard, TapKind, TensorReq,
+    Trace, Ty, ValueId, VoxelSegment, resolve_classes,
 };
 pub use record::{Arm, Primitive, Recorder, Refine, Switch, Value, restate, switch};
 

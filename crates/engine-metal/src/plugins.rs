@@ -336,7 +336,7 @@ fn eval_metal_arg(
     live_rows: u32,
 ) -> Result<ArgValue, KernelError> {
     match arg {
-        LaunchArg::InPtr { slot, .. } => {
+        LaunchArg::InPtr { slot, .. } | LaunchArg::InWidePtr { slot } => {
             let Some(vid) = find_in_slot(call, slots, slot) else {
                 return run.ctx().absent().map_err(crate::error::kernel);
             };
@@ -367,7 +367,7 @@ fn eval_metal_arg(
             }
             run.ctx().absent().map_err(crate::error::kernel)
         }
-        LaunchArg::OutPtr { slot, .. } => {
+        LaunchArg::OutPtr { slot, .. } | LaunchArg::OutWidePtr { slot } => {
             let Some(vid) = find_out_slot(call, slots, slot) else {
                 return run.ctx().absent().map_err(crate::error::kernel);
             };
@@ -417,10 +417,15 @@ fn eval_metal_arg(
             Some(BoundAttr::Bool(b)) => Ok(ArgValue::U32(u32::from(*b))),
             _ => Ok(ArgValue::U32(0)),
         },
+        LaunchArg::GridBase { .. } => Ok(ArgValue::U32(0)),
         LaunchArg::StepPlan
         | LaunchArg::ScratchPtr
         | LaunchArg::ZeroedScratchPtr
-        | LaunchArg::NullPtr => run.ctx().absent().map_err(crate::error::kernel),
+        | LaunchArg::NullPtr
+        | LaunchArg::StateRows { .. }
+        | LaunchArg::RaggedIndptr { .. }
+        | LaunchArg::ExpertTable { .. }
+        | LaunchArg::TmaMap { .. } => run.ctx().absent().map_err(crate::error::kernel),
     }
 }
 

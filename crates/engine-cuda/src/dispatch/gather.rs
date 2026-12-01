@@ -376,17 +376,6 @@ impl Run<'_> {
                 self.tensor(*routes),
                 &mut self.fire_wide(*y),
             ),
-            Gather::ScatterRows {
-                src,
-                routes,
-                y,
-                y_out: _,
-            } => gather::scatter_rows(
-                self.ctx(),
-                self.tensor(*src),
-                self.tensor(*routes),
-                &mut self.fire_wide(*y),
-            ),
             Gather::PackRows { x, perm, y } => gather::pack_rows(
                 self.ctx(),
                 self.fire_wide(*x),
@@ -416,18 +405,6 @@ impl Run<'_> {
                 };
                 gather::gather_rows(self.ctx(), wide, self.tensor(*rows), &mut self.tensor(*y))
             }
-            Gather::Select {
-                table,
-                layer,
-                width,
-                y,
-            } => gather::select(
-                self.ctx(),
-                self.tensor(*table),
-                *layer,
-                *width,
-                &mut self.tensor(*y),
-            ),
             Gather::Slice {
                 x,
                 offset,

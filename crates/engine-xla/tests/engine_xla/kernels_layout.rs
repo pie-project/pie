@@ -86,7 +86,7 @@ fn embeds_and_select_answer_the_host() {
             engine_xla::lower::lower(ctx, |l| {
                 let table_v = l.read(rt)?;
                 let o_y = sy;
-                let v = gather::select(l.f(), table_v, 1, 8, o_y.landing())?;
+                let v = gather::slice(l.f(), table_v, 8, 8, o_y.landing())?;
                 l.land(o_y, v)
             })?;
             engine_xla::lower::lower(ctx, |l| {

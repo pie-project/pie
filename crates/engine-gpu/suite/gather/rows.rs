@@ -171,21 +171,21 @@ fn the_row_movers_answer_the_reference() {
         },
     );
 
-    // select layer 1's 16-wide slice of each 48-wide row
+    // slice columns 16..32 of each 48-wide row
     let want: Vec<f64> = (0..rows * 16)
         .map(|i| xr[(i / 16) * W + 16 + i % 16])
         .collect();
     landed(
         &mut gpu,
-        "select",
+        "slice",
         &|g| vec![(g.zeros(rows * 16), rows * 16, false)],
         &[want],
         &|g, o| {
             g.run(|c| {
-                kernels_slang::gather::rows::select(
+                kernels_slang::gather::rows::slice(
                     c,
                     t(xb, rows, W, Dtype::Bf16),
-                    1,
+                    16,
                     16,
                     t(o[0].0, rows, 16, Dtype::Bf16),
                 )

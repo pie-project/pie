@@ -49,17 +49,31 @@ pub(crate) static OPS: &[Op] = &[
     Op {
         module: "ssm",
         name: "causal_conv1d",
-        params: &["x", "weight", "state", "conv_width", "bias"],
+        params: &["x", "weight", "state", "conv_width", "bias", "residual"],
         call: |a, heap| {
             let x: Value = a.next()?;
             let weight: Weight = a.next()?;
             let state: ValueId = a.next()?;
             let conv_width: u32 = a.next()?;
             let bias: Option<Weight> = a.next()?;
+            let residual: Option<bool> = a.next()?;
+            let epilogue = if residual.unwrap_or(false) {
+                poem_ir::ConvOut::Residual
+            } else {
+                poem_ir::ConvOut::Silu
+            };
             result(
                 heap,
                 dsl("ssm.causal_conv1d", || {
-                    ops::ssm::causal_conv1d(&x, &weight, bias.as_ref(), state, conv_width)
+                    ops::ssm::causal_conv1d_epilogue(
+                        &x,
+                        &weight,
+                        bias.as_ref(),
+                        state,
+                        conv_width,
+                        1,
+                        epilogue,
+                    )
                 })?,
             )
         },

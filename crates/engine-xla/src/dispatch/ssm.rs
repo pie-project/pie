@@ -144,6 +144,7 @@ impl Run<'_> {
                 bias,
                 conv_width,
                 dilation,
+                epilogue: poem_ir::ConvOut::Silu,
                 y,
             } if self.rs_seat().is_some() => {
                 const OP: &str = "ssm.causal_conv1d_committed";
@@ -282,6 +283,7 @@ impl Run<'_> {
                 bias,
                 conv_width,
                 dilation,
+                epilogue: poem_ir::ConvOut::Silu,
                 y,
             } => {
                 let pool = self.recurrent(*state);
@@ -474,11 +476,14 @@ impl Run<'_> {
                     })
                 }
             }
-            Ssm::ShortConv {
+            Ssm::CausalConv1d {
                 x,
                 weight,
+                bias: None,
                 state,
                 conv_width,
+                dilation: 1,
+                epilogue: poem_ir::ConvOut::Residual,
                 y,
             } => {
                 let pool = self.recurrent(*state);
@@ -518,6 +523,10 @@ impl Run<'_> {
                     })
                 }
             }
+            Ssm::CausalConv1d {
+                epilogue: poem_ir::ConvOut::Residual,
+                ..
+            } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Ssm::DynConv {
                 x,
                 coeff,

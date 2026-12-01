@@ -114,15 +114,6 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
-    /// Layer `layer`'s `width` columns of a stacked table.
-    Select {
-        #[input]
-        table: ValueId,
-        layer: u32,
-        width: u32,
-        #[output]
-        y: ValueId,
-    },
     /// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
     /// Folds into `SynthRegion` when aligned; emits `CompileReport::MaterializedView` otherwise.
     Slice {
@@ -142,16 +133,6 @@ pub enum Gather {
         perm: Vec<u8>,
         #[output]
         y: ValueId,
-    },
-    ScatterRows {
-        #[input]
-        src: ValueId,
-        #[input(I32)]
-        routes: ValueId,
-        #[input]
-        y: ValueId,
-        #[output(alias = y)]
-        y_out: ValueId,
     },
     ScatterLiveRows {
         #[input]

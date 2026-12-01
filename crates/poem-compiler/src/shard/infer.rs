@@ -57,12 +57,12 @@ const UNPACKS: [&str; 3] = [
 
 /// Per-head ops affine in what they follow, which a partial sum reaches
 /// as it does a sum: reduced first, no pair recut for it.
-const AFFINE: [&str; 2] = ["ssm.short_conv", "elemwise.cast"];
+const AFFINE: [&str; 1] = ["elemwise.cast"];
 
 /// The weights an op reads one row a head or channel of the shares it
 /// follows, cut along their rows with them; any other weight a per-head op
 /// reads (a head norm's, one row for every head) is whole.
-const PER_HEAD: [(&str, &str); 14] = [
+const PER_HEAD: [(&str, &str); 13] = [
     ("linear.matmul_grouped", "w"),
     ("attn.sink", "sink"),
     ("attn.window_sink", "sink"),
@@ -72,7 +72,6 @@ const PER_HEAD: [(&str, &str); 14] = [
     ("ssm.kda", "dt_bias"),
     ("ssm.causal_conv1d", "weight"),
     ("ssm.causal_conv1d", "bias"),
-    ("ssm.short_conv", "weight"),
     ("ssm.mamba2", "a_log"),
     ("ssm.mamba2", "dt_bias"),
     ("ssm.mamba2", "d"),
@@ -818,7 +817,15 @@ impl<'r, 't> Walk<'r, 't> {
                 ..
             })
         ) && others.iter().any(|v| self.param(*v).is_some());
-        let held = if !summed.is_empty() && !AFFINE.contains(&op.name()) && !is_binary_bias {
+        let is_affine = AFFINE.contains(&op.name())
+            || matches!(
+                op,
+                Operation::Ssm(poem_ir::Ssm::CausalConv1d {
+                    epilogue: poem_ir::ConvOut::Residual,
+                    ..
+                })
+            );
+        let held = if !summed.is_empty() && !is_affine && !is_binary_bias {
             self.reject(&summed)
         } else if refused {
             if split && unlike && !reduced_in.is_empty() {

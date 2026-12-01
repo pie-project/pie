@@ -8,7 +8,7 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
@@ -23,13 +23,42 @@ pub struct Header {
 
 include!(concat!(env!("OUT_DIR"), "/cuda_headers.rs"));
 
-/// Static BLAKE3 digest over all embedded `SHIM` and `INCLUDE` headers.
+/// Unified NVRTC header set combining `SHIM`, `INCLUDE`, and all headers from
+/// `crate::kernels_cuda::source::LIBRARY`, deduplicated by header name
+/// (preferring `SHIM` on collision, then `INCLUDE`, then `LIBRARY`).
+#[must_use]
+pub fn unified_headers() -> &'static [Header] {
+    static ALL: OnceLock<Vec<Header>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let lib = crate::kernels_cuda::source::LIBRARY;
+        let cap = SHIM.len() + INCLUDE.len() + lib.len();
+        let mut out = Vec::with_capacity(cap);
+        let mut seen: HashSet<&'static str> = HashSet::with_capacity(cap);
+        for hdr in SHIM.iter().chain(INCLUDE.iter()) {
+            if seen.insert(hdr.name) {
+                out.push(*hdr);
+            }
+        }
+        for hdr in lib {
+            if seen.insert(hdr.name) {
+                out.push(Header {
+                    name: hdr.name,
+                    text: hdr.text,
+                });
+            }
+        }
+        out
+    })
+}
+
+/// Static BLAKE3 digest over all unified embedded headers (`SHIM`, `INCLUDE`,
+/// and `kernels_cuda::source::LIBRARY`).
 #[must_use]
 pub fn headers_digest() -> [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
     *DIGEST.get_or_init(|| {
         let mut h = blake3::Hasher::new();
-        for hdr in SHIM.iter().chain(INCLUDE.iter()) {
+        for hdr in unified_headers() {
             h.update(hdr.name.as_bytes());
             h.update(&[0]);
             h.update(hdr.text.as_bytes());
@@ -188,15 +217,21 @@ pub fn compile_nvrtc(
     let c_src = CString::new(source).map_err(|_| format!("{unit_name}: NUL in CUDA source"))?;
     let c_name = CString::new(unit_name).map_err(|_| format!("{unit_name}: NUL in unit name"))?;
 
-    let mut header_names = Vec::with_capacity(SHIM.len() + INCLUDE.len() + extra_headers.len());
-    let mut header_texts = Vec::with_capacity(SHIM.len() + INCLUDE.len() + extra_headers.len());
-    for hdr in SHIM.iter().chain(INCLUDE.iter()) {
-        header_names.push(CString::new(hdr.name).map_err(|e| e.to_string())?);
-        header_texts.push(CString::new(hdr.text).map_err(|e| e.to_string())?);
+    let unified = unified_headers();
+    let mut header_names = Vec::with_capacity(unified.len() + extra_headers.len());
+    let mut header_texts = Vec::with_capacity(unified.len() + extra_headers.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(unified.len() + extra_headers.len());
+    for hdr in unified {
+        if seen.insert(hdr.name) {
+            header_names.push(CString::new(hdr.name).map_err(|e| e.to_string())?);
+            header_texts.push(CString::new(hdr.text).map_err(|e| e.to_string())?);
+        }
     }
     for &(name, text) in extra_headers {
-        header_names.push(CString::new(name).map_err(|e| e.to_string())?);
-        header_texts.push(CString::new(text).map_err(|e| e.to_string())?);
+        if seen.insert(name) {
+            header_names.push(CString::new(name).map_err(|e| e.to_string())?);
+            header_texts.push(CString::new(text).map_err(|e| e.to_string())?);
+        }
     }
     let name_ptrs: Vec<*const c_char> = header_names.iter().map(|s| s.as_ptr()).collect();
     let text_ptrs: Vec<*const c_char> = header_texts.iter().map(|s| s.as_ptr()).collect();

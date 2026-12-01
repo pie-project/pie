@@ -220,9 +220,7 @@ pub(crate) fn media_classes(trace: &Trace, compiled: &CompiledModel) -> poem_ir:
     classes_running(trace, compiled, |op| {
         matches!(
             op,
-            poem_ir::Operation::Gather(
-                poem_ir::Gather::ScatterRows { .. } | poem_ir::Gather::ScatterLiveRows { .. }
-            )
+            poem_ir::Operation::Gather(poem_ir::Gather::ScatterLiveRows { .. })
         )
     })
 }

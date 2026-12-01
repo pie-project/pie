@@ -319,17 +319,6 @@ impl Run<'_> {
             ),
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
-            Gather::ScatterRows {
-                src,
-                routes,
-                y,
-                y_out: _,
-            } => gather::scatter_rows(
-                self.ctx(),
-                self.tensor(*src)?,
-                self.tensor(*routes)?,
-                self.uncut(*y)?,
-            ),
             Gather::PackRows { x, perm, y } => gather::pack_rows(
                 self.ctx(),
                 self.uncut(*x)?,
@@ -348,19 +337,19 @@ impl Run<'_> {
                 self.tensor(*rows)?,
                 self.tensor(*y)?,
             ),
-            Gather::Select {
-                table,
-                layer,
+            Gather::Slice {
+                x,
+                offset,
                 width,
                 y,
-            } => gather::select(
+            } => gather::slice(
                 self.ctx(),
-                self.tensor(*table)?,
-                *layer,
+                self.tensor(*x)?,
+                *offset,
                 *width,
                 self.tensor(*y)?,
             ),
-            Gather::Slice { .. } | Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
+            Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
         }

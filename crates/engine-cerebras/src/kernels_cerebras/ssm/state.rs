@@ -58,6 +58,15 @@ impl Kernel for State {
 impl UnitKernel for State {
     /// A recurrence from its conv: the conv, gates and step (and Mamba-2's gated norm) of a row.
     fn lower(&self, cx: &mut Lowering, at: u32) -> R<bool> {
+        if matches!(
+            &cx.r.trace.nodes[at as usize].op,
+            Operation::Ssm(Ssm::CausalConv1d {
+                epilogue: poem_ir::ConvOut::Residual,
+                ..
+            })
+        ) {
+            return crate::kernels_cerebras::ssm::short_conv::SHORT_CONV.lower(cx, at);
+        }
         let name = cx.name;
         let refuse = |at: u32, what: String| format!("{name}: node {at}: {what}");
         let Lowering {
@@ -83,6 +92,7 @@ impl UnitKernel for State {
                 bias: Some(cb),
                 conv_width,
                 dilation: 1,
+                epilogue: poem_ir::ConvOut::Silu,
                 y: conv_y,
                 ..
             }) if nodes.iter().any(|&n| {
@@ -234,6 +244,7 @@ impl UnitKernel for State {
                 bias: None,
                 conv_width,
                 dilation: 1,
+                epilogue: poem_ir::ConvOut::Silu,
                 y: conv_y,
                 ..
             }) => {

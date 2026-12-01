@@ -8,7 +8,7 @@ pub fn causal_conv1d(
     state: ValueId,
     conv_width: u32,
 ) -> Value {
-    causal_conv1d_dilated(x, weight, bias, state, conv_width, 1)
+    causal_conv1d_epilogue(x, weight, bias, state, conv_width, 1, ConvOut::Silu)
 }
 
 pub fn causal_conv1d_dilated(
@@ -18,6 +18,18 @@ pub fn causal_conv1d_dilated(
     state: ValueId,
     conv_width: u32,
     dilation: u32,
+) -> Value {
+    causal_conv1d_epilogue(x, weight, bias, state, conv_width, dilation, ConvOut::Silu)
+}
+
+pub(crate) fn causal_conv1d_epilogue(
+    x: &Value,
+    weight: &Weight,
+    bias: Option<&Weight>,
+    state: ValueId,
+    conv_width: u32,
+    dilation: u32,
+    epilogue: ConvOut,
 ) -> Value {
     let r = x.rec();
     let y = r.fresh(x.ty().clone());
@@ -29,22 +41,7 @@ pub fn causal_conv1d_dilated(
             state,
             conv_width,
             dilation,
-            y: y.id(),
-        },
-        &[x],
-    );
-    y
-}
-
-pub fn short_conv(x: &Value, weight: &Weight, state: ValueId, conv_width: u32) -> Value {
-    let r = x.rec();
-    let y = r.fresh(x.ty().clone());
-    r.push(
-        Ssm::ShortConv {
-            x: x.id(),
-            weight: r.weight(weight),
-            state,
-            conv_width,
+            epilogue,
             y: y.id(),
         },
         &[x],

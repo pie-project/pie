@@ -277,38 +277,33 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
     Ok(())
 }
 
-pub fn select(
+pub fn slice(
     ctx: &Ctx<'_>,
-    table: Tensor,
-    layer: u32,
+    x: Tensor,
+    offset: u32,
     width: u32,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "gather.select";
-    let entry = dtype_dispatch!(OP, table.dtype, {
+    const OP: &str = "gather.slice";
+    let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "select_slice_bfloat16",
         F32 => "select_slice_float32",
     });
-    nonzero(OP, "the slice width this select states", width)?;
+    nonzero(OP, "slice width", width)?;
     debug_assert_eq!(
         y.width, width,
-        "the selected slice is the width the statement states"
+        "the sliced output is the width the statement states"
     );
-    let offset = layer.checked_mul(width).ok_or_else(|| {
-        refuse(
-            OP,
-            format!("layer {layer}'s slice starts beyond any column: {layer} x {width}"),
-        )
-    })?;
     if offset
         .checked_add(width)
-        .is_none_or(|end| end > table.width)
+        .is_none_or(|end| end > x.width)
     {
         return Err(refuse(
             OP,
             format!(
-                "the {}-wide relayed row does not reach layer {layer}'s slice at {offset}",
-                table.width
+                "slice {offset}..{} exceeds row width {}",
+                u64::from(offset) + u64::from(width),
+                x.width
             ),
         ));
     }
@@ -318,9 +313,9 @@ pub fn select(
             [256, 1, 1],
         )),
         &[
-            table.arg(),
+            x.arg(),
             y.arg_mut(),
-            stated(OP, table.width)?.arg(),
+            stated(OP, x.width)?.arg(),
             stated(OP, offset)?.arg(),
             stated(OP, width)?.arg(),
         ],

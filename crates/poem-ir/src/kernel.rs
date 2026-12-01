@@ -174,16 +174,42 @@ pub enum WhenValue {
 pub enum LaunchArg {
     /// Read-only device pointer to canonical input slot (`IN(slot)`).
     InPtr { slot: String, offset_by_window: bool },
+    /// Read-only fire-wide (unwindowed) device pointer to input slot (`IN_WIDE(slot)`).
+    InWidePtr { slot: String },
     /// Read-only auxiliary device pointer to a multi-plane input slot (`IN_AUX(slot)` — e.g. quant scales).
     InAuxPtr { slot: String, index: u8 },
     /// Writable device pointer to canonical output slot (`OUT(slot)`).
     OutPtr { slot: String, offset_by_window: bool },
+    /// Writable fire-wide (unwindowed) device pointer to output slot (`OUT_WIDE(slot)`).
+    OutWidePtr { slot: String },
     /// Paged KV cache plane pointer (`KV_PAGES(slot)` — plane 0 = K, plane 1 = V).
     KvPages { slot: String, plane: u8 },
     /// Unified per-step sequence KV metadata buffer (`SEQ_KV_META`).
     SeqKvMeta,
     /// Shared per-step device plan slab populated once per step by `step_prepare` (`STEP_PLAN`).
     StepPlan,
+    /// By-value 56-byte `PieStateRows` recurrent/conv state addressing struct (`STATE_ROWS(...)`).
+    StateRows {
+        slot: String,
+        conv: bool,
+        atoms_attr: String,
+    },
+    /// Device pointer to ragged sequence `qo_indptr` for `slot` (`RAGGED_INDPTR(slot)`).
+    RaggedIndptr { slot: String },
+    /// Per-window grid base offset `u32` (`GRID_BASE(index)`).
+    GridBase { index: u8 },
+    /// Device pointer to MoE expert pointer table (`EXPERT_TABLE(slot)`).
+    ExpertTable { slot: String },
+    /// By-value 128-byte (64B-aligned) CUDA `CUtensorMap` descriptor (`TMA_MAP(...)`).
+    TmaMap {
+        slot: String,
+        plane: u8,
+        dims: [u32; 3],
+        box_dims: [u32; 3],
+        strides: [u64; 2],
+        dtype: crate::Dtype,
+        swizzle: u8,
+    },
     /// Host-side live row count (`u32`), patched in CUDA Graphs via `cuGraphExecKernelNodeSetParams`.
     LiveRows,
     /// Captured bucket row ceiling (`u32`).
@@ -212,6 +238,10 @@ pub enum LaunchArg {
 impl LaunchArg {
     /// Returns `true` if this argument changes per-fire and therefore requires
     /// internal CUDA Graph kernel-node param patching when captured.
+    ///
+    /// Only `LiveRows` and windowed `InPtr`/`OutPtr { offset_by_window: true }`
+    /// require patching; `InWidePtr`, `OutWidePtr`, `StateRows`, `RaggedIndptr`,
+    /// `GridBase`, `ExpertTable`, and `TmaMap` do not.
     #[must_use]
     pub const fn needs_graph_patch(&self) -> bool {
         matches!(
@@ -251,6 +281,12 @@ pub struct LaunchPass {
     /// Maximum opt-in dynamic shared memory bytes (`cuFuncSetAttribute`).
     #[serde(default)]
     pub max_dynamic_smem: u32,
+    /// Threadblock cluster dimension along X (`> 1` enables `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`).
+    #[serde(default)]
+    pub cluster: u32,
+    /// Whether to launch cooperatively (`CU_LAUNCH_ATTRIBUTE_COOPERATIVE`).
+    #[serde(default)]
+    pub cooperative: bool,
     /// Whether NVRTC should compile with the architecture-accelerated `a` suffix
     /// (`sm_90a`, `sm_100a`, ...) for generation-specific instructions (`wgmma`, `tcgen05`).
     #[serde(default)]
@@ -271,6 +307,24 @@ pub struct LaunchPass {
     pub args: Vec<LaunchArg>,
 }
 
+/// Vendor BLAS GEMM variant selected by [`BlasGemmPass`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlasGemmKind {
+    /// Standard BF16 GEMM (`bf16 x bf16 -> bf16`).
+    #[default]
+    Bf16,
+    /// BF16 GEMM with FP32 output (`bf16 x bf16 -> f32`).
+    F32Out,
+    /// LM head projection (`bf16 x bf16 -> bf16`).
+    LmHead,
+    /// Strided-batched GEMM over `batch` slices.
+    StridedBatched { batch: u32 },
+    /// Block-scaled FP8 GEMM with block granularity `gran`.
+    Fp8Block { gran: u32 },
+    /// Microscaled FP8 (MXFP8) GEMM.
+    MxFp8,
+}
+
 /// Engine-native vendor BLAS GEMM pass (`blas_gemm(...)`) composable inside
 /// Tier-1 multi-pass plans alongside custom `launch(...)` passes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -285,10 +339,18 @@ pub struct BlasGemmPass {
     pub alpha: f32,
     #[serde(default)]
     pub beta: f32,
+    #[serde(default)]
+    pub kind: BlasGemmKind,
+    #[serde(default = "default_true")]
+    pub trans_b: bool,
 }
 
 const fn default_one_f32() -> f32 {
     1.0
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// One step-shared device planner pass (`step_prepare = launch(key = ..., ...)`).
@@ -552,6 +614,15 @@ pub struct KernelSpec {
     #[serde(default)]
     pub may_decline: bool,
     pub forbids_aliasing: bool,
+    /// Canonical input slot names for primitive (non-`fused.*`) manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ins: Vec<String>,
+    /// Canonical output slot names for primitive (non-`fused.*`) manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outs: Vec<String>,
+    /// Canonical attribute slot names for primitive (non-`fused.*`) manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attrs: Vec<String>,
     /// Slot-named in-place alias pairs `(out_slot, in_slot)`.
     pub inplace: Vec<(String, String)>,
     /// Slot-named physical layout requirements `(in_slot, LayoutReq)`.
@@ -587,6 +658,9 @@ impl KernelSpec {
             unconditional: false,
             may_decline: true,
             forbids_aliasing: false,
+            ins: Vec::new(),
+            outs: Vec::new(),
+            attrs: Vec::new(),
             inplace: Vec::new(),
             layout_reqs: Vec::new(),
             require: Vec::new(),

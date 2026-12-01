@@ -19,6 +19,10 @@ impl Run<'_> {
 
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_metal::Error> {
         match op {
+            Ssm::CausalConv1d {
+                epilogue: poem_ir::ConvOut::Residual,
+                ..
+            } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             // The committed walk's conv takes no bias.
             Ssm::CausalConv1d {
                 bias: Some(_), x, ..
@@ -292,6 +296,7 @@ impl Run<'_> {
                 dilation,
                 y,
                 bias,
+                ..
             } => {
                 let snaps = self.rs_snapshots(*state)?;
                 if self.is_step_window() && snaps.is_none() {
@@ -318,9 +323,6 @@ impl Run<'_> {
                         snaps,
                     )
                 }
-            }
-            Ssm::ShortConv { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
             Ssm::DynConv {
                 x,

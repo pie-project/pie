@@ -388,17 +388,6 @@ impl<B: Backend> Run<'_, B> {
 
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
-            Gather::ScatterRows {
-                src,
-                routes,
-                y,
-                y_out: _,
-            } => crate::kernels_slang::gather::rows::scatter_rows(
-                self.ctx,
-                self.tensor(*src),
-                self.tensor(*routes),
-                self.uncut(*y),
-            ),
 
             Gather::PackRows { x, perm, y } => crate::kernels_slang::gather::rows::pack_rows(
                 self.ctx,
@@ -418,19 +407,19 @@ impl<B: Backend> Run<'_, B> {
                 self.tensor(*rows),
                 self.tensor(*y),
             ),
-            Gather::Select {
-                table,
-                layer,
+            Gather::Slice {
+                x,
+                offset,
                 width,
                 y,
-            } => crate::kernels_slang::gather::rows::select(
+            } => crate::kernels_slang::gather::rows::slice(
                 self.ctx,
-                self.tensor(*table),
-                *layer,
+                self.tensor(*x),
+                *offset,
                 *width,
                 self.tensor(*y),
             ),
-            Gather::Slice { .. } | Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
+            Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
         }

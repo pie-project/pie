@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use allocative::Allocative;
+use poem_ir::kernel::BlasGemmKind;
 use poem_ir::{
     BindingAbi, BlasGemmPass, BoundAttr, BucketArm, ConcreteLaunchPlan, ConfigureVariant,
     ConstantValue, Dim, Dtype, GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg,
@@ -325,16 +326,20 @@ impl fmt::Display for ScratchSpecValue {
 impl<'v> StarlarkValue<'v> for ScratchSpecValue {}
 
 /// Concrete call-site snapshot passed as `call` into `configure(call, dev)` at `load()` time.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CallSnapshot {
     pub symbol: String,
     pub alt: u32,
     pub bucket_rows: u32,
     pub fan: u32,
     pub cols: HashMap<String, u32>,
+    #[serde(default)]
+    pub rows: HashMap<String, u32>,
     pub strides: HashMap<String, u32>,
     pub dtypes: HashMap<String, Dtype>,
     pub attrs: HashMap<String, BoundAttr>,
+    #[serde(default)]
+    pub tuning: HashMap<String, BoundAttr>,
 }
 
 impl Default for CallSnapshot {
@@ -345,9 +350,11 @@ impl Default for CallSnapshot {
             bucket_rows: 1,
             fan: 1,
             cols: HashMap::new(),
+            rows: HashMap::new(),
             strides: HashMap::new(),
             dtypes: HashMap::new(),
             attrs: HashMap::new(),
+            tuning: HashMap::new(),
         }
     }
 }
@@ -420,6 +427,14 @@ fn call_info_methods(builder: &mut MethodsBuilder) {
             .map(|v| v as i32)
             .ok_or_else(|| anyhow::anyhow!("call.cols: unknown slot `{slot}`"))
     }
+    fn rows(this: &CallInfoValue, #[starlark(require = pos)] slot: &str) -> anyhow::Result<i32> {
+        this.0
+            .rows
+            .get(slot)
+            .copied()
+            .map(|v| v as i32)
+            .ok_or_else(|| anyhow::anyhow!("call.rows: unknown slot `{slot}`"))
+    }
     fn stride(this: &CallInfoValue, #[starlark(require = pos)] slot: &str) -> anyhow::Result<i32> {
         let s = this
             .0
@@ -442,6 +457,7 @@ fn call_info_methods(builder: &mut MethodsBuilder) {
     }
     fn has(this: &CallInfoValue, #[starlark(require = pos)] slot: &str) -> anyhow::Result<bool> {
         Ok(this.0.cols.contains_key(slot)
+            || this.0.rows.contains_key(slot)
             || this.0.dtypes.contains_key(slot)
             || this
                 .0
@@ -456,6 +472,30 @@ fn call_info_methods(builder: &mut MethodsBuilder) {
         heap: Heap<'v>,
     ) -> anyhow::Result<Star<'v>> {
         if let Some(a) = this.0.attrs.get(name) {
+            return Ok(match a {
+                BoundAttr::Bool(b) => Star::new_bool(*b),
+                BoundAttr::U32(u) => heap.alloc(*u as i32),
+                BoundAttr::I32(i) => heap.alloc(*i),
+                BoundAttr::F32(f) => heap.alloc(f64::from(*f)),
+                BoundAttr::Str(s) => heap.alloc(s.as_str()),
+                BoundAttr::None => match default {
+                    NoneOr::Other(v) => v,
+                    NoneOr::None => Star::new_none(),
+                },
+            });
+        }
+        match default {
+            NoneOr::Other(v) => Ok(v),
+            NoneOr::None => Ok(Star::new_none()),
+        }
+    }
+    fn tuning<'v>(
+        this: &CallInfoValue,
+        #[starlark(require = pos)] key: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Star<'v>>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Star<'v>> {
+        if let Some(a) = this.0.tuning.get(key) {
             return Ok(match a {
                 BoundAttr::Bool(b) => Star::new_bool(*b),
                 BoundAttr::U32(u) => heap.alloc(*u as i32),
@@ -601,7 +641,65 @@ fn unpack_u32<'v>(v: Star<'v>) -> anyhow::Result<u32> {
     if let Some(n) = v.unpack_i32() {
         return u32::try_from(n).map_err(|_| anyhow::anyhow!("dim must be >= 0, got {n}"));
     }
+    if v.get_type() == "int" {
+        let repr = v.to_repr();
+        return repr
+            .parse::<u32>()
+            .map_err(|_| anyhow::anyhow!("u32 out of range: {repr}"));
+    }
     anyhow::bail!("expected concrete int for grid/block dim, got {}", v.get_type())
+}
+
+fn unpack_u64<'v>(v: Star<'v>) -> anyhow::Result<u64> {
+    if let Some(n) = v.unpack_i32() {
+        return u64::try_from(n).map_err(|_| anyhow::anyhow!("value must be >= 0, got {n}"));
+    }
+    if v.get_type() == "int" {
+        let repr = v.to_repr();
+        return repr
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("u64 out of range: {repr}"));
+    }
+    anyhow::bail!("expected concrete int for u64 value, got {}", v.get_type())
+}
+
+fn unpack_tma_dims3<'v>(v: Star<'v>, default_z: u32) -> anyhow::Result<[u32; 3]> {
+    let items: &[Star<'v>] = if let Some(tup) = starlark::values::tuple::TupleRef::from_value(v) {
+        tup.content()
+    } else if let Some(list) = starlark::values::list::ListRef::from_value(v) {
+        list.content()
+    } else {
+        anyhow::bail!("TMA dims/box_dims must be a 2- or 3-element list/tuple, got {}", v.get_type());
+    };
+    match items.len() {
+        2 => Ok([unpack_u32(items[0])?, unpack_u32(items[1])?, default_z]),
+        3 => Ok([
+            unpack_u32(items[0])?,
+            unpack_u32(items[1])?,
+            unpack_u32(items[2])?,
+        ]),
+        n => anyhow::bail!("TMA dims/box_dims must have 2 or 3 elements, got {n}"),
+    }
+}
+
+fn unpack_tma_strides2<'v>(v: Star<'v>) -> anyhow::Result<[u64; 2]> {
+    if let Some(tup) = starlark::values::tuple::TupleRef::from_value(v) {
+        let items = tup.content();
+        return match items.len() {
+            1 => Ok([unpack_u64(items[0])?, 0]),
+            2 => Ok([unpack_u64(items[0])?, unpack_u64(items[1])?]),
+            n => anyhow::bail!("TMA strides tuple must have 1 or 2 elements, got {n}"),
+        };
+    }
+    if let Some(list) = starlark::values::list::ListRef::from_value(v) {
+        let items = list.content();
+        return match items.len() {
+            1 => Ok([unpack_u64(items[0])?, 0]),
+            2 => Ok([unpack_u64(items[0])?, unpack_u64(items[1])?]),
+            n => anyhow::bail!("TMA strides list must have 1 or 2 elements, got {n}"),
+        };
+    }
+    Ok([unpack_u64(v)?, 0])
 }
 
 fn unpack_dim3<'v>(v: Star<'v>) -> anyhow::Result<[u32; 3]> {
@@ -805,6 +903,8 @@ fn build_generic_launch<'v>(
                 block,
                 max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
                 shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
+                cluster: 0,
+                cooperative: false,
                 arch_accelerated: false,
                 programmatic: false,
                 constants: Vec::new(),
@@ -933,6 +1033,12 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         }))
     }
     #[allow(non_snake_case)]
+    fn IN_WIDE(slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::InWidePtr {
+            slot: slot.to_owned(),
+        }))
+    }
+    #[allow(non_snake_case)]
     fn IN_AUX(
         #[starlark(require = pos)] slot: &str,
         #[starlark(default = 0)] index: i32,
@@ -950,6 +1056,62 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         Ok(LaunchArgValue(LaunchArg::OutPtr {
             slot: slot.to_owned(),
             offset_by_window: offset,
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn OUT_WIDE(#[starlark(default = "out")] slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::OutWidePtr {
+            slot: slot.to_owned(),
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn STATE_ROWS(
+        slot: &str,
+        #[starlark(default = false)] conv: bool,
+        #[starlark(default = "")] atoms_attr: &str,
+    ) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::StateRows {
+            slot: slot.to_owned(),
+            conv,
+            atoms_attr: atoms_attr.to_owned(),
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn RAGGED_INDPTR(slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::RaggedIndptr {
+            slot: slot.to_owned(),
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn GRID_BASE(index: i32) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::GridBase {
+            index: u8::try_from(index)?,
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn EXPERT_TABLE(slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::ExpertTable {
+            slot: slot.to_owned(),
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn TMA_MAP<'v>(
+        slot: &str,
+        plane: i32,
+        dims: Star<'v>,
+        box_dims: Star<'v>,
+        strides: Star<'v>,
+        dtype: Star<'v>,
+        #[starlark(default = 0)] swizzle: i32,
+    ) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::TmaMap {
+            slot: slot.to_owned(),
+            plane: u8::try_from(plane)?,
+            dims: unpack_tma_dims3(dims, 0)?,
+            box_dims: unpack_tma_dims3(box_dims, 1)?,
+            strides: unpack_tma_strides2(strides)?,
+            dtype: unpack_dtype(dtype)?,
+            swizzle: u8::try_from(swizzle)?,
         }))
     }
     #[allow(non_snake_case)]
@@ -1076,6 +1238,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = 0)] smem: i32,
         #[starlark(require = named, default = 0)] shared_mem_bytes: i32,
         #[starlark(require = named, default = 0)] max_dynamic_smem: i32,
+        #[starlark(require = named, default = 0)] cluster: i32,
+        #[starlark(require = named, default = false)] cooperative: bool,
         #[starlark(require = named, default = false)] arch_accelerated: bool,
         #[starlark(require = named, default = false)] programmatic: bool,
         #[starlark(require = named, default = NoneOr::None)] constants: NoneOr<
@@ -1090,6 +1254,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = 0)] plan_bytes: i32,
     ) -> anyhow::Result<LaunchPassValue> {
         let smem_u32 = u32::try_from(if smem > 0 { smem } else { shared_mem_bytes }).unwrap_or(0);
+        let cluster_u32 =
+            u32::try_from(cluster).map_err(|_| anyhow::anyhow!("launch: negative cluster {cluster}"))?;
         let tg_mem = match threadgroup_mem {
             NoneOr::None => Vec::new(),
             NoneOr::Other(list) => list
@@ -1106,6 +1272,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 block: unpack_dim3(block)?,
                 shared_mem_bytes: smem_u32,
                 max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
+                cluster: cluster_u32,
+                cooperative,
                 arch_accelerated,
                 programmatic,
                 constants: unpack_constants(constants)?,
@@ -1128,7 +1296,26 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         k: i32,
         #[starlark(default = UnpackFloat(1.0))] alpha: UnpackFloat,
         #[starlark(default = UnpackFloat(0.0))] beta: UnpackFloat,
+        #[starlark(default = "bf16")] kind: &str,
+        #[starlark(default = 0)] batch: i32,
+        #[starlark(default = 0)] gran: i32,
+        #[starlark(default = true)] trans_b: bool,
     ) -> anyhow::Result<BlasGemmPassValue> {
+        let gemm_kind = match kind {
+            "bf16" => BlasGemmKind::Bf16,
+            "f32_out" => BlasGemmKind::F32Out,
+            "lm_head" => BlasGemmKind::LmHead,
+            "strided_batched" => BlasGemmKind::StridedBatched {
+                batch: u32::try_from(batch)
+                    .map_err(|_| anyhow::anyhow!("blas_gemm: negative batch {batch}"))?,
+            },
+            "fp8_block" => BlasGemmKind::Fp8Block {
+                gran: u32::try_from(gran)
+                    .map_err(|_| anyhow::anyhow!("blas_gemm: negative gran {gran}"))?,
+            },
+            "mxfp8" => BlasGemmKind::MxFp8,
+            other => anyhow::bail!("blas_gemm: unknown kind `{other}`"),
+        };
         Ok(BlasGemmPassValue(BlasGemmPass {
             a: a.to_owned(),
             b: b.to_owned(),
@@ -1138,6 +1325,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             k: u32::try_from(k)?,
             alpha: alpha.0 as f32,
             beta: beta.0 as f32,
+            kind: gemm_kind,
+            trans_b,
         }))
     }
 
@@ -1211,6 +1400,9 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = false)] unconditional: bool,
         #[starlark(default = NoneOr::None)] may_decline: NoneOr<bool>,
         #[starlark(default = false)] forbids_aliasing: bool,
+        #[starlark(default = NoneOr::None)] ins: NoneOr<UnpackList<String>>,
+        #[starlark(default = NoneOr::None)] outs: NoneOr<UnpackList<String>>,
+        #[starlark(default = NoneOr::None)] attrs: NoneOr<UnpackList<String>>,
         #[starlark(default = NoneOr::None)] abi: NoneOr<UnpackList<String>>,
         #[starlark(default = UnpackFloat(20.0))] cost_us: UnpackFloat,
         #[starlark(default = NoneOr::None)] inplace: NoneOr<UnpackDictEntries<String, String>>,
@@ -1222,6 +1414,18 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
     ) -> anyhow::Result<NoneType> {
         let _ = pattern;
         let stage = parse_stage(stage)?;
+        let ins = match ins {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(l) => l.items,
+        };
+        let outs = match outs {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(l) => l.items,
+        };
+        let attrs = match attrs {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(l) => l.items,
+        };
         let abi = match abi {
             NoneOr::None => BindingAbi::capture_safe(),
             NoneOr::Other(tokens) => BindingAbi::from_params(
@@ -1329,6 +1533,9 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 unconditional,
                 may_decline,
                 forbids_aliasing,
+                ins,
+                outs,
+                attrs,
                 inplace,
                 layout_reqs,
                 require,
@@ -1357,6 +1564,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 block: unpack_dim3(block)?,
                 max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
                 shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
+                cluster: 0,
+                cooperative: false,
                 arch_accelerated: false,
                 programmatic: false,
                 constants: Vec::new(),
@@ -1655,6 +1864,9 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 unconditional,
                 may_decline,
                 forbids_aliasing,
+                ins: Vec::new(),
+                outs: Vec::new(),
+                attrs: Vec::new(),
                 inplace,
                 layout_reqs,
                 require,

@@ -621,7 +621,7 @@ fn reads(trace: &Trace) -> anyhow::Result<Vec<Reads>> {
             }
             // a conv's state holds its taps by channel: where the channels
             // feed heads, the ranks cut them, its last axis
-            Operation::Ssm(Ssm::CausalConv1d { state, y, .. } | Ssm::ShortConv { state, y, .. }) => {
+            Operation::Ssm(Ssm::CausalConv1d { state, y, .. }) => {
                 if let Some(i) = row(*state)
                     && feeds_heads(*y)
                 {

@@ -486,53 +486,6 @@ pub fn split_rows(
     )
 }
 
-pub fn select(
-    ctx: &Ctx,
-    table: Tensor,
-    layer: u32,
-    width: u32,
-    y: &mut Tensor,
-) -> Result<(), Error> {
-    const OP: &str = "gather.select";
-    let t = dtype_dispatch!(OP, table.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    nonzero(OP, "the slice width this select states", width)?;
-    debug_assert_eq!(
-        y.width, width,
-        "the selected slice is the width the statement states"
-    );
-    let offset = layer.checked_mul(width).ok_or_else(|| {
-        refuse(
-            OP,
-            format!("layer {layer}'s slice starts beyond any column: {layer} x {width}"),
-        )
-    })?;
-    if offset
-        .checked_add(width)
-        .is_none_or(|end| end > table.width)
-    {
-        return Err(refuse(
-            OP,
-            format!(
-                "the {}-wide relayed row does not reach layer {layer}'s slice at {offset}",
-                table.width
-            ),
-        ));
-    }
-    ctx.fire(
-        OP,
-        Fire::at(kernel(FILE, &format!("::pie::layout::select<{t}>")))
-            .apply(route_rows(y.rows, width)),
-        &[
-            table.arg(),
-            y.arg(),
-            stated(OP, table.width)?.arg(),
-            stated(OP, offset)?.arg(),
-            stated(OP, width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
 fn unit(bytes: u64, a: u64, b: u64) -> (&'static str, u64) {
     if bytes.is_multiple_of(16) && aligned16(a) && aligned16(b) {
         ("::pie::b128", 16)

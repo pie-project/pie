@@ -464,19 +464,6 @@ impl Run<'_> {
 
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
-            Gather::ScatterRows {
-                src,
-                routes,
-                y,
-                y_out: _,
-            } => crate::lower::lower(self.ctx(), |l| {
-                let index_v = l.read(self.tensor(*routes))?;
-                let tight_v = l.read(self.tensor(*src))?;
-                let wide_v = l.read(self.uncut(*y))?;
-                let o_wide = self.uncut(*y);
-                let v = gather::scatter_rows(l.f(), tight_v, index_v, wide_v)?;
-                l.land(o_wide, v)
-            }),
 
             Gather::PackRows { x, perm, y } => crate::lower::lower(self.ctx(), |l| {
                 let perm_v = l.read(self.tensor(*perm))?;
@@ -500,18 +487,18 @@ impl Run<'_> {
                 let v = gather::gather_rows(l.f(), wide_v, index_v, o_tight.landing())?;
                 l.land(o_tight, v)
             }),
-            Gather::Select {
-                table,
-                layer,
+            Gather::Slice {
+                x,
+                offset,
                 width,
                 y,
             } => crate::lower::lower(self.ctx(), |l| {
-                let table_v = l.read(self.tensor(*table))?;
+                let x_v = l.read(self.tensor(*x))?;
                 let o_y = self.tensor(*y);
-                let v = gather::select(l.f(), table_v, *layer, *width, o_y.landing())?;
+                let v = gather::slice(l.f(), x_v, *offset, *width, o_y.landing())?;
                 l.land(o_y, v)
             }),
-            Gather::Slice { .. } | Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
+            Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
         }

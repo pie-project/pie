@@ -158,7 +158,7 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                     scale: Some(cap),
                     ..
                 }) if *cap > 1.0 => softcap = Some(*cap),
-                Operation::Gather(Gather::Select { width, .. }) => ple = Some(*width),
+                Operation::Gather(Gather::Slice { width, .. }) => ple = Some(*width),
                 _ => {}
             }
             continue;
@@ -338,7 +338,7 @@ pub fn shape(trace: &Trace) -> R<Shape> {
             }) if y.rope.is_none() => {
                 y.rope = Some(rope(*theta, *head_dim, turn, freqs.as_ref())?);
             }
-            Operation::Gather(Gather::Select { width, .. }) => ple = Some(*width),
+            Operation::Gather(Gather::Slice { width, .. }) => ple = Some(*width),
             _ => {}
         }
     }

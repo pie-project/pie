@@ -150,7 +150,6 @@ fn heads(name: &str) -> Option<Heads> {
         "attn.mla_absorb_out" => Heads::of(&["latent"], &["heads"]),
         "attn.mla_decode" | "attn.mla_prefill" => Heads::of(&["q", "q_pe"], &["heads"]),
         "ssm.causal_conv1d" => Heads::of(&["x"], &[]).cache(Cache::Split),
-        "ssm.short_conv" => Heads::of(&["x"], &[]).cache(Cache::Split),
         // Each head's run of `x` against the one table every head reads.
         "linear.rel_bias" => Heads::of(&["x"], &["heads"]),
         "ssm.mamba2" => Heads::of(&["xbc", "dt", "z"], &["heads", "groups"]).cache(Cache::Split),

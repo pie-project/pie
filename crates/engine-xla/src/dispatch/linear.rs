@@ -331,9 +331,7 @@ impl Run<'_> {
             },
 
             // The forms no builder makes.
-            Linear::Matmul { .. }
-            | Linear::BatchedMatmul { .. }
-            | Linear::MatmulIndexed { .. } => {
+            Linear::Matmul { .. } | Linear::BatchedMatmul { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
             Linear::RelBias {

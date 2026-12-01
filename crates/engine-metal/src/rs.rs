@@ -111,6 +111,7 @@ pub fn compact(trace: &Trace) -> bool {
                 bias: None,
                 conv_width,
                 dilation,
+                epilogue: poem_ir::ConvOut::Silu,
                 ..
             }) => row_of(trace, *x).is_ok_and(|(width, _, _)| {
                 crate::kernels_metal::ssm::causal_conv1d_verify_fits(width, *conv_width, *dilation)
@@ -149,7 +150,12 @@ pub fn snapshots(trace: &Trace) -> u32 {
         any = true;
         matches!(
             &node.op,
-            Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::GatedDelta { .. })
+            Operation::Ssm(
+                Ssm::CausalConv1d {
+                    epilogue: poem_ir::ConvOut::Silu,
+                    ..
+                } | Ssm::GatedDelta { .. }
+            )
         )
     });
     if lands && any {

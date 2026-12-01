@@ -312,7 +312,6 @@ impl<B: Backend> Run<'_, B> {
             // tcgen05 GEMMs.
             Linear::RelBias { .. }
             | Linear::BatchedMatmul { .. }
-            | Linear::MatmulIndexed { .. }
             | Linear::MoeRoute {
                 score: poem_ir::RouteScore::SigmoidSink { .. },
                 ..

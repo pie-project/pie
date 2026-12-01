@@ -158,7 +158,7 @@ def short_conv(channels, width):
     )
 
     def forward(s, x, inputs):
-        return ops.ssm.short_conv(x, s.w, inputs.state(s.state), width)
+        return ops.ssm.causal_conv1d(x, s.w, inputs.state(s.state), width, residual = True)
 
     return module(s, forward)
 

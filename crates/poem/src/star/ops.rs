@@ -1837,22 +1837,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "gather",
-        name: "select",
-        params: &["table", "layer", "width"],
-        call: |a, heap| {
-            let table: Value = a.next()?;
-            let layer: u32 = a.next()?;
-            let width: u32 = a.next()?;
-            result(
-                heap,
-                dsl("gather.select", || {
-                    ops::gather::select(&table, layer, width)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "gather",
         name: "pool_rows",
         params: &["x", "side"],
         call: |a, heap| {
@@ -1903,22 +1887,6 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("gather.scatter_live_rows", || {
                     ops::gather::scatter_live_rows(&src, &routes, &y)
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "gather",
-        name: "scatter_rows",
-        params: &["src", "routes", "y"],
-        call: |a, heap| {
-            let src: Value = a.next()?;
-            let routes: Value = a.next()?;
-            let y: Value = a.next()?;
-            result(
-                heap,
-                dsl("gather.scatter_rows", || {
-                    ops::gather::scatter_rows(&src, &routes, &y)
                 })?,
             )
         },
@@ -2306,23 +2274,6 @@ pub(crate) static OPS: &[Op] = &[
                         &succ,
                         first,
                     )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "ssm",
-        name: "short_conv",
-        params: &["x", "weight", "state", "conv_width"],
-        call: |a, heap| {
-            let x: Value = a.next()?;
-            let weight: Weight = a.next()?;
-            let state: ValueId = a.next()?;
-            let conv_width: u32 = a.next()?;
-            result(
-                heap,
-                dsl("ssm.short_conv", || {
-                    ops::ssm::short_conv(&x, &weight, state, conv_width)
                 })?,
             )
         },

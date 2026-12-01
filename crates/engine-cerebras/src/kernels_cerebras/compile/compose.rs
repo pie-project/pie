@@ -123,7 +123,7 @@ impl Needs {
                     for o in ops {
                         if o.op == "gather.embed" && o.params.iter().any(|p| p.ends_with("bias")) {
                             n.expert_bias = true;
-                        } else if matches!(o.op, "gather.select" | "gather.embed") {
+                        } else if matches!(o.op, "gather.slice" | "gather.embed") {
                             n.side_in = true;
                         }
                     }

@@ -25,7 +25,7 @@ impl Kernel for ShortConv {
     }
 
     fn ops(&self) -> &'static [&'static str] {
-        &["ssm.short_conv"]
+        &[]
     }
 
     fn sources(&self) -> &'static [Source] {
@@ -47,10 +47,11 @@ fn conv(
     n: u32,
 ) -> Option<(poem_ir::ValueId, poem_ir::ValueId, u32, poem_ir::ValueId)> {
     match &trace.nodes.get(n as usize)?.op {
-        Operation::Ssm(Ssm::ShortConv {
+        Operation::Ssm(Ssm::CausalConv1d {
             x,
             weight,
             conv_width,
+            epilogue: poem_ir::ConvOut::Residual,
             y,
             ..
         }) => Some((*x, *weight, *conv_width, *y)),

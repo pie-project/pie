@@ -864,12 +864,8 @@ pub fn snapshots(trace: &Trace, gdn_lands: impl Fn(u32) -> bool) -> u32 {
 fn lands_snapshots(op: &Operation, _gdn_lands: &impl Fn(u32) -> bool) -> bool {
     matches!(
         op,
-        Operation::Ssm(
-            Ssm::CausalConv1d { .. }
-                | Ssm::ShortConv { .. }
-                | Ssm::GatedDelta { .. }
-                | Ssm::Kda { .. }
-        ) | Operation::Gather(poem_ir::Gather::NgramIds { .. })
+        Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::GatedDelta { .. } | Ssm::Kda { .. })
+            | Operation::Gather(poem_ir::Gather::NgramIds { .. })
     )
 }
 
@@ -881,6 +877,7 @@ fn lands_snapshots(op: &Operation, gdn_lands: &impl Fn(u32) -> bool) -> bool {
         Operation::Ssm(Ssm::CausalConv1d {
             conv_width,
             dilation,
+            epilogue: poem_ir::ConvOut::Silu,
             ..
         }) => conv_width.saturating_sub(1).saturating_mul(*dilation) <= 32,
         Operation::Ssm(Ssm::GatedDelta { k_dim, v_dim, .. }) => {
@@ -1147,6 +1144,7 @@ mod tests {
                     state: ValueId(2),
                     conv_width: 4,
                     dilation: 1,
+                    epilogue: poem_ir::ConvOut::Silu,
                     y: ValueId(3),
                 }),
                 kda_chunked(3),
@@ -1201,6 +1199,7 @@ mod tests {
                 state: ValueId(state),
                 conv_width: 4,
                 dilation: 3,
+                epilogue: poem_ir::ConvOut::Silu,
                 y: ValueId(y),
             })
         };

@@ -107,23 +107,6 @@ pub enum Linear {
         #[output(F32)]
         y: ValueId,
     },
-    /// Multi-slot indexed projection over a [`crate::Def::Bank`] (`act`, `bank`,
-    /// `slot_ids: [rows, top_k]` with optional per-slot `weights`). Unifies
-    /// streamed Tier-2 MoE experts and dynamic Multi-LoRA/DoRA/Steering bundles
-    /// (zero kernel launches when all `slot_ids < 0`).
-    MatmulIndexed {
-        #[input]
-        act: ValueId,
-        #[input]
-        bank: ValueId,
-        #[input(I32)]
-        slot_ids: ValueId,
-        #[input(F32)]
-        weights: Option<ValueId>,
-        top_k: u32,
-        #[output]
-        y: ValueId,
-    },
     /// A token's `top_k` of `experts`: each expert's score of `logits`
     /// (`bias` added before the pick where given, `scale` the per-expert gain
     /// or post-scale, `hint` an earlier pick to keep), the picked experts in

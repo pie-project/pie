@@ -148,6 +148,8 @@ fn main() {
                         Some(kernels_dir.join(sref))
                     } else if parent_dir.join(sref).is_file() {
                         Some(parent_dir.join(sref))
+                    } else if target_dir.join(sref).is_file() {
+                        Some(target_dir.join(sref))
                     } else {
                         None
                     };
@@ -227,7 +229,13 @@ fn main() {
     generated.push_str("pub(crate) const BUILTIN_KERNEL_SOURCES: &[(&str, &str)] = &[\n");
     for (rel, path) in &embedded_sources {
         let abs = path.to_string_lossy();
-        generated.push_str(&format!("    ({rel:?}, include_str!({abs:?})),\n"));
+        if rel.starts_with("wgpu/") || rel.starts_with("include/") {
+            generated.push_str(&format!("    ({rel:?}, include_str!({abs:?})),\n"));
+        } else {
+            generated.push_str(&format!(
+                "    #[cfg(not(target_arch = \"wasm32\"))]\n    ({rel:?}, include_str!({abs:?})),\n"
+            ));
+        }
     }
     generated.push_str("];\n\n");
 

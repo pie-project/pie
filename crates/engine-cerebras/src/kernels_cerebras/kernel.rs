@@ -163,13 +163,32 @@ pub struct RootArray {
 #[must_use]
 pub fn root_of(trace: &poem_ir::Trace, chain: &Chain) -> Option<&'static dyn RootKernel> {
     let [n] = chain.nodes[..] else { return None };
-    by_op(trace.nodes.get(n as usize)?.op.name()).and_then(|k| k.root())
+    let op = &trace.nodes.get(n as usize)?.op;
+    if matches!(
+        op,
+        poem_ir::Operation::Ssm(poem_ir::Ssm::CausalConv1d {
+            epilogue: poem_ir::ConvOut::Residual,
+            ..
+        })
+    ) {
+        return Some(&crate::kernels_cerebras::ssm::short_conv::SHORT_CONV);
+    }
+    by_op(op.name()).and_then(|k| k.root())
 }
 
 /// The ops the unit regime lowers by a kernel of their own where the compiler has no phase for
 /// them (`poem_compiler::spatial::layer::stream::lower_with`): a root kernel's, at the roots.
 #[must_use]
 pub fn claims(op: &poem_ir::Operation) -> Option<poem_compiler::spatial::layer::Claim> {
+    if matches!(
+        op,
+        poem_ir::Operation::Ssm(poem_ir::Ssm::CausalConv1d {
+            epilogue: poem_ir::ConvOut::Residual,
+            ..
+        })
+    ) {
+        return Some(poem_compiler::spatial::layer::Claim::Root);
+    }
     by_op(op.name())
         .and_then(|k| k.root())
         .map(|_| poem_compiler::spatial::layer::Claim::Root)

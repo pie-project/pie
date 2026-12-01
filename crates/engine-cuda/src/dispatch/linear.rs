@@ -420,58 +420,6 @@ impl Run<'_> {
                 *extent,
                 &mut self.tensor(*y),
             ),
-            Linear::MatmulIndexed {
-                act,
-                bank,
-                slot_ids,
-                weights,
-                top_k,
-                y,
-            } => {
-                const OP: &str = "linear.matmul_indexed";
-                let act_t = self.tensor(*act);
-                let slots_t = self.tensor(*slot_ids);
-                if act_t.rows == 0 || *top_k == 0 {
-                    // 0-launch skip on inactive sites (Poem v3.5 §3.2).
-                    return Ok(());
-                }
-                let (bank_t, experts) = self.expert_bank(*bank);
-                let mut y_t = self.tensor(*y);
-                match weights {
-                    None => linear::moe::matmul_select(
-                        self.ctx(),
-                        act_t,
-                        bank_t,
-                        slots_t,
-                        &mut y_t,
-                        experts,
-                    ),
-                    Some(weights_id) => {
-                        let out_dim = y_t.width;
-                        let per_slot_rows = act_t.rows.saturating_mul(*top_k);
-                        let bytes =
-                            usize::try_from(u64::from(per_slot_rows) * u64::from(out_dim) * 2)
-                                .unwrap_or(usize::MAX);
-                        let scratch = self.ctx().scratch_stream(OP, "indexed_slots", bytes)? as u64;
-                        let mut per_slot =
-                            Tensor::new(scratch, per_slot_rows, out_dim, y_t.dtype);
-                        linear::moe::matmul_select(
-                            self.ctx(),
-                            act_t,
-                            bank_t,
-                            slots_t,
-                            &mut per_slot,
-                            experts,
-                        )?;
-                        linear::moe::weighted_sum(
-                            self.ctx(),
-                            per_slot,
-                            self.tensor(*weights_id),
-                            &mut y_t,
-                        )
-                    }
-                }
-            }
             Linear::BatchedMatmul {
                 act,
                 w,

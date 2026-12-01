@@ -33,6 +33,8 @@ use poem_ir::{
     GenericLaunchSpec, KernelImpl, KernelSpec, PatternSpec, PoemConfigureSpec, Realization, Trace,
 };
 #[cfg(feature = "device")]
+use poem_ir::kernel::BlasGemmKind;
+#[cfg(feature = "device")]
 use poem_ir::{LaunchArg, LaunchPass, PassOp, ValueId};
 
 /// Borrow the backend BLAS handle (`cublasHandle_t` on CUDA, `hipblasHandle_t` on ROCm).
@@ -130,28 +132,138 @@ struct SeqKvMetaSlot {
 #[cfg(feature = "device")]
 type PreparedStepWriter = (u64, u32, u32, bool, u64, u64);
 
+/// Optional runtime side-channels for direct primitive `.poem` dispatch via
+/// [`LoadedPacks::try_dispatch_primitive`].
+#[derive(Debug, Default, Clone, Copy)]
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+pub(crate) struct PrimitiveMeta {
+    pub(crate) kv_cache: Option<poem_ir::ValueId>,
+    pub(crate) state_cache: Option<poem_ir::ValueId>,
+    pub(crate) ragged_slot: Option<poem_ir::ValueId>,
+    pub(crate) expert_bank: Option<poem_ir::ValueId>,
+    pub(crate) mask_bits_ptr: u64,
+    pub(crate) grid_bases: [u32; 2],
+    pub(crate) unwindowed: bool,
+    pub(crate) extra_key: u64,
+    pub(crate) live_rows: u32,
+}
+
 #[cfg(feature = "device")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct AttnPagedPlanKey {
+struct PrimitivePlanKey {
+    spec_idx: usize,
     bucket_rows: u32,
-    q_heads: u32,
-    kv_heads: u32,
-    head_dim: u32,
-    causal: bool,
-    window_len: u32,
-    sm_scale_bits: u32,
-    k_stride: u32,
-    v_stride: u32,
-    is_decode: bool,
-    hnd_layout: bool,
-    has_mask: bool,
-    chunk_floor_tokens: u32,
+    fan: u32,
+    shape_hash: u64,
+    extra_key: u64,
+}
+
+#[cfg(feature = "device")]
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Aligned64([u8; 64]);
+
+/// 64-byte-aligned kernel parameter packer supporting 4B/8B scalars & pointers,
+/// 56B by-value `PieStateRows`, and 128B (64B-aligned) CUDA `CUtensorMap`.
+#[cfg(feature = "device")]
+struct ParamPack {
+    blocks: Vec<Aligned64>,
+    len: usize,
+    offsets: Vec<usize>,
+}
+
+#[cfg(feature = "device")]
+impl ParamPack {
+    fn with_capacity(n_params: usize) -> Self {
+        Self {
+            blocks: Vec::with_capacity(n_params.max(1).div_ceil(8)),
+            len: 0,
+            offsets: Vec::with_capacity(n_params),
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8], align: usize) {
+        let align = align.clamp(1, 64);
+        debug_assert!(align.is_power_of_two());
+        let off = (self.len + align - 1) & !(align - 1);
+        let end = off + bytes.len();
+        let need_blocks = end.div_ceil(64);
+        if self.blocks.len() < need_blocks {
+            self.blocks.resize(need_blocks, Aligned64([0u8; 64]));
+        }
+        if !bytes.is_empty() {
+            // SAFETY: `self.blocks` has `need_blocks * 64 >= end` writable bytes
+            // and `bytes` is a non-overlapping slice of `bytes.len()` readable bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.blocks.as_mut_ptr().cast::<u8>().add(off),
+                    bytes.len(),
+                );
+            }
+        }
+        self.len = end;
+        self.offsets.push(off);
+    }
+
+    fn push_u32(&mut self, v: u32) {
+        self.push_bytes(&v.to_le_bytes(), 4);
+    }
+
+    fn push_i32(&mut self, v: i32) {
+        self.push_bytes(&v.to_le_bytes(), 4);
+    }
+
+    fn push_f32(&mut self, v: f32) {
+        self.push_bytes(&v.to_le_bytes(), 4);
+    }
+
+    fn push_u64(&mut self, v: u64) {
+        self.push_bytes(&v.to_le_bytes(), 8);
+    }
+
+    fn push_state_rows(&mut self, rows: &crate::kernels_cuda::StateRows) {
+        // SAFETY: `StateRows` is `#[repr(C)]` plain-data (56 bytes, 8B-aligned),
+        // binary-identical to `PieStateRows`.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (rows as *const crate::kernels_cuda::StateRows).cast::<u8>(),
+                core::mem::size_of::<crate::kernels_cuda::StateRows>(),
+            )
+        };
+        self.push_bytes(bytes, 8);
+    }
+
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    fn push_tma_map(&mut self, raw: &[u64; 16]) {
+        // SAFETY: `[u64; 16]` is 128 plain-data bytes representing `CUtensorMap`.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                raw.as_ptr().cast::<u8>(),
+                core::mem::size_of::<[u64; 16]>(),
+            )
+        };
+        self.push_bytes(bytes, 64);
+    }
+
+    fn as_ptrs(&mut self) -> Vec<*mut c_void> {
+        let base = self.blocks.as_mut_ptr().cast::<u8>();
+        self.offsets
+            .iter()
+            .map(|&off| {
+                // SAFETY: every offset was recorded inside `self.blocks` (never reallocated after).
+                unsafe { base.add(off).cast::<c_void>() }
+            })
+            .collect()
+    }
 }
 
 /// Runtime container of all loaded Layer-1 binaries, v6 `.poem` `configure(call, dev)`
 /// plans/JIT modules, and Layer-2 `.so`/static plugins for one loaded [`crate::serve::Shell`].
 pub struct LoadedPacks {
     specs: Vec<KernelSpec>,
+    /// Index into `self.specs` for every non-`fused.*` primitive `PoemConfigure` spec.
+    primitive_specs: HashMap<String, usize>,
     slots: HashMap<String, SlotNames>,
     registry: PluginRegistry,
     #[cfg(feature = "device")]
@@ -173,12 +285,15 @@ pub struct LoadedPacks {
     /// written into each `prep.key` slab during the current step (cleared at `prepare_step`).
     #[cfg(feature = "device")]
     prepared_step_keys: std::sync::Mutex<HashMap<String, PreparedStepWriter>>,
-    /// Dynamically grown per-step device plan slabs for direct `attn.paged` dispatch.
+    /// Dynamically grown per-step device plan slabs for direct primitive dispatch.
     #[cfg(feature = "device")]
     dynamic_step_plans: std::sync::Mutex<HashMap<String, Buffer>>,
-    /// Dynamically grown ephemeral scratch slab for direct `attn.paged` dispatch.
+    /// Dynamically grown ephemeral scratch slab for direct primitive dispatch.
     #[cfg(feature = "device")]
     dynamic_scratch: std::sync::Mutex<Option<Buffer>>,
+    /// Dynamically grown zeroed slabs keyed by `spec_idx` for direct primitive dispatch.
+    #[cfg(feature = "device")]
+    dynamic_zeroed: std::sync::Mutex<HashMap<usize, Buffer>>,
     /// Replaced dynamic plan/scratch buffers retained until `LoadedPacks::drop`
     /// so earlier captured CUDA/HIP Graphs that baked their device addresses
     /// never suffer a use-after-free when a larger bucket grows the active slab.
@@ -193,9 +308,9 @@ pub struct LoadedPacks {
     seq_kv_meta_eager: std::sync::Mutex<Vec<SeqKvMetaSlot>>,
     #[cfg(feature = "device")]
     seq_kv_meta_cursor: std::sync::atomic::AtomicUsize,
-    /// Cached `attn.paged` `configure(call, dev)` launch plans.
+    /// Cached primitive `configure(call, dev)` launch plans keyed by [`PrimitivePlanKey`].
     #[cfg(feature = "device")]
-    attn_paged_plans: std::sync::Mutex<HashMap<AttnPagedPlanKey, Option<ConcreteLaunchPlan>>>,
+    primitive_plans: std::sync::RwLock<HashMap<PrimitivePlanKey, Option<ConcreteLaunchPlan>>>,
     /// Counter of `attn.paged` calls dispatched through Tier-1 `.poem` `PoemConfigure`.
     attn_paged_dispatches: std::sync::atomic::AtomicU64,
     /// Persistent zeroed device slabs keyed by `spec_idx`.
@@ -218,6 +333,7 @@ impl Default for LoadedPacks {
     fn default() -> Self {
         Self {
             specs: Vec::new(),
+            primitive_specs: HashMap::new(),
             slots: HashMap::new(),
             registry: PluginRegistry::new(),
             #[cfg(feature = "device")]
@@ -235,6 +351,8 @@ impl Default for LoadedPacks {
             #[cfg(feature = "device")]
             dynamic_scratch: std::sync::Mutex::new(None),
             #[cfg(feature = "device")]
+            dynamic_zeroed: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
             retired_slabs: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
             seq_kv_meta_fire: std::sync::Mutex::new(HashMap::new()),
@@ -243,7 +361,7 @@ impl Default for LoadedPacks {
             #[cfg(feature = "device")]
             seq_kv_meta_cursor: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "device")]
-            attn_paged_plans: std::sync::Mutex::new(HashMap::new()),
+            primitive_plans: std::sync::RwLock::new(HashMap::new()),
             attn_paged_dispatches: std::sync::atomic::AtomicU64::new(0),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
@@ -280,6 +398,7 @@ impl LoadedPacks {
         };
         let mut packs = Self {
             specs: specs.to_vec(),
+            primitive_specs: HashMap::new(),
             slots: HashMap::new(),
             registry: PluginRegistry::new(),
             #[cfg(feature = "device")]
@@ -297,6 +416,8 @@ impl LoadedPacks {
             #[cfg(feature = "device")]
             dynamic_scratch: std::sync::Mutex::new(None),
             #[cfg(feature = "device")]
+            dynamic_zeroed: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
             retired_slabs: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
             seq_kv_meta_fire: std::sync::Mutex::new(HashMap::new()),
@@ -305,7 +426,7 @@ impl LoadedPacks {
             #[cfg(feature = "device")]
             seq_kv_meta_cursor: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "device")]
-            attn_paged_plans: std::sync::Mutex::new(HashMap::new()),
+            primitive_plans: std::sync::RwLock::new(HashMap::new()),
             attn_paged_dispatches: std::sync::atomic::AtomicU64::new(0),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
@@ -322,7 +443,28 @@ impl LoadedPacks {
                     attrs: p.attrs.clone(),
                 });
         }
-        // Canonical slot names for direct primitive `attn.paged` PoemConfigure dispatch.
+        for (idx, spec) in specs.iter().enumerate() {
+            if !spec.ins.is_empty() || !spec.outs.is_empty() || !spec.attrs.is_empty() {
+                packs
+                    .slots
+                    .entry(spec.symbol.clone())
+                    .or_insert_with(|| SlotNames {
+                        ins: spec.ins.clone(),
+                        outs: spec.outs.clone(),
+                        attrs: spec.attrs.clone(),
+                    });
+            }
+            if !spec.symbol.starts_with("fused.")
+                && matches!(spec.impl_, KernelImpl::PoemConfigure(_))
+            {
+                packs
+                    .primitive_specs
+                    .entry(spec.symbol.clone())
+                    .or_insert(idx);
+            }
+        }
+        // Canonical slot names fallback for direct primitive `attn.paged` PoemConfigure dispatch
+        // until `attn.poem` declares `ins`/`outs`/`attrs` directly.
         packs
             .slots
             .entry("attn.paged".to_owned())
@@ -951,11 +1093,15 @@ impl LoadedPacks {
         }
         Ok(())
     }
+    /// Returns whether a non-`fused.*` primitive `.poem` spec is loaded for `symbol`.
+    #[must_use]
+    pub fn has_primitive(&self, symbol: &str) -> bool {
+        self.primitive_specs.contains_key(symbol)
+    }
+
     #[must_use]
     pub fn has_attn_paged(&self) -> bool {
-        self.specs
-            .iter()
-            .any(|s| s.symbol == "attn.paged" && matches!(s.impl_, KernelImpl::PoemConfigure(_)))
+        self.primitive_specs.contains_key("attn.paged")
     }
 
     /// Number of `attn.paged` dispatches executed via Tier-1 `.poem` `PoemConfigure`.
@@ -963,6 +1109,282 @@ impl LoadedPacks {
     pub fn attn_paged_dispatches(&self) -> u64 {
         self.attn_paged_dispatches
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Dispatches a direct primitive op (non-`fused.*`, e.g. `attn.paged`,
+    /// `elemwise.*`, `linear.*`, `ssm.*`) through its registered Tier-1 `.poem`
+    /// `PoemConfigure` spec.
+    ///
+    /// Returns `Ok(true)` if executed (or pre-sized under `sizing::active()`),
+    /// and `Ok(false)` if no spec is registered or the spec declined so the
+    /// caller falls back cleanly.
+    pub(crate) fn try_dispatch_primitive(
+        &self,
+        run: &mut Run<'_>,
+        call: &BoundCall,
+        meta: PrimitiveMeta,
+    ) -> std::result::Result<bool, KernelError> {
+        #[cfg(feature = "device")]
+        {
+            let Some(&spec_idx) = self.primitive_specs.get(call.symbol.as_str()) else {
+                return Ok(false);
+            };
+            let Some(spec) = self.specs.get(spec_idx) else {
+                return Ok(false);
+            };
+            let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+                return Ok(false);
+            };
+
+            let kv_info = match meta.kv_cache {
+                Some(cache) => match run.kv_table_and_pool(cache) {
+                    Some(pair) => Some(pair),
+                    None => return Ok(false),
+                },
+                None => None,
+            };
+
+            let lane_shaped = call.outs.iter().flatten().any(|&v| run.lane_shaped(v));
+            let expert_shaped = call.outs.iter().flatten().any(|&v| run.expert_shaped(v));
+            let unwindowed = meta.unwindowed || lane_shaped || expert_shaped;
+            let first_out_id = call.outs.iter().flatten().next().copied();
+            let fan = first_out_id.map_or(1, |v| run.plane_fan(v).max(1));
+            let first_out_rows = first_out_id
+                .filter(|&v| run.resolvable(v))
+                .map(|v| run.tensor(v).rows);
+
+            let stage_ptr = if unwindowed {
+                0
+            } else if meta.kv_cache.is_some() {
+                if run.is_absolute_base() {
+                    match run.ctx().stage() {
+                        crate::kernels_cuda::ArgValue::Ptr(p) => p,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                }
+            } else {
+                match run.ctx().stage() {
+                    crate::kernels_cuda::ArgValue::Ptr(p) => p,
+                    _ => 0,
+                }
+            };
+
+            let span = run.window().span();
+            let live_rows = if meta.live_rows > 0 {
+                meta.live_rows
+            } else if unwindowed {
+                (first_out_rows.unwrap_or(1).max(1) / fan).max(1)
+            } else if span.rows > 0 {
+                span.rows
+            } else {
+                first_out_rows.unwrap_or(1).max(1)
+            };
+            let bucket_rows = if meta.kv_cache.is_some() {
+                run.window_bucket_rows(live_rows)
+            } else if unwindowed {
+                live_rows
+            } else if stage_ptr != 0 {
+                let raw = first_out_rows.unwrap_or(run.ctx().pad().bucket);
+                (raw / fan).max(live_rows)
+            } else {
+                run.ctx().pad().bucket.max(live_rows)
+            };
+
+            let plan_key = PrimitivePlanKey {
+                spec_idx,
+                bucket_rows,
+                fan,
+                shape_hash: hash_primitive_call(run, call, meta.kv_cache),
+                extra_key: meta.extra_key,
+            };
+            let cached = self
+                .primitive_plans
+                .read()
+                .ok()
+                .and_then(|g| g.get(&plan_key).cloned());
+            let plan_opt = match cached {
+                Some(p) => p,
+                None => {
+                    let slots = self.slots.get(&call.symbol);
+                    let call_snap =
+                        build_call_snapshot_from_run(run, call, slots, bucket_rows, fan);
+                    let dev_snap = dev_snapshot(&self.device);
+                    let computed = match poem::star::pattern::eval_configure_variants(
+                        cfg,
+                        &call_snap,
+                        &dev_snap,
+                    ) {
+                        Ok(plan) => plan,
+                        Err(e) => {
+                            tracing::warn!(
+                                "{} configure() declined cleanly: {e}",
+                                call.symbol
+                            );
+                            None
+                        }
+                    };
+                    if let Ok(mut g) = self.primitive_plans.write() {
+                        g.insert(plan_key, computed.clone());
+                    }
+                    computed
+                }
+            };
+            let Some(plan) = plan_opt else {
+                return Ok(false);
+            };
+
+            #[cfg(feature = "rocm")]
+            if plan_requires_cuda_only(&plan) {
+                return Ok(false);
+            }
+
+            let stream = run.ctx().stream();
+            let capturing = crate::device::alloc::is_capturing(stream);
+            let serving = crate::device::alloc::is_serving();
+
+            let Some((scratch_override_ptr, zeroed_override_ptr)) = self.ensure_plan_resources(
+                spec_idx,
+                &cfg.base_dir,
+                &plan,
+                "primitive",
+                capturing,
+                serving,
+            )?
+            else {
+                return Ok(false);
+            };
+
+            let seq_kv_meta_ptr = if let Some((table, pool)) = kv_info {
+                // Pre-allocate fire-wide SeqKvMeta slot during sizing walk.
+                if crate::sizing::active() {
+                    let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
+                    if let Ok(mut map) = self.seq_kv_meta_fire.lock()
+                        && !map.contains_key(&table)
+                        && let (Ok(host), Ok(device)) =
+                            (Pinned::mapped(bytes), Buffer::zeroed(bytes))
+                    {
+                        map.insert(
+                            table,
+                            SeqKvMetaSlot {
+                                host,
+                                device,
+                                last_meta: None,
+                            },
+                        );
+                    }
+                    return Ok(true);
+                }
+
+                // Resolve `SEQ_KV_META` device pointer:
+                // - Armed fire-base graph (`stage_ptr != 0`, i.e. `whole || plane`):
+                //   use fire-wide slot updated by `prepare_step_with_run` (constant
+                //   pointer, zero H2D in capture; `step_prepare` slices the window
+                //   via `stage_ptr`).
+                // - Non-armed captured window (`stage_ptr == 0 && capturing`, e.g.
+                //   a gathered/fragmented window whose `q`/`out`/`qo_indptr`/`pool`
+                //   are window-local): never bake fire-wide `seq_kv_meta_fire` into
+                //   a window-local body — decline to the window-scoped plan path.
+                // - Eager (`stage_ptr == 0 && !capturing`): upload current window's
+                //   `PieSeqKvMeta` into the stream-ordered eager ring.
+                if stage_ptr == 0 && capturing {
+                    return Ok(false);
+                }
+                let ptr = if stage_ptr != 0 {
+                    self.seq_kv_meta_fire
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&table).map(|s| s.device.ptr()))
+                        .unwrap_or(0)
+                } else {
+                    let kv_meta = crate::layout_abi::PieSeqKvMeta {
+                        qo_indptr: run.qo_indptr().ptr,
+                        kv_page_indices: pool.page_indices.ptr,
+                        kv_page_indptr: pool.page_indptr.ptr,
+                        kv_last_page_lens: pool.last_page_lens.ptr,
+                        kv_len: run.fire_kv_len_ptr(table),
+                        mask_indptr: run.mask_indptr().map_or(0, |t| t.ptr),
+                        mask_origin: run.mask_origin().map_or(0, |t| t.ptr),
+                        mask_bits: meta.mask_bits_ptr,
+                        num_seqs: span.lanes,
+                        page_size: pool.page_size.max(1) as u32,
+                        max_pages_per_seq: pool.max_pages_per_request.max(0) as u32,
+                        flags: (pool.layout as u32) & 1,
+                    };
+                    let mut ring =
+                        self.seq_kv_meta_eager.lock().map_err(|_| KernelError::Backend {
+                            op: "primitive",
+                            detail: "seq_kv_meta_eager mutex poisoned".into(),
+                        })?;
+                    const RING_SLOTS: usize = 16;
+                    if ring.len() < RING_SLOTS {
+                        if serving {
+                            return Ok(false);
+                        }
+                        let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
+                        while ring.len() < RING_SLOTS {
+                            ring.push(SeqKvMetaSlot {
+                                host: Pinned::mapped(bytes).map_err(|e| KernelError::Backend {
+                                    op: "primitive",
+                                    detail: format!("alloc pinned seq_kv_meta: {e}"),
+                                })?,
+                                device: Buffer::zeroed(bytes).map_err(|e| {
+                                    KernelError::Backend {
+                                        op: "primitive",
+                                        detail: format!("alloc device seq_kv_meta: {e}"),
+                                    }
+                                })?,
+                                last_meta: None,
+                            });
+                        }
+                    }
+                    let idx = self
+                        .seq_kv_meta_cursor
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        % RING_SLOTS;
+                    upload_seq_kv_meta(&mut ring[idx], &kv_meta, stream).map_err(|e| {
+                        KernelError::Backend {
+                            op: "primitive",
+                            detail: format!("upload seq_kv_meta: {e}"),
+                        }
+                    })?;
+                    ring[idx].device.ptr()
+                };
+                if ptr == 0 {
+                    return Ok(false);
+                }
+                ptr
+            } else {
+                if crate::sizing::active() {
+                    return Ok(true);
+                }
+                0
+            };
+
+            self.dispatch_concrete_plan_with_meta(
+                run,
+                CoverId(u32::MAX),
+                spec_idx,
+                spec,
+                call,
+                &cfg.base_dir,
+                &plan,
+                unwindowed,
+                stage_ptr,
+                live_rows,
+                bucket_rows,
+                seq_kv_meta_ptr,
+                scratch_override_ptr,
+                zeroed_override_ptr,
+                meta,
+            )
+        }
+        #[cfg(not(feature = "device"))]
+        {
+            let _ = (run, call, meta);
+            Ok(false)
+        }
     }
 
     /// Dispatches a primitive `Attn::Paged` op through the Tier-1 `attn.paged`
@@ -978,232 +1400,21 @@ impl LoadedPacks {
         live_rows: u32,
         mask_bits_ptr: u64,
     ) -> std::result::Result<bool, KernelError> {
-        #[cfg(feature = "device")]
-        {
-            let Some((spec_idx, spec)) = self.specs.iter().enumerate().find(|(_, s)| {
-                s.symbol == "attn.paged" && matches!(s.impl_, KernelImpl::PoemConfigure(_))
-            }) else {
-                return Ok(false);
-            };
-            let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
-                return Ok(false);
-            };
-            let Some((table, pool)) = run.kv_table_and_pool(cache) else {
-                return Ok(false);
-            };
-            let span = run.window().span();
-            let stage_ptr = if run.is_absolute_base() {
-                match run.ctx().stage() {
-                    crate::kernels_cuda::ArgValue::Ptr(p) => p,
-                    _ => 0,
-                }
-            } else {
-                0
-            };
-            let bucket_rows = run.window_bucket_rows(live_rows);
-            let slots = self.slots.get("attn.paged");
-            let head_dim = call.attrs.first().map_or(0, |a| a.as_u32());
-            let q_heads = call.attrs.get(1).map_or(0, |a| a.as_u32());
-            let kv_heads = call.attrs.get(2).map_or(0, |a| a.as_u32());
-            let window_len = call.attrs.get(3).map_or(0, |a| a.as_u32());
-            let causal = call.attrs.get(4).is_none_or(|a| a.as_bool());
-            let sm_scale = call.attrs.get(5).map_or(0.0f32, |a| a.as_f32());
-            let k_stride = call.attrs.get(8).map_or(0, |a| a.as_u32());
-            let v_stride = call.attrs.get(9).map_or(0, |a| a.as_u32());
-            let is_decode = call.attrs.get(10).is_some_and(|a| a.as_bool());
-            let hnd_layout = call.attrs.get(11).is_some_and(|a| a.as_bool());
-            let has_mask = call.attrs.get(12).is_some_and(|a| a.as_bool());
-            let chunk_floor_tokens = call.attrs.get(13).map_or(0, |a| a.as_u32());
-
-            let plan_key = AttnPagedPlanKey {
-                bucket_rows,
-                q_heads,
-                kv_heads,
-                head_dim,
-                causal,
-                window_len,
-                sm_scale_bits: sm_scale.to_bits(),
-                k_stride,
-                v_stride,
-                is_decode,
-                hnd_layout,
-                has_mask,
-                chunk_floor_tokens,
-            };
-            let cached = self
-                .attn_paged_plans
-                .lock()
-                .ok()
-                .and_then(|g| g.get(&plan_key).cloned());
-            let plan_opt = match cached {
-                Some(p) => p,
-                None => {
-                    let call_snap = build_call_snapshot_from_run(run, call, slots, bucket_rows, 1);
-                    let dev_snap = poem::star::pattern::DevSnapshot {
-                        target: crate::KERNEL_TARGET.to_owned(),
-                        sm_major: self.device.sm_major,
-                        sm_minor: self.device.sm_minor,
-                        sm_count: self.device.sm_count,
-                        max_smem: self.device.max_smem,
-                        max_smem_optin: self.device.max_smem_optin,
-                        ipc_p2p: false,
-                        max_storage_buffers: 16,
-                    };
-                    let computed = match poem::star::pattern::eval_configure_variants(
-                        cfg,
-                        &call_snap,
-                        &dev_snap,
-                    ) {
-                        Ok(plan) => plan,
-                        Err(e) => {
-                            tracing::warn!("attn.paged configure() declined cleanly: {e}");
-                            None
-                        }
-                    };
-                    if let Ok(mut g) = self.attn_paged_plans.lock() {
-                        g.insert(plan_key, computed.clone());
-                    }
-                    computed
-                }
-            };
-            let Some(plan) = plan_opt else {
-                return Ok(false);
-            };
-
-            let stream = run.ctx().stream();
-            let capturing = crate::device::alloc::is_capturing(stream);
-            let serving = crate::device::alloc::is_serving();
-
-            let Some(scratch_override_ptr) = self.ensure_plan_resources(
-                &cfg.base_dir,
-                &plan,
-                "attn.paged",
-                capturing,
-                serving,
-            )? else {
-                return Ok(false);
-            };
-
-            // Pre-allocate fire-wide SeqKvMeta slot during sizing walk.
-            if crate::sizing::active() {
-                let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
-                if let Ok(mut map) = self.seq_kv_meta_fire.lock()
-                    && !map.contains_key(&table)
-                    && let (Ok(host), Ok(device)) = (Pinned::mapped(bytes), Buffer::zeroed(bytes))
-                {
-                    map.insert(
-                        table,
-                        SeqKvMetaSlot {
-                            host,
-                            device,
-                            last_meta: None,
-                        },
-                    );
-                }
-                return Ok(true);
-            }
-
-            // Resolve `SEQ_KV_META` device pointer:
-            // - Armed fire-base graph (`stage_ptr != 0`, i.e. `whole || plane`):
-            //   use fire-wide slot updated by `prepare_step_with_run` (constant
-            //   pointer, zero H2D in capture; `step_prepare` slices the window
-            //   via `stage_ptr`).
-            // - Non-armed captured window (`stage_ptr == 0 && capturing`, e.g.
-            //   a gathered/fragmented window whose `q`/`out`/`qo_indptr`/`pool`
-            //   are window-local): never bake fire-wide `seq_kv_meta_fire` into
-            //   a window-local body — decline to the window-scoped plan path.
-            // - Eager (`stage_ptr == 0 && !capturing`): upload current window's
-            //   `PieSeqKvMeta` into the stream-ordered eager ring.
-            if stage_ptr == 0 && capturing {
-                return Ok(false);
-            }
-            let seq_kv_meta_ptr = if stage_ptr != 0 {
-                self.seq_kv_meta_fire
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&table).map(|s| s.device.ptr()))
-                    .unwrap_or(0)
-            } else {
-                let meta = crate::layout_abi::PieSeqKvMeta {
-                    qo_indptr: run.qo_indptr().ptr,
-                    kv_page_indices: pool.page_indices.ptr,
-                    kv_page_indptr: pool.page_indptr.ptr,
-                    kv_last_page_lens: pool.last_page_lens.ptr,
-                    kv_len: run.fire_kv_len_ptr(table),
-                    mask_indptr: run.mask_indptr().map_or(0, |t| t.ptr),
-                    mask_origin: run.mask_origin().map_or(0, |t| t.ptr),
-                    mask_bits: mask_bits_ptr,
-                    num_seqs: span.lanes,
-                    page_size: pool.page_size.max(1) as u32,
-                    max_pages_per_seq: pool.max_pages_per_request.max(0) as u32,
-                    flags: (pool.layout as u32) & 1,
-                };
-                let mut ring = self.seq_kv_meta_eager.lock().map_err(|_| KernelError::Backend {
-                    op: "attn.paged",
-                    detail: "seq_kv_meta_eager mutex poisoned".into(),
-                })?;
-                const RING_SLOTS: usize = 16;
-                if ring.len() < RING_SLOTS {
-                    if serving {
-                        return Ok(false);
-                    }
-                    let bytes = core::mem::size_of::<crate::layout_abi::PieSeqKvMeta>();
-                    while ring.len() < RING_SLOTS {
-                        ring.push(SeqKvMetaSlot {
-                            host: Pinned::mapped(bytes).map_err(|e| KernelError::Backend {
-                                op: "attn.paged",
-                                detail: format!("alloc pinned seq_kv_meta: {e}"),
-                            })?,
-                            device: Buffer::zeroed(bytes).map_err(|e| KernelError::Backend {
-                                op: "attn.paged",
-                                detail: format!("alloc device seq_kv_meta: {e}"),
-                            })?,
-                            last_meta: None,
-                        });
-                    }
-                }
-                let idx = self
-                    .seq_kv_meta_cursor
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    % RING_SLOTS;
-                upload_seq_kv_meta(&mut ring[idx], &meta, stream).map_err(|e| {
-                    KernelError::Backend {
-                        op: "attn.paged",
-                        detail: format!("upload seq_kv_meta: {e}"),
-                    }
-                })?;
-                ring[idx].device.ptr()
-            };
-            if seq_kv_meta_ptr == 0 {
-                return Ok(false);
-            }
-
-            let ran = self.dispatch_concrete_plan_with_meta(
-                run,
-                CoverId(u32::MAX),
-                spec_idx,
-                spec,
-                call,
-                &cfg.base_dir,
-                &plan,
-                false,
-                stage_ptr,
+        let ran = self.try_dispatch_primitive(
+            run,
+            call,
+            PrimitiveMeta {
+                kv_cache: Some(cache),
                 live_rows,
-                bucket_rows,
-                seq_kv_meta_ptr,
-                scratch_override_ptr,
-            )?;
-            if ran {
-                self.attn_paged_dispatches
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            Ok(ran)
+                mask_bits_ptr,
+                ..Default::default()
+            },
+        )?;
+        if ran && !crate::sizing::active() {
+            self.attn_paged_dispatches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        #[cfg(not(feature = "device"))]
-        {
-            let _ = (run, call, cache, live_rows, mask_bits_ptr);
-            Ok(false)
-        }
+        Ok(ran)
     }
 
     /// Returns the number of loaded Tier-1 `.poem` kernel specs and Tier-2 `.so`
@@ -1682,21 +1893,24 @@ impl LoadedPacks {
     /// compilation or GPU allocation during active graph capture or serving,
     /// allowing the caller to decline cleanly to fallback.
     #[cfg(feature = "device")]
+    #[allow(clippy::too_many_arguments)]
     fn ensure_plan_resources(
         &self,
+        spec_idx: usize,
         base_dir: &str,
         plan: &ConcreteLaunchPlan,
         op: &'static str,
         capturing: bool,
         serving: bool,
-    ) -> std::result::Result<Option<u64>, KernelError> {
-        let mut needed_passes: Vec<(&str, &str, bool, u32)> = Vec::new();
+    ) -> std::result::Result<Option<(u64, u64)>, KernelError> {
+        let mut needed_passes: Vec<(&str, &str, bool, u32, u32)> = Vec::new();
         if let Some(prep) = &plan.step_prepare {
             needed_passes.push((
                 &prep.pass.source,
                 &prep.pass.entry,
                 prep.pass.arch_accelerated,
                 prep.pass.max_dynamic_smem.max(prep.pass.shared_mem_bytes),
+                prep.pass.cluster,
             ));
         }
         for pass_op in &plan.passes {
@@ -1706,10 +1920,11 @@ impl LoadedPacks {
                     &pass.entry,
                     pass.arch_accelerated,
                     pass.max_dynamic_smem.max(pass.shared_mem_bytes),
+                    pass.cluster,
                 ));
             }
         }
-        for (src, entry, arch_acc, smem) in needed_passes {
+        for (src, entry, arch_acc, smem, cluster) in needed_passes {
             let rel_path = join_kernel_source(base_dir, src);
             let mod_key = poem_module_key(&rel_path, arch_acc);
             let already_static = self
@@ -1760,6 +1975,24 @@ impl LoadedPacks {
                     }
                 }
             }
+            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            if cluster > 8 && !capturing {
+                let func = self
+                    .modules
+                    .get(&mod_key)
+                    .and_then(|m| m.funcs.get(entry).copied())
+                    .or_else(|| {
+                        self.dynamic_modules.lock().ok().and_then(|m| {
+                            m.get(&(mod_key.clone(), entry.to_owned()))
+                                .and_then(|loaded| loaded.funcs.get(entry).copied())
+                        })
+                    });
+                if let Some(f) = func {
+                    let _ = allow_wide_clusters(f);
+                }
+            }
+            #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+            let _ = cluster;
         }
 
         if let Some(prep) = &plan.step_prepare {
@@ -1816,7 +2049,43 @@ impl LoadedPacks {
         } else {
             0
         };
-        Ok(Some(scratch_override_ptr))
+
+        let zeroed_override_ptr = if plan.zeroed_bytes > 0 {
+            let need = plan.zeroed_bytes as usize;
+            if let Some(existing) = self.zeroed_slabs.get(&spec_idx)
+                && existing.bytes() >= need
+            {
+                existing.ptr()
+            } else {
+                let mut map = self
+                    .dynamic_zeroed
+                    .lock()
+                    .map_err(|_| KernelError::Backend {
+                        op,
+                        detail: "dynamic_zeroed mutex poisoned".into(),
+                    })?;
+                let needs_alloc = map.get(&spec_idx).is_none_or(|b| b.bytes() < need);
+                if needs_alloc {
+                    if capturing || serving {
+                        return Ok(None);
+                    }
+                    let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
+                        op,
+                        detail: format!("alloc zeroed scratch failed: {e}"),
+                    })?;
+                    if let Some(old) = map.insert(spec_idx, buf)
+                        && let Ok(mut retired) = self.retired_slabs.lock()
+                    {
+                        retired.push(old);
+                    }
+                }
+                map.get(&spec_idx).map_or(0, Buffer::ptr)
+            }
+        } else {
+            0
+        };
+
+        Ok(Some((scratch_override_ptr, zeroed_override_ptr)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1900,16 +2169,22 @@ impl LoadedPacks {
             let Some(plan) = plan_opt else {
                 return Ok(false);
             };
+            #[cfg(feature = "rocm")]
+            if plan_requires_cuda_only(&plan) {
+                return Ok(false);
+            }
             let stream = run.ctx().stream();
             let capturing = crate::device::alloc::is_capturing(stream);
             let serving = crate::device::alloc::is_serving();
-            let Some(scratch_override_ptr) = self.ensure_plan_resources(
+            let Some((scratch_override_ptr, zeroed_override_ptr)) = self.ensure_plan_resources(
+                spec_idx,
                 &cfg.base_dir,
                 &plan,
                 "poem_configure",
                 capturing,
                 serving,
-            )? else {
+            )?
+            else {
                 return Ok(false);
             };
             self.dispatch_concrete_plan_with_meta(
@@ -1926,6 +2201,8 @@ impl LoadedPacks {
                 bucket_rows,
                 0,
                 scratch_override_ptr,
+                zeroed_override_ptr,
+                PrimitiveMeta::default(),
             )
         }
         #[cfg(not(feature = "device"))]
@@ -1964,6 +2241,8 @@ impl LoadedPacks {
             bucket_rows,
             0,
             0,
+            0,
+            PrimitiveMeta::default(),
         )
     }
 
@@ -1983,9 +2262,15 @@ impl LoadedPacks {
         bucket_rows: u32,
         seq_kv_meta_ptr: u64,
         scratch_override_ptr: u64,
+        zeroed_override_ptr: u64,
+        meta: PrimitiveMeta,
     ) -> std::result::Result<bool, KernelError> {
         #[cfg(feature = "device")]
         {
+            #[cfg(feature = "rocm")]
+            if plan_requires_cuda_only(plan) {
+                return Ok(false);
+            }
             let span = run.window().span();
             let gathered = run.window().gathered.is_some();
             let step_plan_ptr = if let Some(prep) = &plan.step_prepare {
@@ -2050,6 +2335,8 @@ impl LoadedPacks {
                         ptr,
                         seq_kv_meta_ptr,
                         scratch_override_ptr,
+                        zeroed_override_ptr,
+                        meta,
                     )?;
                 }
                 ptr
@@ -2075,9 +2362,14 @@ impl LoadedPacks {
                             step_plan_ptr,
                             seq_kv_meta_ptr,
                             scratch_override_ptr,
+                            zeroed_override_ptr,
+                            meta,
                         )?;
                     }
                     PassOp::BlasGemm(bg) => {
+                        if !bg.trans_b {
+                            return Ok(false);
+                        }
                         let slots = self.slots.get(&call.symbol);
                         let (scratch_ptr, scratch_bytes) = run.cover_scratch(cover_id);
                         let resolve_tensor = |name: &str,
@@ -2118,19 +2410,52 @@ impl LoadedPacks {
                         let Some(a_t) = resolve_tensor(&bg.a, false, bg.m, bg.k, b_t.dtype) else {
                             return Ok(false);
                         };
-                        let Some(mut out_t) = resolve_tensor(&bg.out, true, bg.m, bg.n, a_t.dtype)
+                        let out_fallback_dt = match bg.kind {
+                            BlasGemmKind::F32Out => dtype::Dtype::F32,
+                            _ => a_t.dtype,
+                        };
+                        let Some(mut out_t) =
+                            resolve_tensor(&bg.out, true, bg.m, bg.n, out_fallback_dt)
                         else {
                             return Ok(false);
                         };
                         if crate::sizing::active() {
                             continue;
                         }
+                        let mut run_gemm = || match bg.kind {
+                            BlasGemmKind::Bf16 => Some(crate::kernels_cuda::linear::gemm::matmul(
+                                run.ctx(),
+                                a_t,
+                                b_t,
+                                &mut out_t,
+                            )),
+                            BlasGemmKind::F32Out => {
+                                Some(crate::kernels_cuda::linear::gemm::matmul_f32(
+                                    run.ctx(),
+                                    a_t,
+                                    b_t,
+                                    &mut out_t,
+                                ))
+                            }
+                            BlasGemmKind::LmHead => Some(
+                                crate::kernels_cuda::linear::gemm::lm_head(
+                                    run.ctx(),
+                                    a_t,
+                                    b_t,
+                                    &mut out_t,
+                                ),
+                            ),
+                            BlasGemmKind::StridedBatched { .. }
+                            | BlasGemmKind::Fp8Block { .. }
+                            | BlasGemmKind::MxFp8 => None,
+                        };
                         let res = if lane_shaped {
-                            run.unseated(|| {
-                                crate::kernels_cuda::linear::gemm::matmul(run.ctx(), a_t, b_t, &mut out_t)
-                            })
+                            run.unseated(run_gemm)
                         } else {
-                            crate::kernels_cuda::linear::gemm::matmul(run.ctx(), a_t, b_t, &mut out_t)
+                            run_gemm()
+                        };
+                        let Some(res) = res else {
+                            return Ok(false);
                         };
                         if let Err(e) = res {
                             return Err(KernelError::Backend {
@@ -2159,6 +2484,8 @@ impl LoadedPacks {
                 bucket_rows,
                 seq_kv_meta_ptr,
                 scratch_override_ptr,
+                zeroed_override_ptr,
+                meta,
             );
             Ok(false)
         }
@@ -2182,6 +2509,8 @@ impl LoadedPacks {
         step_plan_ptr: u64,
         seq_kv_meta_ptr: u64,
         scratch_override_ptr: u64,
+        zeroed_override_ptr: u64,
+        meta: PrimitiveMeta,
     ) -> std::result::Result<(), KernelError> {
         use crate::device::dr;
         use crate::device::graph::PatchParam;
@@ -2228,19 +2557,28 @@ impl LoadedPacks {
         } else {
             cover_scratch_ptr
         };
-        let zeroed_ptr = self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr);
+        let zeroed_ptr = if zeroed_override_ptr != 0 {
+            zeroed_override_ptr
+        } else {
+            self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr)
+        };
 
         let uses_device_window = stage_ptr != 0
             && pass
                 .args
                 .iter()
                 .any(|a| matches!(a, LaunchArg::DeviceWindowPtr));
+        let has_struct_arg = pass
+            .args
+            .iter()
+            .any(|a| matches!(a, LaunchArg::StateRows { .. } | LaunchArg::TmaMap { .. }));
         let needs_patch = capturing
             && !lane_shaped
             && !uses_device_window
+            && !has_struct_arg
             && pass.args.iter().any(LaunchArg::needs_graph_patch);
 
-        let mut arg_words: Vec<u64> = Vec::with_capacity(pass.args.len());
+        let mut pack = ParamPack::with_capacity(pass.args.len());
         let mut patch_params: Vec<PatchParam> = if needs_patch {
             Vec::with_capacity(pass.args.len())
         } else {
@@ -2248,8 +2586,9 @@ impl LoadedPacks {
         };
 
         for arg in &pass.args {
-            let (word, pparam) = eval_launch_arg(
+            let pparam = eval_launch_arg(
                 arg,
+                &mut pack,
                 run,
                 call,
                 slots,
@@ -2262,17 +2601,14 @@ impl LoadedPacks {
                 zeroed_ptr,
                 step_plan_ptr,
                 seq_kv_meta_ptr,
+                meta,
             )?;
-            arg_words.push(word);
             if needs_patch {
                 patch_params.push(pparam);
             }
         }
 
-        let mut ptrs: Vec<*mut c_void> = arg_words
-            .iter_mut()
-            .map(|w| (w as *mut u64).cast::<c_void>())
-            .collect();
+        let mut ptrs = pack.as_ptrs();
 
         #[cfg(not(feature = "rocm"))]
         let before_nodes = if needs_patch {
@@ -2287,16 +2623,42 @@ impl LoadedPacks {
         let block = pass.block;
         #[cfg(not(feature = "rocm"))]
         let code = {
+            // SAFETY: `CUlaunchAttribute` is a C struct of an enum id whose zero is
+            // `CU_LAUNCH_ATTRIBUTE_IGNORE` and a plain-data union; all-zero bytes are
+            // a valid value. Only the first `num_attrs` entries reach the driver.
+            let mut attrs: [dr::CUlaunchAttribute; 3] = unsafe { core::mem::zeroed() };
+            let mut num_attrs = 0usize;
+            if pass.cooperative {
+                attrs[num_attrs].id = dr::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_COOPERATIVE;
+                attrs[num_attrs].value.cooperative = 1;
+                num_attrs += 1;
+            }
+            if pass.cluster > 8 {
+                allow_wide_clusters(func).map_err(|acode| KernelError::Backend {
+                    op: "poem_launch",
+                    detail: format!(
+                        "cuFuncSetAttribute(NON_PORTABLE_CLUSTER_SIZE_ALLOWED) for `{}` failed with {:?}",
+                        pass.entry, acode
+                    ),
+                })?;
+            }
+            if pass.cluster > 1 {
+                attrs[num_attrs].id =
+                    dr::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+                attrs[num_attrs].value.clusterDim.x = pass.cluster;
+                attrs[num_attrs].value.clusterDim.y = 1;
+                attrs[num_attrs].value.clusterDim.z = 1;
+                num_attrs += 1;
+            }
             // A kernel that waits on its producer (`pdl_wait`) launches as a
             // programmatic dependent where the device allows it (`kernel.pdl`),
             // so it overlaps the producer's tail as the built-in arms do.
-            // SAFETY: an all-zero `CUlaunchAttribute` is a valid plain-data value.
-            let mut attr: dr::CUlaunchAttribute = unsafe { core::mem::zeroed() };
             let programmatic = pass.programmatic && run.ctx().tuning().pdl();
             if programmatic {
-                attr.id =
+                attrs[num_attrs].id =
                     dr::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
-                attr.value.programmaticStreamSerializationAllowed = 1;
+                attrs[num_attrs].value.programmaticStreamSerializationAllowed = 1;
+                num_attrs += 1;
             }
             let config = dr::CUlaunchConfig {
                 gridDimX: grid[0].max(1),
@@ -2307,15 +2669,15 @@ impl LoadedPacks {
                 blockDimZ: block[2].max(1),
                 sharedMemBytes: pass.shared_mem_bytes,
                 hStream: stream.cast(),
-                attrs: if programmatic {
-                    &raw mut attr
+                attrs: if num_attrs > 0 {
+                    attrs.as_mut_ptr()
                 } else {
                     core::ptr::null_mut()
                 },
-                numAttrs: u32::from(programmatic),
+                numAttrs: num_attrs as core::ffi::c_uint,
             };
-            // SAFETY: `func` is owned by `self.modules` for the Shell lifetime;
-            // `arg_words` and `ptrs` outlive `cuLaunchKernelEx`.
+            // SAFETY: `func` is owned by `self.modules` / `self.dynamic_modules` for the Shell
+            // lifetime; `pack`, `ptrs`, and `attrs` outlive `cuLaunchKernelEx`.
             unsafe {
                 dr::cuLaunchKernelEx(
                     &raw const config,
@@ -2327,8 +2689,8 @@ impl LoadedPacks {
         };
         #[cfg(feature = "rocm")]
         let code = {
-            // SAFETY: `func` is owned by `self.modules` for the Shell lifetime;
-            // `arg_words` and `ptrs` outlive `cuLaunchKernel` (`hipModuleLaunchKernel`).
+            // SAFETY: `func` is owned by `self.modules` / `self.dynamic_modules` for the Shell
+            // lifetime; `pack` and `ptrs` outlive `cuLaunchKernel` (`hipModuleLaunchKernel`).
             unsafe {
                 dr::cuLaunchKernel(
                     func,
@@ -2444,10 +2806,15 @@ impl LoadedPacks {
 
                 let grid = pass.grid;
                 let block = pass.block;
-                let needs_patch =
-                    capturing && pass.args.iter().any(LaunchArg::needs_graph_patch);
+                let has_struct_arg = pass
+                    .args
+                    .iter()
+                    .any(|a| matches!(a, LaunchArg::StateRows { .. } | LaunchArg::TmaMap { .. }));
+                let needs_patch = capturing
+                    && !has_struct_arg
+                    && pass.args.iter().any(LaunchArg::needs_graph_patch);
 
-                let mut arg_words: Vec<u64> = Vec::with_capacity(pass.args.len());
+                let mut pack = ParamPack::with_capacity(pass.args.len());
                 let mut patch_params: Vec<PatchParam> = if needs_patch {
                     Vec::with_capacity(pass.args.len())
                 } else {
@@ -2455,8 +2822,9 @@ impl LoadedPacks {
                 };
 
                 for arg in &pass.args {
-                    let (word, pparam) = eval_launch_arg(
+                    let pparam = eval_launch_arg(
                         arg,
+                        &mut pack,
                         run,
                         call,
                         slots,
@@ -2469,17 +2837,14 @@ impl LoadedPacks {
                         zeroed_ptr,
                         0,
                         0,
+                        PrimitiveMeta::default(),
                     )?;
-                    arg_words.push(word);
                     if needs_patch {
                         patch_params.push(pparam);
                     }
                 }
 
-                let mut ptrs: Vec<*mut c_void> = arg_words
-                    .iter_mut()
-                    .map(|w| (w as *mut u64).cast::<c_void>())
-                    .collect();
+                let mut ptrs = pack.as_ptrs();
 
                 let before_nodes = if needs_patch {
                     crate::device::graph::capture_graph_nodes(stream).map(|(_, n)| n)
@@ -2886,6 +3251,16 @@ fn shape_cols(shape: &[poem_ir::Dim]) -> u32 {
 }
 
 #[cfg(any(feature = "device", test))]
+fn shape_rows(shape: &[poem_ir::Dim], bucket_rows: u32) -> u32 {
+    match shape.first() {
+        Some(poem_ir::Dim::Const(c)) => u32::try_from(*c).unwrap_or(0),
+        Some(poem_ir::Dim::TokensTimes(k)) => bucket_rows.saturating_mul((*k).max(1)),
+        Some(_) => bucket_rows,
+        None => 0,
+    }
+}
+
+#[cfg(any(feature = "device", test))]
 pub(crate) fn build_call_snapshot_from_trace(
     trace: &Trace,
     call: &BoundCall,
@@ -2925,7 +3300,9 @@ pub(crate) fn build_call_snapshot_from_trace(
             && let poem_ir::Ty::Tensor { dtype, shape } = &decl.ty
         {
             let w = shape_cols(shape);
+            let r = shape_rows(shape, snap.bucket_rows);
             snap.dtypes.insert(name.clone(), *dtype);
+            snap.rows.insert(name.clone(), r);
             snap.cols.insert(name.clone(), w);
             snap.strides.insert(name, w);
         } else {
@@ -2964,7 +3341,9 @@ pub(crate) fn build_call_snapshot_from_trace(
             && let poem_ir::Ty::Tensor { dtype, shape } = &decl.ty
         {
             let w = shape_cols(shape);
+            let r = shape_rows(shape, snap.bucket_rows);
             snap.dtypes.entry(name.clone()).or_insert(*dtype);
+            snap.rows.entry(name.clone()).or_insert(r);
             snap.cols.entry(name.clone()).or_insert(w);
             snap.strides.entry(name).or_insert(w);
         } else {
@@ -2982,6 +3361,156 @@ pub(crate) fn build_call_snapshot_from_trace(
 }
 
 #[cfg(feature = "device")]
+fn populate_tuning_snapshot(
+    t: &crate::kernels_cuda::tuning::Tuning,
+    out: &mut HashMap<String, BoundAttr>,
+) {
+    #[cfg(not(feature = "rocm"))]
+    {
+        for (k, v) in [
+            ("pdl", t.pdl),
+            ("rows_vec", t.rows_vec),
+            ("hc_tile", t.hc_tile),
+            ("hc_mma", t.hc_mma),
+            ("ssm_conv_vec4", t.ssm_conv_vec4),
+            ("ssm_gdn_fused_scan", t.ssm_gdn_fused_scan),
+            ("ssm_gdn_tc5", t.ssm_gdn_tc5),
+            ("ssm_gdn_out_bf16", t.ssm_gdn_out_bf16),
+            ("ssm_kda_chunked", t.ssm_kda_chunked),
+            ("ssm_kda_step_fused", t.ssm_kda_step_fused),
+            ("gemv_narrow", t.gemv_narrow),
+            ("gemm_fp8_shadow", t.gemm_fp8_shadow),
+            ("gemm_fp8_mx", t.gemm_fp8_mx),
+            ("fp8_o_down", t.fp8_o_down),
+            ("moe_tc5", t.moe_tc5),
+            ("mxfp4_grouped", t.mxfp4_grouped),
+            ("mxfp4_wmma", t.mxfp4_wmma),
+            ("mxfp4_cvt", t.mxfp4_cvt),
+            ("prefill_tc5", t.prefill_tc5),
+            ("decode_gqa", t.decode_gqa),
+            ("decode_gqa_deep_64", t.decode_gqa_deep_64),
+            ("merge_warp", t.merge_warp),
+            ("mla_naive", t.mla_naive),
+            ("mla_sparse", t.mla_sparse),
+            ("mla_wgmma", t.mla_wgmma),
+            ("mla_dense_short", t.mla_dense_short),
+            ("norm_emit", t.norm_emit),
+            ("attn_res_fused_norm", t.attn_res_fused_norm),
+            ("fa2_live", t.fa2_live),
+            ("selected_mma", t.selected_mma),
+            ("index_mma", t.index_mma),
+            ("index_tc5", t.index_tc5),
+            ("index_fp4_tc5", t.index_fp4_tc5),
+            ("index_radix", t.index_radix),
+            ("pool_mma", t.pool_mma),
+            ("compressed_replay", t.compressed_replay),
+            ("grouped_gemv", t.grouped_gemv),
+            ("affine_mma", t.affine_mma),
+            ("affine_grouped", t.affine_grouped),
+            ("affine_wmma", t.affine_wmma),
+        ] {
+            out.insert(k.to_owned(), BoundAttr::Bool(v));
+        }
+        for (k, v) in [
+            ("hc_mega_from", t.hc_mega_from),
+            ("hc_mega_until", t.hc_mega_until),
+            ("ssm_gdn_scan_until", t.ssm_gdn_scan_until),
+            ("ssm_gdn_step_blocks", t.ssm_gdn_step_blocks),
+            ("gemv_splitk_max_n", t.gemv_splitk_max_n),
+            ("gemm_rows_m", t.gemm_rows_m),
+            ("gemm_skinny_rows", t.gemm_skinny_rows),
+            ("gemm_narrow_n", t.gemm_narrow_n),
+            ("gemm_bf16_split_from", t.gemm_bf16_split_from),
+            ("gemm_tc5_raster", t.gemm_tc5_raster),
+            ("gemm_tc5_split_tickets", t.gemm_tc5_split_tickets),
+            ("gemm_fp8_gemv_until", t.gemm_fp8_gemv_until),
+            ("gemm_fp8_wide_from", t.gemm_fp8_wide_from),
+            ("gemm_fp8_mma_gemv_until", t.gemm_fp8_mma_gemv_until),
+            ("gemm_fp8_mma_k_until", t.gemm_fp8_mma_k_until),
+            ("gemm_fp8_grouped_tc5_until", t.gemm_fp8_grouped_tc5_until),
+            ("qmm_gemm_from", t.qmm_gemm_from),
+            ("qmm_gemv_mma_from", t.qmm_gemv_mma_from),
+            ("qmm_long_rows", t.qmm_long_rows),
+            ("qmm_split_warps_per_sm", t.qmm_split_warps_per_sm),
+            ("qmm_split_thin_max", t.qmm_split_thin_max),
+            ("qmm_split_wide_max", t.qmm_split_wide_max),
+            ("moe_tc5_from", t.moe_tc5_from),
+            ("mxfp4_mma_from", t.mxfp4_mma_from),
+            ("mxfp4_mma_until", t.mxfp4_mma_until),
+            ("moe_mega_until", t.moe_mega_until),
+            ("moe_mega_bf16_from", t.moe_mega_bf16_from),
+            ("qkv_rows_from", t.qkv_rows_from),
+            ("prefill_ctas_per_sm", t.prefill_ctas_per_sm),
+            ("decode_gqa_min_group", t.decode_gqa_min_group),
+            ("decode_gqa_from_64", t.decode_gqa_from_64),
+            ("decode_gqa_whole_window", t.decode_gqa_whole_window),
+            ("decode_gqa_cluster", t.decode_gqa_cluster),
+            ("mla_expanded_from", t.mla_expanded_from),
+            ("mla_wgmma_rows", t.mla_wgmma_rows),
+            ("selected_cluster", t.selected_cluster),
+            ("index_split_until", t.index_split_until),
+            ("compressed_decode_until", t.compressed_decode_until),
+            ("compressed_prefill_from", t.compressed_prefill_from),
+            ("compressed_fp4_pass_from", t.compressed_fp4_pass_from),
+            ("affine_grouped_from", t.affine_grouped_from),
+        ] {
+            out.insert(k.to_owned(), BoundAttr::U32(v));
+        }
+    }
+    #[cfg(feature = "rocm")]
+    {
+        for (k, v) in [
+            ("moe_grouped", t.moe_grouped),
+            ("moe_lt_grouped", t.moe_lt_grouped),
+            ("mxfp4_grouped", t.mxfp4_grouped),
+            ("mxfp4_wmma", t.mxfp4_wmma),
+            ("affine_grouped", t.affine_grouped),
+            ("affine_wmma", t.affine_wmma),
+            ("moe_batch", t.moe_batch),
+        ] {
+            out.insert(k.to_owned(), BoundAttr::Bool(v));
+        }
+        for (k, v) in [
+            ("decode_chunk_floor_tokens", t.decode_chunk_floor_tokens),
+            ("gemv_splitk_max_n", t.gemv_splitk_max_n),
+            ("qmm_gemm_from", t.qmm_gemm_from),
+            ("qmm_long_rows", t.qmm_long_rows),
+            ("qmm_split_warps_per_sm", t.qmm_split_warps_per_sm),
+            ("qmm_split_thin_max", t.qmm_split_thin_max),
+            ("qmm_split_wide_max", t.qmm_split_wide_max),
+            ("prefill_ctas_per_sm", t.prefill_ctas_per_sm),
+            ("gemm_skinny_rows", t.gemm_skinny_rows),
+            ("gemm_skinny_quad_from", t.gemm_skinny_quad_from),
+            ("gemm_skinny_dense_rows", t.gemm_skinny_dense_rows),
+            ("gemm_skinny_batch_min_n", t.gemm_skinny_batch_min_n),
+            ("gemm_turn_from", t.gemm_turn_from),
+            ("gemm_turn_until", t.gemm_turn_until),
+            ("gemm_turn_wide_until", t.gemm_turn_wide_until),
+            ("moe_group_at", t.moe_group_at),
+            ("moe_lt_mlp_from", t.moe_lt_mlp_from),
+            ("moe_ordered_from", t.moe_ordered_from),
+            ("mxfp4_grouped_reuse", t.mxfp4_grouped_reuse),
+            ("affine_grouped_from", t.affine_grouped_from),
+            ("moe_batch_from", t.moe_batch_from),
+            ("moe_batch_until", t.moe_batch_until),
+            ("moe_dense_batch_until", t.moe_dense_batch_until),
+            ("moe_dense_wide_from", t.moe_dense_wide_from),
+            ("dense_batch_from", t.dense_batch_from),
+            ("dense_batch_until", t.dense_batch_until),
+            ("mla_absorb_q_until", t.mla_absorb_q_until),
+            ("mla_absorb_out_from", t.mla_absorb_out_from),
+            ("mla_absorb_out_until", t.mla_absorb_out_until),
+            ("fp8_decode_until", t.fp8_decode_until),
+            ("fp8_narrow_until", t.fp8_narrow_until),
+            ("ssm_gdn_wide_from", t.ssm_gdn_wide_from),
+            ("gemm_live_from", t.gemm_live_from),
+        ] {
+            out.insert(k.to_owned(), BoundAttr::U32(v));
+        }
+    }
+}
+
+#[cfg(feature = "device")]
 fn build_call_snapshot_from_run(
     run: &Run<'_>,
     call: &BoundCall,
@@ -2996,6 +3525,7 @@ fn build_call_snapshot_from_run(
         fan: fan.max(1),
         ..Default::default()
     };
+    populate_tuning_snapshot(&run.ctx().tuning(), &mut snap.tuning);
     for (idx, opt_vid) in call.ins.iter().enumerate() {
         let Some(vid) = opt_vid else {
             continue;
@@ -3009,12 +3539,13 @@ fn build_call_snapshot_from_run(
             // 1D checkpoint weights (`weight([D])`) are represented by `engine-cuda`
             // as `Tensor { rows: D, width: 1 }` (whereas row-major activations have
             // `width = cols`). Normalize 1D weights so `call.cols("weight")` returns `D`.
-            let cols = if run.is_weight(*vid) && t.width == 1 && t.rows > 1 {
-                t.rows
+            let (rows, cols) = if run.is_weight(*vid) && t.width == 1 && t.rows > 1 {
+                (1, t.rows)
             } else {
-                t.width
+                (t.rows, t.width)
             };
             snap.dtypes.insert(name.clone(), t.dtype);
+            snap.rows.insert(name.clone(), rows);
             snap.cols.insert(name.clone(), cols);
             snap.strides.insert(name, cols);
         } else {
@@ -3047,6 +3578,7 @@ fn build_call_snapshot_from_run(
             }
             if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
                 snap.dtypes.entry(name.clone()).or_insert(dt);
+                snap.rows.entry(name.clone()).or_insert(bucket_rows);
                 snap.cols.entry(name.clone()).or_insert(cols);
                 snap.strides.entry(name).or_insert(cols);
             } else {
@@ -3065,10 +3597,12 @@ fn build_call_snapshot_from_run(
         if run.resolvable(*vid) {
             let t = run.tensor(*vid);
             snap.dtypes.entry(name.clone()).or_insert(t.dtype);
+            snap.rows.entry(name.clone()).or_insert(t.rows);
             snap.cols.entry(name.clone()).or_insert(t.width);
             snap.strides.entry(name).or_insert(t.width);
         } else if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
             snap.dtypes.entry(name.clone()).or_insert(dt);
+            snap.rows.entry(name.clone()).or_insert(bucket_rows);
             snap.cols.entry(name.clone()).or_insert(cols);
             snap.strides.entry(name).or_insert(cols);
         } else {
@@ -3087,10 +3621,30 @@ fn build_call_snapshot_from_run(
 
 #[cfg(feature = "device")]
 fn join_kernel_source(base_dir: &str, source: &str) -> String {
-    if base_dir.is_empty() || source.starts_with('/') || source.contains('/') {
+    let rooted = matches!(
+        source.split('/').next(),
+        Some("cuda" | "rocm" | "metal" | "vulkan" | "wgpu" | "cerebras" | "xla")
+    );
+    let joined = if rooted || source.starts_with('/') || base_dir.is_empty() {
         source.to_owned()
     } else {
-        format!("{base_dir}/{source}")
+        format!("{}/{source}", base_dir.trim_end_matches('/'))
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let normal = parts.join("/");
+    if joined.starts_with('/') {
+        format!("/{normal}")
+    } else {
+        normal
     }
 }
 
@@ -3106,6 +3660,13 @@ fn resolve_cuda_source_text(rel_path: &str) -> Result<String> {
     }
     if let Some(embedded) = poem_compiler::kernels::builtin_kernel_source(rel_path) {
         return Ok(embedded.to_owned());
+    }
+    let stripped = rel_path
+        .strip_prefix("cuda/")
+        .or_else(|| rel_path.strip_prefix("rocm/"))
+        .unwrap_or(rel_path);
+    if let Some(lib_src) = crate::kernels_cuda::source::text_of(stripped) {
+        return Ok(lib_src.to_owned());
     }
     let direct = Path::new(rel_path);
     if direct.is_file() {
@@ -3182,10 +3743,274 @@ fn upload_seq_kv_meta(
     Ok(())
 }
 
+#[cfg(feature = "rocm")]
+fn pass_requires_cuda_only(pass: &LaunchPass) -> bool {
+    pass.cluster > 1
+        || pass.cooperative
+        || pass
+            .args
+            .iter()
+            .any(|a| matches!(a, LaunchArg::TmaMap { .. }))
+}
+
+#[cfg(feature = "rocm")]
+fn plan_requires_cuda_only(plan: &ConcreteLaunchPlan) -> bool {
+    plan.step_prepare
+        .as_ref()
+        .is_some_and(|sp| pass_requires_cuda_only(&sp.pass))
+        || plan.passes.iter().any(|op| match op {
+            PassOp::Launch(p) => pass_requires_cuda_only(p),
+            PassOp::BlasGemm(_) => false,
+        })
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+fn allow_wide_clusters(
+    func: crate::device::dr::CUfunction,
+) -> core::result::Result<(), crate::device::dr::CUresult> {
+    use crate::device::dr;
+    static WIDE_CLUSTER_FUNCS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let key = func.addr();
+    let mut allowed = WIDE_CLUSTER_FUNCS
+        .lock()
+        .expect("WIDE_CLUSTER_FUNCS poisoned");
+    if allowed.contains(&key) {
+        return Ok(());
+    }
+    // SAFETY: `func` is a live `CUfunction` owned by `LoadedPacks`.
+    let code = unsafe {
+        dr::cuFuncSetAttribute(
+            func,
+            dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+            1,
+        )
+    };
+    if code != dr::CUresult::CUDA_SUCCESS {
+        return Err(code);
+    }
+    allowed.push(key);
+    Ok(())
+}
+
+#[cfg(feature = "device")]
+struct FnvHasher(u64);
+
+#[cfg(feature = "device")]
+impl core::hash::Hasher for FnvHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
+#[cfg(feature = "device")]
+fn hash_primitive_call(run: &Run<'_>, call: &BoundCall, kv_cache: Option<ValueId>) -> u64 {
+    use core::hash::{Hash, Hasher};
+    let mut h = FnvHasher(0xcbf2_9ce4_8422_2325);
+    call.alt.hash(&mut h);
+    call.ins.len().hash(&mut h);
+    for opt_vid in call.ins.iter() {
+        match opt_vid {
+            None => 0u8.hash(&mut h),
+            Some(vid) => {
+                1u8.hash(&mut h);
+                if run.resolvable(*vid) {
+                    let t = run.tensor(*vid);
+                    let (rows, cols) = if run.is_weight(*vid) && t.width == 1 && t.rows > 1 {
+                        (1, t.rows)
+                    } else {
+                        (t.rows, t.width)
+                    };
+                    t.dtype.hash(&mut h);
+                    rows.hash(&mut h);
+                    cols.hash(&mut h);
+                } else if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
+                    dt.hash(&mut h);
+                    cols.hash(&mut h);
+                }
+            }
+        }
+    }
+    call.outs.len().hash(&mut h);
+    for opt_vid in call.outs.iter() {
+        match opt_vid {
+            None => 0u8.hash(&mut h),
+            Some(vid) => {
+                1u8.hash(&mut h);
+                if run.resolvable(*vid) {
+                    let t = run.tensor(*vid);
+                    t.dtype.hash(&mut h);
+                    t.rows.hash(&mut h);
+                    t.width.hash(&mut h);
+                } else if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
+                    dt.hash(&mut h);
+                    cols.hash(&mut h);
+                }
+            }
+        }
+    }
+    call.attrs.len().hash(&mut h);
+    for attr in call.attrs.iter() {
+        match attr {
+            BoundAttr::None => 0u8.hash(&mut h),
+            BoundAttr::Bool(b) => {
+                1u8.hash(&mut h);
+                b.hash(&mut h);
+            }
+            BoundAttr::U32(v) => {
+                2u8.hash(&mut h);
+                v.hash(&mut h);
+            }
+            BoundAttr::I32(v) => {
+                3u8.hash(&mut h);
+                v.hash(&mut h);
+            }
+            BoundAttr::F32(v) => {
+                4u8.hash(&mut h);
+                v.to_bits().hash(&mut h);
+            }
+            BoundAttr::Str(s) => {
+                5u8.hash(&mut h);
+                s.hash(&mut h);
+            }
+        }
+    }
+    if let Some(cache) = kv_cache
+        && let Some((_, pool)) = run.kv_table_and_pool(cache)
+    {
+        #[allow(clippy::useless_conversion)]
+        let stride = crate::kernels_cuda::attn::kv::shared_page_elems("poem_kv", &pool)
+            .ok()
+            .and_then(|s| u32::try_from(s).ok())
+            .unwrap_or(0);
+        pool.page_size.hash(&mut h);
+        pool.layout.hash(&mut h);
+        crate::kernels_cuda::attn::kv::native_e4m3(&pool).hash(&mut h);
+        crate::kernels_cuda::attn::kv::native_bf16(&pool).hash(&mut h);
+        pool.has_envelopes.hash(&mut h);
+        stride.hash(&mut h);
+    }
+    h.finish()
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[allow(clippy::too_many_arguments)]
+fn resolve_tma_base_ptr(
+    run: &Run<'_>,
+    call: &BoundCall,
+    slots: Option<&SlotNames>,
+    slot: &str,
+    plane: u8,
+    scratch_ptr: u64,
+    zeroed_ptr: u64,
+) -> u64 {
+    if slot == "SCRATCH" {
+        return scratch_ptr;
+    }
+    if slot == "ZEROED_SCRATCH" {
+        return zeroed_ptr;
+    }
+    let Some(vid) = find_any_slot(call, slots, slot) else {
+        return 0;
+    };
+    if let Some((codes, scales, biases)) = run.maybe_planes(vid) {
+        return match plane {
+            0 => codes.ptr,
+            1 => scales.ptr,
+            2 => biases.map_or(0, |b| b.ptr),
+            _ => 0,
+        };
+    }
+    if let Some((_, pool)) = run.kv_table_and_pool(vid) {
+        return match plane {
+            0 => pool.keys.ptr,
+            1 => pool.values.ptr,
+            2 => pool.key_scales.ptr,
+            3 => pool.value_scales.ptr,
+            _ => 0,
+        };
+    }
+    if plane == 0 {
+        if run.resolvable(vid) {
+            run.tensor(vid).ptr
+        } else {
+            0
+        }
+    } else {
+        run.weight_aux_ptr(vid, plane - 1)
+    }
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+fn encode_tma_map(
+    ptr: u64,
+    dims: [u32; 3],
+    box_dims: [u32; 3],
+    strides: [u64; 2],
+    dtype: Dtype,
+    swizzle: u8,
+) -> std::result::Result<[u64; 16], KernelError> {
+    use crate::device::dr;
+    use crate::kernels_cuda::linear::gemm_sm100;
+    let ty = match dtype {
+        Dtype::Bf16 => dr::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+        Dtype::F16 => dr::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
+        Dtype::F32 => dr::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
+        Dtype::U8
+        | Dtype::I8
+        | Dtype::E4m3
+        | Dtype::E5m2
+        | Dtype::Mxfp4
+        | Dtype::Nvfp4
+        | Dtype::E2m1 => dr::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        Dtype::U32 | Dtype::I32 | Dtype::U4g64 => {
+            dr::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT32
+        }
+        Dtype::U64 | Dtype::I64 => dr::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT64,
+        other => {
+            return Err(KernelError::Backend {
+                op: "poem_tma_map",
+                detail: format!("unsupported TMA dtype `{other:?}`"),
+            });
+        }
+    };
+    let sw = match swizzle {
+        0 => dr::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_NONE,
+        1 | 32 => dr::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_32B,
+        2 | 64 => dr::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B,
+        3 | 128 => dr::CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
+        other => {
+            return Err(KernelError::Backend {
+                op: "poem_tma_map",
+                detail: format!("unsupported TMA swizzle `{other}`"),
+            });
+        }
+    };
+    gemm_sm100::encode(gemm_sm100::Map {
+        ptr,
+        ty,
+        dims,
+        strides,
+        boxes: box_dims,
+        swizzle: sw,
+    })
+    .map_err(|e| KernelError::Backend {
+        op: "poem_tma_map",
+        detail: format!("TMA map encode failed: {e}"),
+    })
+}
+
 #[cfg(feature = "device")]
 #[allow(clippy::too_many_arguments)]
 fn eval_launch_arg(
     arg: &LaunchArg,
+    pack: &mut ParamPack,
     run: &Run<'_>,
     call: &BoundCall,
     slots: Option<&SlotNames>,
@@ -3198,7 +4023,8 @@ fn eval_launch_arg(
     zeroed_ptr: u64,
     step_plan_ptr: u64,
     seq_kv_meta_ptr: u64,
-) -> std::result::Result<(u64, crate::device::graph::PatchParam), KernelError> {
+    meta: PrimitiveMeta,
+) -> std::result::Result<crate::device::graph::PatchParam, KernelError> {
     use crate::device::graph::PatchParam;
     match arg {
         LaunchArg::InPtr {
@@ -3206,7 +4032,8 @@ fn eval_launch_arg(
             offset_by_window,
         } => {
             let Some(vid) = find_in_slot(call, slots, slot) else {
-                return Ok((0, PatchParam::Fixed8(0u64.to_le_bytes())));
+                pack.push_u64(0);
+                return Ok(PatchParam::Fixed8(0u64.to_le_bytes()));
             };
             if *offset_by_window && !lane_shaped && stage_ptr == 0 {
                 let t = run.fire_wide(vid);
@@ -3214,17 +4041,21 @@ fn eval_launch_arg(
                 let fan = u64::from(run.plane_fan(vid).max(1));
                 let row_bytes = u64::from(t.width) * bpe * fan;
                 let ptr = t.ptr.wrapping_add(u64::from(offset_rows) * row_bytes);
-                Ok((
-                    ptr,
-                    PatchParam::OffsetPtr {
-                        base: t.ptr,
-                        row_stride_bytes: row_bytes,
-                    },
-                ))
+                pack.push_u64(ptr);
+                Ok(PatchParam::OffsetPtr {
+                    base: t.ptr,
+                    row_stride_bytes: row_bytes,
+                })
             } else {
                 let t = run.tensor(vid);
-                Ok((t.ptr, PatchParam::Fixed8(t.ptr.to_le_bytes())))
+                pack.push_u64(t.ptr);
+                Ok(PatchParam::Fixed8(t.ptr.to_le_bytes()))
             }
+        }
+        LaunchArg::InWidePtr { slot } => {
+            let ptr = find_in_slot(call, slots, slot).map_or(0, |vid| run.fire_wide(vid).ptr);
+            pack.push_u64(ptr);
+            Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
         }
         LaunchArg::InAuxPtr { slot, index } => {
             let ptr = find_in_slot(call, slots, slot).map_or(0, |vid| {
@@ -3244,14 +4075,16 @@ fn eval_launch_arg(
                     run.weight_aux_ptr(vid, *index)
                 }
             });
-            Ok((ptr, PatchParam::Fixed8(ptr.to_le_bytes())))
+            pack.push_u64(ptr);
+            Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
         }
         LaunchArg::OutPtr {
             slot,
             offset_by_window,
         } => {
             let Some(vid) = find_out_slot(call, slots, slot) else {
-                return Ok((0, PatchParam::Fixed8(0u64.to_le_bytes())));
+                pack.push_u64(0);
+                return Ok(PatchParam::Fixed8(0u64.to_le_bytes()));
             };
             if *offset_by_window && !lane_shaped && stage_ptr == 0 {
                 let t = run.fire_wide(vid);
@@ -3259,20 +4092,25 @@ fn eval_launch_arg(
                 let fan = u64::from(run.plane_fan(vid).max(1));
                 let row_bytes = u64::from(t.width) * bpe * fan;
                 let ptr = t.ptr.wrapping_add(u64::from(offset_rows) * row_bytes);
-                Ok((
-                    ptr,
-                    PatchParam::OffsetPtr {
-                        base: t.ptr,
-                        row_stride_bytes: row_bytes,
-                    },
-                ))
+                pack.push_u64(ptr);
+                Ok(PatchParam::OffsetPtr {
+                    base: t.ptr,
+                    row_stride_bytes: row_bytes,
+                })
             } else {
                 let t = run.tensor(vid);
-                Ok((t.ptr, PatchParam::Fixed8(t.ptr.to_le_bytes())))
+                pack.push_u64(t.ptr);
+                Ok(PatchParam::Fixed8(t.ptr.to_le_bytes()))
             }
+        }
+        LaunchArg::OutWidePtr { slot } => {
+            let ptr = find_out_slot(call, slots, slot).map_or(0, |vid| run.fire_wide(vid).ptr);
+            pack.push_u64(ptr);
+            Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
         }
         LaunchArg::KvPages { slot, plane } => {
             let ptr = find_in_slot(call, slots, slot)
+                .or(meta.kv_cache)
                 .and_then(|vid| run.kv_table_and_pool(vid))
                 .map_or(0, |(_, pool)| match plane {
                     0 => pool.keys.ptr,
@@ -3281,55 +4119,190 @@ fn eval_launch_arg(
                     3 => pool.value_scales.ptr,
                     _ => 0,
                 });
-            Ok((ptr, PatchParam::Fixed8(ptr.to_le_bytes())))
+            pack.push_u64(ptr);
+            Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
         }
-        LaunchArg::SeqKvMeta => Ok((
-            seq_kv_meta_ptr,
-            PatchParam::Fixed8(seq_kv_meta_ptr.to_le_bytes()),
-        )),
-        LaunchArg::StepPlan => Ok((
-            step_plan_ptr,
-            PatchParam::Fixed8(step_plan_ptr.to_le_bytes()),
-        )),
-        LaunchArg::LiveRows => Ok((u64::from(live_rows), PatchParam::LiveRows)),
-        LaunchArg::BucketRows => Ok((
-            u64::from(bucket_rows),
-            PatchParam::Fixed4(bucket_rows.to_le_bytes()),
-        )),
-        LaunchArg::DeviceWindowPtr => Ok((stage_ptr, PatchParam::Fixed8(stage_ptr.to_le_bytes()))),
+        LaunchArg::SeqKvMeta => {
+            pack.push_u64(seq_kv_meta_ptr);
+            Ok(PatchParam::Fixed8(seq_kv_meta_ptr.to_le_bytes()))
+        }
+        LaunchArg::StepPlan => {
+            pack.push_u64(step_plan_ptr);
+            Ok(PatchParam::Fixed8(step_plan_ptr.to_le_bytes()))
+        }
+        LaunchArg::StateRows {
+            slot,
+            conv,
+            atoms_attr,
+        } => {
+            let Some(vid) = find_in_slot(call, slots, slot).or(meta.state_cache) else {
+                return Err(KernelError::Backend {
+                    op: "poem_state_rows",
+                    detail: format!("unknown state cache slot `{slot}`"),
+                });
+            };
+            let pool = if stage_ptr != 0 || lane_shaped || meta.unwindowed {
+                run.recurrent_absolute(vid)
+            } else {
+                run.recurrent(vid)
+            };
+            let atoms = if !atoms_attr.is_empty() {
+                if let Some(a) = find_attr(call, slots, atoms_attr) {
+                    a.as_u32()
+                } else if let Some(v) = find_any_slot(call, slots, atoms_attr) {
+                    run.tensor(v).width
+                } else {
+                    return Err(KernelError::Backend {
+                        op: "poem_state_rows",
+                        detail: format!(
+                            "unknown atoms_attr `{atoms_attr}` for state slot `{slot}`"
+                        ),
+                    });
+                }
+            } else if *conv {
+                pool.conv_slab.width
+            } else {
+                pool.slab.width
+            };
+            let sr = if *conv {
+                pool.rows("poem_state_rows", pool.conv_slab, pool.conv_stride, atoms)
+            } else {
+                pool.rows("poem_state_rows", pool.slab, pool.slot_stride_elems, atoms)
+            }
+            .map_err(|e| KernelError::Backend {
+                op: "poem_state_rows",
+                detail: format!("state rows for `{slot}`: {e}"),
+            })?;
+            pack.push_state_rows(&sr);
+            Ok(PatchParam::Fixed8(0u64.to_le_bytes()))
+        }
+        LaunchArg::RaggedIndptr { slot } => {
+            let ptr = find_in_slot(call, slots, slot)
+                .or(meta.ragged_slot)
+                .map_or_else(|| run.qo_indptr().ptr, |vid| run.ragged_q(vid).indptr.ptr);
+            pack.push_u64(ptr);
+            Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
+        }
+        LaunchArg::GridBase { index } => {
+            let v = meta.grid_bases.get(*index as usize).copied().unwrap_or(0);
+            pack.push_u32(v);
+            Ok(PatchParam::Fixed4(v.to_le_bytes()))
+        }
+        LaunchArg::ExpertTable { slot } => {
+            let ptr = find_in_slot(call, slots, slot)
+                .or(meta.expert_bank)
+                .map_or(0, |vid| run.bank_table(vid).table);
+            pack.push_u64(ptr);
+            Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
+        }
+        LaunchArg::TmaMap {
+            slot,
+            plane,
+            dims,
+            box_dims,
+            strides,
+            dtype,
+            swizzle,
+        } => {
+            #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+            {
+                let ptr = resolve_tma_base_ptr(
+                    run,
+                    call,
+                    slots,
+                    slot,
+                    *plane,
+                    scratch_ptr,
+                    zeroed_ptr,
+                );
+                let raw = encode_tma_map(ptr, *dims, *box_dims, *strides, *dtype, *swizzle)?;
+                pack.push_tma_map(&raw);
+                Ok(PatchParam::Fixed8(0u64.to_le_bytes()))
+            }
+            #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+            {
+                let _ = (slot, plane, dims, box_dims, strides, dtype, swizzle);
+                Err(KernelError::Backend {
+                    op: "poem_tma_map",
+                    detail: "TMA tensor maps are unsupported on this backend".into(),
+                })
+            }
+        }
+        LaunchArg::LiveRows => {
+            pack.push_u32(live_rows);
+            Ok(PatchParam::LiveRows)
+        }
+        LaunchArg::BucketRows => {
+            pack.push_u32(bucket_rows);
+            Ok(PatchParam::Fixed4(bucket_rows.to_le_bytes()))
+        }
+        LaunchArg::DeviceWindowPtr => {
+            pack.push_u64(stage_ptr);
+            Ok(PatchParam::Fixed8(stage_ptr.to_le_bytes()))
+        }
         LaunchArg::Attr { name } => match find_attr(call, slots, name) {
-            Some(BoundAttr::U32(v)) => Ok((u64::from(*v), PatchParam::Fixed4(v.to_le_bytes()))),
+            Some(BoundAttr::U32(v)) => {
+                pack.push_u32(*v);
+                Ok(PatchParam::Fixed4(v.to_le_bytes()))
+            }
             Some(BoundAttr::I32(v)) => {
-                Ok((u64::from(*v as u32), PatchParam::Fixed4(v.to_le_bytes())))
+                pack.push_i32(*v);
+                Ok(PatchParam::Fixed4(v.to_le_bytes()))
             }
             Some(BoundAttr::F32(v)) => {
                 let bits = v.to_bits();
-                Ok((u64::from(bits), PatchParam::Fixed4(bits.to_le_bytes())))
+                pack.push_f32(*v);
+                Ok(PatchParam::Fixed4(bits.to_le_bytes()))
             }
             Some(BoundAttr::Bool(b)) => {
                 let v = u32::from(*b);
-                Ok((u64::from(v), PatchParam::Fixed4(v.to_le_bytes())))
+                pack.push_u32(v);
+                Ok(PatchParam::Fixed4(v.to_le_bytes()))
             }
-            _ => Ok((0, PatchParam::Fixed4(0u32.to_le_bytes()))),
+            _ => {
+                pack.push_u32(0);
+                Ok(PatchParam::Fixed4(0u32.to_le_bytes()))
+            }
         },
         LaunchArg::Cols { slot } => {
             let w = find_any_slot(call, slots, slot).map_or(0, |v| run.tensor(v).width);
-            Ok((u64::from(w), PatchParam::Fixed4(w.to_le_bytes())))
+            pack.push_u32(w);
+            Ok(PatchParam::Fixed4(w.to_le_bytes()))
         }
         LaunchArg::Stride { slot } => {
             let w = find_any_slot(call, slots, slot).map_or(0, |v| run.tensor(v).width);
-            Ok((u64::from(w), PatchParam::Fixed4(w.to_le_bytes())))
+            pack.push_u32(w);
+            Ok(PatchParam::Fixed4(w.to_le_bytes()))
         }
-        LaunchArg::ScratchPtr => Ok((scratch_ptr, PatchParam::Fixed8(scratch_ptr.to_le_bytes()))),
-        LaunchArg::ZeroedScratchPtr => Ok((zeroed_ptr, PatchParam::Fixed8(zeroed_ptr.to_le_bytes()))),
-        LaunchArg::NullPtr => Ok((0, PatchParam::Fixed8(0u64.to_le_bytes()))),
-        LaunchArg::ConstU32(v) => Ok((u64::from(*v), PatchParam::Fixed4(v.to_le_bytes()))),
-        LaunchArg::ConstI32(v) => Ok((u64::from(*v as u32), PatchParam::Fixed4(v.to_le_bytes()))),
+        LaunchArg::ScratchPtr => {
+            pack.push_u64(scratch_ptr);
+            Ok(PatchParam::Fixed8(scratch_ptr.to_le_bytes()))
+        }
+        LaunchArg::ZeroedScratchPtr => {
+            pack.push_u64(zeroed_ptr);
+            Ok(PatchParam::Fixed8(zeroed_ptr.to_le_bytes()))
+        }
+        LaunchArg::NullPtr => {
+            pack.push_u64(0);
+            Ok(PatchParam::Fixed8(0u64.to_le_bytes()))
+        }
+        LaunchArg::ConstU32(v) => {
+            pack.push_u32(*v);
+            Ok(PatchParam::Fixed4(v.to_le_bytes()))
+        }
+        LaunchArg::ConstI32(v) => {
+            pack.push_i32(*v);
+            Ok(PatchParam::Fixed4(v.to_le_bytes()))
+        }
         LaunchArg::ConstF32(v) => {
             let bits = v.to_bits();
-            Ok((u64::from(bits), PatchParam::Fixed4(bits.to_le_bytes())))
+            pack.push_f32(*v);
+            Ok(PatchParam::Fixed4(bits.to_le_bytes()))
         }
-        LaunchArg::ConstU64(v) => Ok((*v, PatchParam::Fixed8(v.to_le_bytes()))),
+        LaunchArg::ConstU64(v) => {
+            pack.push_u64(*v);
+            Ok(PatchParam::Fixed8(v.to_le_bytes()))
+        }
     }
 }
 

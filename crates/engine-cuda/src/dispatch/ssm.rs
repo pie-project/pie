@@ -20,6 +20,7 @@ impl Run<'_> {
                 state,
                 conv_width,
                 dilation,
+                epilogue: poem_ir::ConvOut::Silu,
                 y,
             } => {
                 if self.is_step_window() {
@@ -81,11 +82,14 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Ssm::ShortConv {
+            Ssm::CausalConv1d {
                 x,
                 weight,
+                bias: None,
                 state,
                 conv_width,
+                dilation: 1,
+                epilogue: poem_ir::ConvOut::Residual,
                 y,
             } => {
                 if self.is_step_window() {
@@ -98,7 +102,7 @@ impl Run<'_> {
                         &mut self.tensor(*y),
                     );
                 }
-                self.rs_move("ssm.short_conv", *x, self.tensor(*x))?;
+                self.rs_move("ssm.causal_conv1d", *x, self.tensor(*x))?;
                 let tail = self.recurrent_tail_absolute(*state);
                 crate::kernels_cuda::ssm::short_conv_chunked(
                     self.ctx(),
@@ -118,6 +122,12 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
+            Ssm::CausalConv1d {
+                epilogue: poem_ir::ConvOut::Residual,
+                ..
+            } => Err(crate::kernels_cuda::Error::Unsupported {
+                op: "ssm.causal_conv1d",
+            }),
             Ssm::GatedDelta {
                 qkv,
                 z,
@@ -514,6 +524,7 @@ impl Run<'_> {
                     state,
                     conv_width,
                     dilation,
+                    epilogue: poem_ir::ConvOut::Silu,
                     ..
                 }) if first(*state) => {
                     self.conv1d_group_fold(*x, *state, *conv_width, *dilation)?;
@@ -1225,7 +1236,10 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ss
     };
     for node in &trace.nodes {
         match &node.op {
-            Operation::Ssm(Ssm::CausalConv1d { .. }) => add(FoldKernel::Conv1d),
+            Operation::Ssm(Ssm::CausalConv1d {
+                epilogue: poem_ir::ConvOut::Silu,
+                ..
+            }) => add(FoldKernel::Conv1d),
             Operation::Ssm(Ssm::GatedDelta { .. }) => add(FoldKernel::GatedDelta),
             Operation::Ssm(Ssm::Kda { head_dim, .. }) => add(FoldKernel::Kda {
                 head_dim: *head_dim,

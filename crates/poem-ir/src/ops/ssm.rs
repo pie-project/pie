@@ -3,6 +3,16 @@ use serde::{Deserialize, Serialize};
 use crate::Op;
 use crate::value::ValueId;
 
+/// Epilogue applied to a [`Ssm::CausalConv1d`] output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ConvOut {
+    /// SiLU activation (`x * sigmoid(x)`), standard for GDN / Mamba-2 / KDA.
+    #[default]
+    Silu,
+    /// Linear / no activation (LFM2 / Inkling short conv).
+    Residual,
+}
+
 /// Recurrent sequence mixers: each reads and advances a per-request state
 /// held in a cache. Single-token vs. multi-token chunked execution is selected
 /// by backend `.piepack` `RegimeSplit` (`lane.tokens == 1` vs. `> 1`) or
@@ -11,7 +21,8 @@ use crate::value::ValueId;
 #[op(group = "ssm")]
 pub enum Ssm {
     /// A depthwise causal conv over the last `conv_width` rows (the state
-    /// holds the earlier ones), then SiLU.
+    /// holds the earlier ones), followed by `epilogue` (SiLU by default, or
+    /// linear for LFM2 / Inkling short conv).
     CausalConv1d {
         #[input]
         x: ValueId,
@@ -24,18 +35,8 @@ pub enum Ssm {
         bias: Option<ValueId>,
         conv_width: u32,
         dilation: u32,
-        #[output]
-        y: ValueId,
-    },
-    /// A depthwise causal conv with no activation (LFM2's short conv).
-    ShortConv {
-        #[input]
-        x: ValueId,
-        #[input]
-        weight: ValueId,
-        #[input(CACHE)]
-        state: ValueId,
-        conv_width: u32,
+        #[serde(default)]
+        epilogue: ConvOut,
         #[output]
         y: ValueId,
     },
@@ -133,7 +134,7 @@ pub struct GdnGatesMatch {
 
 /// Decodes a contiguous 19-node slice produced by `poem::ops::ssm::gdn_gates`.
 #[must_use]
-pub fn decode_gdn_gates(nodes: &[crate::Node]) -> Option<GdnGatesMatch> {
+fn decode_gdn_gates(nodes: &[crate::Node]) -> Option<GdnGatesMatch> {
     use crate::{BinaryOp, Elemwise, Gather, Node, Operation, UnaryOp};
     let [
         Node { op: Operation::Gather(Gather::SplitRows { x: ba, left: b, right: a, .. }), .. },

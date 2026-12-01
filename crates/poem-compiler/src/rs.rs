@@ -100,7 +100,13 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
     };
     trace.nodes.iter().enumerate().filter_map(move |(node, n)| {
         let (x, state, y) = match &n.op {
-            Operation::Ssm(Ssm::CausalConv1d { x, state, y, .. }) => (*x, *state, *y),
+            Operation::Ssm(Ssm::CausalConv1d {
+                x,
+                state,
+                epilogue: poem_ir::ConvOut::Silu,
+                y,
+                ..
+            }) => (*x, *state, *y),
             _ => return None,
         };
         let chunked = !crate::regime::is_step_arm(trace, n);

@@ -366,7 +366,7 @@ fn contract_of(op: &Operation) -> Option<Contract> {
         Operation::Ssm(Ssm::GatedDelta { .. } | Ssm::Kda { .. } | Ssm::Mamba2 { .. }) => {
             Contract::Heads
         }
-        Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::ShortConv { .. }) => Contract::Channels,
+        Operation::Ssm(Ssm::CausalConv1d { .. }) => Contract::Channels,
         Operation::Conv(Conv::Conv3d { .. } | Conv::CacheStore { .. }) => Contract::Frames,
         Operation::Gather(Gather::NgramIds { .. }) => Contract::Whole,
         Operation::Attn(Attn::ReplayFloor { .. }) => Contract::Whole,
@@ -377,7 +377,7 @@ fn contract_of(op: &Operation) -> Option<Contract> {
 
 fn conv_input(op: &Operation) -> Option<ValueId> {
     match op {
-        Operation::Ssm(Ssm::CausalConv1d { x, .. } | Ssm::ShortConv { x, .. }) => Some(*x),
+        Operation::Ssm(Ssm::CausalConv1d { x, .. }) => Some(*x),
         _ => None,
     }
 }

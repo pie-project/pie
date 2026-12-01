@@ -826,15 +826,19 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// A recurrent mixer: a short causal conv (`ssm.short_conv`), each channel over its last
-    /// `conv_width` rows, no activation; a row at position 0 starts from a cleared state.
+    /// A recurrent mixer: a short causal conv (`ssm.causal_conv1d` with `ConvOut::Residual`),
+    /// each channel over its last `conv_width` rows, no activation; a row at position 0 starts
+    /// from a cleared state.
     fn ssm(&mut self, op: &Ssm) -> Result<(), String> {
         match *op {
-            Ssm::ShortConv {
+            Ssm::CausalConv1d {
                 x,
                 weight,
+                bias: None,
                 state,
                 conv_width,
+                dilation: 1,
+                epilogue: poem_ir::ConvOut::Residual,
                 y,
             } => {
                 let Def::Cache(c) = self.trace.values[state.0 as usize].def else {

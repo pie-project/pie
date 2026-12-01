@@ -459,12 +459,6 @@ pub(super) fn reads_of(op: &Operation, _width: u32) -> Vec<Read> {
         Operation::Gather(Gather::Embed { ids, table, .. }) => {
             vec![parted(*table, Some(*ids), 0), Read::plain(*ids)]
         }
-        Operation::Gather(Gather::Select {
-            table,
-            layer,
-            width: part,
-            ..
-        }) => vec![parted(*table, None, layer.saturating_mul(*part))],
         Operation::Gather(Gather::Slice { x, offset, .. }) => {
             vec![parted(*x, None, *offset)]
         }
@@ -735,7 +729,6 @@ fn lowers(op: &Operation) -> bool {
             concat: false,
             ..
         })
-        | Operation::Gather(Gather::Select { .. })
         | Operation::Gather(Gather::Slice { .. }) => true,
         _ => false,
     }
@@ -1356,16 +1349,6 @@ impl Builder {
             // the row an id picks of the table, a parameter read so
             Operation::Gather(Gather::Embed { table, y, .. }) => {
                 let row = self.part(*table, 0)?;
-                self.set(*y, row);
-                Some(())
-            }
-            Operation::Gather(Gather::Select {
-                table,
-                layer,
-                width,
-                y,
-            }) => {
-                let row = self.part(*table, layer.saturating_mul(*width))?;
                 self.set(*y, row);
                 Some(())
             }

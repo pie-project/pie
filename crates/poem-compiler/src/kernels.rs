@@ -707,6 +707,7 @@ mod tests {
                 ] {
                     call.dtypes.insert(slot.into(), Dtype::Bf16);
                     call.cols.insert(slot.into(), 128);
+                    call.rows.insert(slot.into(), 16);
                 }
                 call.dtypes.insert("lse1".into(), Dtype::F32);
                 call.dtypes.insert("lse2".into(), Dtype::F32);
@@ -726,6 +727,7 @@ mod tests {
                 if spec.symbol == "fused.glu" {
                     call.dtypes.remove("weights");
                     call.cols.remove("weights");
+                    call.rows.remove("weights");
                 }
                 call.cols.insert("packed".into(), 768);
                 call.cols.insert("qg".into(), 256);
@@ -1187,15 +1189,22 @@ mod tests {
             for arg in &pass.args {
                 match arg {
                     LaunchArg::InPtr { .. }
+                    | LaunchArg::InWidePtr { .. }
                     | LaunchArg::InAuxPtr { .. }
                     | LaunchArg::OutPtr { .. }
+                    | LaunchArg::OutWidePtr { .. }
                     | LaunchArg::KvPages { .. }
                     | LaunchArg::SeqKvMeta
                     | LaunchArg::StepPlan
+                    | LaunchArg::RaggedIndptr { .. }
+                    | LaunchArg::ExpertTable { .. }
+                    | LaunchArg::TmaMap { .. }
                     | LaunchArg::ScratchPtr
                     | LaunchArg::ZeroedScratchPtr
                     | LaunchArg::NullPtr => storage += 1,
+                    LaunchArg::StateRows { .. } => scalar_bytes += 56,
                     LaunchArg::DeviceWindowPtr
+                    | LaunchArg::GridBase { .. }
                     | LaunchArg::LiveRows
                     | LaunchArg::BucketRows
                     | LaunchArg::Cols { .. }

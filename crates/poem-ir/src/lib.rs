@@ -38,17 +38,16 @@ pub use regime::{
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
-    ActFn, ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, Elemwise, Extern, ExternOp,
-    GateActivation,
-    GatedResidualAddMatch, Gather, GdnGatesMatch, GluAct, GluMatch, GridRule, IndexScore,
-    LayernormMatch, Linear, MropeForm, NormAxis, NormGateMatch, NormGateNext, NormWeight,
-    Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative, ResBlendMatch,
+    ActFn, ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
+    ExternOp, GateActivation, GatedResidualAddMatch, Gather, GdnGatesMatch, GluAct, GluMatch,
+    GridRule, IndexScore, LayernormMatch, Linear, MropeForm, NormAxis, NormGateMatch, NormGateNext,
+    NormWeight, Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative, ResBlendMatch,
     RmsnormGatedMatch, RmsnormMatch, RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind,
     TimePad, Turn, UnaryOp, VoxelSegment, Yarn, decode_add_bias, decode_gated_residual_add,
-    decode_gdn_gates, decode_glu, decode_glu_prefix, decode_layernorm, decode_layernorm_prefix,
-    decode_norm_gate, decode_norm_gate_prefix, decode_res_blend, decode_res_blend_prefix,
-    decode_residual_add, decode_rmsnorm, decode_rmsnorm_gated, decode_rmsnorm_gated_prefix,
-    decode_rmsnorm_ops_prefix, decode_rmsnorm_prefix, gdn_gates_of, gdn_gates_of_slices,
+    decode_glu, decode_glu_prefix, decode_layernorm, decode_layernorm_prefix, decode_norm_gate,
+    decode_norm_gate_prefix, decode_res_blend, decode_res_blend_prefix, decode_residual_add,
+    decode_rmsnorm, decode_rmsnorm_gated, decode_rmsnorm_gated_prefix, decode_rmsnorm_ops_prefix,
+    decode_rmsnorm_prefix, gdn_gates_of, gdn_gates_of_slices,
 };
 pub use poem_ir_macros::Op;
 pub use request::Request;

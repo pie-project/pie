@@ -167,7 +167,13 @@ impl Layout {
 
         for node in &trace.nodes {
             match &node.op {
-                Operation::Ssm(Ssm::CausalConv1d { x, state, y, .. }) => {
+                Operation::Ssm(Ssm::CausalConv1d {
+                    x,
+                    state,
+                    epilogue: poem_ir::ConvOut::Silu,
+                    y,
+                    ..
+                }) => {
                     let cache = cache_of(trace, *state)?;
                     plane(&mut layout, cache, Role::ConvX, *x)?;
                     region(&mut layout, cache, "conv", *y)?;

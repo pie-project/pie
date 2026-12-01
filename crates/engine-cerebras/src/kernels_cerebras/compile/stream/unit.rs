@@ -503,12 +503,7 @@ impl Reader<'_> {
                 Gather::PackRows { x, .. } | Gather::UnpackRows { x, .. } | Gather::Rows { x, .. },
             ) => up(*x, 0),
             // (a layer's columns of a stacked value: a per-layer embedding's projection)
-            Operation::Gather(Gather::Select {
-                table,
-                layer,
-                width: w,
-                ..
-            }) => up(*table, layer * w),
+            Operation::Gather(Gather::Slice { x, offset, .. }) => up(*x, *offset),
             // (a sink's output is its attention's, the sink folded into the Attend)
             Operation::Attn(Attn::Sink { o, .. }) => up(*o, 0),
             // (an adapter's correction: its product, no adapter on the wafer)
@@ -560,7 +555,7 @@ fn alias(op: &Operation) -> bool {
                 | Gather::PackRows { .. }
                 | Gather::UnpackRows { .. }
                 | Gather::Rows { .. }
-                | Gather::Select { .. }
+                | Gather::Slice { .. }
         ) | Operation::Linear(Linear::LoraCorrect { .. })
     )
 }
@@ -724,7 +719,7 @@ pub fn lower_through(
                 for k in 0..c.ins.len() {
                     let v = c.ins[k].value;
                     let sliced = matches!(r.def(v), Some(Def::Op(n))
-                        if matches!(trace.nodes[*n as usize].op, Operation::Gather(Gather::Select { .. })));
+                        if matches!(trace.nodes[*n as usize].op, Operation::Gather(Gather::Slice { .. })));
                     if !sliced || c.region.params[k] == poem_loop::Shape::Scalar {
                         continue;
                     }

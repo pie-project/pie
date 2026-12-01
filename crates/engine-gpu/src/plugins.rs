@@ -31,10 +31,15 @@ pub fn count_storage_buffers(pass: &LaunchPass) -> u32 {
             matches!(
                 a,
                 LaunchArg::InPtr { .. }
+                    | LaunchArg::InWidePtr { .. }
                     | LaunchArg::InAuxPtr { .. }
                     | LaunchArg::OutPtr { .. }
+                    | LaunchArg::OutWidePtr { .. }
                     | LaunchArg::KvPages { .. }
                     | LaunchArg::SeqKvMeta
+                    | LaunchArg::StateRows { .. }
+                    | LaunchArg::RaggedIndptr { .. }
+                    | LaunchArg::ExpertTable { .. }
                     | LaunchArg::NullPtr
                     | LaunchArg::ScratchPtr
                     | LaunchArg::ZeroedScratchPtr
@@ -514,7 +519,11 @@ fn eval_gpu_arg<B: crate::backend::Backend>(
             }
             None => run.ctx.absent().map_err(crate::error::kernel),
         },
-        LaunchArg::OutPtr { slot, .. } => match find_out(slot) {
+        LaunchArg::InWidePtr { slot } => match find_in(slot) {
+            Some(vid) => Ok(run.uncut(vid).arg()),
+            None => run.ctx.absent().map_err(crate::error::kernel),
+        },
+        LaunchArg::OutPtr { slot, .. } | LaunchArg::OutWidePtr { slot } => match find_out(slot) {
             Some(vid) => Ok(run.tensor(vid).arg_mut()),
             None => run.ctx.absent().map_err(crate::error::kernel),
         },
@@ -558,10 +567,15 @@ fn eval_gpu_arg<B: crate::backend::Backend>(
             Some(poem_ir::BoundAttr::Bool(b)) => Ok(ArgValue::U32(u32::from(*b))),
             _ => Ok(ArgValue::U32(0)),
         },
+        LaunchArg::GridBase { .. } => Ok(ArgValue::U32(0)),
         LaunchArg::StepPlan
         | LaunchArg::ScratchPtr
         | LaunchArg::ZeroedScratchPtr
-        | LaunchArg::NullPtr => run.ctx.absent().map_err(crate::error::kernel),
+        | LaunchArg::NullPtr
+        | LaunchArg::StateRows { .. }
+        | LaunchArg::RaggedIndptr { .. }
+        | LaunchArg::ExpertTable { .. }
+        | LaunchArg::TmaMap { .. } => run.ctx.absent().map_err(crate::error::kernel),
     }
 }
 
@@ -591,6 +605,8 @@ mod tests {
                 block: [64, 1, 1],
                 max_dynamic_smem: 0,
                 shared_mem_bytes: 0,
+                cluster: 0,
+                cooperative: false,
                 arch_accelerated: false,
                 programmatic: false,
                 constants: Vec::new(),

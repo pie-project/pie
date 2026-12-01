@@ -679,7 +679,7 @@ def ple_gate(l, c, weights):
 
     def forward(s, y, layer_ids, layer_relay):
         table = s.table(layer_ids) * scale
-        mixed = residual_add(table, ops.gather.select(layer_relay, l, p)) * 0.70710677
+        mixed = residual_add(table, ops.gather.slice(layer_relay, l * p, p)) * 0.70710677
         gated = glu(s.gate(y), gating.geglu_tanh(), up = mixed)
         out = s.norm(s.proj(gated))
         return ops.elemwise.scale(s.scalar, residual_add(out, y))

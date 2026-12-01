@@ -283,9 +283,12 @@ impl<B: Backend> Run<'_, B> {
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_slang::Error> {
         let ctx = self.ctx;
         match op {
-            Ssm::Mamba2 { .. } | Ssm::DynConv { .. } | Ssm::ShortConv { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
+            Ssm::Mamba2 { .. }
+            | Ssm::DynConv { .. }
+            | Ssm::CausalConv1d {
+                epilogue: poem_ir::ConvOut::Residual,
+                ..
+            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Ssm::CausalConv1d {
                 x,
                 weight,

@@ -892,7 +892,13 @@ pub fn snapshots(trace: &poem_ir::Trace) -> u32 {
         any = true;
         matches!(
             &node.op,
-            Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::GatedDelta { .. } | Ssm::Kda { .. })
+            Operation::Ssm(
+                Ssm::CausalConv1d {
+                    epilogue: poem_ir::ConvOut::Silu,
+                    ..
+                } | Ssm::GatedDelta { .. }
+                    | Ssm::Kda { .. }
+            )
         )
     });
     if lands && any {

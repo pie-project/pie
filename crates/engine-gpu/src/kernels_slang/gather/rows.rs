@@ -439,46 +439,38 @@ pub fn merge_rows(ctx: &Ctx<'_>, x: Tensor, side: u32, y: Tensor) -> Result<(), 
     )
 }
 
-/// Layer `layer`'s `width`-wide slice of each row of a relayed table.
-pub fn select(
+/// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
+pub fn slice(
     ctx: &Ctx<'_>,
-    table: Tensor,
-    layer: u32,
+    x: Tensor,
+    offset: u32,
     width: u32,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "gather.select";
-    dtype_dispatch!(OP, table.dtype, { Bf16 => () });
-    nonzero(OP, "the slice width this select states", width)?;
+    const OP: &str = "gather.slice";
+    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
+    nonzero(OP, "slice width", width)?;
     debug_assert_eq!(
         y.width, width,
-        "the selected slice is the width the statement states"
+        "the sliced output is the width the statement states"
     );
-    let offset = layer.checked_mul(width).ok_or_else(|| {
-        refuse(
-            OP,
-            format!("layer {layer}'s slice starts beyond any column: {layer} x {width}"),
-        )
-    })?;
-    if offset
-        .checked_add(width)
-        .is_none_or(|end| end > table.width)
-    {
+    if offset.checked_add(width).is_none_or(|end| end > x.width) {
         return Err(refuse(
             OP,
             format!(
-                "the {}-wide relayed row does not reach layer {layer}'s slice at {offset}",
-                table.width
+                "slice {offset}..{} exceeds row width {}",
+                u64::from(offset) + u64::from(width),
+                x.width
             ),
         ));
     }
-    let slice = words(OP, "slice", table.dtype, width)?;
-    let start = words(OP, "slice offset", table.dtype, offset)?;
-    let stride = words(OP, "relayed row", table.dtype, table.width)?;
+    let slice = words(OP, "slice", x.dtype, width)?;
+    let start = words(OP, "slice offset", x.dtype, offset)?;
+    let stride = words(OP, "row", x.dtype, x.width)?;
     ctx.fire(
         Fire::at(ROWS, "gather_rows_select_words").apply(grid(OP, slice, y.rows)?),
         &[
-            table.arg(),
+            x.arg(),
             y.arg_mut(),
             stride.arg(),
             start.arg(),

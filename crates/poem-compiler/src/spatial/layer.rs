@@ -667,9 +667,12 @@ impl Body<'_, '_> {
                 self.mixer(op, Some(kind), &acts, &outs)
             }
             Operation::Attn(Attn::KvAppend { .. } | Attn::Sink { .. })
-            | Operation::Ssm(Ssm::CausalConv1d { .. }) => self.mixer(op, None, &acts, &outs),
+            | Operation::Ssm(Ssm::CausalConv1d {
+                epilogue: poem_ir::ConvOut::Silu,
+                ..
+            }) => self.mixer(op, None, &acts, &outs),
             Operation::Gather(Gather::ConcatCols { .. }) => self.elementwise(op, &acts, &outs),
-            Operation::Gather(Gather::Embed { .. } | Gather::Select { .. }) => {
+            Operation::Gather(Gather::Embed { .. } | Gather::Slice { .. }) => {
                 match self.phases.last_mut() {
                     Some(Phase::SideIn { ops }) => ops.push(op),
                     _ => self.push(Phase::SideIn { ops: vec![op] }),
