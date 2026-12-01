@@ -2425,8 +2425,11 @@ impl VmPool {
         if !self.initialized {
             return Ok(None);
         }
+        ::engine::tm::mark("pi.in");
         let pfacts = engine.program_facts(binding.program)?;
+        ::engine::tm::mark("pi.facts");
         let gstate = engine.guest_state(binding.program, &binding.extents, binding.geometry)?;
+        ::engine::tm::mark("pi.gstate");
 
         let mut owned = OwnedGuestInstance::default();
         let res = (|| -> Result<()> {
@@ -2435,6 +2438,7 @@ impl VmPool {
                 && let Some(meta) = self.instance_shape
             {
                 let slots = self.alloc_footprint(engine, meta, pfacts.instance, events)?;
+                ::engine::tm::mark("pi.inst_slots");
                 binding.instance_slots = slots.clone();
                 owned.instance_slots = slots;
             }
@@ -2469,6 +2473,7 @@ impl VmPool {
                 binding.adapter_slots = slots.clone();
                 owned.adapter_slots = slots;
             }
+            ::engine::tm::mark("pi.rings");
             if matches!(binding.scratch, ScratchPlace::None) && gstate.instance_bytes() > 0 {
                 let place = self.alloc_scratch_place(
                     engine,
@@ -2479,6 +2484,7 @@ impl VmPool {
                 binding.scratch = place.clone();
                 owned.scratch = place;
             }
+            ::engine::tm::mark("pi.scratch");
             if matches!(binding.pair, ScratchPlace::None) && gstate.per_pair > 0 {
                 let key = (binding.program, binding.extents, binding.geometry);
                 if let Some(existing) = self.guest_pairs.get_mut(&key) {
@@ -2509,6 +2515,7 @@ impl VmPool {
             }
             Ok(())
         })();
+        ::engine::tm::mark("pi.done");
         if let Err(err) = res {
             self.free_owned_guest_instance(owned);
             return Err(err);

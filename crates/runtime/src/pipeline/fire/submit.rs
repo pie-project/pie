@@ -583,6 +583,7 @@ async fn submit_placed_by_device<C: FireContext>(
     fwd: Resource<ForwardPass>,
     frame: Option<crate::scheduler::FrameStamp>,
 ) -> Anyhow<Result<(), String>> {
+    ::engine::tm::mark("r.submit_dev");
     let pipeline = this.rep();
     let final_rows = ctx.resources().get(&fwd)?.bindings.final_rows;
     let submitted = if ctx.resources().get(&fwd)?.devgeo.is_some() {
@@ -729,6 +730,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
     frame: Option<crate::scheduler::FrameStamp>,
     ahead: u32,
 ) -> Anyhow<Result<(), String>> {
+    ::engine::tm::mark("r.submit");
     let submit_probe = crate::scheduler::probe::host_submit();
     let submit_clock = crate::scheduler::probe::ProbeClock::start();
     if let Some(refusal) = crate::policy::stopped(ctx.process_id()) {

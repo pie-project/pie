@@ -10,6 +10,7 @@
 #![deny(unsafe_code)]
 
 pub mod adapter;
+pub mod tm;
 pub mod beam;
 pub mod caps;
 pub mod channel;

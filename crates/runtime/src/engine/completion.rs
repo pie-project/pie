@@ -599,6 +599,7 @@ impl WorkItemCompletionState {
     }
 
     fn resolve_success(&self) {
+    ::engine::tm::mark("r.resolved");
         self.resolution
             .store(WORK_ITEM_RESOLUTION_SUCCESS, Ordering::Release);
 

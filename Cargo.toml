@@ -172,6 +172,7 @@ test-slot-fill = ["server/test-slot-fill"]
 nixl = ["server/nixl"]
 
 [dependencies]
+engine = { path = "crates/engine" }  # TEMP
 dirs = "7.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

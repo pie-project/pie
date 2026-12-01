@@ -7,7 +7,7 @@ use fabric::control::{EpGroupId, EpGroupMember, Role};
 use pie::{ops, ui};
 
 #[global_allocator]
-static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL_ALLOC: engine::tm::Counting<mimalloc::MiMalloc> = engine::tm::Counting(mimalloc::MiMalloc);
 
 #[derive(Parser, Debug)]
 #[command(

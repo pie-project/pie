@@ -1363,6 +1363,7 @@ impl Lane {
                     if (::engine::StepDone { frame, step }) == ::engine::StepDone::WAKE {
                         return;
                     }
+                    ::engine::tm::mark("r.landed");
                     if step == 0
                         && let Some(at) = SUBMITTED_AT.lock().unwrap().remove(&frame.0)
                     {
@@ -1393,6 +1394,7 @@ impl Lane {
                         roles.lock().unwrap().landed(&reads);
                     }
                     tracing::debug!(frame = frame.0, step, "channels pumped out after landing");
+                    ::engine::tm::mark("r.settle");
                     settlements.settled(frame, step as usize, &outcome, &broker);
 
                 }))
@@ -1487,6 +1489,7 @@ impl Lane {
         landed: &mut HashMap<::engine::FrameId, Vec<LandingReads>>,
         placement: &mut Vec<u32>,
     ) -> std::result::Result<SubmissionCompletion, String> {
+    ::engine::tm::mark("r.fire_frame");
         use crate::engine::completion;
 
         inline_faults.lock().unwrap().clear();
@@ -1555,13 +1558,16 @@ impl Lane {
             // A refusal of lanes names lanes of the first step that did not
             // fire: the frame fired the steps before it (`Engine::submit`).
             let submit_start = crate::rt::Instant::now();
+            ::engine::tm::mark("r.pre_flush");
             if let Err(error) =
                 crate::store::vm::flush_before_fire(engine_idx, engine.as_mut(), &submitted)
             {
                 let_go(&reads);
                 return Err(format!("vm memory flush: {error}"));
             }
+            ::engine::tm::mark("r.flushed");
             SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
+            ::engine::tm::mark("r.submit_wave");
             let submit_result = engine.submit_wave(frame.wave_slot, &submitted);
             // A served step's time, for the grace behind work waits: the
             // submit itself where the engine settles inside it, else from

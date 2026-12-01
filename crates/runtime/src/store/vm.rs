@@ -358,9 +358,11 @@ impl VmTracker {
         engine: &mut ShardGroup,
         submission: &FrameSubmission,
     ) -> Result<()> {
+        ::engine::tm::mark("vm.in");
         if !engine.supports_vm_memory() {
             return Ok(());
         }
+        ::engine::tm::mark("vm.supports");
 
         let max_step_rows = submission
             .steps
@@ -379,6 +381,7 @@ impl VmTracker {
         if !has_pending && !has_idle && !need_ensure && !need_budget {
             return Ok(());
         }
+        ::engine::tm::mark("vm.slow");
 
         let (queued_ops, re_pinned, prev_budget_gen, prev_applied_budget, budget_update) = {
             let mut s = self.state.lock().unwrap();
@@ -448,6 +451,7 @@ impl VmTracker {
             mutations.push(bm);
         }
 
+        ::engine::tm::mark("vm.locked");
         if mutations.is_empty() {
             return Ok(());
         }
@@ -463,7 +467,10 @@ impl VmTracker {
             }
         }
 
-        if let Err(err) = engine.apply_vm_batch(mutations) {
+        ::engine::tm::mark("vm.apply");
+        let applied = engine.apply_vm_batch(mutations);
+        ::engine::tm::mark("vm.applied");
+        if let Err(err) = applied {
             // Roll back unsent ops, unpinned tracking, and budget state so retries
             // never lose earlier AllocPages/UnpinPages/FreePages or budget updates.
             let mut s = self.state.lock().unwrap();

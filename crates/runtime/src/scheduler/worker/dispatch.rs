@@ -595,6 +595,7 @@ impl BatchScheduler {
                 Some((lane, kind))
             })
             .collect();
+        ::engine::tm::mark("r.build");
         let (mut submission, requests) =
             batch::build_frame_submission(survivors, limits, page_size, stats);
         submission.wave_slot = wave_slot.0;
@@ -628,6 +629,7 @@ impl BatchScheduler {
                 instance.in_flight += 1;
             }
         }
+        ::engine::tm::mark("r.post");
         replies.post_launch(engine_loop.fire(submission, total_tokens > batch_size as usize));
         in_flight_launches.push_back(PendingLaunchBatch {
             state: LaunchState::Posted,

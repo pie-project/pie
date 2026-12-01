@@ -286,6 +286,7 @@ impl<D: DeviceDriver> ShardCore<D> {
                 } else {
                     Vec::new()
                 };
+                ::engine::tm::mark("oc.prepared");
                 let registered = match self.driver.open_channel(&reg) {
                     Ok(r) => r,
                     Err(e) => {
@@ -427,7 +428,9 @@ impl<D: DeviceDriver> ShardCore<D> {
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::UnpinPages { kind, pages, mode } => {
+                ::engine::tm::mark("core.unpin");
                 self.run_vm(|vm, d, evs| vm.unpin_pages(d, kind, &pages, mode, evs))?;
+                ::engine::tm::mark("core.unpinned");
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::PinPages {
@@ -438,7 +441,9 @@ impl<D: DeviceDriver> ShardCore<D> {
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::PinPages { kind, pages } => {
+                ::engine::tm::mark("core.pin");
                 self.run_vm(|vm, d, evs| vm.pin_pages(d, kind, &pages, evs))?;
+                ::engine::tm::mark("core.pinned");
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::FreePages {
@@ -638,6 +643,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
     }
 
     fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+        ::engine::tm::mark("core.apply");
         let mut results = Vec::with_capacity(mutations.len());
         let mut prewarm_batch: Vec<engine::ProgramRegistration> = Vec::new();
         for m in mutations {
@@ -656,7 +662,32 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                         prewarm_batch.clear();
                         results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
                     }
+                    ::engine::tm::mark(match &other {
+                        ShardMutation::RegisterProgram { .. } => "m.RegisterProgram",
+                        ShardMutation::CloseProgram { .. } => "m.CloseProgram",
+                        ShardMutation::BindInstance { .. } => "m.BindInstance",
+                        ShardMutation::CloseInstance { .. } => "m.CloseInstance",
+                        ShardMutation::BeamList { .. } => "m.BeamList",
+                        ShardMutation::RegisterAdapter { .. } => "m.RegisterAdapter",
+                        ShardMutation::OpenChannel { .. } => "m.OpenChannel",
+                        ShardMutation::CloseChannel { .. } => "m.CloseChannel",
+                        ShardMutation::PublishChannel { .. } => "m.PublishChannel",
+                        ShardMutation::TakeChannel { .. } => "m.TakeChannel",
+                        ShardMutation::ExportKvToPool { .. } => "m.ExportKvToPool",
+                        ShardMutation::ImportKvFromPool { .. } => "m.ImportKvFromPool",
+                        ShardMutation::ResolveStepControl { .. } => "m.ResolveStepControl",
+                        ShardMutation::AllocPages { .. } => "m.AllocPages",
+                        ShardMutation::ClonePages { .. } => "m.ClonePages",
+                        ShardMutation::UnpinPages { .. } => "m.UnpinPages",
+                        ShardMutation::PinPages { .. } => "m.PinPages",
+                        ShardMutation::FreePages { .. } => "m.FreePages",
+                        ShardMutation::EnsureFireTokens { .. } => "m.EnsureFireTokens",
+                        ShardMutation::UpdateBudget { .. } => "m.UpdateBudget",
+                        #[allow(unreachable_patterns)]
+                        _ => "m.other",
+                    });
                     let result = self.apply_one(other);
+                    ::engine::tm::mark("m.end");
                     if let Some(event) = self.vm_pool.capacity_event_if_changed() {
                         self.emit(event);
                     }

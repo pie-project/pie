@@ -16,6 +16,7 @@ impl BatchScheduler {
         frame_policy: &mut CohortScheduler,
         item: SchedulerItem,
     ) {
+    ::engine::tm::mark("r.enq");
         match item {
             SchedulerItem::Stop => {
                 *stopping = true;

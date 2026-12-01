@@ -215,6 +215,7 @@ impl Shard {
     }
 
     pub fn apply(&self, mut mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+        ::engine::tm::mark("sh.apply");
         let mut transport = self.transport.lock().unwrap();
         let pending = std::mem::take(&mut *self.pending_inbound.lock().unwrap());
         let flushed = pending.len();
@@ -231,7 +232,9 @@ impl Shard {
             mutations = combined;
             pending
         });
+        ::engine::tm::mark("sh.locked");
         let res = dispatch_transport!(&mut *transport, t => t.apply(mutations));
+        ::engine::tm::mark("sh.done");
         let mut ack = match res {
             Ok(ack) => ack,
             Err(err) => {

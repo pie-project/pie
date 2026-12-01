@@ -619,6 +619,7 @@ pub(crate) async fn ensure_bind_admitted(ctx: &mut ProcessCtx) {
 }
 
 pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) {
+    ::engine::tm::mark("r.admit_in");
     ensure_bind_admitted(ctx).await;
     if ctx.execution_admitted() {
         return;
@@ -638,6 +639,7 @@ pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) {
         None => false,
     };
     ctx.admit_execution(seated, duration_us(started.elapsed()));
+    ::engine::tm::mark("r.admitted");
     if let Some(planner) = crate::planner::planner_of(ctx.id()) {
         planner.note_admitted(ctx.id());
     }
@@ -735,6 +737,7 @@ fn spawn_inner(
     executors: Vec<String>,
     watch_departure: bool,
 ) -> Result<(ProcessId, Option<crate::planner::DepartureWatch>)> {
+    ::engine::tm::mark("r.spawn");
     let _weights = crate::model::reload::launching()?;
     let id = Uuid::new_v4();
     // Before anything is held under the id, so no departure is missed.
@@ -1194,6 +1197,7 @@ impl Process {
         if !restart_requested(process_id)
             && let Some(tx) = result_tx.lock().unwrap().take()
         {
+            ::engine::tm::mark("r.result");
             let _ = tx.send(result.clone());
         }
 
