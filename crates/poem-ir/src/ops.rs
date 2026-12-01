@@ -13,12 +13,14 @@ pub mod linear;
 pub mod sampling;
 pub mod ssm;
 
-pub use attn::{Attn, Blocks, IndexScore, RaggedMask, Relative, SinkMatch, decode_sink, decode_sink_prefix};
+pub use attn::{
+    Attn, Blocks, IndexScore, RaggedMask, Relative, SinkMatch, decode_sink, decode_sink_prefix,
+};
 pub use collective::{Collective, CommId};
 pub use conv::{Conv, GridRule, TimePad, VoxelSegment};
 pub use elemwise::{
-    BinaryOp, Elemwise, GateActivation, GatedResidualAddMatch, LayernormMatch, MropeForm,
-    NormAxis, NormGateMatch, NormGateNext, NormWeight, ReduceAxis, ReduceOp, ResBlendMatch,
+    BinaryOp, Elemwise, GateActivation, GatedResidualAddMatch, LayernormMatch, MropeForm, NormAxis,
+    NormGateMatch, NormGateNext, NormWeight, ReduceAxis, ReduceOp, ResBlendMatch,
     RmsnormGatedMatch, RmsnormMatch, RopeForm, RopeFreqs, SinusoidMatch, Turn, UnaryOp, Yarn,
     decode_add_bias, decode_gated_residual_add, decode_layernorm, decode_layernorm_prefix,
     decode_norm_gate, decode_norm_gate_prefix, decode_res_blend, decode_res_blend_prefix,

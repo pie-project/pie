@@ -65,7 +65,7 @@ const CTRL_IO_TIMEOUT: Duration = Duration::from_millis(200);
 const STARVE_REQUEST_AFTER: Duration = Duration::from_millis(2);
 const SPIN_FOR: Duration = Duration::from_micros(200);
 
-/// Optional external 16 KiB-aligned shared staging buffer (e.g. `engine-metal`'s
+/// Optional external 16 KiB-aligned shared staging buffer (e.g. `backend-metal`'s
 /// shared `[MTLBuffer contents]`) registered directly with `ibv_reg_mr` for zero-copy.
 #[derive(Debug, Clone, Copy)]
 pub struct ExternalStaging {

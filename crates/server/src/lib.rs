@@ -1,11 +1,11 @@
-#[cfg(feature = "engine-cuda")]
-extern crate engine_cuda as _;
+#[cfg(feature = "backend-cuda")]
+extern crate backend_cuda as _;
 
 /// Guest regions compiled in processes of their own: a host program of ROCm
 /// answers [`region_compiler::main_if_asked`] first in its `main` and calls
 /// [`region_compiler::register`].
 #[cfg(feature = "rocm")]
-pub use engine_cuda::program::helper as region_compiler;
+pub use backend_cuda::program::helper as region_compiler;
 
 /// mimalloc returning to the system the pages its freed blocks still hold:
 /// it purges them only from later allocator calls, so the planes a load

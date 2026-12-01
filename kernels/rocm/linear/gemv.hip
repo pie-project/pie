@@ -820,7 +820,7 @@ __global__ __launch_bounds__(kWave* KS) void pie_skinnyt_bf16(
 }
 
 // The rates step's probe of the on-chip read rate a normed skinny kernel's
-// prologue meets (engine-cuda `rates`, `[rates] cached_gbps`): every block
+// prologue meets (backend-cuda `rates`, `[rates] cached_gbps`): every block
 // reads a whole set of `set_packs` packs once, block b the set b % `sets`,
 // the sets together past a compute unit's first-level cache and within the
 // last-level ones, as every block of a skinny product reads its rows.

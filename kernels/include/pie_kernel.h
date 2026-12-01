@@ -3,7 +3,7 @@
  *
  * Canonical public header for external Tier-2 `.so`/`.dylib` plugins and
  * `Operation::Extern` libraries. Must stay binary-identical to
- * `crates/pie-kernel-abi/src/lib.rs` (enforced by CI layout tests).
+ * `crates/kernel-abi/src/lib.rs` (enforced by CI layout tests).
  *
  * Exported entry point:
  *     const PieKernelVtable* my_kernel_vtable(void);

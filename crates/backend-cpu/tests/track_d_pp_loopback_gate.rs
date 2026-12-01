@@ -9,6 +9,8 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use backend_cpu::exchange::{COMM_CONTROL_OVERLAY, MeshComm};
+use backend_cpu::forward::{Forward, Values};
 use backend_cpu::{CpuBackend, deterministic_weights};
 use common::{bits, make_frame, make_load_req, n_layer_trace, rel_rmse, three_stage_trace};
 use engine::fire::{FrameId, KvDelta, Lane, Readout, Step};
@@ -16,8 +18,6 @@ use engine::wire::{
     CohortId, ControlPlan, FramePacket, MeshDims, PageKind, ShardCoord, ShardGroupPlan,
     ShardHandshake, ShardLoadPlan, StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot,
 };
-use engine_cpu::exchange::{COMM_CONTROL_OVERLAY, MeshComm};
-use engine_cpu::forward::{Forward, Values};
 use poem::Trace;
 use poem_compiler::project::{MeshPlan, StageCut, project_all_stages};
 use poem_ir::PortKind;

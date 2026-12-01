@@ -3,7 +3,7 @@
 //! inferlets' generation loop binds) are the same program whatever a
 //! request's top-p, top-k, min-p, penalties, temperature or seed, by every
 //! key an engine caches its compiled code by: the program's hash, its
-//! launch package (engine-xla keys its form and stage cache by the
+//! launch package (backend-xla keys its form and stage cache by the
 //! package's `Debug` text), the CUDA, HIP and Metal regions' text and the
 //! WGSL steps' modules. A value that reaches any of them builds after
 //! ready, once for each new value a request brings.
@@ -209,13 +209,13 @@ fn passes(shape: &Shape, r: &Request) -> [Traced; 2] {
 struct Keys {
     /// The registry's program hash (`eta_ir::container_hash`).
     hash: u64,
-    /// The launch package's `Debug` text: engine-xla's form and stage key.
+    /// The launch package's `Debug` text: backend-xla's form and stage key.
     package: String,
     /// Each backend's region texts, the entry renamed to one symbol: what
-    /// engine-cuda, engine-rocm and engine-metal key a module by.
+    /// backend-cuda, engine-rocm and backend-metal key a module by.
     regions: Vec<(&'static str, BTreeSet<String>)>,
-    /// The WGSL step modules the plans dispatch: engine-vulkan's and
-    /// engine-wgpu's pipelines.
+    /// The WGSL step modules the plans dispatch: backend-vulkan's and
+    /// backend-wgpu's pipelines.
     wgsl: BTreeSet<String>,
 }
 

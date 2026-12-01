@@ -129,7 +129,7 @@ pub struct InstanceBinding {
 /// ([`InstanceBinding::pair_generation`]), and the engine lays its tables
 /// again before the next fire. Settled from code on CUDA (host-staged
 /// tables), XLA (no pair), Metal (batch sets laid at the rebind) and
-/// engine-gpu (heaps and score rows a fire writes before it reads).
+/// backend-gpu (heaps and score rows a fire writes before it reads).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestState {
     /// Bytes an instance holds from bind to unbind that a later fire reads

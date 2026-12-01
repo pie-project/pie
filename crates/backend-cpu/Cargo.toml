@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition = "2024"
 authors = ["In Gim <in.gim@icloud.com>"]
-description = "Reference CPU shard backend implementing engine::wire::Backend over engine-cpu::Forward and eta-exec for GPU-less CI verification and real CPU PP/TP serving."
+description = "Reference CPU shard backend implementing engine::wire::Backend over backend-cpu::Forward and eta-exec for GPU-less CI verification and real CPU PP/TP serving."
 license = "Apache-2.0"
 repository = "https://github.com/pie-project/pie"
 
@@ -15,24 +15,26 @@ path = "src/lib.rs"
 
 [dependencies]
 engine = { path = "../engine" }
-engine-cpu = { path = "../engine-cpu" }
 eta-compiler = { path = "../eta-compiler" }
 eta-exec = { path = "../eta-exec" }
 eta-ir = { package = "pie-eta-ir", path = "../eta-ir" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+poem-loop = { path = "../poem-loop" }
 state = { path = "../state" }
 tracing = "0.1"
 ztensor = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 checkpoint = { path = "../checkpoint", default-features = false }
+comm = { path = "../comm" }
 transport = { path = "../transport", features = ["tcp"] }
 
 [dev-dependencies]
 checkpoint = { path = "../checkpoint" }
 poem = { package = "pie-poem", path = "../poem" }
+serde_json = "1"
 shard = { path = "../shard" }
 
 [lints]

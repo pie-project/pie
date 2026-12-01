@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use backend_cpu::exchange::MeshComm;
 use backend_cpu::{CpuBackend, deterministic_weights};
 use common::argmax;
 use engine::StepRules;
@@ -18,7 +19,6 @@ use engine::wire::{
     MeshDims, PageKind, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
     UnpinMode, WaveSlot,
 };
-use engine_cpu::exchange::MeshComm;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weight, ops};
 use poem_compiler::project::{MeshPlan, project_all_stages};
 use runtime::scheduler::ProcessId;

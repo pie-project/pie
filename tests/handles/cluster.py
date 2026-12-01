@@ -19,7 +19,7 @@ from pie_client.client import HandleError
 
 BIN = ROOT / "target/release"
 HOME = Path(os.environ["PIE_HOME"])
-EX = ROOT / "examples/target/wasm32-wasip3/release"
+EX = ROOT / "inferlets/target/wasm32-wasip3/release"
 PROMPT = list(range(1000, 1060))
 a = argparse.ArgumentParser()
 a.add_argument("--log-dir", required=True)

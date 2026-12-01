@@ -1,6 +1,6 @@
 # Vulkan SPIR-V Elementwise Kernel Manifest (`kernels/vulkan/elemwise/elemwise.poem`).
 # Aligned 1:1 with compiled Slang entrypoints, storage bindings, and `Params` uniform layouts
-# in `kernels/include/slang_common/` (`crates/engine-gpu/src/kernels_slang/`).
+# in `kernels/include/slang_common/` (`crates/backend-gpu/src/kernels_slang/`).
 
 def _vk_rmsnorm_bf16(call, dev):
     w = call.cols("x")

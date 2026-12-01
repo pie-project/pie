@@ -365,7 +365,7 @@ __global__ void gather_words(
 }
 
 // The buffered recurrent rows of a fire, laid as the staged rs tables state
-// them (engine-cuda `inputs`, the rs section): a lane each, where its rows
+// them (backend-cuda `inputs`, the rs section): a lane each, where its rows
 // land in its rs buffer pages and which of those pages' rows it replays
 // ahead of its own. Every address a kernel below writes or reads through
 // the tables is data, so one recorded body serves any slot assignment.

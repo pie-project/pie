@@ -1,5 +1,5 @@
 // Tensor-parallel exchange kernels over a group's shared slots
-// (engine-metal `tp`): every rank's slots lie `[rank][slot]` in one buffer
+// (backend-metal `tp`): every rank's slots lie `[rank][slot]` in one buffer
 // bound from the exchange's parity. Sums run in rank order and accumulate in
 // f32, so every rank lands the same bits.
 #include <metal_stdlib>

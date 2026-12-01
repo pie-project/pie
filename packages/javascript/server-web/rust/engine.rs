@@ -39,7 +39,7 @@ pub fn parse_config(text: &str) -> Result<(Settings, String)> {
 }
 
 pub async fn request(doc: String) -> Result<Device> {
-    let (adapter, device, queue) = engine_wgpu::request_device(doc.as_bytes())
+    let (adapter, device, queue) = backend_wgpu::request_device(doc.as_bytes())
         .await
         .map_err(|e| anyhow!("{e}"))?;
     let info = adapter.get_info();
@@ -62,7 +62,7 @@ pub async fn request(doc: String) -> Result<Device> {
 }
 
 pub fn open(device: Device) -> Result<server::backend::DriverBox> {
-    engine_wgpu::open_with_device(
+    backend_wgpu::open_with_device(
         device.doc.as_bytes(),
         runtime::engine::load::contract_for,
         device.adapter,

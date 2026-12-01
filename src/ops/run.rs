@@ -111,7 +111,7 @@ pub fn curated_roots() -> Vec<PathBuf> {
         .collect();
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors() {
-            let candidate = ancestor.join("examples");
+            let candidate = ancestor.join("inferlets");
             if candidate.join("Cargo.toml").is_file() {
                 roots.push(candidate);
                 break;

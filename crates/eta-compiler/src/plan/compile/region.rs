@@ -66,7 +66,7 @@ pub(crate) fn singleton_partition(stage: &NormalizedStage, index: &StageIndex) -
 
 /// The most cells of a value one block covers in a single pass, a thread a
 /// cell: the most threads a block launches with on CUDA and HIP (their
-/// launch limit, engine-cuda's `MAX_BLOCK_THREADS`; a Metal region's 512
+/// launch limit, backend-cuda's `MAX_BLOCK_THREADS`; a Metal region's 512
 /// threads cover it two cells a thread). A device fact, not a tuned cut.
 pub(crate) const BLOCK_CELLS: u64 = 1024;
 

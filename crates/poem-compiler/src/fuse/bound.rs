@@ -1,7 +1,7 @@
 //! Canonical match-time [`BoundCall`] construction for all 61 fusion symbols.
 //!
 //! Populates `Realization::call` directly from each matched [`Match`] so
-//! backends (`engine-cuda`, `engine-metal`, `engine-gpu`, `engine-xla`) and
+//! backends (`backend-cuda`, `backend-metal`, `backend-gpu`, `backend-xla`) and
 //! drop-in kernels never re-parse `&trace.nodes[cover.span]` at dispatch time.
 //!
 //! Slot positions (`ins`, `outs`, `attrs`) are fixed per symbol across all

@@ -41,7 +41,7 @@ const OUT_OF_BOUNDS : u32 = 0xB5u;
 //   2. Every table index starts from words the host wrote and no guest
 //      store reaches (a value id from an op's params, an op from the step's
 //      record, a constant word), checked at registration against the
-//      stage's own counts (engine_gpu's plan_tables_valid), so a table read
+//      stage's own counts (backend_gpu's plan_tables_valid), so a table read
 //      stays in the instance's own table.
 //   3. The bases come from the step's record, which the host writes: a bind
 //      refuses a base whose table, status or heap runs outside the

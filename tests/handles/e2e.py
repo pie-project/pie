@@ -5,7 +5,7 @@
         --ctx 512 --budget-device <weights + fires + 176MiB>
 
 Build first: `pie` for the engine, `working-set-handles` for wasm32-wasip3 in
-examples/, and `--example handles` of pie-client for t_clients. A token here is drawn by position, so a turn split across
+inferlets/, and `--example handles` of pie-client for t_clients. A token here is drawn by position, so a turn split across
 processes must draw exactly what one process does. A working set on the device
 takes its kv pages, an rs list slot and its fixed record from one pool: on
 Qwen3.5-0.8B a pool of 176MiB holds 9 or so of t_evict's 470-token sets, short
@@ -27,7 +27,7 @@ from pie_client.client import HandleError
 PIE = Path(os.environ.get("PIE_BIN", ROOT / "target/release/pie"))
 HOME = Path(os.environ["PIE_HOME"])  # a home of its own: `pie config init`, then
                                      # `pie model import`; languages/ for t_script
-EX = ROOT / "examples/target/wasm32-wasip3/release"
+EX = ROOT / "inferlets/target/wasm32-wasip3/release"
 a = argparse.ArgumentParser()
 a.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
 a.add_argument("--ctx", type=int, default=0)

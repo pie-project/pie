@@ -1,0 +1,103 @@
+//! The shared GPU suite (`crates/backend-gpu/suite`) on the first Vulkan
+//! device (a software one such as lavapipe will do).
+
+#![cfg(feature = "vulkan")]
+
+/// What the suite takes from this backend.
+mod backend {
+    pub use backend_gpu::serve::{Clips, Lane};
+    pub use backend_vulkan::api::DeviceBoot;
+    pub use backend_vulkan::device::{Api, Buffer, Context, Pipelines};
+    pub use backend_vulkan::encode::Sink;
+
+    pub type Handles = backend_gpu::Handles<Api>;
+    pub type Shell = backend_gpu::serve::Shell<Api>;
+    pub type Boot<'a> = backend_gpu::serve::Boot<'a, Api>;
+    pub type Seated<'a> = backend_gpu::serve::Seated<'a, Api>;
+    /// The backend's engine.
+    pub type Engine = backend_gpu::api::Gpu<Api>;
+
+    /// Every frame this thread waits on from here timed by the device's
+    /// timestamps (`on`), or no longer.
+    pub fn watch_frames(on: bool) {
+        backend_vulkan::encode::profile_kernels(on);
+        let _ = backend_vulkan::encode::take_longest_frame_span_ns();
+    }
+
+    /// The longest device span of a frame this thread waited on since
+    /// [`watch_frames`]; `None` where the backend times none.
+    pub fn longest_frame_ns() -> Option<u64> {
+        Some(backend_vulkan::encode::take_longest_frame_span_ns())
+    }
+
+    pub const NAME: &str = "vulkan";
+    pub const PLATFORM: poem::Platform = poem::Platform::Vulkan;
+    /// Kernels compile to SPIR-V: the register-tiled and cooperative-matrix
+    /// rungs, and the subgroup tiers everywhere, are its own.
+    pub const SPIRV: bool = true;
+
+    /// Where the logits gates write their rows, keep their fixtures, and
+    /// read the pool's chunk size.
+    pub const LOGITS: &str = "PIE_VK_LOGITS";
+    pub const FIXTURES: &str = "PIE_VK_FIXTURES";
+    pub const CHUNK: &str = "PIE_VK_CHUNK";
+
+    /// What a test's load takes: the whole device.
+    pub const ALLOWANCE: engine::Allowance = engine::Allowance::WHOLE;
+
+    /// The narrowest subgroup the device runs.
+    pub fn subgroup(device: &Context) -> u32 {
+        device.chip().subgroup
+    }
+
+    pub fn coopmat(device: &Context) -> bool {
+        device.chip().coopmat
+    }
+
+    /// The device profile's moe tile rows and sorted rows for `pairs` routes
+    /// over `experts`, and its sort's lanes.
+    pub fn moe_rows(device: &Context, pairs: u32, experts: u32) -> (u32, u32, u32) {
+        use backend_gpu::backend::Tactics as _;
+        let (profile, _) = backend_vulkan::chip::resolve(&device.chip(), None);
+        let tuning =
+            backend_vulkan::tuning::Tuning::new(profile, backend_vulkan::tuning::Limits::ASSUMED);
+        (
+            tuning.moe_tile_rows(pairs, experts),
+            tuning.moe_sorted_rows(pairs, experts),
+            tuning.sort_lanes(),
+        )
+    }
+}
+
+/// A test of a SPIR-V-only form: it runs here.
+macro_rules! spirv_only {
+    ($test:item) => {
+        $test
+    };
+}
+
+#[path = "../../../backend-gpu/suite/attn/mod.rs"]
+mod attn;
+#[path = "../../../backend-gpu/suite/collective/mod.rs"]
+mod collective;
+#[path = "../../../backend-gpu/suite/conv/mod.rs"]
+mod conv;
+#[path = "../../../backend-gpu/suite/elemwise/mod.rs"]
+mod elemwise;
+mod fills_verified;
+#[path = "../../../backend-gpu/suite/gather/mod.rs"]
+mod gather;
+#[path = "../../../backend-gpu/suite/gpu.rs"]
+mod gpu;
+#[path = "../../../backend-gpu/suite/linear/mod.rs"]
+mod linear;
+#[path = "../../../backend-gpu/suite/model_logits.rs"]
+mod model_logits;
+mod rates_bound;
+mod replay;
+#[path = "../../../backend-gpu/suite/runtime/mod.rs"]
+mod runtime;
+#[path = "../../../backend-gpu/suite/sampling/mod.rs"]
+mod sampling;
+#[path = "../../../backend-gpu/suite/ssm/mod.rs"]
+mod ssm;

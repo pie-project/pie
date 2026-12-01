@@ -10,7 +10,7 @@
 // - `PIE_COPY_RUNS`: runs of words between the pool's segments and two arena
 //   buffers, the runs in the fire block.
 // - `PIE_COPY_REGIONS`: runs of words, each `(from, to, words)` of a table
-//   that lies in engine-vulkan's fire block, a run a grid row (`y`): a fire's
+//   that lies in backend-vulkan's fire block, a run a grid row (`y`): a fire's
 //   readout moves by values the host writes, under commands that stay.
 // - `PIE_GATHER`: `out[i] = in[rows[i]]`; `PIE_SCATTER`: `out[rows[i]] =
 //   in[i]`; `PIE_SCATTER_LIVE`: the same, skipping a negative row.
@@ -121,7 +121,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #elif defined(PIE_COPY_REGIONS)
 
 // `src` may be a pair's score room, which an unpark or an evacuation moves:
-// named `pie_room_*`, engine-vulkan lays it update-after-bind and a replay
+// named `pie_room_*`, backend-vulkan lays it update-after-bind and a replay
 // binds the fire's room there.
 [[vk::binding(0)]] StructuredBuffer<uint> pie_room_src;
 [[vk::binding(1)]] RWStructuredBuffer<uint> dst;

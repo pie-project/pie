@@ -91,6 +91,14 @@ template <typename T>
   o[gid] = static_cast<T>(precise::sqrt(float(x[gid])));
 }
 
+template <typename T>
+[[kernel]] void act_abs(
+    const device T* x  [[buffer(0)]],
+    device T* o        [[buffer(1)]],
+    uint gid           [[thread_position_in_grid]]) {
+  o[gid] = static_cast<T>(fabs(float(x[gid])));
+}
+
 // erf to 1.5e-7 (Abramowitz & Stegun 7.1.26).
 inline float gelu_erf(float x) {
   const float t = 1.0f / (1.0f + 0.3275911f * fabs(x));
@@ -123,6 +131,8 @@ instantiate_activation(act_sqrt, bfloat16, bfloat)
 instantiate_activation(act_sqrt, float32, float)
 instantiate_activation(act_gelu, bfloat16, bfloat)
 instantiate_activation(act_gelu, float32, float)
+instantiate_activation(act_abs, bfloat16, bfloat)
+instantiate_activation(act_abs, float32, float)
 
 // SnakeBeta in place, `x + sin²(x·e^alpha) / (e^beta + 1e-9)`; `alpha` and
 // `beta` are f32 logs, one a channel of the `width`-wide rows.

@@ -49,20 +49,20 @@ fn open_cuda_profile(
     match toml_override {
         None => open_cuda(cache_dir),
         Some(overrides) => {
-            let boot = engine_cuda::DeviceBoot {
+            let boot = backend_cuda::DeviceBoot {
                 ordinal: 0,
-                world: engine_cuda::World::default(),
+                world: backend_cuda::World::default(),
                 comm: None,
-                knobs: engine_cuda::Knobs {
+                knobs: backend_cuda::Knobs {
                     measuring: engine::rates::Measuring::Skip,
-                    chip: Some(engine_cuda::chip::profile(overrides)),
+                    chip: Some(backend_cuda::chip::profile(overrides)),
                     ..Default::default()
                 },
                 cache_dir: Some(cache_dir.to_path_buf()),
             };
             Box::new(
-                engine_cuda::open(boot, runtime::engine::load::contract_for)
-                    .expect("open engine_cuda with profile override"),
+                backend_cuda::open(boot, runtime::engine::load::contract_for)
+                    .expect("open backend_cuda with profile override"),
             )
         }
     }

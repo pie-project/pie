@@ -33,7 +33,10 @@ fn census(t: &Trace) -> (usize, usize, usize, usize) {
             _ => {}
         }
         if let Some((_, m)) = poem_ir::decode_sink_prefix(&t.nodes[i..]) {
-            sinks += usize::from(!matches!(t.values[m.sink.0 as usize].def, poem::Def::Weight(_)));
+            sinks += usize::from(!matches!(
+                t.values[m.sink.0 as usize].def,
+                poem::Def::Weight(_)
+            ));
         }
     }
     (kv, convs, own, sinks)

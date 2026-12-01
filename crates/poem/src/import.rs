@@ -977,6 +977,56 @@ fn stored_raw(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
     ))
 }
 
+/// Whether `name` holds e4m3 codes beside the block exponents (or factors)
+/// a cast straight from it reads them through: DeepSeek's `{stem}.scale`
+/// (e8m0), or a `{name}_scale_inv` beside.
+fn stored_fp8_scaled(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
+    if stored_encoding(src, name)? != Encoding::Raw(DType::E4m3) {
+        return Ok(false);
+    }
+    let inv = src.get(&format!("{name}_scale_inv")).is_some_and(|_| {
+        stored_encoding(src, &format!("{name}_scale_inv")).ok() != Some(Encoding::Raw(DType::U8))
+    });
+    let scale = name.strip_suffix(".weight").is_some_and(|stem| {
+        stored_encoding(src, &format!("{stem}.scale")).ok() == Some(Encoding::Raw(DType::E8m0))
+    });
+    Ok(inv || scale)
+}
+
+/// `w`, a quantized weight read from block-scaled fp8 legs `parts`: each leg
+/// cast straight from the checkpoint to bf16 (the cast reads its block
+/// exponents), in a tensor of its own, the legs joined along their rows and
+/// encoded once to `w`'s grouping.
+fn fp8_widened_encoded(w: &Weight, parts: &[String]) -> Result<Vec<TensorContract>, Error> {
+    let bf16 = encoding(Dtype::Bf16);
+    let axis = if parts.len() > 1 { pack_axis(w) } else { 0 };
+    let mut tensors = Vec::with_capacity(parts.len() + 1);
+    let mut legs = Vec::with_capacity(parts.len());
+    for (at, part) in parts.iter().enumerate() {
+        let leg = format!("{}.bf16.{at}", w.name);
+        tensors.push(
+            TensorContract::inferred(
+                leg.clone(),
+                Expr::src(part.clone()).cast(bf16.clone()),
+                bf16.clone(),
+            )
+            .internal(),
+        );
+        legs.push(Expr::out(leg));
+    }
+    let values = if legs.len() == 1 {
+        legs.pop().expect("one leg")
+    } else {
+        Expr::concat(axis, legs)
+    };
+    tensors.push(TensorContract::inferred(
+        w.name.clone(),
+        values.cast(grouped(w)),
+        grouped(w),
+    ));
+    Ok(tensors)
+}
+
 fn stored_block(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
     Ok(match stored_encoding(src, name)? {
         Encoding::Quant(spec) => spec.scheme.is_self_contained(),
@@ -1188,6 +1238,14 @@ fn planes(
     if matches!(encoding(w.dtype), Encoding::Raw(_)) && stored_mlx_codes(src, &from)? {
         return affine_decoded(src, w, from);
     }
+    if stored_fp8_scaled(src, &from)? && matches!(encoding(w.dtype), Encoding::Quant(_)) {
+        let from = std::slice::from_ref(&from);
+        if placed_road_covers(w) {
+            return placed_from_encode(w, |canon| fp8_widened_encoded(canon, from));
+        }
+        placed_wants_its_own_order(w, "block-scaled fp8 codes")?;
+        return fp8_widened_encoded(w, from);
+    }
     match w.dtype {
         Dtype::U4g64tiled => tiled_planes(src, w, vec![from]),
         Dtype::U4g64
@@ -1243,6 +1301,16 @@ fn planes_fused(
         }
         placed_wants_its_own_order(w, "self-contained blocks to fuse")?;
         return reencoded_from_block(src, w, legs(w));
+    }
+    if parts.iter().try_fold(true, |all, part| {
+        Ok::<bool, Error>(all && stored_fp8_scaled(src, part)?)
+    })? && matches!(encoding(w.dtype), Encoding::Quant(_))
+    {
+        if placed_road_covers(w) {
+            return placed_from_encode(w, |canon| fp8_widened_encoded(canon, &parts));
+        }
+        placed_wants_its_own_order(w, "block-scaled fp8 codes to fuse")?;
+        return fp8_widened_encoded(w, &parts);
     }
     match w.dtype {
         Dtype::U4g64tiled => tiled_planes(src, w, parts),

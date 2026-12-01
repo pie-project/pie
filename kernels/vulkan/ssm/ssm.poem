@@ -1,6 +1,6 @@
 # Vulkan SPIR-V SSM Kernel Manifest (`kernels/vulkan/ssm/ssm.poem`).
 # Aligned 1:1 with compiled Slang entrypoints, storage bindings, and `Params` uniform layouts
-# in `kernels/include/slang_common/` (`crates/engine-gpu/src/kernels_slang/`).
+# in `kernels/include/slang_common/` (`crates/backend-gpu/src/kernels_slang/`).
 
 def _vk_gdn_gates(call, dev):
     total = call.cols("ba")

@@ -1,6 +1,6 @@
 // Beam page lists: a beam group's
 // head step, on the device in the fire's own command buffer ahead of its
-// first append or read. The Metal port of engine-cuda's `beam_step` and
+// first append or read. The Metal port of backend-cuda's `beam_step` and
 // `copy_pages` (kernels-cuda/kernels/runtime/channel.cu): the same state
 // layout, the same run records (every address a GPU virtual address), the
 // same fault codes.

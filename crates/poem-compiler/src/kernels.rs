@@ -699,7 +699,7 @@ mod tests {
                         spec.symbol
                     );
                 };
-                // `kernels/metal/arms.poem` declares covers engine-metal's Rust
+                // `kernels/metal/arms.poem` declares covers backend-metal's Rust
                 // arms fire: its configure launches nothing by design (a
                 // stopgap its own test pins, each entry to become a manifest).
                 if target == "metal" && cfg.manifest_path.ends_with("arms.poem") {
@@ -792,11 +792,12 @@ mod tests {
                     call.attrs.insert("per_head".into(), BoundAttr::Bool(false));
                 }
                 call.attrs.insert("threshold".into(), BoundAttr::F32(8.0));
-                let set_slot = |c: &mut CallSnapshot, name: &str, dt: Dtype, rows: u32, cols: u32| {
-                    c.dtypes.insert(name.into(), dt);
-                    c.rows.insert(name.into(), rows);
-                    c.cols.insert(name.into(), cols);
-                };
+                let set_slot =
+                    |c: &mut CallSnapshot, name: &str, dt: Dtype, rows: u32, cols: u32| {
+                        c.dtypes.insert(name.into(), dt);
+                        c.rows.insert(name.into(), rows);
+                        c.cols.insert(name.into(), cols);
+                    };
                 match spec.symbol.as_str() {
                     "sampling.argmax" => {
                         set_slot(&mut call, "y", Dtype::I32, 16, 4);
@@ -835,7 +836,8 @@ mod tests {
                         call.attrs.insert("ft".into(), BoundAttr::U32(1));
                         call.attrs.insert("fh".into(), BoundAttr::U32(2));
                         call.attrs.insert("fw".into(), BoundAttr::U32(2));
-                        call.attrs.insert("keep_first".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("keep_first".into(), BoundAttr::Bool(false));
                     }
                     "conv.pixel_shuffle" | "conv.unpatchify" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
@@ -906,11 +908,13 @@ mod tests {
                         call.attrs.insert("ph".into(), BoundAttr::U32(0));
                         call.attrs.insert("pw".into(), BoundAttr::U32(0));
                         call.attrs.insert("causal".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("replicate".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("replicate".into(), BoundAttr::Bool(false));
                         call.attrs.insert("dt".into(), BoundAttr::U32(1));
                         call.attrs.insert("dh".into(), BoundAttr::U32(1));
                         call.attrs.insert("dw".into(), BoundAttr::U32(1));
-                        call.attrs.insert("depthwise".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("depthwise".into(), BoundAttr::Bool(false));
                         call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
                     }
                     "conv.grid" => {
@@ -1094,10 +1098,12 @@ mod tests {
                         call.attrs.insert("lanes".into(), BoundAttr::U32(0));
                         call.attrs.insert("ngram".into(), BoundAttr::U32(3));
                         call.attrs.insert("heads".into(), BoundAttr::U32(8));
-                        call.attrs.insert("heads_per_ngram".into(), BoundAttr::U32(4));
+                        call.attrs
+                            .insert("heads_per_ngram".into(), BoundAttr::U32(4));
                         call.attrs.insert("eos".into(), BoundAttr::U32(0));
                         call.attrs.insert("atoms".into(), BoundAttr::U32(1));
-                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("write_state".into(), BoundAttr::Bool(true));
                     }
                     "ssm.dyn_conv" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 64);
@@ -1121,7 +1127,8 @@ mod tests {
                         call.attrs.insert("chunked".into(), BoundAttr::Bool(false));
                         call.attrs.insert("lanes".into(), BoundAttr::U32(0));
                         call.attrs.insert("atoms".into(), BoundAttr::U32(128));
-                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("write_state".into(), BoundAttr::Bool(true));
                         call.attrs.insert("vec8_ok".into(), BoundAttr::Bool(true));
                     }
                     "ssm.gated_delta" => {
@@ -1133,13 +1140,17 @@ mod tests {
                         call.attrs.insert("v_heads".into(), BoundAttr::U32(2));
                         call.attrs.insert("k_dim".into(), BoundAttr::U32(128));
                         call.attrs.insert("v_dim".into(), BoundAttr::U32(128));
-                        call.attrs.insert("q_scale".into(), BoundAttr::F32(0.08838835));
+                        call.attrs
+                            .insert("q_scale".into(), BoundAttr::F32(0.08838835));
                         call.attrs.insert("chunked".into(), BoundAttr::Bool(false));
                         call.attrs.insert("lanes".into(), BoundAttr::U32(0));
-                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
-                        call.attrs.insert("fused_decay".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("write_state".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("fused_decay".into(), BoundAttr::Bool(false));
                         call.attrs.insert("fused_ok".into(), BoundAttr::Bool(true));
-                        call.attrs.insert("fla_aligned".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("fla_aligned".into(), BoundAttr::Bool(true));
                     }
                     "ssm.kda" => {
                         set_slot(&mut call, "mixed", Dtype::Bf16, 16, 768);
@@ -1155,7 +1166,8 @@ mod tests {
                         call.attrs.insert("gate_floor".into(), BoundAttr::F32(0.0));
                         call.attrs.insert("chunked".into(), BoundAttr::Bool(false));
                         call.attrs.insert("lanes".into(), BoundAttr::U32(0));
-                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("write_state".into(), BoundAttr::Bool(true));
                     }
                     "ssm.mamba2" => {
                         set_slot(&mut call, "xbc", Dtype::Bf16, 16, 512);
@@ -1173,7 +1185,8 @@ mod tests {
                         call.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
                         call.attrs.insert("chunked".into(), BoundAttr::Bool(false));
                         call.attrs.insert("lanes".into(), BoundAttr::U32(0));
-                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("write_state".into(), BoundAttr::Bool(true));
                     }
                     "elemwise.rope" => {
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 256);
@@ -1181,12 +1194,14 @@ mod tests {
                         set_slot(&mut call, "positions", Dtype::I32, 16, 1);
                         set_slot(&mut call, "q_out", Dtype::Bf16, 16, 256);
                         set_slot(&mut call, "k_out", Dtype::Bf16, 16, 128);
-                        call.attrs.insert("mode".into(), BoundAttr::Str("full".into()));
+                        call.attrs
+                            .insert("mode".into(), BoundAttr::Str("full".into()));
                         call.attrs.insert("head_dim".into(), BoundAttr::U32(64));
                         call.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
                         call.attrs.insert("span".into(), BoundAttr::U32(32));
                         call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
-                        call.attrs.insert("interleaved".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("interleaved".into(), BoundAttr::Bool(false));
                         call.attrs.insert("inverse".into(), BoundAttr::Bool(false));
                         call.attrs.insert("s0".into(), BoundAttr::U32(0));
                         call.attrs.insert("s1".into(), BoundAttr::U32(0));
@@ -1194,7 +1209,8 @@ mod tests {
                         call.attrs.insert("factor".into(), BoundAttr::F32(1.0));
                         call.attrs.insert("low_dim".into(), BoundAttr::F32(0.0));
                         call.attrs.insert("high_dim".into(), BoundAttr::F32(0.0));
-                        call.attrs.insert("attention_factor".into(), BoundAttr::F32(1.0));
+                        call.attrs
+                            .insert("attention_factor".into(), BoundAttr::F32(1.0));
                         call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
                     }
                     "elemwise.rope_axes" => {
@@ -1218,13 +1234,16 @@ mod tests {
                         set_slot(&mut call, "y", Dtype::F32, 8, 31);
                         call.attrs.insert("max_len".into(), BoundAttr::U32(16));
                         call.attrs.insert("num_buckets".into(), BoundAttr::U32(32));
-                        call.attrs.insert("bidirectional".into(), BoundAttr::Bool(true));
-                        call.attrs.insert("log_ratio".into(), BoundAttr::F32(2.7725887));
+                        call.attrs
+                            .insert("bidirectional".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("log_ratio".into(), BoundAttr::F32(2.7725887));
                     }
                     "elemwise.unary" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
                         set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
-                        call.attrs.insert("op".into(), BoundAttr::Str("silu".into()));
+                        call.attrs
+                            .insert("op".into(), BoundAttr::Str("silu".into()));
                         call.attrs.insert("fan".into(), BoundAttr::U32(1));
                     }
                     "elemwise.binary" => {
@@ -1247,13 +1266,19 @@ mod tests {
                         call.attrs.insert("num_requests".into(), BoundAttr::U32(2));
                         call.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
                         call.attrs.insert("kv_fp8".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_head_stride".into(), BoundAttr::U32(128));
-                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(1024));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 1024));
-                        call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 1024));
+                        call.attrs
+                            .insert("kv_head_stride".into(), BoundAttr::U32(128));
+                        call.attrs
+                            .insert("kv_seq_stride".into(), BoundAttr::U32(1024));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 1024));
+                        call.attrs
+                            .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 1024));
                     }
                     "attn.dense" => {
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 1024);
@@ -1262,7 +1287,8 @@ mod tests {
                         set_slot(&mut call, "segments", Dtype::I32, 3, 1);
                         set_slot(&mut call, "o", Dtype::Bf16, 16, 1024);
                         call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
-                        call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+                        call.attrs
+                            .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
                         call.attrs.insert("q_rows".into(), BoundAttr::U32(16));
                         call.attrs.insert("num_segments".into(), BoundAttr::U32(2));
                     }
@@ -1284,7 +1310,8 @@ mod tests {
                         call.attrs.insert("mark".into(), BoundAttr::Bool(true));
                         call.attrs.insert("lanes".into(), BoundAttr::U32(4));
                         call.attrs.insert("atoms".into(), BoundAttr::U32(1));
-                        call.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("write_state".into(), BoundAttr::Bool(true));
                     }
                     "attn.kv_ends" => {
                         set_slot(&mut call, "request_of_token", Dtype::I32, 16, 1);
@@ -1298,11 +1325,16 @@ mod tests {
                         call.attrs.insert("ckv_rows".into(), BoundAttr::U32(16));
                         call.attrs.insert("num_requests".into(), BoundAttr::U32(2));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-                        call.attrs.insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
-                        call.attrs.insert("kv_keys_width".into(), BoundAttr::U32(512));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
-                        call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
+                        call.attrs
+                            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+                        call.attrs
+                            .insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
+                        call.attrs
+                            .insert("kv_keys_width".into(), BoundAttr::U32(512));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+                        call.attrs
+                            .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
                     }
                     "attn.index_block_mean" => {
                         set_slot(&mut call, "boundary_pos", Dtype::I32, 16, 1);
@@ -1312,10 +1344,13 @@ mod tests {
                         call.attrs.insert("ratio".into(), BoundAttr::U32(4));
                         call.attrs.insert("rows".into(), BoundAttr::U32(16));
                         call.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
+                        call.attrs
+                            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_seq_stride".into(), BoundAttr::U32(128));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
                     }
                     "attn.pool_boundary" => {
                         set_slot(&mut call, "positions", Dtype::I32, 16, 1);
@@ -1334,9 +1369,11 @@ mod tests {
                         set_slot(&mut call, "boundary_req", Dtype::I32, 16, 1);
                         call.attrs.insert("rows".into(), BoundAttr::U32(16));
                         call.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
+                        call.attrs
+                            .insert("kv_seq_stride".into(), BoundAttr::U32(128));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
                     }
                     "attn.pool_lse" => {
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 16 * 128);
@@ -1348,12 +1385,16 @@ mod tests {
                         call.attrs.insert("top_k".into(), BoundAttr::U32(0));
                         call.attrs.insert("heads".into(), BoundAttr::U32(16));
                         call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
-                        call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+                        call.attrs
+                            .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
                         call.attrs.insert("o_rows".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(32));
+                        call.attrs
+                            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_seq_stride".into(), BoundAttr::U32(32));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 32));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 32));
                     }
                     "attn.selected" => {
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 32 * 128);
@@ -1361,15 +1402,23 @@ mod tests {
                         set_slot(&mut call, "o", Dtype::Bf16, 16, 32 * 128);
                         call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
                         call.attrs.insert("kv_heads".into(), BoundAttr::U32(4));
-                        call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+                        call.attrs
+                            .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
                         call.attrs.insert("ratio".into(), BoundAttr::U32(16));
                         call.attrs.insert("per_head".into(), BoundAttr::Bool(false));
                         call.attrs.insert("o_rows".into(), BoundAttr::U32(16));
                         call.attrs.insert("num_requests".into(), BoundAttr::U32(2));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_max_pages_per_request".into(), BoundAttr::U32(128));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 4 * 128));
-                        call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 4 * 128));
+                        call.attrs
+                            .insert("kv_max_pages_per_request".into(), BoundAttr::U32(128));
+                        call.attrs.insert(
+                            "kv_page_stride_k_elems".into(),
+                            BoundAttr::U32(16 * 4 * 128),
+                        );
+                        call.attrs.insert(
+                            "kv_page_stride_v_elems".into(),
+                            BoundAttr::U32(16 * 4 * 128),
+                        );
                     }
                     "attn.pool_state_write" => {
                         set_slot(&mut call, "kv", Dtype::Bf16, 16, 512);
@@ -1381,7 +1430,8 @@ mod tests {
                         call.attrs.insert("rows".into(), BoundAttr::U32(16));
                         call.attrs.insert("state_pitch".into(), BoundAttr::U32(512));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
+                        call.attrs
+                            .insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
                     }
                     "attn.pool_gather" => {
                         set_slot(&mut call, "boundary_pos", Dtype::I32, 16, 1);
@@ -1394,7 +1444,8 @@ mod tests {
                         call.attrs.insert("state_pitch".into(), BoundAttr::U32(512));
                         call.attrs.insert("ape_width".into(), BoundAttr::U32(512));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
+                        call.attrs
+                            .insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
                     }
                     "attn.index_topk" => {
                         call.dtypes.remove("weights");
@@ -1402,19 +1453,25 @@ mod tests {
                         call.cols.remove("weights");
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 16 * 128);
                         set_slot(&mut call, "selection", Dtype::I32, 16, 64);
-                        call.attrs.insert("score_kind".into(), BoundAttr::Str("pooled".into()));
+                        call.attrs
+                            .insert("score_kind".into(), BoundAttr::Str("pooled".into()));
                         call.attrs.insert("heads".into(), BoundAttr::U32(16));
                         call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
                         call.attrs.insert("top_k".into(), BoundAttr::U32(64));
                         call.attrs.insert("ratio".into(), BoundAttr::U32(4));
                         call.attrs.insert("rows".into(), BoundAttr::U32(16));
                         call.attrs.insert("num_requests".into(), BoundAttr::U32(2));
-                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
+                        call.attrs
+                            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+                        call.attrs
+                            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_seq_stride".into(), BoundAttr::U32(128));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
-                        call.attrs.insert("kv_max_pages_per_request".into(), BoundAttr::U32(64));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+                        call.attrs
+                            .insert("kv_max_pages_per_request".into(), BoundAttr::U32(64));
                     }
                     "fused.index_rope" => {
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 16 * 128);
@@ -1442,16 +1499,21 @@ mod tests {
                         set_slot(&mut call, "o", Dtype::Bf16, 16, 64 * 512);
                         set_slot(&mut call, "lse", Dtype::F32, 16, 64);
                         call.attrs.insert("heads".into(), BoundAttr::U32(64));
-                        call.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
-                        call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+                        call.attrs
+                            .insert("kv_lora_rank".into(), BoundAttr::U32(512));
+                        call.attrs
+                            .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
                         call.attrs.insert("causal".into(), BoundAttr::Bool(true));
                         call.attrs.insert("window".into(), BoundAttr::U32(0));
                         call.attrs.insert("o_rows".into(), BoundAttr::U32(16));
                         call.attrs.insert("num_requests".into(), BoundAttr::U32(2));
-                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+                        call.attrs
+                            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
-                        call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+                        call.attrs
+                            .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
                     }
                     "fused.qkv_fused_qknorm_rope_vnorm_write" => {
                         set_slot(&mut call, "packed", Dtype::Bf16, 16, (8 + 2 * 2) * 128);
@@ -1461,20 +1523,31 @@ mod tests {
                         set_slot(&mut call, "q_norm", Dtype::Bf16, 1, 128);
                         set_slot(&mut call, "k_norm", Dtype::Bf16, 1, 128);
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 8 * 128);
-                        call.attrs.insert("form".into(), BoundAttr::Str("weighted_v".into()));
+                        call.attrs
+                            .insert("form".into(), BoundAttr::Str("weighted_v".into()));
                         call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
                         call.attrs.insert("q_width".into(), BoundAttr::U32(8 * 128));
-                        call.attrs.insert("kv_width".into(), BoundAttr::U32(2 * 128));
-                        call.attrs.insert("rope_kind".into(), BoundAttr::Str("full".into()));
+                        call.attrs
+                            .insert("kv_width".into(), BoundAttr::U32(2 * 128));
+                        call.attrs
+                            .insert("rope_kind".into(), BoundAttr::Str("full".into()));
                         call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
                         call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
                         call.attrs.insert("kv_cells".into(), BoundAttr::U32(256));
                         call.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 2 * 128));
-                        call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 2 * 128));
+                        call.attrs.insert(
+                            "kv_page_stride_k_elems".into(),
+                            BoundAttr::U32(16 * 2 * 128),
+                        );
+                        call.attrs.insert(
+                            "kv_page_stride_v_elems".into(),
+                            BoundAttr::U32(16 * 2 * 128),
+                        );
                     }
                     "attn.window_sink" => {
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 64 * 512);
@@ -1484,13 +1557,18 @@ mod tests {
                         set_slot(&mut call, "o", Dtype::Bf16, 16, 64 * 512);
                         call.attrs.insert("window".into(), BoundAttr::U32(512));
                         call.attrs.insert("head_dim".into(), BoundAttr::U32(512));
-                        call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.04419417));
+                        call.attrs
+                            .insert("sm_scale".into(), BoundAttr::F32(0.04419417));
                         call.attrs.insert("o_rows".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(512));
+                        call.attrs
+                            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+                        call.attrs
+                            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_seq_stride".into(), BoundAttr::U32(512));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
                     }
                     "fused.hc_gates" => {
                         set_slot(&mut call, "mixes", Dtype::F32, 16, 24);
@@ -1500,7 +1578,8 @@ mod tests {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 256);
                         set_slot(&mut call, "post", Dtype::F32, 16, 4);
                         set_slot(&mut call, "comb", Dtype::F32, 16, 16);
-                        call.attrs.insert("independent".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("independent".into(), BoundAttr::Bool(false));
                         call.attrs.insert("streams".into(), BoundAttr::U32(4));
                         call.attrs.insert("gate_eps".into(), BoundAttr::F32(1e-6));
                         call.attrs.insert("alpha".into(), BoundAttr::F32(2.0));
@@ -1571,19 +1650,22 @@ mod tests {
                         call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
                         call.attrs.insert("temperature".into(), BoundAttr::F32(1.0));
                         call.attrs.insert("next_eps".into(), BoundAttr::F32(1e-6));
-                        call.attrs.insert("next_plus_one".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("next_plus_one".into(), BoundAttr::Bool(false));
                     }
                     "fused.norm_rope" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 4 * 128);
                         set_slot(&mut call, "positions", Dtype::I32, 16, 1);
                         set_slot(&mut call, "weight", Dtype::Bf16, 1, 128);
                         set_slot(&mut call, "q_out", Dtype::Bf16, 16, 4 * 128);
-                        call.attrs.insert("rotated".into(), BoundAttr::Str("last".into()));
+                        call.attrs
+                            .insert("rotated".into(), BoundAttr::Str("last".into()));
                         call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
                         call.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
                         call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
                         call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
-                        call.attrs.insert("interleaved".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("interleaved".into(), BoundAttr::Bool(true));
                         call.attrs.insert("inverse".into(), BoundAttr::Bool(false));
                         call.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
                     }
@@ -1597,13 +1679,18 @@ mod tests {
                         call.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
                         call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
                         call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
-                        call.attrs.insert("interleaved".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("interleaved".into(), BoundAttr::Bool(true));
                         call.attrs.insert("inverse".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
-                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(584));
+                        call.attrs
+                            .insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+                        call.attrs
+                            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_seq_stride".into(), BoundAttr::U32(584));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
                         call.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
                     }
                     "fused.norm_rope_pair" => {
@@ -1619,13 +1706,18 @@ mod tests {
                         call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
                         call.attrs.insert("q_eps".into(), BoundAttr::F32(1e-6));
                         call.attrs.insert("kv_eps".into(), BoundAttr::F32(1e-6));
-                        call.attrs.insert("interleaved".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("interleaved".into(), BoundAttr::Bool(true));
                         call.attrs.insert("inverse".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
-                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(584));
+                        call.attrs
+                            .insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+                        call.attrs
+                            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_seq_stride".into(), BoundAttr::U32(584));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
+                        call.attrs
+                            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
                         call.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
                     }
                     "linear.matmul" => {
@@ -1641,7 +1733,8 @@ mod tests {
                         call.attrs.insert("heads".into(), BoundAttr::U32(8));
                         call.attrs.insert("k".into(), BoundAttr::U32(64));
                         call.attrs.insert("n".into(), BoundAttr::U32(32));
-                        call.attrs.insert("w_transposed".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("w_transposed".into(), BoundAttr::Bool(true));
                     }
                     "linear.group_routes" => {
                         set_slot(&mut call, "routes", Dtype::I32, 16, 4);
@@ -1663,7 +1756,8 @@ mod tests {
                         set_slot(&mut call, "logits", Dtype::Bf16, 16, 64);
                         set_slot(&mut call, "routes", Dtype::I32, 16, 4);
                         set_slot(&mut call, "weights", Dtype::F32, 16, 4);
-                        call.attrs.insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+                        call.attrs
+                            .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
                         call.attrs.insert("experts".into(), BoundAttr::U32(64));
                         call.attrs.insert("top_k".into(), BoundAttr::U32(4));
                     }
@@ -2116,7 +2210,7 @@ mod tests {
                 if next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
                     continue;
                 }
-                if clean[after..].trim_start().chars().next() != Some('(') {
+                if !clean[after..].trim_start().starts_with('(') {
                     continue;
                 }
                 // Confirm `__global__` and `void` precede this `<entry>(` within the signature header
@@ -3269,7 +3363,8 @@ kernel(
             c.attrs.insert("factor".into(), BoundAttr::F32(2.0));
             c.attrs.insert("low_dim".into(), BoundAttr::F32(4.0));
             c.attrs.insert("high_dim".into(), BoundAttr::F32(24.0));
-            c.attrs.insert("attention_factor".into(), BoundAttr::F32(1.07));
+            c.attrs
+                .insert("attention_factor".into(), BoundAttr::F32(1.07));
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
             c
         };
@@ -3308,7 +3403,9 @@ kernel(
             "::pie::elemwise::rope_partial_last_vec",
         );
         let mut last_spread = rope_base("last", false);
-        last_spread.attrs.insert("aligned16".into(), BoundAttr::Bool(false));
+        last_spread
+            .attrs
+            .insert("aligned16".into(), BoundAttr::Bool(false));
         assert_entry(
             "elemwise.rope",
             &last_spread,
@@ -3317,8 +3414,12 @@ kernel(
         let mut last_generic = rope_base("last", false);
         set_slot(&mut last_generic, "q", Dtype::Bf16, 16, 600);
         set_slot(&mut last_generic, "q_out", Dtype::Bf16, 16, 600);
-        last_generic.attrs.insert("head_dim".into(), BoundAttr::U32(600));
-        last_generic.attrs.insert("rotary_dim".into(), BoundAttr::U32(600));
+        last_generic
+            .attrs
+            .insert("head_dim".into(), BoundAttr::U32(600));
+        last_generic
+            .attrs
+            .insert("rotary_dim".into(), BoundAttr::U32(600));
         assert_entry(
             "elemwise.rope",
             &last_generic,
@@ -3371,8 +3472,10 @@ kernel(
             set_slot(&mut c, "y", Dtype::F32, 8, 31);
             c.attrs.insert("max_len".into(), BoundAttr::U32(16));
             c.attrs.insert("num_buckets".into(), BoundAttr::U32(32));
-            c.attrs.insert("bidirectional".into(), BoundAttr::Bool(true));
-            c.attrs.insert("log_ratio".into(), BoundAttr::F32(2.7725887));
+            c.attrs
+                .insert("bidirectional".into(), BoundAttr::Bool(true));
+            c.attrs
+                .insert("log_ratio".into(), BoundAttr::F32(2.7725887));
             assert_entry(
                 "elemwise.relative_bucket_bias",
                 &c,
@@ -3425,7 +3528,9 @@ kernel(
         set_slot(&mut bcast, "x", Dtype::Bf16, 16, 128);
         set_slot(&mut bcast, "y", Dtype::Bf16, 1, 128);
         set_slot(&mut bcast, "z", Dtype::Bf16, 16, 128);
-        bcast.attrs.insert("op".into(), BoundAttr::Str("add".into()));
+        bcast
+            .attrs
+            .insert("op".into(), BoundAttr::Str("add".into()));
         assert!(
             eval_configure_variants(get_cfg("elemwise.binary"), &bcast, &dev)
                 .unwrap()
@@ -3441,7 +3546,9 @@ kernel(
         };
         set_slot(&mut cast_same, "x", Dtype::Bf16, 16, 128);
         set_slot(&mut cast_same, "y", Dtype::Bf16, 16, 128);
-        cast_same.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        cast_same
+            .attrs
+            .insert("aligned16".into(), BoundAttr::Bool(true));
         assert_entry("elemwise.cast", &cast_same, "::pie::gather::concat_cols");
 
         for (dst_dt, dt_cpp) in [(Dtype::Bf16, "::pie::bf16"), (Dtype::F16, "::pie::f16")] {
@@ -3565,12 +3672,18 @@ kernel(
             c.attrs.insert("kv_bf16".into(), BoundAttr::Bool(!fp8));
             c.attrs.insert("kv_fp8".into(), BoundAttr::Bool(fp8));
             c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(hnd));
-            c.attrs.insert("kv_has_envelopes".into(), BoundAttr::Bool(env));
+            c.attrs
+                .insert("kv_has_envelopes".into(), BoundAttr::Bool(env));
             c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
             c.attrs.insert("kv_head_stride".into(), BoundAttr::U32(128));
-            c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(if hnd { 128 } else { 1024 }));
-            c.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 1024));
-            c.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 1024));
+            c.attrs.insert(
+                "kv_seq_stride".into(),
+                BoundAttr::U32(if hnd { 128 } else { 1024 }),
+            );
+            c.attrs
+                .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 1024));
+            c.attrs
+                .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 1024));
             c
         };
         assert_passes(
@@ -3621,7 +3734,14 @@ kernel(
         }
 
         // 3. attn.voxel — all 6 widths
-        for (w, qpw) in [(64u32, 8), (128, 4), (256, 4), (512, 2), (640, 1), (1024, 1)] {
+        for (w, qpw) in [
+            (64u32, 8),
+            (128, 4),
+            (256, 4),
+            (512, 2),
+            (640, 1),
+            (1024, 1),
+        ] {
             let mut c = CallSnapshot {
                 symbol: "attn.voxel".into(),
                 bucket_rows: 32,
@@ -3633,7 +3753,8 @@ kernel(
             set_slot(&mut c, "grid", Dtype::I32, 2, 4);
             set_slot(&mut c, "o", Dtype::Bf16, 32, w);
             c.attrs.insert("seg_frames".into(), BoundAttr::I32(0));
-            c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+            c.attrs
+                .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
             c.attrs.insert("q_rows".into(), BoundAttr::U32(32));
             c.attrs.insert("lanes".into(), BoundAttr::U32(2));
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
@@ -3678,21 +3799,39 @@ kernel(
         set_slot(&mut mla_bf16, "kv_c", Dtype::Bf16, 8, 512);
         set_slot(&mut mla_bf16, "k_pe", Dtype::Bf16, 8, 64);
         mla_bf16.attrs.insert("ckv_rows".into(), BoundAttr::U32(8));
-        mla_bf16.attrs.insert("num_requests".into(), BoundAttr::U32(2));
-        mla_bf16.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        mla_bf16.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-        mla_bf16.attrs.insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
-        mla_bf16.attrs.insert("kv_keys_width".into(), BoundAttr::U32(512));
-        mla_bf16.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
-        mla_bf16.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
+        mla_bf16
+            .attrs
+            .insert("num_requests".into(), BoundAttr::U32(2));
+        mla_bf16
+            .attrs
+            .insert("kv_page_size".into(), BoundAttr::U32(16));
+        mla_bf16
+            .attrs
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        mla_bf16
+            .attrs
+            .insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
+        mla_bf16
+            .attrs
+            .insert("kv_keys_width".into(), BoundAttr::U32(512));
+        mla_bf16
+            .attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+        mla_bf16
+            .attrs
+            .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
         assert_passes(
             "attn.mla_kv_append",
             &mla_bf16,
             &["::pie::attn::mla::mla_kv_append"],
         );
         let mut mla_fp8 = mla_bf16.clone();
-        mla_fp8.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
-        mla_fp8.attrs.insert("kv_keys_width".into(), BoundAttr::U32(576));
+        mla_fp8
+            .attrs
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+        mla_fp8
+            .attrs
+            .insert("kv_keys_width".into(), BoundAttr::U32(576));
         assert_passes(
             "attn.mla_kv_append",
             &mla_fp8,
@@ -3705,13 +3844,25 @@ kernel(
         };
         set_slot(&mut idx_kv, "kv_c", Dtype::Bf16, 8, 128);
         idx_kv.attrs.insert("ckv_rows".into(), BoundAttr::U32(8));
-        idx_kv.attrs.insert("num_requests".into(), BoundAttr::U32(2));
+        idx_kv
+            .attrs
+            .insert("num_requests".into(), BoundAttr::U32(2));
         idx_kv.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-        idx_kv.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-        idx_kv.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
-        idx_kv.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        idx_kv.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
-        idx_kv.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 128));
+        idx_kv
+            .attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        idx_kv
+            .attrs
+            .insert("kv_seq_stride".into(), BoundAttr::U32(128));
+        idx_kv
+            .attrs
+            .insert("kv_page_size".into(), BoundAttr::U32(16));
+        idx_kv
+            .attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+        idx_kv
+            .attrs
+            .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 128));
         assert_passes(
             "attn.mla_kv_append",
             &idx_kv,
@@ -3732,10 +3883,13 @@ kernel(
         ibm.attrs.insert("ratio".into(), BoundAttr::U32(4));
         ibm.attrs.insert("rows".into(), BoundAttr::U32(8));
         ibm.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-        ibm.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-        ibm.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
+        ibm.attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        ibm.attrs
+            .insert("kv_seq_stride".into(), BoundAttr::U32(128));
         ibm.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        ibm.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+        ibm.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
         assert_passes(
             "attn.index_block_mean",
             &ibm,
@@ -3744,8 +3898,14 @@ kernel(
 
         // 7. attn.pool_boundary — decode & prefill
         for (is_step, exp) in [
-            (true, "::pie::attn::compressed::pool_boundary_decode<::pie::i32>"),
-            (false, "::pie::attn::compressed::pool_boundary_prefill<::pie::i32>"),
+            (
+                true,
+                "::pie::attn::compressed::pool_boundary_decode<::pie::i32>",
+            ),
+            (
+                false,
+                "::pie::attn::compressed::pool_boundary_prefill<::pie::i32>",
+            ),
         ] {
             let mut pb = CallSnapshot {
                 symbol: "attn.pool_boundary".into(),
@@ -3775,9 +3935,11 @@ kernel(
         set_slot(&mut pkv, "boundary_req", Dtype::I32, 8, 1);
         pkv.attrs.insert("rows".into(), BoundAttr::U32(8));
         pkv.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-        pkv.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
+        pkv.attrs
+            .insert("kv_seq_stride".into(), BoundAttr::U32(128));
         pkv.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        pkv.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+        pkv.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
         assert_passes(
             "attn.pool_kv_append",
             &pkv,
@@ -3786,9 +3948,21 @@ kernel(
 
         // 9. attn.pool_lse — MMA & scalar, dense & selected
         for (mma, sel, exp) in [
-            (true, false, "::pie::attn::compressed::pool_lse_mma<128, false>"),
-            (true, true, "::pie::attn::compressed::pool_lse_mma<128, true>"),
-            (false, false, "::pie::attn::compressed::pool_lse_paged<false>"),
+            (
+                true,
+                false,
+                "::pie::attn::compressed::pool_lse_mma<128, false>",
+            ),
+            (
+                true,
+                true,
+                "::pie::attn::compressed::pool_lse_mma<128, true>",
+            ),
+            (
+                false,
+                false,
+                "::pie::attn::compressed::pool_lse_paged<false>",
+            ),
             (false, true, "::pie::attn::compressed::pool_lse_paged<true>"),
         ] {
             let mut pl = CallSnapshot {
@@ -3805,15 +3979,19 @@ kernel(
             set_slot(&mut pl, "o", Dtype::Bf16, 8, 16 * 128);
             set_slot(&mut pl, "lse", Dtype::F32, 8, 16);
             pl.attrs.insert("ratio".into(), BoundAttr::U32(4));
-            pl.attrs.insert("top_k".into(), BoundAttr::U32(if sel { 64 } else { 0 }));
+            pl.attrs
+                .insert("top_k".into(), BoundAttr::U32(if sel { 64 } else { 0 }));
             pl.attrs.insert("heads".into(), BoundAttr::U32(16));
             pl.attrs.insert("head_dim".into(), BoundAttr::U32(128));
-            pl.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+            pl.attrs
+                .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
             pl.attrs.insert("o_rows".into(), BoundAttr::U32(8));
-            pl.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+            pl.attrs
+                .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
             pl.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(32));
             pl.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-            pl.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 32));
+            pl.attrs
+                .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 32));
             pl.tuning.insert("pool_mma".into(), BoundAttr::Bool(mma));
             assert_passes("attn.pool_lse", &pl, &[exp]);
         }
@@ -3830,17 +4008,26 @@ kernel(
             set_slot(&mut c, "o", Dtype::Bf16, o_rows, 32 * 128);
             c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
             c.attrs.insert("kv_heads".into(), BoundAttr::U32(4));
-            c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+            c.attrs
+                .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
             c.attrs.insert("ratio".into(), BoundAttr::U32(16));
             c.attrs.insert("per_head".into(), BoundAttr::Bool(false));
             c.attrs.insert("o_rows".into(), BoundAttr::U32(o_rows));
             c.attrs.insert("num_requests".into(), BoundAttr::U32(1));
             c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-            c.attrs.insert("kv_max_pages_per_request".into(), BoundAttr::U32(128));
-            c.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 4 * 128));
-            c.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 4 * 128));
+            c.attrs
+                .insert("kv_max_pages_per_request".into(), BoundAttr::U32(128));
+            c.attrs.insert(
+                "kv_page_stride_k_elems".into(),
+                BoundAttr::U32(16 * 4 * 128),
+            );
+            c.attrs.insert(
+                "kv_page_stride_v_elems".into(),
+                BoundAttr::U32(16 * 4 * 128),
+            );
             c.tuning.insert("selected_mma".into(), BoundAttr::Bool(mma));
-            c.tuning.insert("selected_cluster".into(), BoundAttr::U32(cluster));
+            c.tuning
+                .insert("selected_cluster".into(), BoundAttr::U32(cluster));
             c
         };
         assert_passes(
@@ -3905,7 +4092,10 @@ kernel(
                 panic!("{sym} expected LaunchPass");
             };
             assert_eq!(pass.entry, exp_entry);
-            assert_eq!(pass.programmatic, exp_pdl, "{sym} `{exp_entry}` programmatic mismatch");
+            assert_eq!(
+                pass.programmatic, exp_pdl,
+                "{sym} `{exp_entry}` programmatic mismatch"
+            );
             let src = builtin_kernel_source(&pass.source)
                 .unwrap_or_else(|| panic!("{sym} missing embedded source `{}`", pass.source));
             let base = pass
@@ -3989,7 +4179,8 @@ kernel(
             c.attrs.insert("heads".into(), BoundAttr::U32(16));
             c.attrs.insert("k".into(), BoundAttr::U32(128));
             c.attrs.insert("n".into(), BoundAttr::U32(64));
-            c.attrs.insert("w_transposed".into(), BoundAttr::Bool(trans_b));
+            c.attrs
+                .insert("w_transposed".into(), BoundAttr::Bool(trans_b));
             assert_blas(
                 "linear.batched_matmul",
                 &c,
@@ -4007,7 +4198,12 @@ kernel(
         };
         set_slot(&mut gr, "routes", Dtype::I32, 8, 4);
         gr.attrs.insert("groups".into(), BoundAttr::U32(4));
-        assert_launch("linear.group_routes", &gr, "::pie::linear::group_routes", false);
+        assert_launch(
+            "linear.group_routes",
+            &gr,
+            "::pie::linear::group_routes",
+            false,
+        );
 
         // 4. linear.matmul_grouped
         let mut mg = CallSnapshot {
@@ -4037,7 +4233,8 @@ kernel(
             set_slot(&mut c, "logits", dt, 8, experts);
             set_slot(&mut c, "routes", Dtype::I32, 8, top_k);
             set_slot(&mut c, "weights", Dtype::F32, 8, top_k);
-            c.attrs.insert("score_kind".into(), BoundAttr::Str(sk.into()));
+            c.attrs
+                .insert("score_kind".into(), BoundAttr::Str(sk.into()));
             c.attrs.insert("experts".into(), BoundAttr::U32(experts));
             c.attrs.insert("top_k".into(), BoundAttr::U32(top_k));
             c.attrs.insert("renormalize".into(), BoundAttr::Bool(true));
@@ -4124,7 +4321,9 @@ kernel(
         set_slot(&mut mc_vec8, "routed", Dtype::Bf16, 32, 512);
         set_slot(&mut mc_vec8, "weights", Dtype::F32, 8, 4);
         set_slot(&mut mc_vec8, "y", Dtype::Bf16, 8, 512);
-        mc_vec8.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        mc_vec8
+            .attrs
+            .insert("aligned16".into(), BoundAttr::Bool(true));
         mc_vec8.tuning.insert("pdl".into(), BoundAttr::Bool(true));
         assert_launch(
             "linear.moe_combine",
@@ -4133,7 +4332,9 @@ kernel(
             true,
         );
         let mut mc_scalar = mc_vec8.clone();
-        mc_scalar.attrs.insert("aligned16".into(), BoundAttr::Bool(false));
+        mc_scalar
+            .attrs
+            .insert("aligned16".into(), BoundAttr::Bool(false));
         assert_launch(
             "linear.moe_combine",
             &mc_scalar,
@@ -4148,7 +4349,9 @@ kernel(
         set_slot(&mut mc_add, "routed", Dtype::Bf16, 32, 512);
         set_slot(&mut mc_add, "shared", Dtype::Bf16, 8, 512);
         set_slot(&mut mc_add, "y", Dtype::Bf16, 8, 512);
-        mc_add.attrs.insert("aligned16".into(), BoundAttr::Bool(false));
+        mc_add
+            .attrs
+            .insert("aligned16".into(), BoundAttr::Bool(false));
         assert_launch(
             "linear.moe_combine",
             &mc_add,
@@ -4211,51 +4414,49 @@ kernel(
             max_smem_optin: 232448,
             ..dev.clone()
         };
-        let assert_plan_abi = |sym: &str,
-                               call: &CallSnapshot,
-                               d: &DevSnapshot,
-                               exp_entries: &[Option<&str>]| {
-            let plan = eval_configure_variants(get_cfg(sym), call, d)
-                .unwrap_or_else(|e| panic!("{sym} errored: {e}"))
-                .unwrap_or_else(|| panic!("{sym} unexpectedly declined"));
-            assert_eq!(
-                plan.passes.len(),
-                exp_entries.len(),
-                "{sym} pass count mismatch"
-            );
-            for (pass, exp) in plan.passes.iter().zip(exp_entries.iter()) {
-                match (pass, exp) {
-                    (PassOp::Launch(lp), Some(exp_entry)) => {
-                        assert_eq!(lp.entry, *exp_entry, "{sym} entry mismatch");
-                        let src = builtin_kernel_source(&lp.source).unwrap_or_else(|| {
-                            panic!("{sym} missing embedded source `{}`", lp.source)
-                        });
-                        let base = lp
-                            .entry
-                            .split('<')
-                            .next()
-                            .unwrap_or(&lp.entry)
-                            .rsplit("::")
-                            .next()
-                            .unwrap_or(&lp.entry);
-                        let param_cnt = abi_check::cuda_or_hip_param_count(src, base)
-                            .unwrap_or_else(|| {
-                                panic!("{sym} could not parse `{base}` in `{}`", lp.source)
+        let assert_plan_abi =
+            |sym: &str, call: &CallSnapshot, d: &DevSnapshot, exp_entries: &[Option<&str>]| {
+                let plan = eval_configure_variants(get_cfg(sym), call, d)
+                    .unwrap_or_else(|e| panic!("{sym} errored: {e}"))
+                    .unwrap_or_else(|| panic!("{sym} unexpectedly declined"));
+                assert_eq!(
+                    plan.passes.len(),
+                    exp_entries.len(),
+                    "{sym} pass count mismatch"
+                );
+                for (pass, exp) in plan.passes.iter().zip(exp_entries.iter()) {
+                    match (pass, exp) {
+                        (PassOp::Launch(lp), Some(exp_entry)) => {
+                            assert_eq!(lp.entry, *exp_entry, "{sym} entry mismatch");
+                            let src = builtin_kernel_source(&lp.source).unwrap_or_else(|| {
+                                panic!("{sym} missing embedded source `{}`", lp.source)
                             });
-                        assert_eq!(
-                            lp.args.len(),
-                            param_cnt,
-                            "{sym} `{}` arg count mismatch vs `{}`",
-                            lp.entry,
-                            lp.source
-                        );
+                            let base = lp
+                                .entry
+                                .split('<')
+                                .next()
+                                .unwrap_or(&lp.entry)
+                                .rsplit("::")
+                                .next()
+                                .unwrap_or(&lp.entry);
+                            let param_cnt = abi_check::cuda_or_hip_param_count(src, base)
+                                .unwrap_or_else(|| {
+                                    panic!("{sym} could not parse `{base}` in `{}`", lp.source)
+                                });
+                            assert_eq!(
+                                lp.args.len(),
+                                param_cnt,
+                                "{sym} `{}` arg count mismatch vs `{}`",
+                                lp.entry,
+                                lp.source
+                            );
+                        }
+                        (PassOp::BlasGemm(_), None) => {}
+                        other => panic!("{sym} unexpected pass shape: {other:?}"),
                     }
-                    (PassOp::BlasGemm(_), None) => {}
-                    other => panic!("{sym} unexpected pass shape: {other:?}"),
                 }
-            }
-            plan
-        };
+                plan
+            };
 
         // 9. linear.matmul F32 HC project (tile, split+fold, scalar)
         let mut hc_tile = CallSnapshot {
@@ -4266,11 +4467,15 @@ kernel(
         set_slot(&mut hc_tile, "act", Dtype::F32, 128, 2048);
         set_slot(&mut hc_tile, "w", Dtype::F32, 24, 2048);
         set_slot(&mut hc_tile, "y", Dtype::F32, 128, 24);
-        hc_tile.attrs.insert("logits".into(), BoundAttr::Bool(false));
+        hc_tile
+            .attrs
+            .insert("logits".into(), BoundAttr::Bool(false));
         hc_tile
             .attrs
             .insert("aligned16".into(), BoundAttr::Bool(true));
-        hc_tile.tuning.insert("hc_tile".into(), BoundAttr::Bool(true));
+        hc_tile
+            .tuning
+            .insert("hc_tile".into(), BoundAttr::Bool(true));
         assert_plan_abi(
             "linear.matmul",
             &hc_tile,
@@ -4288,7 +4493,9 @@ kernel(
         set_slot(&mut hc_split, "act", Dtype::F32, 8, 1024);
         set_slot(&mut hc_split, "w", Dtype::F32, 24, 1024);
         set_slot(&mut hc_split, "y", Dtype::F32, 8, 24);
-        hc_split.attrs.insert("logits".into(), BoundAttr::Bool(false));
+        hc_split
+            .attrs
+            .insert("logits".into(), BoundAttr::Bool(false));
         hc_split
             .attrs
             .insert("aligned16".into(), BoundAttr::Bool(true));
@@ -4342,7 +4549,9 @@ kernel(
         set_slot(&mut mg_fp8_narrow, "x", Dtype::Bf16, 4, 4 * 512);
         set_slot(&mut mg_fp8_narrow, "w", Dtype::Bf16, 4 * 128, 512);
         set_slot(&mut mg_fp8_narrow, "y", Dtype::Bf16, 4, 4 * 128);
-        mg_fp8_narrow.attrs.insert("groups".into(), BoundAttr::U32(4));
+        mg_fp8_narrow
+            .attrs
+            .insert("groups".into(), BoundAttr::U32(4));
         mg_fp8_narrow
             .attrs
             .insert("aligned16".into(), BoundAttr::Bool(false));
@@ -4471,7 +4680,9 @@ kernel(
             )],
         );
         let mut aff_mma = affine_base(4, false, false);
-        aff_mma.tuning.insert("affine_mma".into(), BoundAttr::Bool(true));
+        aff_mma
+            .tuning
+            .insert("affine_mma".into(), BoundAttr::Bool(true));
         assert_plan_abi(
             "linear.matmul_affine",
             &aff_mma,
@@ -4499,20 +4710,28 @@ kernel(
         set_slot(&mut nv_narrow, "act", Dtype::Bf16, 4, 256);
         set_slot(&mut nv_narrow, "w", Dtype::Nvfp4, 128, 128);
         set_slot(&mut nv_narrow, "y", Dtype::Bf16, 4, 128);
-        nv_narrow.attrs.insert("logits".into(), BoundAttr::Bool(false));
+        nv_narrow
+            .attrs
+            .insert("logits".into(), BoundAttr::Bool(false));
         assert_plan_abi(
             "linear.matmul_nvfp4",
             &nv_narrow,
             &dev,
-            &[Some("::pie::linear::moe_matmul_select_nvfp4<::pie::bf16, ::pie::i32(4)>")],
+            &[Some(
+                "::pie::linear::moe_matmul_select_nvfp4<::pie::bf16, ::pie::i32(4)>",
+            )],
         );
         let mut nv_cvt = nv_narrow.clone();
-        nv_cvt.tuning.insert("mxfp4_cvt".into(), BoundAttr::Bool(true));
+        nv_cvt
+            .tuning
+            .insert("mxfp4_cvt".into(), BoundAttr::Bool(true));
         let p_nv_cvt = assert_plan_abi(
             "linear.matmul_nvfp4",
             &nv_cvt,
             &dev_sm100,
-            &[Some("::pie::linear::moe_matmul_select_nvfp4_cvt<::pie::bf16, 4>")],
+            &[Some(
+                "::pie::linear::moe_matmul_select_nvfp4_cvt<::pie::bf16, 4>",
+            )],
         );
         assert!(matches!(&p_nv_cvt.passes[0], PassOp::Launch(lp) if lp.arch_accelerated));
         let mut nv_wide = nv_narrow.clone();
@@ -4634,7 +4853,9 @@ kernel(
             "linear.moe_select_quant",
             &mq_mx,
             &dev,
-            &[Some("::pie::linear::moe_matmul_select_mxfp4<::pie::bf16, ::pie::i32(4)>")],
+            &[Some(
+                "::pie::linear::moe_matmul_select_mxfp4<::pie::bf16, ::pie::i32(4)>",
+            )],
         );
         let mut mq_mx_cvt = mq_mx.clone();
         mq_mx_cvt
@@ -4644,7 +4865,9 @@ kernel(
             "linear.moe_select_quant",
             &mq_mx_cvt,
             &dev_sm100,
-            &[Some("::pie::linear::moe_matmul_select_mxfp4_cvt<::pie::bf16, 4>")],
+            &[Some(
+                "::pie::linear::moe_matmul_select_mxfp4_cvt<::pie::bf16, 4>",
+            )],
         );
         assert!(matches!(&p_mx_cvt.passes[0], PassOp::Launch(lp) if lp.arch_accelerated));
 
@@ -4657,7 +4880,9 @@ kernel(
             "linear.moe_select_quant",
             &mq_nv,
             &dev,
-            &[Some("::pie::linear::moe_matmul_select_nvfp4<::pie::bf16, ::pie::i32(4)>")],
+            &[Some(
+                "::pie::linear::moe_matmul_select_nvfp4<::pie::bf16, ::pie::i32(4)>",
+            )],
         );
 
         let mut mq_mlxu4 = mq_mx.clone();
@@ -4748,59 +4973,57 @@ kernel(
             .parent()
             .and_then(|p| p.parent())
             .expect("repo root");
-        let assert_plan_abi = |sym: &str,
-                               call: &CallSnapshot,
-                               d: &DevSnapshot,
-                               expected_entries: &[Option<&str>]| {
-            let plan = eval_configure_variants(get_cfg(sym), call, d)
-                .unwrap_or_else(|e| panic!("{sym} configure error: {e}"))
-                .unwrap_or_else(|| panic!("{sym} declined unexpectedly"));
-            assert_eq!(
-                plan.passes.len(),
-                expected_entries.len(),
-                "{sym} pass count mismatch"
-            );
-            for (i, (pass, exp)) in plan.passes.iter().zip(expected_entries).enumerate() {
-                let PassOp::Launch(lp) = pass else {
-                    panic!("{sym} pass {i} must be Launch");
-                };
-                if let Some(exp_entry) = exp {
-                    assert_eq!(lp.entry, *exp_entry, "{sym} pass {i} entry mismatch");
-                }
-                let src_path = repo_root.join("kernels").join(&lp.source);
-                let src = std::fs::read_to_string(&src_path)
-                    .unwrap_or_else(|e| panic!("cannot read {}: {e}", src_path.display()));
-                let bare = lp
-                    .entry
-                    .split('<')
-                    .next()
-                    .unwrap()
-                    .rsplit("::")
-                    .next()
-                    .unwrap();
-                let needle = format!(" {bare}(");
-                let start = src
-                    .find(&needle)
-                    .unwrap_or_else(|| panic!("{bare} not found in {}", src_path.display()));
-                let after = &src[start + needle.len()..];
-                let end = after.find(')').expect("closing paren for kernel params");
-                let param_list = &after[..end];
-                let expected_params = if param_list.trim().is_empty() {
-                    0
-                } else {
-                    param_list.split(',').count()
-                };
+        let assert_plan_abi =
+            |sym: &str, call: &CallSnapshot, d: &DevSnapshot, expected_entries: &[Option<&str>]| {
+                let plan = eval_configure_variants(get_cfg(sym), call, d)
+                    .unwrap_or_else(|e| panic!("{sym} configure error: {e}"))
+                    .unwrap_or_else(|| panic!("{sym} declined unexpectedly"));
                 assert_eq!(
-                    lp.args.len(),
-                    expected_params,
-                    "{sym} pass {i} ({}) arg count {} != CUDA param count {}",
-                    lp.entry,
-                    lp.args.len(),
-                    expected_params
+                    plan.passes.len(),
+                    expected_entries.len(),
+                    "{sym} pass count mismatch"
                 );
-            }
-            plan
-        };
+                for (i, (pass, exp)) in plan.passes.iter().zip(expected_entries).enumerate() {
+                    let PassOp::Launch(lp) = pass else {
+                        panic!("{sym} pass {i} must be Launch");
+                    };
+                    if let Some(exp_entry) = exp {
+                        assert_eq!(lp.entry, *exp_entry, "{sym} pass {i} entry mismatch");
+                    }
+                    let src_path = repo_root.join("kernels").join(&lp.source);
+                    let src = std::fs::read_to_string(&src_path)
+                        .unwrap_or_else(|e| panic!("cannot read {}: {e}", src_path.display()));
+                    let bare = lp
+                        .entry
+                        .split('<')
+                        .next()
+                        .unwrap()
+                        .rsplit("::")
+                        .next()
+                        .unwrap();
+                    let needle = format!(" {bare}(");
+                    let start = src
+                        .find(&needle)
+                        .unwrap_or_else(|| panic!("{bare} not found in {}", src_path.display()));
+                    let after = &src[start + needle.len()..];
+                    let end = after.find(')').expect("closing paren for kernel params");
+                    let param_list = &after[..end];
+                    let expected_params = if param_list.trim().is_empty() {
+                        0
+                    } else {
+                        param_list.split(',').count()
+                    };
+                    assert_eq!(
+                        lp.args.len(),
+                        expected_params,
+                        "{sym} pass {i} ({}) arg count {} != CUDA param count {}",
+                        lp.entry,
+                        lp.args.len(),
+                        expected_params
+                    );
+                }
+                plan
+            };
 
         // 1. attn.kv_append DS FP8/MX8/NV4 formats
         for (fmt, bytes) in [(1u32, 584u32), (2, 528), (3, 288)] {
@@ -4814,11 +5037,15 @@ kernel(
             set_slot(&mut c, "write_offset", Dtype::U32, 16, 1);
             c.attrs.insert("k_rows".into(), BoundAttr::U32(16));
             c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
-            c.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
-            c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-            c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(bytes));
+            c.attrs
+                .insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+            c.attrs
+                .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+            c.attrs
+                .insert("kv_seq_stride".into(), BoundAttr::U32(bytes));
             c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-            c.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * bytes));
+            c.attrs
+                .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * bytes));
             let expected = format!("::pie::attn::compressed::rows_append<{fmt}>");
             assert_plan_abi("attn.kv_append", &c, &dev, &[Some(expected.as_str())]);
         }
@@ -4833,11 +5060,21 @@ kernel(
         set_slot(&mut pkv_ds, "boundary_pos", Dtype::I32, 16, 1);
         set_slot(&mut pkv_ds, "boundary_req", Dtype::I32, 16, 1);
         pkv_ds.attrs.insert("rows".into(), BoundAttr::U32(16));
-        pkv_ds.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
-        pkv_ds.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-        pkv_ds.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(146)); // 584 / 4
-        pkv_ds.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        pkv_ds.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 146));
+        pkv_ds
+            .attrs
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+        pkv_ds
+            .attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        pkv_ds
+            .attrs
+            .insert("kv_seq_stride".into(), BoundAttr::U32(146)); // 584 / 4
+        pkv_ds
+            .attrs
+            .insert("kv_page_size".into(), BoundAttr::U32(16));
+        pkv_ds
+            .attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 146));
         assert_plan_abi(
             "attn.pool_kv_append",
             &pkv_ds,
@@ -4847,8 +5084,12 @@ kernel(
 
         let mut pkv_fp4 = pkv_ds.clone();
         set_slot(&mut pkv_fp4, "entries", Dtype::Bf16, 16, 128);
-        pkv_fp4.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(17)); // 68 / 4
-        pkv_fp4.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 17));
+        pkv_fp4
+            .attrs
+            .insert("kv_seq_stride".into(), BoundAttr::U32(17)); // 68 / 4
+        pkv_fp4
+            .attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 17));
         assert_plan_abi(
             "attn.pool_kv_append",
             &pkv_fp4,
@@ -4871,12 +5112,15 @@ kernel(
         psw.attrs.insert("rows".into(), BoundAttr::U32(16));
         psw.attrs.insert("state_pitch".into(), BoundAttr::U32(512));
         psw.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        psw.attrs.insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
+        psw.attrs
+            .insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
         assert_plan_abi(
             "attn.pool_state_write",
             &psw,
             &dev,
-            &[Some("::pie::attn::compressed::pool_state_write<::pie::bf16>")],
+            &[Some(
+                "::pie::attn::compressed::pool_state_write<::pie::bf16>",
+            )],
         );
 
         let mut pg = CallSnapshot {
@@ -4893,20 +5137,27 @@ kernel(
         pg.attrs.insert("state_pitch".into(), BoundAttr::U32(512));
         pg.attrs.insert("ape_width".into(), BoundAttr::U32(0));
         pg.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        pg.attrs.insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
+        pg.attrs
+            .insert("kv_slab_stride".into(), BoundAttr::I32(16 * 512));
         assert_plan_abi(
             "attn.pool_gather",
             &pg,
             &dev,
-            &[Some("::pie::attn::compressed::pool_gather_paged<::pie::bf16>")],
+            &[Some(
+                "::pie::attn::compressed::pool_gather_paged<::pie::bf16>",
+            )],
         );
         let mut pg_vec = pg.clone();
-        pg_vec.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
+        pg_vec
+            .tuning
+            .insert("rows_vec".into(), BoundAttr::Bool(true));
         assert_plan_abi(
             "attn.pool_gather",
             &pg_vec,
             &dev,
-            &[Some("::pie::attn::compressed::pool_gather_vec<::pie::bf16>")],
+            &[Some(
+                "::pie::attn::compressed::pool_gather_vec<::pie::bf16>",
+            )],
         );
 
         // 4. attn.index_topk (block_max, pooled scalar, pooled MMA)
@@ -4917,31 +5168,49 @@ kernel(
         };
         set_slot(&mut it_bm, "q", Dtype::Bf16, 16, 4 * 128);
         set_slot(&mut it_bm, "selection", Dtype::I32, 16, 4 * 32);
-        it_bm.attrs.insert("score_kind".into(), BoundAttr::Str("block_max".into()));
+        it_bm
+            .attrs
+            .insert("score_kind".into(), BoundAttr::Str("block_max".into()));
         it_bm.attrs.insert("heads".into(), BoundAttr::U32(4));
         it_bm.attrs.insert("head_dim".into(), BoundAttr::U32(128));
         it_bm.attrs.insert("top_k".into(), BoundAttr::U32(32));
         it_bm.attrs.insert("ratio".into(), BoundAttr::U32(16));
         it_bm.attrs.insert("rows".into(), BoundAttr::U32(16));
         it_bm.attrs.insert("num_requests".into(), BoundAttr::U32(2));
-        it_bm.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-        it_bm.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-        it_bm.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
-        it_bm.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        it_bm.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
-        it_bm.attrs.insert("kv_max_pages_per_request".into(), BoundAttr::U32(64));
+        it_bm
+            .attrs
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        it_bm
+            .attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        it_bm
+            .attrs
+            .insert("kv_seq_stride".into(), BoundAttr::U32(128));
+        it_bm
+            .attrs
+            .insert("kv_page_size".into(), BoundAttr::U32(16));
+        it_bm
+            .attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+        it_bm
+            .attrs
+            .insert("kv_max_pages_per_request".into(), BoundAttr::U32(64));
         assert_plan_abi(
             "attn.index_topk",
             &it_bm,
             &dev,
-            &[Some("::pie::attn::index::index_topk_block_max<::pie::bf16>")],
+            &[Some(
+                "::pie::attn::index::index_topk_block_max<::pie::bf16>",
+            )],
         );
 
         let mut it_pool = it_bm.clone();
         set_slot(&mut it_pool, "q", Dtype::Bf16, 16, 64 * 128);
         set_slot(&mut it_pool, "weights", Dtype::Bf16, 16, 64);
         set_slot(&mut it_pool, "selection", Dtype::I32, 16, 64);
-        it_pool.attrs.insert("score_kind".into(), BoundAttr::Str("pooled".into()));
+        it_pool
+            .attrs
+            .insert("score_kind".into(), BoundAttr::Str("pooled".into()));
         it_pool.attrs.insert("heads".into(), BoundAttr::U32(64));
         it_pool.attrs.insert("top_k".into(), BoundAttr::U32(64));
         it_pool.attrs.insert("ratio".into(), BoundAttr::U32(4));
@@ -4949,16 +5218,24 @@ kernel(
             "attn.index_topk",
             &it_pool,
             &dev,
-            &[Some("::pie::attn::index::index_topk_paged<::pie::bf16, false>")],
+            &[Some(
+                "::pie::attn::index::index_topk_paged<::pie::bf16, false>",
+            )],
         );
         let mut it_mma = it_pool.clone();
-        it_mma.tuning.insert("index_mma".into(), BoundAttr::Bool(true));
-        it_mma.tuning.insert("index_radix".into(), BoundAttr::Bool(true));
+        it_mma
+            .tuning
+            .insert("index_mma".into(), BoundAttr::Bool(true));
+        it_mma
+            .tuning
+            .insert("index_radix".into(), BoundAttr::Bool(true));
         assert_plan_abi(
             "attn.index_topk",
             &it_mma,
             &dev,
-            &[Some("::pie::attn::index::index_topk_paged_mma<::pie::bf16, 4, true, false>")],
+            &[Some(
+                "::pie::attn::index::index_topk_paged_mma<::pie::bf16, 4, true, false>",
+            )],
         );
 
         // 5. fused.index_rope & fused.index_layernorm_rope (default + rows_vec)
@@ -5012,7 +5289,9 @@ kernel(
             "fused.index_layernorm_rope",
             &ikr,
             &dev,
-            &[Some("::pie::attn::index::index_knorm_rope_warp<::pie::bf16>")],
+            &[Some(
+                "::pie::attn::index::index_knorm_rope_warp<::pie::bf16>",
+            )],
         );
 
         // 6. attn.mla_paged (SM80 MMA + fold, SM90 WGMMA + fold, naive windowed)
@@ -5028,15 +5307,19 @@ kernel(
         set_slot(&mut mla, "lse", Dtype::F32, 4, 64);
         mla.attrs.insert("heads".into(), BoundAttr::U32(64));
         mla.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
-        mla.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+        mla.attrs
+            .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
         mla.attrs.insert("causal".into(), BoundAttr::Bool(false));
         mla.attrs.insert("window".into(), BoundAttr::U32(0));
         mla.attrs.insert("o_rows".into(), BoundAttr::U32(4));
         mla.attrs.insert("num_requests".into(), BoundAttr::U32(4));
-        mla.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        mla.attrs
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
         mla.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        mla.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
-        mla.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
+        mla.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+        mla.attrs
+            .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
         let p_mla_mma = assert_plan_abi(
             "attn.mla_paged",
             &mla,
@@ -5049,7 +5332,9 @@ kernel(
         assert!(p_mla_mma.scratch_bytes > 0);
 
         let mut mla_wg = mla.clone();
-        mla_wg.tuning.insert("mla_wgmma".into(), BoundAttr::Bool(true));
+        mla_wg
+            .tuning
+            .insert("mla_wgmma".into(), BoundAttr::Bool(true));
         let p_mla_wg = assert_plan_abi(
             "attn.mla_paged",
             &mla_wg,
@@ -5070,7 +5355,9 @@ kernel(
             "attn.mla_paged",
             &mla_naive,
             &dev,
-            &[Some("::pie::attn::mla::mla_naive::mla_naive_paged_kernel<16>")],
+            &[Some(
+                "::pie::attn::mla::mla_naive::mla_naive_paged_kernel<16>",
+            )],
         );
 
         // 7. fused.qkv_fused_qknorm_rope_vnorm_write (warp + rows + fallback)
@@ -5086,20 +5373,30 @@ kernel(
         set_slot(&mut qkv, "q_norm", Dtype::Bf16, 1, 128);
         set_slot(&mut qkv, "k_norm", Dtype::Bf16, 1, 128);
         set_slot(&mut qkv, "q", Dtype::Bf16, 16, 8 * 128);
-        qkv.attrs.insert("form".into(), BoundAttr::Str("weighted_v".into()));
+        qkv.attrs
+            .insert("form".into(), BoundAttr::Str("weighted_v".into()));
         qkv.attrs.insert("head_dim".into(), BoundAttr::U32(128));
         qkv.attrs.insert("q_width".into(), BoundAttr::U32(8 * 128));
         qkv.attrs.insert("kv_width".into(), BoundAttr::U32(2 * 128));
-        qkv.attrs.insert("rope_kind".into(), BoundAttr::Str("full".into()));
+        qkv.attrs
+            .insert("rope_kind".into(), BoundAttr::Str("full".into()));
         qkv.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
         qkv.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
         qkv.attrs.insert("kv_cells".into(), BoundAttr::U32(256));
         qkv.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-        qkv.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-        qkv.attrs.insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
+        qkv.attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        qkv.attrs
+            .insert("kv_has_envelopes".into(), BoundAttr::Bool(false));
         qkv.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        qkv.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 2 * 128));
-        qkv.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 2 * 128));
+        qkv.attrs.insert(
+            "kv_page_stride_k_elems".into(),
+            BoundAttr::U32(16 * 2 * 128),
+        );
+        qkv.attrs.insert(
+            "kv_page_stride_v_elems".into(),
+            BoundAttr::U32(16 * 2 * 128),
+        );
         assert_plan_abi(
             "fused.qkv_fused_qknorm_rope_vnorm_write",
             &qkv,
@@ -5122,13 +5419,19 @@ kernel(
         set_slot(&mut qkv_fb, "packed", Dtype::Bf16, 16, (8 + 2 * 2) * 512);
         set_slot(&mut qkv_fb, "q", Dtype::Bf16, 16, 8 * 512);
         qkv_fb.attrs.insert("head_dim".into(), BoundAttr::U32(512));
-        qkv_fb.attrs.insert("q_width".into(), BoundAttr::U32(8 * 512));
-        qkv_fb.attrs.insert("kv_width".into(), BoundAttr::U32(2 * 512));
+        qkv_fb
+            .attrs
+            .insert("q_width".into(), BoundAttr::U32(8 * 512));
+        qkv_fb
+            .attrs
+            .insert("kv_width".into(), BoundAttr::U32(2 * 512));
         assert_plan_abi(
             "fused.qkv_fused_qknorm_rope_vnorm_write",
             &qkv_fb,
             &dev,
-            &[Some("::pie::attn::qkv_decode_qk_norm_rope_vnorm_write_kv<128, false>")],
+            &[Some(
+                "::pie::attn::qkv_decode_qk_norm_rope_vnorm_write_kv<128, false>",
+            )],
         );
 
         // 8. attn.window_sink (BF16 + DS FP8 on SM90)
@@ -5144,28 +5447,42 @@ kernel(
         set_slot(&mut ws, "o", Dtype::Bf16, 4, 64 * 512);
         ws.attrs.insert("window".into(), BoundAttr::U32(512));
         ws.attrs.insert("head_dim".into(), BoundAttr::U32(512));
-        ws.attrs.insert("sm_scale".into(), BoundAttr::F32(0.04419417));
+        ws.attrs
+            .insert("sm_scale".into(), BoundAttr::F32(0.04419417));
         ws.attrs.insert("o_rows".into(), BoundAttr::U32(4));
-        ws.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-        ws.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        ws.attrs
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        ws.attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
         ws.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(512));
         ws.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        ws.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+        ws.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
         assert_plan_abi(
             "attn.window_sink",
             &ws,
             &dev,
-            &[Some("::pie::attn::compressed::decode_flat<512, float, 1, 0, 0>")],
+            &[Some(
+                "::pie::attn::compressed::decode_flat<512, float, 1, 0, 0>",
+            )],
         );
         let mut ws_fp8 = ws.clone();
-        ws_fp8.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
-        ws_fp8.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(584));
-        ws_fp8.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
+        ws_fp8
+            .attrs
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+        ws_fp8
+            .attrs
+            .insert("kv_seq_stride".into(), BoundAttr::U32(584));
+        ws_fp8
+            .attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
         assert_plan_abi(
             "attn.window_sink",
             &ws_fp8,
             &dev_sm90,
-            &[Some("::pie::attn::compressed::decode_flat<512, float, 8, 1, 1>")],
+            &[Some(
+                "::pie::attn::compressed::decode_flat<512, float, 8, 1, 1>",
+            )],
         );
 
         // 9. fused.hc_gates (warp, split, independent), hc_gates_norm, hc_fold (scalar, vec8, rows4), hc_collapse
@@ -5193,7 +5510,9 @@ kernel(
             &[Some("::pie::elemwise::hc_gates_warp<::pie::bf16, 256>")],
         );
         let mut hg_split = hg.clone();
-        hg_split.tuning.insert("hc_tile".into(), BoundAttr::Bool(true));
+        hg_split
+            .tuning
+            .insert("hc_tile".into(), BoundAttr::Bool(true));
         assert_plan_abi(
             "fused.hc_gates",
             &hg_split,
@@ -5232,7 +5551,9 @@ kernel(
             "fused.hc_gates_norm",
             &hgn,
             &dev,
-            &[Some("::pie::elemwise::hc_gates_norm<::pie::bf16, 4, false, 1024, false>")],
+            &[Some(
+                "::pie::elemwise::hc_gates_norm<::pie::bf16, 4, false, 1024, false>",
+            )],
         );
 
         let mut hf = CallSnapshot {
@@ -5285,7 +5606,9 @@ kernel(
             "fused.hc_collapse",
             &hcol,
             &dev,
-            &[Some("::pie::elemwise::hc_head_postprocess<::pie::bf16, 256>")],
+            &[Some(
+                "::pie::elemwise::hc_head_postprocess<::pie::bf16, 256>",
+            )],
         );
 
         // 10. fused.hc_prenorm_project (tile+fold, MMA+fold) & fused.hc_pre
@@ -5310,7 +5633,9 @@ kernel(
         );
         let mut hpp_mma = hpp.clone();
         hpp_mma.bucket_rows = 256;
-        hpp_mma.tuning.insert("hc_mma".into(), BoundAttr::Bool(true));
+        hpp_mma
+            .tuning
+            .insert("hc_mma".into(), BoundAttr::Bool(true));
         assert_plan_abi(
             "fused.hc_prenorm_project",
             &hpp_mma,
@@ -5380,7 +5705,9 @@ kernel(
             "fused.norm_gate",
             &ng_long,
             &dev,
-            &[Some("::pie::elemwise::norm_gate_rows<::pie::bf16, 64, true, 16>")],
+            &[Some(
+                "::pie::elemwise::norm_gate_rows<::pie::bf16, 64, true, 16>",
+            )],
         );
 
         // 12. fused.norm_rope (with YaRN), fused.norm_rope_last_append, fused.norm_rope_pair
@@ -5428,11 +5755,15 @@ kernel(
         nrla.attrs.insert("3".into(), BoundAttr::F32(1e-6));
         nrla.attrs.insert("4".into(), BoundAttr::Bool(true));
         nrla.attrs.insert("5".into(), BoundAttr::Bool(false));
-        nrla.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
-        nrla.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-        nrla.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(584));
+        nrla.attrs
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+        nrla.attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        nrla.attrs
+            .insert("kv_seq_stride".into(), BoundAttr::U32(584));
         nrla.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        nrla.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
+        nrla.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
         nrla.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
         assert_plan_abi(
             "fused.norm_rope_last_append",
@@ -5460,11 +5791,15 @@ kernel(
         nrp.attrs.insert("4".into(), BoundAttr::F32(1e-6));
         nrp.attrs.insert("5".into(), BoundAttr::Bool(true));
         nrp.attrs.insert("6".into(), BoundAttr::Bool(false));
-        nrp.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
-        nrp.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-        nrp.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(584));
+        nrp.attrs
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+        nrp.attrs
+            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+        nrp.attrs
+            .insert("kv_seq_stride".into(), BoundAttr::U32(584));
         nrp.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-        nrp.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
+        nrp.attrs
+            .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 584));
         nrp.tuning.insert("rows_vec".into(), BoundAttr::Bool(true));
         assert_plan_abi(
             "fused.norm_rope_pair",

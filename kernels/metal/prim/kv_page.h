@@ -21,7 +21,7 @@ constant bool pie_fc_pages = is_function_constant_defined(pie_fc_k_page) &&
                              is_function_constant_defined(pie_fc_v_page);
 
 // A pool past one buffer's length spans as many buffers as it takes
-// (`engine-metal`'s `store::pool`): a page id then names its buffer in the
+// (`backend-metal`'s `store::pool`): a page id then names its buffer in the
 // bits over `pie_fc_part_shift` (the bits that count the buffers, under the
 // sign bit, so every id stays a non-negative `int` in the page tables) and
 // its page in that buffer under them, and a kernel reaches buffer `b` from
@@ -36,7 +36,7 @@ constant ulong pie_fc_part_table [[function_constant(4)]];
 constant bool pie_pool_split =
     is_function_constant_defined(pie_fc_pool_split) && pie_fc_pool_split;
 
-// A page id names a slot (`engine-metal`'s `store::pool::PageIds`): under
+// A page id names a slot (`backend-metal`'s `store::pool::PageIds`): under
 // its buffer, its slot in the buffer where every paged shape's slots tile a
 // chunk, else its chunk in the buffer over `pie_fc_slot_shift` bits and its
 // index in that chunk under them, a chunk being `pie_fc_chunk_bytes`. Load

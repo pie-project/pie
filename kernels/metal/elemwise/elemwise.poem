@@ -707,7 +707,7 @@ def _metal_elemwise_unary(call, dev):
     if suf == None or call.dtype("y") != dt:
         return None
     op = call.attr("op", "")
-    if op not in ("silu", "gelu_tanh", "gelu", "tanh", "sqrt"):
+    if op not in ("silu", "gelu_tanh", "gelu", "tanh", "sqrt", "abs"):
         return None
     rows = call.rows("y")
     width = call.cols("y")

@@ -77,7 +77,7 @@ impl<'a> TuneRequest<'a> {
     /// A quick tune over these directories, every choice off: what a caller
     /// fills the rest of a request from (`..TuneRequest::at(..)`), so a
     /// field this build carries under a feature the caller's crate does not
-    /// see (the workspace's feature unification turns `engine-cuda` on here
+    /// see (the workspace's feature unification turns `backend-cuda` on here
     /// for one member and not another) still has its value.
     #[must_use]
     pub fn at(profiles: &'a Path, artifacts: &'a Path, cache: &'a Path) -> TuneRequest<'a> {
@@ -239,7 +239,7 @@ pub fn check_estimate(
 /// A backend's tune output as [`Tuned`]: each backend has its own type, with
 /// the same field names.
 #[cfg(any(
-    feature = "engine-cuda",
+    feature = "backend-cuda",
     feature = "vulkan",
     all(feature = "metal", target_vendor = "apple")
 ))]
@@ -276,10 +276,10 @@ macro_rules! tune_grid {
 }
 
 #[cfg(feature = "vulkan")]
-tune_grid!(tune_vulkan, engine_vulkan, "vulkan");
+tune_grid!(tune_vulkan, backend_vulkan, "vulkan");
 
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
-tune_grid!(tune_metal, engine_metal, "metal");
+tune_grid!(tune_metal, backend_metal, "metal");
 
 #[cfg(feature = "vulkan")]
 fn bench_vulkan<'a>(
@@ -287,7 +287,7 @@ fn bench_vulkan<'a>(
     artifact: &'a Path,
     deployment: &'a str,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
-    let bench = engine_vulkan::check::bench(
+    let bench = backend_vulkan::check::bench(
         req.profiles,
         artifact,
         deployment,
@@ -302,7 +302,7 @@ fn bench_wgpu<'a>(
     artifact: &'a Path,
     deployment: &'a str,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
-    let bench = engine_wgpu::check::bench(
+    let bench = backend_wgpu::check::bench(
         req.profiles,
         artifact,
         deployment,
@@ -317,7 +317,7 @@ fn rates_metal(
     req: &TuneRequest<'_>,
     say: &mut dyn FnMut(&str),
 ) -> Result<engine::rates::Rated, String> {
-    engine_metal::tune::rates(Some(req.profiles), say)
+    backend_metal::tune::rates(Some(req.profiles), say)
 }
 
 /// `pie tune metal --check-estimate`: Metal's loads of a model for the
@@ -328,28 +328,28 @@ fn bench_metal<'a>(
     artifact: &'a Path,
     deployment: &'a str,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
-    Ok(Box::new(engine_metal::tune::check_bench(
+    Ok(Box::new(backend_metal::tune::check_bench(
         Some(req.profiles),
         artifact,
         deployment,
     )?))
 }
 
-#[cfg(feature = "engine-cuda")]
+#[cfg(feature = "backend-cuda")]
 fn tune_cuda(req: &TuneRequest<'_>, say: &mut dyn FnMut(&str)) -> Result<Tuned, String> {
     let models = pick_models("cuda", req)?;
-    let out = engine_cuda::tune::run(Some(req.profiles), &models, req.mix, say)?;
+    let out = backend_cuda::tune::run(Some(req.profiles), &models, req.mix, say)?;
     Ok(tuned!(out, wrong: Vec::new()))
 }
 
 /// CUDA's loads of one model for the check of the estimate.
-#[cfg(feature = "engine-cuda")]
+#[cfg(feature = "backend-cuda")]
 fn bench_cuda<'a>(
     req: &'a TuneRequest<'a>,
     artifact: &'a Path,
     deployment: &'a str,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
-    Ok(Box::new(engine_cuda::check::bench(
+    Ok(Box::new(backend_cuda::check::bench(
         artifact,
         deployment,
         Some(req.profiles),
@@ -648,17 +648,17 @@ fn device_now(backend: &Backend, index: u32, device: &str) -> Option<Box<dyn pro
     let _ = (index, device);
     match backend.name {
         #[cfg(feature = "vulkan")]
-        "vulkan" => engine_vulkan::chip::now_at(index),
+        "vulkan" => backend_vulkan::chip::now_at(index),
         #[cfg(feature = "wgpu")]
-        "wgpu" => engine_wgpu::chip::now_at(index),
-        #[cfg(feature = "engine-cuda")]
-        "cuda" => Some(Box::new(engine_cuda::stored::Keys::of(
+        "wgpu" => backend_wgpu::chip::now_at(index),
+        #[cfg(feature = "backend-cuda")]
+        "cuda" => Some(Box::new(backend_cuda::stored::Keys::of(
             i32::try_from(index).unwrap_or(0),
             device,
         ))),
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
-        "metal" => Some(Box::new(engine_metal::stored::Keys {
-            on: engine_metal::stored::measured_on(device),
+        "metal" => Some(Box::new(backend_metal::stored::Keys {
+            on: backend_metal::stored::measured_on(device),
         })),
         _ => None,
     }
@@ -670,9 +670,9 @@ fn device_now(backend: &Backend, index: u32, device: &str) -> Option<Box<dyn pro
 fn committed_covers(backend: &Backend) -> &'static [&'static str] {
     match backend.name {
         #[cfg(feature = "vulkan")]
-        "vulkan" => engine_vulkan::chip::COVERS,
+        "vulkan" => backend_vulkan::chip::COVERS,
         #[cfg(feature = "wgpu")]
-        "wgpu" => engine_wgpu::chip::COVERS,
+        "wgpu" => backend_wgpu::chip::COVERS,
         _ => &[],
     }
 }
@@ -684,16 +684,16 @@ fn device_on(backend: &Backend, index: u32, device: &str) -> Option<String> {
     let _ = (index, device);
     match backend.name {
         #[cfg(feature = "vulkan")]
-        "vulkan" => engine_vulkan::chip::measured_on_at(index),
+        "vulkan" => backend_vulkan::chip::measured_on_at(index),
         #[cfg(feature = "wgpu")]
-        "wgpu" => engine_wgpu::chip::measured_on_at(index),
-        #[cfg(feature = "engine-cuda")]
-        "cuda" => Some(profile::rates::Now::on(&engine_cuda::stored::Keys::of(
+        "wgpu" => backend_wgpu::chip::measured_on_at(index),
+        #[cfg(feature = "backend-cuda")]
+        "cuda" => Some(profile::rates::Now::on(&backend_cuda::stored::Keys::of(
             i32::try_from(index).unwrap_or(0),
             device,
         ))),
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
-        "metal" => Some(engine_metal::stored::measured_on(device)),
+        "metal" => Some(backend_metal::stored::measured_on(device)),
         _ => None,
     }
 }
@@ -708,8 +708,8 @@ pub fn export_bodies(
     out: &Path,
 ) -> Result<Vec<String>, String> {
     match backend.name {
-        #[cfg(feature = "engine-cuda")]
-        "cuda" => engine_cuda::serve::export_bodies(cache_dir, out)
+        #[cfg(feature = "backend-cuda")]
+        "cuda" => backend_cuda::serve::export_bodies(cache_dir, out)
             .map_err(|e| format!("{}: {e}", out.display())),
         _ => {
             let _ = (cache_dir, out);
@@ -722,9 +722,9 @@ pub fn export_bodies(
 fn device_name(backend: &Backend, index: u32) -> Result<String, String> {
     let probed = match backend.name {
         #[cfg(feature = "vulkan")]
-        "vulkan" => engine_vulkan::chip::probe_at(index),
+        "vulkan" => backend_vulkan::chip::probe_at(index),
         #[cfg(feature = "wgpu")]
-        "wgpu" => engine_wgpu::chip::probe_at(index),
+        "wgpu" => backend_wgpu::chip::probe_at(index),
         _ if index == 0 => (backend.probe)(),
         other => {
             return Err(format!(
@@ -743,38 +743,38 @@ fn device_name(backend: &Backend, index: u32) -> Result<String, String> {
 pub fn backends() -> Vec<Backend> {
     #[allow(unused_mut)]
     let mut out = Vec::new();
-    #[cfg(feature = "engine-cuda")]
+    #[cfg(feature = "backend-cuda")]
     out.push(Backend {
         name: "cuda",
-        registry: engine_cuda::chip::registry,
-        shelf: &engine_cuda::chip::SHELF,
-        probe: || engine_cuda::chip::probe(0),
-        resolve: engine_cuda::chip::resolve,
+        registry: backend_cuda::chip::registry,
+        shelf: &backend_cuda::chip::SHELF,
+        probe: || backend_cuda::chip::probe(0),
+        resolve: backend_cuda::chip::resolve,
         tune: Some(tune_cuda),
-        rates: Some(|req, say| engine_cuda::tune::rates(Some(req.profiles), say)),
+        rates: Some(|req, say| backend_cuda::tune::rates(Some(req.profiles), say)),
         bench: Some(bench_cuda),
     });
     #[cfg(feature = "vulkan")]
     out.push(Backend {
         name: "vulkan",
-        registry: engine_vulkan::chip::registry,
-        shelf: &engine_vulkan::chip::SHELF,
-        probe: engine_vulkan::chip::probe,
-        resolve: engine_vulkan::chip::resolve_facts,
+        registry: backend_vulkan::chip::registry,
+        shelf: &backend_vulkan::chip::SHELF,
+        probe: backend_vulkan::chip::probe,
+        resolve: backend_vulkan::chip::resolve_facts,
         tune: Some(tune_vulkan),
-        rates: Some(|req, say| engine_vulkan::check::rated(req.profiles, say)),
+        rates: Some(|req, say| backend_vulkan::check::rated(req.profiles, say)),
         bench: Some(bench_vulkan),
     });
     #[cfg(feature = "wgpu")]
     out.push(Backend {
         name: "wgpu",
-        registry: engine_wgpu::chip::registry,
-        shelf: &engine_wgpu::chip::SHELF,
-        probe: engine_wgpu::chip::probe,
-        resolve: engine_wgpu::chip::resolve_facts,
+        registry: backend_wgpu::chip::registry,
+        shelf: &backend_wgpu::chip::SHELF,
+        probe: backend_wgpu::chip::probe,
+        resolve: backend_wgpu::chip::resolve_facts,
         tune: None,
         #[cfg(not(target_arch = "wasm32"))]
-        rates: Some(|req, say| engine_wgpu::check::rated(req.profiles, say)),
+        rates: Some(|req, say| backend_wgpu::check::rated(req.profiles, say)),
         #[cfg(target_arch = "wasm32")]
         rates: None,
         #[cfg(not(target_arch = "wasm32"))]
@@ -785,12 +785,12 @@ pub fn backends() -> Vec<Backend> {
     #[cfg(feature = "xla")]
     out.push(Backend {
         name: "xla",
-        registry: engine_xla::chip::registry,
-        shelf: &engine_xla::chip::SHELF,
+        registry: backend_xla::chip::registry,
+        shelf: &backend_xla::chip::SHELF,
         // Opening a PJRT client to read the device kind takes the device;
         // name one with `--device`.
         probe: || None,
-        resolve: |kind, _, profiles| engine_xla::chip::resolve(kind, profiles),
+        resolve: |kind, _, profiles| backend_xla::chip::resolve(kind, profiles),
         tune: None,
         rates: None,
         bench: None,
@@ -798,10 +798,10 @@ pub fn backends() -> Vec<Backend> {
     #[cfg(feature = "metal")]
     out.push(Backend {
         name: "metal",
-        registry: engine_metal::chip::registry,
-        shelf: &engine_metal::chip::SHELF,
-        probe: engine_metal::chip::probe,
-        resolve: engine_metal::chip::resolve,
+        registry: backend_metal::chip::registry,
+        shelf: &backend_metal::chip::SHELF,
+        probe: backend_metal::chip::probe,
+        resolve: backend_metal::chip::resolve,
         #[cfg(target_vendor = "apple")]
         tune: Some(tune_metal),
         #[cfg(not(target_vendor = "apple"))]
@@ -844,7 +844,7 @@ pub struct TeacherForcedCandidate {
 }
 
 /// Runs teacher-forced prefill + single-token decode on an imported `.zt`
-/// package using `engine-cuda` (CUDA or ROCm) and returns per-position
+/// package using `backend-cuda` (CUDA or ROCm) and returns per-position
 /// logits/logprobs summaries.
 #[allow(clippy::too_many_arguments)]
 pub fn teacher_forced_logits(
@@ -858,9 +858,9 @@ pub fn teacher_forced_logits(
     measure: bool,
     dump_logits: Option<&Path>,
 ) -> Result<Vec<TeacherForcedStep>, String> {
-    #[cfg(feature = "engine-cuda")]
+    #[cfg(feature = "backend-cuda")]
     {
-        let steps = engine_cuda::check::teacher_forced_logits(
+        let steps = backend_cuda::check::teacher_forced_logits(
             artifact,
             deployment,
             tokens,
@@ -897,7 +897,7 @@ pub fn teacher_forced_logits(
             })
             .collect())
     }
-    #[cfg(not(feature = "engine-cuda"))]
+    #[cfg(not(feature = "backend-cuda"))]
     {
         let _ = (
             artifact,
@@ -954,14 +954,14 @@ mod committed_tests {
 pub fn metal_need(
     name: &str,
     context: u32,
-) -> anyhow::Result<(engine_metal::store::accounting::Need, u64)> {
+) -> anyhow::Result<(backend_metal::store::accounting::Need, u64)> {
     use anyhow::anyhow;
     let trace = runtime::engine::load::trace(name, poem_ir::Platform::Metal)?;
-    let device = engine_metal::Context::bind().map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
+    let device = backend_metal::Context::bind().map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
     let caches = device
         .hold_resident(std::iter::empty(), true)
         .map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
-    let need = engine_metal::store::accounting::Need::of(
+    let need = backend_metal::store::accounting::Need::of(
         &trace,
         context,
         device.working_set(),
@@ -969,10 +969,10 @@ pub fn metal_need(
         caches,
     )
     .map_err(|why| anyhow!("`{name}` at {context} tokens: {why}"))?;
-    Ok((need, engine_metal::Context::physical_memory()))
+    Ok((need, backend_metal::Context::physical_memory()))
 }
 
-#[cfg(feature = "engine-cuda")]
+#[cfg(feature = "backend-cuda")]
 #[must_use]
 pub fn serving_sequence(trace: &poem_ir::Trace) -> Option<Vec<String>> {
     let at: std::collections::BTreeMap<&str, usize> = trace
@@ -981,7 +981,7 @@ pub fn serving_sequence(trace: &poem_ir::Trace) -> Option<Vec<String>> {
         .enumerate()
         .map(|(at, param)| (param.name.as_str(), at))
         .collect();
-    let mut pairings = engine_cuda::experts::Attachments::new();
+    let mut pairings = backend_cuda::experts::Attachments::new();
     for (codes, param) in trace.params.iter().enumerate() {
         let mut companions = Vec::new();
         if let Some(&scales) = at.get(poem::scales_name(&param.name).as_str()) {
@@ -994,7 +994,7 @@ pub fn serving_sequence(trace: &poem_ir::Trace) -> Option<Vec<String>> {
             pairings.insert(codes, companions);
         }
     }
-    let order = engine_cuda::experts::serving_order(trace, &pairings).ok()?;
+    let order = backend_cuda::experts::serving_order(trace, &pairings).ok()?;
     Some(
         order
             .into_iter()
@@ -1004,7 +1004,7 @@ pub fn serving_sequence(trace: &poem_ir::Trace) -> Option<Vec<String>> {
     )
 }
 
-#[cfg(not(feature = "engine-cuda"))]
+#[cfg(not(feature = "backend-cuda"))]
 #[must_use]
 pub fn serving_sequence(_trace: &poem_ir::Trace) -> Option<Vec<String>> {
     None
@@ -1012,12 +1012,12 @@ pub fn serving_sequence(_trace: &poem_ir::Trace) -> Option<Vec<String>> {
 
 #[must_use]
 pub fn this_box() -> Option<poem_ir::Platform> {
-    #[cfg(feature = "engine-cuda")]
+    #[cfg(feature = "backend-cuda")]
     {
         return Some(poem_ir::Platform::Cuda);
     }
     #[cfg(all(
-        not(feature = "engine-cuda"),
+        not(feature = "backend-cuda"),
         feature = "metal",
         target_vendor = "apple"
     ))]
@@ -1025,7 +1025,7 @@ pub fn this_box() -> Option<poem_ir::Platform> {
         return Some(poem_ir::Platform::Metal);
     }
     #[cfg(all(
-        not(feature = "engine-cuda"),
+        not(feature = "backend-cuda"),
         not(all(feature = "metal", target_vendor = "apple")),
         feature = "vulkan"
     ))]
@@ -1033,7 +1033,7 @@ pub fn this_box() -> Option<poem_ir::Platform> {
         return Some(poem_ir::Platform::Vulkan);
     }
     #[cfg(all(
-        not(feature = "engine-cuda"),
+        not(feature = "backend-cuda"),
         not(all(feature = "metal", target_vendor = "apple")),
         not(feature = "vulkan"),
         feature = "wgpu"
@@ -1042,7 +1042,7 @@ pub fn this_box() -> Option<poem_ir::Platform> {
         return Some(poem_ir::Platform::Wgpu);
     }
     #[cfg(all(
-        not(feature = "engine-cuda"),
+        not(feature = "backend-cuda"),
         not(all(feature = "metal", target_vendor = "apple")),
         not(feature = "vulkan"),
         not(feature = "wgpu"),
@@ -1052,7 +1052,7 @@ pub fn this_box() -> Option<poem_ir::Platform> {
         return Some(poem_ir::Platform::Xla);
     }
     #[cfg(all(
-        not(feature = "engine-cuda"),
+        not(feature = "backend-cuda"),
         not(all(feature = "metal", target_vendor = "apple")),
         not(feature = "vulkan"),
         not(feature = "wgpu"),

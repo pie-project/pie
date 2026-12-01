@@ -1935,23 +1935,165 @@ pub fn decode_sinusoid_prefix(nodes: &[crate::Node]) -> Option<(usize, SinusoidM
         return None;
     }
     let [
-        crate::Node { op: Operation::Elemwise(Elemwise::Iota { like: t, width: dim, y: cols }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l0, width: 1, value: half0, y: half_f1 }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: mx, y: my, op: BinaryOp::Mod, z: idx }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l1, width: 1, value: half1, y: half_f2 }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: gx, y: gy, op: BinaryOp::Ge, z: upper }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l2, width: 1, value: max_period, y: mp }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: lx, op: UnaryOp::Log, y: log_p }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l3, width: 1, y: neg_inv_half, .. }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m0x, y: m0y, op: BinaryOp::Mul, z: neg_log_period }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m1x, y: m1y, op: BinaryOp::Mul, z: exp_arg }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: ex, op: UnaryOp::Exp, y: freq }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m2x, y: m2y, op: BinaryOp::Mul, z: prod }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Fill { like: l4, width: 1, value: scale, y: scale_v }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Binary { x: m3x, y: m3y, op: BinaryOp::Mul, z: angle }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: sx, op: UnaryOp::Sin, y: s }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Unary { x: cx, op: UnaryOp::Cos, y: c }), .. },
-        crate::Node { op: Operation::Elemwise(Elemwise::Select { cond, a, b, y }), .. },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Iota {
+                    like: t,
+                    width: dim,
+                    y: cols,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l0,
+                    width: 1,
+                    value: half0,
+                    y: half_f1,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: mx,
+                    y: my,
+                    op: BinaryOp::Mod,
+                    z: idx,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l1,
+                    width: 1,
+                    value: half1,
+                    y: half_f2,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: gx,
+                    y: gy,
+                    op: BinaryOp::Ge,
+                    z: upper,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l2,
+                    width: 1,
+                    value: max_period,
+                    y: mp,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: lx,
+                    op: UnaryOp::Log,
+                    y: log_p,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l3,
+                    width: 1,
+                    y: neg_inv_half,
+                    ..
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m0x,
+                    y: m0y,
+                    op: BinaryOp::Mul,
+                    z: neg_log_period,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m1x,
+                    y: m1y,
+                    op: BinaryOp::Mul,
+                    z: exp_arg,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: ex,
+                    op: UnaryOp::Exp,
+                    y: freq,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m2x,
+                    y: m2y,
+                    op: BinaryOp::Mul,
+                    z: prod,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Fill {
+                    like: l4,
+                    width: 1,
+                    value: scale,
+                    y: scale_v,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Binary {
+                    x: m3x,
+                    y: m3y,
+                    op: BinaryOp::Mul,
+                    z: angle,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: sx,
+                    op: UnaryOp::Sin,
+                    y: s,
+                }),
+            ..
+        },
+        crate::Node {
+            op:
+                Operation::Elemwise(Elemwise::Unary {
+                    x: cx,
+                    op: UnaryOp::Cos,
+                    y: c,
+                }),
+            ..
+        },
+        crate::Node {
+            op: Operation::Elemwise(Elemwise::Select { cond, a, b, y }),
+            ..
+        },
     ] = &nodes[0..17]
     else {
         return None;

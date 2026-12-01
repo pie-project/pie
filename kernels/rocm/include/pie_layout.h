@@ -2,7 +2,7 @@
  * Pie ROCm/HIP Physical Memory Layout ABI Contract (`kernels/rocm/include/pie_layout.h`).
  *
  * Binary-identical to `kernels/cuda/include/pie_layout.cuh` and verified
- * against `crates/engine-cuda/src/layout_abi.rs`.
+ * against `crates/backend-cuda/src/layout_abi.rs`.
  */
 
 #pragma once
