@@ -593,6 +593,11 @@ impl Engine for Cuda {
         if let Some(hc) = self.host_comm.as_ref() {
             hc.abort(reason);
         }
+        // The same-node GPU channels too: a stream wait for a peer that
+        // faulted would never be answered, and teardown would hang on it.
+        if let Some(gc) = self.gpu_comm.as_ref() {
+            gc.abort(reason);
+        }
     }
 
     fn configure_shard(

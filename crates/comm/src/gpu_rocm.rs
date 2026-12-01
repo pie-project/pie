@@ -6,14 +6,15 @@
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::ffi::CString;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::Library;
 use poem_ir::Dtype;
 
 use super::{DevicePtr, StreamHandle};
 use crate::bridge::parse_transport_addr;
-use crate::host::HostClient;
+use crate::host::{FaultWatcherCloser, HostClient};
 use crate::{
     CollectiveBackend, CommAuth, CommChannelConfig, CommError, CommHandshake, CommResult,
     CommTransportKind, ReduceOp,
@@ -31,7 +32,8 @@ const SLAB_BYTES: usize = (OFF_OV_DONE as usize) + MAX_IPC_RANKS * 4;
 
 const HIP_MEMCPY_D2D: c_int = 3;
 const HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: c_uint = 1;
-const HIP_STREAM_WAIT_VALUE_EQ: c_uint = 1;
+/// `hipHostMallocMapped`: pinned host memory the device reads through an alias.
+const HIP_HOST_MALLOC_MAPPED: c_uint = 0x2;
 const HIP_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0;
 
 // RCCL data types (ABI-compatible with NCCL 2.x / RCCL 2.x).
@@ -117,7 +119,9 @@ struct HipApi {
     hipIpcOpenMemHandle: unsafe extern "C" fn(*mut *mut c_void, HipIpcMemHandle, c_uint) -> c_int,
     hipIpcCloseMemHandle: unsafe extern "C" fn(*mut c_void) -> c_int,
     hipStreamWriteValue32: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, c_uint) -> c_int,
-    hipStreamWaitValue32: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, c_uint, u32) -> c_int,
+    hipHostMalloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int,
+    hipHostGetDevicePointer: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, c_uint) -> c_int,
+    hipHostFree: unsafe extern "C" fn(*mut c_void) -> c_int,
     hipModuleLoadData: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> c_int,
     hipModuleUnload: unsafe extern "C" fn(*mut c_void) -> c_int,
     hipModuleGetFunction:
@@ -165,8 +169,10 @@ fn hip() -> CommResult<&'static HipApi> {
                     .map_err(|e| e.to_string())?,
                 hipStreamWriteValue32: sym(&lib, b"hipStreamWriteValue32\0")
                     .map_err(|e| e.to_string())?,
-                hipStreamWaitValue32: sym(&lib, b"hipStreamWaitValue32\0")
+                hipHostMalloc: sym(&lib, b"hipHostMalloc\0").map_err(|e| e.to_string())?,
+                hipHostGetDevicePointer: sym(&lib, b"hipHostGetDevicePointer\0")
                     .map_err(|e| e.to_string())?,
+                hipHostFree: sym(&lib, b"hipHostFree\0").map_err(|e| e.to_string())?,
                 hipModuleLoadData: sym(&lib, b"hipModuleLoadData\0").map_err(|e| e.to_string())?,
                 hipModuleUnload: sym(&lib, b"hipModuleUnload\0").map_err(|e| e.to_string())?,
                 hipModuleGetFunction: sym(&lib, b"hipModuleGetFunction\0")
@@ -443,20 +449,6 @@ fn stream_write_u32(stream: StreamHandle, addr: u64, val: u32) -> CommResult<()>
     })
 }
 
-fn stream_wait_u32_eq(stream: StreamHandle, addr: u64, val: u32) -> CommResult<()> {
-    let api = hip()?;
-    // SAFETY: `addr` points to a 4-byte aligned flag word in a live HIP IPC slab.
-    hip_ok("hipStreamWaitValue32", unsafe {
-        (api.hipStreamWaitValue32)(
-            stream as usize as *mut c_void,
-            addr as usize as *mut c_void,
-            val,
-            HIP_STREAM_WAIT_VALUE_EQ,
-            u32::MAX,
-        )
-    })
-}
-
 fn connect_bootstrap(ch: &CommChannelConfig, auth_token: Option<&str>) -> CommResult<HostClient> {
     let peer = ch.peers.first().ok_or_else(|| {
         CommError::InvalidConfig(format!(
@@ -514,6 +506,24 @@ static __device__ inline float f16_to_f32(unsigned short bits) {
 static __device__ inline unsigned short f32_to_f16(float x) {
     __half h = __float2half_rn(x);
     return *reinterpret_cast<const unsigned short*>(&h);
+}
+
+// Single-thread wait-and-clear on this rank's IPC flag (`flag`, a peer
+// writes it) AND a host-mapped pinned abort word (`abort`): the HIP form of
+// CUDA's `pie_ipc_wait_flag`. A dead peer never writes the flag; the abort
+// word, flipped by one CPU store (the fault watcher, or `GpuComm::abort`),
+// ends the wait, so the stream drains and teardown does not hang on it.
+__global__ void pie_ipc_wait_flag(unsigned int* flag, const unsigned int* abort) {
+    for (;;) {
+        if (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            __hip_atomic_store(flag, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            return;
+        }
+        if (__hip_atomic_load(abort, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            return;
+        }
+        __builtin_amdgcn_s_sleep(2);
+    }
 }
 
 __global__ void reduce_f32(
@@ -635,6 +645,61 @@ pub(super) struct HipIpcTransport {
     fn_reduce_f32: *mut c_void,
     fn_reduce_bf16: *mut c_void,
     fn_reduce_f16: *mut c_void,
+    fn_wait_flag: *mut c_void,
+    /// A 64-byte host-mapped pinned word the wait kernel polls beside its
+    /// flag: one CPU store releases every wait, with no HIP call.
+    abort_host_ptr: *mut c_void,
+    abort_dev_ptr: u64,
+    abort_state: Arc<IpcAbortState>,
+    watch_closer: Option<FaultWatcherCloser>,
+    watch_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Whether a HipIpc channel was aborted (a peer's fault, or this rank's
+/// shard faulting out of a step), and why.
+struct IpcAbortState {
+    aborted: AtomicBool,
+    stopped: AtomicBool,
+    reason: Mutex<Option<String>>,
+}
+
+impl IpcAbortState {
+    fn new() -> Self {
+        Self {
+            aborted: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            reason: Mutex::new(None),
+        }
+    }
+
+    fn reason(&self) -> Option<String> {
+        if !self.aborted.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(
+            self.reason
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "HIP IPC peer aborted".into()),
+        )
+    }
+
+    /// Records `reason` (the first one stands) and flips the pinned word
+    /// at `word`, releasing every wait kernel polling it.
+    fn raise(&self, reason: &str, word: usize) {
+        if let Ok(mut g) = self.reason.lock()
+            && g.is_none()
+        {
+            *g = Some(reason.to_string());
+        }
+        self.aborted.store(true, Ordering::Release);
+        if word != 0 {
+            // SAFETY: `word` is the transport's 4-byte aligned host-mapped
+            // pinned word, live until the transport drops.
+            unsafe { (*(word as *const AtomicU32)).store(1, Ordering::Release) };
+        }
+    }
 }
 
 // SAFETY: HIP pointers and compiled module/function handles are immutable after `open`.
@@ -644,6 +709,18 @@ unsafe impl Sync for HipIpcTransport {}
 
 impl Drop for HipIpcTransport {
     fn drop(&mut self) {
+        // Release any wait still queued on a stream before the teardown.
+        self.abort_state.stopped.store(true, Ordering::Release);
+        if !self.abort_host_ptr.is_null() {
+            // SAFETY: the transport's live host-mapped pinned word.
+            unsafe { (*self.abort_host_ptr.cast::<AtomicU32>()).store(1, Ordering::Release) };
+        }
+        if let Some(closer) = self.watch_closer.take() {
+            closer.close();
+        }
+        if let Some(handle) = self.watch_thread.take() {
+            let _ = handle.join();
+        }
         let _dev = HipDeviceGuard::push_best_effort(self.device_ordinal);
         let Ok(api) = hip() else {
             return;
@@ -663,6 +740,9 @@ impl Drop for HipIpcTransport {
             }
             if !self.module.is_null() {
                 let _ = (api.hipModuleUnload)(self.module);
+            }
+            if !self.abort_host_ptr.is_null() {
+                let _ = (api.hipHostFree)(self.abort_host_ptr);
             }
         }
     }
@@ -706,6 +786,7 @@ impl HipIpcTransport {
 
         let mut peer_ptrs = [0u64; MAX_IPC_RANKS];
         peer_ptrs[rank as usize] = local_ptr as usize as u64;
+        let mut watch = None;
         if world > 1 {
             let client = connect_bootstrap(ch, auth_token)?;
             let mut gathered = vec![0u8; 64 * world as usize];
@@ -730,7 +811,43 @@ impl HipIpcTransport {
                 *slot = opened as usize as u64;
             }
             client.barrier(ch.id)?;
+            watch = Some(client.into_fault_watcher()?);
         }
+
+        // The pinned abort word the wait kernel polls (`pie_ipc_wait_flag`).
+        let mut abort_host_ptr: *mut c_void = core::ptr::null_mut();
+        // SAFETY: a 64-byte host-mapped pinned allocation, zeroed before use.
+        hip_ok("hipHostMalloc(ipc_abort)", unsafe {
+            (api.hipHostMalloc)(&raw mut abort_host_ptr, 64, HIP_HOST_MALLOC_MAPPED)
+        })?;
+        // SAFETY: `abort_host_ptr` holds 64 bytes.
+        unsafe { core::ptr::write_bytes(abort_host_ptr.cast::<u8>(), 0, 64) };
+        let mut abort_dev: *mut c_void = core::ptr::null_mut();
+        // SAFETY: the device alias of the mapped allocation just made.
+        hip_ok("hipHostGetDevicePointer(ipc_abort)", unsafe {
+            (api.hipHostGetDevicePointer)(&raw mut abort_dev, abort_host_ptr, 0)
+        })?;
+        let abort_state = Arc::new(IpcAbortState::new());
+        // A peer's fault (its connection to the coordinator ends, or the
+        // coordinator aborts) flips the word with one CPU store.
+        let (watch_closer, watch_thread) = match watch {
+            Some((reader, closer)) => {
+                let state = Arc::clone(&abort_state);
+                let word = abort_host_ptr as usize;
+                let handle = std::thread::Builder::new()
+                    .name(format!("pie-hipc-watch-r{rank}"))
+                    .spawn(move || {
+                        let reason = reader.wait_for_fault();
+                        if state.stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        state.raise(&reason, word);
+                    })
+                    .map_err(|e| CommError::Transport(format!("spawn pie-hipc-watch: {e}")))?;
+                (Some(closer), Some(handle))
+            }
+            None => (None, None),
+        };
 
         // Upload peer pointer table to device memory for `reduce_*` kernels.
         let mut peer_ptrs_dev: *mut c_void = core::ptr::null_mut();
@@ -768,6 +885,7 @@ impl HipIpcTransport {
         let fn_reduce_f32 = get_fn("reduce_f32")?;
         let fn_reduce_bf16 = get_fn("reduce_bf16")?;
         let fn_reduce_f16 = get_fn("reduce_f16")?;
+        let fn_wait_flag = get_fn("pie_ipc_wait_flag")?;
 
         Ok(Self {
             rank,
@@ -780,6 +898,59 @@ impl HipIpcTransport {
             fn_reduce_f32,
             fn_reduce_bf16,
             fn_reduce_f16,
+            fn_wait_flag,
+            abort_host_ptr,
+            abort_dev_ptr: abort_dev as usize as u64,
+            abort_state,
+            watch_closer,
+            watch_thread,
+        })
+    }
+
+    /// Fails this channel on this rank: every wait queued or to come on it
+    /// is released (one CPU store to the pinned word), and every operation
+    /// after refuses with `reason`.
+    pub(super) fn abort(&self, reason: &str) {
+        self.abort_state.raise(reason, self.abort_host_ptr as usize);
+    }
+
+    /// Why this channel was aborted, if it was.
+    pub(super) fn abort_reason(&self) -> Option<String> {
+        self.abort_state.reason()
+    }
+
+    fn check_aborted(&self) -> CommResult<()> {
+        match self.abort_reason() {
+            Some(reason) => Err(CommError::Transport(format!(
+                "HIP IPC channel aborted: {reason}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits on `stream` until this rank's flag at `flag` is set, then
+    /// clears it; released early by the abort word.
+    fn wait_and_clear(&self, flag: u64, stream: StreamHandle) -> CommResult<()> {
+        let api = hip()?;
+        let mut flag_a = flag;
+        let mut abort_a = self.abort_dev_ptr;
+        let mut params: [*mut c_void; 2] = [(&raw mut flag_a).cast(), (&raw mut abort_a).cast()];
+        // SAFETY: both parameters match `pie_ipc_wait_flag(unsigned*, const unsigned*)`
+        // and live through the launch.
+        hip_ok("hipModuleLaunchKernel(pie_ipc_wait_flag)", unsafe {
+            (api.hipModuleLaunchKernel)(
+                self.fn_wait_flag,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                0,
+                stream as usize as *mut c_void,
+                params.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
         })
     }
 
@@ -796,8 +967,7 @@ impl HipIpcTransport {
         for p in 0..self.world {
             if p != self.rank {
                 let flag = self.flag_addr(self.rank, OFF_READY, p);
-                stream_wait_u32_eq(stream, flag, 1)?;
-                stream_write_u32(stream, flag, 0)?;
+                self.wait_and_clear(flag, stream)?;
             }
         }
         Ok(())
@@ -812,8 +982,7 @@ impl HipIpcTransport {
         for p in 0..self.world {
             if p != self.rank {
                 let flag = self.flag_addr(self.rank, OFF_DONE, p);
-                stream_wait_u32_eq(stream, flag, 1)?;
-                stream_write_u32(stream, flag, 0)?;
+                self.wait_and_clear(flag, stream)?;
             }
         }
         Ok(())
@@ -883,6 +1052,7 @@ impl HipIpcTransport {
         elements: usize,
         stream: StreamHandle,
     ) -> CommResult<()> {
+        self.check_aborted()?;
         if self.world <= 1 || elements == 0 {
             return Ok(());
         }
@@ -913,6 +1083,7 @@ impl HipIpcTransport {
         width: u32,
         stream: StreamHandle,
     ) -> CommResult<()> {
+        self.check_aborted()?;
         if send_elements == 0 {
             return Ok(());
         }
@@ -973,6 +1144,7 @@ impl HipIpcTransport {
         recv_elements: usize,
         stream: StreamHandle,
     ) -> CommResult<()> {
+        self.check_aborted()?;
         if recv_elements == 0 {
             return Ok(());
         }
@@ -1017,6 +1189,7 @@ impl HipIpcTransport {
         bytes: usize,
         stream: StreamHandle,
     ) -> CommResult<()> {
+        self.check_aborted()?;
         if root >= self.world {
             return Err(CommError::RankOutOfRange {
                 rank: root,
@@ -1044,14 +1217,12 @@ impl HipIpcTransport {
                 for p in 0..self.world {
                     if p != root {
                         let done = self.flag_addr(root, OFF_OV_DONE, p);
-                        stream_wait_u32_eq(stream, done, 1)?;
-                        stream_write_u32(stream, done, 0)?;
+                        self.wait_and_clear(done, stream)?;
                     }
                 }
             } else {
                 let ready = self.flag_addr(self.rank, OFF_OV_READY, root);
-                stream_wait_u32_eq(stream, ready, 1)?;
-                stream_write_u32(stream, ready, 0)?;
+                self.wait_and_clear(ready, stream)?;
                 memcpy_d2d_async(
                     ptr + off as u64,
                     self.peer_ptrs[root as usize] + OFF_OVERLAY,
@@ -1075,6 +1246,7 @@ impl HipIpcTransport {
         bytes: usize,
         stream: StreamHandle,
     ) -> CommResult<()> {
+        self.check_aborted()?;
         if root >= self.world {
             return Err(CommError::RankOutOfRange {
                 rank: root,
@@ -1102,14 +1274,12 @@ impl HipIpcTransport {
                 for p in 0..self.world {
                     if p != root {
                         let done = self.flag_addr(root, OFF_DONE, p);
-                        stream_wait_u32_eq(stream, done, 1)?;
-                        stream_write_u32(stream, done, 0)?;
+                        self.wait_and_clear(done, stream)?;
                     }
                 }
             } else {
                 let ready = self.flag_addr(self.rank, OFF_READY, root);
-                stream_wait_u32_eq(stream, ready, 1)?;
-                stream_write_u32(stream, ready, 0)?;
+                self.wait_and_clear(ready, stream)?;
                 memcpy_d2d_async(
                     ptr + off as u64,
                     self.peer_ptrs[root as usize],
@@ -1131,6 +1301,7 @@ impl HipIpcTransport {
         bytes: usize,
         stream: StreamHandle,
     ) -> CommResult<()> {
+        self.check_aborted()?;
         if dst_rank >= self.world {
             return Err(CommError::RankOutOfRange {
                 rank: dst_rank,
@@ -1151,8 +1322,7 @@ impl HipIpcTransport {
             )?;
             stream_write_u32(stream, self.flag_addr(dst_rank, OFF_READY, self.rank), 1)?;
             let done = self.flag_addr(self.rank, OFF_DONE, dst_rank);
-            stream_wait_u32_eq(stream, done, 1)?;
-            stream_write_u32(stream, done, 0)?;
+            self.wait_and_clear(done, stream)?;
             off += chunk;
         }
         Ok(())
@@ -1166,6 +1336,7 @@ impl HipIpcTransport {
         bytes: usize,
         stream: StreamHandle,
     ) -> CommResult<()> {
+        self.check_aborted()?;
         if src_rank >= self.world {
             return Err(CommError::RankOutOfRange {
                 rank: src_rank,
@@ -1179,8 +1350,7 @@ impl HipIpcTransport {
         while off < bytes {
             let chunk = (bytes - off).min(STAGE_BYTES);
             let ready = self.flag_addr(self.rank, OFF_READY, src_rank);
-            stream_wait_u32_eq(stream, ready, 1)?;
-            stream_write_u32(stream, ready, 0)?;
+            self.wait_and_clear(ready, stream)?;
             memcpy_d2d_async(
                 ptr + off as u64,
                 self.peer_ptrs[src_rank as usize],
