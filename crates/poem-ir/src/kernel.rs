@@ -366,6 +366,46 @@ pub struct PoemConfigureSpec {
     pub builtin_fallback: bool,
 }
 
+/// The backend directories directly under `kernels/`.
+const KERNEL_BACKENDS: &[&str] = &["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"];
+
+impl PoemConfigureSpec {
+    /// A pass's `source` as a path under `kernels/` (`"metal/elemwise/norm.metal"`).
+    /// A manifest names its sources relative to itself (`"norm.metal"`,
+    /// `"../linear/glu_packed.metal"`) or already under `kernels/`
+    /// (`"cuda/elemwise/elemwise_k2.cu"`); either way every backend keys the
+    /// same file by the same path. An absolute `source` or `base_dir` (a
+    /// `$PIE_HOME/kernels/` overlay) is joined but kept absolute.
+    #[must_use]
+    pub fn source_key(&self, source: &str) -> String {
+        let rooted = source
+            .split('/')
+            .next()
+            .is_some_and(|first| KERNEL_BACKENDS.contains(&first));
+        let joined = if rooted || source.starts_with('/') || self.base_dir.is_empty() {
+            source.to_owned()
+        } else {
+            format!("{}/{source}", self.base_dir.trim_end_matches('/'))
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for part in joined.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                part => parts.push(part),
+            }
+        }
+        let normal = parts.join("/");
+        if joined.starts_with('/') {
+            format!("/{normal}")
+        } else {
+            normal
+        }
+    }
+}
+
 /// Layer-1 declarative compiled-binary launch specification (`.cubin`/`.ptx`/
 /// `.fatbin`/`.hsaco`/`.metallib`/`.spv`/`.wgsl`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -659,4 +699,41 @@ pub fn plan_consensus_digest(trace: &Trace, specs: &[KernelSpec]) -> PlanDigest 
         }
     }
     PlanDigest(*h.finalize().as_bytes())
+}
+
+#[cfg(test)]
+mod source_key_tests {
+    use super::PoemConfigureSpec;
+
+    fn at(base_dir: &str) -> PoemConfigureSpec {
+        PoemConfigureSpec {
+            manifest_path: String::new(),
+            manifest_source: String::new(),
+            base_dir: base_dir.into(),
+            variants: Vec::new(),
+            builtin_fallback: false,
+        }
+    }
+
+    #[test]
+    fn a_source_is_keyed_by_its_path_under_kernels() {
+        let elemwise = at("metal/elemwise");
+        assert_eq!(
+            elemwise.source_key("norm.metal"),
+            "metal/elemwise/norm.metal"
+        );
+        assert_eq!(
+            elemwise.source_key("../linear/glu_packed.metal"),
+            "metal/linear/glu_packed.metal"
+        );
+        assert_eq!(
+            at("cuda/elemwise").source_key("cuda/elemwise/elemwise_k2.cu"),
+            "cuda/elemwise/elemwise_k2.cu"
+        );
+        assert_eq!(at("").source_key("norm.metal"), "norm.metal");
+        assert_eq!(
+            at("/home/k/kernels/metal").source_key("./x.metal"),
+            "/home/k/kernels/metal/x.metal"
+        );
+    }
 }
