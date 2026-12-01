@@ -140,6 +140,17 @@ pub(super) fn seeded(trace: &Trace) -> Vec<(String, Vec<u64>, ztensor::Leaf, Vec
                 ztensor::Leaf::E8M0,
                 (0..count).map(|_| (118 + next() % 6) as u8).collect(),
             ),
+            // E4M3 codes of magnitude near one (exponent 5..=8, no NaN), as an
+            // MXFP8 table's codes beside its exponents.
+            Dtype::E4m3 => (
+                ztensor::Leaf::E4M3,
+                (0..count)
+                    .map(|_| {
+                        let r = next();
+                        (((r >> 8) & 1) << 7 | (5 + (r >> 9) % 4) << 3 | (r & 7)) as u8
+                    })
+                    .collect(),
+            ),
             Dtype::U8 => (
                 ztensor::Leaf::U8,
                 (0..count).map(|_| next() as u8).collect(),

@@ -109,6 +109,15 @@ pub fn sqrt(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
     activation(ctx, OP, entry, x, o)
 }
 
+pub fn abs(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.unary";
+    let entry = dtype_dispatch!(OP, o.dtype, {
+        Bf16 => "act_abs_bfloat16",
+        F32 => "act_abs_float32",
+    });
+    activation(ctx, OP, entry, x, o)
+}
+
 pub fn gelu_tanh(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.unary";
     let entry = dtype_dispatch!(OP, o.dtype, {
