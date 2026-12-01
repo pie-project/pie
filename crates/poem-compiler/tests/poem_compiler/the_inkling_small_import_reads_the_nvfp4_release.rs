@@ -63,16 +63,32 @@ fn release() -> Vec<Named> {
         push(n("mlp_norm.weight"), vec![HIDDEN], Leaf::BF16);
         push(n("mlp_sconv.weight"), vec![HIDDEN, 1, 4], Leaf::BF16);
         if l < DENSE {
-            push(n("mlp.w13_dn.weight"), vec![2 * DENSE_INTER, HIDDEN], Leaf::BF16);
+            push(
+                n("mlp.w13_dn.weight"),
+                vec![2 * DENSE_INTER, HIDDEN],
+                Leaf::BF16,
+            );
             push(n("mlp.w2_md.weight"), vec![HIDDEN, DENSE_INTER], Leaf::BF16);
             push(n("mlp.global_scale"), vec![1], Leaf::BF16);
             continue;
         }
-        push(n("mlp.gate.weight"), vec![EXPERTS + SHARED, HIDDEN], Leaf::BF16);
+        push(
+            n("mlp.gate.weight"),
+            vec![EXPERTS + SHARED, HIDDEN],
+            Leaf::BF16,
+        );
         push(n("mlp.gate.bias"), vec![EXPERTS], Leaf::F32);
         push(n("mlp.gate.global_scale"), vec![1], Leaf::F32);
-        push(n("mlp.shared_experts.shared_w13_weight"), vec![SHARED, 2 * INTER, HIDDEN], Leaf::BF16);
-        push(n("mlp.shared_experts.shared_w2_weight"), vec![SHARED, HIDDEN, INTER], Leaf::BF16);
+        push(
+            n("mlp.shared_experts.shared_w13_weight"),
+            vec![SHARED, 2 * INTER, HIDDEN],
+            Leaf::BF16,
+        );
+        push(
+            n("mlp.shared_experts.shared_w2_weight"),
+            vec![SHARED, HIDDEN, INTER],
+            Leaf::BF16,
+        );
         for (stem, rows, cols) in [("w13", 2 * INTER, HIDDEN), ("w2", HIDDEN, INTER)] {
             let e = |leaf: &str| n(&format!("mlp.experts.{stem}_weight{leaf}"));
             if l < NVFP4_FROM {
@@ -179,8 +195,8 @@ fn type_checks(
         max_tile_bytes: 64 << 20,
         ..StorageTarget::default()
     };
-    let plan = checkpoint::plan::compile_streaming(&metadata, contract, target)
-        .unwrap_or_else(|why| {
+    let plan =
+        checkpoint::plan::compile_streaming(&metadata, contract, target).unwrap_or_else(|why| {
             panic!("{deployment}: the contract does not lower to a load plan: {why}")
         });
     assert!(!plan.instrs.is_empty());
@@ -199,7 +215,10 @@ fn the_inkling_small_import_reads_the_nvfp4_release() {
             .unwrap_or_else(|why| panic!("`{deployment}` does not read the release: {why}"));
         let plan = type_checks(deployment, &contract, &src);
         assert!(
-            contract.tensors.iter().any(|t| t.name.ends_with(".w13_weight.bf16")),
+            contract
+                .tensors
+                .iter()
+                .any(|t| t.name.ends_with(".w13_weight.bf16")),
             "`{deployment}` widens the NVFP4 experts"
         );
         if deployment == FULL {
