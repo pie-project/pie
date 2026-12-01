@@ -2,8 +2,8 @@
 //! identically for each row of a multi-row prefill (`rows = 70`) as for a
 //! single-row decode (`rows = 1`), with zero cross-row or wrong-axis reduction.
 
-use engine_cpu::Forward;
-use engine_cpu::forward::{StreamLane, StreamStep, Values};
+use backend_cpu::Forward;
+use backend_cpu::forward::{StreamLane, StreamStep, Values};
 use poem::star::Package;
 use poem_ir::{Dtype, Platform};
 

@@ -3,8 +3,8 @@
 //! token at its position over its lane's pages ([`Row`]), the argmax (or the logits) a row out.
 //! The column's last page is the scratch an idle row stores into.
 
-use engine_cpu::Forward;
-use engine_cpu::forward::Values;
+use backend_cpu::Forward;
+use backend_cpu::forward::Values;
 use poem_ir::Trace;
 
 use crate::reading::{Fabric, Reading};

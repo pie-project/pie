@@ -1,6 +1,6 @@
 //! The score capture's contract (Mac's `the_score_rows_are_the_oracles`,
 //! backend-metal), and a capturing lane's score rows served end to end, against the CPU oracle
-//! (`engine_cpu::Forward::at_context`): Qwen3's miniature loaded by the
+//! (`backend_cpu::Forward::at_context`): Qwen3's miniature loaded by the
 //! shell, four lanes prefilled together and then decoded together, the
 //! second and the fourth capturing scores (the first and the third not, so
 //! the fire compacts its capturing lanes), the second reading pages too.
@@ -14,8 +14,8 @@
 //! seat, and the capturing lanes' pattern is part of the fire's slot table,
 //! so the recording a pattern keys binds its own rows.
 
-use engine_cpu::Forward;
-use engine_cpu::forward::{Output, Values};
+use backend_cpu::Forward;
+use backend_cpu::forward::{Output, Values};
 use poem::Request;
 use poem_ir::Trace;
 
@@ -547,7 +547,7 @@ fn the_arena_holds_no_score_row() {
 
 /// The score capture's contract. A fire lays one score row a capturing lane
 /// and none for a lane that captures nothing. Its rows are the CPU oracle's
-/// (`engine_cpu::Forward` on this backend's own trace and the fixture's
+/// (`backend_cpu::Forward` on this backend's own trace and the fixture's
 /// planes): the attention mass a key of the load's context, summed over the
 /// layers and averaged over the query heads, and that summed a kv page of
 /// the load's own (its chunk recipe's, not the boot's). A fire as wide as the

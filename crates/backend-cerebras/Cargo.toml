@@ -26,7 +26,7 @@ poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 poem = { package = "pie-poem", path = "../poem" }
 comm = { path = "../comm" }
 engine = { path = "../engine" }
-engine-cpu = { path = "../engine-cpu" }
+backend-cpu = { path = "../backend-cpu" }
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
 eta-ir = { package = "pie-eta-ir", path = "../eta-ir" }

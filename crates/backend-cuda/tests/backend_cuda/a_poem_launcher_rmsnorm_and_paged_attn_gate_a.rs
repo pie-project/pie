@@ -4,7 +4,7 @@
 //! 1. Verifies `fused.rmsnorm` executes via `kernels/cuda/elemwise/{elemwise.poem,norm.cu}`
 //!    (`KernelImpl::PoemConfigure` + NVRTC JIT, with `"fused.rmsnorm"` deleted from
 //!    `backend-cuda`'s `try_pack_cover`) on `qwen3-micro-text` with CUDA Graphs armed,
-//!    passing Gate A (`min_row_cos >= 0.9999`) against `engine-cpu` oracle.
+//!    passing Gate A (`min_row_cos >= 0.9999`) against `backend-cpu` oracle.
 //! 2. Verifies `attn.paged` (`kernels/cuda/attn/{attn.poem,paged.cu}`) configures via
 //!    `eval_configure_variants`, compiles via `backend_cuda::jit::compile_nvrtc`, executes
 //!    bounded 1-CTA binary-search `pie_paged_step_prepare` STRICTLY ONCE per step
@@ -164,8 +164,8 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
     let gw_pre = trace.facts.word(&Request::new(prompt.len() as u32, false));
     let gw_dec = trace.facts.word(&Request::new(1, false));
 
-    // 2. Ground-truth reference: `engine-cpu::Forward` oracle (prefill + decode).
-    let mut oracle = engine_cpu::Forward::new(trace.clone(), None, &|name, count| {
+    // 2. Ground-truth reference: `backend-cpu::Forward` oracle (prefill + decode).
+    let mut oracle = backend_cpu::Forward::new(trace.clone(), None, &|name, count| {
         let plane = weights
             .get(name)
             .unwrap_or_else(|| panic!("missing weight {name}"));
@@ -174,14 +174,14 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
     })
     .expect("cpu oracle")
     .at_context(CEILING, 16);
-    let extract_logits = |outs: Vec<engine_cpu::forward::Output>| -> Vec<f32> {
+    let extract_logits = |outs: Vec<backend_cpu::forward::Output>| -> Vec<f32> {
         match outs
             .into_iter()
             .find(|o| o.name == "logits")
             .expect("oracle logits")
             .values
         {
-            engine_cpu::forward::Values::F32(v) => v,
+            backend_cpu::forward::Values::F32(v) => v,
             other => panic!("unexpected oracle logits: {other:?}"),
         }
     };
@@ -347,7 +347,7 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
         cos_vs_nofuse_pre >= 0.9999 && cos_vs_nofuse_dec >= 0.9999,
         "Phase K1 fused.rmsnorm failed Gate A vs no_fuse: pre={cos_vs_nofuse_pre}, dec={cos_vs_nofuse_dec}"
     );
-    // Gate B (end-to-end bf16 model vs Reference Floor and `engine-cpu` oracle): >= 0.9995.
+    // Gate B (end-to-end bf16 model vs Reference Floor and `backend-cpu` oracle): >= 0.9995.
     assert!(
         gate_a_pre >= 0.9995 && gate_a_dec >= 0.9995,
         "Phase K1 fused.rmsnorm failed end-to-end vs floor: pre={gate_a_pre}, dec={gate_a_dec}"

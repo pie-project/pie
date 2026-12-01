@@ -5,8 +5,8 @@
 //! other ranks bring prompts of their own or idle through the step serving
 //! the first's routes, through a prefill and the decode after it.
 
-use engine_cpu::forward::{Output, Values};
-use engine_cpu::{Exchange, Forward, Group};
+use backend_cpu::forward::{Output, Values};
+use backend_cpu::{Exchange, Forward, Group};
 use poem_ir::{Dtype, Platform, Request, Trace};
 
 const MICRO: &str = "qwen3-a3b-micro";

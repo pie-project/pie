@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 
 use backend_cpu::WeightFn;
+use backend_cpu::forward::{Forward, Values};
 use engine::StepRules;
 use engine::fire::{FrameId, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::{ControlPlan, FramePacket, StepControl, StepPacket, WaveSlot};
-use engine_cpu::forward::{Forward, Values};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weight, ops};
 use poem_ir::{GluAct, RouteScore};
 

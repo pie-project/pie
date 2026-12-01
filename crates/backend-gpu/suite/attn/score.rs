@@ -1,5 +1,5 @@
 //! Score capture on the first device, against an f64 host reference of what
-//! the CPU oracle computes (`engine_cpu::Forward`'s capture): five lanes of
+//! the CPU oracle computes (`backend_cpu::Forward`'s capture): five lanes of
 //! a fire over a paged pool with pages out of order, three of them capturing
 //! (interleaved with two that do not), so the capture table compacts them.
 //! Each capturing lane's one f32 row is a mass a key of the load's context:

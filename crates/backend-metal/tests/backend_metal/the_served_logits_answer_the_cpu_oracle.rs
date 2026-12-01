@@ -1,7 +1,7 @@
 #![cfg(target_vendor = "apple")]
 
 //! A dense model served on Metal, its fused kernels as the `kernels/metal`
-//! manifests launch them, answers what the `engine-cpu` oracle answers over
+//! manifests launch them, answers what the `backend-cpu` oracle answers over
 //! the same seeded planes: a prompt, then a fixed script teacher-forced (each
 //! step's prefix served whole from a reopened slot, never its own argmax), the
 //! same top token at every step and every token's log probability within a
@@ -77,7 +77,7 @@ fn answers_the_oracle(model: &str, layers: u32) {
     let script: Vec<u32> = (0..STEPS).map(|at| (5 + at * 53) % 997).collect();
 
     let planes = floats(&fixture.trace);
-    let mut oracle = engine_cpu::Forward::new(fixture.trace.clone(), None, &|name, count| {
+    let mut oracle = backend_cpu::Forward::new(fixture.trace.clone(), None, &|name, count| {
         let plane = planes
             .get(name)
             .unwrap_or_else(|| panic!("the oracle reads `{name}`, which is not seeded"));
@@ -102,7 +102,7 @@ fn answers_the_oracle(model: &str, layers: u32) {
             }])
             .expect("the prefix fires")
             .remove(0);
-        let engine_cpu::forward::Values::F32(all) = oracle
+        let backend_cpu::forward::Values::F32(all) = oracle
             .step(&tokens, 0, word(tokens.len() as u32))
             .expect("the oracle reads the prefix")
             .into_iter()

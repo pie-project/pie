@@ -1512,9 +1512,9 @@ pub(crate) fn create_cpu_shard_group(
 ) -> Result<GroupEngine> {
     use std::collections::BTreeMap;
 
+    use backend_cpu::exchange::MeshComm;
     use comm::{CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind};
     use engine::wire::{CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment};
-    use engine_cpu::exchange::MeshComm;
     use poem_compiler::project::{MeshPlan, project_all_stages};
     use shard::remote::RemoteConnectConfig;
 

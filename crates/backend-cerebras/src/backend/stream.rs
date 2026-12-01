@@ -7,10 +7,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 
+use backend_cpu::Forward;
+use backend_cpu::forward::{StreamLane, StreamStep};
 use engine::error::{Error, Result as EngineResult};
 use engine::fire::{LaneReadout, Readout};
-use engine_cpu::Forward;
-use engine_cpu::forward::{StreamLane, StreamStep};
 use eta_exec::Value;
 use eta_ir::registry::Stage;
 use poem_ir::{Def, InputAxis, RuntimeInput, Trace};
@@ -451,7 +451,7 @@ impl CerebrasEngine {
         // each request's rows back: a launch a batch of the program's requests (the last batch
         // padded with its last request); a reading with no program runs every op in `finish`
         let batch = reading.batch.max(1);
-        let mut backs: Vec<Vec<engine_cpu::forward::Captured>> = Vec::new();
+        let mut backs: Vec<Vec<backend_cpu::forward::Captured>> = Vec::new();
         let mut cycles: Option<u64> = None;
         if reading.host_only {
             backs.resize(owned.len(), Vec::new());

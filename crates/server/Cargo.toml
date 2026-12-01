@@ -28,7 +28,6 @@ net = [
     "dep:transport",
     "transport/tcp",
     "dep:pool",
-    "dep:engine-cpu",
     "dep:backend-cpu",
     "dep:poem-compiler",
     "tokio/full",
@@ -71,7 +70,6 @@ transport = { path = "../transport", optional = true }
 ids = { path = "../ids" }
 state = { path = "../state" }
 pool = { path = "../pool", optional = true }
-engine-cpu = { path = "../engine-cpu", optional = true }
 backend-cpu = { path = "../backend-cpu", optional = true }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", optional = true }
 anyhow = "1.0"

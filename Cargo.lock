@@ -290,11 +290,11 @@ dependencies = [
 name = "backend-cerebras"
 version = "0.6.0"
 dependencies = [
+ "backend-cpu",
  "blake3",
  "checkpoint",
  "comm",
  "engine",
- "engine-cpu",
  "eta-compiler",
  "eta-exec",
  "libc",
@@ -322,8 +322,8 @@ name = "backend-cpu"
 version = "0.6.0"
 dependencies = [
  "checkpoint",
+ "comm",
  "engine",
- "engine-cpu",
  "eta-compiler",
  "eta-exec",
  "pie-eta-ir",
@@ -331,6 +331,8 @@ dependencies = [
  "pie-poem-compiler",
  "pie-poem-exec",
  "pie-poem-ir",
+ "poem-loop",
+ "serde_json",
  "shard",
  "state",
  "tracing",
@@ -342,13 +344,13 @@ dependencies = [
 name = "backend-cuda"
 version = "0.6.0"
 dependencies = [
+ "backend-cpu",
  "backend-cuda",
  "blake3",
  "checkpoint",
  "comm",
  "cudarc",
  "engine",
- "engine-cpu",
  "eta-compiler",
  "eta-exec",
  "inferlet",
@@ -407,13 +409,13 @@ dependencies = [
 name = "backend-metal"
 version = "0.6.0"
 dependencies = [
+ "backend-cpu",
  "backend-metal",
  "block2",
  "cc",
  "checkpoint",
  "comm",
  "engine",
- "engine-cpu",
  "eta-compiler",
  "eta-exec",
  "libc",
@@ -442,12 +444,12 @@ name = "backend-vulkan"
 version = "0.6.0"
 dependencies = [
  "ash",
+ "backend-cpu",
  "backend-gpu",
  "backend-vulkan",
  "checkpoint",
  "comm",
  "engine",
- "engine-cpu",
  "eta-compiler",
  "eta-exec",
  "libc",
@@ -471,11 +473,11 @@ name = "backend-wgpu"
 version = "0.6.0"
 dependencies = [
  "ash",
+ "backend-cpu",
  "backend-gpu",
  "backend-wgpu",
  "checkpoint",
  "engine",
- "engine-cpu",
  "eta-compiler",
  "eta-exec",
  "naga",
@@ -2007,21 +2009,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "web-std",
-]
-
-[[package]]
-name = "engine-cpu"
-version = "0.6.0"
-dependencies = [
- "comm",
- "engine",
- "pie-poem",
- "pie-poem-compiler",
- "pie-poem-ir",
- "poem-loop",
- "serde_json",
- "state",
- "ztensor",
 ]
 
 [[package]]
@@ -5688,7 +5675,6 @@ dependencies = [
  "comm",
  "controller",
  "engine",
- "engine-cpu",
  "fabric",
  "futures",
  "gateway",

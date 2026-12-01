@@ -6,8 +6,8 @@
 //!
 //! ```text
 //! PIE_INKLING2_ZT=<artifact.zt> PIE_INKLING2_IDS=<ids.json> \
-//! PIE_INKLING2_OUT=<logits.f32> [PIE_INKLING2_DEPLOYMENT=<row>] cargo test --release -p engine-cpu \
-//!     --test engine_cpu inkling_2 -- --ignored --nocapture
+//! PIE_INKLING2_OUT=<logits.f32> [PIE_INKLING2_DEPLOYMENT=<row>] cargo test --release -p backend-cpu \
+//!     --test backend_cpu inkling_2 -- --ignored --nocapture
 //! ```
 //!
 //! `ids.json` is a list of prompts' token ids; the output holds, per prompt,
@@ -16,8 +16,8 @@
 
 use std::io::Write;
 
-use engine_cpu::Forward;
-use engine_cpu::forward::{Output, Values};
+use backend_cpu::Forward;
+use backend_cpu::forward::{Output, Values};
 use poem_ir::{Platform, Request, Trace};
 
 const MINI: &str = "inkling2-mini-l12-e16-bf16-kv-bf16";

@@ -475,13 +475,13 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
         std::cell::RefCell::new(backend_cerebras::prepare::land(&trace, &contract, &ckpt)?);
     let of =
         |name: &str, count: usize| backend_cerebras::prepare::plane(&landed.borrow(), name, count);
-    let mut host = engine_cpu::Forward::host_for(trace.clone(), &of, &reading.entry_values())?;
+    let mut host = backend_cpu::Forward::host_for(trace.clone(), &of, &reading.entry_values())?;
     // (each landed param dropped once the forward holds it; the statics are made from the
     // forward's weights a run of rows at a time once the program is loaded: bounded host memory)
     let take = |name: &str, count: usize| {
         backend_cerebras::prepare::take_plane(&mut landed.borrow_mut(), name, count)
     };
-    let mut weights = engine_cpu::Forward::new(trace.clone(), None, &take)?;
+    let mut weights = backend_cpu::Forward::new(trace.clone(), None, &take)?;
     drop(landed);
     println!(
         "DECODE {} landed in {:.0} s",
@@ -570,7 +570,7 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
             .iter()
             .max_by_key(|c| c.width)
             .ok_or("no logits read back")?;
-        let engine_cpu::forward::Values::F32(all) = &logits.values else {
+        let backend_cpu::forward::Values::F32(all) = &logits.values else {
             return Err("logits not f32".into());
         };
         let w = logits.width;
@@ -731,7 +731,7 @@ fn reading(get: &HashMap<String, String>) -> Result<bool, String> {
             inputs.push((i.name.clone(), read_f32(&p)?));
         }
     }
-    let mut host = engine_cpu::Forward::host(trace.clone());
+    let mut host = backend_cpu::Forward::host(trace.clone());
     // `--checkpoint <dir>`: the static arrays and the entries' weights from the checkpoint, landed
     // through the import contract as the engine lands it
     let made: Option<Vec<Option<Vec<u32>>>> = match get.get("checkpoint") {
@@ -743,9 +743,9 @@ fn reading(get: &HashMap<String, String>) -> Result<bool, String> {
             let landed = backend_cerebras::prepare::land(&trace, &contract, &ckpt)?;
             let of =
                 |name: &str, count: usize| backend_cerebras::prepare::plane(&landed, name, count);
-            let mut weights = engine_cpu::Forward::new(trace.clone(), None, &of)?;
+            let mut weights = backend_cpu::Forward::new(trace.clone(), None, &of)?;
             let statics = reading.statics(&mut weights, &reading.step(&trace, None, &[]))?;
-            host = engine_cpu::Forward::host_for(trace.clone(), &of, &reading.entry_values())?;
+            host = backend_cpu::Forward::host_for(trace.clone(), &of, &reading.entry_values())?;
             println!(
                 "READING {} landed and its statics made in {:.0} s",
                 reading.model,

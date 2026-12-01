@@ -2,7 +2,7 @@
 
 //! Phase K0b Gate B End-to-End Parity Test on L40S GPU:
 //! Verifies `--no-kernels` Reference Floor (`Knobs::no_kernels = true`, 0
-//! `Binding::Pack` covers) against the single ground-truth `engine-cpu` oracle
+//! `Binding::Pack` covers) against the single ground-truth `backend-cpu` oracle
 //! across prefill + decode steps on `qwen3-micro-text` and `qwen4-micro`,
 //! asserting Gate B `min_row_cos >= 0.9995` (bf16).
 
@@ -168,10 +168,10 @@ fn verify_model_gate_b(model_name: &str, prompt: &[u32], next_tok: u32, min_e2e_
         .expect("gpu floor decode")
         .remove(0);
 
-    // 2. Compare against `engine-cpu` ground-truth oracle (Gate B) when the
+    // 2. Compare against `backend-cpu` ground-truth oracle (Gate B) when the
     //    host forward supports every op in the trace, and always compare
     //    against the full accelerated CUDA path (Gate A: min_row_cos >= 0.9999).
-    let oracle_res = engine_cpu::Forward::new(base_trace.clone(), None, &|name, count| {
+    let oracle_res = backend_cpu::Forward::new(base_trace.clone(), None, &|name, count| {
         let plane = weights
             .get(name)
             .unwrap_or_else(|| panic!("missing weight {name}"));
@@ -186,14 +186,14 @@ fn verify_model_gate_b(model_name: &str, prompt: &[u32], next_tok: u32, min_e2e_
     });
 
     if let Ok((cpu_prefill_outs, cpu_decode_outs)) = oracle_res {
-        let extract_logits = |outs: Vec<engine_cpu::forward::Output>| -> Vec<f32> {
+        let extract_logits = |outs: Vec<backend_cpu::forward::Output>| -> Vec<f32> {
             match outs
                 .into_iter()
                 .find(|o| o.name == "logits")
                 .expect("oracle logits output")
                 .values
             {
-                engine_cpu::forward::Values::F32(v) => v,
+                backend_cpu::forward::Values::F32(v) => v,
                 other => panic!("unexpected oracle logits variant: {other:?}"),
             }
         };
@@ -206,7 +206,7 @@ fn verify_model_gate_b(model_name: &str, prompt: &[u32], next_tok: u32, min_e2e_
         let cos_prefill = cosine(&gpu_prefill, cpu_prefill_last);
         let cos_decode = cosine(&gpu_decode, cpu_decode_last);
         eprintln!(
-            "[{model_name}] Gate B (--no-kernels CUDA floor vs engine-cpu oracle): prefill_cos={cos_prefill:.6}, decode_cos={cos_decode:.6}"
+            "[{model_name}] Gate B (--no-kernels CUDA floor vs backend-cpu oracle): prefill_cos={cos_prefill:.6}, decode_cos={cos_decode:.6}"
         );
         assert!(
             cos_prefill >= 0.9995,

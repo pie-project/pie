@@ -10,11 +10,11 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use backend_cerebras::reading::{Denoise, Reading};
+use backend_cpu::Forward;
 use common::guest::Ran;
 use common::{MINI, grid, rows, trace};
 use engine::Engine;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
-use engine_cpu::Forward;
 use poem_ir::{Request, Trace};
 
 /// diffusers' latent after the 2-step loop at 64 rows a lane.
@@ -56,25 +56,25 @@ fn compile(trace: &Trace, dir: &Path, gold: Option<&Path>) {
         .expect("the program compiles");
 }
 
-/// The step engine-cpu's test runs, its lanes the reading's classes.
+/// The step backend-cpu's test runs, its lanes the reading's classes.
 fn step_of<'a>(
     trace: &Trace,
     inputs: &'a [(String, Vec<f32>)],
-) -> engine_cpu::forward::StreamStep<'a> {
+) -> backend_cpu::forward::StreamStep<'a> {
     let word = |stream: &str| {
         let r = Request::new(rows() as u32, false)
             .switched("reading", "denoise")
             .switched("stream", stream);
         trace.facts.word(&r)
     };
-    engine_cpu::forward::StreamStep {
+    backend_cpu::forward::StreamStep {
         lanes: vec![
-            engine_cpu::forward::StreamLane {
+            backend_cpu::forward::StreamLane {
                 word: word("context"),
                 rows: rows(),
                 clip: None,
             },
-            engine_cpu::forward::StreamLane {
+            backend_cpu::forward::StreamLane {
                 word: word("latents"),
                 rows: (grid()[1] * grid()[2] / 4) as usize,
                 clip: Some(grid()),
@@ -100,7 +100,7 @@ fn flux_2_minis_statics_are_the_checkpoints() {
         tmp.path().join("bare"),
         tmp.path().join("ckpt"),
     );
-    // the capture compile: every array's words from engine-cpu's step
+    // the capture compile: every array's words from backend-cpu's step
     let mut forward = Forward::new(trace.clone(), None, &|n: &str, c: usize| {
         common::plane(&trace, n, c)
     })
@@ -167,10 +167,10 @@ fn flux_2_minis_statics_are_the_checkpoints() {
 fn capture(
     forward: &mut Forward,
     trace: &Trace,
-    step: &engine_cpu::forward::StreamStep<'_>,
+    step: &backend_cpu::forward::StreamStep<'_>,
     dir: &Path,
 ) {
-    use engine_cpu::forward::Values;
+    use backend_cpu::forward::Values;
     use poem_ir::Operands;
     let all: Vec<usize> = (0..trace.nodes.len()).collect();
     let (_, caps) = forward.stream_capture(step, &all).expect("the step runs");
@@ -260,7 +260,7 @@ fn run_loop(
     common::guest::loop_on(&mut engine, &loaded.caps, steps, &common::context())
 }
 
-/// The host's own loop over the same schedule, each velocity engine-cpu's whole step.
+/// The host's own loop over the same schedule, each velocity backend-cpu's whole step.
 fn host_loop(steps: u32) -> Vec<Vec<f32>> {
     let trace = trace();
     let mut forward = Forward::new(trace.clone(), None, &|n: &str, c: usize| {
@@ -275,8 +275,8 @@ fn host_loop(steps: u32) -> Vec<Vec<f32>> {
             let step = step_of(&trace, ins);
             let outs = forward.stream(&step)?;
             Ok(match outs.into_iter().find(|o| o.name == "velocity") {
-                Some(engine_cpu::forward::Output {
-                    values: engine_cpu::forward::Values::F32(v),
+                Some(backend_cpu::forward::Output {
+                    values: backend_cpu::forward::Values::F32(v),
                     ..
                 }) => v,
                 _ => return Err("no velocity".into()),

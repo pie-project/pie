@@ -1,13 +1,13 @@
 //! flux2-mini's denoise as the wafer program `wafer-compile stream` makes of it, with no fabric:
 //! the entries the engine's host forward computes ([`Reading::entries`]) and the exit's ops over
-//! the rows read back match engine-cpu's capture bit for bit, and the host's denoise loop around
+//! the rows read back match backend-cpu's capture bit for bit, and the host's denoise loop around
 //! such a step lands where diffusers' does.
 
 use std::path::Path;
 
 use backend_cerebras::reading::{Denoise, Reading};
-use engine_cpu::Forward;
-use engine_cpu::forward::{Captured, Output, StreamStep, Values};
+use backend_cpu::Forward;
+use backend_cpu::forward::{Captured, Output, StreamStep, Values};
 use poem_ir::{Request, Trace};
 
 mod common;
@@ -26,8 +26,8 @@ fn setup(trace: &Trace) -> (Forward, Vec<(String, Vec<f32>)>) {
     (forward, common::inputs())
 }
 
-/// The step the engine-cpu test runs: its lanes are the reading's classes.
-fn engine_cpu_step<'a>(trace: &Trace, inputs: &'a [(String, Vec<f32>)]) -> StreamStep<'a> {
+/// The step the backend-cpu test runs: its lanes are the reading's classes.
+fn backend_cpu_step<'a>(trace: &Trace, inputs: &'a [(String, Vec<f32>)]) -> StreamStep<'a> {
     let word = |stream: &str| {
         let r = Request::new(rows() as u32, false)
             .switched("reading", "denoise")
@@ -36,12 +36,12 @@ fn engine_cpu_step<'a>(trace: &Trace, inputs: &'a [(String, Vec<f32>)]) -> Strea
     };
     StreamStep {
         lanes: vec![
-            engine_cpu::forward::StreamLane {
+            backend_cpu::forward::StreamLane {
                 word: word("context"),
                 rows: rows(),
                 clip: None,
             },
-            engine_cpu::forward::StreamLane {
+            backend_cpu::forward::StreamLane {
                 word: word("latents"),
                 rows: (grid()[1] * grid()[2] / 4) as usize,
                 clip: Some(grid()),
@@ -113,7 +113,7 @@ fn flux_2_minis_entries_are_the_captures() {
     let (mut forward, inputs) = setup(&trace);
     let tmp = tempfile::tempdir().expect("a scratch directory");
     let (gold, prog) = (tmp.path().join("gold"), tmp.path().join("prog"));
-    let step = engine_cpu_step(&trace, &inputs);
+    let step = backend_cpu_step(&trace, &inputs);
     common::capture(&mut forward, &trace, &step, &gold);
     compile(&trace, &gold, &prog);
 
@@ -174,7 +174,7 @@ fn flux_2_minis_denoise_loop_answers_diffusers() {
     let tmp = tempfile::tempdir().expect("a scratch directory");
     let (gold, prog) = (tmp.path().join("gold"), tmp.path().join("prog"));
     {
-        let step = engine_cpu_step(&trace, &inputs);
+        let step = backend_cpu_step(&trace, &inputs);
         common::capture(&mut forward, &trace, &step, &gold);
     }
     compile(&trace, &gold, &prog);

@@ -102,7 +102,7 @@ cc = "1"
 [dev-dependencies]
 backend-metal = { path = ".", features = ["fault-injection", "test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
-engine-cpu = { path = "../engine-cpu" }
+backend-cpu = { path = "../backend-cpu" }
 media = { path = "../media" }
 poem = { package = "pie-poem", path = "../poem" }
 serde_json = "1"

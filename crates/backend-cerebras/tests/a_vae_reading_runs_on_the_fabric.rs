@@ -1,6 +1,6 @@
 //! flux2-mini's VAE decode on the wafer: its `vae.decode` reading compiled by the grid compiler
 //! (`backend_cerebras::kernels_cerebras::compile::stream::grid`) from the trace alone. On the host, the compile's own
-//! program (`grid::emulate`) is engine-cpu's decode within the bf16 tolerance;
+//! program (`grid::emulate`) is backend-cpu's decode within the bf16 tolerance;
 //! `flux_2_minis_vae_on_the_fabric` (ignored) runs it on a fabric (`READING_OUT`, `READING_CLIP`).
 
 mod common;
@@ -10,8 +10,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use backend_cerebras::kernels_cerebras::compile::stream::{grid, tiled};
-use engine_cpu::Forward;
-use engine_cpu::forward::{StreamLane, StreamStep, Values};
+use backend_cpu::Forward;
+use backend_cpu::forward::{StreamLane, StreamStep, Values};
 use poem_ir::ValueId;
 
 /// diffusers' decode of the pipeline's latent: 64 x 64 pixels.
@@ -54,7 +54,7 @@ fn psnr(a: &[f32], b: &[f32]) -> f64 {
     -10.0 * mse.log10()
 }
 
-/// engine-cpu's forward over the checkpoint as the engine lands it.
+/// backend-cpu's forward over the checkpoint as the engine lands it.
 fn forward(trace: &poem_ir::Trace, ckpt: &Path) -> Forward {
     common::checkpoint(trace, ckpt);
     let contract = common::contract_for(trace, ckpt).expect("the contract");
@@ -92,14 +92,14 @@ fn step(word: u64, clip: [u32; 3], latents: &[f32]) -> StreamStep<'static> {
     }
 }
 
-fn floats(c: &engine_cpu::forward::Captured) -> Vec<f32> {
+fn floats(c: &backend_cpu::forward::Captured) -> Vec<f32> {
     match &c.values {
         Values::F32(v) => v.clone(),
         Values::I32(v) => v.iter().map(|&x| x as f32).collect(),
     }
 }
 
-/// The program's decode on the host (`grid::emulate`) against engine-cpu's and diffusers'.
+/// The program's decode on the host (`grid::emulate`) against backend-cpu's and diffusers'.
 #[test]
 fn flux_2_minis_vae_program_is_the_reference() {
     let trace = common::trace();
@@ -112,7 +112,7 @@ fn flux_2_minis_vae_program_is_the_reference() {
     let want: Vec<ValueId> = g.outs.clone();
     let reference: Vec<Vec<f32>> = f
         .stream_values(&st, &[], &want)
-        .expect("engine-cpu decodes")
+        .expect("backend-cpu decodes")
         .iter()
         .map(floats)
         .collect();
@@ -137,7 +137,7 @@ fn flux_2_minis_vae_program_is_the_reference() {
     let gold = f32s(VAE_GOLDEN);
     let (drel, dcos) = rel_cos(px, &gold);
     eprintln!(
-        "the grid program on the host vs engine-cpu: rel L2 {rel:.3e}, cosine {cos:.8}, PSNR {:.1} dB; \
+        "the grid program on the host vs backend-cpu: rel L2 {rel:.3e}, cosine {cos:.8}, PSNR {:.1} dB; \
          vs diffusers: rel L2 {drel:.3e}, cosine {dcos:.8}, PSNR {:.1} dB",
         psnr(px, &reference[0]),
         psnr(px, &gold)
@@ -190,7 +190,7 @@ fn a_tiled_program_streaming_its_op_table_and_packed_tightly_decodes_alike() {
     assert_eq!(a[&o], b[&o], "the streamed table's decode differs");
 }
 
-/// The tiled program's decode on the host (`tiled::emulate`) against engine-cpu's and
+/// The tiled program's decode on the host (`tiled::emulate`) against backend-cpu's and
 /// diffusers'.
 #[test]
 fn flux_2_minis_tiled_vae_program_is_the_reference() {
@@ -205,7 +205,7 @@ fn flux_2_minis_tiled_vae_program_is_the_reference() {
     let want: Vec<ValueId> = g.outs.clone();
     let reference: Vec<Vec<f32>> = f
         .stream_values(&st, &[], &want)
-        .expect("engine-cpu decodes")
+        .expect("backend-cpu decodes")
         .iter()
         .map(floats)
         .collect();
@@ -230,7 +230,7 @@ fn flux_2_minis_tiled_vae_program_is_the_reference() {
     let gold = f32s(VAE_GOLDEN);
     let (drel, dcos) = rel_cos(px, &gold);
     eprintln!(
-        "the tiled program on the host vs engine-cpu: rel L2 {rel:.3e}, cosine {cos:.8}, PSNR {:.1} dB; \
+        "the tiled program on the host vs backend-cpu: rel L2 {rel:.3e}, cosine {cos:.8}, PSNR {:.1} dB; \
          vs diffusers: rel L2 {drel:.3e}, cosine {dcos:.8}, PSNR {:.1} dB",
         psnr(px, &reference[0]),
         psnr(px, &gold)
@@ -239,7 +239,7 @@ fn flux_2_minis_tiled_vae_program_is_the_reference() {
     assert!(psnr(px, &gold) >= 40.0);
 }
 
-/// The program's host side on the host fabric, as the engine serves it: engine-cpu's decode.
+/// The program's host side on the host fabric, as the engine serves it: backend-cpu's decode.
 #[test]
 fn flux_2_minis_vae_reading_serves_on_the_host_fabric() {
     use backend_cerebras::reading::{HostFabric, Reading};
@@ -270,7 +270,7 @@ fn flux_2_minis_vae_reading_serves_on_the_host_fabric() {
         .remove(0);
     let reference = floats(
         &f.stream_values(&st, &[], &reading.out_values())
-            .expect("engine-cpu decodes")[0],
+            .expect("backend-cpu decodes")[0],
     );
     assert_eq!(px.len(), reference.len());
     let (rel, _) = rel_cos(&px, &reference);
@@ -279,7 +279,7 @@ fn flux_2_minis_vae_reading_serves_on_the_host_fabric() {
     eprintln!("host fabric vs diffusers: PSNR {:.1} dB", psnr(&px, &gold));
 }
 
-/// The tiled program's host side on the host fabric, as engine-cpu's decode.
+/// The tiled program's host side on the host fabric, as backend-cpu's decode.
 #[test]
 fn flux_2_minis_tiled_vae_reading_serves_on_the_host_fabric() {
     use backend_cerebras::reading::{HostFabric, Reading};
@@ -321,7 +321,7 @@ fn flux_2_minis_tiled_vae_reading_serves_on_the_host_fabric() {
         .remove(0);
     let reference = floats(
         &f.stream_values(&st, &[], &reading.out_values())
-            .expect("engine-cpu decodes")[0],
+            .expect("backend-cpu decodes")[0],
     );
     assert_eq!(px.len(), reference.len());
     let (rel, _) = rel_cos(&px, &reference);

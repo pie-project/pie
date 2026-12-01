@@ -5,7 +5,7 @@
 //! a plain load's) and a reader's bind backs nothing. A fire lays one lane's
 //! rows a capturing lane and none for a lane that captures nothing: a fire
 //! of 256 lanes, one capturing, answers its plain lanes as a fire of none
-//! does. The rows are the CPU oracle's (`engine_cpu::Forward`): the
+//! does. The rows are the CPU oracle's (`backend_cpu::Forward`): the
 //! attention mass a key of the load's context, summed over the layers and
 //! averaged over the query heads, and that summed a kv page.
 
@@ -360,7 +360,7 @@ fn the_score_rows_are_the_oracles() {
     let page_rows = floats(at + u64::from(CONTEXT) * 4, pages);
 
     // The oracle: the same trace and planes on the host, one lane.
-    let mut oracle = engine_cpu::Forward::new(scored.clone(), None, &|name, count| {
+    let mut oracle = backend_cpu::Forward::new(scored.clone(), None, &|name, count| {
         let plane = weights.get(name);
         assert_eq!(plane.len(), count, "plane {name}'s elements");
         plane.to_vec()
@@ -372,8 +372,8 @@ fn the_score_rows_are_the_oracles() {
         .expect("the oracle steps");
     let oracle_row = |name: &str| -> Vec<f32> {
         match outs.iter().find(|out| out.name == name) {
-            Some(engine_cpu::forward::Output {
-                values: engine_cpu::forward::Values::F32(v),
+            Some(backend_cpu::forward::Output {
+                values: backend_cpu::forward::Values::F32(v),
                 ..
             }) => v.clone(),
             _ => panic!("the oracle reads out no `{name}`"),

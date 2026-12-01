@@ -4,8 +4,8 @@
 //! the bf16 tolerance (relative L2 1e-2, cosine 0.999). Weights and inputs are drawn by name,
 //! here and in the golden's generator alike.
 
-use engine_cpu::Forward;
-use engine_cpu::forward::{Output, StreamLane, StreamStep, Values};
+use backend_cpu::Forward;
+use backend_cpu::forward::{Output, StreamLane, StreamStep, Values};
 use poem_ir::{Operands, Platform, Request, Trace};
 
 const MINI: &str = "flux2-mini-bf16-kv-bf16";

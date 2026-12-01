@@ -1,4 +1,4 @@
-//! flux2-mini as engine-cpu's flux test and the goldens' generator draw it: its weights and a step's
+//! flux2-mini as backend-cpu's flux test and the goldens' generator draw it: its weights and a step's
 //! inputs, by name, at `READING_ROWS` rows a lane (default 64), and its weights as a diffusers
 //! pipeline's checkpoint (`dit.`, `te.` and `vae.`).
 
@@ -8,8 +8,8 @@ pub mod guest;
 
 use std::path::Path;
 
-use engine_cpu::Forward;
-use engine_cpu::forward::{StreamStep, Values};
+use backend_cpu::Forward;
+use backend_cpu::forward::{StreamStep, Values};
 use poem_ir::{Operands, Trace};
 
 pub const MINI: &str = "flux2-mini-bf16-kv-bf16";

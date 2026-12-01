@@ -44,7 +44,6 @@ TIERS = {
     "pie-poem-compiler": 2,
     "poem-compiler": 2,
     "backend-cpu": 2,
-    "engine-cpu": 2,
     "backend-cuda": 2,
     "backend-gpu": 2,
     "backend-metal": 2,

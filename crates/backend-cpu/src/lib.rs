@@ -1,13 +1,19 @@
 //! Reference CPU backend implementing [`engine::wire::Backend`] over
-//! [`engine_cpu::Forward`] and [`eta_exec`] for deterministic GPU-less CI
+//! [`Forward`] and [`eta_exec`] for deterministic GPU-less CI
 //! verification and real end-to-end CPU `PP x TP` serving (Rev 7 §2.2).
 
+pub mod exchange;
+pub mod forward;
 mod guest;
+
+pub use exchange::{CommEndpoint, Exchange, MeshComm, P2pPayload, P2pPipe};
+pub use forward::{Forward, Group};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::forward::Values;
 use engine::caps::{
     Capabilities, DeviceFacts, FireLimits, GuestCost, HostOps, LibraryForms, MixedLanes, PoolFacts,
 };
@@ -24,8 +30,6 @@ use engine::wire::{
     ShardEvent, ShardFacts, ShardLoadPlan, ShardMutation, StepControl, UnpinMode,
 };
 use engine::{StatedSteps, StepDone, StepOutcome};
-use engine_cpu::exchange::MeshComm;
-use engine_cpu::forward::{Forward, Values};
 use eta_exec::Value as EtaValue;
 use eta_ir::registry::{GeometryClass, PortMask, Stage};
 use poem_ir::Trace;
@@ -128,7 +132,7 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
 /// `.zt` file into a shared `WeightFn` (zero extra disk cache bytes).
 ///
 /// Always decodes the full unsharded checkpoint plane (`tensor.entry().shape`) via
-/// `ztensor::Tensor::bytes()` so `engine_cpu::Forward::with_mesh` can apply exact
+/// `ztensor::Tensor::bytes()` so `crate::Forward::with_mesh` can apply exact
 /// per-rank `Split::Cut` slicing for any `TP >= 1`.
 pub fn weights_from_zt(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
     let src = ztensor::Source::open(path)
@@ -188,7 +192,7 @@ enum PageState {
     Unpinned(UnpinMode),
 }
 
-/// Reference CPU [`Backend`] wrapping per-slot [`engine_cpu::Forward`] runners,
+/// Reference CPU [`Backend`] wrapping per-slot [`crate::Forward`] runners,
 /// host-interpreted [`GuestPlane`] (solely on Stage `P-1` Rank 0), and logical
 /// VM `Pin`/`Unpin` state tracking.
 pub struct CpuBackend {
@@ -476,7 +480,7 @@ impl CpuBackend {
     }
 }
 
-fn select_readout(out: &engine_cpu::forward::Output, readout: &Readout) -> Option<LaneReadout> {
+fn select_readout(out: &crate::forward::Output, readout: &Readout) -> Option<LaneReadout> {
     if matches!(readout, Readout::None) {
         return None;
     }
@@ -521,14 +525,14 @@ fn select_readout(out: &engine_cpu::forward::Output, readout: &Readout) -> Optio
     })
 }
 
-fn output_to_le_bytes(out: &engine_cpu::forward::Output) -> Vec<u8> {
+fn output_to_le_bytes(out: &crate::forward::Output) -> Vec<u8> {
     match &out.values {
         Values::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
         Values::I32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
     }
 }
 
-fn last_row_eta_value(out: &engine_cpu::forward::Output) -> EtaValue {
+fn last_row_eta_value(out: &crate::forward::Output) -> EtaValue {
     let w = out.width;
     let s = out.rows.saturating_sub(1).saturating_mul(w);
     let slice = |len: usize| {
@@ -1257,7 +1261,7 @@ impl CpuBackend {
 
             let mut seen_slots = BTreeSet::new();
             let mut step_readouts = Vec::new();
-            let mut lane_outputs: Vec<Vec<engine_cpu::forward::Output>> =
+            let mut lane_outputs: Vec<Vec<crate::forward::Output>> =
                 Vec::with_capacity(step_pkt.step.lanes.len());
             for (lane_idx, lane) in step_pkt.step.lanes.iter().enumerate() {
                 if !lane.kv_less && !seen_slots.insert(lane.slot) {
@@ -1536,7 +1540,7 @@ mod tests {
         let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
         let weights = deterministic_weights(42);
 
-        // Reference direct `engine_cpu::Forward`.
+        // Reference direct `crate::Forward`.
         let mut reference =
             Forward::new(trace.clone(), None, &|n, c| weights(n, c)).expect("reference forward");
         reference = reference.at_context(128, PAGE);

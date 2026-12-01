@@ -1,6 +1,6 @@
 //! flux2-mini's text encoder through the cerebras engine: its `text` reading compiled on load
 //! from the trace alone, the guest's text pass through `CerebrasEngine::submit`, its rows the
-//! context the denoise loop takes. On the host fabric the rows are engine-cpu's bit for bit and
+//! context the denoise loop takes. On the host fabric the rows are backend-cpu's bit for bit and
 //! within the bf16 tolerance of transformers'; `flux_2_minis_text_on_the_fabric` (ignored) runs
 //! the pass on a fabric (`READING_CACHE`, `READING_OUT`).
 
@@ -8,13 +8,13 @@ mod common;
 
 use std::path::Path;
 
+use backend_cpu::Forward;
 use common::{MINI, rows};
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::fire::{Attachment, FrameSubmission, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::program::{InstanceBinding, ProgramRegistration};
 use engine::{Channels, Engine, Programs};
-use engine_cpu::Forward;
 use eta_dsl::prelude::*;
 use eta_ir::registry::{Axis, EngineCaps, GeometryClass, OutputDecl, Stage};
 use poem_ir::Request;
@@ -210,7 +210,7 @@ fn text_pass(engine: &mut backend_cerebras::CerebrasEngine, tokens: &[u32]) -> V
     )
 }
 
-/// engine-cpu's text rows of `tokens`, from the drawn weights.
+/// backend-cpu's text rows of `tokens`, from the drawn weights.
 fn host_text(tokens: &[u32]) -> Vec<f32> {
     let trace = common::trace();
     let mut f = Forward::new(trace.clone(), None, &|n: &str, c: usize| {
@@ -220,8 +220,8 @@ fn host_text(tokens: &[u32]) -> Vec<f32> {
     let word = trace
         .facts
         .word(&Request::new(tokens.len() as u32, false).switched("reading", "text"));
-    let step = engine_cpu::forward::StreamStep {
-        lanes: vec![engine_cpu::forward::StreamLane {
+    let step = backend_cpu::forward::StreamStep {
+        lanes: vec![backend_cpu::forward::StreamLane {
             word,
             rows: tokens.len(),
             clip: None,
@@ -235,15 +235,15 @@ fn host_text(tokens: &[u32]) -> Vec<f32> {
         .into_iter()
         .find(|o| o.name == "hidden")
     {
-        Some(engine_cpu::forward::Output {
-            values: engine_cpu::forward::Values::F32(v),
+        Some(backend_cpu::forward::Output {
+            values: backend_cpu::forward::Values::F32(v),
             ..
         }) => v,
         _ => panic!("no hidden rows"),
     }
 }
 
-/// The text pass on the host fabric, compiled on load: engine-cpu's rows bit for bit,
+/// The text pass on the host fabric, compiled on load: backend-cpu's rows bit for bit,
 /// transformers' within the bf16 tolerance; a second load compiles nothing.
 #[test]
 fn flux_2_minis_text_runs_through_the_engine() {
@@ -295,7 +295,7 @@ fn flux_2_minis_text_runs_through_the_engine() {
     assert_eq!(after, 1, "the second load finds the programs");
 }
 
-/// The host's own denoise loop over the text rows `context` (engine-cpu's whole step a
+/// The host's own denoise loop over the text rows `context` (backend-cpu's whole step a
 /// velocity), each step's latent.
 fn host_loop(steps: u32, context: &[f32]) -> Vec<Vec<f32>> {
     let trace = common::trace();
@@ -323,14 +323,14 @@ fn host_loop(steps: u32, context: &[f32]) -> Vec<Vec<f32>> {
     };
     let (_, vs) = d
         .run(&mut inputs, 2, |_, ins| {
-            let step = engine_cpu::forward::StreamStep {
+            let step = backend_cpu::forward::StreamStep {
                 lanes: vec![
-                    engine_cpu::forward::StreamLane {
+                    backend_cpu::forward::StreamLane {
                         word: word("context"),
                         rows: rows(),
                         clip: None,
                     },
-                    engine_cpu::forward::StreamLane {
+                    backend_cpu::forward::StreamLane {
                         word: word("latents"),
                         rows: image_rows as usize,
                         clip: Some(common::grid()),
@@ -345,8 +345,8 @@ fn host_loop(steps: u32, context: &[f32]) -> Vec<Vec<f32>> {
                     .into_iter()
                     .find(|o| o.name == "velocity")
                 {
-                    Some(engine_cpu::forward::Output {
-                        values: engine_cpu::forward::Values::F32(v),
+                    Some(backend_cpu::forward::Output {
+                        values: backend_cpu::forward::Values::F32(v),
                         ..
                     }) => v,
                     _ => return Err("no velocity".into()),
@@ -428,7 +428,7 @@ fn a_short_context_lane_pads_to_its_class() {
 const VAE_GOLDEN: &[u8] = include_bytes!("flux_2_mini_vae16_pixels.f32");
 const PIPE_LATENT: &[u8] = include_bytes!("flux_2_mini_pipe16_latent2.f32");
 
-/// The `vae.decode` reading on engine-cpu's forward over the landed checkpoint: diffusers'
+/// The `vae.decode` reading on backend-cpu's forward over the landed checkpoint: diffusers'
 /// `AutoencoderKLFlux2` decode of the same latent, within the bf16 tolerance.
 #[test]
 fn flux_2_minis_vae_decode_answers_diffusers() {
@@ -465,8 +465,8 @@ fn flux_2_minis_vae_decode_answers_diffusers() {
             .switched("reading", "vae.decode")
             .switched("stream", "latents"),
     );
-    let step = engine_cpu::forward::StreamStep {
-        lanes: vec![engine_cpu::forward::StreamLane {
+    let step = backend_cpu::forward::StreamStep {
+        lanes: vec![backend_cpu::forward::StreamLane {
             word,
             rows: 0,
             clip: Some([1, 8, 8]),
@@ -480,8 +480,8 @@ fn flux_2_minis_vae_decode_answers_diffusers() {
         .into_iter()
         .find(|o| o.name == "pixels")
     {
-        Some(engine_cpu::forward::Output {
-            values: engine_cpu::forward::Values::F32(v),
+        Some(backend_cpu::forward::Output {
+            values: backend_cpu::forward::Values::F32(v),
             ..
         }) => v,
         _ => panic!("no pixels"),

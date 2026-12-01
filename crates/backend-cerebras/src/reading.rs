@@ -2,7 +2,7 @@
 //! program's `host.json`. The host forward makes each entry's values from the step's inputs and
 //! the trace's exit ops from the rows read back; [`Denoise`] runs the schedule between steps and
 //! [`Reading::statics`] makes the static arrays from the checkpoint. A step runs on a [`Fabric`]:
-//! the SDK runtime, or [`HostFabric`] (engine-cpu's rows, no wafer). Nothing here names a model's
+//! the SDK runtime, or [`HostFabric`] (backend-cpu's rows, no wafer). Nothing here names a model's
 //! op: the values are the trace's, by id.
 
 use std::collections::BTreeMap;
@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use crate::kernels_cerebras::compile::emit::state::{Pe, StateRoot};
 use crate::kernels_cerebras::compile::stream::host::{Span, Word, apply, apply_spans};
-use engine_cpu::Forward;
-use engine_cpu::forward::{Captured, StreamLane, StreamStep, Values};
+use backend_cpu::Forward;
+use backend_cpu::forward::{Captured, StreamLane, StreamStep, Values};
 use poem_ir::{Def, InputAxis, Operands, RuntimeInput, Trace, ValueId};
 use serde_json::Value;
 
@@ -1735,7 +1735,7 @@ fn runs(d2h: &[Back]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-/// A fabric with no wafer: a step's rows as engine-cpu's forward makes them, laid into each
+/// A fabric with no wafer: a step's rows as backend-cpu's forward makes them, laid into each
 /// [`Back`]'s words. What it is written is kept, not run.
 pub struct HostFabric {
     pub forward: Forward,

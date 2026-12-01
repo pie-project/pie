@@ -53,7 +53,7 @@ ash = { version = "0.38", default-features = false, features = [
 backend-vulkan = { path = ".", features = ["test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 # The CPU oracle the score capture is held against.
-engine-cpu = { path = "../engine-cpu" }
+backend-cpu = { path = "../backend-cpu" }
 shard = { path = "../shard" }
 ztensor = { workspace = true }
 
