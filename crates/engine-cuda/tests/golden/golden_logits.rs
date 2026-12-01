@@ -3563,7 +3563,11 @@ fn golden_experts() {
     let strict = std::env::var_os("PIE_GOLDEN_STRICT").is_some();
     for model in models {
         let fixture = fixture(&model, &cache);
-        // The warming serving: every product's algorithm picked and kept.
+        let serving = fixture_as(&model, &cache, true);
+        // The warming servings: every product's algorithm picked and kept,
+        // and the `told held` load's route timings measured into `profiles`
+        // before `cached`, `told`, and `moved` compare hashes.
+        let _ = served_experts_as(&serving, &cache, Rows::Cached, true);
         let _ = served_experts(&fixture, &cache, Rows::Cached);
         let cached = served_experts(&fixture, &cache, Rows::Cached);
         let hash = |steps: &[Vec<f32>]| {
@@ -3581,7 +3585,6 @@ fn golden_experts() {
         }
         // The same set on a load told from the start that it is held: no
         // host copy, the lattice armed once.
-        let serving = fixture_as(&model, &cache, true);
         let told = served_experts_as(&serving, &cache, Rows::Cached, true);
         println!(
             "golden {model} all {:016x} (Cached, told held)",
