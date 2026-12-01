@@ -44,6 +44,10 @@ pub enum StageCut {
     /// Weighted FLOPs + weight-memory balanced partition respecting cut-forbidden
     /// cache-sharing intervals (`shared_tail`).
     Balanced,
+    /// Relative capacity weights per stage (e.g. `[1, 2, 2]` or `[64, 128, 128]`
+    /// for 64 GiB + 128 GiB + 128 GiB hosts), minimizing max cost-per-unit-weight
+    /// while respecting cut-forbidden cache-sharing intervals (`shared_tail`).
+    Weighted(Vec<u64>),
     /// Explicit `[layer_start, layer_end)` half-open intervals, one per stage.
     Explicit(Vec<(u32, u32)>),
 }
@@ -56,6 +60,10 @@ pub struct MeshPlan {
     pub ep: u32,
     pub extra_experts: u32,
     pub stage_cuts: StageCut,
+    /// Optional per-stage TP widths (`len == pp`, every entry `>= 1`), enabling
+    /// non-uniform `TP x PP` meshes (e.g. `[1, 2]` for a 64 GiB TP=1 Stage 0 +
+    /// 2x 128 GiB TP=2 Stage 1). When empty, every stage uses uniform `tp`.
+    pub tp_per_stage: Vec<u32>,
 }
 
 impl MeshPlan {
@@ -67,7 +75,44 @@ impl MeshPlan {
             ep,
             extra_experts: 0,
             stage_cuts: StageCut::Balanced,
+            tp_per_stage: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_stage_cuts(mut self, stage_cuts: StageCut) -> Self {
+        self.stage_cuts = stage_cuts;
+        self
+    }
+
+    #[must_use]
+    pub fn with_tp_per_stage(mut self, tp_per_stage: Vec<u32>) -> Self {
+        self.tp_per_stage = tp_per_stage;
+        self
+    }
+
+    /// Resolves effective per-stage TP widths (length `pp`, every entry `>= 1`).
+    pub fn effective_tp_per_stage(&self) -> Result<Vec<u32>, String> {
+        if self.pp == 0 || self.ep == 0 {
+            return Err(format!("invalid mesh dimensions: {self:?}"));
+        }
+        if self.tp_per_stage.is_empty() {
+            if self.tp == 0 {
+                return Err(format!("invalid mesh dimensions: {self:?}"));
+            }
+            return Ok(vec![self.tp; self.pp as usize]);
+        }
+        if self.tp_per_stage.len() != self.pp as usize {
+            return Err(format!(
+                "tp_per_stage has {} entries, expected pp={}",
+                self.tp_per_stage.len(),
+                self.pp
+            ));
+        }
+        if let Some((idx, &w)) = self.tp_per_stage.iter().enumerate().find(|&(_, &w)| w == 0) {
+            return Err(format!("tp_per_stage[{idx}] must be >= 1, got {w}"));
+        }
+        Ok(self.tp_per_stage.clone())
     }
 }
 
@@ -390,6 +435,35 @@ fn layer_costs(
 /// maximum stage cost (memory + FLOPs + Stage 0 embed + Stage `P-1` tail overhead)
 /// while never cutting inside a cache-sharing interval ([`find_cut_forbidden_intervals`]).
 pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String> {
+    partition_stages_inner(trace, pp, None)
+}
+
+/// Partitions `0..effective_decoder_layers` into `pp` contiguous stages weighted by
+/// per-stage capacity ratios `weights` (e.g. `[64, 128, 128]` or `[1, 2, 2]`),
+/// minimizing the maximum normalized stage pressure (`stage_cost / weights[s]`)
+/// while never cutting inside a cache-sharing interval ([`find_cut_forbidden_intervals`]).
+pub fn partition_stages_weighted(
+    trace: &Trace,
+    pp: u32,
+    weights: &[u64],
+) -> Result<Vec<StageSpec>, String> {
+    if weights.len() != pp as usize {
+        return Err(format!(
+            "pp_weights has {} entries, expected pp={pp}",
+            weights.len()
+        ));
+    }
+    if let Some((idx, &w)) = weights.iter().enumerate().find(|&(_, &w)| w == 0) {
+        return Err(format!("pp_weights[{idx}] must be > 0, got {w}"));
+    }
+    partition_stages_inner(trace, pp, Some(weights))
+}
+
+fn partition_stages_inner(
+    trace: &Trace,
+    pp: u32,
+    weights: Option<&[u64]>,
+) -> Result<Vec<StageSpec>, String> {
     if pp == 0 {
         return Err("pp must be >= 1".into());
     }
@@ -471,25 +545,35 @@ pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String
     // Credit pre-layer embeddings to Stage 0 and post-layer lm_head/norm to Stage P-1.
     let head_bonus = head_overhead / 2;
     let tail_bonus = tail_overhead / 2;
+    let total_weight: u128 =
+        weights.map_or(p as u128, |ws| ws.iter().map(|&w| u128::from(w)).sum());
 
-    // DP: dp[s][i] = min over splits of max stage cost when partitioning first `i` blocks into `s` stages.
-    let mut dp = vec![vec![u64::MAX; nb + 1]; p + 1];
+    // DP: dp[s][i] = min over splits of max normalized stage cost when partitioning first `i` blocks into `s` stages.
+    let mut dp = vec![vec![u128::MAX; nb + 1]; p + 1];
     let mut choice = vec![vec![0usize; nb + 1]; p + 1];
     dp[0][0] = 0;
 
     for s in 1..=p {
         let is_first = s == 1;
         let is_last = s == p;
+        let stage_w: u128 = weights.map_or(1, |ws| u128::from(ws[s - 1]));
         for i in s..=nb {
             for k in (s - 1)..i {
-                if dp[s - 1][k] == u64::MAX {
+                if dp[s - 1][k] == u128::MAX {
                     continue;
                 }
-                let seg = prefix[i]
-                    .saturating_sub(prefix[k])
-                    .saturating_add(if is_first { head_bonus } else { 0 })
-                    .saturating_add(if is_last { tail_bonus } else { 0 });
-                let worst = dp[s - 1][k].max(seg);
+                let seg = u128::from(
+                    prefix[i]
+                        .saturating_sub(prefix[k])
+                        .saturating_add(if is_first { head_bonus } else { 0 })
+                        .saturating_add(if is_last { tail_bonus } else { 0 }),
+                );
+                let norm = if weights.is_some() {
+                    seg.saturating_mul(total_weight).saturating_add(stage_w - 1) / stage_w
+                } else {
+                    seg
+                };
+                let worst = dp[s - 1][k].max(norm);
                 if worst < dp[s][i] {
                     dp[s][i] = worst;
                     choice[s][i] = k;
@@ -523,15 +607,29 @@ pub fn partition_stages(trace: &Trace, pp: u32) -> Result<Vec<StageSpec>, String
     Ok(out)
 }
 
+fn lower_tp_ep_trace(
+    mut trace: Trace,
+    tp: u32,
+    ep: u32,
+    extra_experts: u32,
+) -> Result<Trace, String> {
+    let shape = crate::pack::shape(&trace);
+    crate::shard::infer::resolve(&mut trace, tp);
+    let trace = crate::pack::pack_as(trace, &shape);
+    let trace = crate::shard::shard_with_comm(trace, tp, COMM_TP).map_err(|why| why.to_string())?;
+    let trace = crate::tile::tile(trace);
+    crate::expert::lower_with_comm(trace, ep, extra_experts, COMM_EP).map_err(|why| why.to_string())
+}
+
 /// Projects ALL `pp` stages of `whole_trace` under `mesh` (analyzing globally once,
-/// lowering `TP` + `EP`, then extracting each stage `0..mesh.pp`).
+/// lowering `TP` + `EP` uniformly or per-stage when `tp_per_stage` is heterogeneous,
+/// and extracting each stage `0..mesh.pp`).
 pub fn project_all_stages(
     whole_trace: &Trace,
     mesh: &MeshPlan,
 ) -> Result<Vec<RankProjection>, String> {
-    if mesh.pp == 0 || mesh.tp == 0 || mesh.ep == 0 {
-        return Err(format!("invalid mesh dimensions: {mesh:?}"));
-    }
+    let stage_tps = mesh.effective_tp_per_stage()?;
+    let uniform_tp = stage_tps.iter().all(|&t| t == stage_tps[0]);
 
     // 1. Freeze global whole-model analysis BEFORE any rank/stage projection.
     let mut global = GlobalAnalysis::from_trace(whole_trace)
@@ -540,6 +638,7 @@ pub fn project_all_stages(
     // 2. Compute or validate stage layer partitions on the canonical trace.
     let stages = match &mesh.stage_cuts {
         StageCut::Balanced => partition_stages(whole_trace, mesh.pp)?,
+        StageCut::Weighted(weights) => partition_stages_weighted(whole_trace, mesh.pp, weights)?,
         StageCut::Explicit(cuts) => {
             if cuts.len() != mesh.pp as usize {
                 return Err(format!(
@@ -548,7 +647,9 @@ pub fn project_all_stages(
                     mesh.pp
                 ));
             }
-            let forbidden = find_cut_forbidden_intervals(whole_trace);
+            let (node_layers, total_layers) = effective_node_layers(whole_trace);
+            let (costs, _, _) = layer_costs(whole_trace, &node_layers, total_layers);
+            let forbidden = find_cut_forbidden_intervals_with_layers(whole_trace, &node_layers);
             let mut prev = 0u32;
             let mut specs = Vec::with_capacity(cuts.len());
             for (idx, &(lo, hi)) in cuts.iter().enumerate() {
@@ -557,37 +658,50 @@ pub fn project_all_stages(
                         "explicit stage_cuts[{idx}] = ({lo}, {hi}) is not contiguous from {prev}"
                     ));
                 }
+                if total_layers > 0 && hi > total_layers {
+                    return Err(format!(
+                        "explicit stage_cuts[{idx}] = ({lo}, {hi}) exceeds model layers {total_layers}"
+                    ));
+                }
                 if idx > 0 && forbidden.iter().any(|&(flo, fhi)| flo < lo && lo <= fhi) {
                     return Err(format!(
                         "explicit cut at layer {lo} splits cache-sharing interval {forbidden:?}"
                     ));
                 }
+                let wb: u64 = (lo..hi)
+                    .filter_map(|l| costs.get(l as usize))
+                    .map(|c| c.0)
+                    .sum();
+                let fl: u64 = (lo..hi)
+                    .filter_map(|l| costs.get(l as usize))
+                    .map(|c| c.1)
+                    .sum();
                 specs.push(StageSpec {
                     pp_stage: idx as u32,
                     layer_start: lo,
                     layer_end: hi,
-                    estimated_weight_bytes: 0,
-                    estimated_flops: 0,
+                    estimated_weight_bytes: wb,
+                    estimated_flops: fl,
                 });
                 prev = hi;
+            }
+            if total_layers > 0 && prev != total_layers {
+                return Err(format!(
+                    "explicit stage_cuts ends at layer {prev}, expected model total {total_layers}"
+                ));
             }
             specs
         }
     };
 
     let had_covers = !whole_trace.covers.is_empty();
-    // 3. Lower TP and EP once across the canonical whole-model trace with explicit CommIds.
-    let mut lowered = whole_trace.clone();
-    let shape = crate::pack::shape(&lowered);
-    crate::shard::infer::resolve(&mut lowered, mesh.tp);
-    let lowered = crate::tile::tile(crate::pack::pack_as(lowered, &shape));
-    let lowered =
-        crate::shard::shard_with_comm(lowered, mesh.tp, COMM_TP).map_err(|why| why.to_string())?;
-    let lowered = crate::expert::lower_with_comm(lowered, mesh.ep, mesh.extra_experts, COMM_EP)
-        .map_err(|why| why.to_string())?;
-
     if mesh.pp == 1 {
-        let mut lowered = lowered;
+        let mut lowered = lower_tp_ep_trace(
+            whole_trace.clone(),
+            stage_tps[0],
+            mesh.ep,
+            mesh.extra_experts,
+        )?;
         if had_covers && lowered.covers.is_empty() {
             let catalog = crate::kernels::load_catalog(platform_target(lowered.platform));
             lowered = crate::fuse::select::annotate_specs(lowered, &catalog, &BTreeMap::new());
@@ -608,9 +722,24 @@ pub fn project_all_stages(
         }]);
     }
 
+    // 3. For uniform TP across all stages, lower TP+EP once before PP extraction.
+    //    For heterogeneous per-stage TP (`tp_per_stage`), extract PP stages first
+    //    on the canonical trace so `Collective::Send`/`Recv` act as `Rule::Whole`
+    //    replicated boundaries, then lower each stage with its own `tp_s` width.
+    let pp_source = if uniform_tp {
+        lower_tp_ep_trace(
+            whole_trace.clone(),
+            stage_tps[0],
+            mesh.ep,
+            mesh.extra_experts,
+        )?
+    } else {
+        whole_trace.clone()
+    };
+
     // 4. Assign every node and value a monotonically non-decreasing stage owner.
-    let node_stage = assign_node_stages(&lowered, &stages);
-    let val_stage = assign_value_stages(&lowered, &node_stage);
+    let node_stage = assign_node_stages(&pp_source, &stages);
+    let val_stage = assign_value_stages(&pp_source, &node_stage);
 
     // Update global port routes with stage ownership (Eta outputs routed to Stage P-1).
     let tail_stage = mesh.pp - 1;
@@ -619,13 +748,14 @@ pub fn project_all_stages(
             PortKind::HostInput => {
                 // Find all stages reading this guest input.
                 let mut consumers = BTreeSet::new();
-                if let Some(input_idx) = lowered.inputs.iter().position(|gi| gi.name == port.name) {
-                    for (node_idx, node) in lowered.nodes.iter().enumerate() {
+                if let Some(input_idx) = pp_source.inputs.iter().position(|gi| gi.name == port.name)
+                {
+                    for (node_idx, node) in pp_source.nodes.iter().enumerate() {
                         let mut ins = Vec::new();
                         node.op.inputs(&mut ins);
                         for v in ins {
                             if matches!(
-                                lowered.values[v.0 as usize].def,
+                                pp_source.values[v.0 as usize].def,
                                 Def::Input(poem_ir::RuntimeInput::Guest { id, .. })
                                     if id as usize == input_idx
                             ) {
@@ -645,7 +775,7 @@ pub fn project_all_stages(
                 port.consumer_stages = vec![tail_stage];
             }
             PortKind::BulkOutput => {
-                let prod = lowered
+                let prod = pp_source
                     .outputs
                     .iter()
                     .find(|o| o.name == port.name)
@@ -660,25 +790,42 @@ pub fn project_all_stages(
 
     // 5. Discover every tensor value crossing a stage boundary (s_src < s_dst) and assign
     //    canonical deterministic P2P tags in ValueId order.
-    let cut_edges = compute_cut_edges(&lowered, &node_stage, &val_stage, tail_stage);
+    let cut_edges = compute_cut_edges(&pp_source, &node_stage, &val_stage, tail_stage);
 
     // Detect tied params read in both Stage 0 and Stage P-1.
-    let replicated_tied_params = detect_tied_params(&lowered, &node_stage, tail_stage);
+    let replicated_tied_params = detect_tied_params(&pp_source, &node_stage, tail_stage);
 
     // 6. Extract each stage `s in 0..mesh.pp`.
     let mut projections = Vec::with_capacity(mesh.pp as usize);
     for stage_spec in &stages {
         let s = stage_spec.pp_stage;
-        let stage_trace = extract_stage_trace(
-            &lowered,
+        let mut stage_trace = extract_stage_trace(
+            &pp_source,
             &global,
             &node_stage,
             &val_stage,
             &cut_edges,
             s,
             mesh.pp,
-            had_covers || !lowered.covers.is_empty(),
+            uniform_tp && (had_covers || !pp_source.covers.is_empty()),
         )?;
+        if !uniform_tp {
+            let tp_s = stage_tps[s as usize];
+            stage_trace = lower_tp_ep_trace(stage_trace, tp_s, mesh.ep, mesh.extra_experts)
+                .map_err(|e| format!("stage {s} (tp={tp_s}) TP/EP lowering failed: {e}"))?;
+            if had_covers && stage_trace.covers.is_empty() {
+                let catalog = crate::kernels::load_catalog(platform_target(stage_trace.platform));
+                stage_trace =
+                    crate::fuse::select::annotate_specs(stage_trace, &catalog, &BTreeMap::new());
+            }
+            poem_ir::cover::verify_laminar(&stage_trace.covers, stage_trace.nodes.len()).map_err(
+                |e| format!("stage {s} (tp={tp_s}) covers failed verify_laminar: {e:?}"),
+            )?;
+        }
+        let tp_s = stage_tps[s as usize];
+        if tp_s > 1 && !stage_trace.name.ends_with(&format!("-tp{tp_s}")) {
+            stage_trace.name = format!("{}-tp{tp_s}", stage_trace.name);
+        }
         poem_ir::check(&stage_trace).map_err(|faults| {
             format!(
                 "projected stage {s}/{} trace failed poem_ir::check: {faults:?}",
@@ -1537,5 +1684,123 @@ mod tests {
             "Stage 0 must send only the single unconditional residual stream (never split Stage 1's M9 RMSNorm)"
         );
         assert_eq!(always_recvs.len(), 1);
+    }
+
+    #[test]
+    fn weighted_stage_partition_scales_and_respects_shared_tail() {
+        let catalog = crate::catalog::repository();
+        // Qwen3-0.6B has 28 uniform decoder layers: 1:2:2 (and 64:128:128) must
+        // assign noticeably fewer layers to Stage 0 than Stages 1 and 2, identically.
+        let qdep = catalog
+            .deployment("qwen3-0.6b-bf16-kv-bf16")
+            .expect("qwen3-0.6b in catalog");
+        let qtrace = qdep
+            .package
+            .trace(&qdep.model.id, &qdep.deploy, &qdep.name, Platform::Cuda)
+            .unwrap();
+        let w_small = partition_stages_weighted(&qtrace, 3, &[1, 2, 2]).expect("1:2:2 split");
+        let w_gb = partition_stages_weighted(&qtrace, 3, &[64, 128, 128]).expect("64:128:128");
+        assert_eq!(w_small, w_gb, "weighted partition must be scale-invariant");
+        let l0 = w_small[0].layer_end - w_small[0].layer_start;
+        let l1 = w_small[1].layer_end - w_small[1].layer_start;
+        let l2 = w_small[2].layer_end - w_small[2].layer_start;
+        assert_eq!(l0 + l1 + l2, 28);
+        assert!(
+            l0 < l1 && l0 < l2,
+            "Stage 0 (weight 1) must hold fewer layers than Stages 1/2 (weight 2): {l0}/{l1}/{l2}"
+        );
+        assert!(partition_stages_weighted(&qtrace, 3, &[1, 0, 2]).is_err());
+        assert!(partition_stages_weighted(&qtrace, 3, &[1, 2]).is_err());
+
+        // Gemma 4 E4B weighted partition must still respect shared_tail forbidden intervals.
+        let gdep = catalog
+            .deployment("gemma4-e4b-bf16-kv-bf16")
+            .expect("gemma4-e4b in catalog");
+        let gtrace = gdep
+            .package
+            .trace(&gdep.model.id, &gdep.deploy, &gdep.name, Platform::Cuda)
+            .unwrap();
+        let forbidden = find_cut_forbidden_intervals(&gtrace);
+        let gstages =
+            partition_stages_weighted(&gtrace, 2, &[64, 256]).expect("gemma4 64:256 split");
+        let cut = gstages[1].layer_start;
+        for &(lo, hi) in &forbidden {
+            assert!(
+                !(lo < cut && cut <= hi),
+                "weighted cut at {cut} violated forbidden interval ({lo}, {hi})"
+            );
+        }
+    }
+
+    #[test]
+    fn non_uniform_tp_per_stage_projects_cleanly_with_replicated_boundaries() {
+        let catalog = crate::catalog::repository();
+        for dep_name in ["qwen3-0.6b-bf16-kv-bf16", "gemma4-e4b-mini-l6-bf16-kv-bf16"] {
+            let dep = catalog
+                .deployment(dep_name)
+                .unwrap_or_else(|| panic!("missing `{dep_name}`"));
+            let whole = dep
+                .package
+                .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
+                .unwrap();
+
+            for tp_per_stage in [vec![1, 2], vec![2, 1], vec![1, 2, 1]] {
+                let pp = tp_per_stage.len() as u32;
+                let mesh = MeshPlan::new(pp, 1, 1)
+                    .with_stage_cuts(if pp == 2 {
+                        StageCut::Weighted(vec![1, 2])
+                    } else {
+                        StageCut::Balanced
+                    })
+                    .with_tp_per_stage(tp_per_stage.clone());
+                let stages = project_all_stages(&whole, &mesh).unwrap_or_else(|e| {
+                    panic!("project `{dep_name}` tp_per_stage={tp_per_stage:?}: {e}")
+                });
+                assert_eq!(stages.len(), tp_per_stage.len());
+
+                for (s, proj) in stages.iter().enumerate() {
+                    let tp_s = tp_per_stage[s];
+                    let has_tp_collective =
+                        proj.trace.nodes.iter().any(
+                            |n| matches!(n.op, Operation::Collective(ref c) if c.is_tp_reduce()),
+                        );
+                    if tp_s == 1 {
+                        assert!(
+                            !has_tp_collective,
+                            "{dep_name} stage {s} (tp=1) must not emit TP collectives"
+                        );
+                    } else {
+                        assert!(
+                            has_tp_collective,
+                            "{dep_name} stage {s} (tp={tp_s}) must emit TP collectives"
+                        );
+                    }
+                    assert!(
+                        proj.trace
+                            .params
+                            .iter()
+                            .all(|p| !matches!(p.shard, Split::Inferred)),
+                        "{dep_name} stage {s}: Split::Inferred leaked"
+                    );
+                    // On a sending TP>1 stage, no TP reduce may follow the final Send.
+                    if s + 1 < tp_per_stage.len() && tp_s > 1 {
+                        let last_send = proj
+                            .trace
+                            .nodes
+                            .iter()
+                            .rposition(|n| {
+                                matches!(n.op, Operation::Collective(Collective::Send { .. }))
+                            })
+                            .expect("non-tail stage must emit Collective::Send");
+                        assert!(
+                            !proj.trace.nodes[last_send + 1..].iter().any(|n| {
+                                matches!(n.op, Operation::Collective(ref c) if c.is_tp_reduce())
+                            }),
+                            "{dep_name} stage {s}: TP reduce appeared after Collective::Send"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

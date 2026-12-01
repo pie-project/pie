@@ -166,7 +166,22 @@ impl HostBridge {
     }
 
     pub fn send_bytes(&self, comm: CommId, tag: u32, data: &[u8]) -> CommResult<()> {
+        let ch = self
+            .channels
+            .get(&comm)
+            .ok_or(CommError::UnknownChannel(comm))?;
+        // Passive non-zero TP rank on a sending PP stage: rank 0 already fans out
+        // the replicated boundary tensor to Stage s+1, so other ranks are no-ops.
+        if matches!(ch.kind, CommGroupKind::PpEdge { .. }) && ch.peers.is_empty() {
+            return Ok(());
+        }
         let (ch, client) = self.connect_or_get(comm)?;
+        if matches!(ch.kind, CommGroupKind::PpEdge { .. }) && ch.world_size > 2 {
+            for dst_rank in 1..ch.world_size {
+                client.send_bytes(comm, dst_rank, tag, data)?;
+            }
+            return Ok(());
+        }
         client.send_bytes(comm, Self::peer_rank(ch, 1)?, tag, data)
     }
 
@@ -260,4 +275,77 @@ pub fn encode_f32_to_bytes(dtype: poem_ir::Dtype, vals: &[f32], out: &mut [u8]) 
         _ => unreachable!(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use super::*;
+    use crate::{HandshakePolicy, HostCoordinator, PeerEndpoint};
+
+    #[test]
+    fn pp_edge_fanout_and_passive_sender_work_for_hetero_tp() {
+        let comm = CommId(100);
+        // 1 -> 2 fan-out: Stage 0 rank 0 sends to Stage 1 ranks 0 & 1 (local_ranks 1, 2).
+        let coord = HostCoordinator::bind_tcp(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            HandshakePolicy::open_loopback(comm, 3),
+            None,
+        )
+        .expect("bind pp fan-out coord");
+        let addr = format_transport_addr(coord.addr());
+
+        let mk_bridge = |local_rank: u32, world_size: u32, peers: Vec<PeerEndpoint>| {
+            HostBridge::new(
+                &CommConfig {
+                    channels: vec![CommChannelConfig {
+                        id: comm,
+                        kind: CommGroupKind::PpEdge {
+                            src_stage: 0,
+                            dst_stage: 1,
+                        },
+                        transport: CommTransportKind::Tcp,
+                        world_size,
+                        local_rank,
+                        peers,
+                        auth: CommAuth::None,
+                    }],
+                },
+                None,
+            )
+        };
+
+        let mk_peer = |rank: u32, address: String| PeerEndpoint {
+            rank,
+            node_id: "local".into(),
+            address,
+            device_ordinal: None,
+        };
+        let sender = mk_bridge(
+            0,
+            3,
+            vec![mk_peer(1, addr.clone()), mk_peer(2, addr.clone())],
+        );
+        // Passive non-zero TP rank on Stage 0 has no peers and must no-op cleanly.
+        let passive_sender = mk_bridge(0, 0, Vec::new());
+        let recv0 = mk_bridge(1, 3, vec![mk_peer(0, addr.clone())]);
+        let recv1 = mk_bridge(2, 3, vec![mk_peer(0, addr)]);
+
+        let payload = b"hetero-tp-pp-residual-payload";
+        passive_sender
+            .send_bytes(comm, 7, payload)
+            .expect("passive sender must no-op without connecting");
+
+        let t_send = std::thread::spawn(move || (sender.send_bytes(comm, 7, payload), sender));
+        let t_r0 = std::thread::spawn(move || (recv0.recv_bytes(comm, 7), recv0));
+        let t_r1 = std::thread::spawn(move || (recv1.recv_bytes(comm, 7), recv1));
+
+        let (s_res, _sender) = t_send.join().unwrap();
+        let (r0_res, _recv0) = t_r0.join().unwrap();
+        let (r1_res, _recv1) = t_r1.join().unwrap();
+        s_res.expect("fan-out send");
+        assert_eq!(r0_res.expect("recv0"), payload);
+        assert_eq!(r1_res.expect("recv1"), payload);
+    }
 }

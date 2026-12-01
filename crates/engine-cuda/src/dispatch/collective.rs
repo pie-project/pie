@@ -467,7 +467,7 @@ impl Run<'_> {
                         "cross-PP score capture recv requires a configured GPU or host comm channel",
                     )),
                     crate::run::HostCommMode::Live(hc) => {
-                        let raw = hc
+                        let mut raw = hc
                             .recv_bytes(*comm, *tag)
                             .map_err(|e| backend("collective.recv", e))?;
                         if raw.len() != nbytes {
@@ -478,6 +478,13 @@ impl Run<'_> {
                                     raw.len()
                                 ),
                             ));
+                        }
+                        // On a multi-rank TP receiving stage (`local_rank > 1`), only
+                        // TP rank 0 (`local_rank == 1`) seeds the received prior-stage
+                        // score sum; non-zero TP ranks zero their local capture buffer
+                        // so downstream `AllReduce(Sum)` never multiplies prior stages.
+                        if hc.channel(*comm).is_some_and(|ch| ch.local_rank > 1) {
+                            raw.fill(0);
                         }
                         crate::device::alloc::copy_h2d_on(self.ctx().stream(), stage_ptr, &raw)
                             .map_err(|e| backend("collective.recv", e))?;

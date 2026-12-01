@@ -181,8 +181,12 @@ pub fn moe_routed_block(
 }
 
 pub fn three_stage_trace(name: &str, emit_voxels: bool) -> Trace {
-    struct ThreeStage(bool);
-    impl ForwardHybrid for ThreeStage {
+    n_layer_trace(name, 3, emit_voxels)
+}
+
+pub fn n_layer_trace(name: &str, layers: u32, emit_voxels: bool) -> Trace {
+    struct NLayer(u32, bool);
+    impl ForwardHybrid for NLayer {
         fn states(&self) -> StateRows {
             StateRows::new()
         }
@@ -190,7 +194,7 @@ pub fn three_stage_trace(name: &str, emit_voxels: bool) -> Trace {
             let (hidden, inter, vocab) = (16u64, 16u64, 32u64);
             let embed = Weight::sym("embed_tokens", [vocab, hidden], Dtype::F32);
             let mut h = ops::gather::embed(&inputs.tokens(), &embed, vocab as u32);
-            for layer in 0..3u32 {
+            for layer in 0..self.0 {
                 let x = ops::elemwise::rmsnorm(
                     &h,
                     &Weight::sym(format!("layers.{layer}.norm"), [hidden], Dtype::F32),
@@ -217,7 +221,7 @@ pub fn three_stage_trace(name: &str, emit_voxels: bool) -> Trace {
                         ),
                     ),
                 );
-                if self.0 && layer == 0 {
+                if self.1 && layer == 0 {
                     poem::output("voxels", &h, None);
                 }
             }
@@ -228,7 +232,7 @@ pub fn three_stage_trace(name: &str, emit_voxels: bool) -> Trace {
             );
         }
     }
-    let mut trace = poem::trace_hybrid(name, &ThreeStage(emit_voxels), Platform::Cuda);
+    let mut trace = poem::trace_hybrid(name, &NLayer(layers, emit_voxels), Platform::Cuda);
     promote_bf16_to_f32(&mut trace);
     trace
 }

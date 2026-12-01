@@ -145,8 +145,21 @@ struct ServeArgs {
     pp: Option<u32>,
 
     /// Explicit comma-separated PP stage endpoints (`127.0.0.1:9100,local`).
+    /// Use `+` inside a stage to group intra-stage TP ranks (`host64:9001,host128a:9001+host128b:9001`).
     #[arg(long, value_delimiter = ',', value_name = "SPEC")]
     pp_shards: Vec<String>,
+
+    /// Explicit comma-separated `[start:end)` decoder layer intervals per PP stage (`0:12,12:36,36:60`).
+    #[arg(long, value_delimiter = ',', value_name = "START:END")]
+    pp_cuts: Vec<String>,
+
+    /// Comma-separated per-stage capacity weights for uneven PP (`1,2,2` or `64,128,128`).
+    #[arg(long, value_delimiter = ',', value_name = "W")]
+    pp_weights: Vec<u64>,
+
+    /// Comma-separated per-stage TP widths (`1,2`) for heterogeneous `TP x PP` meshes.
+    #[arg(long, value_delimiter = ',', value_name = "T")]
+    pp_tp: Vec<u32>,
 
     /// Explicit comma-separated TP rank endpoints (`local,127.0.0.1:9100`) using `comm` UDS+SHM.
     #[arg(long, value_delimiter = ',', value_name = "SPEC")]
@@ -587,6 +600,17 @@ fn apply_serve_overrides(
             "`--tp` and `--tp-shards` are mutually exclusive; rank count is derived from `--tp-shards`"
         );
     }
+    if !args.pp_cuts.is_empty() && !args.pp_weights.is_empty() {
+        bail!("`--pp-cuts` and `--pp-weights` are mutually exclusive");
+    }
+    if args.tp.is_some() && !args.pp_tp.is_empty() {
+        bail!("`--tp` and `--pp-tp` are mutually exclusive");
+    }
+    if !args.tp_shards.is_empty() && (!args.pp_shards.is_empty() || !args.pp_tp.is_empty()) {
+        bail!(
+            "`--tp-shards` cannot be combined with `--pp-shards`/`--pp-tp`; use `+` inside `--pp-shards` (e.g. `host64:9001,host128a:9001+host128b:9001`)"
+        );
+    }
     if let Some(words) = diag {
         worker.state_diagnostics(words)?;
     }
@@ -600,6 +624,21 @@ fn apply_serve_overrides(
         worker.engine.pp_shards = args.pp_shards.clone();
         worker.engine.pipeline_parallel_size =
             u32::try_from(args.pp_shards.len()).context("pp_shards fits u32")?;
+    }
+    if !args.pp_tp.is_empty() {
+        worker.engine.pp_tp = args.pp_tp.clone();
+        if args.pp.is_none() && args.pp_shards.is_empty() {
+            worker.engine.pipeline_parallel_size =
+                u32::try_from(args.pp_tp.len()).context("pp_tp fits u32")?;
+        }
+    }
+    if !args.pp_cuts.is_empty() {
+        worker.engine.pp_cuts = args.pp_cuts.clone();
+        worker.engine.pp_weights.clear();
+    }
+    if !args.pp_weights.is_empty() {
+        worker.engine.pp_weights = args.pp_weights.clone();
+        worker.engine.pp_cuts.clear();
     }
     if !args.tp_shards.is_empty() {
         worker.engine.tp_shards = args.tp_shards.clone();
@@ -798,6 +837,9 @@ mod tests {
             ep: None,
             pp: None,
             pp_shards: Vec::new(),
+            pp_cuts: Vec::new(),
+            pp_weights: Vec::new(),
+            pp_tp: Vec::new(),
             tp_shards: Vec::new(),
             auth_token_file: None,
             tp: None,
@@ -845,6 +887,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("mutually exclusive"), "{err}");
+
+        let mut conflict_cuts = empty_serve_args();
+        conflict_cuts.pp = Some(2);
+        conflict_cuts.pp_cuts = vec!["0:12".into(), "12:28".into()];
+        conflict_cuts.pp_weights = vec![1, 2];
+        let err = apply_serve_overrides(&mut cfg, None, &conflict_cuts)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mutually exclusive"), "{err}");
+
+        // Heterogeneous '+'-grouped --pp-shards + --pp-weights validates cleanly.
+        let mut hetero = empty_serve_args();
+        hetero.pp_shards = vec!["host64:9001".into(), "host128a:9001+host128b:9001".into()];
+        hetero.pp_weights = vec![64, 256];
+        apply_serve_overrides(&mut cfg, None, &hetero).expect("hetero TPxPP + weights");
+        assert_eq!(cfg.engine.effective_pp_degree(), 2);
+        assert_eq!(cfg.engine.effective_tp_per_stage(1).unwrap(), vec![1, 2]);
+        assert_eq!(
+            cfg.engine.pp_stage_cut().unwrap(),
+            server::config::PpStageCut::Weighted(vec![64, 256])
+        );
     }
 
     #[test]

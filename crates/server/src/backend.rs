@@ -237,6 +237,30 @@ fn load_request(
     )
 }
 
+/// Like [`load_request`], returning the pre-TP/pre-tile canonical [`Trace`]
+/// (`Split::Inferred` intact) for PP / heterogeneous-TP projection.
+#[cfg(feature = "net")]
+fn load_request_unlowered(
+    snapshot_dir: &Path,
+    cache_dir: &Path,
+    budgets: engine::Budgets,
+    residency: engine::Residency,
+    platform: poem_ir::Platform,
+    frames_in_flight: u8,
+    overrides: &runtime::engine::load::Overrides,
+) -> Result<engine::LoadRequest> {
+    let _ = cache_dir;
+    runtime::engine::load::request_unlowered(
+        overrides,
+        snapshot_dir,
+        platform,
+        budgets,
+        residency,
+        -1,
+        frames_in_flight,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn land(
     backend: &mut runtime::engine::EngineBox,
@@ -623,7 +647,8 @@ pub(crate) fn create_engine_backend(
             snapshot_dir,
             home,
             1,
-            1,
+            &[1],
+            &crate::config::PpStageCut::Balanced,
             &[],
             None,
             frames_in_flight,
@@ -1054,29 +1079,99 @@ fn bind_tcp_coord(
 }
 
 #[cfg(feature = "net")]
+fn to_compiler_stage_cut(cut: &crate::config::PpStageCut) -> poem_compiler::project::StageCut {
+    match cut {
+        crate::config::PpStageCut::Balanced => poem_compiler::project::StageCut::Balanced,
+        crate::config::PpStageCut::Weighted(w) => {
+            poem_compiler::project::StageCut::Weighted(w.clone())
+        }
+        crate::config::PpStageCut::Explicit(c) => {
+            poem_compiler::project::StageCut::Explicit(c.clone())
+        }
+    }
+}
+
+#[cfg(feature = "net")]
+#[allow(clippy::too_many_arguments)]
 fn push_pp_edge_channels(
     channels: &mut Vec<comm::CommChannelConfig>,
     s: u32,
     pp: u32,
+    tp_rank: u32,
+    tp_per_stage: &[u32],
     edge_addrs: &[String],
     transport: comm::CommTransportKind,
     auth: &comm::CommAuth,
 ) {
-    for (cond, src, dst, local_rank, peer_rank, idx) in [
-        (s > 0, s.saturating_sub(1), s, 1, 0, s.saturating_sub(1)),
-        (s + 1 < pp, s, s + 1, 0, 1, s),
-    ] {
-        if cond {
+    if s > 0 {
+        let idx = s - 1;
+        let tp_src = tp_per_stage[idx as usize];
+        let tp_dst = tp_per_stage[s as usize];
+        let is_1to1 = tp_src == 1 && tp_dst == 1;
+        channels.push(comm::CommChannelConfig {
+            id: engine::wire::CommId(100 + idx),
+            kind: comm::CommGroupKind::PpEdge {
+                src_stage: idx,
+                dst_stage: s,
+            },
+            transport: if is_1to1 {
+                transport
+            } else {
+                comm::CommTransportKind::Tcp
+            },
+            world_size: 1 + tp_dst,
+            local_rank: 1 + tp_rank,
+            peers: vec![peer_endpoint(0, &edge_addrs[idx as usize])],
+            auth: auth.clone(),
+        });
+    }
+    if s + 1 < pp {
+        let idx = s;
+        let tp_src = tp_per_stage[s as usize];
+        let tp_dst = tp_per_stage[(s + 1) as usize];
+        let is_1to1 = tp_src == 1 && tp_dst == 1;
+        if is_1to1 {
             channels.push(comm::CommChannelConfig {
                 id: engine::wire::CommId(100 + idx),
                 kind: comm::CommGroupKind::PpEdge {
-                    src_stage: src,
-                    dst_stage: dst,
+                    src_stage: s,
+                    dst_stage: s + 1,
                 },
                 transport,
                 world_size: 2,
-                local_rank,
-                peers: vec![peer_endpoint(peer_rank, &edge_addrs[idx as usize])],
+                local_rank: 0,
+                peers: vec![peer_endpoint(1, &edge_addrs[idx as usize])],
+                auth: auth.clone(),
+            });
+        } else if tp_rank == 0 {
+            let peers = (1..=tp_dst)
+                .map(|dst_r| peer_endpoint(dst_r, &edge_addrs[idx as usize]))
+                .collect();
+            channels.push(comm::CommChannelConfig {
+                id: engine::wire::CommId(100 + idx),
+                kind: comm::CommGroupKind::PpEdge {
+                    src_stage: s,
+                    dst_stage: s + 1,
+                },
+                transport: comm::CommTransportKind::Tcp,
+                world_size: 1 + tp_dst,
+                local_rank: 0,
+                peers,
+                auth: auth.clone(),
+            });
+        } else {
+            // Passive non-zero TP sender rank: rank 0 already sends the replicated
+            // boundary tensor to every rank of Stage s+1.
+            channels.push(comm::CommChannelConfig {
+                id: engine::wire::CommId(100 + idx),
+                kind: comm::CommGroupKind::PpEdge {
+                    src_stage: s,
+                    dst_stage: s + 1,
+                },
+                transport: comm::CommTransportKind::Tcp,
+                world_size: 0,
+                local_rank: 0,
+                peers: Vec::new(),
                 auth: auth.clone(),
             });
         }
@@ -1286,16 +1381,19 @@ fn open_group_engine(
         .loaded()
         .ok_or_else(|| anyhow!("ShardGroup::open({label}) produced no Loaded facts"))?;
     if clamp_stages {
-        for s in 0..pp {
-            if let Some(f) = group.facts(s) {
-                let lim = &f.loaded.caps.limits;
-                loaded.caps.limits.max_lanes = loaded.caps.limits.max_lanes.min(lim.max_lanes);
-                loaded.caps.limits.max_tokens = loaded.caps.limits.max_tokens.min(lim.max_tokens);
-                loaded.caps.limits.max_context =
-                    loaded.caps.limits.max_context.min(lim.max_context);
-                if lim.max_page_refs > 0 {
-                    loaded.caps.limits.max_page_refs =
-                        loaded.caps.limits.max_page_refs.min(lim.max_page_refs);
+        for st in &plan.stages {
+            for &sid in &st.shard_ids {
+                if let Some(f) = group.facts(sid) {
+                    let lim = &f.loaded.caps.limits;
+                    loaded.caps.limits.max_lanes = loaded.caps.limits.max_lanes.min(lim.max_lanes);
+                    loaded.caps.limits.max_tokens =
+                        loaded.caps.limits.max_tokens.min(lim.max_tokens);
+                    loaded.caps.limits.max_context =
+                        loaded.caps.limits.max_context.min(lim.max_context);
+                    if lim.max_page_refs > 0 {
+                        loaded.caps.limits.max_page_refs =
+                            loaded.caps.limits.max_page_refs.min(lim.max_page_refs);
+                    }
                 }
             }
         }
@@ -1315,8 +1413,9 @@ fn open_group_engine(
     })
 }
 
-/// Opens a `PP x TP` CPU [`shard::group::ShardGroup`] over `backend-cpu` loopback
+/// Opens a `PP x TP_s` CPU [`shard::group::ShardGroup`] over `backend-cpu` loopback
 /// and/or remote TLS 1.3 [`shard::Shard::connect`] shards for real end-to-end serving.
+/// Supports both uneven PP (`stage_cut`) and non-uniform per-stage TP (`tp_per_stage`).
 #[cfg(feature = "net")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_cpu_shard_group(
@@ -1324,7 +1423,8 @@ pub(crate) fn create_cpu_shard_group(
     snapshot_dir: &Path,
     home: &Path,
     pp_degree: usize,
-    tp_degree: usize,
+    tp_per_stage: &[u32],
+    stage_cut: &crate::config::PpStageCut,
     pp_shards: &[String],
     auth_token_file: Option<&Path>,
     frames_in_flight: u8,
@@ -1334,7 +1434,7 @@ pub(crate) fn create_cpu_shard_group(
 ) -> Result<GroupEngine> {
     use std::collections::BTreeMap;
 
-    use comm::{CommConfig, CommTransportKind};
+    use comm::{CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind};
     use engine::wire::{CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment};
     use engine_cpu::exchange::MeshComm;
     use poem_compiler::project::{MeshPlan, project_all_stages};
@@ -1343,20 +1443,46 @@ pub(crate) fn create_cpu_shard_group(
     let cache_dir = &crate::disk::engine_cache_dir(home);
     validate_snapshot_dir(snapshot_dir)?;
 
-    if !pp_shards.is_empty() && pp_shards.len() != pp_degree {
-        anyhow::bail!(
-            "--pp-shards lists {} stages, expected {pp_degree}",
-            pp_shards.len()
-        );
-    }
+    let pp = u32::try_from(pp_degree.max(1)).context("pp_degree fits u32")?;
+    let tp_per_stage: Vec<u32> = if tp_per_stage.is_empty() {
+        vec![1u32; pp as usize]
+    } else {
+        if tp_per_stage.len() != pp as usize {
+            anyhow::bail!(
+                "tp_per_stage lists {} stages, expected {pp}",
+                tp_per_stage.len()
+            );
+        }
+        tp_per_stage.to_vec()
+    };
+    let stage_endpoints: Vec<Vec<String>> = if pp_shards.is_empty() {
+        tp_per_stage
+            .iter()
+            .map(|&t| vec!["local".to_string(); t as usize])
+            .collect()
+    } else {
+        let parsed = crate::config::parse_pp_stage_shards(pp_shards)?;
+        if parsed.len() != pp as usize {
+            anyhow::bail!("--pp-shards lists {} stages, expected {pp}", parsed.len());
+        }
+        parsed
+    };
+    let flat_endpoints: Vec<String> = stage_endpoints
+        .iter()
+        .flat_map(|stage| stage.iter().cloned())
+        .collect();
     let (has_remote, auth_token) =
-        load_optional_auth_token(pp_shards, "--pp-shards", auth_token_file)?;
-    if has_remote && tp_degree > 1 {
-        anyhow::bail!("--pp-shards with remote stages currently supports tp=1 per stage");
+        load_optional_auth_token(&flat_endpoints, "--pp-shards", auth_token_file)?;
+
+    let max_tp = tp_per_stage.iter().copied().max().unwrap_or(1);
+    let total_shards: u32 = tp_per_stage.iter().sum();
+    let mut stage_shard_ids: Vec<Vec<u32>> = Vec::with_capacity(pp as usize);
+    let mut next_sid = 0u32;
+    for &tp_s in &tp_per_stage {
+        stage_shard_ids.push((next_sid..next_sid + tp_s).collect());
+        next_sid += tp_s;
     }
 
-    let pp = u32::try_from(pp_degree.max(1)).context("pp_degree fits u32")?;
-    let tp = u32::try_from(tp_degree.max(1)).context("tp_degree fits u32")?;
     let page_size = engine::Budgets::default().page_size;
     let budgets = engine::Budgets {
         max_lanes: 16,
@@ -1376,22 +1502,34 @@ pub(crate) fn create_cpu_shard_group(
         max_clips: None,
     };
 
-    let base_request = load_request(
-        snapshot_dir,
-        cache_dir,
-        budgets,
-        residency,
-        poem_ir::Platform::Cuda,
-        frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
-        overrides,
-    )?;
+    let base_request = if pp == 1 && max_tp == 1 {
+        load_request(
+            snapshot_dir,
+            cache_dir,
+            budgets,
+            residency,
+            poem_ir::Platform::Cuda,
+            frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
+            overrides,
+        )?
+    } else {
+        load_request_unlowered(
+            snapshot_dir,
+            cache_dir,
+            budgets,
+            residency,
+            poem_ir::Platform::Cuda,
+            frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
+            overrides,
+        )?
+    };
     let deployment = base_request.trace.name.clone();
     let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_request.trace).ok();
     let (whole_classes, whole_inputs) =
         backend_cpu::compile_trace_metadata(&base_request.trace, &base_request.budgets);
     let whole_facts = base_request.trace.facts.clone();
 
-    let (stage_traces, stages_plan) = if pp == 1 && tp == 1 {
+    let (stage_traces, stages_plan) = if pp == 1 && max_tp == 1 {
         (
             BTreeMap::from([((0u32, 0u32), base_request.trace.clone())]),
             vec![StageAssignment {
@@ -1404,24 +1542,28 @@ pub(crate) fn create_cpu_shard_group(
             }],
         )
     } else {
-        let projected = project_all_stages(&base_request.trace, &MeshPlan::new(pp, tp, 1))
-            .map_err(|e| anyhow!("project_all_stages(pp={pp}, tp={tp}): {e}"))?;
+        let mesh_plan = MeshPlan::new(pp, tp_per_stage[0], 1)
+            .with_stage_cuts(to_compiler_stage_cut(stage_cut))
+            .with_tp_per_stage(tp_per_stage.clone());
+        let projected = project_all_stages(&base_request.trace, &mesh_plan)
+            .map_err(|e| anyhow!("project_all_stages(pp={pp}, tp={tp_per_stage:?}): {e}"))?;
         let mut traces = BTreeMap::new();
         let mut stages = Vec::with_capacity(pp as usize);
         for s in 0..pp {
+            let tp_s = tp_per_stage[s as usize];
             let ps = projected
                 .iter()
                 .find(|p| p.stage.pp_stage == s)
                 .ok_or_else(|| anyhow!("missing projected trace for stage {s}"))?;
-            for t in 0..tp {
+            for t in 0..tp_s {
                 traces.insert((s, t), ps.trace.clone());
             }
             stages.push(StageAssignment {
                 pp_stage: s,
-                tp_size: tp,
+                tp_size: tp_s,
                 layer_start: ps.stage.layer_start,
                 layer_end: ps.stage.layer_end,
-                shard_ids: (0..tp).map(|t| s * tp + t).collect(),
+                shard_ids: stage_shard_ids[s as usize].clone(),
                 backend_kind: "cpu".into(),
             });
         }
@@ -1430,12 +1572,12 @@ pub(crate) fn create_cpu_shard_group(
 
     let mut edge_coords = Vec::new();
     let mut edge_addrs = Vec::new();
+    let mut stage_tp_addrs: Vec<Option<String>> = vec![None; pp as usize];
     let mut overlay_addr = None;
-    let total_shards = pp * tp;
-    if has_remote && pp > 1 {
-        let all_loopback = all_loopback_endpoints(pp_shards);
+    if has_remote && (pp > 1 || max_tp > 1) {
+        let all_loopback = all_loopback_endpoints(&flat_endpoints);
         let (pp_bind, pp_adv) = resolve_comm_bind_and_advertise(
-            pp_shards,
+            &flat_endpoints,
             all_loopback,
             env_socket_addr("PIE_PP_COMM_BIND"),
             env_socket_addr("PIE_PP_COMM_ADVERTISE"),
@@ -1443,23 +1585,42 @@ pub(crate) fn create_cpu_shard_group(
             "PIE_PP_COMM_BIND",
             "PIE_PP_COMM_ADVERTISE",
         )?;
-        for edge_idx in 0..(pp - 1) {
+        let mut port_offset = 0u16;
+        for edge_idx in 0..pp.saturating_sub(1) {
+            let edge_world = 1 + tp_per_stage[(edge_idx + 1) as usize];
             let (coord, addr) = bind_tcp_coord(
                 pp_bind,
                 pp_adv,
-                edge_idx as u16,
+                port_offset,
                 CommId(100 + edge_idx),
-                2,
+                edge_world,
                 auth_token.as_ref(),
                 "PP edge",
             )?;
+            port_offset += 1;
             edge_addrs.push(addr);
             edge_coords.push(coord);
+        }
+        for (s, &tp_s) in tp_per_stage.iter().enumerate() {
+            if tp_s > 1 {
+                let (coord, addr) = bind_tcp_coord(
+                    pp_bind,
+                    pp_adv,
+                    port_offset,
+                    CommId::DEFAULT_TP,
+                    tp_s,
+                    auth_token.as_ref(),
+                    "CPU stage TP",
+                )?;
+                port_offset += 1;
+                stage_tp_addrs[s] = Some(addr);
+                edge_coords.push(coord);
+            }
         }
         let (ov_coord, ov_addr) = bind_tcp_coord(
             pp_bind,
             pp_adv,
-            (pp - 1) as u16,
+            port_offset,
             CommId(200),
             total_shards,
             auth_token.as_ref(),
@@ -1469,19 +1630,19 @@ pub(crate) fn create_cpu_shard_group(
         edge_coords.push(ov_coord);
     }
 
-    let grid = (!has_remote && (pp > 1 || tp > 1))
-        .then(|| MeshComm::build_grid(pp as usize, tp as usize, 1));
+    let tp_per_stage_usize: Vec<usize> = tp_per_stage.iter().map(|&t| t as usize).collect();
+    let grid = (!has_remote && (pp > 1 || max_tp > 1))
+        .then(|| MeshComm::build_hetero_grid(&tp_per_stage_usize, 1));
     let auth = comm_auth(auth_token.as_ref());
     let mut shards = BTreeMap::new();
     let mut shard_plans = BTreeMap::new();
+    let eta_rank = stage_shard_ids[(pp - 1) as usize][0];
 
     for s in 0..pp {
-        let stage_endpoint = pp_shards
-            .get(s as usize)
-            .map(String::as_str)
-            .unwrap_or("local");
-        for t in 0..tp {
-            let shard_id = s * tp + t;
+        let tp_s = tp_per_stage[s as usize];
+        for t in 0..tp_s {
+            let shard_id = stage_shard_ids[s as usize][t as usize];
+            let endpoint = stage_endpoints[s as usize][t as usize].as_str();
             let coord = ShardCoord {
                 dp_rank: 0,
                 ep_rank: 0,
@@ -1489,20 +1650,34 @@ pub(crate) fn create_cpu_shard_group(
                 pp_stage: s,
                 pp_size: pp,
                 tp_rank: t,
-                tp_size: tp,
+                tp_size: tp_s,
             };
             let mut comm_cfg = CommConfig::default();
-            if has_remote && pp > 1 {
-                push_pp_edge_channels(
-                    &mut comm_cfg.channels,
-                    s,
-                    pp,
-                    &edge_addrs,
-                    CommTransportKind::Tcp,
-                    &auth,
-                );
+            if has_remote && (pp > 1 || max_tp > 1) {
+                if let Some(tp_addr) = &stage_tp_addrs[s as usize] {
+                    comm_cfg.channels.push(CommChannelConfig {
+                        id: CommId::DEFAULT_TP,
+                        kind: CommGroupKind::Tp,
+                        transport: CommTransportKind::Tcp,
+                        world_size: tp_s,
+                        local_rank: t,
+                        peers: all_other_peers(tp_s, t, tp_addr),
+                        auth: auth.clone(),
+                    });
+                }
+                if pp > 1 {
+                    push_pp_edge_channels(
+                        &mut comm_cfg.channels,
+                        s,
+                        pp,
+                        t,
+                        &tp_per_stage,
+                        &edge_addrs,
+                        CommTransportKind::Tcp,
+                        &auth,
+                    );
+                }
                 if let Some(ov_addr) = &overlay_addr {
-                    let eta_rank = (pp - 1) * tp;
                     let ov_peers = if coord.owns_eta() {
                         all_other_peers(total_shards, eta_rank, ov_addr)
                     } else {
@@ -1530,7 +1705,7 @@ pub(crate) fn create_cpu_shard_group(
                     global_analysis: global_analysis.clone(),
                 },
             );
-            let shard = if stage_endpoint == "local" {
+            let shard = if endpoint == "local" {
                 let mut cpu = match (&opts.seed, &grid) {
                     (Some(seed), Some(g)) => backend_cpu::CpuBackend::with_mesh(
                         backend_cpu::deterministic_weights(*seed),
@@ -1548,8 +1723,9 @@ pub(crate) fn create_cpu_shard_group(
                 shard::Shard::loopback(Box::new(cpu))
             } else {
                 let tok = auth_token.as_ref().expect("validated auth token");
-                shard::Shard::connect(stage_endpoint, RemoteConnectConfig::new(tok.clone()))
-                    .map_err(|e| anyhow!("Shard::connect({stage_endpoint}) for stage {s}: {e}"))?
+                shard::Shard::connect(endpoint, RemoteConnectConfig::new(tok.clone())).map_err(
+                    |e| anyhow!("Shard::connect({endpoint}) for stage {s} rank {t}: {e}"),
+                )?
             };
             shards.insert(shard_id, shard);
         }
@@ -1557,9 +1733,9 @@ pub(crate) fn create_cpu_shard_group(
 
     let base_steps = base_request.steps;
     open_group_engine(
-        &format!("cpu pp={pp} tp={tp}"),
+        &format!("cpu pp={pp} tp={tp_per_stage:?}"),
         pp,
-        tp,
+        max_tp,
         stages_plan,
         shard_plans,
         shards,
@@ -1598,8 +1774,9 @@ fn tp_uses_uds_shm(all_loopback: bool) -> bool {
     cfg!(unix) && all_loopback
 }
 
-/// Opens a heterogeneous GPU/mixed `PP` [`shard::group::ShardGroup`] over local
-/// and/or remote TLS 1.3 [`shard::Shard::connect`] shards (`--pp-shards`).
+/// Opens a heterogeneous GPU/mixed `PP` (and optional per-stage `TP x PP`)
+/// [`shard::group::ShardGroup`] over local and/or remote TLS 1.3
+/// [`shard::Shard::connect`] shards (`--pp-shards`).
 #[cfg(feature = "net")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_gpu_pp_shard_group(
@@ -1608,6 +1785,7 @@ pub(crate) fn create_gpu_pp_shard_group(
     home: &Path,
     group_id: usize,
     pp_shards: &[String],
+    stage_cut: &crate::config::PpStageCut,
     auth_token_file: Option<&Path>,
     frames_in_flight: u8,
     mut residency: engine::Residency,
@@ -1617,23 +1795,50 @@ pub(crate) fn create_gpu_pp_shard_group(
 ) -> Result<GroupEngine> {
     use std::collections::{BTreeMap, HashMap};
 
-    use comm::{CommConfig, CommTransportKind};
+    use comm::{CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind};
+    #[cfg(unix)]
+    use comm::{HandshakePolicy, HostCoordinator};
     use engine::wire::{CommId, ShardCoord, ShardHandshake, ShardLoadPlan, StageAssignment};
     use poem_compiler::project::{MeshPlan, project_all_stages};
 
     let cache_dir = &crate::disk::engine_cache_dir(home);
     validate_snapshot_dir(snapshot_dir)?;
-    let pp = u32::try_from(pp_shards.len()).context("pp_shards fits u32")?;
+    let stage_endpoints = crate::config::parse_pp_stage_shards(pp_shards)?;
+    let pp = u32::try_from(stage_endpoints.len()).context("pp_shards fits u32")?;
     if pp < 2 {
         anyhow::bail!("--pp-shards requires at least 2 stages, got {pp}");
     }
+    let tp_per_stage: Vec<u32> = stage_endpoints
+        .iter()
+        .map(|s| u32::try_from(s.len()).context("stage TP fits u32"))
+        .collect::<Result<_>>()?;
+    let max_tp = tp_per_stage.iter().copied().max().unwrap_or(1);
+    let all_tp1 = max_tp == 1;
+    let flat_endpoints: Vec<String> = stage_endpoints
+        .iter()
+        .flat_map(|stage| stage.iter().cloned())
+        .collect();
+    let total_shards = u32::try_from(flat_endpoints.len()).context("total shards fits u32")?;
+    let mut stage_shard_ids: Vec<Vec<u32>> = Vec::with_capacity(pp as usize);
+    let mut next_sid = 0u32;
+    for &tp_s in &tp_per_stage {
+        stage_shard_ids.push((next_sid..next_sid + tp_s).collect());
+        next_sid += tp_s;
+    }
+
     let (_has_remote, auth_token) =
-        load_optional_auth_token(pp_shards, "--pp-shards", auth_token_file)?;
-    let all_loopback = all_loopback_endpoints(pp_shards);
-    cap_loopback_vram(&mut residency, all_loopback, pp, max_context, 8u64 << 30);
+        load_optional_auth_token(&flat_endpoints, "--pp-shards", auth_token_file)?;
+    let all_loopback = all_loopback_endpoints(&flat_endpoints);
+    cap_loopback_vram(
+        &mut residency,
+        all_loopback,
+        total_shards,
+        max_context,
+        8u64 << 30,
+    );
 
     let (pp_bind, pp_adv) = resolve_comm_bind_and_advertise(
-        pp_shards,
+        &flat_endpoints,
         all_loopback,
         env_socket_addr("PIE_PP_COMM_BIND"),
         env_socket_addr("PIE_PP_COMM_ADVERTISE"),
@@ -1641,28 +1846,31 @@ pub(crate) fn create_gpu_pp_shard_group(
         "PIE_PP_COMM_BIND",
         "PIE_PP_COMM_ADVERTISE",
     )?;
-    let mut edge_coords = Vec::with_capacity(pp as usize);
+    let mut edge_coords = Vec::with_capacity(total_shards as usize);
     let mut edge_addrs = Vec::with_capacity((pp - 1) as usize);
+    let mut port_offset = 0u16;
     for edge_idx in 0..(pp - 1) {
+        let edge_world = 1 + tp_per_stage[(edge_idx + 1) as usize];
         let (coord, addr) = bind_tcp_coord(
             pp_bind,
             pp_adv,
-            edge_idx as u16,
+            port_offset,
             CommId(100 + edge_idx),
-            2,
+            edge_world,
             auth_token.as_ref(),
             "GPU PP edge",
         )?;
+        port_offset += 1;
         edge_addrs.push(addr);
         edge_coords.push(coord);
     }
 
     let OpenedEndpoints {
         shards,
-        kinds: stage_kinds,
-        budgets: stage_budgets,
+        kinds: flat_kinds,
+        budgets: flat_budgets,
     } = open_gpu_endpoints(
-        pp_shards,
+        &flat_endpoints,
         "--pp-shards",
         options,
         snapshot_dir,
@@ -1697,12 +1905,92 @@ pub(crate) fn create_gpu_pp_shard_group(
         },
     )?;
 
-    let pp_transport = if same_node_cuda_ipc(pp_shards, all_loopback, &stage_kinds) {
+    // Bind an independent intra-stage COMM_TP coordinator for each stage with tp_s > 1.
+    let mut stage_tp_comms: Vec<Option<(CommTransportKind, String)>> = vec![None; pp as usize];
+    for s in 0..pp {
+        let tp_s = tp_per_stage[s as usize];
+        if tp_s <= 1 {
+            continue;
+        }
+        let s_ids = &stage_shard_ids[s as usize];
+        let s_kinds: Vec<String> = s_ids
+            .iter()
+            .map(|&id| flat_kinds[id as usize].clone())
+            .collect();
+        let _ = tp_group_platform(&s_kinds)?;
+        let s_eps = &stage_endpoints[s as usize];
+        let s_loopback = all_loopback_endpoints(s_eps);
+        let (tp_coord, tp_transport, tp_addr) = if same_node_cuda_ipc(s_eps, s_loopback, &s_kinds) {
+            let (coord, addr) = bind_tcp_coord(
+                pp_bind,
+                pp_adv,
+                port_offset,
+                CommId::DEFAULT_TP,
+                tp_s,
+                auth_token.as_ref(),
+                "GPU PP stage TP (CudaIpc)",
+            )?;
+            port_offset += 1;
+            (coord, CommTransportKind::CudaIpc, addr)
+        } else if tp_uses_uds_shm(s_loopback) {
+            #[cfg(unix)]
+            {
+                let mut policy = HandshakePolicy::open_loopback(CommId::DEFAULT_TP, tp_s);
+                if let Some(tok) = &auth_token {
+                    policy = policy.with_shared_secret("shard-auth", tok.clone());
+                }
+                let base_dir = std::env::temp_dir().join(format!(
+                    "pie-pptp-shm-{}-{group_id}-s{s}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos())
+                ));
+                let coord = HostCoordinator::bind_uds(base_dir.join("tp.sock"), policy, None)
+                    .map_err(|e| anyhow!("bind GPU PP stage {s} TP UDS coordinator: {e}"))?;
+                let addr_str = comm::format_transport_addr(coord.addr());
+                let kind = if same_node_metal_shm(s_eps, CommTransportKind::Shm, &s_kinds) {
+                    CommTransportKind::MetalShm
+                } else {
+                    CommTransportKind::Shm
+                };
+                (coord, kind, addr_str)
+            }
+            #[cfg(not(unix))]
+            unreachable!("tp_uses_uds_shm is false on non-unix")
+        } else {
+            let (tp_bind, tp_adv) = resolve_comm_bind_and_advertise(
+                s_eps,
+                s_loopback,
+                env_socket_addr("PIE_TP_COMM_BIND").or(pp_bind),
+                env_socket_addr("PIE_TP_COMM_ADVERTISE").or(pp_adv),
+                env_nonempty("PIE_COMM_ADVERTISE_HOST").as_deref(),
+                "PIE_TP_COMM_BIND",
+                "PIE_TP_COMM_ADVERTISE",
+            )?;
+            let (coord, addr) = bind_tcp_coord(
+                tp_bind,
+                tp_adv,
+                port_offset,
+                CommId::DEFAULT_TP,
+                tp_s,
+                auth_token.as_ref(),
+                "GPU PP stage TP (TCP)",
+            )?;
+            port_offset += 1;
+            (coord, CommTransportKind::Tcp, addr)
+        };
+        edge_coords.push(tp_coord);
+        stage_tp_comms[s as usize] = Some((tp_transport, tp_addr));
+    }
+
+    let pp_transport = if all_tp1 && same_node_cuda_ipc(&flat_endpoints, all_loopback, &flat_kinds)
+    {
         CommTransportKind::CudaIpc
     } else {
         CommTransportKind::Tcp
     };
-    let overlay_addr = if pp_transport == CommTransportKind::CudaIpc {
+    let overlay_addr = if all_tp1 && pp_transport == CommTransportKind::CudaIpc {
         let (ov_coord, addr) = bind_tcp_coord(
             None,
             None,
@@ -1718,7 +2006,9 @@ pub(crate) fn create_gpu_pp_shard_group(
         None
     };
 
-    let mesh_plan = MeshPlan::new(pp, 1, 1);
+    let mesh_plan = MeshPlan::new(pp, 1, 1)
+        .with_stage_cuts(to_compiler_stage_cut(stage_cut))
+        .with_tp_per_stage(tp_per_stage.clone());
     let mut projected_by_platform = HashMap::new();
     let mut stages_plan = Vec::with_capacity(pp as usize);
     let mut shard_plans = BTreeMap::new();
@@ -1728,7 +2018,9 @@ pub(crate) fn create_gpu_pp_shard_group(
     let mut _weight_streams = std::collections::HashMap::new();
 
     for s in 0..pp {
-        let kind = &stage_kinds[s as usize];
+        let tp_s = tp_per_stage[s as usize];
+        let first_sid = stage_shard_ids[s as usize][0];
+        let kind = &flat_kinds[first_sid as usize];
         let platform = match kind.as_str() {
             "vulkan" => poem_ir::Platform::Vulkan,
             "wgpu" => poem_ir::Platform::Wgpu,
@@ -1743,18 +2035,31 @@ pub(crate) fn create_gpu_pp_shard_group(
         if let std::collections::hash_map::Entry::Vacant(entry) =
             projected_by_platform.entry(platform)
         {
-            let base_req = load_request(
-                snapshot_dir,
-                cache_dir,
-                stage_budgets[s as usize].clone(),
-                stage_res.clone(),
-                platform,
-                frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
-                overrides,
-            )?;
+            let base_req = if all_tp1 {
+                load_request(
+                    snapshot_dir,
+                    cache_dir,
+                    flat_budgets[first_sid as usize].clone(),
+                    stage_res.clone(),
+                    platform,
+                    frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
+                    overrides,
+                )?
+            } else {
+                load_request_unlowered(
+                    snapshot_dir,
+                    cache_dir,
+                    flat_budgets[first_sid as usize].clone(),
+                    stage_res.clone(),
+                    platform,
+                    frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
+                    overrides,
+                )?
+            };
             let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_req.trace).ok();
-            let projected = project_all_stages(&base_req.trace, &mesh_plan)
-                .map_err(|e| anyhow!("project_all_stages(pp={pp}, stage={s}, {kind}): {e}"))?;
+            let projected = project_all_stages(&base_req.trace, &mesh_plan).map_err(|e| {
+                anyhow!("project_all_stages(pp={pp}, tp={tp_per_stage:?}, stage={s}, {kind}): {e}")
+            })?;
             entry.insert((base_req, global_analysis, projected));
         }
         let (base_req, global_analysis, projected) = &projected_by_platform[&platform];
@@ -1768,68 +2073,84 @@ pub(crate) fn create_gpu_pp_shard_group(
             .ok_or_else(|| anyhow!("missing projected trace for stage {s}"))?;
         stages_plan.push(StageAssignment {
             pp_stage: s,
-            tp_size: 1,
+            tp_size: tp_s,
             layer_start: ps.stage.layer_start,
             layer_end: ps.stage.layer_end,
-            shard_ids: vec![s],
+            shard_ids: stage_shard_ids[s as usize].clone(),
             backend_kind: kind.clone(),
         });
 
-        let mut comm_cfg = CommConfig::default();
-        push_pp_edge_channels(
-            &mut comm_cfg.channels,
-            s,
-            pp,
-            &edge_addrs,
-            pp_transport,
-            &auth,
-        );
-        if let Some(ov_addr) = &overlay_addr {
-            push_overlay_channel(
+        for t in 0..tp_s {
+            let sid = stage_shard_ids[s as usize][t as usize];
+            let mut comm_cfg = CommConfig::default();
+            if let Some((tp_transport, tp_addr)) = &stage_tp_comms[s as usize] {
+                comm_cfg.channels.push(CommChannelConfig {
+                    id: CommId::DEFAULT_TP,
+                    kind: CommGroupKind::Tp,
+                    transport: *tp_transport,
+                    world_size: tp_s,
+                    local_rank: t,
+                    peers: all_other_peers(tp_s, t, tp_addr),
+                    auth: auth.clone(),
+                });
+            }
+            push_pp_edge_channels(
                 &mut comm_cfg.channels,
-                pp,
                 s,
-                all_other_peers(pp, s, ov_addr),
-                CommTransportKind::CudaIpc,
+                pp,
+                t,
+                &tp_per_stage,
+                &edge_addrs,
+                pp_transport,
                 &auth,
             );
-        }
-        let mut req = base_req.clone();
-        req.budgets = stage_budgets[s as usize].clone();
-        req.residency = stage_res;
-        req.trace = ps.trace.clone();
-        maybe_wrap_remote_checkpoint(
-            &pp_shards[s as usize],
-            &mut req.checkpoint,
-            &mut _weight_streams,
-            all_loopback,
-            auth_token.as_ref(),
-            &ps.trace.name,
-        )?;
-        shard_plans.insert(
-            s,
-            ShardLoadPlan {
-                handshake: ShardHandshake::default(),
-                coord: ShardCoord {
-                    dp_rank: 0,
-                    ep_rank: 0,
-                    ep_size: 1,
-                    pp_stage: s,
-                    pp_size: pp,
-                    tp_rank: 0,
-                    tp_size: 1,
+            if let Some(ov_addr) = &overlay_addr {
+                push_overlay_channel(
+                    &mut comm_cfg.channels,
+                    pp,
+                    s,
+                    all_other_peers(pp, s, ov_addr),
+                    CommTransportKind::CudaIpc,
+                    &auth,
+                );
+            }
+            let mut req = base_req.clone();
+            req.budgets = flat_budgets[sid as usize].clone();
+            req.residency = stage_res.clone();
+            req.trace = ps.trace.clone();
+            maybe_wrap_remote_checkpoint(
+                &stage_endpoints[s as usize][t as usize],
+                &mut req.checkpoint,
+                &mut _weight_streams,
+                all_loopback,
+                auth_token.as_ref(),
+                &ps.trace.name,
+            )?;
+            shard_plans.insert(
+                sid,
+                ShardLoadPlan {
+                    handshake: ShardHandshake::default(),
+                    coord: ShardCoord {
+                        dp_rank: 0,
+                        ep_rank: 0,
+                        ep_size: 1,
+                        pp_stage: s,
+                        pp_size: pp,
+                        tp_rank: t,
+                        tp_size: tp_s,
+                    },
+                    request: req,
+                    comm: comm_cfg,
+                    global_analysis: global_analysis.clone(),
                 },
-                request: req,
-                comm: comm_cfg,
-                global_analysis: global_analysis.clone(),
-            },
-        );
+            );
+        }
     }
 
     open_group_engine(
-        &format!("gpu pp={pp}"),
+        &format!("gpu pp={pp} tp={tp_per_stage:?}"),
         pp,
-        1,
+        max_tp,
         stages_plan,
         shard_plans,
         shards,

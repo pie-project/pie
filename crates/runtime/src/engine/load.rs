@@ -212,6 +212,15 @@ pub fn packaged(
     overrides: &Overrides,
     platform: Platform,
 ) -> Result<(String, u32, Trace)> {
+    packaged_inner(artifact, overrides, platform, true)
+}
+
+fn packaged_inner(
+    artifact: &Path,
+    overrides: &Overrides,
+    platform: Platform,
+    lower: bool,
+) -> Result<(String, u32, Trace)> {
     let package = carried(artifact)?;
     let stamp =
         stamp_of(artifact)?.ok_or_else(|| anyhow!("{artifact:?} carries no serving stamp"))?;
@@ -236,6 +245,9 @@ pub fn packaged(
     let trace = package
         .trace(&model.id, &deploy, &name, platform)
         .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why:#}"))?;
+    if !lower {
+        return Ok((name, deploy.tp, trace));
+    }
     let replicas = overrides.expert_replicas.unwrap_or(0);
     let trace = poem_compiler::catalog::lowered_with(trace, &deploy, replicas).map_err(|why| {
         anyhow!(
@@ -459,8 +471,56 @@ pub fn request(
     ordinal: i32,
     frames_in_flight: u8,
 ) -> Result<LoadRequest> {
+    request_inner(
+        overrides,
+        checkpoint,
+        platform,
+        budgets,
+        residency,
+        ordinal,
+        frames_in_flight,
+        true,
+    )
+}
+
+/// Like [`request`], but returns the canonical pre-TP/pre-tile [`Trace`]
+/// (preserving `Split::Inferred`) for distributed PP / heterogeneous-TP
+/// projection via `poem_compiler::project::project_all_stages`.
+#[allow(clippy::too_many_arguments)]
+pub fn request_unlowered(
+    overrides: &Overrides,
+    checkpoint: &Path,
+    platform: Platform,
+    budgets: Budgets,
+    residency: Residency,
+    ordinal: i32,
+    frames_in_flight: u8,
+) -> Result<LoadRequest> {
+    request_inner(
+        overrides,
+        checkpoint,
+        platform,
+        budgets,
+        residency,
+        ordinal,
+        frames_in_flight,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_inner(
+    overrides: &Overrides,
+    checkpoint: &Path,
+    platform: Platform,
+    budgets: Budgets,
+    residency: Residency,
+    ordinal: i32,
+    frames_in_flight: u8,
+    lower: bool,
+) -> Result<LoadRequest> {
     let trace = if stamp_of(checkpoint)?.is_some() {
-        let (mut name, _, mut trace) = packaged(checkpoint, overrides, platform)?;
+        let (mut name, _, mut trace) = packaged_inner(checkpoint, overrides, platform, lower)?;
         // A YaRN the checkpoint's config.json states and its package does
         // not turn on its own is served as the deployment's stretch, where
         // the package takes one; never twice.
@@ -472,7 +532,7 @@ pub fn request(
                 yarn: Some(factor),
                 ..overrides.clone()
             };
-            match packaged(checkpoint, &stretched, platform) {
+            match packaged_inner(checkpoint, &stretched, platform, lower) {
                 Ok((n, _, t)) => {
                     tracing::info!(
                         deployment = n,
@@ -495,7 +555,14 @@ pub fn request(
         let base = identify(checkpoint, platform)?;
         let name = compose(&base, overrides, platform)?;
         tracing::info!(deployment = name, identified = base, ?checkpoint, "serving");
-        self::trace(&name, platform)?
+        if lower {
+            self::trace(&name, platform)?
+        } else {
+            let dep = deployment(&name)?;
+            dep.package
+                .trace(&dep.model.id, &dep.deploy, &dep.name, platform)
+                .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))?
+        }
     };
     Ok(LoadRequest {
         trace,

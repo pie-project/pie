@@ -551,6 +551,7 @@ impl<'r, 't> Walk<'r, 't> {
         }
         let held = match rule {
             Rule::Fill => vec![Held::Whole; outs.len()],
+            Rule::CaptureRecv => vec![Held::Partial(BTreeSet::new()); outs.len()],
             Rule::Groups => {
                 // Group indices read no value; they follow whatever the
                 // grouped product groups.

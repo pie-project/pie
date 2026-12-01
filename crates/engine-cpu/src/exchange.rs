@@ -249,10 +249,14 @@ pub enum CommEndpoint {
         exchange: Arc<Exchange>,
     },
     P2pSend(Arc<P2pPipe>),
+    /// 1-to-N fan-out P2P send for asymmetric `tp_s -> tp_{s+1}` pipeline boundaries.
+    P2pFanoutSend(Vec<Arc<P2pPipe>>),
+    /// Passive non-zero TP sender rank on an asymmetric `tp_s -> tp_{s+1}` boundary.
+    P2pNoopSend,
     P2pRecv(Arc<P2pPipe>),
     #[cfg(not(target_arch = "wasm32"))]
     RemoteP2pSend {
-        dst_rank: u32,
+        dst_ranks: Vec<u32>,
         client: Arc<Mutex<comm::HostClient>>,
     },
     #[cfg(not(target_arch = "wasm32"))]
@@ -306,32 +310,50 @@ impl MeshComm {
         tp: usize,
         ep: usize,
     ) -> BTreeMap<(usize, usize, usize), MeshComm> {
+        Self::build_hetero_grid(&vec![tp; pp], ep)
+    }
+
+    /// Builds a heterogeneous `PP x TP_s x EP` mesh where each pipeline stage `s`
+    /// has its own TP width `tp_per_stage[s]` (e.g. `&[1, 2]` or `&[2, 1]`).
+    ///
+    /// - Uniform stage boundaries (`tp_s == tp_{s+1}`) wire 1:1 `P2pPipe`s per TP rank.
+    /// - Asymmetric stage boundaries (`tp_s != tp_{s+1}`) fan out the replicated boundary
+    ///   tensor from `(s, 0, e)` to every `(s + 1, r, e)`, while `(s, t > 0, e)` are
+    ///   passive `P2pNoopSend` endpoints.
+    #[must_use]
+    pub fn build_hetero_grid(
+        tp_per_stage: &[usize],
+        ep: usize,
+    ) -> BTreeMap<(usize, usize, usize), MeshComm> {
+        let pp = tp_per_stage.len();
         let mut tp_exchanges: BTreeMap<(usize, usize), Arc<Exchange>> = BTreeMap::new();
-        for s in 0..pp {
+        for (s, &tp_s) in tp_per_stage.iter().enumerate() {
             for e in 0..ep {
-                tp_exchanges.insert((s, e), Exchange::new(tp));
+                tp_exchanges.insert((s, e), Exchange::new(tp_s));
             }
         }
 
         let mut ep_exchanges: BTreeMap<(usize, usize), Arc<Exchange>> = BTreeMap::new();
-        for s in 0..pp {
-            for t in 0..tp {
+        for (s, &tp_s) in tp_per_stage.iter().enumerate() {
+            for t in 0..tp_s {
                 ep_exchanges.insert((s, t), Exchange::new(ep));
             }
         }
 
+        // Pipes indexed by (src_stage, dst_tp_rank, ep_rank).
         let mut pp_pipes: BTreeMap<(usize, usize, usize), Arc<P2pPipe>> = BTreeMap::new();
         for s in 0..pp.saturating_sub(1) {
-            for t in 0..tp {
+            let tp_next = tp_per_stage[s + 1];
+            for r in 0..tp_next {
                 for e in 0..ep {
-                    pp_pipes.insert((s, t, e), P2pPipe::new());
+                    pp_pipes.insert((s, r, e), P2pPipe::new());
                 }
             }
         }
 
         let mut overlay_pipes: BTreeMap<(usize, usize, usize), Arc<P2pPipe>> = BTreeMap::new();
-        for s in 0..pp {
-            for t in 0..tp {
+        for (s, &tp_s) in tp_per_stage.iter().enumerate() {
+            for t in 0..tp_s {
                 for e in 0..ep {
                     if !(s + 1 == pp && t == 0) {
                         overlay_pipes.insert((s, t, e), P2pPipe::new());
@@ -341,11 +363,11 @@ impl MeshComm {
         }
 
         let mut grid = BTreeMap::new();
-        for s in 0..pp {
-            for t in 0..tp {
+        for (s, &tp_s) in tp_per_stage.iter().enumerate() {
+            for t in 0..tp_s {
                 for e in 0..ep {
                     let mut endpoints = BTreeMap::new();
-                    if tp > 1 {
+                    if tp_s > 1 {
                         endpoints.insert(
                             CommId::DEFAULT_TP,
                             CommEndpoint::Collective {
@@ -368,8 +390,18 @@ impl MeshComm {
                         endpoints.insert(CommId(100 + (s - 1) as u32), CommEndpoint::P2pRecv(pipe));
                     }
                     if s + 1 < pp {
-                        let pipe = Arc::clone(&pp_pipes[&(s, t, e)]);
-                        endpoints.insert(CommId(100 + s as u32), CommEndpoint::P2pSend(pipe));
+                        let tp_next = tp_per_stage[s + 1];
+                        let send_ep = if tp_s == tp_next {
+                            CommEndpoint::P2pSend(Arc::clone(&pp_pipes[&(s, t, e)]))
+                        } else if t == 0 {
+                            let fanout = (0..tp_next)
+                                .map(|r| Arc::clone(&pp_pipes[&(s, r, e)]))
+                                .collect();
+                            CommEndpoint::P2pFanoutSend(fanout)
+                        } else {
+                            CommEndpoint::P2pNoopSend
+                        };
+                        endpoints.insert(CommId(100 + s as u32), send_ep);
                     }
                     let control_overlay_sends = if s + 1 == pp && t == 0 {
                         overlay_pipes
@@ -387,7 +419,7 @@ impl MeshComm {
                             pp_stage: s,
                             pp_world: pp,
                             tp_rank: t,
-                            tp_world: tp,
+                            tp_world: tp_s,
                             ep_rank: e,
                             ep_world: ep,
                             endpoints,
@@ -471,6 +503,10 @@ impl MeshComm {
         let mut remote_overlay_sends = Vec::new();
         let mut remote_overlay_recv = None;
         for ch in &comm_cfg.channels {
+            if matches!(ch.kind, comm::CommGroupKind::PpEdge { .. }) && ch.peers.is_empty() {
+                endpoints.insert(ch.id, CommEndpoint::P2pNoopSend);
+                continue;
+            }
             let addr_str = ch
                 .peers
                 .first()
@@ -485,7 +521,8 @@ impl MeshComm {
                 }
                 #[cfg(unix)]
                 comm::CommTransportKind::Shm => {
-                    let sock = addr_str.split_once('|').map_or(addr_str, |(s, _)| s);
+                    let sock = addr_str.strip_prefix("unix://").unwrap_or(addr_str);
+                    let sock = sock.split_once('|').map_or(sock, |(s, _)| s);
                     comm::TransportAddr::Uds(PathBuf::from(sock))
                 }
                 other => {
@@ -507,13 +544,8 @@ impl MeshComm {
                     dst_stage,
                 } => {
                     if coord.pp_stage == src_stage {
-                        endpoints.insert(
-                            ch.id,
-                            CommEndpoint::RemoteP2pSend {
-                                dst_rank: 1,
-                                client,
-                            },
-                        );
+                        let dst_ranks = (1..ch.world_size.max(2)).collect();
+                        endpoints.insert(ch.id, CommEndpoint::RemoteP2pSend { dst_ranks, client });
                     } else if coord.pp_stage == dst_stage {
                         endpoints.insert(
                             ch.id,
@@ -569,15 +601,26 @@ impl MeshComm {
                 pipe.send(tag, payload);
                 Ok(())
             }
+            Some(CommEndpoint::P2pFanoutSend(pipes)) => {
+                for pipe in pipes {
+                    pipe.send(tag, payload.clone());
+                }
+                Ok(())
+            }
+            Some(CommEndpoint::P2pNoopSend) => Ok(()),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(CommEndpoint::RemoteP2pSend { dst_rank, client }) => {
+            Some(CommEndpoint::RemoteP2pSend { dst_ranks, client }) => {
                 use comm::CollectiveBackend;
                 let bytes = payload.to_wire_bytes();
-                client
+                let guard = client
                     .lock()
-                    .map_err(|_| "remote P2P client mutex poisoned".to_string())?
-                    .send_bytes(comm, *dst_rank, tag, &bytes)
-                    .map_err(|e| format!("remote P2P send on {comm:?}: {e}"))
+                    .map_err(|_| "remote P2P client mutex poisoned".to_string())?;
+                for &dst_rank in dst_ranks {
+                    guard.send_bytes(comm, dst_rank, tag, &bytes).map_err(|e| {
+                        format!("remote P2P send on {comm:?} -> rank {dst_rank}: {e}")
+                    })?;
+                }
+                Ok(())
             }
             _ => Err(format!("Collective::Send on {comm:?} has no P2P send pipe")),
         }

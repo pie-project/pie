@@ -378,13 +378,7 @@ fn prompt_tokens() -> Vec<u32> {
 }
 
 fn pp_mesh() -> MeshPlan {
-    MeshPlan {
-        pp: 2,
-        tp: 1,
-        ep: 1,
-        extra_experts: 0,
-        stage_cuts: StageCut::Explicit(vec![(0, 2), (2, 4)]),
-    }
+    MeshPlan::new(2, 1, 1).with_stage_cuts(StageCut::Explicit(vec![(0, 2), (2, 4)]))
 }
 
 fn open_pp_gpu_comm(stage: u32, addr: &str) -> Arc<GpuComm> {

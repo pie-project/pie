@@ -829,9 +829,24 @@ pub struct EngineConfig {
     #[serde(default = "default_pp_size")]
     pub pipeline_parallel_size: u32,
     /// Optional explicit per-stage shard endpoints (`--pp-shards 127.0.0.1:9100,local`).
-    /// Each entry is either `"local"` or `"host:port"` pointing to a remote `pie shard --listen`.
+    /// Each stage entry is either a single endpoint (`"local"` or `"host:port"`) or a
+    /// `'+'`-delimited intra-stage TP rank group (`"host128a:9001+host128b:9001"`),
+    /// supporting both uniform PP and non-uniform per-stage `TP x PP`.
     #[serde(default)]
     pub pp_shards: Vec<String>,
+    /// Optional explicit `[start:end)` decoder layer intervals per PP stage
+    /// (`--pp-cuts 0:12,12:36,36:60`). Mutually exclusive with `pp_weights`.
+    #[serde(default)]
+    pub pp_cuts: Vec<String>,
+    /// Optional relative per-stage capacity weights (`--pp-weights 64,128,128` or
+    /// `--pp-weights 1,2,2`) for uneven memory-ratio PP partitioning. Mutually
+    /// exclusive with `pp_cuts`.
+    #[serde(default)]
+    pub pp_weights: Vec<u64>,
+    /// Optional explicit per-stage TP widths (`--pp-tp 1,2`) for heterogeneous
+    /// `TP x PP` meshes (auto-derived from `'+'` groups when `pp_shards` is set).
+    #[serde(default)]
+    pub pp_tp: Vec<u32>,
     /// Optional explicit per-rank TP shard endpoints (`--tp-shards local,127.0.0.1:9100`).
     /// Enables multi-process TP over `comm` UDS+SHM (including single-GPU multi-process verification).
     #[serde(default)]
@@ -1020,7 +1035,149 @@ impl MemoryConfig {
     }
 }
 
+/// Parsed stage layer partitioning strategy from `[engine] pp_cuts` / `pp_weights`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PpStageCut {
+    Balanced,
+    Weighted(Vec<u64>),
+    Explicit(Vec<(u32, u32)>),
+}
+
+/// Parses `--pp-shards` entries into per-stage TP rank endpoint lists.
+///
+/// Each comma-separated stage entry may list one endpoint (`"local"`, `"host:port"`)
+/// or a `'+'`-separated intra-stage TP group (`"host128a:9001+host128b:9001"`).
+pub fn parse_pp_stage_shards(pp_shards: &[String]) -> Result<Vec<Vec<String>>> {
+    let mut out = Vec::with_capacity(pp_shards.len());
+    for (stage_idx, raw) in pp_shards.iter().enumerate() {
+        let ranks: Vec<String> = raw.split('+').map(|part| part.trim().to_string()).collect();
+        ensure!(
+            !ranks.is_empty() && ranks.iter().all(|r| !r.is_empty()),
+            "pp_shards[{stage_idx}] = {raw:?} contains an empty endpoint"
+        );
+        out.push(ranks);
+    }
+    Ok(out)
+}
+
+/// Parses `--pp-cuts` entries (`"start:end"` or `"start..end"`) into contiguous
+/// half-open `[start, end)` layer intervals beginning at layer `0`.
+pub fn parse_pp_cuts(cuts: &[String]) -> Result<Vec<(u32, u32)>> {
+    let mut parsed = Vec::with_capacity(cuts.len());
+    let mut prev = 0u32;
+    for (idx, raw) in cuts.iter().enumerate() {
+        let s = raw.trim();
+        let (a, b) = s
+            .split_once(':')
+            .or_else(|| s.split_once(".."))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "pp_cuts[{idx}] = {raw:?} must be formatted as `start:end` (e.g. `0:12`)"
+                )
+            })?;
+        let lo: u32 = a
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("pp_cuts[{idx}] start `{a}`: {e}"))?;
+        let hi: u32 = b
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("pp_cuts[{idx}] end `{b}`: {e}"))?;
+        ensure!(
+            lo == prev && hi >= lo,
+            "pp_cuts[{idx}] = ({lo}, {hi}) must be contiguous from {prev} with end >= start"
+        );
+        parsed.push((lo, hi));
+        prev = hi;
+    }
+    Ok(parsed)
+}
+
 impl EngineConfig {
+    /// Effective pipeline-parallel stage count derived from `pp_shards`, `pp_tp`,
+    /// or `pipeline_parallel_size`.
+    #[must_use]
+    pub fn effective_pp_degree(&self) -> usize {
+        if !self.pp_shards.is_empty() {
+            self.pp_shards.len()
+        } else if !self.pp_tp.is_empty() {
+            self.pp_tp.len()
+        } else {
+            self.pipeline_parallel_size.max(1) as usize
+        }
+    }
+
+    /// Parses `pp_shards` into per-stage TP rank lists.
+    pub fn parsed_pp_stage_shards(&self) -> Result<Vec<Vec<String>>> {
+        parse_pp_stage_shards(&self.pp_shards)
+    }
+
+    /// Resolves effective per-stage TP widths (`len == effective_pp_degree()`).
+    pub fn effective_tp_per_stage(&self, uniform_tp: u32) -> Result<Vec<u32>> {
+        if !self.pp_shards.is_empty() {
+            let groups = self.parsed_pp_stage_shards()?;
+            let derived: Vec<u32> = groups
+                .iter()
+                .map(|g| u32::try_from(g.len()).map_err(|_| anyhow::anyhow!("stage TP fits u32")))
+                .collect::<Result<_>>()?;
+            if !self.pp_tp.is_empty() {
+                ensure!(
+                    self.pp_tp == derived,
+                    "engine.pp_tp ({:?}) conflicts with per-stage '+' group sizes in pp_shards ({derived:?})",
+                    self.pp_tp
+                );
+            }
+            return Ok(derived);
+        }
+        let pp = self.effective_pp_degree();
+        if !self.pp_tp.is_empty() {
+            ensure!(
+                self.pp_tp.len() == pp,
+                "engine.pp_tp has {} entries, expected pipeline stage count {pp}",
+                self.pp_tp.len()
+            );
+            ensure!(
+                self.pp_tp.iter().all(|&t| t >= 1),
+                "every engine.pp_tp entry must be >= 1, got {:?}",
+                self.pp_tp
+            );
+            return Ok(self.pp_tp.clone());
+        }
+        Ok(vec![uniform_tp.max(1); pp])
+    }
+
+    /// Resolves the validated [`PpStageCut`] from `pp_cuts` / `pp_weights`.
+    pub fn pp_stage_cut(&self) -> Result<PpStageCut> {
+        ensure!(
+            self.pp_cuts.is_empty() || self.pp_weights.is_empty(),
+            "engine.pp_cuts and engine.pp_weights are mutually exclusive"
+        );
+        let pp = self.effective_pp_degree();
+        if !self.pp_cuts.is_empty() {
+            let cuts = parse_pp_cuts(&self.pp_cuts)?;
+            ensure!(
+                cuts.len() == pp,
+                "engine.pp_cuts has {} entries, expected pipeline stage count {pp}",
+                cuts.len()
+            );
+            return Ok(PpStageCut::Explicit(cuts));
+        }
+        if !self.pp_weights.is_empty() {
+            ensure!(
+                self.pp_weights.len() == pp,
+                "engine.pp_weights has {} entries, expected pipeline stage count {pp}",
+                self.pp_weights.len()
+            );
+            ensure!(
+                self.pp_weights.iter().all(|&w| w > 0),
+                "every engine.pp_weights entry must be > 0, got {:?}",
+                self.pp_weights
+            );
+            return Ok(PpStageCut::Weighted(self.pp_weights.clone()));
+        }
+        Ok(PpStageCut::Balanced)
+    }
+
     /// The named engine's own keys as its options struct.
     ///
     /// # Errors
@@ -1051,6 +1208,11 @@ impl EngineConfig {
             self.pipeline_parallel_size >= 1,
             "engine.pipeline_parallel_size must be >= 1"
         );
+        if !self.pp_shards.is_empty() {
+            self.parsed_pp_stage_shards()?;
+        }
+        let _ = self.effective_tp_per_stage(self.tensor_parallel_size.max(1))?;
+        let _ = self.pp_stage_cut()?;
         self.memory.validate()?;
         ensure!(
             self.measure

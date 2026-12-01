@@ -61,16 +61,15 @@ pub(crate) fn load_model_engines(
         } else {
             e.tensor_parallel_size as usize
         };
-        let pp_degree = if !e.pp_shards.is_empty() {
-            e.pp_shards.len()
-        } else {
-            e.pipeline_parallel_size.max(1) as usize
-        };
+        let pp_degree = e.effective_pp_degree();
+        let tp_per_stage = e.effective_tp_per_stage(tp_degree as u32)?;
+        let stage_cut = e.pp_stage_cut()?;
+        let max_stage_tp = tp_per_stage.iter().copied().max().unwrap_or(1) as usize;
         #[cfg(feature = "net")]
         let is_cpu = flavor == Flavor::Cpu;
         #[cfg(not(feature = "net"))]
         let is_cpu = false;
-        let topology = if is_cpu || !e.tp_shards.is_empty() {
+        let topology = if is_cpu || !e.tp_shards.is_empty() || !e.pp_shards.is_empty() {
             vec![vec![0]]
         } else {
             crate::backend::calculate_topology(world_size, tp_degree)
@@ -78,15 +77,15 @@ pub(crate) fn load_model_engines(
         };
 
         #[allow(unreachable_patterns)]
-        if tp_degree > 1 {
+        if tp_degree > 1 || max_stage_tp > 1 {
             match flavor {
                 #[cfg(feature = "net")]
                 Flavor::Cpu => {}
                 #[cfg(feature = "net")]
-                _ if !e.tp_shards.is_empty() => {}
+                _ if !e.tp_shards.is_empty() || !e.pp_shards.is_empty() => {}
                 _ => anyhow::bail!(
-                    "model {:?}: tensor_parallel_size={tp_degree} uses the distributed \
-                     ShardGroup path (pass `--tp-shards` for multi-process UDS+SHM TP or \
+                    "model {:?}: tensor_parallel_size={max_stage_tp} uses the distributed \
+                     ShardGroup path (pass `--tp-shards` or `+`-grouped `--pp-shards`, or \
                      `--engine cpu`)",
                     m.name,
                 ),
@@ -106,6 +105,8 @@ pub(crate) fn load_model_engines(
                 ),
             }
         }
+        #[cfg(not(feature = "net"))]
+        let _ = (&tp_per_stage, &stage_cut);
 
         let mut embedded_base_opts = crate::backend::build_options(e, flavor)?;
         apply_embedded_verbose(&mut embedded_base_opts, user_cfg.server.verbose);
@@ -141,7 +142,8 @@ pub(crate) fn load_model_engines(
                     &snapshot_dir,
                     home,
                     pp_degree,
-                    tp_degree,
+                    &tp_per_stage,
+                    &stage_cut,
                     &e.pp_shards,
                     e.auth_token_file.as_deref(),
                     u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
@@ -159,6 +161,7 @@ pub(crate) fn load_model_engines(
                     home,
                     group_idx,
                     &e.pp_shards,
+                    &stage_cut,
                     e.auth_token_file.as_deref(),
                     u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX),
                     residency,

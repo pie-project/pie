@@ -448,17 +448,27 @@ impl Catalog {
     /// The contract `trace`'s params land from `checkpoint` by: a stamped artifact's own
     /// planes, else the import contract of the deployment `trace` names.
     pub fn contract_for(&self, trace: &Trace, checkpoint: &Path) -> Result<ModelContract, String> {
-        fn strip_pp_suffix(name: &str) -> &str {
-            if let Some((base, rest)) = name.rsplit_once("-pp")
+        fn strip_pp_suffix(name: &str) -> (&str, Option<u32>) {
+            let (without_tp, stage_tp) = if let Some((prefix, tp_str)) = name.rsplit_once("-tp")
+                && !tp_str.is_empty()
+                && tp_str.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(tp) = tp_str.parse::<u32>()
+                && tp > 1
+            {
+                (prefix, Some(tp))
+            } else {
+                (name, None)
+            };
+            if let Some((base, rest)) = without_tp.rsplit_once("-pp")
                 && let Some((stage, total)) = rest.split_once("of")
                 && !stage.is_empty()
                 && !total.is_empty()
                 && stage.bytes().all(|b| b.is_ascii_digit())
                 && total.bytes().all(|b| b.is_ascii_digit())
             {
-                return base;
+                return (base, stage_tp);
             }
-            name
+            (name, None)
         }
         let said = |error: &dyn std::fmt::Display| format!("{error:#}");
         let source = checkpoint::file::snapshot::open(checkpoint)
@@ -477,7 +487,7 @@ impl Catalog {
                     stamp.package
                 )
             })?;
-            let base_name = strip_pp_suffix(&trace.name);
+            let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
             let (_, deploy) = package.manifest().parse(base_name).ok_or_else(|| {
                 format!(
                     "{:?} names no deployment of the package `{}` {checkpoint:?} carries",
@@ -485,8 +495,9 @@ impl Catalog {
                     package.name()
                 )
             })?;
-            return poem::import::own_contract(&source, &trace.params, deploy.tp, trace.platform)
-                .map_err(|error| {
+            let tp = stage_tp.unwrap_or(deploy.tp);
+            return poem::import::own_contract(&source, &trace.params, tp, trace.platform).map_err(
+                |error| {
                     if let poem::import::Error::Missing(ref missing) = error
                         && ((!stamp.package_digest.is_empty()
                             && stamp.package_digest != package.digest())
@@ -506,9 +517,10 @@ impl Catalog {
                         "{checkpoint:?} does not hold every plane of {:?}: {error}",
                         trace.name
                     )
-                });
+                },
+            );
         }
-        let base_name = strip_pp_suffix(&trace.name);
+        let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
         let deployment = self.parse(base_name).ok_or_else(|| {
             format!(
                 "{:?} names no deployment of a model this build ships, so a checkpoint's \
@@ -516,7 +528,9 @@ impl Catalog {
                 trace.name
             )
         })?;
-        let ranks = deployment.deploy.tp.max(deployment.deploy.ep);
+        let ranks = stage_tp
+            .unwrap_or(deployment.deploy.tp)
+            .max(deployment.deploy.ep);
         if ranks > 1 {
             return Err(format!(
                 "{:?} is a {ranks}-rank deployment and {checkpoint:?} is an unconverted \
