@@ -14,7 +14,10 @@
 //!   `max(1.5 x the 1-rank benign baseline, 0.020 mean / 0.035 max)`, with the
 //!   top-1 token agreeing at `>= 30 of 33` positions. The baseline is a 1-rank
 //!   serve under a benign kernel-profile nudge, measured in the same test where
-//!   the backend has one (CUDA states none here and takes the floors).
+//!   the backend has one (CUDA flips `elemwise.rows_vec`, ROCm nudges dense
+//!   batch thresholds, Metal nudges tile/sdpa).
+//! - Same-node CUDA/ROCm `star` meshes run both `PpEdge` and `OverlayFeedback`
+//!   on device GPU IPC and must report `host_syncs = 0` on every shard.
 //! - The same TP x PP mesh under `full-mesh`, `ring` and a multi-trunk
 //!   `cluster.toml` answers exactly what it answers under `star`: a fabric
 //!   carries bytes, it does not round them.
@@ -61,9 +64,31 @@ struct Backend {
     device: Option<&'static str>,
     /// Each process's share of the one device.
     dev_gib: u64,
-    /// A kernel-profile override that rounds differently without being wrong,
-    /// for the 1-rank baseline the TP bound scales; `None` takes the floors.
-    nudge: Option<&'static str>,
+    /// Builds a kernel-profile override that rounds differently without being
+    /// wrong (given the dumped default profile) for the 1-rank baseline the TP
+    /// bound scales; `None` takes the floors.
+    nudge: Option<fn(&str) -> String>,
+    /// True when same-node star meshes run over device-resident GPU IPC
+    /// (`CudaIpc` / `HipIpc`) with GPU-resident `OverlayFeedback` and must
+    /// report `host_syncs = 0` on every shard.
+    device_ipc_zero_host_sync: bool,
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_benign_nudge(dumped: &str) -> String {
+    let flipped_rows_vec = if dumped.contains("elemwise.rows_vec = false") {
+        "true"
+    } else {
+        "false"
+    };
+    let split_from = if dumped.contains("gemm.bf16_split_from = 0") {
+        1
+    } else {
+        0
+    };
+    format!(
+        "[kernel]\nelemwise.rows_vec = {flipped_rows_vec}\ngemm.bf16_split_from = {split_from}\n"
+    )
 }
 
 #[cfg(feature = "cuda")]
@@ -72,7 +97,8 @@ const BACKEND: Backend = Backend {
     engine: "cuda",
     device: Some("cuda:0"),
     dev_gib: 6,
-    nudge: None,
+    nudge: Some(cuda_benign_nudge),
+    device_ipc_zero_host_sync: true,
 };
 
 /// ROCm serves as `cuda` over HIP, on `cuda:0`. Every process on the one
@@ -84,9 +110,11 @@ const BACKEND: Backend = Backend {
     engine: "cuda",
     device: Some("cuda:0"),
     dev_gib: 24,
-    nudge: Some(
-        "[kernel]\ndense.batch_until = 64\ndense.batch_weight_mi = 0\ndense.batch_weight_max_mi = 65536\n",
-    ),
+    nudge: Some(|_| {
+        "[kernel]\ndense.batch_until = 64\ndense.batch_weight_mi = 0\ndense.batch_weight_max_mi = 65536\n"
+            .to_string()
+    }),
+    device_ipc_zero_host_sync: true,
 };
 
 #[cfg(all(feature = "metal", not(any(feature = "cuda", feature = "rocm"))))]
@@ -95,7 +123,10 @@ const BACKEND: Backend = Backend {
     engine: "metal",
     device: None,
     dev_gib: 6,
-    nudge: Some("[kernel]\ndense = [{ use = \"tile\" }]\nsdpa.split_bf16 = false\n"),
+    nudge: Some(|_| {
+        "[kernel]\ndense = [{ use = \"tile\" }]\nsdpa.split_bf16 = false\n".to_string()
+    }),
+    device_ipc_zero_host_sync: false,
 };
 
 fn resolve_zt() -> Option<PathBuf> {
@@ -309,10 +340,11 @@ fn one_rank(zt: &Path, home: &Path, what: &str) -> Vec<Position> {
 /// The 1-rank reference, and the benign baseline where the backend has one.
 fn reference(zt: &Path, tmp: &Path) -> (Vec<Position>, Option<RelRmseStats>) {
     let reference = one_rank(zt, &tmp.join("one-home"), "1-rank pie serve");
-    let baseline = BACKEND.nudge.and_then(|nudge| {
-        let (device, _) = probe_profile_dump(&tmp.join("probe-home"), BACKEND.engine)?;
+    let baseline = BACKEND.nudge.and_then(|make_nudge| {
+        let (device, dumped) = probe_profile_dump(&tmp.join("probe-home"), BACKEND.engine)?;
+        let nudge = make_nudge(&dumped);
         let home = tmp.join("one-nudged-home");
-        write_user_profile_override(&home, BACKEND.engine, &device, nudge);
+        write_user_profile_override(&home, BACKEND.engine, &device, &nudge);
         let nudged = one_rank(zt, &home, "1-rank nudged pie serve");
         Some(compare("1-rank nudged", &reference, &nudged).0)
     });
@@ -327,11 +359,79 @@ struct Mesh {
 }
 
 impl Mesh {
-    fn stop(mut self) {
+    fn stop(self) {
+        let _ = self.stop_and_logs();
+    }
+
+    fn stop_and_logs(mut self) -> String {
         self.serve.stop_graceful(Duration::from_secs(15));
+        let logs = self.serve.logs_raw();
         for s in &mut self.shards {
             s.stop_graceful(Duration::from_secs(5));
         }
+        logs
+    }
+}
+
+/// Strips ANSI SGR escape sequences (`\x1b[...m`) emitted by `tracing`.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.as_str().starts_with('[') {
+            let _ = chars.next();
+            for ch in chars.by_ref() {
+                if ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Parses `"shard serving live tallies"` lines emitted at graceful shutdown and
+/// verifies every shard (`0..expected_shards`) reported `host_syncs=0`.
+fn assert_zero_host_syncs(label: &str, logs: &str, expected_shards: usize) {
+    if !BACKEND.device_ipc_zero_host_sync {
+        return;
+    }
+    let clean = strip_ansi(logs);
+    let mut seen: BTreeMap<u32, (u64, u64, u64)> = BTreeMap::new();
+    for line in clean.lines() {
+        if !line.contains("shard serving live tallies") {
+            continue;
+        }
+        let field = |name: &str| -> Option<u64> {
+            let pat = format!("{name}=");
+            let after = line.split(&pat).nth(1)?;
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        };
+        if let (Some(sid), Some(hs)) = (field("shard_id"), field("host_syncs")) {
+            let unrec = field("unrecorded").unwrap_or(0);
+            let eager = field("eager").unwrap_or(0);
+            seen.insert(sid as u32, (hs, unrec, eager));
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        expected_shards,
+        "{} {label}: expected live tallies for {expected_shards} shards, found {seen:?}\n{clean}",
+        BACKEND.label
+    );
+    for (sid, (host_syncs, unrecorded, eager)) in &seen {
+        eprintln!(
+            "{} {label} shard={sid}: host_syncs={host_syncs} unrecorded={unrecorded} eager={eager}",
+            BACKEND.label
+        );
+        assert_eq!(
+            *host_syncs, 0,
+            "{} {label} shard={sid}: expected host_syncs=0 on device GPU IPC transport, got {host_syncs}\n{clean}",
+            BACKEND.label
+        );
     }
 }
 
@@ -391,7 +491,7 @@ fn spawn_mesh(zt: &Path, tmp: &Path, tag: &str, tp: &[usize], extra: &[&str]) ->
 }
 
 /// The mesh's prompt logprobs and one greedy chat through it, then down.
-fn serve_and_score(mesh: Mesh, tag: &str) -> Vec<Position> {
+fn serve_and_score_with_logs(mesh: Mesh, tag: &str) -> (Vec<Position>, String) {
     let lp = prompt_logprobs(mesh.addr);
     let (toks, text) = post_chat_completion(
         mesh.addr,
@@ -410,8 +510,12 @@ fn serve_and_score(mesh: Mesh, tag: &str) -> Vec<Position> {
         "{} {tag} chat produced empty output",
         BACKEND.label
     );
-    mesh.stop();
-    lp
+    let logs = mesh.stop_and_logs();
+    (lp, logs)
+}
+
+fn serve_and_score(mesh: Mesh, tag: &str) -> Vec<Position> {
+    serve_and_score_with_logs(mesh, tag).0
 }
 
 fn skip(case: &str) -> Option<PathBuf> {
@@ -490,7 +594,7 @@ fn tp_x_pp_1_2_holds_the_tp_bound_and_every_fabric_answers_the_star() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (reference, baseline) = reference(&zt, tmp.path());
 
-    let star = serve_and_score(
+    let (star, star_logs) = serve_and_score_with_logs(
         spawn_mesh(
             &zt,
             tmp.path(),
@@ -500,6 +604,7 @@ fn tp_x_pp_1_2_holds_the_tp_bound_and_every_fabric_answers_the_star() {
         ),
         "tpxpp-star",
     );
+    assert_zero_host_syncs("TP x PP 1,2 (star)", &star_logs, 3);
     let (stats, agree, max_d) = compare("TP x PP 1,2", &reference, &star);
     eprintln!(
         "{} TP x PP 1,2 (star) vs 1 rank: max |dlogprob|={max_d:.3e}",

@@ -147,6 +147,7 @@ fn open(rank: u32, addr: &str) -> GpuComm {
             topology: comm::CommTopology::Star,
             listen_addr: None,
         }],
+        overlay_root: None,
     };
     GpuComm::open(&cfg, None, 0).expect("open HipIpc GpuComm")
 }

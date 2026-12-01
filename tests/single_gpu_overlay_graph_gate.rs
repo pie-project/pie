@@ -278,6 +278,7 @@ fn single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate() {
                             true,
                         ),
                     ],
+                    overlay_root: None,
                 };
                 (
                     r,
@@ -410,6 +411,7 @@ fn single_gpu_tp2_and_pp2_cuda_ipc_overlay_teacher_forced_logits_gate() {
                         true,
                     ),
                 ],
+                overlay_root: None,
             };
             shard_plans.insert(
                 s,

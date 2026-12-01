@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use poem_ir::CommId;
 use serde::{Deserialize, Serialize};
 
+use crate::tb_rdma::{self, DeviceBudgetRegistry, TbRdmaOptions, VerbsDriver};
 use crate::{
     CollectiveBackend, CommAuth, CommChannelConfig, CommError, CommResult, CommTopology,
-    LinkEndpoint, PeerEndpoint, ReduceOp,
+    CommTransportKind, LinkEndpoint, PeerEndpoint, ReduceOp,
 };
 
 /// Minimum payload size (bytes) at which multi-trunk links stripe across all
@@ -447,14 +448,58 @@ pub struct P2pMesh {
 }
 
 impl P2pMesh {
+    /// Builds a [`P2pMesh`] directly from pre-connected [`LinkTransport`]s (used by
+    /// unit tests and custom transport drivers such as mock UC TB5 RDMA).
+    pub fn from_links(
+        comm_id: CommId,
+        local_rank: u32,
+        world_size: u32,
+        topology: CommTopology,
+        links: BTreeMap<u32, Arc<dyn LinkTransport>>,
+    ) -> CommResult<Self> {
+        if world_size == 0 || local_rank >= world_size {
+            return Err(CommError::RankOutOfRange {
+                rank: local_rank,
+                world: world_size,
+            });
+        }
+        Ok(Self {
+            comm_id,
+            local_rank,
+            world_size,
+            ring_order: ring_order_for(world_size, &topology),
+            topology,
+            links,
+        })
+    }
+
     /// Connects directly to all topology-required peers (no central star hub).
     ///
     /// Tie-break rule: for each required edge `(a, b)` with `a < b`, rank `a`
     /// dials all trunks of rank `b`, while rank `b` accepts them on
     /// `cfg.listen_addr`. Dialing and accepting run concurrently so every
     /// topology (including wrap-around ring edges `(0, W-1)`) bootstraps
-    /// without deadlocks.
+    /// without deadlocks. When `cfg.transport == CommTransportKind::TbRdma`,
+    /// each authenticated TCP trunk upgrades in place to macOS TB5 UC verbs.
     pub fn connect(cfg: &CommChannelConfig, auth_token: Option<&str>) -> CommResult<Self> {
+        Self::connect_with_rdma_driver(
+            cfg,
+            auth_token,
+            tb_rdma::platform_driver(),
+            Arc::clone(DeviceBudgetRegistry::global()),
+            TbRdmaOptions::default(),
+        )
+    }
+
+    /// Connects directly to all topology-required peers using an explicit
+    /// [`VerbsDriver`] + [`DeviceBudgetRegistry`] when `cfg.transport == CommTransportKind::TbRdma`.
+    pub fn connect_with_rdma_driver(
+        cfg: &CommChannelConfig,
+        auth_token: Option<&str>,
+        rdma_driver: Arc<dyn VerbsDriver>,
+        rdma_budget: Arc<DeviceBudgetRegistry>,
+        rdma_opts: TbRdmaOptions,
+    ) -> CommResult<Self> {
         cfg.validate()?;
         let required = required_peer_ranks(cfg);
         let peer_map: BTreeMap<u32, &PeerEndpoint> =
@@ -517,7 +562,7 @@ impl P2pMesh {
             None
         };
 
-        let mut links: BTreeMap<u32, Arc<dyn LinkTransport>> = BTreeMap::new();
+        let mut raw_peer_trunks: BTreeMap<u32, Vec<(TcpStream, u16)>> = BTreeMap::new();
         let total_accept_trunks: usize = accept_expected.values().sum();
         let comm_id = cfg.id;
         let local_rank = cfg.local_rank;
@@ -527,9 +572,9 @@ impl P2pMesh {
             let accept_handle = listener.map(|listener| {
                 let cred_ref = credential.as_deref();
                 let expected_ref = &accept_expected;
-                scope.spawn(move || -> CommResult<BTreeMap<u32, TcpTrunkLink>> {
+                scope.spawn(move || -> CommResult<BTreeMap<u32, Vec<(TcpStream, u16)>>> {
                     let deadline = Instant::now() + ACCEPT_TIMEOUT;
-                    let mut collected: BTreeMap<u32, Vec<Option<TrunkChannel>>> = expected_ref
+                    let mut collected: BTreeMap<u32, Vec<Option<(TcpStream, u16)>>> = expected_ref
                         .iter()
                         .map(|(&pr, &cnt)| (pr, (0..cnt).map(|_| None).collect()))
                         .collect();
@@ -598,8 +643,7 @@ impl P2pMesh {
                                     return Err(CommError::InvalidConfig(reason));
                                 }
                                 send_msg(&mut stream, &P2pHelloAck { ok: true, error: None })?;
-                                slots[t_idx] =
-                                    Some(TrunkChannel::from_stream(stream, hello.weight)?);
+                                slots[t_idx] = Some((stream, hello.weight.max(1)));
                                 accepted += 1;
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -617,9 +661,9 @@ impl P2pMesh {
                     }
                     let mut out = BTreeMap::new();
                     for (pr, slots) in collected {
-                        let trunks: Vec<TrunkChannel> =
+                        let trunks: Vec<(TcpStream, u16)> =
                             slots.into_iter().map(Option::unwrap).collect();
-                        out.insert(pr, TcpTrunkLink { trunks });
+                        out.insert(pr, trunks);
                     }
                     Ok(out)
                 })
@@ -629,10 +673,10 @@ impl P2pMesh {
                 .into_iter()
                 .map(|(pr, trunks)| {
                     let cred = credential.clone();
-                    scope.spawn(move || -> CommResult<(u32, TcpTrunkLink)> {
+                    scope.spawn(move || -> CommResult<(u32, Vec<(TcpStream, u16)>)> {
                         let deadline = Instant::now() + DIAL_TIMEOUT;
                         let trunk_count = trunks.len() as u16;
-                        let mut channels = Vec::with_capacity(trunks.len());
+                        let mut streams = Vec::with_capacity(trunks.len());
                         for (idx, link) in trunks.into_iter().enumerate() {
                             let target: SocketAddr = link.address.parse().map_err(|e| {
                                 CommError::InvalidConfig(format!(
@@ -660,29 +704,85 @@ impl P2pMesh {
                                     ack.error.unwrap_or_else(|| "p2p handshake rejected".into()),
                                 ));
                             }
-                            channels.push(TrunkChannel::from_stream(stream, link.weight)?);
+                            streams.push((stream, link.weight.max(1)));
                         }
-                        Ok((pr, TcpTrunkLink { trunks: channels }))
+                        Ok((pr, streams))
                     })
                 })
                 .collect();
 
             for h in dial_handles {
-                let (pr, link) = h
+                let (pr, streams) = h
                     .join()
                     .map_err(|_| CommError::Transport("p2p dial thread panicked".into()))??;
-                links.insert(pr, Arc::new(link));
+                raw_peer_trunks.insert(pr, streams);
             }
             if let Some(ah) = accept_handle {
                 let accepted_map = ah
                     .join()
                     .map_err(|_| CommError::Transport("p2p accept thread panicked".into()))??;
-                for (pr, link) in accepted_map {
-                    links.insert(pr, Arc::new(link));
+                for (pr, streams) in accepted_map {
+                    raw_peer_trunks.insert(pr, streams);
                 }
             }
             Ok(())
         })?;
+
+        let mut links: BTreeMap<u32, Arc<dyn LinkTransport>> = BTreeMap::new();
+        if cfg.transport == CommTransportKind::TbRdma {
+            // Upgrade every peer's authenticated TCP trunks concurrently to macOS TB5 UC RDMA.
+            let upgraded: Vec<(u32, Arc<dyn LinkTransport>)> =
+                std::thread::scope(|scope| -> CommResult<Vec<_>> {
+                    let hs: Vec<_> = raw_peer_trunks
+                        .into_iter()
+                        .map(|(pr, streams)| {
+                            let peer_trunks = peer_map[&pr].effective_trunks();
+                            let dev_streams: Vec<(TcpStream, String, u16)> = streams
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, (s, w))| {
+                                    let dev = peer_trunks
+                                        .get(idx)
+                                        .and_then(|t| t.rdma_device.clone())
+                                        .unwrap_or_default();
+                                    (s, dev, w)
+                                })
+                                .collect();
+                            let drv = Arc::clone(&rdma_driver);
+                            let bdg = Arc::clone(&rdma_budget);
+                            let opts = rdma_opts.clone();
+                            scope.spawn(move || -> CommResult<(u32, Arc<dyn LinkTransport>)> {
+                                let link = tb_rdma::connect_trunks_over_tcp(
+                                    &drv,
+                                    &bdg,
+                                    pr,
+                                    dev_streams,
+                                    &opts,
+                                )?;
+                                Ok((pr, link))
+                            })
+                        })
+                        .collect();
+                    let mut out = Vec::with_capacity(hs.len());
+                    for h in hs {
+                        out.push(h.join().map_err(|_| {
+                            CommError::Transport("p2p tb_rdma upgrade thread panicked".into())
+                        })??);
+                    }
+                    Ok(out)
+                })?;
+            for (pr, link) in upgraded {
+                links.insert(pr, link);
+            }
+        } else {
+            for (pr, streams) in raw_peer_trunks {
+                let mut channels = Vec::with_capacity(streams.len());
+                for (stream, weight) in streams {
+                    channels.push(TrunkChannel::from_stream(stream, weight)?);
+                }
+                links.insert(pr, Arc::new(TcpTrunkLink { trunks: channels }));
+            }
+        }
 
         Ok(Self {
             comm_id,

@@ -279,6 +279,7 @@ fn remote_shard_tls13_auth_abi_pp2_64tok_3concurrent_and_drain_grace_gate() {
                             &edge_addr_str,
                             true,
                         )],
+                        overlay_root: None,
                     },
                     global_analysis: None,
                 },
