@@ -2427,7 +2427,7 @@ impl Shell {
         frame.next_pass()?;
         let sink =
             Sink::new(&self.device, frame, &self.pipelines, &self.handles).with_tp(Some(group));
-        let seat = kernels_metal::Tensor::new(
+        let seat = crate::kernels_metal::Tensor::new(
             self.handles.bind(tok_buf, tok_off, bytes)?,
             1,
             rows,
@@ -2437,8 +2437,8 @@ impl Shell {
         let base = group.parity_offset(parity);
         let stride = u32::try_from(group.slot_bytes() / 4).unwrap_or(u32::MAX);
         let root = self.overlay_root % group.world();
-        let slot_of = |rank: u32| -> Result<kernels_metal::Tensor> {
-            Ok(kernels_metal::Tensor::new(
+        let slot_of = |rank: u32| -> Result<crate::kernels_metal::Tensor> {
+            Ok(crate::kernels_metal::Tensor::new(
                 self.handles.bind(
                     group.data(),
                     base + u64::from(rank) * group.slot_bytes(),
@@ -2449,16 +2449,21 @@ impl Shell {
                 Dtype::U32,
             ))
         };
-        let run =
-            |r: std::result::Result<(), kernels_metal::Error>| r.map_err(crate::error::kernel);
+        let run = |r: std::result::Result<(), crate::kernels_metal::Error>| {
+            r.map_err(crate::error::kernel)
+        };
         if group.rank() == root {
             let own = slot_of(root)?;
-            run(kernels_metal::collective::tp_take(&sink, seat, rows, own))?;
+            run(crate::kernels_metal::collective::tp_take(
+                &sink, seat, rows, own,
+            ))?;
         }
-        run(kernels_metal::encode::Encode::exchange(&sink, seq))?;
+        run(crate::kernels_metal::encode::Encode::exchange(&sink, seq))?;
         if group.rank() != root {
             let from = slot_of(root)?;
-            run(kernels_metal::collective::tp_take(&sink, from, rows, seat))?;
+            run(crate::kernels_metal::collective::tp_take(
+                &sink, from, rows, seat,
+            ))?;
         }
         Ok(())
     }

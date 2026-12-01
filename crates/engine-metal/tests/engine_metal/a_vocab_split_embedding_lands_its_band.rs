@@ -9,7 +9,7 @@
 use crate::common::{bf16_bits_to_f32, f32_to_bf16_bits};
 use engine_metal::device::{Buffer, Context, Handles, Pipelines};
 use engine_metal::encode::Sink;
-use kernels_metal::Tensor;
+use engine_metal::kernels_metal::Tensor;
 use poem_ir::Dtype;
 
 #[test]
@@ -50,7 +50,7 @@ fn a_vocab_split_embedding_lands_its_band() {
         let t = |b: &Buffer, rows, width, dtype| {
             Tensor::new(handles.bind(b, 0, b.bytes()).unwrap(), rows, width, dtype)
         };
-        kernels_metal::gather::embed_vocab_shard(
+        engine_metal::kernels_metal::gather::embed_vocab_shard(
             &sink,
             t(&ib, 8, 1, Dtype::I32),
             t(&tb, local, hidden, Dtype::Bf16),
