@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/attn/mla/prep.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+//!
 //! MLA's latent prologue (`attn/mla/prep.cu`): the kv_a split and norm, the
 //! q_b split, and the latent rows written into the pool.
 

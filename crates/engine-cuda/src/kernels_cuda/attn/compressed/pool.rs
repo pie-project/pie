@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/attn/compressed/pool.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 

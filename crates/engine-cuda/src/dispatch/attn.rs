@@ -26,6 +26,36 @@ impl DispatchAttn for Run<'_> {
 }
 
 impl Run<'_> {
+    #[cfg(not(feature = "rocm"))]
+    fn try_attn_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<poem_ir::ValueId>>,
+        outs: Vec<Option<poem_ir::ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+        meta: crate::plugins::PrimitiveMeta,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let Some(packs) = self.loaded_packs() else {
+            return Ok(false);
+        };
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs
+            .try_dispatch_primitive(self, &call, meta)
+            .map_err(|e| crate::kernels_cuda::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            })
+    }
+
     /// Where a capturing lane's rows lie: its reader's, through the fire's
     /// tables (`crate::scores`).
     fn capture_rows(
@@ -89,17 +119,60 @@ impl Run<'_> {
                 segment: how,
                 sm_scale,
                 o,
-            } => voxel::attention(
-                self.ctx(),
-                self.tensor(*q),
-                self.tensor(*k),
-                self.tensor(*v),
-                self.tensor(*grid),
-                segment(*how),
-                *sm_scale,
-                &mut self.tensor(*o),
-                self.grid_base(*grid, *q),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let q_t = self.tensor(*q);
+                    let k_t = self.tensor(*k);
+                    let v_t = self.tensor(*v);
+                    let o_t = self.tensor(*o);
+                    let g_t = self.tensor(*grid);
+                    let seg_frames: i32 = match *how {
+                        VoxelSegment::Clip => 0,
+                        VoxelSegment::Frames(0) => -1,
+                        VoxelSegment::Frames(n) => i32::try_from(n).unwrap_or(-1),
+                    };
+                    let aligned16 = [q_t.ptr, k_t.ptr, v_t.ptr, o_t.ptr]
+                        .iter()
+                        .all(|p| p.is_multiple_of(16));
+                    if seg_frames >= 0
+                        && g_t.dtype == dtype::Dtype::I32
+                        && g_t.width == 4
+                        && g_t.rows > 0
+                        && self.try_attn_primitive(
+                            "attn.voxel",
+                            vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
+                            vec![Some(*o)],
+                            vec![
+                                poem_ir::BoundAttr::I32(seg_frames),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::U32(q_t.rows),
+                                poem_ir::BoundAttr::U32(g_t.rows),
+                                poem_ir::BoundAttr::Bool(aligned16),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                grid_bases: [self.grid_base(*grid, *q), 0],
+                                unwindowed: true,
+                                live_rows: q_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                voxel::attention(
+                    self.ctx(),
+                    self.tensor(*q),
+                    self.tensor(*k),
+                    self.tensor(*v),
+                    self.tensor(*grid),
+                    segment(*how),
+                    *sm_scale,
+                    &mut self.tensor(*o),
+                    self.grid_base(*grid, *q),
+                )
+            }
             Attn::Plan {
                 kv_indptr,
                 kv_indices: _,
@@ -237,6 +310,44 @@ impl Run<'_> {
                 rel: None,
                 lse: None,
             } => {
+                #[cfg(not(feature = "rocm"))]
+                if window.is_none() {
+                    let q_rag = self.ragged_q(*q);
+                    let sel_t = self.tensor(*selection);
+                    let o_t = self.tensor(*o);
+                    let kvh_attr = if self.is_decode_plan(*plan) {
+                        0
+                    } else {
+                        *kv_heads
+                    };
+                    if sel_t.ptr != 0
+                        && o_t.rows > 0
+                        && q_rag.indptr.dtype == dtype::Dtype::I32
+                        && q_rag.indptr.rows > 1
+                        && self.try_attn_primitive(
+                            "attn.selected",
+                            vec![Some(*q), Some(*selection), Some(*cache)],
+                            vec![Some(*o)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::U32(kvh_attr),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::U32(*ratio),
+                                poem_ir::BoundAttr::Bool(*per_head),
+                                poem_ir::BoundAttr::U32(o_t.rows),
+                                poem_ir::BoundAttr::U32(q_rag.indptr.rows - 1),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*cache),
+                                ragged_slot: Some(*q),
+                                live_rows: o_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 if self.is_decode_plan(*plan) {
                     return selected::attention_decode_selected(
                         self.ctx(),
@@ -523,16 +634,45 @@ impl Run<'_> {
                 head_dim,
                 sm_scale,
                 o,
-            } => dense::bidirectional(
-                self.ctx(),
-                self.tensor(*q),
-                self.tensor(*k),
-                self.tensor(*v),
-                self.tensor(*segments),
-                *head_dim,
-                *sm_scale,
-                &mut self.tensor(*o),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let q_t = self.tensor(*q);
+                    let seg_t = self.tensor(*segments);
+                    if seg_t.dtype == dtype::Dtype::I32
+                        && seg_t.rows > 1
+                        && q_t.rows > 0
+                        && self.try_attn_primitive(
+                            "attn.dense",
+                            vec![Some(*q), Some(*k), Some(*v), Some(*segments)],
+                            vec![Some(*o)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::U32(q_t.rows),
+                                poem_ir::BoundAttr::U32(seg_t.rows - 1),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                unwindowed: true,
+                                live_rows: q_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                dense::bidirectional(
+                    self.ctx(),
+                    self.tensor(*q),
+                    self.tensor(*k),
+                    self.tensor(*v),
+                    self.tensor(*segments),
+                    *head_dim,
+                    *sm_scale,
+                    &mut self.tensor(*o),
+                )
+            }
             Attn::Paged {
                 q,
                 plan,
@@ -718,14 +858,51 @@ impl Run<'_> {
                 cache,
                 write_page,
                 write_offset,
-            } => attn::kv_append(
-                self.ctx(),
-                self.ragged_lanes(*k),
-                self.tensor(*v),
-                &self.pool(*cache),
-                self.tensor(*write_page),
-                self.tensor(*write_offset),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let k_rag = self.ragged_lanes(*k);
+                    let pool = self.pool(*cache);
+                    let indptr_ok = !pool.has_envelopes
+                        || pool.layout != 0
+                        || !attn::kv::native_bf16(&pool)
+                        || (k_rag.indptr.dtype == dtype::Dtype::I32 && k_rag.indptr.rows > 1);
+                    if k_rag.data.rows > 0
+                        && indptr_ok
+                        && self.try_attn_primitive(
+                            "attn.kv_append",
+                            vec![
+                                Some(*k),
+                                Some(*v),
+                                Some(*cache),
+                                Some(*write_page),
+                                Some(*write_offset),
+                            ],
+                            vec![],
+                            vec![
+                                poem_ir::BoundAttr::U32(k_rag.data.rows),
+                                poem_ir::BoundAttr::U32(k_rag.indptr.rows.saturating_sub(1)),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*cache),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: k_rag.data.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                attn::kv_append(
+                    self.ctx(),
+                    self.ragged_lanes(*k),
+                    self.tensor(*v),
+                    &self.pool(*cache),
+                    self.tensor(*write_page),
+                    self.tensor(*write_offset),
+                )
+            }
             Attn::KvAppend {
                 k: plane,
                 v: None,
@@ -744,6 +921,40 @@ impl Run<'_> {
                         self.tensor(*write_offset),
                     )
                 } else {
+                    #[cfg(not(feature = "rocm"))]
+                    {
+                        let p_rag = self.ragged_lanes(*plane);
+                        let indptr_ok = !pool.has_envelopes
+                            || pool.layout != 0
+                            || !attn::kv::native_bf16(&pool)
+                            || (p_rag.indptr.dtype == dtype::Dtype::I32 && p_rag.indptr.rows > 1);
+                        if p_rag.data.rows > 0
+                            && indptr_ok
+                            && self.try_attn_primitive(
+                                "attn.kv_append",
+                                vec![
+                                    Some(*plane),
+                                    None,
+                                    Some(*cache),
+                                    Some(*write_page),
+                                    Some(*write_offset),
+                                ],
+                                vec![],
+                                vec![
+                                    poem_ir::BoundAttr::U32(p_rag.data.rows),
+                                    poem_ir::BoundAttr::U32(p_rag.indptr.rows.saturating_sub(1)),
+                                ],
+                                crate::plugins::PrimitiveMeta {
+                                    kv_cache: Some(*cache),
+                                    kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                    live_rows: p_rag.data.rows,
+                                    ..Default::default()
+                                },
+                            )?
+                        {
+                            return Ok(());
+                        }
+                    }
                     attn::kv_append_shared(
                         self.ctx(),
                         self.ragged_lanes(*plane),
@@ -852,14 +1063,41 @@ impl Run<'_> {
                 cache,
                 write_page,
                 write_offset,
-            } => mla::kv_append(
-                self.ctx(),
-                self.ragged(*kv_c),
-                self.tensor(*k_pe),
-                &self.pool(*cache),
-                self.tensor(*write_page),
-                self.tensor(*write_offset),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let ckv_rag = self.ragged(*kv_c);
+                    if ckv_rag.data.rows > 0
+                        && ckv_rag.indptr.dtype == dtype::Dtype::I32
+                        && ckv_rag.indptr.rows > 1
+                        && self.try_attn_primitive(
+                            "attn.mla_kv_append",
+                            vec![Some(*kv_c), Some(*k_pe), Some(*cache)],
+                            vec![],
+                            vec![
+                                poem_ir::BoundAttr::U32(ckv_rag.data.rows),
+                                poem_ir::BoundAttr::U32(ckv_rag.indptr.rows - 1),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*cache),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: ckv_rag.data.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                mla::kv_append(
+                    self.ctx(),
+                    self.ragged(*kv_c),
+                    self.tensor(*k_pe),
+                    &self.pool(*cache),
+                    self.tensor(*write_page),
+                    self.tensor(*write_offset),
+                )
+            }
             Attn::MlaPaged {
                 q,
                 plan,
@@ -951,13 +1189,40 @@ impl Run<'_> {
                 state,
                 mark,
                 floor,
-            } => crate::kernels_cuda::attn::kv_window::floor(
-                self.ctx(),
-                self.ragged_lanes(*positions),
-                &self.recurrent_absolute(*state),
-                *mark,
-                &mut self.tensor(*floor),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let pos_rag = self.ragged_lanes(*positions);
+                    let lanes = pos_rag.indptr.rows.saturating_sub(1);
+                    let state_pool = self.recurrent_absolute(*state);
+                    if lanes > 0
+                        && self.try_attn_primitive(
+                            "attn.replay_floor",
+                            vec![Some(*positions), Some(*state)],
+                            vec![Some(*floor)],
+                            vec![
+                                poem_ir::BoundAttr::Bool(*mark),
+                                poem_ir::BoundAttr::U32(lanes),
+                                poem_ir::BoundAttr::U32(1),
+                                poem_ir::BoundAttr::Bool(state_pool.write_state),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                state_cache: Some(*state),
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                crate::kernels_cuda::attn::kv_window::floor(
+                    self.ctx(),
+                    self.ragged_lanes(*positions),
+                    &self.recurrent_absolute(*state),
+                    *mark,
+                    &mut self.tensor(*floor),
+                )
+            }
             Attn::KvEnds {
                 request_of_token,
                 cache,
@@ -971,6 +1236,29 @@ impl Run<'_> {
                         op: "attn.kv_ends",
                         detail: "a cache over gathered seats".to_string(),
                     })?;
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let req_t = self.tensor(*request_of_token);
+                    let ends_t = self.tensor(*ends);
+                    let rows = ends_t.rows.min(req_t.rows);
+                    if rows > 0
+                        && self.try_attn_primitive(
+                            "attn.kv_ends",
+                            vec![Some(*request_of_token), Some(*cache)],
+                            vec![Some(*ends)],
+                            vec![poem_ir::BoundAttr::U32(rows)],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*cache),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Whole,
+                                unwindowed: true,
+                                live_rows: rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 crate::kernels_cuda::attn::kv_window::kv_ends(
                     self.ctx(),
                     self.tensor(*request_of_token),
@@ -1090,13 +1378,40 @@ impl Run<'_> {
                 keys,
                 write_page,
                 write_offset,
-            } => index::kv_append(
-                self.ctx(),
-                self.ragged(*k),
-                &self.pool(*keys),
-                self.tensor(*write_page),
-                self.tensor(*write_offset),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let k_rag = self.ragged(*k);
+                    if k_rag.data.rows > 0
+                        && k_rag.indptr.dtype == dtype::Dtype::I32
+                        && k_rag.indptr.rows > 1
+                        && self.try_attn_primitive(
+                            "attn.index_kv_append",
+                            vec![Some(*k), Some(*keys)],
+                            vec![],
+                            vec![
+                                poem_ir::BoundAttr::U32(k_rag.data.rows),
+                                poem_ir::BoundAttr::U32(k_rag.indptr.rows - 1),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*keys),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: k_rag.data.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                index::kv_append(
+                    self.ctx(),
+                    self.ragged(*k),
+                    &self.pool(*keys),
+                    self.tensor(*write_page),
+                    self.tensor(*write_offset),
+                )
+            }
             Attn::IndexBlockMean {
                 boundary_pos,
                 boundary_req,
@@ -1104,15 +1419,41 @@ impl Run<'_> {
                 head_dim,
                 ratio,
                 entries,
-            } => pool::block_mean(
-                self.ctx(),
-                self.tensor(*boundary_pos),
-                self.tensor(*boundary_req),
-                &self.pool(*keys),
-                *head_dim,
-                *ratio,
-                &mut self.tensor(*entries),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let bp_t = self.tensor(*boundary_pos);
+                    if bp_t.rows > 0
+                        && self.try_attn_primitive(
+                            "attn.index_block_mean",
+                            vec![Some(*boundary_pos), Some(*boundary_req), Some(*keys)],
+                            vec![Some(*entries)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::U32(*ratio),
+                                poem_ir::BoundAttr::U32(bp_t.rows),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*keys),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: bp_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                pool::block_mean(
+                    self.ctx(),
+                    self.tensor(*boundary_pos),
+                    self.tensor(*boundary_req),
+                    &self.pool(*keys),
+                    *head_dim,
+                    *ratio,
+                    &mut self.tensor(*entries),
+                )
+            }
             Attn::PoolBoundary {
                 positions,
                 row_valid,
@@ -1121,6 +1462,35 @@ impl Run<'_> {
                 boundary_req,
                 boundary_rope,
             } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let is_step = self.is_step_window();
+                    let bp_t = self.tensor(*boundary_pos);
+                    let pos_rag = self.ragged(*positions);
+                    let indptr_ok = is_step
+                        || (pos_rag.indptr.dtype == dtype::Dtype::I32 && pos_rag.indptr.rows > 1);
+                    if bp_t.rows > 0
+                        && indptr_ok
+                        && self.try_attn_primitive(
+                            "attn.pool_boundary",
+                            vec![Some(*positions), Some(*row_valid)],
+                            vec![Some(*boundary_pos), Some(*boundary_req), Some(*boundary_rope)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*ratio),
+                                poem_ir::BoundAttr::U32(bp_t.rows),
+                                poem_ir::BoundAttr::Bool(is_step),
+                                poem_ir::BoundAttr::U32(pos_rag.indptr.rows.saturating_sub(1)),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                unwindowed: true,
+                                live_rows: bp_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 if self.is_step_window() {
                     pool::boundary_decode(
                         self.ctx(),
@@ -1199,31 +1569,56 @@ impl Run<'_> {
                 write_page,
                 write_offset,
             } => {
-                let into = self.pool(*into);
-                if attn::compressed::decode::ds_rows(&into) {
+                let pool = self.pool(*into);
+                if attn::compressed::decode::ds_rows(&pool) {
                     attn::compressed::kv_fp8::store_entries(
                         self.ctx(),
                         self.tensor(*entries),
                         self.tensor(*boundary_pos),
                         self.tensor(*boundary_req),
-                        &into,
+                        &pool,
                     )
-                } else if attn::index::fp4_keys(&into) {
+                } else if attn::index::fp4_keys(&pool) {
                     // DeepSeek-V4.1's FP4 index keys, quantized on the way in.
                     attn::index::store_fp4(
                         self.ctx(),
                         self.tensor(*entries),
                         self.tensor(*boundary_pos),
                         self.tensor(*boundary_req),
-                        &into,
+                        &pool,
                     )
                 } else {
+                    #[cfg(not(feature = "rocm"))]
+                    {
+                        let ent_t = self.tensor(*entries);
+                        if ent_t.rows > 0
+                            && self.try_attn_primitive(
+                                "attn.pool_kv_append",
+                                vec![
+                                    Some(*entries),
+                                    Some(*boundary_pos),
+                                    Some(*boundary_req),
+                                    Some(*into),
+                                ],
+                                vec![],
+                                vec![poem_ir::BoundAttr::U32(ent_t.rows)],
+                                crate::plugins::PrimitiveMeta {
+                                    kv_cache: Some(*into),
+                                    kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                    live_rows: ent_t.rows,
+                                    ..Default::default()
+                                },
+                            )?
+                        {
+                            return Ok(());
+                        }
+                    }
                     pool::kv_append(
                         self.ctx(),
                         self.tensor(*entries),
                         self.tensor(*boundary_pos),
                         self.tensor(*boundary_req),
-                        &into,
+                        &pool,
                         self.tensor(*write_page),
                         self.tensor(*write_offset),
                     )
@@ -1242,19 +1637,54 @@ impl Run<'_> {
                 lse,
                 selection: None,
                 top_k: None,
-            } => pool::attention_lse(
-                self.ctx(),
-                self.tensor(*q),
-                self.tensor(*positions),
-                self.tensor(*request_of_token),
-                &self.pool(*entries),
-                *ratio,
-                *heads,
-                *head_dim,
-                *sm_scale,
-                &mut self.tensor(*o),
-                &mut self.tensor(*lse),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let o_t = self.tensor(*o);
+                    if o_t.rows > 0
+                        && self.try_attn_primitive(
+                            "attn.pool_lse",
+                            vec![
+                                Some(*q),
+                                Some(*positions),
+                                Some(*request_of_token),
+                                None,
+                                Some(*entries),
+                            ],
+                            vec![Some(*o), Some(*lse)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*ratio),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(*heads),
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::U32(o_t.rows),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*entries),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: o_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                pool::attention_lse(
+                    self.ctx(),
+                    self.tensor(*q),
+                    self.tensor(*positions),
+                    self.tensor(*request_of_token),
+                    &self.pool(*entries),
+                    *ratio,
+                    *heads,
+                    *head_dim,
+                    *sm_scale,
+                    &mut self.tensor(*o),
+                    &mut self.tensor(*lse),
+                )
+            }
             Attn::PoolLse {
                 q,
                 positions,
@@ -1268,21 +1698,56 @@ impl Run<'_> {
                 sm_scale,
                 o,
                 lse,
-            } => pool::attention_lse_selected(
-                self.ctx(),
-                self.tensor(*q),
-                self.tensor(*positions),
-                self.tensor(*request_of_token),
-                self.tensor(*selection),
-                &self.pool(*entries),
-                *ratio,
-                *top_k,
-                *heads,
-                *head_dim,
-                *sm_scale,
-                &mut self.tensor(*o),
-                &mut self.tensor(*lse),
-            ),
+            } => {
+                #[cfg(not(feature = "rocm"))]
+                {
+                    let o_t = self.tensor(*o);
+                    if o_t.rows > 0
+                        && self.try_attn_primitive(
+                            "attn.pool_lse",
+                            vec![
+                                Some(*q),
+                                Some(*positions),
+                                Some(*request_of_token),
+                                Some(*selection),
+                                Some(*entries),
+                            ],
+                            vec![Some(*o), Some(*lse)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*ratio),
+                                poem_ir::BoundAttr::U32(*top_k),
+                                poem_ir::BoundAttr::U32(*heads),
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::U32(o_t.rows),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                kv_cache: Some(*entries),
+                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                live_rows: o_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                pool::attention_lse_selected(
+                    self.ctx(),
+                    self.tensor(*q),
+                    self.tensor(*positions),
+                    self.tensor(*request_of_token),
+                    self.tensor(*selection),
+                    &self.pool(*entries),
+                    *ratio,
+                    *top_k,
+                    *heads,
+                    *head_dim,
+                    *sm_scale,
+                    &mut self.tensor(*o),
+                    &mut self.tensor(*lse),
+                )
+            }
             Attn::Ragged {
                 q,
                 k,

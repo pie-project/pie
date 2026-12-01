@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/attn/compressed/pool_lse_sm80.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+//!
 //! The pooled attention's LSE arm on mma.sync
 //! (`attn/compressed/pool_lse_sm80.cu`).
 

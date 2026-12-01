@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/attn/dense.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+
 use crate::kernels_cuda::attn::kv;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{Arg, Ctx, Fire, Launch, count, dtype_dispatch, kernel, refuse, stated};

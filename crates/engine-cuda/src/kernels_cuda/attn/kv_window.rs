@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/attn/kv_window.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+//!
 //! Bounded replay's floors (`attn.replay_floor`, DeepSeek-V4.1).
 
 use crate::kernels_cuda::error::Error;

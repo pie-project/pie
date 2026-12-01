@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/attn/kv_append.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+//!
 //! K/V rows written into a paged pool (`attn/kv_append.cu`): bf16, and fp8
 //! or fp4 with their scales.
 

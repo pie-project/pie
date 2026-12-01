@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/attn/kv_envelope.cu`
+//! (owned on CUDA by `kernels/cuda/attn/attn.poem`).
+//!
 //! The per-page key envelopes an append refreshes (`attn/kv_envelope.cu`).
 
 use crate::kernels_cuda::error::Error;

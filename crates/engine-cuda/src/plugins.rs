@@ -135,12 +135,26 @@ type PreparedStepWriter = (u64, u32, u32, bool, u64, u64, u32);
 #[cfg(feature = "device")]
 type ConfiguredPlanKey = (u32, u32, u32, u64);
 
+/// How `IN_AUX` / `KV_K` / `KV_V` resolve a KV cache slot for direct primitive dispatch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(not(feature = "device"), feature = "rocm"), allow(dead_code))]
+pub(crate) enum KvPoolMode {
+    /// Fire-wide absolute tables when `absolute_base()`, else window-sliced (`attn.paged`, `attn.selected`).
+    #[default]
+    Auto,
+    /// Window-sliced `page_indptr` / `last_page_lens` (`run.pool(vid)`).
+    Windowed,
+    /// Whole-fire `page_indptr` / `last_page_lens` (`run.pool_whole(vid)`), refusing gathered seats.
+    Whole,
+}
+
 /// Optional runtime side-channels for direct primitive `.poem` dispatch via
 /// [`LoadedPacks::try_dispatch_primitive`].
 #[derive(Debug, Default, Clone, Copy)]
 #[cfg_attr(not(feature = "device"), allow(dead_code))]
 pub(crate) struct PrimitiveMeta {
     pub(crate) kv_cache: Option<poem_ir::ValueId>,
+    pub(crate) kv_pool_mode: KvPoolMode,
     pub(crate) state_cache: Option<poem_ir::ValueId>,
     pub(crate) ragged_slot: Option<poem_ir::ValueId>,
     pub(crate) expert_bank: Option<poem_ir::ValueId>,
@@ -1252,7 +1266,7 @@ impl LoadedPacks {
             };
 
             let kv_info = match meta.kv_cache {
-                Some(cache) => match run.kv_table_and_pool(cache) {
+                Some(cache) => match resolve_kv_pool(run, cache, meta.kv_pool_mode) {
                     Some(pair) => Some(pair),
                     None => return Ok(false),
                 },
@@ -1371,7 +1385,17 @@ impl LoadedPacks {
                 return Ok(false);
             };
 
-            let seq_kv_meta_ptr = if let Some((table, pool)) = kv_info {
+            let plan_uses_seq_kv_meta = plan
+                .step_prepare
+                .as_ref()
+                .is_some_and(|sp| sp.pass.args.iter().any(|a| matches!(a, LaunchArg::SeqKvMeta)))
+                || plan.passes.iter().any(|op| match op {
+                    PassOp::Launch(p) => p.args.iter().any(|a| matches!(a, LaunchArg::SeqKvMeta)),
+                    PassOp::BlasGemm(_) => false,
+                });
+            let seq_kv_meta_ptr = if plan_uses_seq_kv_meta
+                && let Some((table, pool)) = kv_info
+            {
                 let Some(ptr) = self.resolve_seq_kv_meta_ptr(
                     run,
                     table,
@@ -3788,6 +3812,10 @@ fn build_call_snapshot_from_run(
                 snap.attrs
                     .insert("kv_keys_width".into(), BoundAttr::U32(pool.keys.width));
                 snap.attrs.insert(
+                    "kv_keys_dtype".into(),
+                    BoundAttr::Str(format!("{:?}", pool.keys.dtype).to_lowercase()),
+                );
+                snap.attrs.insert(
                     "kv_values_dtype".into(),
                     BoundAttr::Str(format!("{:?}", pool.values.dtype).to_lowercase()),
                 );
@@ -4118,6 +4146,8 @@ fn hash_primitive_call(run: &Run<'_>, call: &BoundCall, kv_cache: Option<ValueId
         pool.scheme_byte.hash(&mut h);
         pool.packed().hash(&mut h);
         pool.page_stride.hash(&mut h);
+        pool.keys.dtype.hash(&mut h);
+        pool.keys.width.hash(&mut h);
         pool.values.dtype.hash(&mut h);
     }
     h.finish()
@@ -4231,6 +4261,20 @@ fn encode_tma_map(
 }
 
 #[cfg(feature = "device")]
+fn resolve_kv_pool(
+    run: &Run<'_>,
+    vid: ValueId,
+    mode: KvPoolMode,
+) -> Option<(u32, crate::kernels_cuda::KvPool)> {
+    let (table, auto_pool) = run.kv_table_and_pool(vid)?;
+    match mode {
+        KvPoolMode::Auto => Some((table, auto_pool)),
+        KvPoolMode::Windowed => Some((table, run.pool(vid))),
+        KvPoolMode::Whole => run.pool_whole(vid).map(|p| (table, p)),
+    }
+}
+
+#[cfg(feature = "device")]
 #[allow(clippy::too_many_arguments)]
 fn eval_launch_arg(
     arg: &LaunchArg,
@@ -4283,7 +4327,7 @@ fn eval_launch_arg(
         }
         LaunchArg::InAuxPtr { slot, index } => {
             let ptr = find_in_slot(call, slots, slot).map_or(0, |vid| {
-                if let Some((_, pool)) = run.kv_table_and_pool(vid) {
+                if let Some((_, pool)) = resolve_kv_pool(run, vid, meta.kv_pool_mode) {
                     match index {
                         0 => pool.keys.ptr,
                         1 => pool.values.ptr,
@@ -4297,6 +4341,13 @@ fn eval_launch_arg(
                         9 => pool.bf16_values.ptr,
                         10 => pool.env_min.ptr,
                         11 => pool.env_max.ptr,
+                        _ => 0,
+                    }
+                } else if let Some(pool) =
+                    run.recurrent_for_aux(vid, stage_ptr != 0 || lane_shaped || meta.unwindowed)
+                {
+                    match index {
+                        0 => pool.write_state_mask.ptr,
                         _ => 0,
                     }
                 } else {
@@ -4339,7 +4390,7 @@ fn eval_launch_arg(
         LaunchArg::KvPages { slot, plane } => {
             let ptr = find_in_slot(call, slots, slot)
                 .or(meta.kv_cache)
-                .and_then(|vid| run.kv_table_and_pool(vid))
+                .and_then(|vid| resolve_kv_pool(run, vid, meta.kv_pool_mode))
                 .map_or(0, |(_, pool)| match plane {
                     0 => pool.keys.ptr,
                     1 => pool.values.ptr,

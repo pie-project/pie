@@ -2764,6 +2764,21 @@ impl<'c> Run<'c> {
         }
     }
 
+    #[cfg(feature = "device")]
+    pub(crate) fn recurrent_for_aux(&self, id: ValueId, absolute: bool) -> Option<RecurrentPool> {
+        let Def::Cache(c) = self.values.get(id.0 as usize)?.def else {
+            return None;
+        };
+        match self.caches.0.get(c as usize)? {
+            CachePool::Recurrent(_) => Some(if absolute {
+                self.recurrent_absolute(id)
+            } else {
+                self.recurrent(id)
+            }),
+            CachePool::Kv { .. } => None,
+        }
+    }
+
     pub(crate) fn recurrent_tail_absolute(&self, id: ValueId) -> Option<RecurrentPool> {
         let cut = self.recurrent_cut(id, true);
         if cut.begin_at.is_absent() {
