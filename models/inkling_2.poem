@@ -187,7 +187,7 @@ def message_gate(c, w):
     )
 
     def forward(s, h, m):
-        z = s.down_h(normed(c, h)) + s.down_m(normed(c, m))
+        z = residual_add(s.down_h(normed(c, h)), s.down_m(normed(c, m)))
         return message_mix(h, m, s.forget(z), s.gain(z))
 
     return module(s, forward)

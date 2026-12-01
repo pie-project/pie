@@ -1297,6 +1297,17 @@ fn try_bind_builtin(
         // -----------------------------------------------------------------
         // 6. Attention / MLA / RoPE / Pool / Index / Sink
         // -----------------------------------------------------------------
+        "fused.sink" | "fused.sink_rows" => {
+            let heads = m.width("lse").unwrap_or(1) as u32;
+            let o_w = m.width("o").unwrap_or(u64::from(heads)) as u32;
+            build(
+                sym,
+                alt,
+                vec![Some(m.value("o")), Some(m.value("lse")), Some(m.value("sink"))],
+                vec![Some(m.value("y"))],
+                vec![BoundAttr::U32(o_w.checked_div(heads).unwrap_or(0))],
+            )
+        }
         "fused.merge_lse" => {
             let heads = m.width("lse1").unwrap_or(1) as u32;
             let o_w = m.width("o1").unwrap_or(u64::from(heads)) as u32;

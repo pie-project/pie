@@ -27,3 +27,54 @@ kernel(
     stage = "pre",
     variants = [variant(when = {"kv_a.dtype": dtype.bf16}, configure = _metal_mla_latents_bf16)],
 )
+
+# fused.sink / fused.sink_rows: an attention's rows rescaled by their sinks
+# (`attn_sink_rescale`): a thread an element, a head's `head_dim` lanes a
+# threadgroup, one a head a row.
+def _metal_sink_launch(call, rows_form):
+    w = call.cols("o")
+    heads = call.cols("lse")
+    if heads <= 0 or w % heads != 0 or call.dtype("o") != dtype.bf16 or call.dtype("lse") != dtype.f32:
+        return None
+    d = w // heads
+    if d > 1024:
+        return None
+    if rows_form:
+        if call.dtype("sink") != dtype.bf16 or call.cols("sink") != heads:
+            return None
+        entry = "attn_sink_rescale_rows_bfloat16"
+    elif call.dtype("sink") == dtype.f32:
+        entry = "attn_sink_rescale_bfloat16_f32"
+    elif call.dtype("sink") == dtype.bf16:
+        entry = "attn_sink_rescale_bfloat16"
+    else:
+        return None
+    return launch(
+        source = "sink.metal",
+        entry = entry,
+        grid = [1, heads, _rows(call)],
+        block = [d, 1, 1],
+        args = [IN("o"), OUT("y"), IN("lse"), IN("sink") if rows_form else IN("sink", offset = False)],
+    )
+
+def _metal_sink(call, dev):
+    return _metal_sink_launch(call, False)
+
+def _metal_sink_rows(call, dev):
+    return _metal_sink_launch(call, True)
+
+kernel(
+    "fused.sink",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"o.dtype": dtype.bf16}, configure = _metal_sink)],
+)
+
+kernel(
+    "fused.sink_rows",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"o.dtype": dtype.bf16}, configure = _metal_sink_rows)],
+)
