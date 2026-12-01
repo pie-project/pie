@@ -3522,6 +3522,7 @@ fn poem_unit_write(path: &std::path::Path, bytes: &[u8]) {
     }
 }
 
+#[cfg(feature = "device")]
 fn poem_module_key(rel_path: &str, arch_accelerated: bool) -> String {
     format!("poem:{rel_path}:accel={arch_accelerated}")
 }
