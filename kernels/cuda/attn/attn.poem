@@ -50,6 +50,8 @@ def _cuda_paged_attn(call, dev):
         entry = work_entry,
         grid = [max_work_items, work_grid_y, 1],
         block = [work_block, 1, 1],
+        # Only the GQA work kernels wait on their producer (`pdl_wait`).
+        programmatic = use_gqa,
         args = [
             IN("q", offset = False),
             KV_K("kv"),

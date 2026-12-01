@@ -2287,6 +2287,17 @@ impl LoadedPacks {
         let block = pass.block;
         #[cfg(not(feature = "rocm"))]
         let code = {
+            // A kernel that waits on its producer (`pdl_wait`) launches as a
+            // programmatic dependent where the device allows it (`kernel.pdl`),
+            // so it overlaps the producer's tail as the built-in arms do.
+            // SAFETY: an all-zero `CUlaunchAttribute` is a valid plain-data value.
+            let mut attr: dr::CUlaunchAttribute = unsafe { core::mem::zeroed() };
+            let programmatic = pass.programmatic && run.ctx().tuning().pdl();
+            if programmatic {
+                attr.id =
+                    dr::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+                attr.value.programmaticStreamSerializationAllowed = 1;
+            }
             let config = dr::CUlaunchConfig {
                 gridDimX: grid[0].max(1),
                 gridDimY: grid[1].max(1),
@@ -2296,8 +2307,12 @@ impl LoadedPacks {
                 blockDimZ: block[2].max(1),
                 sharedMemBytes: pass.shared_mem_bytes,
                 hStream: stream.cast(),
-                attrs: core::ptr::null_mut(),
-                numAttrs: 0,
+                attrs: if programmatic {
+                    &raw mut attr
+                } else {
+                    core::ptr::null_mut()
+                },
+                numAttrs: u32::from(programmatic),
             };
             // SAFETY: `func` is owned by `self.modules` for the Shell lifetime;
             // `arg_words` and `ptrs` outlive `cuLaunchKernelEx`.

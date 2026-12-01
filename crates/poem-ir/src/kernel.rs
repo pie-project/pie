@@ -255,6 +255,11 @@ pub struct LaunchPass {
     /// (`sm_90a`, `sm_100a`, ...) for generation-specific instructions (`wgmma`, `tcgen05`).
     #[serde(default)]
     pub arch_accelerated: bool,
+    /// Whether the kernel is a programmatic dependent (CUDA PDL): it calls
+    /// `pdl_wait` before touching its producer's memory, so the launch may
+    /// carry `PROGRAMMATIC_STREAM_SERIALIZATION` where the device allows it.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub programmatic: bool,
     /// Metal `[[function_constant(n)]]` specialization dictionary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constants: Vec<(u32, ConstantValue)>,

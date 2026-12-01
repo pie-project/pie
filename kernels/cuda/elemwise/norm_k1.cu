@@ -39,6 +39,10 @@ extern "C" __global__ void __launch_bounds__(256) pie_rmsnorm_fast_bf16(
     float eps,
     float plus_one_f
 ) {
+    // A programmatic dependent (`kernel.pdl`): touch nothing until the
+    // producer is done; this kernel's own dependents may launch from here.
+    pie::pdl_wait();
+    pie::pdl_launch();
     const uint32_t live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
     const uint32_t row_offset = (win != nullptr) ? win->row_offset : 0u;
     const uint32_t row = blockIdx.x;

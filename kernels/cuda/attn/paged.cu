@@ -1375,31 +1375,63 @@ __device__ __forceinline__ void paged_attn_bf16_gqa_d128_impl(
     uint32_t max_splits_cap
 
 extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g1(PIE_PAGED_GQA_ARGS) {
+    // A programmatic dependent (`kernel.pdl`): touch nothing until the
+    // producer is done; this kernel's own dependents may launch from here.
+    pie::pdl_wait();
+    pie::pdl_launch();
     (void)head_dim;
     pie::attn::paged_attn_bf16_gqa_d128_impl<1u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g2(PIE_PAGED_GQA_ARGS) {
+    // A programmatic dependent (`kernel.pdl`): touch nothing until the
+    // producer is done; this kernel's own dependents may launch from here.
+    pie::pdl_wait();
+    pie::pdl_launch();
     (void)head_dim;
     pie::attn::paged_attn_bf16_gqa_d128_impl<2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g4(PIE_PAGED_GQA_ARGS) {
+    // A programmatic dependent (`kernel.pdl`): touch nothing until the
+    // producer is done; this kernel's own dependents may launch from here.
+    pie::pdl_wait();
+    pie::pdl_launch();
     (void)head_dim;
     pie::attn::paged_attn_bf16_gqa_d128_impl<4u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(256) void pie_paged_attn_bf16_gqa_d128_g8(PIE_PAGED_GQA_ARGS) {
+    // A programmatic dependent (`kernel.pdl`): touch nothing until the
+    // producer is done; this kernel's own dependents may launch from here.
+    pie::pdl_wait();
+    pie::pdl_launch();
     (void)head_dim;
     pie::attn::paged_attn_bf16_gqa_d128_impl<8u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g1(PIE_PAGED_GQA_ARGS) {
+    // A programmatic dependent (`kernel.pdl`): touch nothing until the
+    // producer is done; this kernel's own dependents may launch from here.
+    pie::pdl_wait();
+    pie::pdl_launch();
     pie::attn::paged_attn_bf16_gqa_impl<1u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g2(PIE_PAGED_GQA_ARGS) {
+    // A programmatic dependent (`kernel.pdl`): touch nothing until the
+    // producer is done; this kernel's own dependents may launch from here.
+    pie::pdl_wait();
+    pie::pdl_launch();
     pie::attn::paged_attn_bf16_gqa_impl<2u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g4(PIE_PAGED_GQA_ARGS) {
+    // A programmatic dependent (`kernel.pdl`): touch nothing until the
+    // producer is done; this kernel's own dependents may launch from here.
+    pie::pdl_wait();
+    pie::pdl_launch();
     pie::attn::paged_attn_bf16_gqa_impl<4u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 extern "C" __global__ __launch_bounds__(128) void pie_paged_attn_bf16_gqa_d64_g8(PIE_PAGED_GQA_ARGS) {
+    // A programmatic dependent (`kernel.pdl`): touch nothing until the
+    // producer is done; this kernel's own dependents may launch from here.
+    pie::pdl_wait();
+    pie::pdl_launch();
     pie::attn::paged_attn_bf16_gqa_impl<8u, 2u>(q, k_pages, v_pages, meta, step_plan_slab, sinks, partial_buf, out, bucket_rows, q_heads, kv_heads, head_dim, k_page_stride_elems, v_page_stride_elems, sm_scale, softcap, max_splits_cap);
 }
 
