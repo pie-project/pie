@@ -8,6 +8,8 @@ use crate::error::{Fault, Result};
 use crate::run::SlotTable;
 use crate::store::Pools;
 
+use std::sync::{Arc, Mutex};
+
 /// A fire's activation: the span under the state pool's end
 /// ([`Pools::activation_base`]), backed as far as the load's fires reach.
 #[derive(Debug)]
@@ -28,7 +30,26 @@ pub struct Arena {
     /// that keeps rings lays its fires' own-row pages there
     /// (`store::OwnRows`).
     top: u64,
+    /// The carves fires have laid, by what decides one: a fire's slots are
+    /// a function of its map, the span's base and its rows alone, so a fire
+    /// of a shape seen before takes its table again rather than walking
+    /// every value of the trace. Emptied wherever the rungs change.
+    carved: Mutex<Vec<(CarveKey, Arc<SlotTable>)>>,
 }
+
+/// What decides a carve: the map laid (by address, with its size as a
+/// check), the span's base it lies at, and the fire's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CarveKey {
+    map: usize,
+    bytes: u64,
+    values: usize,
+    base: u64,
+    rows: poem_compiler::FireRows,
+}
+
+/// The carves kept: a load serves a handful of buckets and lane counts.
+const CARVES_KEPT: usize = 32;
 
 impl Arena {
     /// `bytes`, the most any arena map this load carves asks for: what the
@@ -41,6 +62,7 @@ impl Arena {
             rungs: Vec::new(),
             lane_reach: 0,
             top: 0,
+            carved: Mutex::new(Vec::new()),
         }
     }
 
@@ -48,6 +70,7 @@ impl Arena {
     #[must_use]
     pub fn keeping_top(mut self, bytes: u64) -> Arena {
         self.top = bytes;
+        self.forget_carves();
         self
     }
 
@@ -65,6 +88,7 @@ impl Arena {
         rungs.retain(|(_, map)| map.bytes + self.top <= self.reserved);
         rungs.sort_by_key(|&(tokens, _)| tokens);
         self.rungs = rungs;
+        self.forget_carves();
         self
     }
 
@@ -86,6 +110,7 @@ impl Arena {
     pub fn replace_rungs(&mut self, mut rungs: Vec<(u32, ArenaMap)>) -> Vec<(u32, ArenaMap)> {
         rungs.retain(|(_, map)| map.bytes + self.top <= self.reserved);
         rungs.sort_by_key(|&(tokens, _)| tokens);
+        self.forget_carves();
         std::mem::replace(&mut self.rungs, rungs)
     }
 
@@ -169,6 +194,7 @@ impl Arena {
     /// No smaller rung: every fire's arena at the span's start.
     pub fn drop_rungs(&mut self) {
         self.rungs.clear();
+        self.forget_carves();
     }
 
     /// The reservation's bytes: the most any carve this load lays asks for.
@@ -196,8 +222,44 @@ impl Arena {
         pools: &Pools,
         map: &ArenaMap,
         rows: poem_compiler::FireRows,
-    ) -> Result<SlotTable> {
-        carve(pools.activation_base(), map, rows)
+    ) -> Result<Arc<SlotTable>> {
+        self.carved(pools.activation_base(), map, rows)
+    }
+
+    /// `map`'s carve at `base` for `rows`, laid once for each such fire.
+    fn carved(
+        &self,
+        base: u64,
+        map: &ArenaMap,
+        rows: poem_compiler::FireRows,
+    ) -> Result<Arc<SlotTable>> {
+        let key = CarveKey {
+            map: std::ptr::from_ref(map) as usize,
+            bytes: map.bytes,
+            values: map.placements.len(),
+            base,
+            rows,
+        };
+        let mut carved = self
+            .carved
+            .lock()
+            .expect("the arena's carve cache poisoned");
+        if let Some(at) = carved.iter().position(|(seen, _)| *seen == key) {
+            return Ok(Arc::clone(&carved[at].1));
+        }
+        let table = Arc::new(carve(base, map, rows)?);
+        if carved.len() == CARVES_KEPT {
+            carved.remove(0);
+        }
+        carved.push((key, Arc::clone(&table)));
+        Ok(table)
+    }
+
+    fn forget_carves(&mut self) {
+        self.carved
+            .get_mut()
+            .expect("the arena's carve cache poisoned")
+            .clear();
     }
 
     /// A fire's slots: `map` (the arena in order, or the forked one) as
@@ -212,7 +274,7 @@ impl Arena {
         map: &ArenaMap,
         forked: bool,
         rows: poem_compiler::FireRows,
-    ) -> Result<SlotTable> {
+    ) -> Result<Arc<SlotTable>> {
         if self.rungs.is_empty() {
             return self.slots(pools, map, rows);
         }
@@ -227,7 +289,7 @@ impl Arena {
                 .map_or(map, |(_, rung)| rung)
         };
         let base = pools.activation_base() + self.reserved.saturating_sub(self.top + chosen.bytes);
-        carve(base, chosen, rows)
+        self.carved(base, chosen, rows)
     }
 
     /// Reads `into.len()` bytes at `at` on `stream` (the shell's own), and

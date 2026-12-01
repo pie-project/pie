@@ -1215,7 +1215,19 @@ impl Lane {
                             || !control_rx.is_empty()
                             || !crate::pipeline::none_active()
                     };
-                    let behind = || Self::measure_behind(engine_idx, &mut engine, &arrived);
+                    // Idle, nothing in flight: the VM mutations queued since
+                    // the last fire (a released set's unpins and frees) reach
+                    // the engine now, in order, rather than ahead of the
+                    // next fire's submit.
+                    let behind = || {
+                        if let Some(engine) = engine.as_mut()
+                            && let Err(error) =
+                                crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
+                        {
+                            tracing::debug!(%error, "vm flush while idle; the next fire flushes");
+                        }
+                        Self::measure_behind(engine_idx, &mut engine, &arrived)
+                    };
                     match Self::next_request(&launch_rx, &control_rx, &mut lane_turn, awake, behind)
                     {
                         Ok(request) => request,
