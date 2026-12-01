@@ -443,7 +443,9 @@ pub struct FireBindings {
     /// reads).
     pub window_tables: Vec<(u32, u32)>,
 
-    pub schedules: Vec<Option<ScheduleSeat>>,
+    /// Each plan value's schedule seat, keyed `run * plan_values + plan`
+    /// and sorted by key: a fire's few plan values, not one seat per value.
+    pub schedules: Vec<(usize, ScheduleSeat)>,
     pub plan_values: usize,
 
     pub tables: FireTables,
@@ -686,7 +688,10 @@ pub struct Run<'c> {
 
     caches: &'c CacheTable,
 
-    structs: Vec<Option<(Admit, StructSlot)>>,
+    /// The plan payloads built so far, keyed by [`Run::struct_at`] and
+    /// sorted by key: a fire builds a few, so it holds those, not a slot
+    /// per value per run.
+    structs: Vec<(usize, Admit, StructSlot)>,
     values_wide: usize,
 
     fire: FireBindings,
@@ -800,7 +805,7 @@ impl<'c> Run<'c> {
             weights,
             arena,
             caches,
-            structs: vec![None; values.len() * windows.max_runs() as usize],
+            structs: Vec::new(),
             values_wide: values.len(),
             fire,
             rs: None,
@@ -3021,12 +3026,12 @@ impl<'c> Run<'c> {
             )
         });
         let run = self.place.run.get() as usize;
-        let schedule = self
-            .fire
-            .schedules
-            .get(run * self.fire.plan_values + plan.0 as usize)
-            .copied()
-            .flatten()
+        let key = run * self.fire.plan_values + plan.0 as usize;
+        let schedules = &self.fire.schedules;
+        let schedule = schedules
+            .binary_search_by_key(&key, |(at, _)| *at)
+            .ok()
+            .map(|i| schedules[i].1)
             .unwrap_or_else(|| {
                 panic!(
                     "plan value {} carries no schedule seat for run {run} of its \
@@ -3167,8 +3172,7 @@ impl<'c> Run<'c> {
         }
 
         let mut sink = Sink(DefaultHasher::new());
-        for (at, held) in self.structs.iter().enumerate() {
-            let Some((admit, slot)) = held else { continue };
+        for (at, admit, slot) in &self.structs {
             if *admit == Admit::Island {
                 continue;
             }
@@ -3221,7 +3225,7 @@ impl<'c> Run<'c> {
     /// for no graph.
     pub(crate) fn capturable(&self) -> bool {
         self.fire.tables.expert_staging.is_none()
-            && self.structs.iter().flatten().all(|(_, slot)| match slot {
+            && self.structs.iter().all(|(_, _, slot)| match slot {
                 StructSlot::Prefill(plan) => plan.graph_capturable,
                 _ => true,
             })
@@ -3241,8 +3245,7 @@ impl<'c> Run<'c> {
             .chain(
                 self.structs
                     .iter()
-                    .flatten()
-                    .any(|(_, slot)| matches!(slot, StructSlot::Prefill(plan) if !plan.graph_capturable))
+                    .any(|(_, _, slot)| matches!(slot, StructSlot::Prefill(plan) if !plan.graph_capturable))
                     .then(|| "a prefill schedule was planned for no graph".to_string()),
             )
             .collect()
@@ -3254,14 +3257,18 @@ impl<'c> Run<'c> {
             .ceilings
             .admit(self.place.region.get())
             .unwrap_or(Admit::Captured);
-        self.structs[at] = Some((admit, built));
+        match self.structs.binary_search_by_key(&at, |(key, ..)| *key) {
+            Ok(i) => self.structs[i] = (at, admit, built),
+            Err(i) => self.structs.insert(i, (at, admit, built)),
+        }
     }
 
     pub(crate) fn slot(&self, id: ValueId) -> &StructSlot {
         let at = self.struct_at(id);
-        self.structs[at]
-            .as_ref()
-            .map(|(_, slot)| slot)
+        self.structs
+            .binary_search_by_key(&at, |(key, ..)| *key)
+            .ok()
+            .map(|i| &self.structs[i].2)
             .unwrap_or_else(|| {
                 panic!(
                     "value {} holds no plan payload for run {} of its window; its plan \
