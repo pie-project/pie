@@ -159,7 +159,9 @@ pub(crate) static OPS: &[Op] = &[
             let head_dim: u32 = a.next()?;
             result(
                 heap,
-                dsl("attn.sink", || ops::attn::sink_rows(&o, &lse, &sink, head_dim))?,
+                dsl("attn.sink_rows", || {
+                    ops::attn::sink_rows(&o, &lse, &sink, head_dim)
+                })?,
             )
         },
     },

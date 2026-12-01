@@ -166,7 +166,9 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } if self.is_decode_plan(*plan) || self.reads_out(*q) => {
+            } if self.is_decode_plan(*plan)
+                || (self.reads_out(*q) && self.attends_a_row_a_lane(*q)) =>
+            {
                 attn::arbiter::decode_with_scratch(
                     self.ctx(),
                     self.tuning(),

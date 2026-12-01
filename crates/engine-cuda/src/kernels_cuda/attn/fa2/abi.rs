@@ -393,7 +393,7 @@ pub fn make_decode_params(
         partials.indptr = p.o_indptr;
         partials.max_seq_len = shape.num_requests;
 
-        partials.seq_len = 0;
+        partials.seq_len = resolve(int_buf, info.live_requests_offset);
         partials.num_heads = shape.num_q_heads;
         partials.head_dim = shape.head_dim;
 

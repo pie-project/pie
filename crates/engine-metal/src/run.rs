@@ -2543,9 +2543,11 @@ impl<'c> Run<'c> {
     }
 
     /// Whether every `attn.paged` reading `plan` queries `Dim::Readouts` rows
-    /// (e.g. Gemma 4's shared-KV readout tail). Such a plan always builds a
-    /// decode slot so multi-token prefills still route through
-    /// [`Self::readout_plan`] rather than token-0 prefill positions.
+    /// with at most one readout row a lane (e.g. Gemma 4's shared-KV readout
+    /// tail). Such a plan always builds a decode slot so multi-token prefills
+    /// still route through [`Self::readout_plan`] rather than token-0 prefill
+    /// positions; a multi-row readout (e.g. an MTP draft window) attends
+    /// causally as a prefill.
     pub(crate) fn plan_is_readout(&self, plan: ValueId) -> bool {
         let mut any = false;
         for node in self.nodes {
@@ -2562,7 +2564,11 @@ impl<'c> Run<'c> {
                     floor,
                     ..
                 }) if *p == plan => {
-                    if !*causal || floor.is_some() || !self.reads_out(*q) {
+                    if !*causal
+                        || floor.is_some()
+                        || !self.reads_out(*q)
+                        || !self.attends_a_row_a_lane(*q)
+                    {
                         return false;
                     }
                     any = true;
@@ -2640,6 +2646,26 @@ impl<'c> Run<'c> {
             &self.values[id.0 as usize].ty,
             Ty::Tensor { shape, .. } if shape.first() == Some(&Dim::Readouts)
         )
+    }
+
+    /// Whether attention over query `id` attends one row a lane, as a decode
+    /// does: a `Dim::Lanes` query, or a `Dim::Readouts` one in a fire that
+    /// reads out at most one row a lane (Gemma 4's shared-KV tail). A lane
+    /// reading out several rows (an MTP head over its draft window) has a
+    /// query row a token, which attends causally as a prefill.
+    pub(crate) fn attends_a_row_a_lane(&self, id: ValueId) -> bool {
+        match &self.values[id.0 as usize].ty {
+            Ty::Tensor { shape, .. } => match shape.first() {
+                Some(Dim::Lanes) => true,
+                Some(Dim::Readouts) => self
+                    .fire
+                    .readout_indptr
+                    .windows(2)
+                    .all(|w| w[1].saturating_sub(w[0]) <= 1),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     pub(crate) fn prefill_plan(&self, id: ValueId) -> Ran<&PrefillPlan> {

@@ -96,6 +96,7 @@ pub struct Schedule {
     pub split_kv: bool,
     pub enable_cuda_graph: bool,
     pub kv_chunk_size_in_pages: u32,
+    pub live_requests: u32,
     pub new_batch_size: u32,
     pub padded_batch_size: usize,
     pub request_indices: Vec<i32>,
@@ -122,7 +123,7 @@ pub fn schedule(
         }
         o_indptr.push(o_indptr.last().expect("o_indptr starts with a zero") + i64::from(chunks));
     }
-    let o_indptr = narrow_all(op, "batch_decode_o_indptr", &o_indptr)?;
+    let mut o_indptr = narrow_all(op, "batch_decode_o_indptr", &o_indptr)?;
 
     let padded_batch_size = if req.enable_cuda_graph {
         ((max_grid_size / est.gdy) as usize).max(req.batch_size as usize)
@@ -138,11 +139,14 @@ pub fn schedule(
             ),
         ));
     }
+    let end = *o_indptr.last().expect("o_indptr starts with a zero");
+    o_indptr.resize(padded_batch_size + 1, end);
 
     Ok(Schedule {
         split_kv: est.split_kv,
         enable_cuda_graph: req.enable_cuda_graph,
         kv_chunk_size_in_pages: est.kv_chunk_size_in_pages,
+        live_requests: req.live.requests,
         new_batch_size: est.new_batch_size,
         padded_batch_size,
         request_indices,
@@ -180,6 +184,7 @@ fn layout(
         Some(ints.alloc(padded * 4, 16, "batch_decode_kv_tile_indices")?);
     info.o_indptr_offset = Some(ints.alloc((padded + 1) * 4, 16, "batch_decode_o_indptr")?);
     info.kv_chunk_size_ptr_offset = Some(ints.alloc(4, 1, "batch_decode_kv_chunk_size_ptr")?);
+    info.live_requests_offset = Some(ints.alloc(4, 4, "batch_decode_live_requests")?);
 
     let mut floats = AlignedAllocator::new(op, float_space);
     if sched.split_kv {
@@ -241,6 +246,15 @@ fn stage(
             i64::from(sched.kv_chunk_size_in_pages) * i64::from(page_size),
         )?,
         "batch_decode_kv_chunk_size_ptr",
+    )?;
+    staging.put_i32(
+        at(info.live_requests_offset),
+        narrow(
+            op,
+            "batch_decode_live_requests",
+            i64::from(sched.live_requests),
+        )?,
+        "batch_decode_live_requests",
     )?;
     if info.block_valid_mask_offset.is_some() {
         staging.put_bools(

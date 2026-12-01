@@ -561,6 +561,7 @@ pub struct DecodePlanInfo {
     pub o_indptr_offset: Option<u32>,
     pub block_valid_mask_offset: Option<u32>,
     pub kv_chunk_size_ptr_offset: Option<u32>,
+    pub live_requests_offset: Option<u32>,
     pub enable_cuda_graph: bool,
     pub split_kv: bool,
 }
