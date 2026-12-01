@@ -127,6 +127,13 @@ impl LoadedMetalPacks {
         let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
             return Ok(false);
         };
+        // On a recurrent window the gate prep lands over the extended rows,
+        // or hands itself to the scan that reads it (`DispatchFused`'s arm):
+        // a launch over the window's own rows would do neither, and the scan
+        // would find no extended gates.
+        if spec.symbol == "fused.gdn_gates" && run.rs_seat().is_some() {
+            return Ok(false);
+        }
 
         let bucket_rows = rows.max(1);
         let cache_key = plan_key(run, call, spec_idx, bucket_rows);
@@ -156,6 +163,25 @@ impl LoadedMetalPacks {
         let Some(plan) = plan_opt else {
             return Ok(false);
         };
+        // A kernel that updates its output in place reads it as the input it
+        // declares it may share: where the plan did not admit that alias (the
+        // input is held, or read past the match), the output is its own
+        // memory and starts as a copy of the input, as the Rust arms copy it.
+        let slots = self.slots.get(&call.symbol);
+        for (out_slot, in_slot) in &spec.inplace {
+            let (Some(out_v), Some(in_v)) = (
+                find_out_slot(call, slots, out_slot),
+                find_in_slot(call, slots, in_slot),
+            ) else {
+                continue;
+            };
+            let src = run.tensor(in_v).map_err(crate::error::kernel)?;
+            let dst = run.tensor(out_v).map_err(crate::error::kernel)?;
+            if !run.same_rows(src, dst) {
+                let copied = crate::kernels_metal::gather::concat_cols(run.ctx(), &[src], dst);
+                run.settled(copied).map_err(crate::error::kernel)?;
+            }
+        }
         self.execute_plan(run, call, cfg, &plan, bucket_rows)
     }
 
@@ -407,7 +433,7 @@ fn build_call_snapshot_from_run(
     let mut snap = CallSnapshot {
         symbol: call.symbol.clone(),
         bucket_rows: bucket_rows.max(1),
-        fan: 1,
+        fan: call_fan(run, call),
         ..Default::default()
     };
     for (idx, opt_vid) in call.ins.iter().enumerate() {
@@ -449,15 +475,32 @@ fn build_call_snapshot_from_run(
     Ok(snap)
 }
 
+/// How many rows of the call's first output one token takes: a value laid
+/// `k` rows a token (an expert select's routes) fans `k` (`call.fan`), as
+/// CUDA's `plane_fan` reads it.
+fn call_fan(run: &Run<'_>, call: &BoundCall) -> u32 {
+    let Some(out) = call.outs.iter().flatten().next() else {
+        return 1;
+    };
+    match run.values().get(out.0 as usize).map(|decl| &decl.ty) {
+        Some(poem_ir::Ty::Tensor { shape, .. }) => match shape.first() {
+            Some(poem_ir::Dim::TokensTimes(k)) => (*k).max(1),
+            _ => 1,
+        },
+        _ => 1,
+    }
+}
+
 /// What `configure(call, dev)` reads of a call, hashed: the spec, the bucket,
-/// each operand's id, width (or rows, for a column), and dtype, and every
-/// attribute. Every input of [`build_call_snapshot_from_run`] is in it, so a
+/// the fan, each operand's id, width (or rows, for a column), and dtype, and
+/// every attribute. Every input of [`build_call_snapshot_from_run`] is in it, so a
 /// cached plan is the plan this call would configure.
 fn plan_key(run: &Run<'_>, call: &BoundCall, spec_idx: usize, bucket_rows: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     spec_idx.hash(&mut h);
     bucket_rows.hash(&mut h);
+    call_fan(run, call).hash(&mut h);
     call.symbol.hash(&mut h);
     for vid in call.ins.iter().chain(call.outs.iter()) {
         vid.hash(&mut h);
@@ -517,6 +560,46 @@ fn find_attr<'a>(
 mod tests {
     use super::*;
     use poem_ir::Dtype;
+
+    /// The covers `kernels/metal/arms.poem` declares for engine-metal's Rust
+    /// arms (a configure that launches nothing): a stopgap each real manifest
+    /// replaces, so the list changes only by an edit here.
+    #[test]
+    fn the_rust_arm_declarations_are_the_pinned_list() {
+        let mut declared: Vec<&str> = crate::specs()
+            .iter()
+            .filter(|spec| {
+                matches!(&spec.impl_, KernelImpl::PoemConfigure(cfg)
+                    if cfg.variants.iter().any(|v| v.configure_fn == "_metal_arm"))
+            })
+            .map(|spec| spec.symbol.as_str())
+            .collect();
+        declared.sort_unstable();
+        assert_eq!(
+            declared,
+            [
+                "fused.hadamard",
+                "fused.hc_collapse",
+                "fused.hc_fold",
+                "fused.hc_gates",
+                "fused.index_layernorm_rope",
+                "fused.index_rope",
+                "fused.matmul_swiglu_matmul",
+                "fused.mla_latents_rope",
+                "fused.moe_bias_sum",
+                "fused.moe_sigmoid_gate_add",
+                "fused.norm_gate",
+                "fused.res_blend",
+            ]
+        );
+        // Each is one an arm fires.
+        for symbol in declared {
+            assert!(
+                crate::dispatch::fires_symbol(symbol),
+                "{symbol} is declared for a Rust arm none has"
+            );
+        }
+    }
 
     /// Every `.metal` file a built-in Metal manifest names (as `source = ...`
     /// or bound to a name first) resolves, with its includes, through the key

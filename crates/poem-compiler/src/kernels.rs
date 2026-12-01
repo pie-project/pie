@@ -686,6 +686,12 @@ mod tests {
                         spec.symbol
                     );
                 };
+                // `kernels/metal/arms.poem` declares covers engine-metal's Rust
+                // arms fire: its configure launches nothing by design (a
+                // stopgap its own test pins, each entry to become a manifest).
+                if target == "metal" && cfg.manifest_path.ends_with("arms.poem") {
+                    continue;
+                }
                 let mut call = CallSnapshot {
                     symbol: spec.symbol.clone(),
                     bucket_rows: 16,
@@ -710,7 +716,7 @@ mod tests {
                 call.dtypes.insert("beta".into(), Dtype::F32);
                 call.dtypes.insert("a_log".into(), Dtype::F32);
                 call.dtypes.insert("gates".into(), Dtype::F32);
-                if spec.symbol == "fused.rmsnorm_gated" && matches!(target, "vulkan" | "wgpu") {
+                if spec.symbol == "fused.rmsnorm_gated" && matches!(target, "vulkan" | "wgpu" | "metal") {
                     call.dtypes.insert("x".into(), Dtype::F32);
                     call.dtypes.insert("weight".into(), Dtype::F32);
                 }
@@ -760,7 +766,7 @@ mod tests {
                 call.attrs.insert("causal".into(), BoundAttr::Bool(true));
                 call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
                 if spec.symbol == "fused.gate_sigmoid_mul" {
-                    call.attrs.insert("heads".into(), BoundAttr::Bool(false));
+                    call.attrs.insert("per_head".into(), BoundAttr::Bool(false));
                 }
 
                 let dev_sm100 = DevSnapshot {
@@ -858,8 +864,17 @@ mod tests {
                                 .split("_bfloat16")
                                 .next()
                                 .unwrap_or(&pass.entry);
+                            // A macro instantiation: `host_name("P_" #name)`
+                            // with `name` the rest of the entry
+                            // (`instantiate_x(f32_bfloat16, ...)`).
+                            let pasted = pass.entry.match_indices('_').any(|(at, _)| {
+                                let (prefix, suffix) = (&pass.entry[..=at], &pass.entry[at + 1..]);
+                                src.contains(&format!("\"{prefix}\" #"))
+                                    && src.contains(&format!("({suffix},"))
+                            });
                             assert!(
                                 src.contains(&pass.entry)
+                                    || pasted
                                     || src.contains(&format!("\"{stem}_\""))
                                     || src.contains(&format!("void {stem}("))
                                     || src.contains(&format!("void {stem}<")),

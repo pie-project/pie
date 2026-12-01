@@ -1,6 +1,11 @@
 # Metal Attention Kernel Manifest (`kernels/metal/attn/attn.poem`).
 # Aligned 1:1 with real MSL `[[host_name]]` entrypoints and `[[buffer(0..N-1)]]` layouts.
 
+# The rows a call runs over: a routed value (an expert select's k rows a
+# token) holds `fan` rows a token.
+def _rows(call):
+    return call.bucket_rows * call.fan
+
 def _metal_mla_latents_bf16(call, dev):
     total = call.cols("kv_a")
     rank = call.attr("kv_lora_rank", 512)
@@ -11,7 +16,7 @@ def _metal_mla_latents_bf16(call, dev):
     return launch(
         source = "mla.metal",
         entry = "mla_latents_bfloat16",
-        grid = [call.bucket_rows, 1, 1],
+        grid = [_rows(call), 1, 1],
         block = [tg, 1, 1],
         args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), rank, rope, total, call.attr("eps", 1e-6)],
     )
