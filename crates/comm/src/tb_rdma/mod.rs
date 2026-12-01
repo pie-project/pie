@@ -2205,6 +2205,56 @@ mod tests {
     }
 
     #[test]
+    fn stray_loss_nacks_never_fail_the_link() {
+        let fabric = MockUcFabric::new();
+        let budget = Arc::new(DeviceBudgetRegistry::default());
+        let roundtrip = |a: &TbRdmaChannel, b: &TbRdmaChannel, tag: u32, p: &[u8]| {
+            std::thread::scope(|s| {
+                let h = s.spawn(|| a.send_payload(tag, p).unwrap());
+                assert_eq!(b.recv_payload(tag).unwrap(), p);
+                h.join().unwrap();
+            });
+        };
+        // 1. A NACK naming a seq the sender never posted (0, the next seq, or far
+        //    beyond) is a no-op even with abort_on_loss: nothing resent or aborted.
+        let strict = TbRdmaOptions {
+            abort_on_loss: true,
+            ..Default::default()
+        };
+        let (a, b) = connect_mock_pair(&fabric, &budget, "nack_a", "nack_b", strict);
+        roundtrip(&a, &b, 1, b"first");
+        for seq in [0u64, 2, 3, 1 << 40, u64::MAX] {
+            b.send_ctrl(&CtrlFrame::LossNack { seq }).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            a.st.lock().unwrap().fatal.is_none(),
+            "unsent-seq NACK failed the sender"
+        );
+        roundtrip(&a, &b, 2, b"still-up");
+
+        // 2. A stale NACK for a seq already consumed whose credit has not reached
+        //    the sender yet: the sender resends it over TCP and the receiver drops
+        //    the duplicate; the link stays healthy and in order.
+        let (c, d) = connect_mock_pair(
+            &fabric,
+            &budget,
+            "nack_c",
+            "nack_d",
+            TbRdmaOptions::default(),
+        );
+        roundtrip(&c, &d, 1, b"first");
+        for seq in [0u64, 1, 2, 1 << 40, u64::MAX] {
+            d.send_ctrl(&CtrlFrame::LossNack { seq }).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(c.st.lock().unwrap().fatal.is_none());
+        assert!(d.st.lock().unwrap().fatal.is_none());
+        roundtrip(&c, &d, 2, b"after-stale-nack");
+        roundtrip(&d, &c, 3, b"reverse-too");
+    }
+
+    #[test]
     fn uc_peer_death_cq_error_and_tcp_eof_map_to_fatal_disconnected() {
         let fabric = MockUcFabric::new();
         let budget = Arc::new(DeviceBudgetRegistry::default());
