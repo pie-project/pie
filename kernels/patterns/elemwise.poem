@@ -196,18 +196,20 @@ pattern_def(
 # ---------------------------------------------------------------------------
 # 9. fused.softcap
 # ---------------------------------------------------------------------------
-def _pat_softcap(p):
-    x = p.rows("x", W)
-    scaled = ops.elemwise.mul_scalar(p.f32("inv_cap"), x)
-    p.name("scaled", scaled)
-    t = ops.elemwise.tanh(scaled)
-    p.name("tanh", t)
-    y_out = ops.elemwise.mul_scalar(p.f32("cap"), t)
-    p.export("y_out", y_out)
+def _pat_softcap(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        scaled = ops.elemwise.mul_scalar(p.f32("inv_cap"), x)
+        p.name("scaled", scaled)
+        t = ops.elemwise.tanh(scaled)
+        p.name("tanh", t)
+        y_out = ops.elemwise.mul_scalar(p.f32("cap"), t)
+        p.export("y_out", y_out)
+    return trace
 
 pattern_def(
     symbol = "fused.softcap",
-    patterns = [_pat_softcap],
+    patterns = [_pat_softcap(False), _pat_softcap(True)],
     ins = ["x"],
     outs = ["y_out"],
     attrs = ["cap"],

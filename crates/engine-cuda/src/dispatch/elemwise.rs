@@ -106,28 +106,6 @@ impl Run<'_> {
 
     pub(super) fn elemwise(&self, op: &Elemwise) -> Result<(), crate::kernels_cuda::Error> {
         match op {
-            Elemwise::Act {
-                scale: Some(s),
-                x,
-                x_out,
-                s: None,
-                act: poem_ir::ActFn::Identity,
-                ..
-            } => {
-                let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
-                elemwise::pointwise::mul_scalar(self.ctx(), *s, &mut dst)
-            }
-            Elemwise::Act {
-                s: Some(s),
-                x,
-                x_out,
-                scale: None,
-                act: poem_ir::ActFn::Identity,
-                ..
-            } => {
-                let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
-                elemwise::pointwise::scale(self.ctx(), self.tensor(*s), &mut dst)
-            }
             Elemwise::Rope {
                 q,
                 k: Some(k),
@@ -416,17 +394,6 @@ impl Run<'_> {
             }
             // The pairs no builder makes.
             Elemwise::Rope { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
-            Elemwise::Act {
-                scale: Some(s),
-                x,
-                x_out,
-                s: None,
-                act: poem_ir::ActFn::Silu,
-                ..
-            } => {
-                let mut dst = self.inplace_target("elemwise.act", *x, *x_out)?;
-                elemwise::pointwise::silu_scaled(self.ctx(), *s, &mut dst)
-            }
             Elemwise::RelativeBucketBias {
                 embedding,
                 max_len,
@@ -443,56 +410,6 @@ impl Run<'_> {
                 *bidirectional,
                 &mut self.tensor(*y),
             ),
-            Elemwise::Act {
-                x,
-                x_out,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Silu,
-                ..
-            } => elemwise::pointwise::silu(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
-            Elemwise::Act {
-                x,
-                x_out,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Gelu { tanh, .. },
-                ..
-            } if *tanh => {
-                let fan = self.plane_fan(*x_out);
-                crate::kernels_cuda::linear::glu::gelu_tanh(
-                    self.ctx(),
-                    self.tensor(*x),
-                    fan,
-                    &mut self.tensor(*x_out),
-                )
-            }
-            Elemwise::Act {
-                x,
-                x_out,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Gelu { .. },
-                ..
-            } => elemwise::pointwise::gelu(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
-            Elemwise::Act {
-                x,
-                x_out,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Tanh,
-                ..
-            } => elemwise::pointwise::tanh(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
-            Elemwise::Act {
-                x,
-                x_out,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Sqrt,
-                ..
-            } => elemwise::pointwise::sqrt(self.ctx(), self.tensor(*x), &mut self.tensor(*x_out)),
-            // The forms no builder makes.
-            Elemwise::Act { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Elemwise::Binary {
                 x,
                 y,
@@ -556,7 +473,32 @@ impl Run<'_> {
                 }
             }
             Elemwise::Unary { x, op, y } => {
-                crate::floor::dispatch_unary(self.ctx(), self.tensor(*x), self.tensor(*y), *op)
+                let xt = self.tensor(*x);
+                let mut yt = self.tensor(*y);
+                let fast_dt = xt.dtype == yt.dtype
+                    && matches!(
+                        xt.dtype,
+                        poem_ir::Dtype::Bf16 | poem_ir::Dtype::F16 | poem_ir::Dtype::F32
+                    );
+                match op {
+                    poem_ir::UnaryOp::Silu if fast_dt => {
+                        elemwise::pointwise::silu(self.ctx(), xt, &mut yt)
+                    }
+                    poem_ir::UnaryOp::Gelu { tanh: true } if fast_dt => {
+                        let fan = self.plane_fan(*y);
+                        crate::kernels_cuda::linear::glu::gelu_tanh(self.ctx(), xt, fan, &mut yt)
+                    }
+                    poem_ir::UnaryOp::Gelu { tanh: false } if fast_dt => {
+                        elemwise::pointwise::gelu(self.ctx(), xt, &mut yt)
+                    }
+                    poem_ir::UnaryOp::Tanh if fast_dt => {
+                        elemwise::pointwise::tanh(self.ctx(), xt, &mut yt)
+                    }
+                    poem_ir::UnaryOp::Sqrt if fast_dt => {
+                        elemwise::pointwise::sqrt(self.ctx(), xt, &mut yt)
+                    }
+                    _ => crate::floor::dispatch_unary(self.ctx(), xt, yt, *op),
+                }
             }
             Elemwise::Select { cond, a, b, y } => {
                 let is_w = |id: poem_ir::ValueId| {

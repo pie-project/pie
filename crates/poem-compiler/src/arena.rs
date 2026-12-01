@@ -1734,12 +1734,16 @@ mod tests {
         let y = b.op(x, 64, Guard::Always); // node 0: produces arena tensor y
         let z = b.value(Def::Op(1), crate::fixture::act(64));
         b.trace.nodes.push(poem_ir::Node {
-            op: Elemwise::Act {
-                s: None,
-                x: y,
-                act: poem_ir::ActFn::Silu,
-                scale: None,
-                x_out: z,
+            op: Elemwise::Rope {
+                q: y,
+                k: None,
+                positions: x,
+                head_dim: 64,
+                theta: 10000.0,
+                turn: poem_ir::Turn::Full { interleaved: false },
+                freqs: None,
+                q_out: z,
+                k_out: None,
             }
             .into(),
             guard: Guard::Always,

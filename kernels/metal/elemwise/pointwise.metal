@@ -350,6 +350,20 @@ instantiate_clamp(float32, float)
   o[gid] = static_cast<bfloat>(x[gid]);
 }
 
+[[kernel]] void cast_bf16_to_f32(
+    const device bfloat* x [[buffer(0)]],
+    device float* o        [[buffer(1)]],
+    uint gid               [[thread_position_in_grid]]) {
+  o[gid] = static_cast<float>(x[gid]);
+}
+
+[[kernel]] void fill_float32(
+    device float* y              [[buffer(0)]],
+    const constant float& value  [[buffer(1)]],
+    uint gid                     [[thread_position_in_grid]]) {
+  y[gid] = value;
+}
+
 inline int relative_position_bucket(int d, bool bidirectional, int num_buckets, float log_ratio) {
   int bucket = 0;
   int n;
@@ -457,36 +471,22 @@ instantiate_layer_scalar(bfloat16, bfloat)
 instantiate_layer_scalar(float32, float)
 
 template <typename T>
-[[kernel]] void layer_scalar_mul_stated(
+[[kernel]] void binary_mul_row_scalar(
     const device T* x                [[buffer(0)]],
-    const constant float& scalar     [[buffer(1)]],
-    device T* out                    [[buffer(2)]],
-    uint gid                         [[thread_position_in_grid]]) {
-  const float s = static_cast<float>(static_cast<T>(scalar));
-  out[gid] = static_cast<T>(static_cast<float>(x[gid]) * s);
+    const device float* s            [[buffer(1)]],
+    device float* out                [[buffer(2)]],
+    const constant int& width        [[buffer(3)]],
+    const constant uint& s_stride    [[buffer(4)]],
+    uint2 tid                        [[thread_position_in_grid]]) {
+  const size_t i = size_t(tid.y) * size_t(width) + size_t(tid.x);
+  out[i] = static_cast<float>(x[i]) * s[size_t(tid.y) * size_t(s_stride)];
 }
 
-#define instantiate_layer_scalar_stated(name, itype)                   \
-  template [[host_name("layer_scalar_mul_stated_" #name)]]             \
-  [[kernel]] void layer_scalar_mul_stated<itype>(                      \
-      const device itype*, const constant float&, device itype*, uint);
+#define instantiate_binary_mul_row_scalar(name, itype)                 \
+  template [[host_name("binary_mul_row_scalar_" #name)]]               \
+  [[kernel]] void binary_mul_row_scalar<itype>(                        \
+      const device itype*, const device float*, device float*,         \
+      const constant int&, const constant uint&, uint2);
 
-instantiate_layer_scalar_stated(bfloat16, bfloat)
-instantiate_layer_scalar_stated(float32, float)
-
-template <typename T>
-[[kernel]] void silu_scaled(
-    device T* x                      [[buffer(0)]],
-    const constant float& scalar     [[buffer(1)]],
-    uint gid                         [[thread_position_in_grid]]) {
-  const float v = static_cast<float>(x[gid]) * scalar;
-  x[gid] = static_cast<T>(v / (1.0f + precise::exp(-v)));
-}
-
-#define instantiate_silu_scaled(name, itype)                           \
-  template [[host_name("silu_scaled_" #name)]]                         \
-  [[kernel]] void silu_scaled<itype>(                                  \
-      device itype*, const constant float&, uint);
-
-instantiate_silu_scaled(bfloat16, bfloat)
-instantiate_silu_scaled(float32, float)
+instantiate_binary_mul_row_scalar(bfloat16, bfloat)
+instantiate_binary_mul_row_scalar(float32, float)

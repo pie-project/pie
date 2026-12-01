@@ -192,7 +192,6 @@ pub fn single_token(trace: &Trace, g: &Guard) -> bool {
 /// The ops outside the layers a program carries, from the token embedding on.
 const OUTER: &[&str] = &[
     "attn.plan",
-    "elemwise.act",
     "elemwise.binary",
     "elemwise.cast",
     "elemwise.fill",
@@ -695,8 +694,7 @@ impl Body<'_, '_> {
             Operation::Elemwise(e)
                 if matches!(
                     e.name(),
-                    "elemwise.act"
-                        | "elemwise.binary"
+                    "elemwise.binary"
                         | "elemwise.cast"
                         | "elemwise.fill"
                         | "elemwise.iota"

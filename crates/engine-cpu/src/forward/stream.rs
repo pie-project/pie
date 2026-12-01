@@ -7,8 +7,8 @@
 //! voxels (or patches) in (t, h, w) order.
 
 use poem_ir::{
-    ActFn, Attn, BinaryOp, Conv, Def, Dim, Elemwise, Gather, GeomKind, InputAxis, Operands,
-    RaggedMask, RopeForm, RuntimeInput, Ty, ValueId,
+    Attn, BinaryOp, Conv, Def, Dim, Elemwise, Gather, GeomKind, InputAxis, Operands, RaggedMask,
+    RopeForm, RuntimeInput, Ty, ValueId,
 };
 
 use super::{Forward, Held, Output, Run, Values, dot, sigmoid};
@@ -110,19 +110,6 @@ fn erf(x: f32) -> f32 {
             * t
             * (-x * x).exp();
     y.copysign(x)
-}
-
-fn act(f: ActFn, x: f32) -> f32 {
-    match f {
-        ActFn::Identity => x,
-        ActFn::Silu => x * sigmoid(x),
-        ActFn::Gelu { tanh: true } => {
-            0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh())
-        }
-        ActFn::Gelu { tanh: false } => 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2)),
-        ActFn::Tanh => x.tanh(),
-        ActFn::Sqrt => x.sqrt(),
-    }
 }
 
 /// A node's value as one stream step held it ([`Forward::stream_capture`]): an input before
@@ -710,8 +697,13 @@ impl Run<'_> {
                             }
                         }
                         poem_ir::UnaryOp::Sigmoid => 1.0 / (1.0 + (-v).exp()),
-                        poem_ir::UnaryOp::Silu => act(ActFn::Silu, v),
-                        poem_ir::UnaryOp::Gelu { tanh } => act(ActFn::Gelu { tanh }, v),
+                        poem_ir::UnaryOp::Silu => v * sigmoid(v),
+                        poem_ir::UnaryOp::Gelu { tanh: true } => {
+                            0.5 * v * (1.0 + (0.797_884_6 * (v + 0.044_715 * v * v * v)).tanh())
+                        }
+                        poem_ir::UnaryOp::Gelu { tanh: false } => {
+                            0.5 * v * (1.0 + erf(v * std::f32::consts::FRAC_1_SQRT_2))
+                        }
                     })
                     .collect();
                 let rows = xs.rows;
@@ -866,23 +858,6 @@ impl Run<'_> {
                 }
                 let rows = src.rows;
                 self.put(y, rows, out)
-            }
-            Elemwise::Act {
-                s,
-                x,
-                act: f,
-                scale,
-                x_out,
-            } => {
-                let k = match (scale, s) {
-                    (Some(k), _) => k,
-                    (None, Some(s)) => self.floats(s)?.v[0],
-                    (None, None) => 1.0,
-                };
-                let xs = self.floats(x)?;
-                let out = xs.v.iter().map(|&v| act(f, v * k)).collect();
-                let rows = xs.rows;
-                self.put(x_out, rows, out)
             }
             Elemwise::RopeAxes {
                 x,

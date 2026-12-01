@@ -786,18 +786,7 @@ impl Mul<f32> for Value {
     type Output = Value;
 
     fn mul(self, rhs: f32) -> Value {
-        let y = self.rec.fresh(self.ty.clone());
-        self.rec.push(
-            poem_ir::Elemwise::Act {
-                scale: Some(rhs),
-                x: self.id,
-                x_out: y.id(),
-                s: None,
-                act: poem_ir::ActFn::Identity,
-            },
-            &[&self],
-        );
-        y
+        crate::ops::elemwise::mul_scalar(rhs, &self)
     }
 }
 

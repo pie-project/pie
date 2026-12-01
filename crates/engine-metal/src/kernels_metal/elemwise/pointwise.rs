@@ -83,7 +83,7 @@ fn activation(
 }
 
 pub fn silu(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+    const OP: &str = "elemwise.unary";
     let entry = dtype_dispatch!(OP, o.dtype, {
         Bf16 => "act_silu_bfloat16",
         F32 => "act_silu_float32",
@@ -92,7 +92,7 @@ pub fn silu(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
 }
 
 pub fn tanh(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+    const OP: &str = "elemwise.unary";
     let entry = dtype_dispatch!(OP, o.dtype, {
         Bf16 => "act_tanh_bfloat16",
         F32 => "act_tanh_float32",
@@ -101,7 +101,7 @@ pub fn tanh(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
 }
 
 pub fn sqrt(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+    const OP: &str = "elemwise.unary";
     let entry = dtype_dispatch!(OP, o.dtype, {
         Bf16 => "act_sqrt_bfloat16",
         F32 => "act_sqrt_float32",
@@ -110,7 +110,7 @@ pub fn sqrt(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
 }
 
 pub fn gelu_tanh(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+    const OP: &str = "elemwise.unary";
     let entry = dtype_dispatch!(OP, o.dtype, {
         Bf16 => "act_gelu_tanh_bfloat16",
         F32 => "act_gelu_tanh_float32",
@@ -120,7 +120,7 @@ pub fn gelu_tanh(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
 
 /// GELU through erf.
 pub fn gelu(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+    const OP: &str = "elemwise.unary";
     let entry = dtype_dispatch!(OP, o.dtype, {
         Bf16 => "act_gelu_bfloat16",
         F32 => "act_gelu_float32",
@@ -420,38 +420,56 @@ pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
     )
 }
 
-pub fn mul_scalar(ctx: &Ctx<'_>, s: f32, x: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
-    let entry = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => "layer_scalar_mul_stated_bfloat16",
-        F32 => "layer_scalar_mul_stated_float32",
-    });
+pub fn cast_bf16_to_f32(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.cast";
+    if x.dtype != Dtype::Bf16 || o.dtype != Dtype::F32 {
+        return Err(refuse(
+            OP,
+            format!("cast_bf16_to_f32 expects Bf16 -> F32, got {:?} -> {:?}", x.dtype, o.dtype),
+        ));
+    }
+    activation(ctx, OP, "cast_bf16_to_f32", x, o)
+}
+
+pub fn fill(ctx: &Ctx<'_>, value: f32, y: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.fill";
+    if y.dtype != Dtype::F32 {
+        return Err(Error::DtypeUnsupported { op: OP, dtype: y.dtype });
+    }
     ctx.fire(
-        Fire::at(FILE, entry).apply(Grid::of(elementwise(OP, x.width, x.rows)?, [256, 1, 1])),
-        &[x.arg(), s.arg(), x.arg_mut()],
+        Fire::at(FILE, "fill_float32").apply(Grid::of(elementwise(OP, y.width, y.rows)?, GROUP)),
+        &[y.arg_mut(), value.arg()],
     )
 }
 
-pub fn silu_scaled(ctx: &Ctx<'_>, s: f32, x: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+pub fn mul_scalar_row(ctx: &Ctx<'_>, x: Tensor, s: Tensor, o: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.binary";
     let entry = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => "silu_scaled_bfloat16",
-        F32 => "silu_scaled_float32",
+        Bf16 => "binary_mul_row_scalar_bfloat16",
+        F32 => "binary_mul_row_scalar_float32",
     });
+    let lanes = elementwise_rows(OP, o.width, o.rows)?;
+    let s_stride: u32 = if s.rows > 1 { 1 } else { 0 };
     ctx.fire(
-        Fire::at(FILE, entry).apply(Grid::of(elementwise(OP, x.width, x.rows)?, [256, 1, 1])),
-        &[x.arg_mut(), s.arg()],
+        Fire::at(FILE, entry).apply(Grid::of(lanes, [lanes[0].min(256), 1, 1])),
+        &[
+            x.arg(),
+            s.arg(),
+            o.arg_mut(),
+            stated(OP, o.width)?.arg(),
+            s_stride.arg(),
+        ],
     )
 }
 
-pub fn scale(ctx: &Ctx<'_>, s: Tensor, x: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
-    let entry = dtype_dispatch!(OP, x.dtype, {
+pub fn scale_out(ctx: &Ctx<'_>, s: Tensor, x: Tensor, o: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.binary";
+    let entry = dtype_dispatch!(OP, o.dtype, {
         Bf16 => "layer_scalar_mul_bfloat16",
         F32 => "layer_scalar_mul_float32",
     });
     ctx.fire(
-        Fire::at(FILE, entry).apply(Grid::of(elementwise(OP, x.width, x.rows)?, [256, 1, 1])),
-        &[x.arg(), s.arg(), x.arg_mut()],
+        Fire::at(FILE, entry).apply(Grid::of(elementwise(OP, o.width, o.rows)?, [256, 1, 1])),
+        &[x.arg(), s.arg(), o.arg_mut()],
     )
 }

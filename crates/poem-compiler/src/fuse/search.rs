@@ -28,7 +28,6 @@ pub(super) enum OpTag {
     None,
     Binary(poem_ir::BinaryOp),
     Unary(std::mem::Discriminant<poem_ir::UnaryOp>),
-    Act(std::mem::Discriminant<poem_ir::ActFn>),
     Reduce(poem_ir::ReduceOp),
 }
 
@@ -37,9 +36,6 @@ pub(super) fn op_tag(op: &Operation) -> OpTag {
         Operation::Elemwise(poem_ir::Elemwise::Binary { op, .. }) => OpTag::Binary(*op),
         Operation::Elemwise(poem_ir::Elemwise::Unary { op, .. }) => {
             OpTag::Unary(std::mem::discriminant(op))
-        }
-        Operation::Elemwise(poem_ir::Elemwise::Act { act, .. }) => {
-            OpTag::Act(std::mem::discriminant(act))
         }
         Operation::Elemwise(poem_ir::Elemwise::Reduce { op, .. }) => OpTag::Reduce(*op),
         _ => OpTag::None,
@@ -69,7 +65,6 @@ fn anchor_rank(op: &Operation) -> u8 {
         Operation::Elemwise(poem_ir::Elemwise::Fill { .. }) => 6,
         Operation::Elemwise(poem_ir::Elemwise::Cast { .. }) => 5,
         Operation::Elemwise(poem_ir::Elemwise::Binary { .. }) => 4,
-        Operation::Elemwise(poem_ir::Elemwise::Act { .. }) => 3,
         Operation::Elemwise(poem_ir::Elemwise::Unary { .. }) => 2,
         Operation::Elemwise(poem_ir::Elemwise::Reduce { .. }) => 1,
         _ => 0,

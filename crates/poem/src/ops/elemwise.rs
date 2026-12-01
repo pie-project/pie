@@ -14,51 +14,25 @@ pub use crate::rope::RopeScaling;
 use crate::Recorder;
 
 pub fn mul_scalar(s: f32, x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            scale: Some(s),
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            act: poem_ir::ActFn::Identity,
-        },
-        &[x],
-    );
-    x_out
+    let dt = x.dtype();
+    let k = fill(x, s);
+    let y = mul(x, &k);
+    if dt == Dtype::F32 { y } else { cast(&y, dt) }
 }
 
 pub fn silu_scaled(s: f32, x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            scale: Some(s),
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            act: poem_ir::ActFn::Silu,
-        },
-        &[x],
-    );
-    x_out
+    let dt = x.dtype();
+    let k = fill(x, s);
+    let scaled = mul(x, &k);
+    let act = unary(&scaled, poem_ir::UnaryOp::Silu);
+    if dt == Dtype::F32 { act } else { cast(&act, dt) }
 }
 
 pub fn scale(s: &Weight, x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            s: Some(r.weight(s)),
-            x: x.id(),
-            x_out: x_out.id(),
-            scale: None,
-            act: poem_ir::ActFn::Identity,
-        },
-        &[x],
-    );
-    x_out
+    let sw = x.rec().weight_value(s);
+    let dt = x.dtype();
+    let y = mul(x, &sw);
+    if y.dtype() == dt { y } else { cast(&y, dt) }
 }
 
 /// `q`'s heads, and `k`'s where given, turned by their `positions` as
@@ -173,67 +147,19 @@ pub fn relative_bucket_bias(
 }
 
 pub fn silu(x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            scale: None,
-            act: poem_ir::ActFn::Silu,
-        },
-        &[x],
-    );
-    x_out
+    unary(x, poem_ir::UnaryOp::Silu)
 }
 
 pub fn gelu(x: &Value, tanh: bool) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            scale: None,
-            act: poem_ir::ActFn::Gelu { tanh },
-        },
-        &[x],
-    );
-    x_out
+    unary(x, poem_ir::UnaryOp::Gelu { tanh })
 }
 
 pub fn tanh(x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            scale: None,
-            act: poem_ir::ActFn::Tanh,
-        },
-        &[x],
-    );
-    x_out
+    unary(x, poem_ir::UnaryOp::Tanh)
 }
 
 pub fn sqrt(x: &Value) -> Value {
-    let r = x.rec();
-    let x_out = r.fresh(x.ty().clone());
-    r.push(
-        Elemwise::Act {
-            x: x.id(),
-            x_out: x_out.id(),
-            s: None,
-            scale: None,
-            act: poem_ir::ActFn::Sqrt,
-        },
-        &[x],
-    );
-    x_out
+    unary(x, poem_ir::UnaryOp::Sqrt)
 }
 
 fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {

@@ -170,11 +170,6 @@ fn find_hc_gates_attrs(nodes: &[Node]) -> (u32, f32, f32, u32, bool) {
             continue;
         };
         let Some((a, tail_start)) = (match rest.get(sig2 + 1).map(|n| &n.op) {
-            Some(Operation::Elemwise(Elemwise::Act {
-                act: poem_ir::ActFn::Identity,
-                scale: Some(a),
-                ..
-            })) => Some((*a, sig2 + 2)),
             Some(Operation::Elemwise(Elemwise::Fill { value: a, .. })) => Some((*a, sig2 + 2)),
             _ => None,
         }) else {

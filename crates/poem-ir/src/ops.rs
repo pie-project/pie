@@ -17,7 +17,7 @@ pub use attn::{Attn, Blocks, IndexScore, RaggedMask, Relative, SinkMatch, decode
 pub use collective::{Collective, CommId};
 pub use conv::{Conv, GridRule, TimePad, VoxelSegment};
 pub use elemwise::{
-    ActFn, BinaryOp, Elemwise, GateActivation, GatedResidualAddMatch, LayernormMatch, MropeForm,
+    BinaryOp, Elemwise, GateActivation, GatedResidualAddMatch, LayernormMatch, MropeForm,
     NormAxis, NormGateMatch, NormGateNext, NormWeight, ReduceAxis, ReduceOp, ResBlendMatch,
     RmsnormGatedMatch, RmsnormMatch, RopeForm, RopeFreqs, SinusoidMatch, Turn, UnaryOp, Yarn,
     decode_add_bias, decode_gated_residual_add, decode_layernorm, decode_layernorm_prefix,

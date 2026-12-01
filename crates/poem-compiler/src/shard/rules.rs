@@ -3,8 +3,8 @@
 //! weight or a cache the ranks split.
 
 use poem_ir::{
-    ActFn, Attn, BinaryOp, Dim, Elemwise, Gather, Linear, Operands, Operation, RaggedMask,
-    ReduceAxis, ReduceOp, Shard, Ty, UnaryOp, ValueId,
+    Attn, BinaryOp, Dim, Elemwise, Gather, Linear, Operands, Operation, RaggedMask, ReduceAxis,
+    ReduceOp, Shard, Ty, UnaryOp, ValueId,
 };
 
 use super::{Block, Dist, Pass};
@@ -116,8 +116,9 @@ const HEAD_PAIR: &str = "heads";
 /// How op `name` splits by head or channel, if it does.
 fn heads(name: &str) -> Option<Heads> {
     Some(match name {
-        "elemwise.act" | "elemwise.rope_axes" | "gather.rows" | "gather.pack_rows"
-        | "gather.unpack_rows" => Heads::of(&["x"], &[]),
+        "elemwise.rope_axes" | "gather.rows" | "gather.pack_rows" | "gather.unpack_rows" => {
+            Heads::of(&["x"], &[])
+        }
         // q, and k where the rotation turns one.
         "elemwise.rope" => Heads::of(&["q", "k"], &[]),
         "gather.split_cols" => Heads::of(&["x"], &["widths"]),
@@ -278,14 +279,6 @@ pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
 }
 
 pub(super) fn rule(op: &Operation) -> Rule {
-    // A scale (the identity times a scalar) is linear in what it scales.
-    if let Operation::Elemwise(Elemwise::Act {
-        act: ActFn::Identity,
-        ..
-    }) = op
-    {
-        return Rule::Linear { follow: &["x"] };
-    }
     // A product contracts with its weight's split, its activations quantized
     // or not: one that quantizes them does so on each rank's share.
     if let Operation::Linear(Linear::Matmul { .. }) = op {
@@ -604,21 +597,54 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
                         unreachable!("Rule::ReduceSum only applies to Elemwise::Reduce");
                     };
                     let ty = pass.trace.values[y.0 as usize].ty.clone();
-                    let raw = pass.value(ty, Dist::Partial);
+                    let raw = pass.value(ty.clone(), Dist::Partial);
                     pass.pending.push(Operation::Elemwise(Elemwise::Reduce {
                         x,
                         op: rop,
                         axis: ReduceAxis::Row,
                         y: raw,
                     }));
+                    let fill_ty = match &ty {
+                        Ty::Tensor { shape, .. } => Ty::Tensor {
+                            shape: vec![shape[0], Dim::Const(1)],
+                            dtype: poem_ir::Dtype::F32,
+                        },
+                        other => other.clone(),
+                    };
+                    let k = pass.value(fill_ty, Dist::Whole);
+                    pass.pending.push(Operation::Elemwise(Elemwise::Fill {
+                        like: raw,
+                        width: 1,
+                        value: 1.0 / factor,
+                        y: k,
+                    }));
+                    if matches!(ty, Ty::Tensor { dtype: poem_ir::Dtype::F32, .. }) {
+                        return Ok((
+                            Operation::Elemwise(Elemwise::Binary {
+                                x: raw,
+                                y: k,
+                                op: BinaryOp::Mul,
+                                z: y,
+                            }),
+                            vec![Dist::Partial; outs.len()],
+                        ));
+                    }
+                    let mul_ty = match &ty {
+                        Ty::Tensor { shape, .. } => Ty::Tensor {
+                            shape: shape.clone(),
+                            dtype: poem_ir::Dtype::F32,
+                        },
+                        other => other.clone(),
+                    };
+                    let scaled = pass.value(mul_ty, Dist::Partial);
+                    pass.pending.push(Operation::Elemwise(Elemwise::Binary {
+                        x: raw,
+                        y: k,
+                        op: BinaryOp::Mul,
+                        z: scaled,
+                    }));
                     return Ok((
-                        Operation::Elemwise(Elemwise::Act {
-                            s: None,
-                            x: raw,
-                            act: ActFn::Identity,
-                            scale: Some(1.0 / factor),
-                            x_out: y,
-                        }),
+                        Operation::Elemwise(Elemwise::Cast { x: scaled, y }),
                         vec![Dist::Partial; outs.len()],
                     ));
                 }

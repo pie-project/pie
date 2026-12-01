@@ -487,12 +487,10 @@ mod tests {
                 },
             ],
             nodes: vec![Node {
-                op: poem_ir::Elemwise::Act {
-                    s: None,
+                op: poem_ir::Elemwise::Unary {
                     x: ValueId(0),
-                    act: poem_ir::ActFn::Silu,
-                    scale: None,
-                    x_out: ValueId(2),
+                    op: poem_ir::UnaryOp::Silu,
+                    y: ValueId(2),
                 }
                 .into(),
                 guard: poem_ir::Guard::Always,

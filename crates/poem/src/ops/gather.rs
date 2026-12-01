@@ -169,19 +169,14 @@ pub fn split_q_gate(packed: &Value, head_dim: u32) -> (Value, Value) {
 
 pub fn split_rows(x: &Value, width: u32) -> (Value, Value) {
     let r = x.rec();
-    if r.is_pattern() {
+    if r.is_pattern() && crate::pattern::Attr::is_u32_sentinel(width) {
         let rest = x.width().saturating_sub(u64::from(width));
         let left = r.fresh(tensor(x.rows(), width, x.dtype()));
         let right = r.fresh(tensor(x.rows(), rest, x.dtype()));
-        let widths = if crate::pattern::Attr::is_u32_sentinel(width) {
-            vec![width, crate::pattern::Attr::ANY_U32]
-        } else {
-            vec![crate::pattern::Attr::ANY_U32, crate::pattern::Attr::ANY_U32]
-        };
         r.push(
             Gather::SplitCols {
                 x: x.id(),
-                widths,
+                widths: vec![width, crate::pattern::Attr::ANY_U32],
                 outs: vec![left.id(), right.id()],
             },
             &[x],

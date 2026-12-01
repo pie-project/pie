@@ -1745,7 +1745,7 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use poem_ir::{ActFn, Output as IrOutput, Param, ParamLayout, ParamPlacement};
+    use poem_ir::{Output as IrOutput, Param, ParamLayout, ParamPlacement, UnaryOp};
 
     #[test]
     fn fused_region_runs_through_poem_loop_interpreter() {
@@ -1805,12 +1805,10 @@ mod tests {
         });
         let a = push_val(&mut trace, Def::Op(1), Dim::Tokens, w, Dtype::Bf16);
         trace.nodes.push(poem_ir::Node {
-            op: Operation::Elemwise(Elemwise::Act {
-                s: None,
+            op: Operation::Elemwise(Elemwise::Unary {
                 x: e,
-                act: ActFn::Silu,
-                scale: None,
-                x_out: a,
+                op: UnaryOp::Silu,
+                y: a,
             }),
             guard: Guard::Always,
         });

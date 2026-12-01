@@ -115,7 +115,7 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
     let fused = fuse(mid);
     assert_eq!(
         ops(&fused),
-        ["fused.hc_fold_pre", "elemwise.act", "fused.hc_fold"]
+        ["fused.hc_fold_pre", "elemwise.unary", "fused.hc_fold"]
     );
 
     // The first sublayer's streams are the embedding's, expanded: no fold
@@ -131,7 +131,7 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
         [
             "gather.concat_cols",
             "fused.hc_pre",
-            "elemwise.act",
+            "elemwise.unary",
             "fused.hc_fold"
         ]
     );
@@ -179,7 +179,7 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
             "elemwise.binary",
             "elemwise.cast",
             "fused.hc_pre",
-            "elemwise.act",
+            "elemwise.unary",
             "fused.hc_fold"
         ]
     );

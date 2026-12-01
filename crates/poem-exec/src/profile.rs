@@ -205,7 +205,7 @@ mod tests {
 
         let before = profile_uncovered(&trace, 2);
         assert_eq!(before.len(), 1);
-        assert_eq!(before[0].op_names[0], "elemwise.act");
+        assert_eq!(before[0].op_names[0], "elemwise.unary");
         assert_eq!(before[0].op_names.len(), total);
         assert_eq!(before[0].occurrences, vec![0..(total as u32)]);
         assert_eq!(before[0].total_ops(), total);

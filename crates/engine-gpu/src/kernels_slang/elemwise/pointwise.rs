@@ -135,7 +135,7 @@ pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
 
 /// `x *= s`, `s` rounded as `x` holds it.
 pub fn mul_scalar(ctx: &Ctx<'_>, s: f32, x: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+    const OP: &str = "elemwise.unary";
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "elemwise_pointwise_scale_bf16",
         F32 => "elemwise_pointwise_scale_f32",
@@ -149,7 +149,7 @@ pub fn mul_scalar(ctx: &Ctx<'_>, s: f32, x: Tensor) -> Result<(), Error> {
 
 /// `x *= s[0]`.
 pub fn scale(ctx: &Ctx<'_>, s: Tensor, x: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+    const OP: &str = "elemwise.unary";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_pointwise_scale_read_bf16" });
     let (n, grid) = flat(OP, x)?;
     ctx.fire(
@@ -160,12 +160,12 @@ pub fn scale(ctx: &Ctx<'_>, s: Tensor, x: Tensor) -> Result<(), Error> {
 
 /// `x = silu(x * s)`.
 pub fn silu_scaled(ctx: &Ctx<'_>, s: f32, x: Tensor) -> Result<(), Error> {
-    silu_at(ctx, "elemwise.act", s, x)
+    silu_at(ctx, "elemwise.unary", s, x)
 }
 
 /// `x = silu(x)`.
 pub fn silu(ctx: &Ctx<'_>, x: Tensor) -> Result<(), Error> {
-    silu_at(ctx, "elemwise.act", 1.0, x)
+    silu_at(ctx, "elemwise.unary", 1.0, x)
 }
 
 fn silu_at(ctx: &Ctx<'_>, op: &'static str, s: f32, x: Tensor) -> Result<(), Error> {
@@ -181,7 +181,7 @@ fn silu_at(ctx: &Ctx<'_>, op: &'static str, s: f32, x: Tensor) -> Result<(), Err
 }
 
 pub fn sqrt(ctx: &Ctx<'_>, x: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+    const OP: &str = "elemwise.unary";
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "elemwise_pointwise_sqrt_bf16",
         F32 => "elemwise_pointwise_sqrt_f32",
@@ -195,7 +195,7 @@ pub fn sqrt(ctx: &Ctx<'_>, x: Tensor) -> Result<(), Error> {
 
 /// `x = tanh(x)`.
 pub fn tanh(ctx: &Ctx<'_>, x: Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+    const OP: &str = "elemwise.unary";
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "elemwise_pointwise_tanh_bf16",
         F32 => "elemwise_pointwise_tanh_f32",
@@ -209,7 +209,7 @@ pub fn tanh(ctx: &Ctx<'_>, x: Tensor) -> Result<(), Error> {
 
 /// `x = gelu(x)`, exact (erf) or with `tanh`'s approximation.
 pub fn gelu(ctx: &Ctx<'_>, x: Tensor, tanh: bool) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
+    const OP: &str = "elemwise.unary";
     let entry = if tanh {
         dtype_dispatch!(OP, x.dtype, {
             Bf16 => "elemwise_pointwise_gelu_tanh_bf16",

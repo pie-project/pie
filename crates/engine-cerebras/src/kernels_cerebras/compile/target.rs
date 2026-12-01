@@ -153,11 +153,41 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                 }) => {
                     tied = Some(*w) == table;
                 }
-                Operation::Elemwise(Elemwise::Act {
-                    act: poem_ir::ActFn::Identity,
-                    scale: Some(cap),
+                Operation::Elemwise(Elemwise::Unary {
+                    op: poem_ir::UnaryOp::Tanh,
+                    y: t,
                     ..
-                }) if *cap > 1.0 => softcap = Some(*cap),
+                }) => {
+                    if let (
+                        Some(poem_ir::Node {
+                            op:
+                                Operation::Elemwise(Elemwise::Fill {
+                                    like,
+                                    width: 1,
+                                    value: cap,
+                                    y: k,
+                                }),
+                            ..
+                        }),
+                        Some(poem_ir::Node {
+                            op:
+                                Operation::Elemwise(Elemwise::Binary {
+                                    x,
+                                    y,
+                                    op: poem_ir::BinaryOp::Mul,
+                                    ..
+                                }),
+                            ..
+                        }),
+                    ) = (trace.nodes.get(at + 1), trace.nodes.get(at + 2))
+                        && *like == *t
+                        && *x == *t
+                        && *y == *k
+                        && *cap > 1.0
+                    {
+                        softcap = Some(*cap);
+                    }
+                }
                 Operation::Gather(Gather::Slice { width, .. }) => ple = Some(*width),
                 _ => {}
             }

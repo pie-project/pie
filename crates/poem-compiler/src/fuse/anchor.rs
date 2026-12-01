@@ -559,8 +559,7 @@ fn over_pieces(
                     || rows(piece).is_some_and(|r| chain::joins_narrow(trace, node, r)))
         }
         Operation::Elemwise(
-            Elemwise::Act { .. }
-            | Elemwise::Binary { .. }
+            Elemwise::Binary { .. }
             | Elemwise::Cast { .. }
             | Elemwise::Unary { .. }
             | Elemwise::Fill { .. },

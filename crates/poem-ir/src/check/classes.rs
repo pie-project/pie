@@ -657,12 +657,10 @@ mod tests {
             let node = self.trace.nodes.len() as u32;
             let y = self.value(Def::Op(node));
             self.trace.nodes.push(Node {
-                op: Elemwise::Act {
-                    scale: Some(2.0),
+                op: Elemwise::Unary {
                     x,
-                    x_out: y,
-                    s: None,
-                    act: poem_ir::ActFn::Identity,
+                    op: poem_ir::UnaryOp::Silu,
+                    y,
                 }
                 .into(),
                 guard,

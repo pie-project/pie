@@ -119,7 +119,7 @@ fn a_value_read_past_the_match_keeps_the_pair_apart() {
             "elemwise.cast",
             "elemwise.binary",
             "elemwise.cast",
-            "elemwise.act",
+            "elemwise.unary",
         ]
     );
 }
@@ -133,7 +133,7 @@ fn an_op_between_the_pair_stays_ahead_of_the_fused_one() {
     });
     assert_eq!(
         ops(&fuse(t, &["fused.matmul_bias"])),
-        ["elemwise.act", "fused.matmul_bias"]
+        ["elemwise.unary", "fused.matmul_bias"]
     );
 }
 
@@ -142,14 +142,22 @@ fn an_op_that_overwrites_what_the_match_reads_keeps_it_in_place() {
     let t = trace(|p| {
         let act = p.rows("act", 64);
         let y = linear::matmul(&act, &p.weight("w", [64, 64]));
-        elemwise::silu(&act);
+        elemwise::rope(
+            &act,
+            &p.indices("pos"),
+            64,
+            10_000.0,
+            poem_ir::Turn::Full { interleaved: false },
+            None,
+            None,
+        );
         elemwise::add_bias(&p.weight("bias", [64]), &y);
     });
     assert_eq!(
         ops(&fuse(t, &["fused.matmul_bias"])),
         [
             "linear.matmul",
-            "elemwise.act",
+            "elemwise.rope",
             "elemwise.cast",
             "elemwise.binary",
             "elemwise.cast",
@@ -200,7 +208,7 @@ fn a_dense_mlp_whose_intermediate_is_read_elsewhere_stays_apart() {
             "elemwise.binary",
             "elemwise.cast",
             "linear.matmul",
-            "elemwise.act"
+            "elemwise.unary"
         ]
     );
 }
@@ -242,7 +250,7 @@ fn the_qkv_write_folds_when_its_norms_share_an_epsilon() {
     );
     assert_eq!(
         ops(&fused),
-        ["fused.qkv_fused_qknorm_rope_vnorm_write", "elemwise.act"]
+        ["fused.qkv_fused_qknorm_rope_vnorm_write", "elemwise.unary"]
     );
     let slice = fused.first_cover_nodes();
     assert!(matches!(
@@ -323,7 +331,7 @@ fn the_scaleless_unturned_qkv_write_folds() {
     );
     assert_eq!(
         ops(&fused),
-        ["fused.qkv_fused_qknorm_rope_vnorm_write", "elemwise.act"]
+        ["fused.qkv_fused_qknorm_rope_vnorm_write", "elemwise.unary"]
     );
     let slice = fused.first_cover_nodes();
     assert!(
@@ -370,7 +378,7 @@ fn the_unnormed_partly_turned_qkv_write_folds() {
         );
         assert_eq!(
             ops(&fused),
-            ["fused.qkv_fused_qknorm_rope_vnorm_write", "elemwise.act"]
+            ["fused.qkv_fused_qknorm_rope_vnorm_write", "elemwise.unary"]
         );
     }
 }
@@ -448,7 +456,7 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
     let kernels = ["fused.pool_attention", "fused.lse_sink"];
     for selected in [true, false] {
         let fused = fuse(layer(selected, true), &kernels);
-        assert_eq!(ops(&fused), ["fused.pool_attention", "elemwise.act"]);
+        assert_eq!(ops(&fused), ["fused.pool_attention", "elemwise.unary"]);
         let slice = fused.first_cover_nodes();
         assert_eq!(slice.len(), 45);
         assert_eq!(
@@ -463,7 +471,7 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
     }
     assert_eq!(
         ops(&fuse(layer(false, false), &kernels)),
-        ["fused.lse_sink", "elemwise.act"]
+        ["fused.lse_sink", "elemwise.unary"]
     );
 }
 
@@ -490,7 +498,7 @@ fn a_sink_folds_onto_the_attention_whose_log_sum_exp_it_reads() {
     };
     for window in [Some(128), None] {
         let fused = fuse(sinked(window, false), &["fused.lse_sink"]);
-        assert_eq!(ops(&fused), ["fused.lse_sink", "elemwise.act"]);
+        assert_eq!(ops(&fused), ["fused.lse_sink", "elemwise.unary"]);
         let slice = fused.first_cover_nodes();
         assert_eq!(slice[0].op.name(), "attn.paged");
         assert!(poem_ir::decode_sink(&slice[1..]).is_some());
@@ -512,7 +520,7 @@ fn a_projection_cut_into_two_halves_lands_as_one_fused_op() {
     });
     assert_eq!(
         ops(&fuse(t, &["fused.matmul_split_rows"])),
-        ["fused.matmul_split_rows", "elemwise.act", "elemwise.act"]
+        ["fused.matmul_split_rows", "elemwise.unary", "elemwise.unary"]
     );
 }
 
@@ -559,8 +567,8 @@ fn qwens_attention_prologue_lands_as_one_fused_op() {
         )),
         [
             "fused.q_gate_norm_rope_append",
-            "elemwise.act",
-            "elemwise.act"
+            "elemwise.unary",
+            "elemwise.unary"
         ]
     );
 }
@@ -596,7 +604,7 @@ fn deepseeks_norm_and_tail_rotation_land_as_one_op() {
         elemwise::silu(&q);
     });
     let fused = fuse(q, &kernels);
-    assert_eq!(ops(&fused), ["fused.norm_rope", "elemwise.act"]);
+    assert_eq!(ops(&fused), ["fused.norm_rope", "elemwise.unary"]);
     let slice = fused.first_cover_nodes();
     assert!(matches!(
         poem_ir::decode_rmsnorm_ops_prefix(slice),
@@ -643,7 +651,7 @@ fn deepseeks_norm_and_tail_rotation_land_as_one_op() {
     });
     assert_eq!(
         ops(&fuse(plane, &kernels)),
-        ["fused.norm_rope", "elemwise.act"]
+        ["fused.norm_rope", "elemwise.unary"]
     );
     // A row of several heads normed whole is not a head's norm.
     let wide = trace(|p| {
@@ -668,7 +676,7 @@ fn deepseeks_norm_and_tail_rotation_land_as_one_op() {
     });
     let wide_ops = ops(&fuse(wide, &kernels));
     assert!(!wide_ops.iter().any(|o| o == "fused.norm_rope"));
-    assert_eq!(&wide_ops[wide_ops.len() - 2..], ["elemwise.rope", "elemwise.act"]);
+    assert_eq!(&wide_ops[wide_ops.len() - 2..], ["elemwise.rope", "elemwise.unary"]);
 }
 
 #[test]
@@ -748,14 +756,14 @@ fn a_hyper_connection_pre_mix_lands_as_one_op() {
     ];
     assert_eq!(
         ops(&fuse(sublayer(false), &all)),
-        ["fused.hc_pre", "elemwise.act", "fused.hc_fold"]
+        ["fused.hc_pre", "elemwise.unary", "fused.hc_fold"]
     );
     assert_eq!(
         ops(&fuse(sublayer(false), &all[1..])),
         [
             "fused.hc_prenorm_project",
             "fused.hc_gates_norm",
-            "elemwise.act",
+            "elemwise.unary",
             "fused.hc_fold"
         ]
     );
@@ -870,7 +878,7 @@ fn deepseeks_q_and_kv_plane_land_as_one_op() {
             "linear.matmul",
             "linear.matmul",
             "fused.norm_rope_pair",
-            "elemwise.act"
+            "elemwise.unary"
         ]
     );
 }
@@ -929,12 +937,12 @@ fn deepseeks_attention_lands_its_output_turned_back() {
         elemwise::silu(&turned);
     });
     let fused = fuse(layer, &["fused.pool_attention"]);
-    assert_eq!(ops(&fused), ["fused.pool_attention", "elemwise.act"]);
+    assert_eq!(ops(&fused), ["fused.pool_attention", "elemwise.unary"]);
     let slice = fused.first_cover_nodes();
-    assert_eq!(slice.len(), 35);
+    assert_eq!(slice.len(), 46);
     assert!(
         matches!(
-            slice[34].op,
+            slice[45].op,
             poem_ir::Operation::Elemwise(poem_ir::Elemwise::Rope {
                 k: None,
                 turn: poem_ir::Turn::Last { inverse: true, .. },
@@ -979,7 +987,7 @@ fn an_index_ranking_lands_its_queries_turn() {
     });
     assert_eq!(
         ops(&fuse(t, &["fused.index_topk_rope"])),
-        ["fused.index_topk_rope", "elemwise.act"]
+        ["fused.index_topk_rope", "elemwise.unary"]
     );
 }
 
@@ -1056,7 +1064,7 @@ fn a_matmul_and_the_split_of_its_row_fold_into_one_op() {
     );
     assert_eq!(
         ops(&fused),
-        ["fused.matmul_split_rows", "elemwise.act", "elemwise.act"]
+        ["fused.matmul_split_rows", "elemwise.unary", "elemwise.unary"]
     );
 }
 
@@ -1097,7 +1105,7 @@ fn an_mhc_norm_read_elsewhere_stays_written() {
         "normed read elsewhere must not fuse: {:?}",
         ops(&fused)
     );
-    assert_eq!(ops(&fused).last().map(String::as_str), Some("elemwise.act"));
+    assert_eq!(ops(&fused).last().map(String::as_str), Some("elemwise.unary"));
 }
 
 /// One gated-delta decode step (one key head, two value heads of 128), the
@@ -1132,7 +1140,7 @@ fn a_gated_delta_step_folds_into_one_launch() {
         }),
         &["fused.gdn_step"],
     );
-    assert_eq!(ops(&fused), ["fused.gdn_step", "elemwise.act"]);
+    assert_eq!(ops(&fused), ["fused.gdn_step", "elemwise.unary"]);
     let slice = fused.first_cover_nodes();
     assert!(matches!(
         slice[1].op,
@@ -1161,7 +1169,7 @@ fn a_gated_delta_step_whose_conv_is_read_elsewhere_stays_apart() {
             "ssm.causal_conv1d",
             "fused.gdn_gates",
             "ssm.gated_delta",
-            "elemwise.act"
+            "elemwise.unary"
         ]
     );
 }
@@ -1236,8 +1244,8 @@ fn a_residual_norm_before_a_dense_mlp_folds_with_it() {
         ops(&fused),
         [
             "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
-            "elemwise.act",
-            "elemwise.act"
+            "elemwise.unary",
+            "elemwise.unary"
         ]
     );
 }

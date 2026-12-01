@@ -54,54 +54,58 @@ impl Run<'_> {
             Elemwise::Rope { freqs: Some(_), .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Silu,
-                ..
-            } => elemwise::pointwise::silu(self.ctx(), self.tensor(*x)?, self.tensor(*x)?),
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Gelu { tanh, .. },
-                ..
-            } if *tanh => {
-                elemwise::pointwise::gelu_tanh(self.ctx(), self.tensor(*x)?, self.tensor(*x)?)
+            Elemwise::Unary { x, op: uop, y } => {
+                let xt = self.tensor(*x)?;
+                let yt = self.tensor(*y)?;
+                match uop {
+                    poem_ir::UnaryOp::Silu => elemwise::pointwise::silu(self.ctx(), xt, yt),
+                    poem_ir::UnaryOp::Gelu { tanh: true } => {
+                        elemwise::pointwise::gelu_tanh(self.ctx(), xt, yt)
+                    }
+                    poem_ir::UnaryOp::Gelu { tanh: false } => {
+                        elemwise::pointwise::gelu(self.ctx(), xt, yt)
+                    }
+                    poem_ir::UnaryOp::Tanh => elemwise::pointwise::tanh(self.ctx(), xt, yt),
+                    poem_ir::UnaryOp::Sqrt => elemwise::pointwise::sqrt(self.ctx(), xt, yt),
+                    _ => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+                }
             }
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Gelu { .. },
-                ..
-            } => elemwise::pointwise::gelu(self.ctx(), self.tensor(*x)?, self.tensor(*x)?),
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Tanh,
-                ..
-            } => elemwise::pointwise::tanh(self.ctx(), self.tensor(*x)?, self.tensor(*x)?),
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Sqrt,
-                ..
-            } => elemwise::pointwise::sqrt(self.ctx(), self.tensor(*x)?, self.tensor(*x)?),
             Elemwise::Binary {
                 x,
                 y,
                 z,
                 op: binary,
             } => {
+                let xt = self.tensor(*x)?;
+                let yt = self.tensor(*y)?;
+                let zt = self.tensor(*z)?;
+                let same_shape_dtype = xt.dtype == zt.dtype
+                    && yt.dtype == zt.dtype
+                    && xt.rows == zt.rows
+                    && xt.width == zt.width
+                    && yt.rows == zt.rows
+                    && yt.width == zt.width;
+                if matches!(binary, poem_ir::BinaryOp::Mul) && !same_shape_dtype {
+                    if yt.rows == 1
+                        && yt.width == 1
+                        && xt.rows == zt.rows
+                        && xt.width == zt.width
+                        && xt.dtype == yt.dtype
+                        && xt.dtype == zt.dtype
+                    {
+                        return elemwise::pointwise::scale_out(self.ctx(), yt, xt, zt);
+                    }
+                    if yt.width == 1
+                        && (yt.rows == 1 || yt.rows == zt.rows)
+                        && yt.dtype == poem_ir::Dtype::F32
+                        && zt.dtype == poem_ir::Dtype::F32
+                        && xt.rows == zt.rows
+                        && xt.width == zt.width
+                    {
+                        return elemwise::pointwise::mul_scalar_row(self.ctx(), xt, yt, zt);
+                    }
+                    return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
+                }
                 let f = match binary {
                     poem_ir::BinaryOp::Add => elemwise::pointwise::add,
                     poem_ir::BinaryOp::Mul => elemwise::pointwise::mul,
@@ -109,12 +113,7 @@ impl Run<'_> {
                     poem_ir::BinaryOp::Mod => elemwise::pointwise::modulo,
                     _ => return Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
                 };
-                f(
-                    self.ctx(),
-                    self.tensor(*x)?,
-                    self.tensor(*y)?,
-                    self.tensor(*z)?,
-                )
+                f(self.ctx(), xt, yt, zt)
             }
             Elemwise::Cast { x, y } => {
                 let src = self.tensor(*x)?;
@@ -123,17 +122,22 @@ impl Run<'_> {
                     crate::kernels_metal::gather::concat_cols(self.ctx(), &[src], dst)
                 } else if src.dtype == poem_ir::Dtype::F32 && dst.dtype == poem_ir::Dtype::Bf16 {
                     elemwise::pointwise::cast_f32_to_bf16(self.ctx(), src, dst)
+                } else if src.dtype == poem_ir::Dtype::Bf16 && dst.dtype == poem_ir::Dtype::F32 {
+                    elemwise::pointwise::cast_bf16_to_f32(self.ctx(), src, dst)
                 } else {
                     Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
                 }
             }
-            Elemwise::Unary { .. }
-            | Elemwise::Select { .. }
-            | Elemwise::Fill { .. }
+            Elemwise::Fill { value, y, .. } => {
+                elemwise::pointwise::fill(self.ctx(), *value, self.tensor(*y)?)
+            }
+            Elemwise::Select { .. }
             | Elemwise::Reduce { .. }
             | Elemwise::Iota { .. }
             | Elemwise::Peer { .. }
-            | Elemwise::BitUnpack { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            | Elemwise::BitUnpack { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
             Elemwise::RopeAxes {
                 x,
                 positions,
@@ -175,32 +179,6 @@ impl Run<'_> {
                 *bidirectional,
                 self.tensor(*y)?,
             ),
-            Elemwise::Act {
-                scale: Some(s),
-                x,
-                x_out: _,
-                s: None,
-                act: poem_ir::ActFn::Silu,
-                ..
-            } => elemwise::pointwise::silu_scaled(self.ctx(), *s, self.tensor(*x)?),
-            Elemwise::Act {
-                scale: Some(s),
-                x,
-                x_out: _,
-                s: None,
-                act: poem_ir::ActFn::Identity,
-                ..
-            } => elemwise::pointwise::mul_scalar(self.ctx(), *s, self.tensor(*x)?),
-            Elemwise::Act {
-                s: Some(s),
-                x,
-                x_out: _,
-                scale: None,
-                act: poem_ir::ActFn::Identity,
-                ..
-            } => elemwise::pointwise::scale(self.ctx(), self.tensor(*s)?, self.tensor(*x)?),
-            // The forms no builder makes.
-            Elemwise::Act { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
 
             Elemwise::Rope {
                 q,

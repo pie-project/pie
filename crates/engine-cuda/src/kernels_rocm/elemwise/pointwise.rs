@@ -54,69 +54,6 @@ pub fn add_bias(ctx: &Ctx, bias: Tensor, out: &mut Tensor) -> Result<(), Error> 
     )
 }
 
-pub fn silu_scaled(ctx: &Ctx, s: f32, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    let sweep = elementwise(OP, *x)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            NORM_UNIT,
-            &format!("::pie::elemwise::silu_scaled<{t}, {}>", sweep.index()),
-        ))
-        .apply(sweep.launch),
-        &[
-            x.arg(),
-            s.arg(),
-            sweep.count(),
-            stated(OP, x.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn mul_scalar(ctx: &Ctx, s: f32, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    let sweep = elementwise(OP, *x)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            NORM_UNIT,
-            &format!("::pie::elemwise::mul_scalar<{t}, {}>", sweep.index()),
-        ))
-        .apply(sweep.launch),
-        &[
-            x.arg(),
-            s.arg(),
-            sweep.count(),
-            stated(OP, x.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn scale(ctx: &Ctx, s: Tensor, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    let sweep = elementwise(OP, *x)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            NORM_UNIT,
-            &format!("::pie::elemwise::scale<{t}, {}>", sweep.index()),
-        ))
-        .apply(sweep.launch),
-        &[
-            x.arg(),
-            s.arg(),
-            sweep.count(),
-            stated(OP, x.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
 const ACTIVATION_UNIT: &str = "elemwise/pointwise.hip";
 
 /// Fills every element of `y` with `value` (cast from `f32` to `y.dtype`).
@@ -179,11 +116,11 @@ pub fn iota(ctx: &Ctx, y: &mut Tensor) -> Result<(), Error> {
 const BLOCK: u32 = 256;
 
 pub fn silu(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.act", "0", x, o)
+    fire_unary(ctx, "elemwise.unary", "0", x, o)
 }
 
 pub fn tanh(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.act", "1", x, o)
+    fire_unary(ctx, "elemwise.unary", "1", x, o)
 }
 
 pub fn gelu_tanh(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
@@ -191,11 +128,11 @@ pub fn gelu_tanh(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
 }
 
 pub fn sqrt(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.act", "2", x, o)
+    fire_unary(ctx, "elemwise.unary", "2", x, o)
 }
 
 pub fn gelu(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.act", "3", x, o)
+    fire_unary(ctx, "elemwise.unary", "3", x, o)
 }
 
 fn fire_unary(

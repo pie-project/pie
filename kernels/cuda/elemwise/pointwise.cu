@@ -43,58 +43,6 @@ __global__ void residual_add_vec8(bf16* __restrict__ y, const bf16* __restrict__
     reinterpret_cast<float4*>(y)[at] = a;
 }
 
-template <class T>
-__global__ void mul_scalar(T* __restrict__ x, float s, usize n,
-                           int width, const u32* __restrict__ win) {
-    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-
-    if (win != nullptr &&
-        i >= static_cast<usize>(win[0]) * static_cast<usize>(width)) return;
-    const usize at = win != nullptr
-        ? i + static_cast<usize>(win[1]) * static_cast<usize>(width)
-        : i;
-
-    const float s_rounded = Elem<T>::to_f32(Elem<T>::from_f32(s));
-    x[at] = Elem<T>::from_f32(Elem<T>::to_f32(x[at]) * s_rounded);
-}
-
-template <class T>
-__global__ void silu_scaled(T* __restrict__ x, float s, usize n,
-                            int width, const u32* __restrict__ win) {
-    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-
-    if (win != nullptr &&
-        i >= static_cast<usize>(win[0]) * static_cast<usize>(width)) return;
-    const usize at = win != nullptr
-        ? i + static_cast<usize>(win[1]) * static_cast<usize>(width)
-        : i;
-
-    const float v = Elem<T>::to_f32(x[at]) * s;
-    x[at] = Elem<T>::from_f32(v / (1.f + __expf(-v)));
-}
-
-template <class T>
-__global__ void scale(T* __restrict__ x, const T* __restrict__ s, usize n,
-                      int width, const u32* __restrict__ win) {
-    // A programmatic dependent (`kernel.pdl`) touches nothing until its
-    // producer is done; its own dependents may launch from here.
-    pdl_wait();
-    pdl_launch();
-    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-
-    if (win != nullptr &&
-        i >= static_cast<usize>(win[0]) * static_cast<usize>(width)) return;
-    const usize at = win != nullptr
-        ? i + static_cast<usize>(win[1]) * static_cast<usize>(width)
-        : i;
-
-    const float f = Elem<T>::to_f32(s[0]);
-    x[at] = Elem<T>::from_f32(Elem<T>::to_f32(x[at]) * f);
-}
-
 template <class T, class TB = T>
 __device__ __forceinline__ void add_bias_row(
     T* __restrict__ row,

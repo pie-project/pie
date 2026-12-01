@@ -142,79 +142,6 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Silu,
-                ..
-            } => {
-                let x = self.tensor(*x);
-                crate::lower::lower(self.ctx(), |l| {
-                    let x_v = l.read(x)?;
-                    let o_o = x;
-                    let v = elemwise::act::silu(l.f(), x_v, o_o.landing())?;
-                    l.land(o_o, v)
-                })
-            }
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Gelu { tanh, .. },
-                ..
-            } => {
-                let x = self.tensor(*x);
-                if *tanh {
-                    crate::lower::lower(self.ctx(), |l| {
-                        let x_v = l.read(x)?;
-                        let o_o = x;
-                        let v = elemwise::act::gelu_tanh(l.f(), x_v, o_o.landing())?;
-                        l.land(o_o, v)
-                    })
-                } else {
-                    crate::lower::lower(self.ctx(), |l| {
-                        let x_v = l.read(x)?;
-                        let o_o = x;
-                        let v = elemwise::act::gelu_erf(l.f(), x_v, o_o.landing())?;
-                        l.land(o_o, v)
-                    })
-                }
-            }
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Tanh,
-                ..
-            } => {
-                let x = self.tensor(*x);
-                crate::lower::lower(self.ctx(), |l| {
-                    let x_v = l.read(x)?;
-                    let o_o = x;
-                    let v = elemwise::act::tanh(l.f(), x_v, o_o.landing())?;
-                    l.land(o_o, v)
-                })
-            }
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Sqrt,
-                ..
-            } => {
-                let x = self.tensor(*x);
-                crate::lower::lower(self.ctx(), |l| {
-                    let x_v = l.read(x)?;
-                    let o_o = x;
-                    let v = elemwise::act::sqrt(l.f(), x_v, o_o.landing())?;
-                    l.land(o_o, v)
-                })
-            }
             Elemwise::Binary {
                 x,
                 y,
@@ -571,49 +498,6 @@ impl Run<'_> {
                     l.land(o_o, v)
                 })
             }
-
-            Elemwise::Act {
-                scale: Some(s),
-                x,
-                x_out: _,
-                s: None,
-                act: poem_ir::ActFn::Silu,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let o_x = self.tensor(*x);
-                let v = elemwise::norm::silu_scaled(l.f(), *s, x_v)?;
-                l.land(o_x, v)
-            }),
-            Elemwise::Act {
-                scale: Some(s),
-                x,
-                x_out: _,
-                s: None,
-                act: poem_ir::ActFn::Identity,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
-                let o_x = self.tensor(*x);
-                let v = elemwise::norm::mul_scalar(l.f(), *s, x_v)?;
-                l.land(o_x, v)
-            }),
-            Elemwise::Act {
-                s: Some(s),
-                x,
-                x_out: _,
-                scale: None,
-                act: poem_ir::ActFn::Identity,
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let s_v = l.read(self.tensor(*s))?;
-                let x_v = l.read(self.tensor(*x))?;
-                let o_x = self.tensor(*x);
-                let v = elemwise::norm::scale(l.f(), s_v, x_v)?;
-                l.land(o_x, v)
-            }),
-            // The forms no builder makes.
-            Elemwise::Act { .. } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
 
             Elemwise::Rope {
                 q,

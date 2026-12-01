@@ -45,7 +45,7 @@ pub const ENTRIES: &[EntryInfo] = &[
     entry("ssm.gated_delta", Reads::RowsAndLanes),
     entry("ssm.kda", Reads::RowsAndLanes),
     entry("ssm.mamba2", Reads::RowsAndLanes),
-    entry("elemwise.act", Reads::Rows),
+    entry("elemwise.unary", Reads::Rows),
     entry("elemwise.binary", Reads::Rows),
     entry("elemwise.relative_bucket_bias", Reads::Nothing),
     entry("elemwise.rope", Reads::Rows),

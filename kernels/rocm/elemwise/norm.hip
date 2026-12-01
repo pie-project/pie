@@ -350,18 +350,6 @@ __global__ void residual_add(T* __restrict__ y, const T* __restrict__ x, usize n
     for (long long i = first; i < live; i += stride) yb[i] = from_f32<T>(to_f32(yb[i]) + to_f32(xb[i]));
 }
 
-// x *= s, with s rounded to T first as the reference does.
-template <class T, class I>
-__global__ void mul_scalar(T* __restrict__ x, float s, I n, int width,
-                           const u32* __restrict__ win) {
-    sweep(n, [&](I i) {
-        const long long at = flat_at(win, i, width);
-        if (at < 0) return false;
-        x[at] = from_f32<T>(to_f32(x[at]) * to_f32(from_f32<T>(s)));
-        return true;
-    });
-}
-
 // out[n] += bias, one block per row.
 template <class T, class TB>
 __global__ void add_bias(T* __restrict__ out, const TB* __restrict__ bias, int dim,
@@ -370,31 +358,6 @@ __global__ void add_bias(T* __restrict__ out, const TB* __restrict__ bias, int d
     if (!window.live(blockIdx.x)) return;
     T* row = out + window.plane(blockIdx.x) * dim;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) row[d] = from_f32<T>(to_f32(row[d]) + to_f32(bias[d]));
-}
-
-// x = silu(s · x).
-template <class T, class I>
-__global__ void silu_scaled(T* __restrict__ x, float s, I n, int width,
-                            const u32* __restrict__ win) {
-    sweep(n, [&](I i) {
-        const long long at = flat_at(win, i, width);
-        if (at < 0) return false;
-        const float v = to_f32(x[at]) * s;
-        x[at] = from_f32<T>(v / (1.f + __expf(-v)));
-        return true;
-    });
-}
-
-// x *= s[0], the factor read from a one-element device plane.
-template <class T, class I>
-__global__ void scale(T* __restrict__ x, const T* __restrict__ s, I n, int width,
-                      const u32* __restrict__ win) {
-    sweep(n, [&](I i) {
-        const long long at = flat_at(win, i, width);
-        if (at < 0) return false;
-        x[at] = from_f32<T>(to_f32(x[at]) * to_f32(s[0]));
-        return true;
-    });
 }
 
 // out = (out - bias) · scale per column, one block per row. The launch is

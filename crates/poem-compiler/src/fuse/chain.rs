@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use poem_loop::build::{self, Ops};
 use poem_loop::{Binary, Elem, Op, Reduce, Region, Shape, Unary};
 use poem_ir::{
-    ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Gather, Operands, Operation, ReduceAxis, ReduceOp,
+    BinaryOp, Def, Dim, Dtype, Elemwise, Gather, Operands, Operation, ReduceAxis, ReduceOp,
     RopeForm, Trace, Turn, Ty, UnaryOp, ValueId,
 };
 
@@ -193,9 +193,12 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
 /// onto the universal loop floor (1-op `Region`).
 fn needs_loop_floor(trace: &Trace, node: u32) -> bool {
     match &trace.nodes[node as usize].op {
+        Operation::Elemwise(Elemwise::Unary { op, .. }) => !matches!(
+            op,
+            UnaryOp::Silu | UnaryOp::Gelu { .. } | UnaryOp::Tanh | UnaryOp::Sqrt
+        ),
         Operation::Elemwise(
-            Elemwise::Unary { .. }
-            | Elemwise::Select { .. }
+            Elemwise::Select { .. }
             | Elemwise::Fill { .. }
             | Elemwise::Iota { .. }
             | Elemwise::Peer { .. },
@@ -349,13 +352,6 @@ pub(super) fn row_of(trace: &Trace, node: u32) -> Option<Rows> {
 fn row_of_with(trace: &Trace, node: u32, explicit: bool) -> Option<Rows> {
     let op = &trace.nodes[node as usize].op;
     if !lowers(op) && !(explicit && lowers_explicitly(op)) {
-        return None;
-    }
-    // A device scale is its first element: a region reads one of a weight
-    // of one element, and no other.
-    if let Operation::Elemwise(Elemwise::Act { s: Some(s), .. }) = op
-        && !matches!(form(trace, *s), Some(Form::One))
-    {
         return None;
     }
     // The rows are its outputs'; an input may be rows of another axis (a
@@ -713,7 +709,6 @@ fn lowers(op: &Operation) -> bool {
                 turn,
                 ..
             } => matches!(turn, Turn::Partial { .. } | Turn::Last { .. }),
-            Elemwise::Act { .. } => true,
             Elemwise::Unary { .. }
             | Elemwise::Select { .. }
             | Elemwise::Fill { .. }
@@ -1241,8 +1236,7 @@ fn part(trace: &Trace, run: &[u32], width: u32) -> Option<u32> {
                 | Elemwise::Binary { .. }
                 | Elemwise::Unary { .. }
                 | Elemwise::Select { .. }
-                | Elemwise::Fill { .. }
-                | Elemwise::Act { .. },
+                | Elemwise::Fill { .. },
             ) => None,
             _ => return None,
         };
@@ -1616,52 +1610,6 @@ impl Builder {
                 let out =
                     self.b
                         .rotate_axes_halves(self.get(*x)?, *head_dim, &axes, split, *rotary_dim);
-                self.set(*x_out, out);
-            }
-            Elemwise::Act {
-                s,
-                x,
-                act,
-                scale,
-                x_out,
-            } => {
-                let mut t = self.get(*x)?;
-                if let Some(k) = scale {
-                    // a bare scale multiplies by itself as x's dtype holds
-                    // it (`mul_scalar`), a scaled silu by the f32
-                    let k = if *act == ActFn::Identity && dtype_of(trace, *x) == Dtype::Bf16 {
-                        poem_loop::skeleton::round_bf16(*k)
-                    } else {
-                        *k
-                    };
-                    let k = self.konst(k);
-                    t = self.push(Op::Binary(Binary::Mul, t, k));
-                }
-                // a device scalar's first element: a weight of one element
-                // the region reads as a scalar parameter
-                if let Some(s) = s {
-                    t = self.push(Op::Binary(Binary::Mul, t, self.get(*s)?));
-                }
-                let out = match act {
-                    ActFn::Identity => t,
-                    ActFn::Silu => {
-                        let s = self.sigmoid(t);
-                        self.push(Op::Binary(Binary::Mul, t, s))
-                    }
-                    ActFn::Tanh => self.tanh(t),
-                    ActFn::Gelu { tanh: true } => self.gelu_tanh(t),
-                    ActFn::Gelu { tanh: false } => {
-                        let inv_sqrt2 = self.konst(core::f32::consts::FRAC_1_SQRT_2);
-                        let half = self.konst(0.5);
-                        let one = self.konst(1.0);
-                        let scaled = self.push(Op::Binary(Binary::Mul, t, inv_sqrt2));
-                        let e = self.push(Op::Unary(Unary::Erf, scaled));
-                        let plus = self.push(Op::Binary(Binary::Add, one, e));
-                        let ht = self.push(Op::Binary(Binary::Mul, half, t));
-                        self.push(Op::Binary(Binary::Mul, ht, plus))
-                    }
-                    ActFn::Sqrt => self.push(Op::Unary(Unary::Sqrt, t)),
-                };
                 self.set(*x_out, out);
             }
             _ => return None,

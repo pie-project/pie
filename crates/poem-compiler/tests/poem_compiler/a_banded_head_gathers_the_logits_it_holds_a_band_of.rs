@@ -36,18 +36,24 @@ fn a_banded_head_gathers_the_logits_it_holds_a_band_of() {
             .collect();
 
         // A vocab-banded head may apply elementwise logit post-ops (e.g.
-        // pure-math softcap: Act(1/cap) -> Act(Tanh) -> Act(cap)) locally on
-        // each rank's vocab band before the AllGather.
+        // pure-math softcap: Fill + Binary(Mul) + Cast + Unary(Tanh) + Fill + Binary(Mul) + Cast)
+        // locally on each rank's vocab band before the AllGather.
         let reaches_gather = |start: ValueId| -> bool {
             let mut cur = start;
-            for _ in 0..8 {
+            for _ in 0..16 {
                 if gathered.contains(&cur) {
                     return true;
                 }
                 let next = trace.nodes.iter().find_map(|node| match &node.op {
-                    Operation::Elemwise(poem::Elemwise::Act { x, x_out, .. }) if *x == cur => {
-                        Some(*x_out)
+                    Operation::Elemwise(poem::Elemwise::Unary { x, y, .. }) if *x == cur => {
+                        Some(*y)
                     }
+                    Operation::Elemwise(poem::Elemwise::Binary { x, y, z, .. })
+                        if *x == cur || *y == cur =>
+                    {
+                        Some(*z)
+                    }
+                    Operation::Elemwise(poem::Elemwise::Cast { x, y }) if *x == cur => Some(*y),
                     _ => None,
                 });
                 let Some(n) = next else {

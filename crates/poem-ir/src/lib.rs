@@ -38,7 +38,7 @@ pub use regime::{
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
-    ActFn, ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
+    ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
     ExternOp, GateActivation, GatedResidualAddMatch, Gather, GdnGatesMatch, GluAct, GluMatch,
     GridRule, IndexScore, LayernormMatch, Linear, MropeForm, NormAxis, NormGateMatch, NormGateNext,
     NormWeight, Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative, ResBlendMatch,

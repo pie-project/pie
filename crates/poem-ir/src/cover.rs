@@ -1046,14 +1046,18 @@ mod tests {
                 },
             ],
             nodes: vec![
-                // Node 0: Act aliases (v2, v1)
+                // Node 0: Rope aliases (v2, v1)
                 Node {
-                    op: Elemwise::Act {
-                        s: None,
-                        x: ValueId(1),
-                        act: crate::ActFn::Silu,
-                        scale: None,
-                        x_out: ValueId(2),
+                    op: Elemwise::Rope {
+                        q: ValueId(1),
+                        k: None,
+                        positions: ValueId(0),
+                        head_dim: 64,
+                        theta: 10000.0,
+                        turn: crate::Turn::Full { interleaved: false },
+                        freqs: None,
+                        q_out: ValueId(2),
+                        k_out: None,
                     }
                     .into(),
                     guard: Guard::Always,

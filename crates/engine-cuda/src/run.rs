@@ -2719,7 +2719,6 @@ impl<'c> Run<'c> {
     /// (or `live_rows` in eager execution). Moving-window bodies (`plane == true`,
     /// `whole == false`) carry `ctx.pad().bucket == 0`, so their true row ceiling
     /// comes from `Standing::rows(span)` / `standing.pad.bucket`.
-    #[cfg(feature = "device")]
     pub(crate) fn window_bucket_rows(&self, live_rows: u32) -> u32 {
         let standing = self.standing();
         let span = self.window().span();

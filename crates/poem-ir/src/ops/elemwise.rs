@@ -47,18 +47,6 @@ pub enum NormAxis {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Op)]
 #[op(group = "elemwise")]
 pub enum Elemwise {
-    /// `act(x · k)`, in place: `k` the f32 `scale`, the first element of the
-    /// device scalar `s`, or 1.
-    Act {
-        #[input]
-        s: Option<ValueId>,
-        #[input]
-        x: ValueId,
-        act: ActFn,
-        scale: Option<f32>,
-        #[output(alias = x)]
-        x_out: ValueId,
-    },
     /// The rotary turn of each head's dims at its row's position, q and
     /// (where given) k in place. `turn` says which dims turn and how their
     /// frequencies run; `freqs` states the frequencies outright where the
@@ -427,16 +415,6 @@ pub enum ReduceAxis {
     Head(u32),
     /// Strided lanes of stride `s` (`[rows, M*s] -> [rows, s]`, reducing across `M`).
     Stride(u32),
-}
-
-/// The function an [`Elemwise::Act`] applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ActFn {
-    Identity,
-    Silu,
-    Gelu { tanh: bool },
-    Tanh,
-    Sqrt,
 }
 
 /// Which of a head's dims a [`Elemwise::Rope`] turns, and how.

@@ -18,7 +18,7 @@ fn every_op_the_inference_names_is_an_op() {
 fn mlp(hidden: u64, inner: u64, out: u64) -> (poem_ir::Trace, usize, usize) {
     use crate::fixture::{Build, act};
     use poem_ir::{
-        ActFn, BinaryOp, Def, Dim, Dtype, Elemwise, Guard, Linear, Node, Param, Shard, Ty,
+        BinaryOp, Def, Dim, Dtype, Elemwise, Guard, Linear, Node, Param, Shard, Ty, UnaryOp,
     };
 
     let weight = |b: &mut Build, name: &str, rows: u64, cols: u64| {
@@ -62,13 +62,11 @@ fn mlp(hidden: u64, inner: u64, out: u64) -> (poem_ir::Trace, usize, usize) {
         })
     };
     let silu = |b: &mut Build, x, width| {
-        push(b, width, &|x_out| {
-            Elemwise::Act {
-                s: None,
+        push(b, width, &|y| {
+            Elemwise::Unary {
                 x,
-                act: ActFn::Silu,
-                scale: None,
-                x_out,
+                op: UnaryOp::Silu,
+                y,
             }
             .into()
         })

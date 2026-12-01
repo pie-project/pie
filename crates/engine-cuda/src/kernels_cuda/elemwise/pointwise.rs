@@ -62,78 +62,18 @@ pub fn add_bias(ctx: &Ctx, bias: Tensor, out: &mut Tensor) -> Result<(), Error> 
     )
 }
 
-pub fn silu_scaled(ctx: &Ctx, s: f32, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    let (launch, n) = elementwise(OP, *x)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            POINTWISE,
-            &format!("::pie::elemwise::silu_scaled<{t}>"),
-        ))
-        .apply(launch),
-        &[
-            x.arg(),
-            s.arg(),
-            n.arg(),
-            stated(OP, x.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn mul_scalar(ctx: &Ctx, s: f32, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16", F32 => "float" });
-    let (launch, n) = elementwise(OP, *x)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(
-            POINTWISE,
-            &format!("::pie::elemwise::mul_scalar<{t}>"),
-        ))
-        .apply(launch),
-        &[
-            x.arg(),
-            s.arg(),
-            n.arg(),
-            stated(OP, x.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
-pub fn scale(ctx: &Ctx, s: Tensor, x: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "elemwise.act";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    let (launch, n) = elementwise(OP, *x)?;
-    ctx.fire(
-        OP,
-        Fire::at(kernel(POINTWISE, &format!("::pie::elemwise::scale<{t}>")))
-            .apply(launch.programmatic(ctx.tuning().pdl())),
-        &[
-            x.arg(),
-            s.arg(),
-            n.arg(),
-            stated(OP, x.width)?.arg(),
-            ctx.stage(),
-        ],
-    )
-}
-
 const BLOCK: u32 = 256;
 
 pub fn silu(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.act", "0", x, o)
+    fire_unary(ctx, "elemwise.unary", "0", x, o)
 }
 
 pub fn tanh(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.act", "1", x, o)
+    fire_unary(ctx, "elemwise.unary", "1", x, o)
 }
 
 pub fn sqrt(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.act", "2", x, o)
+    fire_unary(ctx, "elemwise.unary", "2", x, o)
 }
 
 pub fn gelu_tanh(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
@@ -142,7 +82,7 @@ pub fn gelu_tanh(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
 
 /// GELU through erf.
 pub fn gelu(ctx: &Ctx, x: Tensor, o: &mut Tensor) -> Result<(), Error> {
-    fire_unary(ctx, "elemwise.act", "3", x, o)
+    fire_unary(ctx, "elemwise.unary", "3", x, o)
 }
 
 /// SnakeBeta over `x` in place, `alpha` and `beta` (f32 logs) a channel each.

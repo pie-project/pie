@@ -20,42 +20,77 @@ impl<B: Backend> Run<'_, B> {
             Elemwise::Rope { freqs: Some(_), .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Silu,
-                ..
-            } => crate::kernels_slang::elemwise::pointwise::silu(self.ctx, self.tensor(*x)),
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Tanh,
-                ..
-            } => crate::kernels_slang::elemwise::pointwise::tanh(self.ctx, self.tensor(*x)),
+            Elemwise::Unary { x, op: uop, y } => {
+                let xt = self.tensor(*x);
+                let yt = self.tensor(*y);
+                let run_in_place = matches!(
+                    uop,
+                    poem_ir::UnaryOp::Silu
+                        | poem_ir::UnaryOp::Gelu { .. }
+                        | poem_ir::UnaryOp::Tanh
+                        | poem_ir::UnaryOp::Sqrt
+                );
+                if !run_in_place {
+                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
+                }
+                if xt.buf != yt.buf {
+                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[xt], yt)?;
+                }
+                match uop {
+                    poem_ir::UnaryOp::Silu => {
+                        crate::kernels_slang::elemwise::pointwise::silu(self.ctx, yt)
+                    }
+                    poem_ir::UnaryOp::Gelu { tanh } => {
+                        crate::kernels_slang::elemwise::pointwise::gelu(self.ctx, yt, *tanh)
+                    }
+                    poem_ir::UnaryOp::Tanh => {
+                        crate::kernels_slang::elemwise::pointwise::tanh(self.ctx, yt)
+                    }
+                    poem_ir::UnaryOp::Sqrt => {
+                        crate::kernels_slang::elemwise::pointwise::sqrt(self.ctx, yt)
+                    }
+                    _ => unreachable!(),
+                }
+            }
             Elemwise::Binary {
                 x,
                 y,
                 z,
                 op: binary,
             } => {
+                let xt = self.tensor(*x);
+                let yt = self.tensor(*y);
+                let zt = self.tensor(*z);
+                if matches!(binary, poem_ir::BinaryOp::Mul)
+                    && yt.rows == 1
+                    && yt.width == 1
+                    && xt.rows == zt.rows
+                    && xt.width == zt.width
+                    && xt.dtype == poem_ir::Dtype::Bf16
+                    && yt.dtype == poem_ir::Dtype::Bf16
+                    && zt.dtype == poem_ir::Dtype::Bf16
+                {
+                    if xt.buf != zt.buf {
+                        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[xt], zt)?;
+                    }
+                    return crate::kernels_slang::elemwise::pointwise::scale(self.ctx, yt, zt);
+                }
                 let bop = match binary {
-                    poem_ir::BinaryOp::Add => crate::kernels_slang::elemwise::pointwise::BinaryOp::Add,
-                    poem_ir::BinaryOp::Mul => crate::kernels_slang::elemwise::pointwise::BinaryOp::Mul,
-                    poem_ir::BinaryOp::Div => crate::kernels_slang::elemwise::pointwise::BinaryOp::Div,
-                    poem_ir::BinaryOp::Mod => crate::kernels_slang::elemwise::pointwise::BinaryOp::Mod,
+                    poem_ir::BinaryOp::Add => {
+                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Add
+                    }
+                    poem_ir::BinaryOp::Mul => {
+                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Mul
+                    }
+                    poem_ir::BinaryOp::Div => {
+                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Div
+                    }
+                    poem_ir::BinaryOp::Mod => {
+                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Mod
+                    }
                     _ => return Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
                 };
-                crate::kernels_slang::elemwise::pointwise::binary(
-                    self.ctx,
-                    bop,
-                    self.tensor(*x),
-                    self.tensor(*y),
-                    self.tensor(*z),
-                )
+                crate::kernels_slang::elemwise::pointwise::binary(self.ctx, bop, xt, yt, zt)
             }
             Elemwise::Cast { x, y } => {
                 let src = self.tensor(*x);
@@ -68,21 +103,14 @@ impl<B: Backend> Run<'_, B> {
                     Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
                 }
             }
-            Elemwise::Unary { .. }
-            | Elemwise::Select { .. }
+            Elemwise::Select { .. }
             | Elemwise::Fill { .. }
             | Elemwise::Reduce { .. }
             | Elemwise::Iota { .. }
             | Elemwise::Peer { .. }
-            | Elemwise::BitUnpack { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Sqrt,
-                ..
-            } => crate::kernels_slang::elemwise::pointwise::sqrt(self.ctx, self.tensor(*x)),
+            | Elemwise::BitUnpack { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
             Elemwise::RopeAxes {
                 x,
                 positions,
@@ -117,47 +145,9 @@ impl<B: Backend> Run<'_, B> {
                     *head_dim,
                 )
             }
-            Elemwise::Act {
-                x,
-                x_out: _,
-                s: None,
-                scale: None,
-                act: poem_ir::ActFn::Gelu { tanh },
-                ..
-            } => crate::kernels_slang::elemwise::pointwise::gelu(self.ctx, self.tensor(*x), *tanh),
             Elemwise::RelativeBucketBias { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
-            Elemwise::Act {
-                scale: Some(s),
-                x,
-                x_out: _,
-                s: None,
-                act: poem_ir::ActFn::Silu,
-                ..
-            } => crate::kernels_slang::elemwise::pointwise::silu_scaled(self.ctx, *s, self.tensor(*x)),
-            Elemwise::Act {
-                scale: Some(s),
-                x,
-                x_out: _,
-                s: None,
-                act: poem_ir::ActFn::Identity,
-                ..
-            } => crate::kernels_slang::elemwise::pointwise::mul_scalar(self.ctx, *s, self.tensor(*x)),
-            Elemwise::Act {
-                s: Some(s),
-                x,
-                x_out: _,
-                scale: None,
-                act: poem_ir::ActFn::Identity,
-                ..
-            } => crate::kernels_slang::elemwise::pointwise::scale(
-                self.ctx,
-                self.tensor(*s),
-                self.tensor(*x),
-            ),
-            // The forms no builder makes.
-            Elemwise::Act { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
 
             Elemwise::Rope {
                 q,
