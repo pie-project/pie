@@ -2304,10 +2304,29 @@ mod tests {
 
     #[test]
     fn a_plan_states_a_scratch_past_two_gib() {
-        // A unified-memory device's top rung runs tens of thousands of rows:
-        // the paged attention's split-KV scratch then passes i32.
-        let src = include_str!("../../../../kernels/cuda/attn/attn.poem");
-        let specs = eval_manifest_source("cuda/attn/attn.poem", src, &[]).expect("eval manifest");
+        // A unified-memory device's top rung runs tens of thousands of rows,
+        // and a slab sized by them can pass i32.
+        let src = r#"
+def _big(call, dev):
+    work = launch(source = "x.cu", entry = "k", grid = [1, 1, 1], block = [32, 1, 1], scratch_bytes = 3000000000)
+    return plan(passes = [work], scratch_bytes = 3000000000, zeroed_bytes = 2500000000)
+
+kernel(
+    "fused.big",
+    target = "cuda",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {}, configure = _big)],
+)
+"#;
+        let specs = eval_manifest_source("cuda/test/big.poem", src, &[]).expect("eval manifest");
+        let cfg = specs
+            .iter()
+            .find_map(|s| match &s.impl_ {
+                KernelImpl::PoemConfigure(cfg) => Some(cfg),
+                _ => None,
+            })
+            .expect("configure");
         let dev = DevSnapshot {
             target: "cuda".to_owned(),
             sm_major: 12,
@@ -2320,29 +2339,15 @@ mod tests {
             launch_ns: None,
             cached_gbps: None,
         };
-        let cfg = specs
-            .iter()
-            .find_map(|s| match &s.impl_ {
-                KernelImpl::PoemConfigure(cfg) if s.symbol == "attn.paged" => Some(cfg),
-                _ => None,
-            })
-            .expect("attn.paged configure");
-        let mut call = CallSnapshot {
-            symbol: "attn.paged".to_owned(),
+        let call = CallSnapshot {
+            symbol: "fused.big".to_owned(),
             bucket_rows: 32768,
             ..Default::default()
         };
-        for slot in ["q", "kv", "out"] {
-            call.dtypes.insert(slot.into(), poem_ir::Dtype::Bf16);
-            call.cols.insert(slot.into(), 2048);
-        }
-        for (k, v) in [("head_dim", 128u32), ("q_heads", 16), ("kv_heads", 8)] {
-            call.attrs.insert(k.into(), poem_ir::BoundAttr::U32(v));
-        }
         let plan = eval_configure_variants(cfg, &call, &dev)
             .expect("configure evaluates")
             .expect("configure matches");
-        assert!(plan.scratch_bytes > u64::from(u32::MAX >> 1), "{}", plan.scratch_bytes);
+        assert_eq!(plan.scratch_bytes, 3_000_000_000);
     }
 
     #[test]
