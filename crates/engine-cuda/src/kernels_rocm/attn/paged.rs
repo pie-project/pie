@@ -238,7 +238,7 @@ pub fn decode(
         o: o.ptr,
         lse,
         max_rows: shape.num_requests,
-        rows_ptr: 0,
+        rows_ptr: at(int, info.live_requests_offset),
         heads: shape.num_q_heads,
         head_dim: shape.head_dim,
     });

@@ -411,11 +411,17 @@ def _rocm_glu_bf16(call, dev):
     limit_attr = call.attr("limit")
     has_limit = 0 if limit_attr == None else 1
     limit = 0.0 if limit_attr == None else limit_attr
+    # Columns split across y blocks until the grid fills the CUs four deep:
+    # one block a row left a decode row of a 10K-wide MLP on a single CU.
+    rows = max(call.bucket_rows * call.fan, 1)
+    block = _hip_block(inter)
+    want = (max(dev.sm_count, 1) * 4 + rows - 1) // rows
+    col_blocks = max(1, min((inter + block - 1) // block, want))
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_glu_bf16",
-        grid = [call.bucket_rows * call.fan, 1, 1],
-        block = [_hip_block(inter), 1, 1],
+        grid = [rows, col_blocks, 1],
+        block = [block, 1, 1],
         args = [
             IN("packed") if is_packed else NULL_PTR,
             NULL_PTR if is_packed else IN("gate"),

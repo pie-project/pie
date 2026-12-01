@@ -171,7 +171,9 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } if self.is_decode_plan(*plan) || self.reads_out(*q) => {
+            } if self.is_decode_plan(*plan)
+                || (self.reads_out(*q) && self.attends_a_row_a_lane(*q)) =>
+            {
                 let pool = *self.pool(*cache);
                 let decoded = if self.is_decode_plan(*plan) {
                     *self.decode_plan(*plan)

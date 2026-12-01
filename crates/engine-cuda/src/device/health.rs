@@ -123,6 +123,10 @@ fn watch(
                      will settle"
                 );
                 tracing::error!(device = ordinal, code, "{reason}");
+                mark_faulted(ordinal, code);
+                // What the dead queue held runs here: each step in flight
+                // reports itself lost (its settle sees the mark).
+                crate::device::ctx::run_stranded(ordinal);
                 sink(reason);
                 // The context is dead: its event is not destroyed, as no
                 // call on it can succeed.
@@ -133,6 +137,59 @@ fn watch(
     #[cfg(not(feature = "device"))]
     {
         let _ = ready.send(false);
+    }
+}
+
+/// The devices a watch found faulted, a bit an ordinal (below 64), and the
+/// code each answered. After a sticky fault HIP leaves the events recorded
+/// on a queue before it faulted answering not ready for good, where CUDA
+/// answers the fault: a settle polling one would wait out the drain grace.
+/// A query on a device marked here answers its fault instead, and a
+/// teardown makes no device wait on it. One relaxed load while none is.
+static FAULTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAULT_CODES: [std::sync::atomic::AtomicI32; 64] =
+    [const { std::sync::atomic::AtomicI32::new(0) }; 64];
+
+/// Marks device `ordinal` faulted with `code` (what its context answered).
+pub fn mark_faulted(ordinal: i32, code: i32) {
+    if let Ok(at) = u32::try_from(ordinal)
+        && at < 64
+    {
+        FAULT_CODES[at as usize].store(code, Ordering::Relaxed);
+        FAULTED.fetch_or(1u64 << at, Ordering::Release);
+    }
+}
+
+/// The code device `ordinal` faulted with, if a watch found it faulted.
+#[must_use]
+pub fn faulted(ordinal: i32) -> Option<i32> {
+    let mask = FAULTED.load(Ordering::Acquire);
+    if mask == 0 {
+        return None;
+    }
+    let at = u32::try_from(ordinal).ok().filter(|&at| at < 64)?;
+    (mask & (1u64 << at) != 0).then(|| FAULT_CODES[at as usize].load(Ordering::Relaxed))
+}
+
+/// [`faulted`] for the device this thread is bound to.
+#[must_use]
+pub fn bound_faulted() -> Option<i32> {
+    if FAULTED.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    #[cfg(feature = "device")]
+    {
+        let mut device = 0i32;
+        // SAFETY: a live local the call only writes.
+        let asked = unsafe { crate::device::rt::cudaGetDevice(&raw mut device) };
+        if asked != crate::device::rt::cudaError::cudaSuccess {
+            return None;
+        }
+        faulted(device)
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        None
     }
 }
 
@@ -233,11 +290,80 @@ pub fn inject_illegal_address(ordinal: i32) -> Result<(), String> {
     Ok(())
 }
 
+/// [`inject_illegal_address`] on HIP: the same one-thread write through an
+/// address nothing maps, compiled by hiprtc for the device's arch and
+/// launched through the driver shim. A test seam only, as the CUDA one.
+#[cfg(all(feature = "fault-injection", feature = "rocm"))]
+pub fn inject_illegal_address(ordinal: i32) -> Result<(), String> {
+    use crate::device::{dr, rt};
+    use crate::kernels_cuda::jit::hiprtc;
+    use std::ffi::CString;
+
+    const SOURCE: &str = "extern \"C\" __global__ void pie_inject_fault(int *where) {\n    \
+                          *where = 1;\n}\n";
+    // SAFETY: an ordinal the caller holds a context on.
+    let bound = unsafe { rt::cudaSetDevice(ordinal) };
+    if bound != rt::cudaError::cudaSuccess {
+        return Err(format!("hipSetDevice({ordinal}) failed: {bound:?}"));
+    }
+    let arch = crate::kernels_cuda::jit::cache::arch(ordinal).unwrap_or("gfx942");
+    let wanted = ["pie_inject_fault".to_string()];
+    let built = hiprtc::compile_text(&hiprtc::Job {
+        name: "pie_inject_fault",
+        source: SOURCE.to_string(),
+        arch,
+        headers: &[],
+        wanted: &wanted,
+    })
+    .map_err(|e| format!("hiprtc(inject): {e}"))?;
+    let mut module: dr::CUmodule = std::ptr::null_mut();
+    // SAFETY: `built.code` is the code object hiprtc just built for this device.
+    let rc = unsafe { dr::cuModuleLoadData(&raw mut module, built.code.as_ptr().cast()) };
+    if rc != dr::CUresult::CUDA_SUCCESS {
+        return Err(format!("hipModuleLoadData(inject) failed: {rc:?}"));
+    }
+    let lowered = built
+        .lowered
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "pie_inject_fault".to_string());
+    let name = CString::new(lowered).map_err(|e| e.to_string())?;
+    let mut function: dr::CUfunction = std::ptr::null_mut();
+    // SAFETY: `module` was loaded above; `name` is NUL-terminated.
+    let rc = unsafe { dr::cuModuleGetFunction(&raw mut function, module, name.as_ptr()) };
+    if rc != dr::CUresult::CUDA_SUCCESS {
+        return Err(format!("hipModuleGetFunction(inject) failed: {rc:?}"));
+    }
+    // An address in the first page, which no allocation is ever given.
+    let mut target: u64 = 0x10;
+    let mut params = [(&raw mut target).cast::<std::ffi::c_void>()];
+    // SAFETY: a one-thread launch of the function above with its one pointer
+    // argument; the write it makes faulting is the point.
+    let rc = unsafe {
+        dr::cuLaunchKernel(
+            function,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != dr::CUresult::CUDA_SUCCESS {
+        return Err(format!("hipModuleLaunchKernel(inject) failed: {rc:?}"));
+    }
+    Ok(())
+}
+
 #[cfg(all(
     test,
     feature = "fault-injection",
-    feature = "cuda",
-    not(feature = "rocm")
+    any(feature = "cuda", feature = "rocm")
 ))]
 mod tests {
     use std::time::{Duration, Instant};

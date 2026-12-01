@@ -55,4 +55,3 @@ fn the_inkling_2_rows_trace_their_passes() {
         }
     }
 }
-

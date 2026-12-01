@@ -58,33 +58,12 @@ pub mod verbs {
             .map_err(anyhow::Error::from)
     }
 
-    pub fn register_channel(
-        engine: &mut ShardGroup,
+    pub fn finish_channel(
         engine_id: EngineId,
         registration: &ChannelRegistration,
+        answered: Option<engine::RegisteredChannel>,
     ) -> Result<RegisteredChannel> {
         let table = waker::WakerTable::global();
-        let holds = engine.channel_holds(registration);
-        let answered = match engine.open_channel(registration) {
-            Ok(answer) if !holds => {
-                let _ = engine.close_channel(registration.id);
-                return Err(anyhow::anyhow!(
-                    "channel {}: the engine states it leaves the registration to the runtime \
-                     and took it",
-                    answer.id
-                ));
-            }
-            Ok(answer) => Some(answer),
-            Err(engine::Error::Unsupported { .. }) if holds => {
-                return Err(anyhow::anyhow!(
-                    "channel {}: the engine states it holds the registration and answered it \
-                     unsupported",
-                    registration.id
-                ));
-            }
-            Err(engine::Error::Unsupported { .. }) => None,
-            Err(error) => return Err(anyhow::Error::from(error)),
-        };
         let engine_registered = answered.is_some();
         let mint = |id: u64| if id == 0 { table.alloc() } else { id };
         let (reader_wait_id, writer_wait_id) = answered.as_ref().map_or_else(
@@ -140,5 +119,34 @@ pub mod verbs {
                 )
             }),
         }
+    }
+
+    pub fn register_channel(
+        engine: &mut ShardGroup,
+        engine_id: EngineId,
+        registration: &ChannelRegistration,
+    ) -> Result<RegisteredChannel> {
+        let holds = engine.channel_holds(registration);
+        let answered = match engine.open_channel(registration) {
+            Ok(answer) if !holds => {
+                let _ = engine.close_channel(registration.id);
+                return Err(anyhow::anyhow!(
+                    "channel {}: the engine states it leaves the registration to the runtime \
+                     and took it",
+                    answer.id
+                ));
+            }
+            Ok(answer) => Some(answer),
+            Err(engine::Error::Unsupported { .. }) if holds => {
+                return Err(anyhow::anyhow!(
+                    "channel {}: the engine states it holds the registration and answered it \
+                     unsupported",
+                    registration.id
+                ));
+            }
+            Err(engine::Error::Unsupported { .. }) => None,
+            Err(error) => return Err(anyhow::Error::from(error)),
+        };
+        finish_channel(engine_id, registration, answered)
     }
 }

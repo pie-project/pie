@@ -558,15 +558,22 @@ pub fn host_fn_on(stream: *mut c_void, work: Box<dyn FnOnce() + Send + 'static>)
         #[cfg(windows)]
         host_runner::start();
         let carried: *mut Box<dyn FnOnce() + Send + 'static> = Box::into_raw(Box::new(work));
+        let mut device = 0i32;
+        // SAFETY: a live local the call only writes.
+        let _ = unsafe { rt::cudaGetDevice(&raw mut device) };
+        posted().push((device, carried as usize));
         // SAFETY: carried is a live leaked allocation, reclaimed exactly
-        // once — here on the failure path, or by the trampoline.
+        // once — here on the failure path, or by whoever claims it from
+        // `POSTED` (the trampoline, or `run_stranded`).
         let code = unsafe {
             rt::cudaLaunchHostFunc(stream.cast(), Some(host_fn_trampoline), carried.cast())
         };
         if code != rt::cudaError::cudaSuccess {
-            // SAFETY: the launch failed, so nothing else will ever see
-            // this pointer; reclaiming it here avoids a leak.
-            drop(unsafe { Box::from_raw(carried) });
+            if claim(carried as usize) {
+                // SAFETY: the launch failed and the claim is ours, so
+                // nothing else will ever see this pointer.
+                drop(unsafe { Box::from_raw(carried) });
+            }
             return Err(Fault::Device {
                 call: "cudaLaunchHostFunc",
                 code: code as i32,
@@ -592,12 +599,71 @@ extern "C" fn host_fn_trampoline(user: *mut c_void) {
     run_carried(user);
 }
 
-/// Reclaims and runs a closure [`host_fn_on`] leaked.
+/// Host functions posted and not run yet, with the device each was posted
+/// on. A queue that faults (a sticky device fault) may never run what it
+/// holds: HIP drops it, where CUDA still runs it. A step's settle is one
+/// such function, so a step in flight at the fault would never report, and
+/// the scheduler would wait on it past the drain grace. The device's watch
+/// runs them itself ([`run_stranded`]); whoever takes an entry from here
+/// runs it, once.
+#[cfg(feature = "device")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "each update of the list is one push or swap_remove, never left half-made"
+)]
+fn posted() -> std::sync::MutexGuard<'static, Vec<(i32, usize)>> {
+    static POSTED: std::sync::Mutex<Vec<(i32, usize)>> = std::sync::Mutex::new(Vec::new());
+    POSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Takes `user` from the posted list: true when this caller runs it.
+#[cfg(feature = "device")]
+fn claim(user: usize) -> bool {
+    let mut posted = posted();
+    match posted.iter().position(|&(_, at)| at == user) {
+        Some(at) => {
+            posted.swap_remove(at);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Runs every host function posted on device `ordinal` that its queue has
+/// not run: the device faulted, and its queue will run none of them.
+#[cfg(feature = "device")]
+pub fn run_stranded(ordinal: i32) {
+    let stranded: Vec<usize> = {
+        let mut posted = posted();
+        let mut taken = Vec::new();
+        posted.retain(|&(device, at)| {
+            if device == ordinal {
+                taken.push(at);
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    };
+    for user in stranded {
+        // SAFETY: taken from the posted list, so no trampoline runs it.
+        let work = unsafe { Box::from_raw(user as *mut Box<dyn FnOnce() + Send + 'static>) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    }
+}
+
+/// Reclaims and runs a closure [`host_fn_on`] leaked, unless the device's
+/// watch already ran it ([`run_stranded`]).
 #[cfg(feature = "device")]
 fn run_carried(user: *mut c_void) {
-    // SAFETY: user is the pointer host_fn leaked; the driver calls the
-    // trampoline exactly once per successful launch, which hands it here
-    // exactly once.
+    if !claim(user as usize) {
+        return;
+    }
+    // SAFETY: user is the pointer host_fn leaked, and the claim above makes
+    // this its one run.
     let work = unsafe { Box::from_raw(user.cast::<Box<dyn FnOnce() + Send + 'static>>()) };
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
 }

@@ -1240,31 +1240,14 @@ impl Bodies {
         let mut bytes: Option<usize> = Some(0);
         // The fold gate is laid by the first stretch that runs a kernel,
         // recorded in its graph ahead of the stretch's own (or ahead of the
-        // island, where that stretch walks): a stretch of plan builds alone
-        // records nothing the gate's readers follow.
-        let prepare_only = |cut: &Stretch| {
-            (cut.from..cut.upto).all(|at_region| {
-                at.compiled
-                    .template()
-                    .get(at_region as usize)
-                    .is_some_and(|region| region.phase == poem_compiler::Phase::Prepare)
-            })
-        };
+        // island, where that stretch walks): see `first_launching`.
         let overlay_cut = run
             .has_gpu_overlay()
-            .then(|| {
-                script
-                    .iter()
-                    .position(|cut| cut.island || !prepare_only(cut))
-            })
+            .then(|| first_launching(at.compiled, at.descriptor, &script))
             .flatten();
         let gate_cut = run
             .gates()
-            .then(|| {
-                script
-                    .iter()
-                    .position(|cut| cut.island || !prepare_only(cut))
-            })
+            .then(|| first_launching(at.compiled, at.descriptor, &script))
             .flatten();
         let mut overlay_step: Option<usize> = None;
         let mut gate_step: Option<usize> = None;
@@ -1323,7 +1306,10 @@ impl Bodies {
                 );
             }
             if graph.nodes() == Some(0) {
-                if prepare_only(&cut) {
+                // Nothing recorded and nothing the fire runs: no step, as a
+                // stretch of plan builds alone. One that records nothing but
+                // runs a region walks as an island.
+                if !launches(at.compiled, at.descriptor, &cut) {
                     continue;
                 }
                 islands += 1;
@@ -1716,6 +1702,62 @@ fn lay_overlay(run: &Run<'_>) -> Result<()> {
         .map_err(|error| crate::error::Fault::from(crate::error::kernel(error)))
 }
 
+/// Whether stretch `cut` launches a kernel for `descriptor`'s fire: an
+/// island (walked, it lays what it is handed), or a stretch with a
+/// capture-phase region of nodes whose mask a class of the fire holds. A
+/// stretch of plan builds alone, or of regions no class of the fire runs (a
+/// unit the fire's lanes do not reach), records nothing.
+fn launches(
+    compiled: &CompiledModel,
+    descriptor: &poem_exec::fire::FireDescriptor,
+    cut: &Stretch,
+) -> bool {
+    launches_by(cut, live_region(compiled, descriptor))
+}
+
+/// Whether region `at` is one the fire runs: a capture-phase region of nodes
+/// whose mask a class of the fire holds, the walk's own test (`walk`'s
+/// `spans_into`).
+fn live_region<'a>(
+    compiled: &'a CompiledModel,
+    descriptor: &'a poem_exec::fire::FireDescriptor,
+) -> impl FnMut(u32) -> bool + 'a {
+    let mut spans = Vec::new();
+    move |at| {
+        let Some(region) = compiled.template().get(at as usize) else {
+            return false;
+        };
+        if region.phase == poem_compiler::Phase::Prepare || region.nodes.is_empty() {
+            return false;
+        }
+        descriptor
+            .table(compiled.axis_of(at as usize))
+            .spans_into(&region.mask, &mut spans);
+        !spans.is_empty()
+    }
+}
+
+fn launches_by(cut: &Stretch, live: impl FnMut(u32) -> bool) -> bool {
+    cut.island || (cut.from..cut.upto).any(live)
+}
+
+/// The stretch the fold gate and the overlay broadcast are laid by: the
+/// first that launches a kernel (`launches`). One before it that launches
+/// nothing would record the gate as a graph of its own, one more launch a
+/// step ahead of no reader. The gate still precedes every reader, since no
+/// stretch before the one chosen runs one.
+fn first_launching(
+    compiled: &CompiledModel,
+    descriptor: &poem_exec::fire::FireDescriptor,
+    script: &[Stretch],
+) -> Option<usize> {
+    first_launching_by(script, live_region(compiled, descriptor))
+}
+
+fn first_launching_by(script: &[Stretch], mut live: impl FnMut(u32) -> bool) -> Option<usize> {
+    script.iter().position(|cut| launches_by(cut, &mut live))
+}
+
 /// The fire's fold gate (`Run::lay_gate`), on its stream: inside a capture,
 /// recorded as the first node of the stretch that lays it.
 fn lay_gate(run: &Run<'_>) -> Result<()> {
@@ -1912,6 +1954,37 @@ mod tests {
             islands: Box::default(),
             rs: RsBody::Folds,
         }
+    }
+
+    /// Qwen3.5's body: a first stretch whose regions no class of a decode
+    /// fire runs (and plan builds alone) records nothing, so the gate is laid
+    /// by the next, as the first node of the graph that holds its readers,
+    /// not as a graph of its own; the stretch before it is no step at all.
+    #[test]
+    fn the_gate_rides_the_first_stretch_that_launches() {
+        let stretch = |from, upto, island| Stretch {
+            unit: 0,
+            from,
+            upto,
+            island,
+        };
+        // Regions 0..2 run nothing for the fire; 2.. do.
+        let live = |at: u32| at >= 2;
+        let script = [stretch(0, 2, false), stretch(2, 5, false)];
+        assert_eq!(first_launching_by(&script, live), Some(1));
+        assert!(
+            !launches_by(&script[0], live),
+            "the empty stretch is no step"
+        );
+        assert!(launches_by(&script[1], live));
+        // A stretch that runs a region keeps the gate, as before.
+        let script = [stretch(0, 3, false), stretch(3, 5, false)];
+        assert_eq!(first_launching_by(&script, live), Some(0));
+        // An island lays what it is handed whatever its regions run.
+        let script = [stretch(0, 1, true), stretch(1, 5, false)];
+        assert_eq!(first_launching_by(&script, live), Some(0));
+        // A fire that runs nothing lays no gate.
+        assert_eq!(first_launching_by(&[stretch(0, 2, false)], live), None);
     }
 
     #[test]

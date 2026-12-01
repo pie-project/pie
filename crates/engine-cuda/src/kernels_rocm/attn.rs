@@ -119,9 +119,18 @@ fn fa2_decode(
     lanes_carry(op, &q, plan.shape.lane_offset, plan.shape.num_requests)?;
 
     if let Some(rel) = rel {
-        if lse.is_some() || mask.is_some() {
+        if mask.is_some() {
             return Err(Error::Unsupported { op });
         }
+        // Each row's log-sum-exp beside its output where a sink folds in
+        // after (Inkling 2's): both relative paths land it.
+        let lse_ptr = match &lse {
+            Some(lse) => {
+                lse_plane(op, lse, q.data.rows, plan.shape.num_q_heads);
+                lse.ptr
+            }
+            None => 0,
+        };
         // The matrix-core decode where it takes the group and width.
         if paged::rel_walks(plan.shape.group_size(), head_dim) {
             return paged::decode(
@@ -133,7 +142,7 @@ fn fa2_decode(
                 window_left,
                 sm_scale,
                 o,
-                0,
+                lse_ptr,
                 Some(rel.walked(q.data.rows, plan.shape.num_q_heads)?),
                 None,
             );
@@ -149,6 +158,7 @@ fn fa2_decode(
             plan.shape.num_kv_heads,
             sm_scale,
             o,
+            lse_ptr,
         );
     }
     let lse_ptr = match &lse {
@@ -194,9 +204,16 @@ fn fa2_prefill(
 
     lanes_carry(op, &q, plan.shape.lane_offset, plan.shape.num_requests)?;
     if let Some(rel) = rel {
-        if lse.is_some() || mask.is_some() {
+        if mask.is_some() {
             return Err(Error::Unsupported { op });
         }
+        let lse_ptr = match &lse {
+            Some(lse) => {
+                lse_plane(op, lse, q.data.rows, plan.shape.num_q_heads);
+                lse.ptr
+            }
+            None => 0,
+        };
         // The tiled prefill where it takes the group and width.
         if paged::rel_walks(plan.shape.group_size(), head_dim) {
             return paged::prefill(
@@ -208,7 +225,7 @@ fn fa2_prefill(
                 window_left,
                 sm_scale,
                 o,
-                0,
+                lse_ptr,
                 Some(rel.walked(q.data.rows, plan.shape.num_q_heads)?),
             );
         }
@@ -223,6 +240,7 @@ fn fa2_prefill(
             plan.shape.num_kv_heads,
             sm_scale,
             o,
+            lse_ptr,
         );
     }
     let lse_ptr = match &lse {
@@ -599,9 +617,8 @@ pub fn decode_rel(
     )
 }
 
-/// `kernels_cuda::attn::decode_rel_lse`: [`decode_rel`] landing its lse
-/// too (the sinks read it). The HIP decode takes a relative bias without an
-/// lse, so `fa2_decode` refuses the pair by name.
+/// `kernels_cuda::attn::decode_rel_lse`: [`decode_rel`] landing each row's
+/// log-sum-exp beside its output, for sinks a row folds in after (Inkling 2's).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_rel_lse(
     ctx: &Ctx,
@@ -633,8 +650,8 @@ pub fn decode_rel_lse(
     )
 }
 
-/// `kernels_cuda::attn::prefill_rel_lse`: [`prefill_rel`] landing its lse
-/// too. Refused by name in `fa2_prefill`, as [`decode_rel_lse`] is.
+/// `kernels_cuda::attn::prefill_rel_lse`: [`prefill_rel`] landing each row's
+/// log-sum-exp beside its output, as [`decode_rel_lse`] does.
 #[allow(clippy::too_many_arguments)]
 pub fn prefill_rel_lse(
     ctx: &Ctx,

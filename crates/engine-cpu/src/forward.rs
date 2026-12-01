@@ -1227,7 +1227,11 @@ impl Run<'_> {
                     Some(coeff) => {
                         let k = self.floats(coeff)?;
                         let groups = k.width / taps;
-                        if k.rows != xs.rows || groups == 0 || !k.width.is_multiple_of(taps) || !ch.is_multiple_of(groups) {
+                        if k.rows != xs.rows
+                            || groups == 0
+                            || !k.width.is_multiple_of(taps)
+                            || !ch.is_multiple_of(groups)
+                        {
                             return Err(format!(
                                 "a short conv's own taps: {} wide for {ch} channels of {taps} taps",
                                 k.width
@@ -1391,7 +1395,11 @@ impl Run<'_> {
                 let tau = match &reach.rel {
                     Some((_, rel)) if rel.log_alpha != 0.0 && rel.log_floor != 0 => {
                         let ratio = (p + 1) as f32 / rel.log_floor as f32;
-                        if ratio > 1.0 { 1.0 + rel.log_alpha * ratio.ln() } else { 1.0 }
+                        if ratio > 1.0 {
+                            1.0 + rel.log_alpha * ratio.ln()
+                        } else {
+                            1.0
+                        }
                     }
                     _ => 1.0,
                 };

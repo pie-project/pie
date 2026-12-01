@@ -187,9 +187,6 @@ impl BatchScheduler {
             SchedulerItem::FireFacts { key, response } => {
                 pending.push_back(QueuedItem::FireFacts { key, response });
             }
-            SchedulerItem::StandingAfter { binding, response } => {
-                pending.push_back(QueuedItem::StandingAfter { binding, response });
-            }
             SchedulerItem::RegisterChannelsBind {
                 pipeline_id,
                 plans,

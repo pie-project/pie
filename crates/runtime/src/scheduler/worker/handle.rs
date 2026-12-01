@@ -251,16 +251,10 @@ impl SchedulerHandle {
                     self.request(|response| SchedulerItem::FireFacts { key, response })
                         .await??;
                 }
-                // What the bind adds to the engine's standing guest bytes,
-                // asked on the lane before anything is bound: held with the
-                // term, refused with it by name, and backed with it below
-                // the carve before the bind is sent.
-                let standing = self
-                    .request(|response| SchedulerItem::StandingAfter {
-                        binding: Box::new(bind.binding.clone()),
-                        response,
-                    })
-                    .await??;
+                // Guest standing is managed shard-side in `VmPool` (always 0 added
+                // in the runtime's local standing table), so avoid a 2-hop lane
+                // round-trip and `InstanceBinding` deep clone on every request bind.
+                let standing = shared.lock().unwrap().standing_added(0);
                 let open = if bind.float {
                     crate::store::shared::programs::ProgramOpen::float(&shared, key, standing)
                 } else {

@@ -735,6 +735,26 @@ impl<'c> Run<'c> {
         )
     }
 
+    /// Whether attention over query `id` attends one row a lane, as a decode
+    /// does: a `Dim::Lanes` query, or a `Dim::Readouts` one in a fire that
+    /// reads out at most one row a lane (Gemma 4's shared-KV tail). A lane
+    /// reading out several rows (an MTP head over its draft window) has a
+    /// query row a token, which attends causally as a prefill.
+    pub(crate) fn attends_a_row_a_lane(&self, id: ValueId) -> bool {
+        match &self.values[id.0 as usize].ty {
+            Ty::Tensor { shape, .. } => match shape.first() {
+                Some(Dim::Lanes) => true,
+                Some(Dim::Readouts) => self
+                    .fire
+                    .readout_indptr
+                    .windows(2)
+                    .all(|w| w[1].saturating_sub(w[0]) <= 1),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub(crate) fn gemm_tensor(&self, id: ValueId) -> Tensor {
         let at = id.0 as usize;
         if let Def::Weight(w) = &self.values[at].def
@@ -1088,9 +1108,9 @@ impl<'c> Run<'c> {
         }
     }
 
-    /// Reads an attention plan as a [`DecodePlan`] for readout-row attention
-    /// (`Dim::Readouts`), whether the enclosing window built a decode or
-    /// prefill slot.
+    /// Reads an attention plan as a [`DecodePlan`] for single-row-per-lane
+    /// readout attention (`Dim::Readouts` with [`Self::attends_a_row_a_lane`]),
+    /// whether the enclosing window built a decode or prefill slot.
     pub(crate) fn readout_decode_plan(&self, id: ValueId) -> DecodePlan {
         match &self.structs[self.struct_at(id)] {
             Some(StructSlot::Decode(plan)) => *plan,

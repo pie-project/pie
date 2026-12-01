@@ -254,6 +254,7 @@ impl<D: DeviceDriver> ShardCore<D> {
             }
             ShardMutation::CloseProgram(id) => {
                 self.driver.close_program(id)?;
+                self.vm_pool.forget_program(id);
                 Ok(ApplyResult::Unit)
             }
             ShardMutation::BindInstance(mut binding) => {
@@ -888,10 +889,24 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                         results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
                     }
                     let result = self.apply_one(other);
-                    if let Some(event) = self.vm_pool.capacity_event_if_changed() {
-                        self.emit(event);
+                    match result {
+                        Ok(res) => results.push(res),
+                        Err(err) => {
+                            // Roll back any channels opened earlier in this batch
+                            // (e.g. a batched OpenChannel* + BindInstance that failed
+                            // partway through) so the shard never leaks orphan rings.
+                            for prev in results.iter().rev() {
+                                if let ApplyResult::RegisteredChannel(ch) = prev {
+                                    let _ = self.driver.close_channel(ch.id);
+                                    self.vm_pool.release_channel(ch.id);
+                                }
+                            }
+                            if let Some(event) = self.vm_pool.capacity_event_if_changed() {
+                                self.emit(event);
+                            }
+                            return Err(err);
+                        }
                     }
-                    results.push(result?);
                 }
             }
         }
@@ -900,6 +915,9 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             let count = prewarm_batch.len();
             self.driver.prewarm_programs(&prewarm_batch)?;
             results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
+        }
+        if let Some(event) = self.vm_pool.capacity_event_if_changed() {
+            self.emit(event);
         }
         Ok(ApplyAck { results })
     }
@@ -912,6 +930,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             // This rank leaves the step here; ranks mid-collective with it
             // would otherwise wait on a healthy link for bytes it never sends.
             // Fail its communicators on both ends so they error out at once.
+            #[cfg(not(target_arch = "wasm32"))]
             tracing::error!(error = %e, "shard fire failed; aborting its cross-rank comm");
             self.driver
                 .abort_comm(&format!("peer shard fire failed: {e}"));
@@ -931,6 +950,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         if let Err(e) = &res
             && self.multi_shard
         {
+            #[cfg(not(target_arch = "wasm32"))]
             tracing::error!(error = %e, "shard fire failed; aborting its cross-rank comm");
             self.driver
                 .abort_comm(&format!("peer shard fire failed: {e}"));

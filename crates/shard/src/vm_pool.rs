@@ -239,6 +239,9 @@ pub struct VmPool {
     host_tier: TierPool,
     disk_tier: TierPool,
     tick: u64,
+    kv_pages: Vec<Option<PageState>>,
+    kv_live_count: usize,
+    pinned_kv_count: u32,
     pages: HashMap<(PageKind, u32), PageState>,
     droppable_lru: BTreeSet<(u64, PageKind, u32)>,
     preserve_lru: BTreeSet<(u64, PageKind, u32)>,
@@ -246,6 +249,8 @@ pub struct VmPool {
     guest_channels: HashMap<ChannelId, Vec<u32>>,
     guest_instances: HashMap<InstanceId, OwnedGuestInstance>,
     guest_pairs: HashMap<(ProgramId, BindExtents, GeometryClass), OwnedGuestPair>,
+    program_facts_cache: HashMap<ProgramId, engine::program::ProgramFacts>,
+    guest_state_cache: HashMap<(ProgramId, BindExtents, GeometryClass), engine::GuestState>,
     next_pair_gen: u64,
 }
 
@@ -297,6 +302,9 @@ impl VmPool {
             host_tier: TierPool::default(),
             disk_tier: TierPool::default(),
             tick: 1,
+            kv_pages: Vec::new(),
+            kv_live_count: 0,
+            pinned_kv_count: 0,
             pages: HashMap::new(),
             droppable_lru: BTreeSet::new(),
             preserve_lru: BTreeSet::new(),
@@ -304,6 +312,8 @@ impl VmPool {
             guest_channels: HashMap::new(),
             guest_instances: HashMap::new(),
             guest_pairs: HashMap::new(),
+            program_facts_cache: HashMap::new(),
+            guest_state_cache: HashMap::new(),
             next_pair_gen: 1,
         }
     }
@@ -344,10 +354,58 @@ impl VmPool {
         }
     }
 
-    fn set_page_state(&mut self, kind: PageKind, id: u32, state: PageState) {
-        if let Some(PageState::UnpinnedResident { mode, tick, .. }) =
+    #[inline]
+    fn page_get(&self, kind: PageKind, id: u32) -> Option<PageState> {
+        if kind == PageKind::Kv {
+            self.kv_pages.get(id as usize).copied().flatten()
+        } else {
+            self.pages.get(&(kind, id)).copied()
+        }
+    }
+
+    #[inline]
+    fn page_put(&mut self, kind: PageKind, id: u32, state: PageState) -> Option<PageState> {
+        if kind == PageKind::Kv {
+            let idx = id as usize;
+            if idx >= self.kv_pages.len() {
+                self.kv_pages.resize(idx + 1, None);
+            }
+            let prev = self.kv_pages[idx].replace(state);
+            if prev.is_none() {
+                self.kv_live_count += 1;
+            }
+            let was_pinned = matches!(prev, Some(PageState::Pinned { .. }));
+            let is_pinned = matches!(state, PageState::Pinned { .. });
+            if is_pinned && !was_pinned {
+                self.pinned_kv_count = self.pinned_kv_count.saturating_add(1);
+            } else if !is_pinned && was_pinned {
+                self.pinned_kv_count = self.pinned_kv_count.saturating_sub(1);
+            }
+            prev
+        } else {
             self.pages.insert((kind, id), state)
-        {
+        }
+    }
+
+    #[inline]
+    fn page_take(&mut self, kind: PageKind, id: u32) -> Option<PageState> {
+        if kind == PageKind::Kv {
+            let prev = self.kv_pages.get_mut(id as usize).and_then(Option::take);
+            if prev.is_some() {
+                self.kv_live_count = self.kv_live_count.saturating_sub(1);
+            }
+            if matches!(prev, Some(PageState::Pinned { .. })) {
+                self.pinned_kv_count = self.pinned_kv_count.saturating_sub(1);
+            }
+            prev
+        } else {
+            self.pages.remove(&(kind, id))
+        }
+    }
+
+    fn set_page_state(&mut self, kind: PageKind, id: u32, state: PageState) {
+        let prev = self.page_put(kind, id, state);
+        if let Some(PageState::UnpinnedResident { mode, tick, .. }) = prev {
             self.lru_mut(mode).remove(&(tick, kind, id));
         }
         if let PageState::UnpinnedResident { mode, tick, .. } = state {
@@ -355,8 +413,50 @@ impl VmPool {
         }
     }
 
+    /// Transitions a resident page to `Pinned` without touching the LRU sets.
+    /// Stale LRU entries are ignored by `next_eviction_page` and pruned lazily.
+    #[inline]
+    fn set_page_pinned_lazy_lru(&mut self, kind: PageKind, id: u32, device_slot: u32) {
+        let _ = self.page_put(kind, id, PageState::Pinned { device_slot });
+    }
+
+    fn compact_lru_if_bloated(&mut self, mode: UnpinMode) {
+        let live = self.kv_live_count + self.pages.len();
+        let len = match mode {
+            UnpinMode::Droppable => self.droppable_lru.len(),
+            UnpinMode::Preserve => self.preserve_lru.len(),
+        };
+        if len <= live.saturating_mul(4).saturating_add(512) {
+            return;
+        }
+        let mut stale = Vec::new();
+        {
+            let lru = match mode {
+                UnpinMode::Droppable => &self.droppable_lru,
+                UnpinMode::Preserve => &self.preserve_lru,
+            };
+            for &(tick, kind, id) in lru {
+                let keep = matches!(
+                    self.page_get(kind, id),
+                    Some(PageState::UnpinnedResident {
+                        mode: cur_mode,
+                        tick: cur_tick,
+                        ..
+                    }) if cur_mode == mode && cur_tick == tick
+                );
+                if !keep {
+                    stale.push((tick, kind, id));
+                }
+            }
+        }
+        let lru = self.lru_mut(mode);
+        for key in stale {
+            lru.remove(&key);
+        }
+    }
+
     fn remove_page_state(&mut self, kind: PageKind, id: u32) -> Option<PageState> {
-        let prev = self.pages.remove(&(kind, id));
+        let prev = self.page_take(kind, id);
         if let Some(PageState::UnpinnedResident { mode, tick, .. }) = prev {
             self.lru_mut(mode).remove(&(tick, kind, id));
         }
@@ -378,11 +478,17 @@ impl VmPool {
             let Ok(shape) = self.shape_for_kind(kind) else {
                 continue;
             };
-            let Some(&PageState::UnpinnedResident { device_slot, .. }) =
-                self.pages.get(&(kind, id))
+            let Some(PageState::UnpinnedResident {
+                device_slot,
+                mode: cur_mode,
+                tick: cur_tick,
+            }) = self.page_get(kind, id)
             else {
                 continue;
             };
+            if cur_mode != mode || cur_tick != tick {
+                continue;
+            }
             if let Some(floor) = min_phys {
                 if self
                     .table
@@ -488,6 +594,9 @@ impl VmPool {
             .collect();
         self.host_tier = TierPool::new(MemoryDomain::HostPinned, facts.host_chunks);
         self.disk_tier = TierPool::new(MemoryDomain::LocalDisk, facts.disk_chunks);
+        self.kv_pages.clear();
+        self.kv_live_count = 0;
+        self.pinned_kv_count = 0;
         self.pages.clear();
         self.droppable_lru.clear();
         self.preserve_lru.clear();
@@ -495,6 +604,8 @@ impl VmPool {
         self.guest_channels.clear();
         self.guest_instances.clear();
         self.guest_pairs.clear();
+        self.program_facts_cache.clear();
+        self.guest_state_cache.clear();
         self.reported_kv_target = None;
         self.initialized = true;
     }
@@ -768,10 +879,7 @@ impl VmPool {
 
     #[must_use]
     pub fn pinned_kv_pages(&self) -> u32 {
-        self.pages
-            .iter()
-            .filter(|((k, _), s)| *k == PageKind::Kv && matches!(s, PageState::Pinned { .. }))
-            .count() as u32
+        self.pinned_kv_count
     }
 
     #[must_use]
@@ -1198,11 +1306,11 @@ impl VmPool {
             }
         };
         for &lid in pages {
-            if let Some(existing) = self.pages.get(&(kind, lid)).copied() {
+            if let Some(existing) = self.page_get(kind, lid) {
                 match existing {
                     PageState::Pinned { .. } => continue,
                     PageState::UnpinnedResident { device_slot, .. } => {
-                        self.set_page_state(kind, lid, PageState::Pinned { device_slot });
+                        self.set_page_pinned_lazy_lru(kind, lid, device_slot);
                         continue;
                     }
                     PageState::Swapped { .. } => {
@@ -1240,7 +1348,7 @@ impl VmPool {
         }
         let tick = self.next_tick();
         for &lid in pages {
-            if let Some(state) = self.pages.get(&(kind, lid)).copied() {
+            if let Some(state) = self.page_get(kind, lid) {
                 match state {
                     PageState::Pinned { device_slot }
                     | PageState::UnpinnedResident { device_slot, .. } => {
@@ -1265,6 +1373,7 @@ impl VmPool {
                 }
             }
         }
+        self.compact_lru_if_bloated(mode);
         if self.committed_segments.saturating_mul(self.segment_chunks) > self.state_phys_limit() {
             self.reclaim_to_budget(engine, events)?;
         }
@@ -1282,19 +1391,38 @@ impl VmPool {
             return Ok(());
         }
         let shape = self.shape_for_kind(kind)?;
+        // Validate every page exists and detect whether any page is swapped
+        // before mutating state so the common resident-only fast path does
+        // zero heap allocations and zero LRU tree updates.
+        let mut any_swapped = false;
         for &lid in pages {
-            if !self.pages.contains_key(&(kind, lid)) {
-                return Err(Error::Invalid(format!(
-                    "PinPages({kind:?}, {lid}): evicted or unallocated"
-                )));
+            match self.page_get(kind, lid) {
+                Some(PageState::Swapped { .. }) => any_swapped = true,
+                Some(_) => {}
+                None => {
+                    return Err(Error::Invalid(format!(
+                        "PinPages({kind:?}, {lid}): evicted or unallocated"
+                    )));
+                }
             }
         }
+        if !any_swapped {
+            for &lid in pages {
+                if let Some(PageState::UnpinnedResident { device_slot, .. }) =
+                    self.page_get(kind, lid)
+                {
+                    self.set_page_pinned_lazy_lru(kind, lid, device_slot);
+                }
+            }
+            return Ok(());
+        }
+
         let (mut flipped, mut swapped) = (Vec::new(), Vec::new());
         for &lid in pages {
-            match *self.pages.get(&(kind, lid)).unwrap() {
+            match self.page_get(kind, lid).unwrap() {
                 PageState::Pinned { .. } => {}
                 prev @ PageState::UnpinnedResident { device_slot, .. } => {
-                    self.set_page_state(kind, lid, PageState::Pinned { device_slot });
+                    self.set_page_pinned_lazy_lru(kind, lid, device_slot);
                     flipped.push((lid, prev));
                 }
                 PageState::Swapped {
@@ -1303,9 +1431,6 @@ impl VmPool {
                     tick,
                 } => swapped.push((lid, domain, tier_slot, tick)),
             }
-        }
-        if swapped.is_empty() {
-            return Ok(());
         }
 
         let mut allocated = Vec::with_capacity(swapped.len());
@@ -1407,7 +1532,7 @@ impl VmPool {
             return Ok(());
         }
         for &(src, dst) in &active {
-            if !self.pages.contains_key(&(kind, src)) {
+            if self.page_get(kind, src).is_none() {
                 return Err(Error::Invalid(format!(
                     "ClonePages({kind:?}, {src} -> {dst}): unknown or evicted source page"
                 )));
@@ -1416,7 +1541,7 @@ impl VmPool {
         let mut missing_dst = Vec::new();
         let mut unpinned_dst = Vec::new();
         for &(_, dst) in &active {
-            match self.pages.get(&(kind, dst)) {
+            match self.page_get(kind, dst) {
                 None => missing_dst.push(dst),
                 Some(PageState::Pinned { .. }) => {}
                 Some(PageState::UnpinnedResident { .. } | PageState::Swapped { .. }) => {
@@ -1433,15 +1558,15 @@ impl VmPool {
         let mut dev_pairs = Vec::new();
         let mut by_domain: BTreeMap<u8, (MemoryDomain, Vec<(u32, u32)>)> = BTreeMap::new();
         for &(src, dst) in &active {
-            let dst_slot = match self.pages.get(&(kind, dst)) {
-                Some(&PageState::Pinned { device_slot }) => device_slot,
+            let dst_slot = match self.page_get(kind, dst) {
+                Some(PageState::Pinned { device_slot }) => device_slot,
                 other => {
                     return Err(Error::Invalid(format!(
                         "ClonePages({kind:?}, {src} -> {dst}): destination not pinned ({other:?})"
                     )));
                 }
             };
-            match self.pages.get(&(kind, src)).copied() {
+            match self.page_get(kind, src) {
                 Some(
                     PageState::Pinned { device_slot }
                     | PageState::UnpinnedResident { device_slot, .. },
@@ -2416,6 +2541,11 @@ impl VmPool {
         }
     }
 
+    pub fn forget_program(&mut self, id: ProgramId) {
+        self.program_facts_cache.remove(&id);
+        self.guest_state_cache.retain(|(prog, ..), _| *prog != id);
+    }
+
     pub fn prepare_instance(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -2425,8 +2555,23 @@ impl VmPool {
         if !self.initialized {
             return Ok(None);
         }
-        let pfacts = engine.program_facts(binding.program)?;
-        let gstate = engine.guest_state(binding.program, &binding.extents, binding.geometry)?;
+        let pfacts = if let Some(cached) = self.program_facts_cache.get(&binding.program) {
+            cached.clone()
+        } else {
+            let fetched = engine.program_facts(binding.program)?;
+            self.program_facts_cache
+                .insert(binding.program, fetched.clone());
+            fetched
+        };
+        let state_key = (binding.program, binding.extents, binding.geometry);
+        let gstate = if let Some(&cached) = self.guest_state_cache.get(&state_key) {
+            cached
+        } else {
+            let fetched =
+                engine.guest_state(binding.program, &binding.extents, binding.geometry)?;
+            self.guest_state_cache.insert(state_key, fetched);
+            fetched
+        };
 
         let mut owned = OwnedGuestInstance::default();
         let res = (|| -> Result<()> {
@@ -2569,10 +2714,10 @@ impl VmPool {
         if !self.is_initialized() {
             return Ok(logical);
         }
-        match self.pages.get(&(kind, logical)) {
+        match self.page_get(kind, logical) {
             Some(
                 PageState::Pinned { device_slot } | PageState::UnpinnedResident { device_slot, .. },
-            ) => Ok(*device_slot),
+            ) => Ok(device_slot),
             Some(PageState::Swapped { .. }) => Err(Error::Invalid(format!(
                 "{kind:?} data-plane referenced swapped page {logical}"
             ))),
@@ -2591,17 +2736,15 @@ impl VmPool {
             return phys;
         }
         let phys_to_logical: HashMap<u32, u32> = self
-            .pages
+            .kv_pages
             .iter()
-            .filter_map(|(&(kind, lid), state)| {
-                if kind != PageKind::Kv {
-                    return None;
+            .enumerate()
+            .filter_map(|(lid, state)| match (*state)? {
+                PageState::Pinned { device_slot }
+                | PageState::UnpinnedResident { device_slot, .. } => {
+                    Some((device_slot, lid as u32))
                 }
-                match *state {
-                    PageState::Pinned { device_slot }
-                    | PageState::UnpinnedResident { device_slot, .. } => Some((device_slot, lid)),
-                    PageState::Swapped { .. } => None,
-                }
+                PageState::Swapped { .. } => None,
             })
             .collect();
         phys.into_iter()
@@ -2713,8 +2856,8 @@ impl VmPool {
     }
 
     fn resolve_pinned_page(&self, kind: PageKind, lid: u32) -> Result<u32> {
-        match self.pages.get(&(kind, lid)) {
-            Some(PageState::Pinned { device_slot }) => Ok(*device_slot),
+        match self.page_get(kind, lid) {
+            Some(PageState::Pinned { device_slot }) => Ok(device_slot),
             Some(PageState::UnpinnedResident { .. }) => Err(Error::Invalid(format!(
                 "Fire referenced unpinned {kind:?} page {lid}"
             ))),
@@ -3022,8 +3165,7 @@ mod tests {
         pool.alloc_pages(&mut eng, PageKind::Kv, &[30], &mut ev)
             .unwrap();
         assert!(
-            !pool.pages.contains_key(&(PageKind::Kv, 20))
-                && pool.pages.contains_key(&(PageKind::Kv, 10))
+            pool.page_get(PageKind::Kv, 20).is_none() && pool.page_get(PageKind::Kv, 10).is_some()
         );
         assert!(ev.iter().any(|e| matches!(e, ShardEvent::EvictedDroppable { kind: PageKind::Kv, pages } if pages == &[20])));
     }
@@ -3390,7 +3532,7 @@ mod tests {
         pool.alloc_pages(&mut eng, PageKind::Kv, &[30, 31], &mut ev)
             .unwrap();
         assert!(matches!(
-            pool.pages.get(&(PageKind::Kv, 10)),
+            pool.page_get(PageKind::Kv, 10),
             Some(PageState::Swapped {
                 domain: MemoryDomain::HostPinned,
                 ..
@@ -3402,7 +3544,7 @@ mod tests {
         pool.clone_pages(&mut eng, PageKind::Kv, &[(10, 40)], &mut ev)
             .unwrap();
         assert!(matches!(
-            pool.pages.get(&(PageKind::Kv, 40)),
+            pool.page_get(PageKind::Kv, 40),
             Some(PageState::Pinned { .. })
         ));
         // Unknown source page must fail cleanly.

@@ -686,9 +686,6 @@ fn fail_request(request: LaneRequest, why: &str) {
                 QueuedItem::FireFacts { response, .. } => {
                     let _ = response.send(Err(anyhow!("{why}")));
                 }
-                QueuedItem::StandingAfter { response, .. } => {
-                    let _ = response.send(Err(anyhow!("{why}")));
-                }
                 _ => {}
             }
             let _ = reply.send(commit);
@@ -1456,8 +1453,7 @@ impl Lane {
             | QueuedItem::Pool { .. }
             | QueuedItem::PrepareProgram { .. }
             | QueuedItem::FinishProgram { .. }
-            | QueuedItem::FireFacts { .. }
-            | QueuedItem::StandingAfter { .. } => LaneCommit::None,
+            | QueuedItem::FireFacts { .. } => LaneCommit::None,
         }
     }
 
@@ -1825,15 +1821,6 @@ impl Lane {
                 let _ = response.send(asked);
                 LaneCommit::None
             }
-            QueuedItem::StandingAfter { response, .. } => {
-                let asked = backend(engine).map(|_| {
-                    crate::store::registry::try_get(0, engine_idx)
-                        .and_then(|s| s.shared)
-                        .map_or(0, |shared| shared.lock().unwrap().standing_added(0))
-                });
-                let _ = response.send(asked);
-                LaneCommit::None
-            }
             QueuedItem::RegisterChannelsBind {
                 pipeline_id,
                 plans,
@@ -1864,36 +1851,111 @@ impl Lane {
                         };
                     }
                 };
-                let registered =
-                    match Self::register_channel_set(engine, engine_idx, channels, &plans) {
-                        Ok(registered) => registered,
-                        Err(error) => {
-                            if response.send(Err(error)).is_err() {
-                                Self::release_wait_slots([bind.pacing_wait_id]);
+                // Fast batched path: when the engine holds every planned channel
+                // and supports programs, open all channels and bind the instance
+                // in a single coalesced `Shard::apply` round-trip.
+                let batch_result = if engine.supports_programs()
+                    && (plans.is_empty()
+                        || (engine.supports_channels()
+                            && plans.iter().all(|p| engine.channel_holds(p))))
+                {
+                    let mut dup = None;
+                    for (i, plan) in plans.iter().enumerate() {
+                        if channels.contains(plan.id)
+                            || plans[..i].iter().any(|prev| prev.id == plan.id)
+                        {
+                            dup = Some(plan.id);
+                            break;
+                        }
+                    }
+                    if let Some(id) = dup {
+                        Err((Vec::new(), anyhow!("channel {id} is already registered")))
+                    } else {
+                        match engine.open_channels_and_bind(&plans, &bind.binding) {
+                            Ok((answers, raw_bound)) => {
+                                let mut registered = Vec::with_capacity(plans.len());
+                                let mut finish_err = None;
+                                for (plan, answer) in plans.iter().zip(answers) {
+                                    match crate::engine::verbs::finish_channel(
+                                        engine_idx,
+                                        plan,
+                                        Some(answer),
+                                    ) {
+                                        Ok(channel) => {
+                                            channels.insert(channel.clone(), plan.host_role);
+                                            registered.push(channel);
+                                        }
+                                        Err(cause) => {
+                                            finish_err = Some(cause);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(cause) = finish_err {
+                                    let _ = engine.close_instance(raw_bound.id);
+                                    let all_ids: Vec<::engine::ChannelId> =
+                                        plans.iter().map(|p| p.id).collect();
+                                    let _ = engine.close_channels(&all_ids);
+                                    for ch in &registered {
+                                        channels.remove(ch.binding.channel_id);
+                                    }
+                                    Self::release_registered_channel_wait_slots(&registered);
+                                    Err((Vec::new(), cause))
+                                } else {
+                                    let standing = raw_bound.standing_guest_bytes;
+                                    let bound = BoundInstance::new(&raw_bound, bind.pacing_wait_id);
+                                    channels.bind(bound.instance_id, bind.binding.channels.clone());
+                                    Ok((registered, bound, standing))
+                                }
                             }
+                            Err(error) => Err((Vec::new(), anyhow::Error::from(error))),
+                        }
+                    }
+                } else {
+                    match Self::register_channel_set(engine, engine_idx, channels, &plans) {
+                        Ok(registered) => {
+                            if response.is_closed() {
+                                Self::rollback_channel_set(
+                                    engine,
+                                    channels,
+                                    &registered,
+                                    "register_channels_bind",
+                                    true,
+                                );
+                                Lane::release_registered_channel_wait_slots(&registered);
+                                Self::release_wait_slots([bind.pacing_wait_id]);
+                                return LaneCommit::BindFinished {
+                                    pipeline_id,
+                                    waits: false,
+                                };
+                            }
+                            match Self::bind(engine, channels, &bind) {
+                                Ok((bound, standing)) => Ok((registered, bound, standing)),
+                                Err(error) => Err((registered, error)),
+                            }
+                        }
+                        Err(error) => Err((Vec::new(), error)),
+                    }
+                };
+                match batch_result {
+                    Ok((registered, bound, standing)) => {
+                        if response.is_closed() {
+                            let _ = engine.close_instance(bound.instance_id);
+                            channels.unbind(bound.instance_id);
+                            Self::rollback_channel_set(
+                                engine,
+                                channels,
+                                &registered,
+                                "register_channels_bind",
+                                true,
+                            );
+                            Lane::release_registered_channel_wait_slots(&registered);
+                            Self::release_wait_slots([bind.pacing_wait_id]);
                             return LaneCommit::BindFinished {
                                 pipeline_id,
                                 waits: false,
                             };
                         }
-                    };
-                if response.is_closed() {
-                    Self::rollback_channel_set(
-                        engine,
-                        channels,
-                        &registered,
-                        "register_channels_bind",
-                        true,
-                    );
-                    Lane::release_registered_channel_wait_slots(&registered);
-                    Self::release_wait_slots([bind.pacing_wait_id]);
-                    return LaneCommit::BindFinished {
-                        pipeline_id,
-                        waits: false,
-                    };
-                }
-                match Self::bind(engine, channels, &bind) {
-                    Ok((bound, standing)) => {
                         if let Some(shared) =
                             crate::store::registry::try_get(0, engine_idx).and_then(|s| s.shared)
                         {
@@ -1917,14 +1979,16 @@ impl Lane {
                             },
                         }
                     }
-                    Err(error) => {
-                        Self::rollback_channel_set(
-                            engine,
-                            channels,
-                            &registered,
-                            "register_channels_bind",
-                            false,
-                        );
+                    Err((registered, error)) => {
+                        if !registered.is_empty() {
+                            Self::rollback_channel_set(
+                                engine,
+                                channels,
+                                &registered,
+                                "register_channels_bind",
+                                false,
+                            );
+                        }
                         if response.send(Err(error)).is_err() {
                             Self::release_registered_channel_wait_slots(&registered);
                             Self::release_wait_slots([bind.pacing_wait_id]);
@@ -2059,21 +2123,63 @@ impl Lane {
                 LaneCommit::CloseInstance { id }
             }
             QueuedItem::CloseChannels { ids } => {
+                let mut valid = Vec::with_capacity(ids.len());
                 for id in ids {
-                    let result = if !channels.contains(id) {
-                        Err(anyhow!("channel {id} is unknown or stale"))
+                    if !channels.contains(id) {
+                        tracing::warn!(
+                            channel_id = id.0,
+                            "scheduler close_channel failed: channel {id} is unknown or stale"
+                        );
                     } else {
-                        backend(engine).and_then(|engine| {
-                            Self::close_channel(engine, id).map(|()| {
-                                channels.remove(id);
-                                if let Some(roles) = roles_of(engine_idx) {
-                                    roles.lock().unwrap().close_channel(id);
+                        valid.push(id);
+                    }
+                }
+                if !valid.is_empty() {
+                    match backend(engine) {
+                        Ok(engine) => {
+                            let batch_ok = match engine.close_channels(&valid) {
+                                Ok(()) | Err(engine::Error::Unsupported { .. }) => true,
+                                Err(_) => false,
+                            };
+                            if batch_ok {
+                                let roles = roles_of(engine_idx);
+                                let mut roles_guard = roles.as_ref().map(|r| r.lock().unwrap());
+                                for id in valid {
+                                    channels.remove(id);
+                                    if let Some(ref mut r) = roles_guard {
+                                        r.close_channel(id);
+                                    }
                                 }
-                            })
-                        })
-                    };
-                    if let Err(err) = result {
-                        tracing::warn!(channel_id = id.0, ?err, "scheduler close_channel failed");
+                            } else {
+                                // Partial failure fallback: close individually so healthy channels still free.
+                                for id in valid {
+                                    match Self::close_channel(engine, id) {
+                                        Ok(()) => {
+                                            channels.remove(id);
+                                            if let Some(roles) = roles_of(engine_idx) {
+                                                roles.lock().unwrap().close_channel(id);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                channel_id = id.0,
+                                                ?err,
+                                                "scheduler close_channel failed"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            for id in valid {
+                                tracing::warn!(
+                                    channel_id = id.0,
+                                    ?err,
+                                    "scheduler close_channel failed"
+                                );
+                            }
+                        }
                     }
                 }
                 LaneCommit::None

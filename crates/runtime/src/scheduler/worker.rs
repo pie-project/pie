@@ -257,13 +257,6 @@ enum SchedulerItem {
         key: crate::store::shared::programs::FireKey,
         response: tokio::sync::oneshot::Sender<Result<()>>,
     },
-    /// Asks the engine what its standing guest bytes would be once a
-    /// binding is bound, and answers what that adds to the pool's booked
-    /// total (`store::shared::programs`).
-    StandingAfter {
-        binding: Box<::engine::InstanceBinding>,
-        response: tokio::sync::oneshot::Sender<Result<u64>>,
-    },
     RegisterChannelsBind {
         pipeline_id: Option<ProcessId>,
         plans: Vec<ChannelRegistration>,
@@ -657,13 +650,6 @@ pub(super) enum QueuedItem {
     FireFacts {
         key: crate::store::shared::programs::FireKey,
         response: tokio::sync::oneshot::Sender<Result<()>>,
-    },
-    /// Asks the engine what its standing guest bytes would be once a
-    /// binding is bound, and answers what that adds to the pool's booked
-    /// total (`store::shared::programs`).
-    StandingAfter {
-        binding: Box<::engine::InstanceBinding>,
-        response: tokio::sync::oneshot::Sender<Result<u64>>,
     },
     RegisterChannelsBind {
         pipeline_id: Option<ProcessId>,
@@ -1722,7 +1708,6 @@ impl BatchScheduler {
                 | QueuedItem::PrepareProgram { .. }
                 | QueuedItem::FinishProgram { .. }
                 | QueuedItem::FireFacts { .. }
-                | QueuedItem::StandingAfter { .. }
         )
     }
 

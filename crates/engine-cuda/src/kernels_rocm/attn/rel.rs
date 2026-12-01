@@ -29,6 +29,7 @@ pub fn walk(
     kv_heads: u32,
     sm_scale: f32,
     o: &mut Tensor,
+    lse: u64,
 ) -> Result<(), Error> {
     if head_dim == 0 || !head_dim.is_multiple_of(8) || head_dim > MAX_DIM {
         return Err(refuse(
@@ -93,6 +94,7 @@ pub fn walk(
             pool.last_page_lens.arg(),
             bias.arg(),
             ArgValue::Ptr(o.ptr),
+            ArgValue::Ptr(lse),
             requests.arg(),
             stated(op, heads)?.arg(),
             stated(op, kv_heads)?.arg(),

@@ -5785,6 +5785,72 @@ mod rocm_attn_manifest_tests {
             }
         }
 
+        // Gemma 4's decode GEGLU gate_up (`fused.matmul_glu` geglu_tanh) and
+        // its soft-capped lm_head (`fused.matmul_softcap`) on the skinny
+        // kernel's epilogues, as main's gemv.rs routed them.
+        let geglu_cfg = find_cfg("fused.matmul_glu");
+        let softcap_cfg = find_cfg("fused.matmul_softcap");
+        let mut gemma: BTreeSet<String> = BTreeSet::new();
+        for &m in &[1u32, 2, 3, 4, 5] {
+            for &(k, inter) in &[(2560u32, 10_240u32), (1536, 6144)] {
+                let mut call = CallSnapshot {
+                    symbol: "fused.matmul_glu".to_owned(),
+                    bucket_rows: m,
+                    ..Default::default()
+                };
+                for (slot, cols) in [("act", k), ("w", k), ("y", inter)] {
+                    call.dtypes.insert(slot.into(), Dtype::Bf16);
+                    call.cols.insert(slot.into(), cols);
+                }
+                let plan =
+                    eval_configure_variants(geglu_cfg, &call, &mi300x).expect("geglu configure");
+                assert_eq!(
+                    plan.is_some(),
+                    m <= 4,
+                    "the GEGLU skinny serves one to four rows: m={m}"
+                );
+                for op in plan.iter().flat_map(|plan| &plan.passes) {
+                    if let poem_ir::PassOp::Launch(p) = op {
+                        gemma.insert(p.entry.clone());
+                    }
+                }
+            }
+            let mut call = CallSnapshot {
+                symbol: "fused.matmul_softcap".to_owned(),
+                bucket_rows: m,
+                ..Default::default()
+            };
+            for (slot, cols) in [("act", 2560u32), ("w", 2560), ("y_out", 262_144)] {
+                call.dtypes.insert(slot.into(), Dtype::Bf16);
+                call.cols.insert(slot.into(), cols);
+            }
+            call.attrs.insert("cap".into(), BoundAttr::F32(30.0));
+            let plan = eval_configure_variants(softcap_cfg, &call, &mi300x)
+                .expect("softcap configure")
+                .expect("the soft-capped lm_head is always served");
+            let skinny = plan.passes.iter().any(|op| {
+                matches!(op, poem_ir::PassOp::Launch(p) if p.entry.starts_with("::pie::linear::pie_skinny_bf16<"))
+            });
+            assert_eq!(
+                skinny,
+                m <= 4,
+                "decode lm_head softcap on the skinny kernel: m={m}"
+            );
+            for op in &plan.passes {
+                if let poem_ir::PassOp::Launch(p) = op
+                    && skinny
+                {
+                    gemma.insert(p.entry.clone());
+                }
+            }
+        }
+        assert!(
+            gemma.contains("::pie::linear::pie_skinny_bf16<1, 2, 1, 2, false>")
+                && gemma.contains("::pie::linear::pie_skinny_bf16<1, 4, 1, 3, false>"),
+            "Gemma 4 decode takes main's skinny_bf16<1,2,1,2> and <1,4,1,3> plans: {gemma:?}"
+        );
+        entries.extend(gemma);
+
         // 2. Collect `skinny_bf16` instantiations selected by `kernels_rocm/linear/gemv.rs`,
         //    explicitly exercising Qwen3-0.6B `lm_head` (N=151936, K=1024 -> `<1,4,1,0,false,false>`).
         let mut skinny_bf16_entries: BTreeSet<String> = BTreeSet::new();

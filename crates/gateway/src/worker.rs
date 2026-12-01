@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::{Context, Result};
 use fabric::control::WorkerStatus;
 use fabric::gateway::{
-    Accepted, Control, GatewayInbound, LINK_MAX_FRAME_BYTES, Request, Tokens, WorkerControlClient,
-    accept_gateway_link, dispatch_codec,
+    Accepted, Control, GatewayInbound, GatewayInboundServerChannel, LINK_MAX_FRAME_BYTES, Request,
+    Tokens, WorkerControlClient, accept_gateway_link, dispatch_codec,
 };
 use futures::StreamExt;
 use ids::{ReqId, WorkerId};
@@ -255,6 +255,38 @@ pub async fn serve(
     });
 
     Ok(WorkerServer { bound, task })
+}
+
+/// Attaches an in-process worker link to this gateway's sessions and worker
+/// registry using the exact same `InboundServer` + `BaseChannel` lifecycle as
+/// TCP dial-in links.
+pub fn attach_inproc(
+    sessions: Sessions,
+    registry: WorkerRegistry,
+    server_half: GatewayInboundServerChannel,
+    wc_client: WorkerControlClient,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let conn_state = Arc::new(ConnState {
+            client: wc_client,
+            worker_id: Mutex::new(None),
+        });
+        let server = InboundServer {
+            sessions,
+            registry: registry.clone(),
+            conn: conn_state.clone(),
+        };
+        BaseChannel::with_defaults(server_half)
+            .execute(server.serve())
+            .for_each_concurrent(None, |req| async move {
+                tokio::spawn(req);
+            })
+            .await;
+        if let Some(id) = *conn_state.worker_id.lock().unwrap() {
+            registry.remove(id);
+            tracing::info!(worker = %id, "in-proc worker link closed; evicted from registry");
+        }
+    })
 }
 
 struct ConnState {

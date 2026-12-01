@@ -32,23 +32,41 @@ type Named = (String, Vec<u64>, Leaf);
 
 fn release() -> Vec<Named> {
     let mut out: Vec<Named> = Vec::new();
-    let mut push = |name: String, shape: Vec<u64>, leaf: Leaf| out.push((format!("model.llm.{name}"), shape, leaf));
+    let mut push = |name: String, shape: Vec<u64>, leaf: Leaf| {
+        out.push((format!("model.llm.{name}"), shape, leaf))
+    };
     let full = |l: u64| (l + 1).is_multiple_of(6);
     push("embed.weight".into(), vec![VOCAB, HIDDEN], Leaf::BF16);
     push("unembed.weight".into(), vec![VOCAB, HIDDEN], Leaf::BF16);
     push("embed_norm.weight".into(), vec![HIDDEN], Leaf::BF16);
     push("norm.weight".into(), vec![HIDDEN], Leaf::BF16);
     push("attn_res.output_query".into(), vec![HIDDEN], Leaf::F32);
-    push("middle_cycle_cross_pass_queries".into(), vec![24, HIDDEN], Leaf::F32);
-    push("middle_cycle_cross_pass_kv_queries".into(), vec![24, HIDDEN], Leaf::F32);
+    push(
+        "middle_cycle_cross_pass_queries".into(),
+        vec![24, HIDDEN],
+        Leaf::F32,
+    );
+    push(
+        "middle_cycle_cross_pass_kv_queries".into(),
+        vec![24, HIDDEN],
+        Leaf::F32,
+    );
     for l in 0..LAYERS {
         let n = |leaf: &str| format!("layers.{l}.{leaf}");
         if l > 0 {
-            let shape = if full(l) { vec![3, HIDDEN] } else { vec![HIDDEN] };
+            let shape = if full(l) {
+                vec![3, HIDDEN]
+            } else {
+                vec![HIDDEN]
+            };
             push(format!("attn_res.attn_queries.{}", l - 1), shape, Leaf::F32);
         }
         push(format!("attn_res.mlp_queries.{l}"), vec![HIDDEN], Leaf::F32);
-        push(n("attn.attn_sink_proj.weight"), vec![24, HIDDEN], Leaf::BF16);
+        push(
+            n("attn.attn_sink_proj.weight"),
+            vec![24, HIDDEN],
+            Leaf::BF16,
+        );
         push(n("attn.gate_attn.weight"), vec![3072, HIDDEN], Leaf::BF16);
         push(n("attn.q_l2_clip.scale"), vec![24, 128], Leaf::BF16);
         push(n("attn.rel_l2_clip.scale"), vec![24, 16], Leaf::BF16);
@@ -65,11 +83,23 @@ fn release() -> Vec<Named> {
         push(n("mlp.gate.bias"), vec![EXPERTS], Leaf::F32);
         if full(l) {
             for kv in ["k", "v"] {
-                push(n(&format!("attn.{kv}_sconv.static_w")), vec![4, 1024], Leaf::BF16);
-                push(n(&format!("attn.{kv}_sconv.weight_proj")), vec![32, HIDDEN], Leaf::BF16);
+                push(
+                    n(&format!("attn.{kv}_sconv.static_w")),
+                    vec![4, 1024],
+                    Leaf::BF16,
+                );
+                push(
+                    n(&format!("attn.{kv}_sconv.weight_proj")),
+                    vec![32, HIDDEN],
+                    Leaf::BF16,
+                );
             }
             for x in ["q", "k", "v"] {
-                push(n(&format!("{x}_input_norm.weight")), vec![HIDDEN], Leaf::BF16);
+                push(
+                    n(&format!("{x}_input_norm.weight")),
+                    vec![HIDDEN],
+                    Leaf::BF16,
+                );
             }
         } else {
             push(n("attn.k_sconv.weight"), vec![1024, 1, 4], Leaf::BF16);
@@ -78,9 +108,21 @@ fn release() -> Vec<Named> {
         }
         if (6..18).contains(&l) {
             for g in ["attn", "k", "v", "mlp"] {
-                push(n(&format!("controllers.{g}.down_weight")), vec![64, 2 * HIDDEN], Leaf::BF16);
-                push(n(&format!("controllers.{g}.forget_weight")), vec![HIDDEN, 64], Leaf::BF16);
-                push(n(&format!("controllers.{g}.gain_weight")), vec![HIDDEN, 64], Leaf::BF16);
+                push(
+                    n(&format!("controllers.{g}.down_weight")),
+                    vec![64, 2 * HIDDEN],
+                    Leaf::BF16,
+                );
+                push(
+                    n(&format!("controllers.{g}.forget_weight")),
+                    vec![HIDDEN, 64],
+                    Leaf::BF16,
+                );
+                push(
+                    n(&format!("controllers.{g}.gain_weight")),
+                    vec![HIDDEN, 64],
+                    Leaf::BF16,
+                );
             }
         }
         for (stem, rows, cols) in [("w13", 2 * INTER, HIDDEN), ("w2", HIDDEN, INTER)] {
@@ -117,11 +159,20 @@ fn synthetic(dir: &Path, tensors: &[Named]) -> ztensor::Source {
         let len = shape.iter().product::<u64>() * bytes_of(*leaf);
         catalog.insert(
             name.clone(),
-            Entry::leaf(shape.clone(), *leaf, Location { store: StoreId(0), offset, len }),
+            Entry::leaf(
+                shape.clone(),
+                *leaf,
+                Location {
+                    store: StoreId(0),
+                    offset,
+                    len,
+                },
+            ),
         );
         offset += len;
     }
-    let file = std::fs::File::create(&path).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+    let file =
+        std::fs::File::create(&path).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
     file.set_len(offset.max(1))
         .unwrap_or_else(|why| panic!("{}: a sparse file of {offset} bytes: {why}", path.display()));
     drop(file);
@@ -163,13 +214,19 @@ fn type_checks(
         if let Some(shape) = &tensor.shape {
             assert_eq!(&ty.shape, shape, "{deployment}: `{}`'s shape", tensor.name);
         }
-        assert_eq!(ty.encoding, tensor.encoding, "{deployment}: `{}`'s encoding", tensor.name);
+        assert_eq!(
+            ty.encoding, tensor.encoding,
+            "{deployment}: `{}`'s encoding",
+            tensor.name
+        );
         resolver.publish(&tensor.name, ty);
     }
     let metadata = checkpoint::file::zt::describe(src)
         .unwrap_or_else(|why| panic!("the source does not describe: {why}"));
     let plan = checkpoint::plan::compile(&metadata, contract, StorageTarget::default())
-        .unwrap_or_else(|why| panic!("{deployment}: the contract does not lower to a load plan: {why}"));
+        .unwrap_or_else(|why| {
+            panic!("{deployment}: the contract does not lower to a load plan: {why}")
+        });
     assert!(!plan.instrs.is_empty());
     plan
 }
@@ -217,7 +274,10 @@ fn the_inkling_2_import_reads_the_release() {
                 "the widened experts outweigh their stored codes ({expert_source}) by far"
             );
         }
-        let widened_mx = contract.tensors.iter().any(|t| t.name.ends_with(".exps_f32"));
+        let widened_mx = contract
+            .tensors
+            .iter()
+            .any(|t| t.name.ends_with(".exps_f32"));
         assert_eq!(
             widened_mx,
             deployment != MINI,

@@ -123,10 +123,17 @@ pub async fn recv_messages(
         return Ok(out);
     }
 
-    match crate::rt::time::timeout(Duration::from_millis(max_wait_ms), receiver.recv()).await {
-        Ok(Some(first)) => out.push(first),
-        Ok(None) => return Ok(out),
-        Err(_) => return Ok(out),
+    if max_wait_ms == u64::MAX {
+        match receiver.recv().await {
+            Some(first) => out.push(first),
+            None => return Ok(out),
+        }
+    } else {
+        match crate::rt::time::timeout(Duration::from_millis(max_wait_ms), receiver.recv()).await {
+            Ok(Some(first)) => out.push(first),
+            Ok(None) => return Ok(out),
+            Err(_) => return Ok(out),
+        }
     }
 
     while out.len() < max_messages {

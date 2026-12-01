@@ -1013,9 +1013,12 @@ where
     }
 
     fn abort_comm(&mut self, reason: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(hc) = self.host_comm.as_ref() {
             hc.abort(reason);
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = reason;
     }
 
     fn configure_shard(

@@ -151,11 +151,15 @@ impl TurnRouter for RouteBackend {
                     let executors = self
                         .routing
                         .select_prefill_executors(req.want_model.as_deref());
-                    placed = Request {
-                        executors,
-                        ..req.clone()
-                    };
-                    (&placed, preferred.map(Placed::Located))
+                    if executors.is_empty() {
+                        (req, preferred.map(Placed::Located))
+                    } else {
+                        placed = Request {
+                            executors,
+                            ..req.clone()
+                        };
+                        (&placed, preferred.map(Placed::Located))
+                    }
                 } else {
                     (req, preferred.map(Placed::Located))
                 }
@@ -276,6 +280,20 @@ fn no_nagle(listener: TcpListener) -> impl axum::serve::Listener<Addr = std::net
 }
 
 impl Gateway {
+    /// Attaches an in-process worker link to this gateway (for `pie serve`).
+    pub fn attach_inproc(
+        &self,
+        server_half: fabric::gateway::GatewayInboundServerChannel,
+        wc_client: fabric::gateway::WorkerControlClient,
+    ) -> tokio::task::JoinHandle<()> {
+        worker::attach_inproc(
+            self.state.sessions.clone(),
+            self.state.workers.clone(),
+            server_half,
+            wc_client,
+        )
+    }
+
     pub async fn serve(self) -> Result<()> {
         axum::serve(no_nagle(self.listener), self.app)
             .await

@@ -34,19 +34,22 @@ fn micro() -> Package {
         ("inter = 1536,", "inter = 64,"),
         ("200064", "512"),
     ];
+    let mut shrunk = false;
     let files: Vec<(String, String)> = package
         .files()
         .map(|(file, source)| {
             let mut source = source.to_string();
-            if source.contains("def dims(") {
+            if source.contains("SPECS =") {
                 for (from, to) in small {
                     assert!(source.contains(from), "the package states `{from}`");
                     source = source.replace(from, to);
                 }
+                shrunk = true;
             }
             (file.to_string(), source)
         })
         .collect();
+    assert!(shrunk, "the package states `SPECS =` to shrink");
     let files: Vec<(&str, &str)> = files
         .iter()
         .map(|(f, s)| (f.as_str(), s.as_str()))
@@ -92,7 +95,7 @@ fn fnv(name: &str) -> u64 {
 
 /// A whole plane's values by its name: norms near one, the rest small.
 fn plane(name: &str, count: usize) -> Vec<f32> {
-    let norm = name.ends_with("norm");
+    let norm = name.ends_with("norm") || name.ends_with("norm.w");
     let mut seed = fnv(name);
     (0..count)
         .map(|_| {
@@ -216,7 +219,8 @@ fn a_tensor_parallel_group_answers_what_one_rank_answers() {
             "{ranks} ranks: each layer all-reduces q and k's partial sums"
         );
         assert!(
-            (split.params.iter()).any(|p| p.name == "layers.0.attn.q_norm"
+            (split.params.iter()).any(|p| (p.name == "layers.0.attn.q_norm"
+                || p.name == "layers.0.attn.q_norm.w")
                 && matches!(p.shard, poem_ir::Split::Cut { .. })),
             "{ranks} ranks: q's norm is cut with q's heads"
         );
