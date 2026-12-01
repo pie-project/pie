@@ -2354,16 +2354,29 @@ pub(crate) fn create_gpu_pp_shard_group(
             if let Some(plan) = &p2p_plan {
                 let default_ip = |node: &str| plan.default_ip(node);
                 if tp_s > 1 {
+                    let s_kinds: Vec<String> = stage_shard_ids[s as usize]
+                        .iter()
+                        .map(|&id| flat_kinds[id as usize].clone())
+                        .collect();
+                    let tp_transport = plan.topo.stage_transport(s as usize, &s_kinds);
                     comm_cfg.channels.push(plan.topo.build_stage_tp_channel(
                         s as usize,
                         t as usize,
                         &plan.node_ports,
                         &default_ip,
-                        CommTransportKind::Tcp,
+                        tp_transport,
                         &auth,
                     )?);
                 }
                 if s > 0 {
+                    let prev_sid = stage_shard_ids[(s - 1) as usize][0];
+                    let cur_sid = stage_shard_ids[s as usize][0];
+                    let bridge_transport = plan.topo.bridge_transport(
+                        (s - 1) as usize,
+                        s as usize,
+                        &flat_kinds[prev_sid as usize],
+                        &flat_kinds[cur_sid as usize],
+                    );
                     comm_cfg.channels.push(plan.topo.build_pp_bridge_channel(
                         s - 1,
                         s,
@@ -2371,11 +2384,19 @@ pub(crate) fn create_gpu_pp_shard_group(
                         t,
                         plan.edge_ports[(s - 1) as usize],
                         &default_ip,
-                        CommTransportKind::Tcp,
+                        bridge_transport,
                         &auth,
                     ));
                 }
                 if s + 1 < pp {
+                    let cur_sid = stage_shard_ids[s as usize][0];
+                    let next_sid = stage_shard_ids[(s + 1) as usize][0];
+                    let bridge_transport = plan.topo.bridge_transport(
+                        s as usize,
+                        (s + 1) as usize,
+                        &flat_kinds[cur_sid as usize],
+                        &flat_kinds[next_sid as usize],
+                    );
                     comm_cfg.channels.push(plan.topo.build_pp_bridge_channel(
                         s,
                         s + 1,
@@ -2383,7 +2404,7 @@ pub(crate) fn create_gpu_pp_shard_group(
                         t,
                         plan.edge_ports[s as usize],
                         &default_ip,
-                        CommTransportKind::Tcp,
+                        bridge_transport,
                         &auth,
                     ));
                 }
@@ -2674,12 +2695,13 @@ pub(crate) fn create_gpu_tp_shard_group(
         let mut comm_cfg = CommConfig::default();
         if let Some(plan) = &p2p_plan {
             let default_ip = |node: &str| plan.default_ip(node);
+            let tp_transport = plan.topo.stage_transport(0, &rank_kinds);
             comm_cfg.channels.push(plan.topo.build_stage_tp_channel(
                 0,
                 t as usize,
                 &plan.node_ports,
                 &default_ip,
-                CommTransportKind::Tcp,
+                tp_transport,
                 &auth,
             )?);
         } else {

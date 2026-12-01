@@ -108,6 +108,11 @@ pub struct StageEntry {
     /// Intra-stage TP link topology (`auto`, `full_mesh`, `ring`, `star`).
     #[serde(default)]
     pub tp_topology: PpTopologyKind,
+    /// Optional explicit intra-stage transport (`"tcp"` or `"tb_rdma"`).
+    /// When omitted, `"metal"` stages whose physical `[[links]]` declare
+    /// `a_rdma_dev`/`b_rdma_dev` automatically select `CommTransportKind::TbRdma`.
+    #[serde(default)]
+    pub transport: Option<CommTransportKind>,
     /// Optional relative capacity weight for uneven PP partitioning (`StageCut::Weighted`).
     #[serde(default)]
     pub weight: Option<u64>,
@@ -235,6 +240,7 @@ impl ClusterTopology {
             stages.push(StageEntry {
                 members,
                 tp_topology,
+                transport: None,
                 weight: None,
                 cut: None,
             });
@@ -292,6 +298,70 @@ impl ClusterTopology {
                 }
             }
             explicit => explicit,
+        }
+    }
+
+    /// Returns `true` when at least one `[[links]]` entry connects `(a, b)` and
+    /// every cable in that bundle specifies both `a_rdma_dev` and `b_rdma_dev`.
+    #[must_use]
+    pub fn has_rdma_link(&self, a: &str, b: &str) -> bool {
+        let mut found = false;
+        for link in &self.links {
+            if (link.a == a && link.b == b) || (link.b == a && link.a == b) {
+                found = true;
+                if link.a_rdma_dev.is_none() || link.b_rdma_dev.is_none() {
+                    return false;
+                }
+            }
+        }
+        found
+    }
+
+    /// Selects the intra-stage TP [`CommTransportKind`] for `stage`: explicit
+    /// `stage.transport` wins; otherwise `"metal"` stages whose required links
+    /// all carry TB5 RDMA device names select `CommTransportKind::TbRdma`.
+    #[must_use]
+    pub fn stage_transport(&self, stage: usize, stage_kinds: &[String]) -> CommTransportKind {
+        let st = &self.stages[stage];
+        if let Some(explicit) = st.transport {
+            return explicit;
+        }
+        let n = st.members.len();
+        if n <= 1 || !stage_kinds.iter().all(|k| k == "metal") {
+            return CommTransportKind::Tcp;
+        }
+        let all_rdma = match self.effective_stage_tp_topology(stage) {
+            PpTopologyKind::Ring => {
+                (0..n).all(|i| self.has_rdma_link(&st.members[i], &st.members[(i + 1) % n]))
+            }
+            PpTopologyKind::FullMesh | PpTopologyKind::Auto => (0..n)
+                .all(|i| ((i + 1)..n).all(|j| self.has_rdma_link(&st.members[i], &st.members[j]))),
+            PpTopologyKind::Star => false,
+        };
+        if all_rdma {
+            CommTransportKind::TbRdma
+        } else {
+            CommTransportKind::Tcp
+        }
+    }
+
+    /// Selects the inter-stage PP bridge [`CommTransportKind`] between `src_stage`
+    /// rank 0 and `dst_stage` rank 0 (`TbRdma` when both endpoints are `"metal"`
+    /// and connected by RDMA-tagged `[[links]]`, else `Tcp`).
+    #[must_use]
+    pub fn bridge_transport(
+        &self,
+        src_stage: usize,
+        dst_stage: usize,
+        src_kind: &str,
+        dst_kind: &str,
+    ) -> CommTransportKind {
+        let src = &self.stages[src_stage].members[0];
+        let dst = &self.stages[dst_stage].members[0];
+        if src_kind == "metal" && dst_kind == "metal" && self.has_rdma_link(src, dst) {
+            CommTransportKind::TbRdma
+        } else {
+            CommTransportKind::Tcp
         }
     }
 
@@ -576,6 +646,8 @@ a = "m2"
 b = "m3"
 a_addr = "10.0.12.2"
 b_addr = "10.0.12.3"
+a_rdma_dev = "rdma_en2"
+b_rdma_dev = "rdma_en1"
 
 # 2-trunk bridge between m1 (Stage 0 rank 0) and m4 (Stage 1 rank 0).
 [[links]]
@@ -592,6 +664,8 @@ a = "m1"
 b = "m4"
 a_addr = "10.0.30.1"
 b_addr = "10.0.30.4"
+a_rdma_dev = "rdma_en6"
+b_rdma_dev = "rdma_en6"
 weight = 2
 
 [[stages]]
@@ -642,6 +716,19 @@ weight = 128
         assert_eq!(
             s0_tp.peers[0].trunks[0].rdma_device.as_deref(),
             Some("rdma_en1")
+        );
+        // Metal island with RDMA-tagged links selects TbRdma; CUDA/mixed stays Tcp.
+        let metal3 = vec!["metal".to_string(); 3];
+        let cuda3 = vec!["cuda".to_string(); 3];
+        assert_eq!(topo.stage_transport(0, &metal3), CommTransportKind::TbRdma);
+        assert_eq!(topo.stage_transport(0, &cuda3), CommTransportKind::Tcp);
+        assert_eq!(
+            topo.bridge_transport(0, 1, "metal", "metal"),
+            CommTransportKind::TbRdma
+        );
+        assert_eq!(
+            topo.bridge_transport(0, 1, "metal", "cuda"),
+            CommTransportKind::Tcp
         );
 
         // PP Bridge m1 -> m4 carries BOTH weighted trunks (Multi-Trunk!).
