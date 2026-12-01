@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher, roofline selector, and helpers for `kernels/cuda/linear/moe/select.cu`
+//! (dense GEMV owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.moe_select`).
+
 #![allow(unsafe_code)]
 use super::select_fp4::{matmul_select_mlxu4, matmul_select_mxfp4};
 use super::*;

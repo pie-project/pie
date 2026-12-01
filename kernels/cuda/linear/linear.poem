@@ -175,3 +175,608 @@ kernel(
         variant(when = {"act.dtype": dtype.bf16}, configure = _matmul_moe_route_bf16),
     ],
 )
+
+# ---------------------------------------------------------------------------
+# Primitive CUDA Linear & MoE Kernels (Step 8)
+# ---------------------------------------------------------------------------
+
+def _bf16_f16(dt):
+    if dt == dtype.bf16:
+        return "::pie::bf16"
+    if dt == dtype.f16:
+        return "::pie::f16"
+    return None
+
+def _f32_bf16_f16(dt):
+    if dt == dtype.f32:
+        return "float"
+    return _bf16_f16(dt)
+
+def _next_pow2(n):
+    p = 1
+    for _ in range(16):
+        if p < n:
+            p = p * 2
+    return p
+
+# 1. linear.matmul (dense BF16 / F32-out / LmHead via blas_gemm; F32 via lane_gemm)
+def _linear_matmul_bf16(call, dev):
+    if not call.has("act") or not call.has("w") or not call.has("y"):
+        return None
+    if call.dtype("act") != dtype.bf16 or call.dtype("w") != dtype.bf16:
+        return None
+    m = call.rows("y")
+    n = call.cols("y")
+    k = call.cols("act")
+    if m <= 0 or n <= 0 or k <= 0 or call.rows("act") != m:
+        return None
+    logits = call.attr("logits", False)
+    y_dt = call.dtype("y")
+    if logits:
+        if y_dt != dtype.bf16:
+            return None
+        return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "lm_head")])
+    if y_dt == dtype.f32:
+        return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "f32_out")])
+    if y_dt == dtype.bf16:
+        return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "bf16")])
+    return None
+
+def _linear_matmul_f32(call, dev):
+    if call.attr("logits", False):
+        return None
+    if not call.has("act") or not call.has("w") or not call.has("y"):
+        return None
+    ta = _f32_bf16_f16(call.dtype("act"))
+    tw = _f32_bf16_f16(call.dtype("w"))
+    ty = _f32_bf16_f16(call.dtype("y"))
+    if ta == None or tw == None or ty == None:
+        return None
+    rows = call.rows("y")
+    n = call.cols("y")
+    k = call.cols("act")
+    if rows <= 0 or n <= 0 or k <= 0 or call.rows("act") < rows:
+        return None
+    w_rows = call.rows("w")
+    w_cols = call.cols("w")
+    w_ok = (w_rows == n and w_cols == k) or (k == 1 and w_rows == 1 and w_cols == n)
+    if not w_ok:
+        return None
+    return launch(
+        source = "cuda/linear/lane_gemm.cu",
+        entry = "::pie::linear::lane_gemm<{}, {}, {}>".format(ta, tw, ty),
+        grid = [(n + 7) // 8, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("act", offset = False),
+            IN("w", offset = False),
+            OUT("y", offset = False),
+            i32_val(rows),
+            i32_val(n),
+            i32_val(k),
+        ],
+    )
+
+kernel(
+    "linear.matmul",
+    target = "cuda",
+    stage = "pre",
+    ins = ["act", "w"],
+    outs = ["y"],
+    attrs = ["logits"],
+    variants = [
+        variant(when = {"act.dtype": dtype.bf16}, configure = _linear_matmul_bf16),
+        variant(when = {"act.dtype": dtype.f32}, configure = _linear_matmul_f32),
+    ],
+)
+
+# 2. linear.batched_matmul (strided batched BF16 GEMM, trans_b = w_transposed)
+def _linear_batched_matmul(call, dev):
+    if not call.has("act") or not call.has("w") or not call.has("y"):
+        return None
+    if call.dtype("act") != dtype.bf16 or call.dtype("w") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    m = call.rows("act")
+    heads = call.attr("heads", 0)
+    k = call.attr("k", 0)
+    n = call.attr("n", 0)
+    w_transposed = call.attr("w_transposed", False)
+    if m <= 0 or heads <= 0 or k <= 0 or n <= 0:
+        return None
+    return plan(passes = [
+        blas_gemm(
+            "act",
+            "w",
+            "y",
+            m,
+            n,
+            k,
+            kind = "strided_batched",
+            batch = heads,
+            trans_b = w_transposed,
+        ),
+    ])
+
+kernel(
+    "linear.batched_matmul",
+    target = "cuda",
+    stage = "pre",
+    ins = ["act", "w"],
+    outs = ["y"],
+    attrs = ["heads", "k", "n", "w_transposed"],
+    variants = [
+        variant(when = {"act.dtype": dtype.bf16}, configure = _linear_batched_matmul),
+    ],
+)
+
+# 3. linear.group_routes
+def _linear_group_routes(call, dev):
+    if not call.has("routes") or call.dtype("routes") != dtype.i32:
+        return None
+    rows = call.rows("routes")
+    groups = call.attr("groups", 0)
+    if rows <= 0 or groups <= 0 or call.cols("routes") != groups:
+        return None
+    if rows > 2147483647 // groups:
+        return None
+    lanes = rows * groups
+    return launch(
+        source = "cuda/linear/moe/route.cu",
+        entry = "::pie::linear::group_routes",
+        grid = [(lanes + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            OUT("routes", offset = False),
+            i32_val(rows),
+            i32_val(groups),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "linear.group_routes",
+    target = "cuda",
+    stage = "pre",
+    ins = [],
+    outs = ["routes"],
+    attrs = ["groups"],
+    variants = [
+        variant(when = {"routes.dtype": dtype.i32}, configure = _linear_group_routes),
+    ],
+)
+
+# 4. linear.matmul_grouped (dense BF16 identity-group strided batched GEMM)
+def _linear_matmul_grouped(call, dev):
+    if not call.has("x") or not call.has("w") or not call.has("y"):
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("w") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    groups = call.attr("groups", 0)
+    m = call.rows("y")
+    x_cols = call.cols("x")
+    y_cols = call.cols("y")
+    if m <= 0 or groups <= 0 or x_cols <= 0 or y_cols <= 0 or call.rows("x") != m:
+        return None
+    if x_cols % groups != 0 or y_cols % groups != 0:
+        return None
+    k = x_cols // groups
+    n = y_cols // groups
+    if call.rows("w") * call.cols("w") != groups * n * k:
+        return None
+    return plan(passes = [
+        blas_gemm(
+            "x",
+            "w",
+            "y",
+            m,
+            n,
+            k,
+            kind = "strided_batched",
+            batch = groups,
+            trans_b = True,
+        ),
+    ])
+
+kernel(
+    "linear.matmul_grouped",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "w"],
+    outs = ["y"],
+    attrs = ["groups"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _linear_matmul_grouped),
+    ],
+)
+
+# 5. linear.moe_route (all 6 score variants in cuda/linear/moe/route.cu)
+def _linear_moe_route(call, dev):
+    if not call.has("logits") or not call.has("routes") or not call.has("weights"):
+        return None
+    if call.dtype("routes") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    sk = call.attr("score_kind", "")
+    experts = call.attr("experts", 0)
+    top_k = call.attr("top_k", 0)
+    rows = call.rows("logits")
+    if rows <= 0 or top_k <= 0 or call.rows("routes") != rows or call.rows("weights") != rows:
+        return None
+    logits_dt = call.dtype("logits")
+    pdl = call.tuning("pdl", False)
+
+    if sk == "softmax" or sk == "softmax_scaled":
+        t = _bf16_f16(logits_dt)
+        if t == None or experts <= 0 or experts > 512 or call.cols("logits") != experts:
+            return None
+        if call.cols("routes") != top_k or call.cols("weights") != top_k:
+            return None
+        has_scale = call.has("scale")
+        if sk == "softmax_scaled" and not has_scale:
+            return None
+        if has_scale and call.dtype("scale") != logits_dt:
+            return None
+        scale_arg = IN("scale", offset = False) if has_scale else NULL_PTR
+        if top_k <= 16:
+            per = _next_pow2((experts + 31) // 32)
+            return launch(
+                source = "cuda/linear/moe/route.cu",
+                entry = "::pie::linear::moe_topk_softmax_lane<{}, {}>".format(t, per),
+                grid = [rows, 1, 1],
+                block = [32, 1, 1],
+                programmatic = pdl,
+                args = [
+                    IN("logits", offset = False),
+                    OUT("routes", offset = False),
+                    OUT("weights", offset = False),
+                    i32_val(experts),
+                    i32_val(top_k),
+                    WINDOW,
+                    scale_arg,
+                ],
+            )
+        entry = (
+            "::pie::linear::moe_topk_softmax_scaled<{}>".format(t)
+            if has_scale
+            else "::pie::linear::moe_topk_softmax<{}>".format(t)
+        )
+        return launch(
+            source = "cuda/linear/moe/route.cu",
+            entry = entry,
+            grid = [rows, 1, 1],
+            block = [64, 1, 1],
+            args = [
+                IN("logits", offset = False),
+                NULL_PTR,
+                scale_arg,
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                i32_val(experts),
+                i32_val(top_k),
+                i32_val(0),
+                WINDOW,
+            ],
+        )
+
+    if sk == "sigmoid" or sk == "sqrt_softplus":
+        t = _f32_bf16_f16(logits_dt)
+        softplus = (sk == "sqrt_softplus")
+        max_experts = 512 if softplus else 1024
+        if t == None or experts <= 0 or experts > max_experts or call.cols("logits") != experts:
+            return None
+        if call.cols("routes") != top_k or call.cols("weights") != top_k:
+            return None
+        has_bias = call.has("bias")
+        if softplus and not has_bias:
+            return None
+        if has_bias and call.dtype("bias") != dtype.f32:
+            return None
+        renorm = 1 if call.attr("renormalize", False) else 0
+        scaling = call.attr("scaling", 1.0)
+        per = _next_pow2((experts + 31) // 32)
+        sp_str = "true" if softplus else "false"
+        return launch(
+            source = "cuda/linear/moe/route.cu",
+            entry = "::pie::linear::moe_topk_ranked<{}, {}, {}>".format(t, sp_str, per),
+            grid = [(rows + 3) // 4, 1, 1],
+            block = [128, 1, 1],
+            programmatic = pdl,
+            args = [
+                IN("logits", offset = False),
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                IN("bias", offset = False) if has_bias else NULL_PTR,
+                i32_val(rows),
+                i32_val(experts),
+                i32_val(top_k),
+                i32_val(renorm),
+                f32_val(scaling),
+                WINDOW,
+            ],
+        )
+
+    if sk == "sigmoid_sink":
+        t = _bf16_f16(logits_dt)
+        sink = call.attr("sink", 0)
+        if t == None or experts <= 0 or sink < 0:
+            return None
+        width = experts + sink
+        fan = top_k + sink
+        if width > 512 or call.cols("logits") != width:
+            return None
+        if call.cols("routes") != fan or call.cols("weights") != fan:
+            return None
+        has_bias = call.has("bias")
+        has_scale = call.has("scale")
+        if has_bias and call.dtype("bias") != dtype.f32:
+            return None
+        if has_scale and call.dtype("scale") != dtype.f32:
+            return None
+        scaling = call.attr("scaling", 1.0)
+        return launch(
+            source = "cuda/linear/moe/route.cu",
+            entry = "::pie::linear::moe_topk_sigmoid_sink<{}>".format(t),
+            grid = [rows, 1, 1],
+            block = [256, 1, 1],
+            smem = 32,
+            args = [
+                IN("logits", offset = False),
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                IN("bias", offset = False) if has_bias else NULL_PTR,
+                IN("scale", offset = False) if has_scale else NULL_PTR,
+                i32_val(experts),
+                i32_val(sink),
+                i32_val(top_k),
+                f32_val(scaling),
+                WINDOW,
+            ],
+        )
+
+    if sk == "hash":
+        if logits_dt != dtype.bf16 or not call.has("ids") or not call.has("table"):
+            return None
+        ids_dt = call.dtype("ids")
+        if (ids_dt != dtype.i32 and ids_dt != dtype.u32) or call.dtype("table") != dtype.i64:
+            return None
+        vocab = call.attr("vocab", 0)
+        n_experts = call.cols("logits")
+        if vocab <= 0 or n_experts <= 0 or call.rows("ids") != rows:
+            return None
+        if call.cols("routes") != top_k or call.cols("weights") != top_k:
+            return None
+        renorm = 1 if call.attr("renormalize", False) else 0
+        scaling = call.attr("scaling", 1.0)
+        return launch(
+            source = "cuda/linear/moe/route.cu",
+            entry = "::pie::linear::hash_route_gather",
+            grid = [(rows + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("ids", offset = False),
+                IN("table", offset = False),
+                IN("logits", offset = False),
+                OUT("routes", offset = False),
+                OUT("weights", offset = False),
+                i32_val(rows),
+                i32_val(vocab),
+                i32_val(n_experts),
+                i32_val(top_k),
+                i32_val(renorm),
+                f32_val(scaling),
+                WINDOW,
+            ],
+        )
+
+    return None
+
+kernel(
+    "linear.moe_route",
+    target = "cuda",
+    stage = "pre",
+    ins = ["logits", "bias", "scale", "ids", "table"],
+    outs = ["routes", "weights"],
+    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "sink", "vocab"],
+    variants = [
+        variant(when = {"logits.dtype": dtype.bf16}, configure = _linear_moe_route),
+        variant(when = {"logits.dtype": dtype.f16}, configure = _linear_moe_route),
+        variant(when = {"logits.dtype": dtype.f32}, configure = _linear_moe_route),
+    ],
+)
+
+# 6. linear.moe_combine (moe_weighted_sum / moe_weighted_sum_vec8 / moe_sum_add)
+def _linear_moe_combine(call, dev):
+    if not call.has("routed") or not call.has("y"):
+        return None
+    dt = call.dtype("routed")
+    t = _bf16_f16(dt)
+    if t == None or call.dtype("y") != dt:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    routed_rows = call.rows("routed")
+    if rows <= 0 or width <= 0 or routed_rows <= 0 or routed_rows % rows != 0:
+        return None
+    if call.cols("routed") != width:
+        return None
+    top_k = routed_rows // rows
+
+    has_weights = call.has("weights")
+    has_shared = call.has("shared")
+    if has_weights and not has_shared:
+        if call.dtype("weights") != dtype.f32:
+            return None
+        if call.rows("weights") != rows or call.cols("weights") != top_k:
+            return None
+        vec8 = (width % 8 == 0) and call.attr("aligned16", False)
+        entry = (
+            "::pie::linear::moe_weighted_sum_vec8<{}>".format(t)
+            if vec8
+            else "::pie::linear::moe_weighted_sum<{}>".format(t)
+        )
+        threads = (width // 8) if vec8 else width
+        pdl = call.tuning("pdl", False) and vec8
+        return launch(
+            source = "cuda/linear/moe/combine.cu",
+            entry = entry,
+            grid = [rows, (threads + 255) // 256, 1],
+            block = [256, 1, 1],
+            programmatic = pdl,
+            args = [
+                OUT("y", offset = False),
+                IN("routed", offset = False),
+                IN("weights", offset = False),
+                i32_val(top_k),
+                i32_val(width),
+                WINDOW,
+            ],
+        )
+
+    if has_shared and not has_weights:
+        if call.dtype("shared") != dt or call.rows("shared") != rows or call.cols("shared") != width:
+            return None
+        return launch(
+            source = "cuda/linear/moe/combine.cu",
+            entry = "::pie::linear::moe_sum_add<{}>".format(t),
+            grid = [rows, (width + 255) // 256, 1],
+            block = [256, 1, 1],
+            args = [
+                OUT("y", offset = False),
+                IN("routed", offset = False),
+                IN("shared", offset = False),
+                i32_val(top_k),
+                i32_val(width),
+                WINDOW,
+            ],
+        )
+
+    return None
+
+kernel(
+    "linear.moe_combine",
+    target = "cuda",
+    stage = "pre",
+    ins = ["routed", "weights", "shared"],
+    outs = ["y"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"routed.dtype": dtype.bf16}, configure = _linear_moe_combine),
+        variant(when = {"routed.dtype": dtype.f16}, configure = _linear_moe_combine),
+    ],
+)
+
+# 7. linear.moe_select (dense BF16/F16 GEMV by_token / by_route with PDL)
+def _linear_moe_select(call, dev):
+    if not call.has("x") or not call.has("bank") or not call.has("routes") or not call.has("y"):
+        return None
+    dt = call.dtype("x")
+    t = _bf16_f16(dt)
+    if t == None or call.dtype("bank") != dt or call.dtype("y") != dt or call.dtype("routes") != dtype.i32:
+        return None
+    top_k = call.cols("routes")
+    r_rows = call.rows("routes")
+    k = call.cols("x")
+    n = call.cols("y")
+    if top_k <= 0 or r_rows <= 0 or k <= 0 or k % 8 != 0 or n <= 0:
+        return None
+    if r_rows > 2147483647 // top_k or n > 2147483647 // k:
+        return None
+    route_count = r_rows * top_k
+    if call.rows("y") != route_count:
+        return None
+    x_rows = call.rows("x")
+    if x_rows == route_count:
+        form = "by_route"
+    elif x_rows == r_rows:
+        form = "by_token"
+    else:
+        return None
+    max_grid_y = 65535
+    grid_y = max_grid_y if route_count > max_grid_y else route_count
+    grid_z = ((route_count + max_grid_y - 1) // max_grid_y) if route_count > max_grid_y else 1
+    return launch(
+        source = "cuda/linear/moe/select.cu",
+        entry = "::pie::linear::moe_matmul_select_gemv_{}<{}, 4>".format(form, t),
+        grid = [(n + 15) // 16, grid_y, grid_z],
+        block = [32, 4, 1],
+        programmatic = call.tuning("pdl", False),
+        args = [
+            IN("routes", offset = False),
+            IN("x", offset = False),
+            IN("bank", offset = False),
+            OUT("y", offset = False),
+            i32_val(top_k),
+            i32_val(k),
+            i32_val(n),
+            u64_val(n * k),
+            EXPERT_TABLE("bank"),
+            NULL_PTR,
+            i32_val(route_count),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "linear.moe_select",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "bank", "routes"],
+    outs = ["y"],
+    attrs = [],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _linear_moe_select),
+        variant(when = {"x.dtype": dtype.f16}, configure = _linear_moe_select),
+    ],
+)
+
+# 8. linear.rel_bias (cuda/elemwise/posenc.cu::pie::elemwise::rel_bias<T>)
+def _linear_rel_bias(call, dev):
+    if not call.has("x") or not call.has("w") or not call.has("y"):
+        return None
+    dt = call.dtype("x")
+    t = _bf16_f16(dt)
+    if t == None or call.dtype("w") != dt or call.dtype("y") != dtype.f32:
+        return None
+    rows = call.rows("x")
+    heads = call.attr("heads", 0)
+    d_rel = call.attr("d_rel", 0)
+    extent = call.attr("extent", 0)
+    if rows <= 0 or heads <= 0 or d_rel <= 0 or extent <= 0:
+        return None
+    if call.cols("x") != heads * d_rel:
+        return None
+    w_rows = call.rows("w")
+    w_cols = call.cols("w")
+    w_ok = (w_rows == d_rel and w_cols == extent) or (extent == 1 and w_rows == 1 and w_cols == d_rel)
+    if not w_ok:
+        return None
+    if call.rows("y") != rows or call.cols("y") != heads * extent:
+        return None
+    return launch(
+        source = "cuda/elemwise/posenc.cu",
+        entry = "::pie::elemwise::rel_bias<{}>".format(t),
+        grid = [(extent + 255) // 256, heads, rows],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("w", offset = False),
+            OUT("y", offset = False),
+            i32_val(rows),
+            i32_val(heads),
+            i32_val(d_rel),
+            i32_val(extent),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "linear.rel_bias",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "w"],
+    outs = ["y"],
+    attrs = ["heads", "d_rel", "extent"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _linear_rel_bias),
+        variant(when = {"x.dtype": dtype.f16}, configure = _linear_rel_bias),
+    ],
+)

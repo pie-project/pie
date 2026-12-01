@@ -1,5 +1,5 @@
 //! Host-only: fallback launcher and tests for `kernels/cuda/elemwise/posenc.cu`
-//! (referenced on CUDA by `kernels/cuda/conv/conv.poem`).
+//! (referenced on CUDA by `kernels/cuda/conv/conv.poem` and `kernels/cuda/linear/linear.poem`).
 
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{

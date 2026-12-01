@@ -18,7 +18,34 @@ impl DispatchLinear for Run<'_> {
 }
 
 impl Run<'_> {
-
+    fn try_linear_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<ValueId>>,
+        outs: Vec<Option<ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+        meta: crate::plugins::PrimitiveMeta,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let Some(packs) = self.loaded_packs() else {
+            return Ok(false);
+        };
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs
+            .try_dispatch_primitive(self, &call, meta)
+            .map_err(|e| crate::kernels_cuda::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            })
+    }
 
     /// A `fused.anchored`: the contraction of `act` and the dense bank `w`
     /// with the epilogue the load loaded for `key` filled in, its inputs'
@@ -200,6 +227,28 @@ impl Run<'_> {
             } if self.tensor(*act).dtype == Dtype::F32 => {
                 let act_t = self.tensor(*act);
                 let mut y_t = self.tensor(*y);
+                if self.dense_weight(*w) {
+                    let weight = self.tensor(*w);
+                    let is_hc = y_t.dtype == Dtype::F32
+                        && weight.dtype == Dtype::F32
+                        && (1..=crate::kernels_cuda::elemwise::hc::MAX_HC_MULT).any(|m| {
+                            weight.rows == 2 * m + m * m
+                                || weight.rows == 2 * m
+                                || weight.rows == m
+                        });
+                    if !is_hc
+                        && y_t.rows > 0
+                        && self.try_linear_primitive(
+                            "linear.matmul",
+                            vec![Some(*act), Some(*w)],
+                            vec![Some(*y)],
+                            vec![poem_ir::BoundAttr::Bool(false)],
+                            crate::plugins::PrimitiveMeta::default(),
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 let weight = self.dense_or_decoded(
                     "linear.matmul",
                     *w,
@@ -238,12 +287,27 @@ impl Run<'_> {
                 quant: None,
                 logits: false,
                 ..
-            } if self.tensor(*y).dtype == Dtype::F32 => linear::gemm::matmul_f32(
-                self.ctx(),
-                self.tensor(*act),
-                self.tensor(*w),
-                &mut self.tensor(*y),
-            ),
+            } if self.tensor(*y).dtype == Dtype::F32 => {
+                if self.dense_weight(*w)
+                    && self.tensor(*act).dtype == Dtype::Bf16
+                    && self.tensor(*y).rows > 0
+                    && self.try_linear_primitive(
+                        "linear.matmul",
+                        vec![Some(*act), Some(*w)],
+                        vec![Some(*y)],
+                        vec![poem_ir::BoundAttr::Bool(false)],
+                        crate::plugins::PrimitiveMeta::default(),
+                    )?
+                {
+                    return Ok(());
+                }
+                linear::gemm::matmul_f32(
+                    self.ctx(),
+                    self.tensor(*act),
+                    self.tensor(*w),
+                    &mut self.tensor(*y),
+                )
+            }
             Linear::Matmul {
                 act,
                 w,
@@ -260,26 +324,41 @@ impl Run<'_> {
                 quant: None,
                 logits: false,
                 ..
-            } => match self.maybe_tiled_planes(*w) {
-                Some((codes, scales, biases)) => {
-                    let act = self.tensor(*act);
-                    let entry = if act.rows >= self.ctx().tuning().qmm_gemm_from() {
-                        linear::affine::tiled::matmul
-                    } else {
-                        linear::affine::tiled::matmul_gemv
-                    };
-                    entry(
-                        self.ctx(),
-                        act,
-                        codes,
-                        scales,
-                        biases,
-                        &mut self.tensor(*y),
-                        GroupSeat::RESIDENT,
-                    )
+            } => {
+                if self.dense_weight(*w)
+                    && self.tensor(*act).dtype == Dtype::Bf16
+                    && self.tensor(*y).rows > 0
+                    && self.try_linear_primitive(
+                        "linear.matmul",
+                        vec![Some(*act), Some(*w)],
+                        vec![Some(*y)],
+                        vec![poem_ir::BoundAttr::Bool(false)],
+                        crate::plugins::PrimitiveMeta::default(),
+                    )?
+                {
+                    return Ok(());
                 }
-                None => self.row_major_matmul(act, w, y),
-            },
+                match self.maybe_tiled_planes(*w) {
+                    Some((codes, scales, biases)) => {
+                        let act = self.tensor(*act);
+                        let entry = if act.rows >= self.ctx().tuning().qmm_gemm_from() {
+                            linear::affine::tiled::matmul
+                        } else {
+                            linear::affine::tiled::matmul_gemv
+                        };
+                        entry(
+                            self.ctx(),
+                            act,
+                            codes,
+                            scales,
+                            biases,
+                            &mut self.tensor(*y),
+                            GroupSeat::RESIDENT,
+                        )
+                    }
+                    None => self.row_major_matmul(act, w, y),
+                }
+            }
             Linear::Matmul {
                 act,
                 w,
@@ -287,26 +366,41 @@ impl Run<'_> {
                 quant: None,
                 logits: true,
                 ..
-            } => match self.maybe_tiled_planes(*w) {
-                Some((codes, scales, biases)) => {
-                    let act = self.tensor(*act);
-                    let entry = if act.rows >= self.ctx().tuning().qmm_gemm_from() {
-                        linear::affine::tiled::lm_head
-                    } else {
-                        linear::affine::tiled::lm_head_gemv
-                    };
-                    entry(
-                        self.ctx(),
-                        act,
-                        codes,
-                        scales,
-                        biases,
-                        &mut self.tensor(*y),
-                        GroupSeat::RESIDENT,
-                    )
+            } => {
+                if self.dense_weight(*w)
+                    && self.tensor(*act).dtype == Dtype::Bf16
+                    && self.tensor(*y).rows > 0
+                    && self.try_linear_primitive(
+                        "linear.matmul",
+                        vec![Some(*act), Some(*w)],
+                        vec![Some(*y)],
+                        vec![poem_ir::BoundAttr::Bool(true)],
+                        crate::plugins::PrimitiveMeta::default(),
+                    )?
+                {
+                    return Ok(());
                 }
-                None => self.row_major_lm_head(act, w, y),
-            },
+                match self.maybe_tiled_planes(*w) {
+                    Some((codes, scales, biases)) => {
+                        let act = self.tensor(*act);
+                        let entry = if act.rows >= self.ctx().tuning().qmm_gemm_from() {
+                            linear::affine::tiled::lm_head
+                        } else {
+                            linear::affine::tiled::lm_head_gemv
+                        };
+                        entry(
+                            self.ctx(),
+                            act,
+                            codes,
+                            scales,
+                            biases,
+                            &mut self.tensor(*y),
+                            GroupSeat::RESIDENT,
+                        )
+                    }
+                    None => self.row_major_lm_head(act, w, y),
+                }
+            }
             // The forms no builder makes.
             Linear::Matmul { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Linear::MoeCombine {
@@ -315,12 +409,23 @@ impl Run<'_> {
                 y,
                 weights: None,
                 ..
-            } => linear::moe::sum_add(
-                self.ctx(),
-                self.tensor(*routed),
-                self.tensor(*shared),
-                &mut self.tensor(*y),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_combine",
+                    vec![Some(*routed), None, Some(*shared)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::Bool(false)],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                linear::moe::sum_add(
+                    self.ctx(),
+                    self.tensor(*routed),
+                    self.tensor(*shared),
+                    &mut self.tensor(*y),
+                )
+            }
             Linear::MoeRoute {
                 logits,
                 experts,
@@ -330,14 +435,33 @@ impl Run<'_> {
                 scale: None,
                 score: poem_ir::RouteScore::Softmax,
                 ..
-            } => linear::moe::topk_softmax(
-                self.ctx(),
-                self.tensor(*logits),
-                *experts,
-                *top_k,
-                &mut self.tensor(*routes),
-                &mut self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), None, None, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("softmax".to_owned()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::F32(1.0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                linear::moe::topk_softmax(
+                    self.ctx(),
+                    self.tensor(*logits),
+                    *experts,
+                    *top_k,
+                    &mut self.tensor(*routes),
+                    &mut self.tensor(*weights),
+                )
+            }
             Linear::MoeRoute {
                 logits,
                 scale: Some(scale),
@@ -347,15 +471,34 @@ impl Run<'_> {
                 weights,
                 score: poem_ir::RouteScore::Softmax,
                 ..
-            } => linear::moe::topk_softmax_scaled(
-                self.ctx(),
-                self.tensor(*logits),
-                self.tensor(*scale),
-                *experts,
-                *top_k,
-                &mut self.tensor(*routes),
-                &mut self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), None, Some(*scale), None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("softmax_scaled".to_owned()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::F32(1.0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                linear::moe::topk_softmax_scaled(
+                    self.ctx(),
+                    self.tensor(*logits),
+                    self.tensor(*scale),
+                    *experts,
+                    *top_k,
+                    &mut self.tensor(*routes),
+                    &mut self.tensor(*weights),
+                )
+            }
             Linear::MoeRoute {
                 logits,
                 bias,
@@ -371,17 +514,36 @@ impl Run<'_> {
                         ..
                     },
                 ..
-            } => linear::moe::topk_sigmoid(
-                self.ctx(),
-                self.tensor(*logits),
-                bias.map(|bias| self.tensor(bias)),
-                *experts,
-                *top_k,
-                *renormalize,
-                *scaling,
-                &mut self.tensor(*routes),
-                &mut self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), *bias, None, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("sigmoid".to_owned()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(*renormalize),
+                        poem_ir::BoundAttr::F32(*scaling),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                linear::moe::topk_sigmoid(
+                    self.ctx(),
+                    self.tensor(*logits),
+                    bias.map(|bias| self.tensor(bias)),
+                    *experts,
+                    *top_k,
+                    *renormalize,
+                    *scaling,
+                    &mut self.tensor(*routes),
+                    &mut self.tensor(*weights),
+                )
+            }
             Linear::MoeRoute {
                 logits,
                 bias,
@@ -392,18 +554,37 @@ impl Run<'_> {
                 weights,
                 score: poem_ir::RouteScore::SigmoidSink { sink, scaling, .. },
                 ..
-            } => linear::moe::topk_sigmoid_sink(
-                self.ctx(),
-                self.tensor(*logits),
-                bias.map(|bias| self.tensor(bias)),
-                scale.map(|scale| self.tensor(scale)),
-                *experts,
-                *top_k,
-                *sink,
-                *scaling,
-                &mut self.tensor(*routes),
-                &mut self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), *bias, *scale, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("sigmoid_sink".to_owned()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::F32(*scaling),
+                        poem_ir::BoundAttr::U32(*sink),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                linear::moe::topk_sigmoid_sink(
+                    self.ctx(),
+                    self.tensor(*logits),
+                    bias.map(|bias| self.tensor(bias)),
+                    scale.map(|scale| self.tensor(scale)),
+                    *experts,
+                    *top_k,
+                    *sink,
+                    *scaling,
+                    &mut self.tensor(*routes),
+                    &mut self.tensor(*weights),
+                )
+            }
             Linear::RelBias {
                 x,
                 w,
@@ -411,15 +592,32 @@ impl Run<'_> {
                 d_rel,
                 extent,
                 y,
-            } => crate::kernels_cuda::elemwise::posenc::rel_bias(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*w),
-                *heads,
-                *d_rel,
-                *extent,
-                &mut self.tensor(*y),
-            ),
+            } => {
+                if self.tensor(*x).rows > 0
+                    && self.try_linear_primitive(
+                        "linear.rel_bias",
+                        vec![Some(*x), Some(*w)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*heads),
+                            poem_ir::BoundAttr::U32(*d_rel),
+                            poem_ir::BoundAttr::U32(*extent),
+                        ],
+                        crate::plugins::PrimitiveMeta::default(),
+                    )?
+                {
+                    return Ok(());
+                }
+                crate::kernels_cuda::elemwise::posenc::rel_bias(
+                    self.ctx(),
+                    self.tensor(*x),
+                    self.tensor(*w),
+                    *heads,
+                    *d_rel,
+                    *extent,
+                    &mut self.tensor(*y),
+                )
+            }
             Linear::BatchedMatmul {
                 act,
                 w,
@@ -428,16 +626,36 @@ impl Run<'_> {
                 n,
                 w_transposed,
                 y,
-            } => crate::kernels_cuda::attn::mla::batched_matmul(
-                self.ctx(),
-                self.tensor(*act),
-                self.tensor(*w),
-                *heads,
-                *k,
-                *n,
-                *w_transposed,
-                &mut self.tensor(*y),
-            ),
+            } => {
+                if self.dense_weight(*w)
+                    && self.tensor(*act).rows > 0
+                    && self.tensor(*act).dtype == Dtype::Bf16
+                    && self.try_linear_primitive(
+                        "linear.batched_matmul",
+                        vec![Some(*act), Some(*w)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*heads),
+                            poem_ir::BoundAttr::U32(*k),
+                            poem_ir::BoundAttr::U32(*n),
+                            poem_ir::BoundAttr::Bool(*w_transposed),
+                        ],
+                        crate::plugins::PrimitiveMeta::default(),
+                    )?
+                {
+                    return Ok(());
+                }
+                crate::kernels_cuda::attn::mla::batched_matmul(
+                    self.ctx(),
+                    self.tensor(*act),
+                    self.tensor(*w),
+                    *heads,
+                    *k,
+                    *n,
+                    *w_transposed,
+                    &mut self.tensor(*y),
+                )
+            }
             Linear::MoeRoute {
                 logits,
                 bias: Some(bias),
@@ -447,17 +665,36 @@ impl Run<'_> {
                 weights,
                 score: poem_ir::RouteScore::Predict,
                 ..
-            } => linear::moe::topk_sqrt_softplus(
-                self.ctx(),
-                self.tensor(*logits),
-                self.tensor(*bias),
-                *experts,
-                *top_k,
-                false,
-                1.0,
-                &mut self.tensor(*routes),
-                &mut self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), Some(*bias), None, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("sqrt_softplus".to_owned()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::F32(1.0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                linear::moe::topk_sqrt_softplus(
+                    self.ctx(),
+                    self.tensor(*logits),
+                    self.tensor(*bias),
+                    *experts,
+                    *top_k,
+                    false,
+                    1.0,
+                    &mut self.tensor(*routes),
+                    &mut self.tensor(*weights),
+                )
+            }
             Linear::MoeRoute {
                 logits,
                 bias: Some(bias),
@@ -473,17 +710,36 @@ impl Run<'_> {
                         ..
                     },
                 ..
-            } => linear::moe::topk_sqrt_softplus(
-                self.ctx(),
-                self.tensor(*logits),
-                self.tensor(*bias),
-                *experts,
-                *top_k,
-                *renormalize,
-                *scaling,
-                &mut self.tensor(*routes),
-                &mut self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), Some(*bias), None, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("sqrt_softplus".to_owned()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(*renormalize),
+                        poem_ir::BoundAttr::F32(*scaling),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                linear::moe::topk_sqrt_softplus(
+                    self.ctx(),
+                    self.tensor(*logits),
+                    self.tensor(*bias),
+                    *experts,
+                    *top_k,
+                    *renormalize,
+                    *scaling,
+                    &mut self.tensor(*routes),
+                    &mut self.tensor(*weights),
+                )
+            }
             Linear::MoeRoute {
                 ids: Some(ids),
                 table: Some(tid2eid),
@@ -500,21 +756,49 @@ impl Run<'_> {
                         ..
                     },
                 ..
-            } => linear::moe::hash_route(
-                self.ctx(),
-                self.tensor(*ids),
-                self.tensor(*tid2eid),
-                self.tensor(*logits),
-                *vocab,
-                *top_k,
-                *renormalize,
-                *scaling,
-                &mut self.tensor(*routes),
-                &mut self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), None, None, Some(*ids), Some(*tid2eid)],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("hash".to_owned()),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(*renormalize),
+                        poem_ir::BoundAttr::F32(*scaling),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(*vocab),
+                    ],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                linear::moe::hash_route(
+                    self.ctx(),
+                    self.tensor(*ids),
+                    self.tensor(*tid2eid),
+                    self.tensor(*logits),
+                    *vocab,
+                    *top_k,
+                    *renormalize,
+                    *scaling,
+                    &mut self.tensor(*routes),
+                    &mut self.tensor(*weights),
+                )
+            }
             // The forms no builder makes.
             Linear::MoeRoute { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Linear::GroupRoutes { groups, routes } => {
+                if self.try_linear_primitive(
+                    "linear.group_routes",
+                    vec![],
+                    vec![Some(*routes)],
+                    vec![poem_ir::BoundAttr::U32(*groups)],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
                 linear::moe::group_routes(self.ctx(), *groups, &mut self.tensor(*routes))
             }
             Linear::MatmulGrouped {
@@ -600,6 +884,8 @@ impl Run<'_> {
                             .to_string(),
                     });
                 }
+                #[cfg(feature = "cuda")]
+                let (x_id, y_id) = (*x, *y);
                 let x = self.tensor(*x);
                 let y = self.tensor(*y);
                 let groups_nz = *groups;
@@ -635,6 +921,21 @@ impl Run<'_> {
                 };
                 #[cfg(feature = "cuda")]
                 if trivial {
+                    if self.dense_weight(*w)
+                        && x.dtype == Dtype::Bf16
+                        && y.dtype == Dtype::Bf16
+                        && y.rows > 0
+                        && self.tensor(*w).dtype == Dtype::Bf16
+                        && self.try_linear_primitive(
+                            "linear.matmul_grouped",
+                            vec![Some(x_id), Some(*w)],
+                            vec![Some(y_id)],
+                            vec![poem_ir::BoundAttr::U32(groups_nz)],
+                            crate::plugins::PrimitiveMeta::default(),
+                        )?
+                    {
+                        return Ok(());
+                    }
                     let (bank, _) = bank_of(self)?;
                     if bank.dtype == Dtype::Bf16 && x.dtype == Dtype::Bf16 && y.dtype == Dtype::Bf16
                     {
@@ -683,11 +984,46 @@ impl Run<'_> {
                 quant: None,
                 ..
             } => {
-                let (bank, experts) = self.expert_bank(*bank);
+                let (bank_t, experts) = self.expert_bank(*bank);
+                #[cfg(feature = "cuda")]
+                {
+                    let x_t = self.tensor(*x);
+                    let routes_t = self.tensor(*routes);
+                    let y_t = self.tensor(*y);
+                    let route_count = routes_t.rows.saturating_mul(routes_t.width);
+                    if experts.hits == 0
+                        && route_count > 0
+                        && !linear::moe::tc5_worth(
+                            self.ctx(),
+                            x_t,
+                            (bank_t.dtype, bank_t.rows),
+                            &y_t,
+                            experts,
+                            routes_t.rows,
+                            route_count,
+                        )
+                        && matches!(
+                            linear::moe::cheapest(self.ctx(), x_t, bank_t, routes_t, &y_t, experts),
+                            Ok(linear::moe::Leg::Gemv)
+                        )
+                        && self.try_linear_primitive(
+                            "linear.moe_select",
+                            vec![Some(*x), Some(*bank), Some(*routes)],
+                            vec![Some(*y)],
+                            vec![],
+                            crate::plugins::PrimitiveMeta {
+                                expert_bank: Some(*bank),
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
                 linear::moe::matmul_select(
                     self.ctx(),
                     self.tensor(*x),
-                    bank,
+                    bank_t,
                     self.tensor(*routes),
                     &mut self.tensor(*y),
                     experts,
@@ -806,12 +1142,27 @@ impl Run<'_> {
                 y,
                 shared: None,
                 ..
-            } => linear::moe::weighted_sum(
-                self.ctx(),
-                self.tensor(*routed),
-                self.tensor(*weights),
-                &mut self.tensor(*y),
-            ),
+            } => {
+                let routed_t = self.tensor(*routed);
+                let y_t = self.tensor(*y);
+                let aligned16 =
+                    routed_t.ptr.is_multiple_of(16) && y_t.ptr.is_multiple_of(16);
+                if self.try_linear_primitive(
+                    "linear.moe_combine",
+                    vec![Some(*routed), Some(*weights), None],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::Bool(aligned16)],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                linear::moe::weighted_sum(
+                    self.ctx(),
+                    routed_t,
+                    self.tensor(*weights),
+                    &mut self.tensor(*y),
+                )
+            }
             // The forms no builder makes.
             Linear::MoeCombine { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Linear::LoraCorrect {

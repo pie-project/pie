@@ -1360,6 +1360,68 @@ mod tests {
                         call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 4 * 128));
                         call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 4 * 128));
                     }
+                    "linear.matmul" => {
+                        set_slot(&mut call, "act", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "w", Dtype::Bf16, 128, 256);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("logits".into(), BoundAttr::Bool(false));
+                    }
+                    "linear.batched_matmul" => {
+                        set_slot(&mut call, "act", Dtype::Bf16, 16, 8 * 64);
+                        set_slot(&mut call, "w", Dtype::Bf16, 8 * 32, 64);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 8 * 32);
+                        call.attrs.insert("heads".into(), BoundAttr::U32(8));
+                        call.attrs.insert("k".into(), BoundAttr::U32(64));
+                        call.attrs.insert("n".into(), BoundAttr::U32(32));
+                        call.attrs.insert("w_transposed".into(), BoundAttr::Bool(true));
+                    }
+                    "linear.group_routes" => {
+                        set_slot(&mut call, "routes", Dtype::I32, 16, 4);
+                        call.attrs.insert("groups".into(), BoundAttr::U32(4));
+                    }
+                    "linear.matmul_grouped" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 4 * 64);
+                        set_slot(&mut call, "w", Dtype::Bf16, 4 * 32, 64);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 4 * 32);
+                        call.attrs.insert("groups".into(), BoundAttr::U32(4));
+                    }
+                    "linear.moe_route" => {
+                        for k in ["bias", "scale", "ids", "table"] {
+                            call.dtypes.remove(k);
+                            call.rows.remove(k);
+                            call.cols.remove(k);
+                            call.attrs.remove(k);
+                        }
+                        set_slot(&mut call, "logits", Dtype::Bf16, 16, 64);
+                        set_slot(&mut call, "routes", Dtype::I32, 16, 4);
+                        set_slot(&mut call, "weights", Dtype::F32, 16, 4);
+                        call.attrs.insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+                        call.attrs.insert("experts".into(), BoundAttr::U32(64));
+                        call.attrs.insert("top_k".into(), BoundAttr::U32(4));
+                    }
+                    "linear.moe_combine" => {
+                        call.dtypes.remove("shared");
+                        call.rows.remove("shared");
+                        call.cols.remove("shared");
+                        set_slot(&mut call, "routed", Dtype::Bf16, 64, 256);
+                        set_slot(&mut call, "weights", Dtype::F32, 16, 4);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 256);
+                        call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                    }
+                    "linear.moe_select" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "bank", Dtype::Bf16, 8, 128 * 256);
+                        set_slot(&mut call, "routes", Dtype::I32, 16, 4);
+                        set_slot(&mut call, "y", Dtype::Bf16, 64, 128);
+                    }
+                    "linear.rel_bias" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 8 * 32);
+                        set_slot(&mut call, "w", Dtype::Bf16, 32, 64);
+                        set_slot(&mut call, "y", Dtype::F32, 16, 8 * 64);
+                        call.attrs.insert("heads".into(), BoundAttr::U32(8));
+                        call.attrs.insert("d_rel".into(), BoundAttr::U32(32));
+                        call.attrs.insert("extent".into(), BoundAttr::U32(64));
+                    }
                     _ => {}
                 }
 
@@ -1686,19 +1748,26 @@ mod tests {
 
         pub fn cuda_or_hip_param_count(src: &str, entry: &str) -> Option<usize> {
             let clean = strip_c_comments(src);
-            let needle = format!("void {entry}");
             let mut search_from = 0usize;
-            while let Some(rel) = clean[search_from..].find(&needle) {
+            while let Some(rel) = clean[search_from..].find(entry) {
                 let pos = search_from + rel;
-                let after = pos + needle.len();
+                let after = pos + entry.len();
+                let prev_ch = clean[..pos].chars().next_back();
                 let next_ch = clean[after..].chars().next();
                 search_from = after;
+                if prev_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    continue;
+                }
                 if next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
                     continue;
                 }
-                // Confirm `__global__` precedes this `void <entry>` within the signature header.
+                if clean[after..].trim_start().chars().next() != Some('(') {
+                    continue;
+                }
+                // Confirm `__global__` and `void` precede this `<entry>(` within the signature header
+                // (allowing `__launch_bounds__(...)` or `__attribute__(...)` between `void` and `<entry>`).
                 let prefix = &clean[pos.saturating_sub(160)..pos];
-                if !prefix.contains("__global__") {
+                if !prefix.contains("__global__") || !prefix.contains("void") {
                     continue;
                 }
                 let paren_rel = clean[after..].find('(')?;
@@ -3359,6 +3428,336 @@ kernel(
             "attn.selected",
             &sel_base(1, false, 0),
             &["::pie::attn::selected::sdpa_paged_selected_kernel<::pie::bf16>"],
+        );
+    }
+
+    #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    #[test]
+    fn cuda_linear_primitives_cover_all_modes_and_match_cuda_abi() {
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        use poem_ir::kernel::BlasGemmKind;
+        use poem_ir::{BoundAttr, Dtype, KernelImpl, PassOp};
+
+        let specs = builtin_specs("cuda");
+        let dev = DevSnapshot {
+            target: "cuda".into(),
+            sm_major: 8,
+            sm_minor: 9,
+            sm_count: 142,
+            max_smem: 101376,
+            max_smem_optin: 101376,
+            ipc_p2p: true,
+            max_storage_buffers: 16,
+        };
+        let get_cfg = |sym: &str| {
+            let s = specs.iter().find(|s| s.symbol == sym).expect(sym);
+            let KernelImpl::PoemConfigure(cfg) = &s.impl_ else {
+                panic!("{sym} must be PoemConfigure");
+            };
+            cfg
+        };
+        let set_slot = |c: &mut CallSnapshot, name: &str, dt: Dtype, rows: u32, cols: u32| {
+            c.dtypes.insert(name.into(), dt);
+            c.rows.insert(name.into(), rows);
+            c.cols.insert(name.into(), cols);
+        };
+        let assert_launch = |sym: &str, call: &CallSnapshot, exp_entry: &str, exp_pdl: bool| {
+            let plan = eval_configure_variants(get_cfg(sym), call, &dev)
+                .unwrap_or_else(|e| panic!("{sym} errored: {e}"))
+                .unwrap_or_else(|| panic!("{sym} unexpectedly declined for `{exp_entry}`"));
+            assert_eq!(plan.passes.len(), 1, "{sym} pass count");
+            let PassOp::Launch(pass) = &plan.passes[0] else {
+                panic!("{sym} expected LaunchPass");
+            };
+            assert_eq!(pass.entry, exp_entry);
+            assert_eq!(pass.programmatic, exp_pdl, "{sym} `{exp_entry}` programmatic mismatch");
+            let src = builtin_kernel_source(&pass.source)
+                .unwrap_or_else(|| panic!("{sym} missing embedded source `{}`", pass.source));
+            let base = pass
+                .entry
+                .split('<')
+                .next()
+                .unwrap_or(&pass.entry)
+                .rsplit("::")
+                .next()
+                .unwrap_or(&pass.entry);
+            let param_cnt = abi_check::cuda_or_hip_param_count(src, base)
+                .unwrap_or_else(|| panic!("{sym} could not parse `{base}` in `{}`", pass.source));
+            assert_eq!(
+                pass.args.len(),
+                param_cnt,
+                "{sym} `{}` arg count mismatch vs `{}`",
+                pass.entry,
+                pass.source
+            );
+        };
+        let assert_blas = |sym: &str,
+                           call: &CallSnapshot,
+                           exp_kind: BlasGemmKind,
+                           exp_trans_b: bool,
+                           exp_mnk: (u32, u32, u32)| {
+            let plan = eval_configure_variants(get_cfg(sym), call, &dev)
+                .unwrap_or_else(|e| panic!("{sym} errored: {e}"))
+                .unwrap_or_else(|| panic!("{sym} unexpectedly declined for `{exp_kind:?}`"));
+            assert_eq!(plan.passes.len(), 1, "{sym} pass count");
+            let PassOp::BlasGemm(bg) = &plan.passes[0] else {
+                panic!("{sym} expected BlasGemm pass");
+            };
+            assert_eq!(bg.kind, exp_kind);
+            assert_eq!(bg.trans_b, exp_trans_b);
+            assert_eq!((bg.m, bg.n, bg.k), exp_mnk);
+        };
+
+        // 1. linear.matmul: dense bf16, f32_out, lm_head, and f32 lane_gemm
+        for (y_dt, logits, exp_kind) in [
+            (Dtype::Bf16, false, BlasGemmKind::Bf16),
+            (Dtype::F32, false, BlasGemmKind::F32Out),
+            (Dtype::Bf16, true, BlasGemmKind::LmHead),
+        ] {
+            let mut c = CallSnapshot {
+                symbol: "linear.matmul".into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            set_slot(&mut c, "act", Dtype::Bf16, 16, 512);
+            set_slot(&mut c, "w", Dtype::Bf16, 256, 512);
+            set_slot(&mut c, "y", y_dt, 16, 256);
+            c.attrs.insert("logits".into(), BoundAttr::Bool(logits));
+            assert_blas("linear.matmul", &c, exp_kind, true, (16, 256, 512));
+        }
+        let mut lane_c = CallSnapshot {
+            symbol: "linear.matmul".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut lane_c, "act", Dtype::F32, 8, 64);
+        set_slot(&mut lane_c, "w", Dtype::Bf16, 32, 64);
+        set_slot(&mut lane_c, "y", Dtype::F32, 8, 32);
+        lane_c.attrs.insert("logits".into(), BoundAttr::Bool(false));
+        assert_launch(
+            "linear.matmul",
+            &lane_c,
+            "::pie::linear::lane_gemm<float, ::pie::bf16, float>",
+            false,
+        );
+
+        // 2. linear.batched_matmul (both trans_b = true and false)
+        for trans_b in [true, false] {
+            let mut c = CallSnapshot {
+                symbol: "linear.batched_matmul".into(),
+                bucket_rows: 4,
+                ..Default::default()
+            };
+            set_slot(&mut c, "act", Dtype::Bf16, 4, 16 * 128);
+            set_slot(&mut c, "w", Dtype::Bf16, 16 * 64, 128);
+            set_slot(&mut c, "y", Dtype::Bf16, 4, 16 * 64);
+            c.attrs.insert("heads".into(), BoundAttr::U32(16));
+            c.attrs.insert("k".into(), BoundAttr::U32(128));
+            c.attrs.insert("n".into(), BoundAttr::U32(64));
+            c.attrs.insert("w_transposed".into(), BoundAttr::Bool(trans_b));
+            assert_blas(
+                "linear.batched_matmul",
+                &c,
+                BlasGemmKind::StridedBatched { batch: 16 },
+                trans_b,
+                (4, 64, 128),
+            );
+        }
+
+        // 3. linear.group_routes
+        let mut gr = CallSnapshot {
+            symbol: "linear.group_routes".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut gr, "routes", Dtype::I32, 8, 4);
+        gr.attrs.insert("groups".into(), BoundAttr::U32(4));
+        assert_launch("linear.group_routes", &gr, "::pie::linear::group_routes", false);
+
+        // 4. linear.matmul_grouped
+        let mut mg = CallSnapshot {
+            symbol: "linear.matmul_grouped".into(),
+            bucket_rows: 1,
+            ..Default::default()
+        };
+        set_slot(&mut mg, "x", Dtype::Bf16, 1, 4 * 128);
+        set_slot(&mut mg, "w", Dtype::Bf16, 4 * 64, 128);
+        set_slot(&mut mg, "y", Dtype::Bf16, 1, 4 * 64);
+        mg.attrs.insert("groups".into(), BoundAttr::U32(4));
+        assert_blas(
+            "linear.matmul_grouped",
+            &mg,
+            BlasGemmKind::StridedBatched { batch: 4 },
+            true,
+            (1, 64, 128),
+        );
+
+        // 5. linear.moe_route — all 6 score variants + lane vs block softmax
+        let route_base = |sk: &str, experts: u32, top_k: u32, dt: Dtype| {
+            let mut c = CallSnapshot {
+                symbol: "linear.moe_route".into(),
+                bucket_rows: 8,
+                ..Default::default()
+            };
+            set_slot(&mut c, "logits", dt, 8, experts);
+            set_slot(&mut c, "routes", Dtype::I32, 8, top_k);
+            set_slot(&mut c, "weights", Dtype::F32, 8, top_k);
+            c.attrs.insert("score_kind".into(), BoundAttr::Str(sk.into()));
+            c.attrs.insert("experts".into(), BoundAttr::U32(experts));
+            c.attrs.insert("top_k".into(), BoundAttr::U32(top_k));
+            c.attrs.insert("renormalize".into(), BoundAttr::Bool(true));
+            c.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
+            c.attrs.insert("sink".into(), BoundAttr::U32(0));
+            c.attrs.insert("vocab".into(), BoundAttr::U32(0));
+            c.tuning.insert("pdl".into(), BoundAttr::Bool(true));
+            c
+        };
+        assert_launch(
+            "linear.moe_route",
+            &route_base("softmax", 64, 8, Dtype::Bf16),
+            "::pie::linear::moe_topk_softmax_lane<::pie::bf16, 2>",
+            true,
+        );
+        assert_launch(
+            "linear.moe_route",
+            &route_base("softmax", 64, 24, Dtype::Bf16),
+            "::pie::linear::moe_topk_softmax<::pie::bf16>",
+            false,
+        );
+        let mut r_sc = route_base("softmax_scaled", 128, 8, Dtype::Bf16);
+        set_slot(&mut r_sc, "scale", Dtype::Bf16, 1, 128);
+        assert_launch(
+            "linear.moe_route",
+            &r_sc,
+            "::pie::linear::moe_topk_softmax_lane<::pie::bf16, 4>",
+            true,
+        );
+        let mut r_sc_blk = route_base("softmax_scaled", 128, 24, Dtype::Bf16);
+        set_slot(&mut r_sc_blk, "scale", Dtype::Bf16, 1, 128);
+        assert_launch(
+            "linear.moe_route",
+            &r_sc_blk,
+            "::pie::linear::moe_topk_softmax_scaled<::pie::bf16>",
+            false,
+        );
+        let mut r_sig = route_base("sigmoid", 256, 8, Dtype::F32);
+        set_slot(&mut r_sig, "bias", Dtype::F32, 1, 256);
+        assert_launch(
+            "linear.moe_route",
+            &r_sig,
+            "::pie::linear::moe_topk_ranked<float, false, 8>",
+            true,
+        );
+        let mut r_sp = route_base("sqrt_softplus", 128, 6, Dtype::Bf16);
+        set_slot(&mut r_sp, "bias", Dtype::F32, 1, 128);
+        assert_launch(
+            "linear.moe_route",
+            &r_sp,
+            "::pie::linear::moe_topk_ranked<::pie::bf16, true, 4>",
+            true,
+        );
+        let mut r_sink = route_base("sigmoid_sink", 64, 4, Dtype::Bf16);
+        set_slot(&mut r_sink, "logits", Dtype::Bf16, 8, 66);
+        set_slot(&mut r_sink, "routes", Dtype::I32, 8, 6);
+        set_slot(&mut r_sink, "weights", Dtype::F32, 8, 6);
+        set_slot(&mut r_sink, "bias", Dtype::F32, 1, 66);
+        set_slot(&mut r_sink, "scale", Dtype::F32, 1, 1);
+        r_sink.attrs.insert("sink".into(), BoundAttr::U32(2));
+        assert_launch(
+            "linear.moe_route",
+            &r_sink,
+            "::pie::linear::moe_topk_sigmoid_sink<::pie::bf16>",
+            false,
+        );
+        let mut r_hash = route_base("hash", 64, 4, Dtype::Bf16);
+        set_slot(&mut r_hash, "ids", Dtype::I32, 8, 1);
+        set_slot(&mut r_hash, "table", Dtype::I64, 32000, 4);
+        r_hash.attrs.insert("vocab".into(), BoundAttr::U32(32000));
+        assert_launch(
+            "linear.moe_route",
+            &r_hash,
+            "::pie::linear::hash_route_gather",
+            false,
+        );
+
+        // 6. linear.moe_combine (vec8 PDL, scalar, sum_add)
+        let mut mc_vec8 = CallSnapshot {
+            symbol: "linear.moe_combine".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut mc_vec8, "routed", Dtype::Bf16, 32, 512);
+        set_slot(&mut mc_vec8, "weights", Dtype::F32, 8, 4);
+        set_slot(&mut mc_vec8, "y", Dtype::Bf16, 8, 512);
+        mc_vec8.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+        mc_vec8.tuning.insert("pdl".into(), BoundAttr::Bool(true));
+        assert_launch(
+            "linear.moe_combine",
+            &mc_vec8,
+            "::pie::linear::moe_weighted_sum_vec8<::pie::bf16>",
+            true,
+        );
+        let mut mc_scalar = mc_vec8.clone();
+        mc_scalar.attrs.insert("aligned16".into(), BoundAttr::Bool(false));
+        assert_launch(
+            "linear.moe_combine",
+            &mc_scalar,
+            "::pie::linear::moe_weighted_sum<::pie::bf16>",
+            false,
+        );
+        let mut mc_add = CallSnapshot {
+            symbol: "linear.moe_combine".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut mc_add, "routed", Dtype::Bf16, 32, 512);
+        set_slot(&mut mc_add, "shared", Dtype::Bf16, 8, 512);
+        set_slot(&mut mc_add, "y", Dtype::Bf16, 8, 512);
+        mc_add.attrs.insert("aligned16".into(), BoundAttr::Bool(false));
+        assert_launch(
+            "linear.moe_combine",
+            &mc_add,
+            "::pie::linear::moe_sum_add<::pie::bf16>",
+            false,
+        );
+
+        // 7. linear.moe_select (by_token and by_route with PDL)
+        for (x_rows, form) in [(4u32, "by_token"), (16u32, "by_route")] {
+            let mut ms = CallSnapshot {
+                symbol: "linear.moe_select".into(),
+                bucket_rows: 4,
+                ..Default::default()
+            };
+            set_slot(&mut ms, "x", Dtype::Bf16, x_rows, 512);
+            set_slot(&mut ms, "bank", Dtype::Bf16, 8, 256 * 512);
+            set_slot(&mut ms, "routes", Dtype::I32, 4, 4);
+            set_slot(&mut ms, "y", Dtype::Bf16, 16, 256);
+            ms.tuning.insert("pdl".into(), BoundAttr::Bool(true));
+            assert_launch(
+                "linear.moe_select",
+                &ms,
+                &format!("::pie::linear::moe_matmul_select_gemv_{form}<::pie::bf16, 4>"),
+                true,
+            );
+        }
+
+        // 8. linear.rel_bias
+        let mut rb = CallSnapshot {
+            symbol: "linear.rel_bias".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut rb, "x", Dtype::Bf16, 8, 16 * 64);
+        set_slot(&mut rb, "w", Dtype::Bf16, 64, 128);
+        set_slot(&mut rb, "y", Dtype::F32, 8, 16 * 128);
+        rb.attrs.insert("heads".into(), BoundAttr::U32(16));
+        rb.attrs.insert("d_rel".into(), BoundAttr::U32(64));
+        rb.attrs.insert("extent".into(), BoundAttr::U32(128));
+        assert_launch(
+            "linear.rel_bias",
+            &rb,
+            "::pie::elemwise::rel_bias<::pie::bf16>",
+            false,
         );
     }
 }

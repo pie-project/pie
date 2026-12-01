@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher and helpers for `kernels/cuda/linear/moe/route.cu`
+//! (owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.moe_route` / `linear.group_routes`).
+
 use super::*;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{

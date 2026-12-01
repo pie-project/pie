@@ -2542,10 +2542,26 @@ impl LoadedPacks {
                         )?;
                     }
                     PassOp::BlasGemm(bg) => {
-                        if !bg.trans_b {
+                        let is_strided = matches!(bg.kind, BlasGemmKind::StridedBatched { .. });
+                        if !is_strided && !bg.trans_b {
                             return Ok(false);
                         }
                         let slots = self.slots.get(&call.symbol);
+                        let b_vid = if bg.b == "SCRATCH" {
+                            None
+                        } else {
+                            find_in_slot(call, slots, &bg.b)
+                        };
+                        let is_dense_kind = matches!(
+                            bg.kind,
+                            BlasGemmKind::Bf16
+                                | BlasGemmKind::F32Out
+                                | BlasGemmKind::LmHead
+                                | BlasGemmKind::StridedBatched { .. }
+                        );
+                        if is_dense_kind && b_vid.is_some_and(|v| !run.is_dense_weight(v)) {
+                            return Ok(false);
+                        }
                         let (scratch_ptr, scratch_bytes) = run.cover_scratch(cover_id);
                         let resolve_tensor = |name: &str,
                                               is_out: bool,
@@ -2594,35 +2610,197 @@ impl LoadedPacks {
                         else {
                             return Ok(false);
                         };
+                        #[cfg(feature = "cuda")]
+                        let fp8_scales_ptr: Option<u64> = match bg.kind {
+                            BlasGemmKind::Fp8Block { gran: 128 } => {
+                                if b_t.dtype != dtype::Dtype::E4m3
+                                    || a_t.dtype != dtype::Dtype::Bf16
+                                    || out_t.dtype != dtype::Dtype::Bf16
+                                {
+                                    return Ok(false);
+                                }
+                                let s_vid = find_in_slot(call, slots, "scales")
+                                    .or_else(|| find_in_slot(call, slots, "block_scales"));
+                                let ptr = s_vid
+                                    .filter(|&v| run.resolvable(v))
+                                    .map(|v| run.tensor(v))
+                                    .filter(|s| {
+                                        s.dtype == dtype::Dtype::U8
+                                            && s.width > 0
+                                            && a_t.width.div_ceil(s.width) == 128
+                                    })
+                                    .map(|s| s.ptr)
+                                    .or_else(|| {
+                                        b_vid
+                                            .map(|v| run.weight_aux_ptr(v, 0))
+                                            .filter(|&p| p != 0)
+                                    });
+                                let Some(p) = ptr else {
+                                    return Ok(false);
+                                };
+                                Some(p)
+                            }
+                            BlasGemmKind::Fp8Block { .. } => return Ok(false),
+                            BlasGemmKind::MxFp8 => {
+                                if b_t.dtype != dtype::Dtype::E4m3
+                                    || a_t.dtype != dtype::Dtype::Bf16
+                                    || out_t.dtype != dtype::Dtype::Bf16
+                                {
+                                    return Ok(false);
+                                }
+                                let ptr = b_vid
+                                    .and_then(|v| run.fp8_mx_atoms(v))
+                                    .map(|t| t.ptr)
+                                    .or_else(|| {
+                                        find_in_slot(call, slots, "scales")
+                                            .or_else(|| find_in_slot(call, slots, "block_scales"))
+                                            .filter(|&v| run.resolvable(v))
+                                            .map(|v| run.tensor(v))
+                                            .filter(|s| {
+                                                s.dtype == dtype::Dtype::U8
+                                                    && s.width > 0
+                                                    && a_t.width == s.width.saturating_mul(32)
+                                            })
+                                            .map(|s| s.ptr)
+                                    });
+                                let Some(p) = ptr else {
+                                    return Ok(false);
+                                };
+                                Some(p)
+                            }
+                            _ => None,
+                        };
+                        #[cfg(not(feature = "cuda"))]
+                        if matches!(
+                            bg.kind,
+                            BlasGemmKind::StridedBatched { .. }
+                                | BlasGemmKind::Fp8Block { .. }
+                                | BlasGemmKind::MxFp8
+                        ) {
+                            return Ok(false);
+                        }
+                        if matches!(bg.kind, BlasGemmKind::StridedBatched { batch: 0 }) {
+                            return Ok(false);
+                        }
                         if crate::sizing::active() {
                             continue;
                         }
                         let mut run_gemm = || match bg.kind {
-                            BlasGemmKind::Bf16 => Some(crate::kernels_cuda::linear::gemm::matmul(
-                                run.ctx(),
-                                a_t,
-                                b_t,
-                                &mut out_t,
-                            )),
-                            BlasGemmKind::F32Out => {
-                                Some(crate::kernels_cuda::linear::gemm::matmul_f32(
+                            BlasGemmKind::Bf16 => Some(
+                                crate::kernels_cuda::linear::gemm::matmul(
                                     run.ctx(),
                                     a_t,
                                     b_t,
                                     &mut out_t,
-                                ))
-                            }
+                                )
+                                .map(|()| true),
+                            ),
+                            BlasGemmKind::F32Out => Some(
+                                crate::kernels_cuda::linear::gemm::matmul_f32(
+                                    run.ctx(),
+                                    a_t,
+                                    b_t,
+                                    &mut out_t,
+                                )
+                                .map(|()| true),
+                            ),
                             BlasGemmKind::LmHead => Some(
                                 crate::kernels_cuda::linear::gemm::lm_head(
                                     run.ctx(),
                                     a_t,
                                     b_t,
                                     &mut out_t,
-                                ),
+                                )
+                                .map(|()| true),
                             ),
-                            BlasGemmKind::StridedBatched { .. }
-                            | BlasGemmKind::Fp8Block { .. }
-                            | BlasGemmKind::MxFp8 => None,
+                            BlasGemmKind::StridedBatched { batch } => {
+                                #[cfg(feature = "cuda")]
+                                {
+                                    if a_t.dtype != dtype::Dtype::Bf16
+                                        || b_t.dtype != dtype::Dtype::Bf16
+                                        || out_t.dtype != dtype::Dtype::Bf16
+                                    {
+                                        None
+                                    } else if bg.trans_b
+                                        && (bg.m == 1 || out_t.rows == 1)
+                                        && a_t.width == batch.saturating_mul(bg.k)
+                                        && out_t.width == batch.saturating_mul(bg.n)
+                                        && u64::from(b_t.rows) * u64::from(b_t.width)
+                                            == u64::from(batch)
+                                                * u64::from(bg.n)
+                                                * u64::from(bg.k)
+                                    {
+                                        Some(
+                                            crate::kernels_cuda::linear::moe::matmul_grouped_strided(
+                                                run.ctx(),
+                                                a_t,
+                                                b_t,
+                                                &mut out_t,
+                                                batch,
+                                            )
+                                            .map(|()| true),
+                                        )
+                                    } else {
+                                        Some(
+                                            crate::kernels_cuda::attn::mla::batched_matmul(
+                                                run.ctx(),
+                                                a_t,
+                                                b_t,
+                                                batch,
+                                                bg.k,
+                                                bg.n,
+                                                bg.trans_b,
+                                                &mut out_t,
+                                            )
+                                            .map(|()| true),
+                                        )
+                                    }
+                                }
+                                #[cfg(not(feature = "cuda"))]
+                                {
+                                    let _ = batch;
+                                    None
+                                }
+                            }
+                            BlasGemmKind::Fp8Block { gran: 128 } => {
+                                #[cfg(feature = "cuda")]
+                                {
+                                    let atoms_ptr = fp8_scales_ptr?;
+                                    Some(crate::kernels_cuda::linear::gemm::cublas_lt_fp8::matmul(
+                                        run.ctx(),
+                                        "blas_gemm",
+                                        a_t,
+                                        b_t.ptr,
+                                        atoms_ptr,
+                                        &mut out_t,
+                                    ))
+                                }
+                                #[cfg(not(feature = "cuda"))]
+                                {
+                                    None
+                                }
+                            }
+                            BlasGemmKind::Fp8Block { .. } => None,
+                            BlasGemmKind::MxFp8 => {
+                                #[cfg(feature = "cuda")]
+                                {
+                                    let atoms_ptr = fp8_scales_ptr?;
+                                    Some(
+                                        crate::kernels_cuda::linear::gemm::cublas_lt_fp8::matmul_mx(
+                                            run.ctx(),
+                                            "blas_gemm",
+                                            a_t,
+                                            b_t.ptr,
+                                            atoms_ptr,
+                                            &mut out_t,
+                                        ),
+                                    )
+                                }
+                                #[cfg(not(feature = "cuda"))]
+                                {
+                                    None
+                                }
+                            }
                         };
                         let res = if lane_shaped {
                             run.unseated(run_gemm)
@@ -2632,11 +2810,18 @@ impl LoadedPacks {
                         let Some(res) = res else {
                             return Ok(false);
                         };
-                        if let Err(e) = res {
-                            return Err(KernelError::Backend {
-                                op: "blas_gemm",
-                                detail: format!("cuBLAS matmul failed for `{}`: {e}", spec.symbol),
-                            });
+                        match res {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(false),
+                            Err(e) => {
+                                return Err(KernelError::Backend {
+                                    op: "blas_gemm",
+                                    detail: format!(
+                                        "cuBLAS matmul failed for `{}`: {e}",
+                                        spec.symbol
+                                    ),
+                                });
+                            }
                         }
                     }
                 }

@@ -2456,6 +2456,27 @@ impl<'c> Run<'c> {
         ))
     }
 
+    /// Whether `id` is backed by a single dense (non-quantized, non-tiled,
+    /// non-stored, non-ordered, non-FP8-requantized) tensor plane.
+    #[cfg(feature = "device")]
+    pub(crate) fn is_dense_weight(&self, id: ValueId) -> bool {
+        let Some(Def::Weight(w)) = self.values.get(id.0 as usize).map(|d| &d.def) else {
+            return true;
+        };
+        let Some(WeightRow::Dense(_)) = self.weights.0.get(*w as usize).copied().flatten() else {
+            return false;
+        };
+        #[cfg(not(feature = "rocm"))]
+        if self.maybe_stored(id).is_some() {
+            return false;
+        }
+        #[cfg(feature = "cuda")]
+        if self.fp8_grouped_plane(id).is_some() {
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn planes(&self, id: ValueId) -> (Tensor, Tensor, Option<Tensor>) {
         let at = id.0 as usize;
         let Def::Weight(w) = &self.values[at].def else {

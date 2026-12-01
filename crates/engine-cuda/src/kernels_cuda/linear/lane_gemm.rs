@@ -1,3 +1,6 @@
+//! Host-only: fallback launcher for `kernels/cuda/linear/lane_gemm.cu`
+//! (owned on CUDA by `kernels/cuda/linear/linear.poem`).
+
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
