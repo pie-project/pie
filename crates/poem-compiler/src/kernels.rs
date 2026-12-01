@@ -1304,17 +1304,6 @@ mod tests {
                         call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
                         call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
                     }
-                    "attn.index_kv_append" => {
-                        set_slot(&mut call, "k", Dtype::Bf16, 16, 128);
-                        call.attrs.insert("k_rows".into(), BoundAttr::U32(16));
-                        call.attrs.insert("num_requests".into(), BoundAttr::U32(2));
-                        call.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
-                        call.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
-                        call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
-                        call.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 128));
-                    }
                     "attn.index_block_mean" => {
                         set_slot(&mut call, "boundary_pos", Dtype::I32, 16, 1);
                         set_slot(&mut call, "boundary_req", Dtype::I32, 16, 1);
@@ -3680,7 +3669,7 @@ kernel(
         ke.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
         assert_passes("attn.kv_ends", &ke, &["::pie::attn::kv_ends"]);
 
-        // 5. attn.mla_kv_append — BF16 & FP8
+        // 5. attn.mla_kv_append — BF16, FP8, & index-only (k_pe absent)
         let mut mla_bf16 = CallSnapshot {
             symbol: "attn.mla_kv_append".into(),
             bucket_rows: 8,
@@ -3709,15 +3698,13 @@ kernel(
             &mla_fp8,
             &["::pie::attn::mla::mla_kv_append_fp8"],
         );
-
-        // 6. attn.index_kv_append & attn.index_block_mean
         let mut idx_kv = CallSnapshot {
-            symbol: "attn.index_kv_append".into(),
+            symbol: "attn.mla_kv_append".into(),
             bucket_rows: 8,
             ..Default::default()
         };
-        set_slot(&mut idx_kv, "k", Dtype::Bf16, 8, 128);
-        idx_kv.attrs.insert("k_rows".into(), BoundAttr::U32(8));
+        set_slot(&mut idx_kv, "kv_c", Dtype::Bf16, 8, 128);
+        idx_kv.attrs.insert("ckv_rows".into(), BoundAttr::U32(8));
         idx_kv.attrs.insert("num_requests".into(), BoundAttr::U32(2));
         idx_kv.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
         idx_kv.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
@@ -3726,10 +3713,12 @@ kernel(
         idx_kv.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
         idx_kv.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 128));
         assert_passes(
-            "attn.index_kv_append",
+            "attn.mla_kv_append",
             &idx_kv,
             &["::pie::attn::mla::mla_kv_append"],
         );
+
+        // 6. attn.index_block_mean
 
         let mut ibm = CallSnapshot {
             symbol: "attn.index_block_mean".into(),

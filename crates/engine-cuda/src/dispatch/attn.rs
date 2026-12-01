@@ -1111,7 +1111,7 @@ impl Run<'_> {
                         && ckv_rag.indptr.rows > 1
                         && self.try_attn_primitive(
                             "attn.mla_kv_append",
-                            vec![Some(*kv_c), Some(*k_pe), Some(*cache)],
+                            vec![Some(*kv_c), *k_pe, Some(*cache)],
                             vec![],
                             vec![
                                 poem_ir::BoundAttr::U32(ckv_rag.data.rows),
@@ -1128,14 +1128,23 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                mla::kv_append(
-                    self.ctx(),
-                    self.ragged(*kv_c),
-                    self.tensor(*k_pe),
-                    &self.pool(*cache),
-                    self.tensor(*write_page),
-                    self.tensor(*write_offset),
-                )
+                match k_pe {
+                    Some(k_pe) => mla::kv_append(
+                        self.ctx(),
+                        self.ragged(*kv_c),
+                        self.tensor(*k_pe),
+                        &self.pool(*cache),
+                        self.tensor(*write_page),
+                        self.tensor(*write_offset),
+                    ),
+                    None => index::kv_append(
+                        self.ctx(),
+                        self.ragged(*kv_c),
+                        &self.pool(*cache),
+                        self.tensor(*write_page),
+                        self.tensor(*write_offset),
+                    ),
+                }
             }
             Attn::MlaPaged {
                 q,
@@ -1569,45 +1578,6 @@ impl Run<'_> {
                     *top_k,
                     *ratio,
                     &mut self.tensor(*selection),
-                )
-            }
-            Attn::IndexKvAppend {
-                k,
-                keys,
-                write_page,
-                write_offset,
-            } => {
-                #[cfg(feature = "device")]
-                {
-                    let k_rag = self.ragged(*k);
-                    if k_rag.data.rows > 0
-                        && k_rag.indptr.dtype == dtype::Dtype::I32
-                        && k_rag.indptr.rows > 1
-                        && self.try_attn_primitive(
-                            "attn.index_kv_append",
-                            vec![Some(*k), Some(*keys)],
-                            vec![],
-                            vec![
-                                poem_ir::BoundAttr::U32(k_rag.data.rows),
-                                poem_ir::BoundAttr::U32(k_rag.indptr.rows - 1),
-                            ],
-                            crate::plugins::PrimitiveMeta {
-                                kv_cache: Some(*keys),
-                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
-                                live_rows: k_rag.data.rows,
-                                ..Default::default()
-                            },
-                        )?
-                    {
-                        return Ok(());
-                    }
-                }
-                index::kv_append(
-                    self.ctx(),
-                    self.ragged(*k),
-                    &self.pool(*keys),
-                    self.tensor(*write_page),
-                    self.tensor(*write_offset),
                 )
             }
             Attn::IndexBlockMean {
@@ -2098,8 +2068,7 @@ impl Run<'_> {
             // combines.
             Attn::Paged { .. }
             | Attn::MlaPaged { .. }
-            | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => Err(crate::kernels_cuda::Error::Unsupported {
+            | Attn::PoolLse { .. } => Err(crate::kernels_cuda::Error::Unsupported {
                 op: poem_ir::Operands::name(op),
             }),
         }

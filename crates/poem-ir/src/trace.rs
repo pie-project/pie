@@ -360,7 +360,6 @@ impl Trace {
                 Operation::Attn(
                     Attn::Paged { q, .. }
                     | Attn::Dense { q, .. }
-                    | Attn::PagedReadout { q, .. }
                     | Attn::Ragged { q, .. }
                     | Attn::MlaPaged { q, .. },
                 ) => (0u8, *q),

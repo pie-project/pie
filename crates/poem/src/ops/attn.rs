@@ -344,7 +344,7 @@ pub fn mla_kv_append(
     r.push(
         Attn::MlaKvAppend {
             kv_c: kv_c.id(),
-            k_pe: k_pe.id(),
+            k_pe: Some(k_pe.id()),
             cache: pages,
             write_page: write_page.id(),
             write_offset: write_offset.id(),
@@ -458,9 +458,10 @@ pub fn index_block_mean(
 pub fn index_kv_append(k: &Value, keys: ValueId, write_page: &Value, write_offset: &Value) {
     let r = k.rec();
     r.push(
-        Attn::IndexKvAppend {
-            k: k.id(),
-            keys,
+        Attn::MlaKvAppend {
+            kv_c: k.id(),
+            k_pe: None,
+            cache: keys,
             write_page: write_page.id(),
             write_offset: write_offset.id(),
         },

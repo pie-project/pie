@@ -34,7 +34,6 @@ pub fn is_mixer(op: &Operation) -> bool {
         Operation::Attn(
             Attn::Paged { .. }
                 | Attn::Dense { .. }
-                | Attn::PagedReadout { .. }
                 | Attn::Ragged { .. }
                 | Attn::MlaPaged { .. },
         ) | Operation::Ssm(Ssm::GatedDelta { .. } | Ssm::Kda { .. } | Ssm::Mamba2 { .. })

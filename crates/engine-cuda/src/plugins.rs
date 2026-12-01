@@ -6881,7 +6881,7 @@ mod rocm_primitive_manifest_tests {
         c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
         eval_and_verify(&specs, &dev, "attn.kv_ends", &c, true);
 
-        // attn.mla_kv_append & attn.index_kv_append & attn.index_block_mean
+        // attn.mla_kv_append (with and without k_pe) & attn.index_block_mean
         let mut c = CallSnapshot {
             symbol: "attn.mla_kv_append".into(),
             bucket_rows: 16,
@@ -6904,12 +6904,12 @@ mod rocm_primitive_manifest_tests {
         eval_and_verify(&specs, &dev, "attn.mla_kv_append", &c, true);
 
         let mut c = CallSnapshot {
-            symbol: "attn.index_kv_append".into(),
+            symbol: "attn.mla_kv_append".into(),
             bucket_rows: 16,
             ..Default::default()
         };
-        set_slot(&mut c, "k", Dtype::Bf16, 16, 128);
-        c.attrs.insert("k_rows".into(), BoundAttr::U32(16));
+        set_slot(&mut c, "kv_c", Dtype::Bf16, 16, 128);
+        c.attrs.insert("ckv_rows".into(), BoundAttr::U32(16));
         c.attrs.insert("num_requests".into(), BoundAttr::U32(2));
         c.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
         c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
@@ -6919,7 +6919,7 @@ mod rocm_primitive_manifest_tests {
             .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
         c.attrs
             .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 128));
-        eval_and_verify(&specs, &dev, "attn.index_kv_append", &c, true);
+        eval_and_verify(&specs, &dev, "attn.mla_kv_append", &c, true);
 
         let mut c = CallSnapshot {
             symbol: "attn.index_block_mean".into(),

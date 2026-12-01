@@ -861,7 +861,7 @@ kernel(
     ],
 )
 
-# 6. attn.mla_kv_append (`mla.hip` — BF16 & FP8 MLA rows)
+# 6. attn.mla_kv_append (`mla.hip` — BF16 & FP8 MLA rows, or index-only when `k_pe` is absent)
 def _rocm_mla_kv_append(call, dev):
     ckv_rows = call.attr("ckv_rows", 0)
     num_requests = call.attr("num_requests", 0)
@@ -870,11 +870,43 @@ def _rocm_mla_kv_append(call, dev):
     if ckv_rows <= 0 or num_requests <= 0 or page_size <= 0 or k_stride <= 0:
         return None
     kv_c_cols = call.cols("kv_c")
+    if kv_c_cols <= 0:
+        return None
+    v_stride = call.attr("kv_page_stride_v_elems", 0)
+    if not call.has("k_pe"):
+        if not call.attr("kv_bf16", False) or call.attr("kv_layout_hnd", False):
+            return None
+        if call.attr("kv_seq_stride", 0) != kv_c_cols:
+            return None
+        return launch(
+            source = "rocm/attn/mla.hip",
+            entry = "::pie::attn::mla_kv_append<false>",
+            grid = [ckv_rows, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("kv_c", offset = False),
+                NULL_PTR,
+                KV_K("cache"),
+                NULL_PTR,
+                RAGGED_INDPTR(""),
+                IN_AUX("cache", 4),
+                IN_AUX("cache", 5),
+                IN_AUX("cache", 6),
+                IN_AUX("cache", 7),
+                i32_val(num_requests),
+                i32_val(page_size),
+                i32_val(kv_c_cols),
+                i32_val(0),
+                u64_val(k_stride),
+                u64_val(v_stride),
+                WINDOW,
+            ],
+        )
+
     k_pe_cols = call.cols("k_pe")
     k_pe_rows = call.rows("k_pe")
     keys_dt = call.attr("kv_keys_dtype", "")
     keys_w = call.attr("kv_keys_width", 0)
-    v_stride = call.attr("kv_page_stride_v_elems", 0)
 
     if keys_dt == "u8" and (keys_w == 512 or keys_w == 576):
         rope = keys_w - 512
@@ -909,7 +941,7 @@ def _rocm_mla_kv_append(call, dev):
 
     if call.attr("kv_values_dtype", "") != "bf16":
         return None
-    if v_stride <= 0 or kv_c_cols <= 0 or k_pe_rows != ckv_rows:
+    if v_stride <= 0 or k_pe_rows != ckv_rows:
         return None
     return launch(
         source = "rocm/attn/mla.hip",
@@ -948,58 +980,7 @@ kernel(
     ],
 )
 
-# 7. attn.index_kv_append (`mla.hip` — `mla_kv_append<false>` with rope_dim=0)
-def _rocm_index_kv_append(call, dev):
-    if not call.attr("kv_bf16", False) or call.attr("kv_layout_hnd", False):
-        return None
-    k_rows = call.attr("k_rows", 0)
-    k_cols = call.cols("k")
-    num_requests = call.attr("num_requests", 0)
-    page_size = call.attr("kv_page_size", 0)
-    k_stride = call.attr("kv_page_stride_k_elems", 0)
-    v_stride = call.attr("kv_page_stride_v_elems", 0)
-    if k_rows <= 0 or k_cols <= 0 or num_requests <= 0 or page_size <= 0 or k_stride <= 0:
-        return None
-    if call.attr("kv_seq_stride", 0) != k_cols:
-        return None
-    return launch(
-        source = "rocm/attn/mla.hip",
-        entry = "::pie::attn::mla_kv_append<false>",
-        grid = [k_rows, 1, 1],
-        block = [256, 1, 1],
-        args = [
-            IN("k", offset = False),
-            NULL_PTR,
-            KV_K("keys"),
-            NULL_PTR,
-            RAGGED_INDPTR(""),
-            IN_AUX("keys", 4),
-            IN_AUX("keys", 5),
-            IN_AUX("keys", 6),
-            IN_AUX("keys", 7),
-            i32_val(num_requests),
-            i32_val(page_size),
-            i32_val(k_cols),
-            i32_val(0),
-            u64_val(k_stride),
-            u64_val(v_stride),
-            WINDOW,
-        ],
-    )
-
-kernel(
-    "attn.index_kv_append",
-    target = "rocm",
-    stage = "pre",
-    ins = ["k", "keys"],
-    outs = [],
-    attrs = ["k_rows", "num_requests"],
-    variants = [
-        variant(when = {"k.dtype": dtype.bf16}, configure = _rocm_index_kv_append),
-    ],
-)
-
-# 8. attn.index_block_mean (`pool.hip`)
+# 7. attn.index_block_mean (`pool.hip`)
 def _rocm_index_block_mean(call, dev):
     if not call.attr("kv_bf16", False) or call.attr("kv_layout_hnd", False):
         return None

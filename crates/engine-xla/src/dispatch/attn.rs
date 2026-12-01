@@ -770,14 +770,23 @@ impl Run<'_> {
                 cache,
                 write_page,
                 write_offset,
-            } => crate::lower::attn::mla::kv_append(
-                self.ctx(),
-                self.tensor(*kv_c),
-                self.tensor(*k_pe),
-                self.pool(*cache),
-                self.tensor(*write_page),
-                self.tensor(*write_offset),
-            ),
+            } => match k_pe {
+                Some(k_pe) => crate::lower::attn::mla::kv_append(
+                    self.ctx(),
+                    self.tensor(*kv_c),
+                    self.tensor(*k_pe),
+                    self.pool(*cache),
+                    self.tensor(*write_page),
+                    self.tensor(*write_offset),
+                ),
+                None => crate::lower::attn::index::kv_append(
+                    self.ctx(),
+                    self.tensor(*kv_c),
+                    self.pool(*cache),
+                    self.tensor(*write_page),
+                    self.tensor(*write_offset),
+                ),
+            },
 
             Attn::MlaPaged {
                 window: Some(_),
@@ -955,18 +964,6 @@ impl Run<'_> {
                 score: IndexScore::BlockMax,
                 ..
             } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
-            Attn::IndexKvAppend {
-                k,
-                keys,
-                write_page,
-                write_offset,
-            } => crate::lower::attn::index::kv_append(
-                self.ctx(),
-                self.tensor(*k),
-                self.pool(*keys),
-                self.tensor(*write_page),
-                self.tensor(*write_offset),
-            ),
 
             Attn::IndexBlockMean {
                 boundary_pos,
@@ -1157,10 +1154,7 @@ impl Run<'_> {
             }
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
-            Attn::Paged { .. }
-            | Attn::MlaPaged { .. }
-            | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => {
+            Attn::Paged { .. } | Attn::MlaPaged { .. } | Attn::PoolLse { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
         }

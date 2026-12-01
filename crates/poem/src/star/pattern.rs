@@ -2485,6 +2485,7 @@ mod tests {
                 ] {
                     call.dtypes.insert(slot.into(), poem_ir::Dtype::Bf16);
                     call.cols.insert(slot.into(), cols);
+                    call.rows.insert(slot.into(), m);
                 }
                 call.attrs
                     .insert("eps".into(), poem_ir::BoundAttr::F32(1e-6));

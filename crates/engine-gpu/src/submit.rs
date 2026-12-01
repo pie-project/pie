@@ -1250,7 +1250,6 @@ pub fn is_slice_anchor(op: &poem_ir::Operation) -> bool {
         poem_ir::Operation::Attn(
             poem_ir::Attn::Paged { .. }
                 | poem_ir::Attn::Dense { .. }
-                | poem_ir::Attn::PagedReadout { .. }
                 | poem_ir::Attn::Ragged { .. }
                 | poem_ir::Attn::Voxel { .. }
                 | poem_ir::Attn::MlaPaged { .. }

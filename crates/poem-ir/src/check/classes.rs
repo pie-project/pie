@@ -477,7 +477,6 @@ fn writes_cache(op: &Operation) -> bool {
         Operation::Attn(op) => match op {
             Attn::KvAppend { .. }
             | Attn::MlaKvAppend { .. }
-            | Attn::IndexKvAppend { .. }
             | Attn::PoolKvAppend { .. }
             | Attn::PoolStateWrite { .. } => true,
             Attn::ReplayFloor { .. } => true,
@@ -503,8 +502,7 @@ fn writes_cache(op: &Operation) -> bool {
             }
             | Attn::PoolLse {
                 selection: Some(_), ..
-            }
-            | Attn::PagedReadout { .. } => false,
+            } => false,
         },
         Operation::Conv(op) => match op {
             Conv::Conv3d { cache, .. } => cache.is_some(),

@@ -605,14 +605,23 @@ impl Run<'_> {
                 cache,
                 write_page,
                 write_offset,
-            } => attn::mla::kv_append(
-                self.ctx(),
-                self.tensor(*kv_c)?,
-                self.tensor(*k_pe)?,
-                self.pool(*cache)?,
-                self.tensor(*write_page)?,
-                self.tensor(*write_offset)?,
-            ),
+            } => match k_pe {
+                Some(k_pe) => attn::mla::kv_append(
+                    self.ctx(),
+                    self.tensor(*kv_c)?,
+                    self.tensor(*k_pe)?,
+                    self.pool(*cache)?,
+                    self.tensor(*write_page)?,
+                    self.tensor(*write_offset)?,
+                ),
+                None => attn::index::kv_append(
+                    self.ctx(),
+                    self.tensor(*kv_c)?,
+                    self.pool(*cache)?,
+                    self.tensor(*write_page)?,
+                    self.tensor(*write_offset)?,
+                ),
+            },
             // The per-head log-sum-exp a sink rescales by is landed for a selection alone.
             Attn::MlaPaged {
                 lse: Some(_),
@@ -863,18 +872,6 @@ impl Run<'_> {
                 score: IndexScore::BlockMax,
                 ..
             } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
-            Attn::IndexKvAppend {
-                k,
-                keys,
-                write_page,
-                write_offset,
-            } => attn::index::kv_append(
-                self.ctx(),
-                self.tensor(*k)?,
-                self.pool(*keys)?,
-                self.tensor(*write_page)?,
-                self.tensor(*write_offset)?,
-            ),
             Attn::IndexBlockMean {
                 boundary_pos,
                 boundary_req,
@@ -1048,10 +1045,7 @@ impl Run<'_> {
             ),
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
-            Attn::Paged { .. }
-            | Attn::MlaPaged { .. }
-            | Attn::PoolLse { .. }
-            | Attn::PagedReadout { .. } => {
+            Attn::Paged { .. } | Attn::MlaPaged { .. } | Attn::PoolLse { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
         }

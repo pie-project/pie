@@ -335,8 +335,7 @@ fn elementwise_bytes(trace: &Trace) -> Vec<u64> {
             Operation::Attn(
                 poem_ir::Attn::KvAppend { .. }
                 | poem_ir::Attn::MlaKvAppend { .. }
-                | poem_ir::Attn::PoolKvAppend { .. }
-                | poem_ir::Attn::IndexKvAppend { .. },
+                | poem_ir::Attn::PoolKvAppend { .. },
             ) => 2,
             _ => continue,
         };

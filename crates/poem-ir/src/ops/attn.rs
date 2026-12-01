@@ -72,26 +72,6 @@ pub enum Attn {
         #[output]
         o: ValueId,
     },
-    /// Guard-cloned paged attention restricted strictly to readout rows
-    /// (`g_ro = arm_guard & ~has(Mask) & ~scores`), lowered via 1-token ragged
-    /// prefill respecting `(readout_pos, readout_lane)` causal/window bounds.
-    PagedReadout {
-        #[input]
-        q: ValueId,
-        #[input(CACHE)]
-        cache: ValueId,
-        #[input(I32)]
-        readout_pos: ValueId,
-        #[input(I32)]
-        readout_lane: ValueId,
-        window: Option<u32>,
-        head_dim: u32,
-        kv_heads: u32,
-        causal: bool,
-        sm_scale: f32,
-        #[output]
-        o: ValueId,
-    },
     Ragged {
         #[input]
         q: ValueId,
@@ -212,11 +192,14 @@ pub enum Attn {
         #[output]
         o: ValueId,
     },
+    /// Append compressed latent rows (`kv_c`) and optional rotated key rows
+    /// (`k_pe`) to a paged cache; `k_pe = None` performs an index-only key
+    /// append without RoPE.
     MlaKvAppend {
         #[input]
         kv_c: ValueId,
         #[input]
-        k_pe: ValueId,
+        k_pe: Option<ValueId>,
         #[input(CACHE)]
         cache: ValueId,
         #[input(I32)]
@@ -268,16 +251,6 @@ pub enum Attn {
         score: IndexScore,
         #[output(I32)]
         selection: ValueId,
-    },
-    IndexKvAppend {
-        #[input]
-        k: ValueId,
-        #[input(CACHE)]
-        keys: ValueId,
-        #[input(I32)]
-        write_page: ValueId,
-        #[input(I32)]
-        write_offset: ValueId,
     },
     IndexBlockMean {
         #[input(I32)]
