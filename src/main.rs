@@ -251,9 +251,9 @@ struct ServeArgs {
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn die_quietly_on_closed_pipe() {
-    // SAFETY: setting a signal disposition to SIG_DFL before any threads that
-    // could observe a different one. This is the documented workaround for
-    // rust-lang/rust#62569.
+    // SAFETY: `signal` sets the process-wide disposition, which is sound
+    // from any thread. This is the documented workaround for
+    // rust-lang/rust#62569, for one-shot commands whose output is piped.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -304,7 +304,6 @@ fn main() -> ExitCode {
 
 #[tokio::main]
 async fn command() -> ExitCode {
-    die_quietly_on_closed_pipe();
     match run().await {
         Ok(code) => code,
         Err(error) => {
@@ -334,6 +333,12 @@ async fn run() -> anyhow::Result<ExitCode> {
         _ => {}
     }
 
+    // A one-shot command piped into a reader that quits (`pie ... | head`)
+    // dies quietly. The long-running ones above keep SIGPIPE ignored: a
+    // write to a peer's closed socket (a shard that died, which the comm
+    // abort then writes to) must come back as an error to handle, not
+    // end the coordinator before it flushes its clients and exits non-zero.
+    die_quietly_on_closed_pipe();
     pie::daemon::init_command(&cli.global);
 
     let answer = match cli.command {

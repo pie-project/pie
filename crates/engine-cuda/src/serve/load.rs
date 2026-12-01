@@ -1832,7 +1832,14 @@ impl Shell {
                 dir,
                 &format!("{bodies_shape}|{:?}{copies}{rank}", shell.budget),
             );
-            if let Some(measured) = super::measured::read(&record) {
+            // A record past what the card or the load's ceiling holds is no
+            // measurement of this deployment here (one taken while another
+            // process moved the card's free memory across a capture): it is
+            // discarded by name, and the load measures.
+            let room = crate::device::elastic::room_under(ceiling, free_before, device_total);
+            if let Some(measured) =
+                super::measured::read_judged(&record, device_total, ceiling, room)
+            {
                 recorded = true;
                 let held = usize::try_from(measured.hold()).unwrap_or(usize::MAX);
                 if boot.knobs.diagnostics.arm_trace {
@@ -1944,7 +1951,10 @@ impl Shell {
             // card or the budget is tighter than when it was taken): the
             // load measures again, arming what fits and stating the rest
             // eager, as a load with no record does.
-            Err(Fault::Residency(why)) if shell.bodies_from_record => {
+            // A declared context's shortfall is a `Card` fault, a stated
+            // one's a `Residency` fault: either way the record, not the
+            // card, is what refused.
+            Err(Fault::Residency(why) | Fault::Card(why)) if shell.bodies_from_record => {
                 tracing::warn!(
                     "the bodies' record no longer fits ({why}); this load measures \
                      them again"

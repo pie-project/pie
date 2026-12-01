@@ -225,6 +225,13 @@ impl<D: DeviceDriver> ShardCore<D> {
         self.driver.on_tapped(Arc::new(move |t| {
             push_event(&sink, &events, ShardEvent::Tapped(t))
         }));
+        // A device that died under the engine settles nothing more: its fault
+        // is the shard's fatal fault, which fails what is in flight and ends
+        // the process in the structured fatal exit.
+        let (sink, events) = (Arc::clone(&self.sink), Arc::clone(&self.events));
+        self.driver.on_device_fault(Arc::new(move |reason| {
+            push_event(&sink, &events, ShardEvent::Fault(reason))
+        }));
     }
 
     fn apply_one(&mut self, mutation: ShardMutation) -> Result<ApplyResult> {

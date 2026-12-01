@@ -79,6 +79,11 @@ test-slot-fill = []
 # serving captures every fire. The crate's own tests turn it on below.
 test-pins = []
 
+# A test seam: `device::health::inject_illegal_address` faults a context on
+# purpose (a kernel writing through an unmapped address). No config, env var
+# or protocol reaches it; the crate's own tests turn it on below.
+fault-injection = []
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
@@ -87,7 +92,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-engine-cuda = { path = ".", features = ["test-pins"] }
+engine-cuda = { path = ".", features = ["test-pins", "fault-injection"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 eta-dsl = { package = "pie-eta-dsl", path = "../eta-dsl" }
 inferlet = { path = "../inferlet" }

@@ -310,14 +310,17 @@ fn serve_cmd(zt: &Path, home: &Path, listen: SocketAddr) -> Command {
         &listen.to_string(),
         "--budget-device",
         &budget,
-        "--budget-host",
-        "268435456",
         // The gate's prompts are short: a declared context of Qwen3's 40960
         // would leave a shard of the shared device no room for its working set.
         "--max-context",
         "2048",
     ])
     .env("PIE_HOME", home);
+    // Metal's device memory is the host's: it has no host kv tier and refuses
+    // a `budget_host`; the discrete-GPU backends take a small one.
+    if BACKEND.engine != "metal" {
+        cmd.args(["--budget-host", "268435456"]);
+    }
     if let Some(dev) = BACKEND.device {
         cmd.args(["--device", dev]);
     }
@@ -643,6 +646,24 @@ fn tp_x_pp_1_2_holds_the_tp_bound_and_every_fabric_answers_the_star() {
     );
 }
 
+/// A node's data-port base: the topology opens P2P listeners at `base + 0..16`,
+/// so the whole block must be free and clear of the ephemeral range that
+/// `free_loopback_addr` (shard control ports) draws from, or a P2P dial can
+/// land on another shard's TLS listener.
+fn free_port_block() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let seed = (std::process::id() % 512) as u16;
+    loop {
+        let k = NEXT.fetch_add(1, Ordering::Relaxed);
+        let base = 20_000 + ((seed + k * 7) % 1_200) * 16;
+        let free = (base..base + 16).all(|p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok());
+        if free {
+            return base;
+        }
+    }
+}
+
 /// The `TP x PP 1,2` mesh of `--topology cluster.toml`: stage 0 is `pie
 /// serve` (`m1`), stage 1 two shards (`m2`, `m3`) on a full mesh, and the
 /// PP bridge `m1`-`m2` a two-trunk bundle over loopback.
@@ -651,7 +672,7 @@ fn spawn_cluster_toml(zt: &Path, tmp: &Path) -> Mesh {
     let mut shards = Vec::new();
     let mut nodes = String::new();
     for name in ["m2", "m3"] {
-        let comm_port = free_loopback_addr().port();
+        let comm_port = free_port_block();
         let home = tmp.join(format!("toml-shard-{name}"));
         std::fs::create_dir_all(&home).expect("mkdir shard home");
         let addr = free_loopback_addr();
@@ -683,7 +704,7 @@ fn spawn_cluster_toml(zt: &Path, tmp: &Path) -> Mesh {
             "[nodes.{name}]\nshard = \"{addr}\"\ndata_port = {comm_port}\nlisten_ip = \"127.0.0.1\"\n"
         ));
     }
-    let m1_port = free_loopback_addr().port();
+    let m1_port = free_port_block();
     let toml = format!(
         "[nodes.m1]\nshard = \"local\"\ndata_port = {m1_port}\nlisten_ip = \"127.0.0.1\"\n{nodes}\n\
          [[links]]\na = \"m1\"\nb = \"m2\"\na_addr = \"127.0.0.1\"\nb_addr = \"127.0.0.1\"\nweight = 1\n\n\
@@ -769,9 +790,12 @@ fn tp_x_pp_shard_sigkill_mid_decode_answers_with_an_error() {
         BACKEND.label
     );
     match status {
+        // Exited, not killed: a signal (a write to the dead rank's socket
+        // under SIGPIPE's default) skips the error frames' flush.
         Some(status) => assert!(
-            !status.success(),
-            "pie serve exited 0 after a fatal shard fault\n{}",
+            status.code().is_some_and(|code| code != 0),
+            "pie serve did not exit non-zero by itself after a fatal shard fault \
+             ({status:?})\n{}",
             mesh.serve.logs_raw()
         ),
         None => panic!(

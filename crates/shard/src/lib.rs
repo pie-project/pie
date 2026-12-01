@@ -80,6 +80,9 @@ struct EventBridge {
     taps: Option<TapSink>,
     evicted: Option<EvictionSink>,
     capacity: Option<CapacitySink>,
+    /// Where the shard's own fatal fault goes when no `custom` sink (a
+    /// multi-shard group's) takes every event: a solo group's.
+    fault: Option<engine::DeviceFaultSink>,
     custom: Option<EventSink>,
     outbound_cells: HashMap<(InstanceId, u32), VecDeque<Vec<u8>>>,
     outbound_drained: AtomicBool,
@@ -344,7 +347,7 @@ impl Shard {
 }
 
 fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
-    let (completion, taps, evicted, capacity, custom) = {
+    let (completion, taps, evicted, capacity, fault, custom) = {
         let mut g = bridge.lock().unwrap();
         if let ShardEvent::StepSettled {
             outbound_cells,
@@ -366,6 +369,7 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
             g.taps.clone(),
             g.evicted.clone(),
             g.capacity.clone(),
+            g.fault.clone(),
             g.custom.clone(),
         )
     };
@@ -405,7 +409,11 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
                 });
             }
         }
-        ShardEvent::Fault(_) => {}
+        ShardEvent::Fault(reason) => {
+            if let Some(cb) = fault {
+                cb(reason);
+            }
+        }
     }
 }
 
@@ -576,6 +584,11 @@ impl Shard {
 
     pub fn on_complete(&mut self, sink: CompletionSink) {
         self.bridge.lock().unwrap().completion = Some(sink);
+    }
+
+    /// Where this shard's fatal fault ([`ShardEvent::Fault`]) goes.
+    pub fn on_fault(&mut self, sink: engine::DeviceFaultSink) {
+        self.bridge.lock().unwrap().fault = Some(sink);
     }
 
     pub fn register_program(&mut self, reg: &ProgramRegistration) -> Result<ProgramId> {

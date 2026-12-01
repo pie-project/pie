@@ -54,9 +54,9 @@ pub use chunk::{
 pub use driver::{DeviceDriver, DriverLoaded};
 pub use engine::{
     BehindNeed, BehindSeat, BehindServing, CapacitySink, CapacityUpdate, Channels, Completion,
-    CompletionSink, Engine, EvictionSink, HostRoom, KvWrites, Landing, LandingSink, LaneFault,
-    Peers, Pool, Prepared, ProgramCompile, Programs, StepDone, StepOutcome, TapGroups, TapSink,
-    Tapped, Taps, Tiers, WeightCache,
+    CompletionSink, DeviceFaultSink, Engine, EvictionSink, HostRoom, KvWrites, Landing,
+    LandingSink, LaneFault, Peers, Pool, Prepared, ProgramCompile, Programs, StepDone, StepOutcome,
+    TapGroups, TapSink, Tapped, Taps, Tiers, WeightCache,
 };
 pub use error::{Error, Result};
 pub use fire::{

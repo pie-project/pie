@@ -363,7 +363,7 @@ pub struct ShardGroup {
 
 impl ShardGroup {
     #[must_use]
-    pub fn solo(shard: Shard) -> Self {
+    pub fn solo(mut shard: Shard) -> Self {
         let plan = ShardGroupPlan {
             replica_id: 0,
             mesh: MeshDims::single(),
@@ -380,6 +380,25 @@ impl ShardGroup {
         };
         let spec = ShardGroupSpec::from_plan(&plan).expect("solo plan valid");
         let events = GroupEvents::new(spec.clone());
+        // A solo shard's fault is as fatal as a member's: what is in flight
+        // will never settle (a device that died under its engine), so the
+        // process takes the structured fatal exit instead of a wedge.
+        let ev_ref = Arc::clone(&events);
+        shard.on_fault(Arc::new(move |reason: String| {
+            let mut g = ev_ref.lock().unwrap();
+            push_bounded(
+                &mut g.faults,
+                ShardFaultRecord {
+                    shard_id: 0,
+                    pp_stage: 0,
+                    tp_rank: 0,
+                    reason: reason.clone(),
+                },
+            );
+            drop(g);
+            #[cfg(not(target_arch = "wasm32"))]
+            notify_fatal_shard_fault(format!("shard 0 faulted: {reason}"));
+        }));
         let facts = shard.facts().cloned().into_iter().map(|f| (0, f)).collect();
         let shards = [(0, shard)].into_iter().collect();
         Self {
@@ -2194,7 +2213,15 @@ mod tests {
         assert!(got[0].1.faulted[0].reason.contains("peer SIGKILL"));
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let fmsgs = fatal_msgs.lock().unwrap();
+            // The hooks are the process's: another test's fault reaches this
+            // one's hook too, so only this test's own are counted.
+            let fmsgs: Vec<String> = fatal_msgs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m.contains("peer SIGKILL"))
+                .cloned()
+                .collect();
             assert_eq!(
                 fmsgs.len(),
                 1,
@@ -2206,6 +2233,63 @@ mod tests {
                 fmsgs
             );
         }
+    }
+
+    /// A solo group's shard (single-device `pie serve`) faulting reaches the
+    /// coordinator's fatal hook as a member's does: a device that died under
+    /// its engine ends the process instead of wedging it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_solo_shards_fault_reaches_the_fatal_hook() {
+        struct FaultingBackend(Arc<Mutex<Option<engine::wire::EventSink>>>);
+        impl engine::wire::Backend for FaultingBackend {
+            fn kind(&self) -> &str {
+                "cpu"
+            }
+            fn open(&mut self, _: ShardLoadPlan) -> Result<ShardFacts> {
+                Err(Error::Invalid("a solo group is not opened".into()))
+            }
+            fn apply(&mut self, m: Vec<ShardMutation>) -> Result<engine::wire::ApplyAck> {
+                Ok(engine::wire::ApplyAck {
+                    results: vec![ApplyResult::Unit; m.len()],
+                })
+            }
+            fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
+                Ok(FrameAck {
+                    frame_id: p.frame_id,
+                    steps: vec![FireTicket::default(); p.steps.len()],
+                    refused: Vec::new(),
+                    live_tallies: Vec::new(),
+                })
+            }
+            fn set_event_sink(&mut self, sink: engine::wire::EventSink) {
+                *self.0.lock().unwrap() = Some(sink);
+            }
+        }
+
+        let sink_slot = Arc::new(Mutex::new(None));
+        let group = ShardGroup::solo(Shard::local(Box::new(FaultingBackend(Arc::clone(
+            &sink_slot,
+        )))));
+        let fatal_msgs = Arc::new(Mutex::new(Vec::new()));
+        let fatal_cb = Arc::clone(&fatal_msgs);
+        let _fatal_guard = on_fatal_shard_fault(Arc::new(move |msg| {
+            fatal_cb.lock().unwrap().push(msg);
+        }));
+        let trigger = sink_slot.lock().unwrap().clone().expect("the shard's sink");
+        trigger(ShardEvent::Fault("device 0 faulted: error 700".into()));
+
+        let mine: Vec<String> = fatal_msgs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.contains("device 0 faulted"))
+            .cloned()
+            .collect();
+        assert_eq!(mine.len(), 1, "the fatal hook fires once: {mine:?}");
+        let faults = group.drain_faults();
+        assert_eq!(faults.len(), 1, "the group records the fault");
+        assert!(faults[0].reason.contains("error 700"), "{:?}", faults[0]);
     }
 
     #[test]
