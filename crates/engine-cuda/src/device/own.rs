@@ -43,6 +43,85 @@ pub fn before_loads(latch: bool) -> Result<Option<u64>> {
     Ok(Some(bytes))
 }
 
+/// What the other processes on a device held, as the driver attributes
+/// it, when this process's latest load resolved its ceiling. Frozen there,
+/// so a room reading after it ([`in_use`]) takes the card's bytes in use
+/// less whatever those processes put down since: on one card shared by
+/// several processes (the ranks of a group on one GPU) the room, and the
+/// rung set a load states from it, would otherwise turn on which rank got
+/// how far first. A process alone on its card reads the card as before.
+static OTHERS: std::sync::Mutex<Vec<(i32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Freezes what the bound device's other processes hold. Where the driver
+/// does not say, nothing is frozen and readings stay the card's own.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "each update of the list is one replace or push, never left half-made by a panic"
+)]
+pub fn freeze_others() -> Result<()> {
+    let device = bound()?;
+    let Ok((_, others)) = usage(device) else {
+        return Ok(());
+    };
+    let mut frozen = OTHERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match frozen.iter_mut().find(|(of, _)| *of == device) {
+        Some(entry) => entry.1 = others,
+        None => frozen.push((device, others)),
+    }
+    Ok(())
+}
+
+/// The bytes of the bound device a room reading counts in use: the card's
+/// (`total - free`), less what its other processes put down since the
+/// ceiling was resolved ([`freeze_others`]). The card's own figure where
+/// nothing was frozen or the driver does not answer now.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the list is only read here; an update is one replace or push"
+)]
+#[must_use]
+pub fn in_use(free: u64, total: u64) -> u64 {
+    let card = total.saturating_sub(free);
+    let Ok(device) = bound() else {
+        return card;
+    };
+    let frozen = OTHERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(of, _)| *of == device)
+        .map(|&(_, others)| others);
+    let (Some(frozen), Ok((_, others))) = (frozen, usage(device)) else {
+        return card;
+    };
+    card.saturating_sub(others.saturating_sub(frozen))
+}
+
+/// The bytes of the bound device in use, less what its other processes
+/// hold as the driver attributes it: a difference of two readings is what
+/// the card's bytes in use grew by, less what another process sharing the
+/// card (a peer rank capturing its own bodies at the same moment) put down
+/// between them. A process alone on its card reads the card's figure.
+#[must_use]
+pub fn used_now() -> Option<u64> {
+    #[cfg(feature = "device")]
+    {
+        let (free, total) = crate::device::card::memory().ok()?;
+        let card = total.saturating_sub(free);
+        let others = bound()
+            .ok()
+            .and_then(|device| usage(device).ok())
+            .map_or(0, |(_, others)| others);
+        Some(card.saturating_sub(others))
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        None
+    }
+}
+
 /// The reader that says what this process holds of a device: the
 /// management library on CUDA, the kernel driver's process list on ROCm.
 pub const READER: &str = if cfg!(feature = "rocm") {
@@ -112,7 +191,7 @@ fn bound() -> Result<i32> {
 
 /// The bytes of `device` the management library counts as this process's.
 #[cfg(all(feature = "cuda", any(unix, windows)))]
-fn held(device: i32) -> std::result::Result<u64, Unread> {
+fn usage(device: i32) -> std::result::Result<(u64, u64), Unread> {
     use crate::device::rt;
     use core::ffi::{c_char, c_int, c_uint, c_void};
 
@@ -215,14 +294,20 @@ fn held(device: i32) -> std::result::Result<u64, Unread> {
         }
     }
     let own = std::process::id();
-    let process = listed[..(count as usize).min(listed.len())]
+    let listed = &listed[..(count as usize).min(listed.len())];
+    let process = listed
         .iter()
         .find(|process| process.pid == own)
         .ok_or(Unread::NotListed(own))?;
     if process.used == UNKNOWN {
         return Err(Unread::NotAvailable);
     }
-    Ok(process.used)
+    let others = listed
+        .iter()
+        .filter(|p| p.pid != own && p.used != UNKNOWN)
+        .map(|p| p.used)
+        .sum();
+    Ok((process.used, others))
 }
 
 /// The bytes of the bound device KFD counts as this process's: every
@@ -230,10 +315,10 @@ fn held(device: i32) -> std::result::Result<u64, Unread> {
 /// ([`crate::kernels_cuda::hip::kfd::process_vram`] reads the device the thread is
 /// bound to, which [`bound`] named).
 #[cfg(feature = "rocm")]
-fn held(_device: i32) -> std::result::Result<u64, Unread> {
+fn usage(_device: i32) -> std::result::Result<(u64, u64), Unread> {
     use crate::kernels_cuda::hip::kfd;
     if let Some(bytes) = kfd::process_vram() {
-        return Ok(bytes);
+        return Ok((bytes, kfd::others_vram().unwrap_or(0)));
     }
     let processes = std::path::Path::new(kfd::PROCESSES);
     let own = std::process::id();
@@ -247,6 +332,11 @@ fn held(_device: i32) -> std::result::Result<u64, Unread> {
 }
 
 #[cfg(not(any(all(feature = "cuda", any(unix, windows)), feature = "rocm")))]
-fn held(_device: i32) -> std::result::Result<u64, Unread> {
+fn usage(_device: i32) -> std::result::Result<(u64, u64), Unread> {
     Err(Unread::NoReader)
+}
+
+/// The bytes of `device` the driver counts as this process's.
+fn held(device: i32) -> std::result::Result<u64, Unread> {
+    usage(device).map(|(own, _)| own)
 }
