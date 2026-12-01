@@ -1,5 +1,7 @@
 use crate::api::{ContractFor, DeviceBoot, Metal};
 
+// `DeviceBoot` has more fields under `test-limits`: the update fills them.
+#[cfg_attr(not(feature = "test-limits"), allow(clippy::needless_update))]
 pub fn open(config_bytes: &[u8], contract_for: ContractFor) -> Result<Metal, String> {
     let doc: toml::Table = std::str::from_utf8(config_bytes)
         .map_err(|error| format!("the metal boot config is not utf-8: {error}"))?
