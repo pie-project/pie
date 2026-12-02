@@ -472,7 +472,7 @@ const ANE_COMPILE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20
 /// The weight shape kinds whose atoms a commit seats in its ring before it
 /// reads them ([`Pools::ring_seat`]): a ring-filled load of any other kind is
 /// refused at load.
-const RING_SEATED: &[engine::chunk::WeightKind] = &[];
+const RING_SEATED: &[engine::chunk::WeightKind] = &[engine::chunk::WeightKind::Expert];
 
 impl Shell {
     /// Waits until every Neural Engine program this load would split work
