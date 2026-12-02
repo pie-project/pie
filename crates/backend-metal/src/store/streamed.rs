@@ -1591,22 +1591,29 @@ impl Ring {
             .copied()
             .filter(|&atom| self.slot_of(atom).is_none())
             .collect();
-        // The free slots, from `next` round: read by no commit in flight
-        // and not kept for this one.
+        if missing.is_empty() {
+            // Every atom is seated already: a hit fills nothing.
+            for &slot in &kept {
+                self.used[slot as usize] = seq;
+            }
+            return Ok(Vec::new());
+        }
+        // The free slots: read by no commit in flight and not kept for this
+        // one. Of them the least recently read go first (an empty slot was
+        // read by none), ties from `next` round, so a ring larger than one
+        // commit keeps the atoms commits read again and evicts the ones read
+        // longest ago.
         let count = self.holder.len();
-        let mut free = Vec::with_capacity(missing.len());
+        let mut free: Vec<(u64, usize, usize)> = Vec::new();
         let mut oldest = u64::MAX;
         for k in 0..count {
-            if free.len() == missing.len() {
-                break;
-            }
             let slot = (self.next + k) % count;
             let slot32 = u32::try_from(slot).unwrap_or(u32::MAX);
             if kept.contains(&slot32) {
                 continue;
             }
             if self.used[slot] <= landed {
-                free.push(slot);
+                free.push((self.used[slot], k, slot));
             } else {
                 oldest = oldest.min(self.used[slot]);
             }
@@ -1614,6 +1621,12 @@ impl Ring {
         if free.len() < missing.len() {
             return Err(RingShort::Wait { until: oldest });
         }
+        if free.len() > missing.len() {
+            free.select_nth_unstable(missing.len());
+            free.truncate(missing.len());
+        }
+        free.sort_unstable();
+        let free: Vec<usize> = free.into_iter().map(|(_, _, slot)| slot).collect();
         for &slot in &kept {
             self.used[slot as usize] = seq;
         }
@@ -1645,6 +1658,44 @@ impl Ring {
 #[cfg(test)]
 mod ring {
     use super::{Ring, RingShort};
+
+    #[test]
+    fn a_seated_atom_is_not_refilled_by_the_next_commit() {
+        let mut ring = Ring::new(8, 100);
+        let first = ring.seat(&[3, 4, 5], 1, 0).expect("an empty ring seats");
+        assert_eq!(first.len(), 3);
+        let slots: Vec<_> = [3, 4, 5].iter().map(|&a| ring.slot_of(a)).collect();
+        // The next commit reads the same atoms, one in flight or landed:
+        // nothing is filled, and each stays in its slot.
+        assert_eq!(ring.seat(&[5, 4, 3], 2, 0), Ok(Vec::new()));
+        assert_eq!(ring.seat(&[3, 4, 5], 3, 2), Ok(Vec::new()));
+        let again: Vec<_> = [3, 4, 5].iter().map(|&a| ring.slot_of(a)).collect();
+        assert_eq!(slots, again);
+        // A commit reading one new atom fills that one alone.
+        let seated = ring.seat(&[3, 4, 9], 4, 3).expect("free slots remain");
+        assert_eq!(seated.len(), 1);
+        assert_eq!(seated[0].0, 9);
+        assert_eq!(
+            seated[0].2, None,
+            "an empty slot is taken before a held one"
+        );
+    }
+
+    #[test]
+    fn a_full_ring_evicts_the_atom_read_longest_ago() {
+        let mut ring = Ring::new(4, 100);
+        ring.seat(&[0, 1, 2, 3], 1, 0).expect("an empty ring seats");
+        // Atoms 0 and 2 are read again; 1 is read longest ago, then 3.
+        ring.seat(&[0, 2], 2, 1).expect("hits");
+        ring.seat(&[3], 3, 2).expect("a hit");
+        ring.seat(&[0, 2], 4, 3).expect("hits");
+        let seated = ring.seat(&[7], 5, 4).expect("every slot landed");
+        assert_eq!(seated, vec![(7, seated[0].1, Some(1))]);
+        let seated = ring.seat(&[8], 6, 5).expect("every slot landed");
+        assert_eq!(seated[0].2, Some(3));
+        // The atoms read again stayed.
+        assert!(ring.slot_of(0).is_some() && ring.slot_of(2).is_some());
+    }
 
     #[test]
     fn a_ring_seats_each_commits_atoms_behind_the_fence() {
