@@ -1250,6 +1250,34 @@ struct StageBuilder<'a> {
 }
 
 impl<'a> StageBuilder<'a> {
+    /// Carries in the planes stored beside each param this stage reads
+    /// (`name.scales`, `name.biases`, ...) that no value of the whole trace
+    /// reads on its own: a loader pairs them with their weight by name, so a
+    /// stage holding the weight holds them too.
+    fn carry_planes(&mut self) {
+        let read: BTreeSet<u32> = (self.whole.values.iter())
+            .filter_map(|v| match v.def {
+                Def::Weight(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        let held: Vec<u32> = self.param_map.keys().copied().collect();
+        for p in held {
+            let stem = format!("{}.", self.whole.params[p as usize].name);
+            for (at, plane) in self.whole.params.iter().enumerate() {
+                let at = at as u32;
+                if read.contains(&at)
+                    || self.param_map.contains_key(&at)
+                    || !plane.name.starts_with(&stem)
+                {
+                    continue;
+                }
+                self.param_map.insert(at, self.new_params.len() as u32);
+                self.new_params.push(plane.clone());
+            }
+        }
+    }
+
     fn new(whole: &'a Trace, val_stage: &'a [Option<u32>], stage: u32) -> Self {
         Self {
             whole,
@@ -1506,6 +1534,10 @@ fn extract_stage_trace(
             planes: out.planes.clone(),
         });
     }
+
+    // 4b. Each weight's planes no node reads (an affine bank's `.scales` and
+    //     `.biases`, found by name beside it) go with the weight.
+    b.carry_planes();
 
     // 5. Shift cover_hints that lie fully and contiguously inside this stage;
     //    drop any hint crossing a stage boundary.
