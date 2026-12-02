@@ -371,7 +371,9 @@ pub struct TableHandles {
 pub struct Fire<'a> {
     pub tokens: &'a [i32],
     pub positions: &'a [i32],
-    pub windows: &'a [i32],
+    /// The packed window boundaries, shared with the memo that laid them:
+    /// a table the device already holds is neither written nor compared.
+    pub windows: &'a std::sync::Arc<Vec<i32>>,
     pub qo_absolute: &'a [i32],
     pub live: &'a [u32],
     /// The record each lane names (under zero: none), a lane each.
@@ -545,7 +547,7 @@ impl Drop for SlotGuard {
 pub struct Staged {
     rows: u32,
     lanes: u32,
-    windows: usize,
+    windows: std::sync::Arc<Vec<i32>>,
     qo_absolute: Option<usize>,
     live: Option<usize>,
     adapter_rows: Option<u32>,
@@ -1020,8 +1022,10 @@ pub struct Inputs {
     /// attention: a body captured over them reads each fire's at the same
     /// addresses.
     group_masks: Option<GroupMasksAt>,
-    /// The window boundaries the device holds ([`restage`]).
-    staged_windows: Vec<u8>,
+    /// The window boundaries the device holds: a fire of the same table
+    /// (the memo's, by identity, or equal words) stages none of it. Held,
+    /// so a table's address is never a later one's.
+    staged_windows: Option<std::sync::Arc<Vec<i32>>>,
     /// The mask offsets and the mask words the device holds ([`restage`]):
     /// a fire whose lanes' entries are the same (every lane's "none" step
     /// after step) copies neither.
@@ -1380,7 +1384,7 @@ impl Inputs {
             mask_runs,
             pages_at,
             group_masks,
-            staged_windows: Vec::new(),
+            staged_windows: None,
             staged_mask_indptr: Vec::new(),
             staged_mask_origin: Vec::new(),
             plan_values: grants.len(),
@@ -1412,7 +1416,7 @@ impl Inputs {
     /// cleared), so the next fire copies each.
     pub fn lay(&mut self, base: u64) {
         self.store.lay(base);
-        self.staged_windows.clear();
+        self.staged_windows = None;
         self.staged_mask_indptr.clear();
         self.staged_mask_origin.clear();
         self.grant_at(base);
@@ -1529,11 +1533,6 @@ impl Inputs {
 
         put(self.tokens, bytes_of(fire.tokens), "staged tokens")?;
         put(self.positions, bytes_of(fire.positions), "staged positions")?;
-        put(
-            self.windows,
-            bytes_of(fire.windows),
-            "staged window boundaries",
-        )?;
         let live = if fire.live_rows == 0 {
             rows
         } else {
@@ -1775,7 +1774,7 @@ impl Inputs {
         Ok(Staged {
             rows,
             lanes,
-            windows: fire.windows.len(),
+            windows: std::sync::Arc::clone(fire.windows),
             qo_absolute,
             live,
             adapter_rows,
@@ -2047,12 +2046,25 @@ impl Inputs {
 
         copy(at_tokens, rows as usize * 4)?;
         copy(at_positions, rows as usize * 4)?;
-        // SAFETY: the slot's pinned bytes, written for this fire by write_host.
-        let window_bytes =
-            unsafe { std::slice::from_raw_parts(host.add(at_windows as usize), windows * 4) };
-        if restage(staged_windows, window_bytes, capturing) {
-            copy(at_windows, windows * 4)?;
+        // A table the device holds is not staged again: the memo's (the same
+        // `Arc`) is known without reading its megabytes, and another is
+        // compared by its words.
+        let held = staged_windows
+            .as_ref()
+            .is_some_and(|held| std::sync::Arc::ptr_eq(held, windows) || held == windows);
+        if capturing || !held {
+            if !staging[slot.at() as usize].write(at_windows as usize, bytes_of(windows)) {
+                return Err(crate::error::Fault::Ceiling {
+                    what: "staged window boundaries",
+                    need: at_windows + windows.len() as u64 * 4,
+                    have: staging[slot.at() as usize].bytes() as u64,
+                });
+            }
+            copy(at_windows, windows.len() * 4)?;
         }
+        // A copy captured into a graph lands only when the graph runs: it
+        // leaves nothing held.
+        *staged_windows = (!capturing).then(|| std::sync::Arc::clone(windows));
         if let Some(bounds) = qo_absolute {
             copy(at_qo_absolute, *bounds * 4)?;
         }
@@ -2355,10 +2367,12 @@ mod rows_fit_tests {
     use super::{Fire, Geometry, rows_fit};
 
     fn fire<'a>(tokens: &'a [i32], tables: &'a [Geometry]) -> Fire<'a> {
+        static WINDOWS: std::sync::LazyLock<std::sync::Arc<Vec<i32>>> =
+            std::sync::LazyLock::new(|| std::sync::Arc::new(Vec::new()));
         Fire {
             tokens,
             positions: &[],
-            windows: &[],
+            windows: &WINDOWS,
             qo_absolute: &[],
             live: &[],
             slot_ids: &[],

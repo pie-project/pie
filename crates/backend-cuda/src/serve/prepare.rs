@@ -2609,7 +2609,7 @@ impl Shell {
             &crate::inputs::Fire {
                 tokens: &tokens,
                 positions: &positions,
-                windows: &boundaries[..],
+                windows: &boundaries,
                 readout_rows: &readout_rows,
                 readout_live,
                 qo_absolute: &qo_absolute,
