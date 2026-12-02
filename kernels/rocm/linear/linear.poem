@@ -341,7 +341,7 @@ def _rocm_turned_norm_mlp(call, dev, m, k, inter, n):
     cus = max(dev.sm_count, 1)
     eps = call.attr("eps", 1e-5)
     plus_one = 1 if call.attr("plus_one", False) else 0
-    pass1 = _rocm_turn_norm_launch(m, 2 * inter, inter, k, dev, 1, "gate_up", SCRATCH, 0, eps, plus_one)
+    pass1 = _rocm_turn_norm_launch(m, 2 * inter, inter, k, dev, _rocm_mlp_epi(call), "gate_up", SCRATCH, 0, eps, plus_one)
     if pass1 == None:
         return None
     yt2, unrl2, waves2, bw2, grid2, act_g2 = _rocm_skinny_plan(m, n, inter, False, cus)
@@ -368,7 +368,20 @@ def _rocm_turned_norm_mlp(call, dev, m, k, inter, n):
     )
     return plan(passes = [pass1, pass2], scratch_bytes = m * inter * 2)
 
+# The gate_up pass's epilogue for the MLP's gating (`act`, the patterns'
+# alts): SwiGLU 1, GEGLU (tanh) 2; any other gating declines.
+def _rocm_mlp_epi(call):
+    act = call.attr("act", "swiglu")
+    if act == "swiglu":
+        return 1
+    if act == "geglu_tanh":
+        return 2
+    return None
+
 def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
+    epi = _rocm_mlp_epi(call)
+    if epi == None:
+        return None
     if call.attr("gu_quant") != None or call.attr("dn_quant") != None:
         return None
     if (
@@ -405,7 +418,7 @@ def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
     plus_one = 1 if call.attr("plus_one", False) else 0
     pass1 = launch(
         source = "gemv.hip",
-        entry = "::pie::linear::pie_skinny_norm_bf16<{}, {}, {}, 1>".format(m, yt1, unrl1),
+        entry = "::pie::linear::pie_skinny_norm_bf16<{}, {}, {}, {}>".format(m, yt1, unrl1, epi),
         grid = [grid1, 1, 1],
         block = [64, bw1, 1],
         shared_mem_bytes = m * k * 2,

@@ -1073,6 +1073,9 @@ impl FireCtx<'_> {
                 splits: p.rs.body == record::RsBody::Splits,
                 scratch: rs_scratch.as_ref(),
                 folds: folds_ahead.then_some((tables.folds, tables.fold_entries.max(1))),
+                skip_ext_copy: self.arming
+                    && self.golden_arm == Golden::Off
+                    && !super::diag::on().nan_check,
             });
         }
         // The fire's beam group folds, every layer's, on its stream ahead of

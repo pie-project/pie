@@ -67,6 +67,7 @@ impl Shell {
         }
         self.device.set_routes(decided);
         let mut buckets: Vec<u32> = wanted.keys().map(|s| s.m).filter(|&m| timable(m)).collect();
+        buckets.sort_unstable();
         buckets.dedup();
         for bucket in buckets {
             self.rearm_bucket(bucket)?;

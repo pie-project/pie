@@ -336,12 +336,29 @@ impl Shell {
 
     pub(super) fn arm_bodies(&mut self) -> Result<()> {
         // A beam group's folds launch ahead of a fire's body, eagerly, and
-        // no arming fire carries one: their kernels are made here.
+        // no arming fire carries one: their kernels are made here. The
+        // extended recurrent row channel kernels (`rs_ext_csr`/`gather`/`land`)
+        // preload here too so arming warm walks can skip copying synthetic
+        // rows while every other kernel still resolves ahead of capture.
         if self.buffers.is_some() {
+            crate::kernels_cuda::runtime::channel::load_rs_ext_kernels()
+                .map_err(|error| Fault::from(crate::error::kernel(error)))?;
             for fold in crate::dispatch::ssm::group_folds(&self.trace) {
                 fold.load()
                     .map_err(|error| Fault::from(crate::error::kernel(error)))?;
             }
+        }
+        // Built-in ROCm paged attention decode/prefill/merge instantiations
+        // whose template parameters depend on runtime grid size (`waves` 4 vs
+        // 8, `split_kv` -> `merge_partials`) or paths shadowed by `.poem`
+        // during arming: resolve every reachable instantiation for `self.trace`
+        // deterministically ahead of arming so no serving fire ever compiles
+        // one late regardless of arming order or batch interleaving.
+        #[cfg(feature = "rocm")]
+        for attn_kernel in crate::dispatch::attn::paged_attn_kernels(&self.trace) {
+            attn_kernel
+                .load()
+                .map_err(|error| Fault::from(crate::error::kernel(error)))?;
         }
         let armed = self.arm_lattice(false);
         self.pools.forget_weight_uses(self.device.stream())?;
@@ -377,6 +394,19 @@ impl Shell {
     /// Nothing launches, copies or commits; the slabs are laid at what the
     /// walk asked before any fire runs, and none is allocated later.
     pub(super) fn size_arming(&mut self) -> Result<Option<crate::sizing::Footprint>> {
+        // The walk names the dynamic entries arming will ask for, compiled
+        // after it one module a source (`LoadedPacks::flush_deferred`); an
+        // entry the compiler declines there (a ROCm scratch spill) leaves
+        // the walk to size its fallback, so it walks again.
+        self.packs.begin_deferring();
+        let walked = self.size_arming_walk();
+        if self.packs.flush_deferred() && walked.is_ok() {
+            return self.size_arming_walk();
+        }
+        walked
+    }
+
+    fn size_arming_walk(&mut self) -> Result<Option<crate::sizing::Footprint>> {
         let targets = self
             .lattice_targets()
             .map_or_else(Vec::new, |lattice| lattice.targets);

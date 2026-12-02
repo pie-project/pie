@@ -29,9 +29,9 @@ pub use fact::{Builtin, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarFie
 pub use guard::Guard;
 pub use kernel::{
     BlasGemmPass, BucketArm, ConcreteLaunchPlan, ConfigureVariant, ConstantValue,
-    GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg, LaunchPass, MosaicSpec,
-    PassOp, PatternAlt, PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec, StepPrepareSpec,
-    TensorReq, WhenValue, plan_consensus_digest,
+    GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg, LaunchPass, MemsetZeroPass,
+    MosaicSpec, PassOp, PatternAlt, PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec,
+    StepPrepareSpec, TensorReq, WhenValue, plan_consensus_digest,
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{

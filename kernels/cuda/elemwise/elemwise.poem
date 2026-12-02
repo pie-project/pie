@@ -2123,6 +2123,123 @@ kernel(
     ],
 )
 
+# 6b. fused.hc_fold_pre (`elemwise/hc_sm100.cu::pie_hc_fold_pre_tc5` — SM100 6-TMA + ZEROED_SCRATCH + PDL)
+def _fused_hc_fold_pre(call, dev):
+    if dev.sm_major != 10 or dev.sm_minor != 0:
+        return None
+    if (
+        call.dtype("x") != dtype.bf16
+        or call.dtype("residual") != dtype.bf16
+        or call.dtype("folded") != dtype.bf16
+        or call.dtype("weight") != dtype.bf16
+        or call.dtype("y") != dtype.bf16
+        or call.dtype("post_in") != dtype.f32
+        or call.dtype("comb_in") != dtype.f32
+        or call.dtype("plane") != dtype.f32
+    ):
+        return None
+    mix_eps = _a(call, "mix_eps", "0", 1e-6)
+    streams = _a(call, "streams", "1", 0)
+    gate_eps = _a(call, "gate_eps", "2", 1e-6)
+    alpha = _a(call, "alpha", "3", 2.0)
+    sinkhorn = _a(call, "sinkhorn", "4", 20)
+    norm_eps = _a(call, "norm_eps", "5", 1e-5)
+    rows = call.bucket_rows
+    mega_from = call.tuning("hc_mega_from", 43)
+    mega_until = call.tuning("hc_mega_until", 1120)
+    if rows <= 0 or mega_until <= 0 or rows < mega_from or rows > mega_until:
+        return None
+    hidden = call.cols("y")
+    if streams != 4 or hidden <= 0 or hidden % 1024 != 0:
+        return None
+    wide = 4 * hidden
+    if (
+        call.cols("x") != hidden
+        or call.cols("residual") != wide
+        or call.cols("folded") != wide
+        or call.cols("post_in") != 4
+        or call.cols("comb_in") != 16
+        or call.rows("plane") != 24
+        or call.cols("plane") != wide
+        or call.rows("weight") * call.cols("weight") != hidden
+    ):
+        return None
+    mega_smem = 3 * (32768 + 8192 + 12288 + 12288) + 2 * 10240 + 8192 + 1024
+    if dev.max_smem_optin < mega_smem:
+        return None
+    sms = dev.sm_count if dev.sm_count > 0 else 148
+    blocks = _cdiv(rows, 128)
+    most = min(max(hidden // 32 // 2, 1), 64)
+    splits = min(max(_cdiv(4 * sms, blocks), 1), most)
+    grid = min(max(blocks * splits, rows), sms)
+    part_bytes = blocks * splits * 128 * 32 * 4
+    maps_bytes = grid * 5 * 128
+    scratch_bytes = part_bytes + maps_bytes
+    zeroed_bytes = (8 + blocks) * 4
+
+    map_fn = TMA_MAP("plane", 0, [hidden, 24, 4], [32, 24, 4], [4 * hidden * 4, hidden * 4], dtype.f32, 0)
+    map_x = TMA_MAP("x", 0, [hidden, rows], [32, 128], [hidden * 2], dtype.bf16, 64)
+    map_res = TMA_MAP("residual", 0, [hidden, rows, 4], [32, 128, 4], [4 * hidden * 2, hidden * 2], dtype.bf16, 64)
+    map_out = TMA_MAP("folded", 0, [hidden, rows, 4], [32, 128, 4], [4 * hidden * 2, hidden * 2], dtype.bf16, 64)
+    map_post = TMA_MAP("post_in", 0, [4, rows], [4, 128], [4 * 4], dtype.f32, 0)
+    map_comb = TMA_MAP("comb_in", 0, [16, rows], [16, 128], [16 * 4], dtype.f32, 0)
+
+    return launch(
+        source = "cuda/elemwise/hc_sm100.cu",
+        entry = "::pie::elemwise::pie_hc_fold_pre_tc5<{}, false>".format(hidden),
+        grid = [grid, 1, 1],
+        block = [480, 1, 1],
+        smem = mega_smem,
+        max_dynamic_smem = mega_smem,
+        arch_accelerated = True,
+        programmatic = call.tuning("pdl", False),
+        scratch_bytes = scratch_bytes,
+        zeroed_bytes = zeroed_bytes,
+        args = [
+            map_fn,
+            map_x,
+            map_res,
+            map_out,
+            map_post,
+            map_comb,
+            IN("x", offset = False),
+            IN("residual", offset = False),
+            IN("post_in", offset = False),
+            IN("comb_in", offset = False),
+            OUT("folded", offset = False),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            OUT("post", offset = False),
+            OUT("comb", offset = False),
+            IN("weight", offset = False),
+            OUT("y", offset = False),
+            NULL_PTR,
+            NULL_PTR,
+            SCRATCH,
+            ZEROED_SCRATCH,
+            SCRATCH_AT(part_bytes),
+            WINDOW,
+            i32_val(rows),
+            i32_val(splits),
+            i32_val(sinkhorn),
+            f32_val(mix_eps),
+            f32_val(gate_eps),
+            f32_val(alpha),
+            f32_val(norm_eps),
+        ],
+    )
+
+kernel(
+    "fused.hc_fold_pre",
+    target = "cuda",
+    stage = "post_anchor",
+    ins = ["x", "residual", "post_in", "comb_in", "plane", "scale", "base", "weight"],
+    outs = ["folded", "post", "comb", "y"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _fused_hc_fold_pre),
+    ],
+)
+
 # 7. fused.norm_gate (`elemwise/modulate.cu` — `norm_gate_rows` + `norm_gate`)
 def _fused_norm_gate(call, dev):
     dt = call.dtype("x")
@@ -2282,7 +2399,7 @@ kernel(
     "fused.norm_rope",
     form = "last",
     target = "cuda",
-    stage = "pre",
+    stage = "post_chain",
     ins = ["x", "positions", "weight"],
     outs = ["q_out"],
     variants = [

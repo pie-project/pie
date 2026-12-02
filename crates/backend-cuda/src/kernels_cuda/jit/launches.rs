@@ -165,6 +165,49 @@ pub(crate) fn scan() -> Launches {
         unread: Vec::new(),
     };
     let mut found: Vec<(bool, &'static str, String)> = Vec::new();
+    // Also scan `.poem` manifests under `kernels/cuda/` so kernels whose
+    // dispatch lives in Starlark manifests (with no Rust `kernel(..)` site)
+    // are discovered and checked by `every_unit_lowers`.
+    let poem_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/cuda");
+    if poem_root.is_dir() {
+        let mut poem_files = Vec::new();
+        walk_ext(&poem_root, "poem", &mut poem_files);
+        for p in &poem_files {
+            let text = std::fs::read_to_string(p).expect("a poem manifest reads");
+            let clean = uncommented_hash(&text);
+            for (at, _) in clean.match_indices("\"::pie::") {
+                let Some(end) = clean[at + 1..].find('"').map(|e| at + e + 2) else {
+                    continue;
+                };
+                let Some(raw) = literal(&clean[at..end]) else {
+                    continue;
+                };
+                if !raw.contains('<') {
+                    continue;
+                }
+                let spelled = if raw.contains('{') {
+                    let Some(replaced) = brace_holes(&raw) else {
+                        continue;
+                    };
+                    replaced
+                } else {
+                    raw
+                };
+                let base = base_of(&spelled);
+                if base.contains(HOLE) {
+                    continue;
+                }
+                let defines = |(_, gs): &&(&'static str, Vec<Global<'static>>)| {
+                    gs.iter().any(|g| g.name == base && spaced(g, &spelled))
+                };
+                for (owner, defined) in globals.iter().filter(defines) {
+                    if let Some(filled) = holes(&spelled, defined) {
+                        found.push((false, *owner, filled));
+                    }
+                }
+            }
+        }
+    }
     for (file, text) in &texts {
         // Each `kernel(unit, name)`, and each kernel name spelled anywhere
         // else (a table of them, a helper's), whose unit is the one that
@@ -264,6 +307,10 @@ pub(crate) fn scan() -> Launches {
 }
 
 fn walk(dir: &std::path::Path, into: &mut Vec<std::path::PathBuf>) {
+    walk_ext(dir, "rs", into);
+}
+
+fn walk_ext(dir: &std::path::Path, ext: &str, into: &mut Vec<std::path::PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .expect("src/ lists")
         .map(|e| e.expect("an entry").path())
@@ -271,11 +318,49 @@ fn walk(dir: &std::path::Path, into: &mut Vec<std::path::PathBuf>) {
     entries.sort();
     for path in entries {
         if path.is_dir() {
-            walk(&path, into);
-        } else if path.extension().is_some_and(|e| e == "rs") {
+            walk_ext(&path, ext, into);
+        } else if path.extension().is_some_and(|e| e == ext) {
             into.push(path);
         }
     }
+}
+
+/// Replaces `{...}` format placeholders in a Starlark template string with
+/// [`HOLE`], returning `None` if braces are malformed.
+fn brace_holes(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let shut = rest[open..].find('}')? + open;
+        out.push(HOLE);
+        rest = &rest[shut + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// `text` with its Starlark `#` line comments blanked (ignoring `#` inside
+/// string literals).
+fn uncommented_hash(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut skip = Skip::default();
+    let mut comment = false;
+    for (i, c) in text.char_indices() {
+        if comment {
+            comment = c != '\n';
+            if !comment {
+                out.push(c);
+            }
+            continue;
+        }
+        if !skip.over(text, i, c) && c == '#' {
+            comment = true;
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Whether `g`'s file opens the namespace `name` qualifies it in.

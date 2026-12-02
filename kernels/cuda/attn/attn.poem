@@ -1997,12 +1997,87 @@ kernel(
     ],
 )
 
-# 15. attn.index_topk (`index/index.cu` — BlockMax & non-TC5 BF16 Pooled MMA/scalar)
+# 15. attn.index_topk (`index/index.cu` + SM100 `logits_sm100.cu` / `logits_fp4_sm100.cu` + `select.cu`)
+def _index_select_pass(call, dev, rows, num_requests, page_size, score_stride, top_k, r):
+    radix = call.tuning("index_radix", False)
+    split_until = call.tuning("index_split_until", 0)
+    if radix and rows <= split_until and score_stride >= 4096:
+        header = 34032
+        max_smem = dev.max_smem_optin if dev.max_smem_optin > 0 else 227 * 1024
+        room = max(max_smem - header, 0)
+        sms = dev.sm_count if dev.sm_count > 0 else 148
+        widest = (16 if sms >= 128 else 8) if dev.sm_major >= 9 else 1
+        least = 0
+        for cand in [1, 2, 4, 8, 16]:
+            if cand <= widest and least == 0:
+                if _cdiv(_cdiv(score_stride, cand), 4) * 4 * 4 <= room:
+                    least = cand
+        if least > 0:
+            ranks = least
+            for _ in range(4):
+                nxt = ranks * 2
+                if (
+                    score_stride >= 16384
+                    and nxt <= widest
+                    and _cdiv(_cdiv(score_stride, nxt), 4) * 4 >= 1024
+                    and rows <= max(sms // nxt, 1)
+                ):
+                    ranks = nxt
+            chunk = _cdiv(_cdiv(score_stride, ranks), 4) * 4
+            smem = header + chunk * 4
+            return launch(
+                source = "cuda/attn/index/select.cu",
+                entry = "::pie::attn::index::pie_index_select_split",
+                grid = [rows * ranks, 1, 1],
+                block = [512, 1, 1],
+                smem = smem,
+                max_dynamic_smem = smem,
+                cluster = ranks if ranks > 1 else 0,
+                programmatic = call.tuning("pdl", False),
+                args = [
+                    RAGGED_INDPTR(""),
+                    IN_AUX("keys", 5),
+                    IN_AUX("keys", 6),
+                    SCRATCH,
+                    WINDOW,
+                    i32_val(num_requests),
+                    i32_val(page_size),
+                    i32_val(score_stride),
+                    i32_val(top_k),
+                    i32_val(r),
+                    i32_val(rows),
+                    i32_val(ranks),
+                    OUT("selection", offset = False),
+                ],
+            )
+    radix_s = "true" if radix else "false"
+    return launch(
+        source = "cuda/attn/index/select.cu",
+        entry = "::pie::attn::index::pie_index_select_rows<{}>".format(radix_s),
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            RAGGED_INDPTR(""),
+            IN_AUX("keys", 5),
+            IN_AUX("keys", 6),
+            SCRATCH,
+            WINDOW,
+            i32_val(num_requests),
+            i32_val(page_size),
+            i32_val(score_stride),
+            i32_val(top_k),
+            i32_val(r),
+            i32_val(rows),
+            OUT("selection", offset = False),
+        ],
+    )
+
 def _index_topk(call, dev):
     if call.dtype("selection") != dtype.i32:
         return None
-    if call.attr("kv_keys_dtype", "") != "bf16" or call.attr("kv_layout_hnd", False):
+    if call.attr("kv_layout_hnd", False):
         return None
+    keys_dt = call.attr("kv_keys_dtype", "")
     score_kind = call.attr("score_kind", "pooled")
     heads = call.attr("heads", 0)
     head_dim = call.attr("head_dim", 0)
@@ -2022,6 +2097,8 @@ def _index_topk(call, dev):
     scratch_rows = max(rows, call.rows("selection"))
 
     if score_kind == "block_max":
+        if keys_dt != "bf16":
+            return None
         if call.has("weights") or heads > 8 or head_dim % 32 != 0 or head_dim > 256 or ratio <= 0:
             return None
         if seq_stride != head_dim or call.cols("selection") != heads * top_k:
@@ -2056,21 +2133,142 @@ def _index_topk(call, dev):
 
     if score_kind != "pooled":
         return None
-    # Preserve SM100 tcgen05 index scorer fallback.
-    if dev.sm_major == 10 and call.tuning("index_tc5", False) and head_dim == 128 and heads <= 64 and rows >= 512:
-        return None
     if call.cols("selection") != top_k:
         return None
     if call.has("weights") and call.cols("weights") != heads:
         return None
     r = ratio if ratio > 0 else 1
+    score_stride = max((max_kv + r - 1) // r, 1)
+    scratch_bytes = scratch_rows * score_stride * 4
+    w_arg = IN("weights", offset = False) if call.has("weights") else NULL_PTR
+    aligned16 = call.attr("aligned16", True)
+
+    # Path 0a: SM100 FP4 block-scaled tcgen05 scorer + 2-pass select
+    fp4 = (keys_dt == "u8") and seq_stride > 0 and (68 % seq_stride == 0)
+    if fp4:
+        if (
+            dev.sm_major == 10
+            and dev.sm_minor == 0
+            and call.tuning("index_fp4_tc5", False)
+            and head_dim == 128
+            and heads <= 64
+            and call.attr("kv_packed", False)
+            and aligned16
+        ):
+            compact_fp4 = (r > 1) and (seq_stride * r == 68) and (page_size % r == 0)
+            per_fp4 = (page_size // r) if (compact_fp4 and page_size % r == 0) else (page_size if ((not compact_fp4) and r == 1) else 0)
+            fp4_smem = (2 + 4) * 8192 + (4 + 2) * 512 + 2 * 128 * 4 + 6 * 128 * 68 + 256 + 1024
+            if (
+                per_fp4 >= 4
+                and _is_pow2(per_fp4)
+                and (seq_stride * (r if compact_fp4 else 1) == 68)
+                and dev.max_smem_optin >= fp4_smem
+            ):
+                per_shift = 0
+                for s in range(16):
+                    if (per_fp4 >> s) & 1:
+                        per_shift = s
+                        break
+                h = 32 if heads <= 32 else 64
+                sms = dev.sm_count if dev.sm_count > 0 else 148
+                p1 = launch(
+                    source = "cuda/attn/index/logits_fp4_sm100.cu",
+                    entry = "::pie::attn::index::pie_index_logits_fp4<{}>".format(h),
+                    grid = [sms, 1, 1],
+                    block = [512, 1, 1],
+                    smem = fp4_smem,
+                    max_dynamic_smem = fp4_smem,
+                    arch_accelerated = True,
+                    args = [
+                        IN("q", offset = False),
+                        w_arg,
+                        RAGGED_INDPTR(""),
+                        IN_AUX("keys", 4),
+                        IN_AUX("keys", 5),
+                        IN_AUX("keys", 6),
+                        SCRATCH,
+                        KV_K("keys"),
+                        WINDOW,
+                        i32_val(num_requests),
+                        i32_val(heads),
+                        i32_val(page_size),
+                        i32_val(score_stride),
+                        i32_val(top_k),
+                        i32_val(r),
+                        i32_val(per_shift),
+                        i32_val(rows),
+                    ],
+                )
+                p2 = _index_select_pass(call, dev, rows, num_requests, page_size, score_stride, top_k, r)
+                return plan(passes = [p1, p2], scratch_bytes = scratch_bytes)
+        return None
+
+    if keys_dt != "bf16":
+        return None
     compact = r > 1 and seq_stride * r == head_dim and page_size % r == 0
     if (not compact) and seq_stride != head_dim:
         return None
-    score_stride = max((max_kv + r - 1) // r, 1)
-    scratch_bytes = scratch_rows * score_stride * 4
+
+    # Path 0b: SM100 BF16 2-TMA tcgen05 scorer + 2-pass select
+    if dev.sm_major == 10 and dev.sm_minor == 0 and call.tuning("index_tc5", False) and head_dim == 128 and heads <= 64 and rows >= 512:
+        cells = call.attr("kv_cells", 0)
+        per = (page_size // r) if (r > 0 and page_size % r == 0) else 0
+        tc5_smem = (2 + 3) * 32768 + 8 * 128 * 4 + 2 * 128 * 4 + 256 + 1024
+        if (
+            per in (4, 8, 16, 32, 64, 128)
+            and cells > 0
+            and cells % r == 0
+            and seq_stride * (r if compact else 1) == 128
+            and call.attr("kv_packed", False)
+            and aligned16
+            and dev.max_smem_optin >= tc5_smem
+        ):
+            step = 1 if compact else r
+            map_k = TMA_MAP("keys", 0, [128, step, cells // r], [64, 1, per], [256, 256 * step], dtype.bf16, 128)
+            map8_k = TMA_MAP("keys", 0, [128, step, cells // r], [64, 1, min(8 * per, 256)], [256, 256 * step], dtype.bf16, 128)
+            h = 32 if heads <= 32 else 64
+            groups = _cdiv(rows, 128 // h)
+            sms = dev.sm_count if dev.sm_count > 0 else 148
+            p1 = launch(
+                source = "cuda/attn/index/logits_sm100.cu",
+                entry = "::pie::attn::index::pie_index_logits_tc5<{}>".format(h),
+                grid = [max(1, min(groups, sms)), 1, 1],
+                block = [384, 1, 1],
+                smem = tc5_smem,
+                max_dynamic_smem = tc5_smem,
+                arch_accelerated = True,
+                args = [
+                    map_k,
+                    map8_k,
+                    IN("q", offset = False),
+                    w_arg,
+                    RAGGED_INDPTR(""),
+                    IN_AUX("keys", 4),
+                    IN_AUX("keys", 5),
+                    IN_AUX("keys", 6),
+                    SCRATCH,
+                    NULL_PTR,
+                    WINDOW,
+                    i32_val(num_requests),
+                    i32_val(heads),
+                    i32_val(page_size),
+                    i32_val(score_stride),
+                    i32_val(top_k),
+                    i32_val(r),
+                    i32_val(per),
+                    i32_val(rows),
+                    i32_val(0),
+                    f32_val(0.0),
+                    f32_val(1.0),
+                    f32_val(0.0),
+                    f32_val(0.0),
+                    i32_val(0 if compact else r - 1),
+                ],
+            )
+            p2 = _index_select_pass(call, dev, rows, num_requests, page_size, score_stride, top_k, r)
+            return plan(passes = [p1, p2], scratch_bytes = scratch_bytes)
+
     radix_s = "true" if call.tuning("index_radix", False) else "false"
-    w_arg = IN("weights", offset = False) if call.has("weights") else NULL_PTR
 
     if call.tuning("index_mma", False) and head_dim == 128 and heads <= 64 and page_size < 65536:
         tiles = 1 if heads <= 16 else (2 if heads <= 32 else 4)
@@ -2146,7 +2344,7 @@ kernel(
     stage = "pre",
     ins = ["q", "weights", "keys"],
     outs = ["selection"],
-    attrs = ["score_kind", "heads", "head_dim", "top_k", "ratio", "rows", "num_requests"],
+    attrs = ["score_kind", "heads", "head_dim", "top_k", "ratio", "rows", "num_requests", "aligned16"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _index_topk),
     ],
@@ -2273,22 +2471,135 @@ def _mla_paged(call, dev):
     if has_lse and (call.dtype("lse") != dtype.f32 or call.cols("lse") != heads):
         return None
 
-    # Preserve FlashAttention-2 dense MLA path.
-    if not has_sel:
-        if not (call.tuning("mla_naive", False) or window > 0 or kv_lora_rank != 512 or rope_dim != 64 or fp8):
-            return None
-    else:
-        # Preserve SM100 tcgen05 sparse MLA fallback.
-        if dev.sm_major == 10 and call.tuning("mla_sparse", False) and call.attr("kv_packed", False):
-            if fp8 or (heads == 64 and kv_lora_rank == 512 and rope_dim in (0, 64) and call.attr("kv_cells", 0) > 0 and top_k > 0):
-                return None
-
     lse_arg = OUT("lse", offset = False) if has_lse else NULL_PTR
     sel_arg = IN("selection", offset = False) if has_sel else NULL_PTR
     causal_u = u32_val(1 if causal else 0)
     dense_i = i32_val(1 if call.tuning("mla_dense_short", False) else 0)
     sms = dev.sm_count if dev.sm_count > 0 else 132
     scratch_rows = max(o_rows, call.rows("o"))
+
+    # Preserve FlashAttention-2 dense MLA path.
+    if not has_sel:
+        if not (call.tuning("mla_naive", False) or window > 0 or kv_lora_rank != 512 or rope_dim != 64 or fp8):
+            return None
+    else:
+        # Path 0: SM100 tcgen05 sparse MLA (`mla/sparse_sm100.cu` — 3-TMA + e4 + 2-pass fold)
+        if dev.sm_major == 10 and call.tuning("mla_sparse", False) and call.attr("kv_packed", False):
+            # Cleanly decline fp8 && heads != 64 so Rust `by_sixty_four` chunked copy handles it.
+            if fp8 and heads != 64:
+                return None
+            cells = call.attr("kv_cells", 0)
+            kv_w = call.attr("kv_keys_width", 0)
+            fits_sm100 = (
+                heads == 64
+                and kv_lora_rank == 512
+                and rope_dim in (0, 64)
+                and (call.attr("kv_keys_dtype", "") == "bf16" or fp8)
+                and cells > 0
+                and top_k > 0
+                and call.cols("o") == 64 * 512
+                and call.cols("q") == 64 * 512
+                and ((not fp8) or kv_w == 512 + rope_dim)
+                and (rope_dim == 0 or ((fp8 or call.attr("kv_values_dtype", "") == "bf16") and q_pe_cols == 64 * 64))
+                and call.attr("aligned16", True)
+            )
+            if fits_sm100:
+                if dev.sm_minor != 0:
+                    return None
+                sms100 = dev.sm_count if dev.sm_count > 0 else 148
+                tiles = max(_cdiv(top_k, 64), 1)
+                splits = min(max(min(sms100 // max(o_rows, 1), tiles), 1), 16)
+                scale_log2 = sm_scale * 1.4426950408889634
+                part_o_bytes = _cdiv(scratch_rows * splits * 64 * 512 * 2, 16) * 16 if splits > 1 else 0
+                part_lse_bytes = scratch_rows * splits * 64 * 4 if splits > 1 else 0
+                part_o_arg = SCRATCH if splits > 1 else NULL_PTR
+                part_lse_arg = SCRATCH_AT(part_o_bytes) if splits > 1 else NULL_PTR
+                common_args = [
+                    OUT("o", offset = False),
+                    lse_arg,
+                    IN("q", offset = False),
+                    IN("q_pe", offset = False),
+                    RAGGED_INDPTR(""),
+                    IN_AUX("cache", 5),
+                    IN_AUX("cache", 4),
+                    IN_AUX("cache", 6),
+                    sel_arg,
+                    WINDOW,
+                    i32_val(num_requests),
+                    i32_val(1 if causal else 0),
+                    i32_val(1),
+                    i32_val(page_size),
+                    i32_val(top_k),
+                    i32_val(o_rows),
+                    i32_val(call.cols("q")),
+                    i32_val(q_pe_cols),
+                    i32_val(call.cols("o")),
+                    f32_val(scale_log2),
+                    part_o_arg,
+                    part_lse_arg,
+                    i32_val(splits),
+                    dense_i,
+                    KV_K("cache"),
+                    i32_val(kv_w),
+                ]
+                if fp8 and splits == 1:
+                    rope_smem = (2 * 8192 + 8192) if rope_dim > 0 else 0
+                    e4_smem = 5 * 32768 + rope_smem + 2 * 8192 + 2 * 8192 + 4 * 128 * 4 + 1024 + 2048 + 1024
+                    if dev.max_smem_optin >= e4_smem:
+                        return launch(
+                            source = "cuda/attn/mla/sparse_sm100.cu",
+                            entry = "::pie::attn::mla::pie_mla_sparse_e4<{}>".format(rope_dim),
+                            grid = [max(1, min(o_rows, sms100)), 1, 1],
+                            block = [384, 1, 1],
+                            smem = e4_smem,
+                            max_dynamic_smem = e4_smem,
+                            arch_accelerated = True,
+                            args = common_args,
+                        )
+                    return None
+                ring = (5 * 32768) if fp8 else (2 * (65536 + (16384 if rope_dim > 0 else 0)))
+                sp_smem = ring + 2 * 8192 + 16384 + 6 * 64 * 4 + 1024 + 1024
+                if dev.max_smem_optin < sp_smem:
+                    return None
+                if fp8:
+                    map_ckv = TMA_MAP("cache", 0, [kv_w, cells], [128, 1], [kv_w], dtype.u8, 128)
+                    map_ckv_run = TMA_MAP("cache", 0, [kv_w, cells], [128, 16], [kv_w], dtype.u8, 128)
+                    map_kpe = map_ckv
+                else:
+                    map_ckv = TMA_MAP("cache", 0, [512, cells], [64, 1], [512 * 2], dtype.bf16, 128)
+                    map_ckv_run = TMA_MAP("cache", 0, [512, cells], [64, 16], [512 * 2], dtype.bf16, 128)
+                    map_kpe = TMA_MAP("cache", 1, [64, cells], [64, 1], [64 * 2], dtype.bf16, 128) if rope_dim > 0 else map_ckv
+                fp8_s = "true" if fp8 else "false"
+                p1 = launch(
+                    source = "cuda/attn/mla/sparse_sm100.cu",
+                    entry = "::pie::attn::mla::pie_mla_sparse<{}, {}>".format(rope_dim, fp8_s),
+                    grid = [max(1, min(o_rows * splits, sms100)), 1, 1],
+                    block = [384, 1, 1],
+                    smem = sp_smem,
+                    max_dynamic_smem = sp_smem,
+                    arch_accelerated = True,
+                    args = [map_ckv, map_ckv_run, map_kpe] + common_args,
+                )
+                if splits == 1:
+                    return p1
+                p2 = launch(
+                    source = "cuda/attn/mla/sparse_sm100.cu",
+                    entry = "::pie::attn::mla::mla_sparse_fold",
+                    grid = [o_rows, 64, 1],
+                    block = [128, 1, 1],
+                    arch_accelerated = True,
+                    programmatic = call.tuning("pdl", False),
+                    args = [
+                        part_o_arg,
+                        part_lse_arg,
+                        OUT("o", offset = False),
+                        lse_arg,
+                        i32_val(splits),
+                        i32_val(call.cols("o")),
+                        WINDOW,
+                    ],
+                )
+                return plan(passes = [p1, p2], scratch_bytes = part_o_bytes + part_lse_bytes)
 
     # Path 1: Hopper SM90 WGMMA (64 heads/CTA, arch_accelerated=True)
     if (
@@ -2480,7 +2791,7 @@ kernel(
     stage = "pre",
     ins = ["q", "q_pe", "cache", "selection"],
     outs = ["o", "lse"],
-    attrs = ["heads", "kv_lora_rank", "sm_scale", "causal", "window", "o_rows", "num_requests"],
+    attrs = ["heads", "kv_lora_rank", "sm_scale", "causal", "window", "o_rows", "num_requests", "aligned16"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _mla_paged),
     ],
@@ -2738,7 +3049,51 @@ kernel(
     ],
 )
 
-# 20. attn.window_sink (`compressed/decode.cu::decode_flat` — 64 heads x 512 dim)
+# 20. attn.window_sink (`compressed/prefill_sm100.cu` SM100 5-TMA + `compressed/decode.cu::decode_flat`)
+def _log2_attn(x):
+    e = 0.0
+    v = x * 1.0
+    for _ in range(64):
+        if v >= 2.0:
+            v = v * 0.5
+            e = e + 1.0
+        elif v < 1.0:
+            v = v * 2.0
+            e = e - 1.0
+        else:
+            break
+    y = (v - 1.0) / (v + 1.0)
+    y2 = y * y
+    ln_v = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0)))))
+    return e + ln_v / 0.6931471805599453
+
+def _yarn_ramp_bounds_attn(rotary_dim, theta, yarn_factor, beta_fast, beta_slow, orig_max_pos):
+    if yarn_factor == None or yarn_factor <= 1.0:
+        return (1.0, 0.0, 0.0)
+    if beta_fast == None or beta_slow == None or orig_max_pos == None or orig_max_pos <= 0 or theta <= 1.0:
+        return None
+    ln2 = 0.6931471805599453
+    two_pi = 6.283185307179586
+    ln_theta = _log2_attn(theta) * ln2
+    c_fast = rotary_dim * (_log2_attn(orig_max_pos / (beta_fast * two_pi)) * ln2) / (2.0 * ln_theta)
+    c_slow = rotary_dim * (_log2_attn(orig_max_pos / (beta_slow * two_pi)) * ln2) / (2.0 * ln_theta)
+    fl = int(c_fast)
+    if c_fast < fl:
+        fl = fl - 1
+    low = float(fl)
+    if low < 0.0:
+        low = 0.0
+    ce = int(c_slow)
+    if c_slow > ce:
+        ce = ce + 1
+    high = float(ce)
+    max_pair = float(rotary_dim // 2 - 1)
+    if high > max_pair:
+        high = max_pair
+    if high < low:
+        high = low
+    return (float(yarn_factor), low, high)
+
 def _window_sink(call, dev):
     if call.dtype("o") != dtype.bf16 or call.dtype("positions") != dtype.i32 or call.dtype("request_of_token") != dtype.i32:
         return None
@@ -2768,6 +3123,88 @@ def _window_sink(call, dev):
         pf = 0
     else:
         return None
+
+    # Path 0: SM100 tcgen05 prefill/window_only 5-TMA (`compressed/prefill_sm100.cu`)
+    sparse_smem = 3 * 65536 + 2 * 8192 + 16384 + 6 * 64 * 4 + 512 + 1024
+    if (
+        dev.sm_major == 10
+        and dev.sm_minor == 0
+        and window == 128
+        and o_rows > call.tuning("compressed_decode_until", 64)
+        and call.attr("kv_packed", False)
+        and dev.max_smem_optin >= sparse_smem
+        and (wf in (0, 1, 2))
+    ):
+        cells = call.attr("kv_cells", 0)
+        if wf != 0 or cells > 0:
+            q_rows = max(call.rows("q"), o_rows)
+            q_w = call.cols("q")
+            o_w = call.cols("o") if call.cols("o") > 0 else q_w
+            map_q = TMA_MAP("q", 0, [512, 64, q_rows], [64, 64, 1], [512 * 2, q_w * 2], dtype.bf16, 128)
+            if wf != 0:
+                map_win = map_q
+                map_ent = map_q
+                map_win_run = map_q
+                map_ent_run = map_q
+                win_raw = KV_K("cache")
+                ent_raw = KV_K("cache")
+                entry = "::pie::attn::compressed::sm100::pie_compressed_sparse<false, {}, {}>".format(wf, wf)
+            else:
+                win_stride_b = seq_stride * 2
+                map_win = TMA_MAP("cache", 0, [512, cells], [64, 1], [win_stride_b], dtype.bf16, 128)
+                map_ent = map_win
+                map_win_run = TMA_MAP("cache", 0, [512, cells], [64, 16], [win_stride_b], dtype.bf16, 128)
+                map_ent_run = TMA_MAP("cache", 0, [512, 1, cells], [64, 1, 16], [win_stride_b, win_stride_b], dtype.bf16, 128)
+                win_raw = NULL_PTR
+                ent_raw = NULL_PTR
+                entry = "::pie::attn::compressed::sm100::pie_compressed_sparse<false>"
+            sms = dev.sm_count if dev.sm_count > 0 else 148
+            return launch(
+                source = "cuda/attn/compressed/prefill_sm100.cu",
+                entry = entry,
+                grid = [max(1, min(o_rows, sms)), 1, 1],
+                block = [384, 1, 1],
+                smem = sparse_smem,
+                max_dynamic_smem = sparse_smem,
+                arch_accelerated = True,
+                args = [
+                    map_win,
+                    map_ent,
+                    map_win_run,
+                    map_ent_run,
+                    map_q,
+                    OUT("o", offset = False),
+                    IN("q", offset = False),
+                    IN("positions", offset = False),
+                    IN("request_of_token", offset = False),
+                    NULL_PTR,
+                    IN_AUX("cache", 5),
+                    IN_AUX("cache", 4),
+                    IN_AUX("cache", 5),
+                    IN_AUX("cache", 4),
+                    NULL_PTR,
+                    IN("sink", offset = False),
+                    WINDOW,
+                    win_raw,
+                    ent_raw,
+                    i32_val(1 if sink_dt == dtype.f32 else 0),
+                    i32_val(0),
+                    i32_val(page_size),
+                    i32_val(page_size),
+                    i32_val(0),
+                    i32_val(0),
+                    i32_val(2147483647),
+                    i32_val(o_rows),
+                    i32_val(q_w),
+                    i32_val(o_w),
+                    f32_val(sm_scale * 1.4426950408889634),
+                    i32_val(0),
+                    f32_val(0.0),
+                    f32_val(1.0),
+                    f32_val(0.0),
+                    f32_val(0.0),
+                ],
+            )
     ld = 512 + 8
     tile = 32 * ld * 2
     max_smem = dev.max_smem_optin
@@ -2840,6 +3277,227 @@ kernel(
     attrs = ["window", "head_dim", "sm_scale", "o_rows"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _window_sink),
+    ],
+)
+
+# 20b. fused.pool_attention (`compressed/prefill_sm100.cu::pie_compressed_sparse` — SM100 5-TMA)
+def _fused_pool_attention(call, dev):
+    if dev.sm_major != 10 or dev.sm_minor != 0:
+        return None
+    rows = call.bucket_rows
+    if rows <= 0:
+        return None
+    d = _a(call, "d", "0", 0)
+    heads = _a(call, "heads", "1", 0)
+    kv_heads = _a(call, "kv_heads", "2", 0)
+    ratio = _a(call, "ratio", "3", 0)
+    sm_scale = _a(call, "sm_scale", "4", 0.0)
+    window = _a(call, "window", "5", 0)
+    top_k = _a(call, "top_k", "6", 0)
+    rotated = _a(call, "rotated", "7", False)
+    rotary_dim = _a(call, "rotary_dim", "8", 0)
+    theta = _a(call, "theta", "9", 10000.0)
+    interleaved = _a(call, "interleaved", "10", False)
+    inverse = _a(call, "inverse", "11", False)
+    yarn_factor = _a(call, "yarn_factor", "12", None)
+    yarn_bf = _a(call, "yarn_beta_fast", "13", None)
+    yarn_bs = _a(call, "yarn_beta_slow", "14", None)
+    yarn_omp = _a(call, "yarn_orig_max_pos", "15", None)
+
+    if d != 512 or heads != 64 or kv_heads != 1 or window != 128 or ratio <= 0:
+        return None
+    if call.dtype("q") != dtype.bf16 or call.cols("q") != 64 * 512:
+        return None
+    if call.dtype("positions") != dtype.i32 or call.dtype("requests") != dtype.i32:
+        return None
+
+    # Output slot (`outs[0]` in bound.rs; may be named `o_rot` or `o_out` in snapshot).
+    if call.has("o_rot"):
+        out_dt = call.dtype("o_rot")
+        out_cols = call.cols("o_rot")
+    else:
+        out_dt = call.dtype("o_out")
+        out_cols = call.cols("o_out")
+    if out_dt != dtype.bf16 or out_cols != 64 * 512:
+        return None
+
+    # `bound.rs` binds ins[6] = sink, ins[7] = optional selection, ins[8] = optional floor;
+    # `patterns/attn.poem` lists `selection` before `sink`, so inspect slot dtypes safely and
+    # address runtime launch args by positional index `"6"`, `"7"`, `"8"`, `"0"`.
+    if call.has("selection") and call.dtype("selection") != dtype.i32:
+        sink_dt = call.dtype("selection")
+        has_sel = call.has("sink") and call.dtype("sink") == dtype.i32
+        sel_cols = call.cols("sink") if has_sel else 0
+    else:
+        sink_dt = call.dtype("sink")
+        has_sel = call.has("selection") and call.dtype("selection") == dtype.i32
+        sel_cols = call.cols("selection") if has_sel else 0
+    if sink_dt != dtype.f32 and sink_dt != dtype.bf16:
+        return None
+    if has_sel:
+        eff_top_k = top_k if top_k > 0 else sel_cols
+        if eff_top_k <= 0:
+            return None
+    else:
+        eff_top_k = 0
+    has_floor = call.has("floor") and call.dtype("floor") == dtype.i32
+
+    # Optional inverse interleaved tail rotation (32 or 64 dims).
+    if rotated:
+        if (not interleaved) or (not inverse) or (rotary_dim != 32 and rotary_dim != 64):
+            return None
+        yarn = _yarn_ramp_bounds_attn(rotary_dim, theta, yarn_factor, yarn_bf, yarn_bs, yarn_omp)
+        if yarn == None:
+            return None
+        turn_dim = rotary_dim
+        turn_theta = theta
+        turn_factor = yarn[0]
+        turn_low = yarn[1]
+        turn_high = yarn[2]
+    else:
+        turn_dim = 0
+        turn_theta = 0.0
+        turn_factor = 1.0
+        turn_low = 0.0
+        turn_high = 0.0
+
+    page_size = call.attr("kv_page_size", 0)
+    seq_stride = call.attr("kv_seq_stride", 0)
+    hnd = call.attr("kv_layout_hnd", False)
+    if page_size <= 0 or hnd or (not call.attr("kv_packed", False)):
+        return None
+
+    sparse_smem = 3 * 65536 + 2 * 8192 + 16384 + 6 * 64 * 4 + 512 + 1024
+    if dev.max_smem_optin < sparse_smem:
+        return None
+
+    q_rows = max(call.rows("q"), rows)
+    q_w = call.cols("q")
+    map_q = TMA_MAP("q", 0, [512, 64, q_rows], [64, 64, 1], [512 * 2, q_w * 2], dtype.bf16, 128)
+    sel_s = "true" if has_sel else "false"
+    ds = _ds_rows_packed(call)
+    if ds != None:
+        pf = ds[0]
+        div = ds[1]
+        if div > 1 and div != ratio:
+            return None
+        wf = 1 if pf == 1 else 2
+        ent_compact = 1 if div > 1 else 0
+        win_page = page_size
+        ent_page = page_size // div
+        ent_runs = 0
+        map_win = map_q
+        map_ent = map_q
+        map_win_run = map_q
+        map_ent_run = map_q
+        win_raw = KV_K("cache")
+        ent_raw = KV_K("entries")
+        entry = "::pie::attn::compressed::sm100::pie_compressed_sparse<{}, {}, {}>".format(sel_s, wf, pf)
+    elif call.attr("kv_keys_dtype", "") == "bf16":
+        ent_compact_b = ratio > 1 and seq_stride * ratio == 512 and page_size % ratio == 0
+        if (not ent_compact_b) and (seq_stride < 512 or (seq_stride * 2) % 16 != 0):
+            return None
+        ent_cells = call.attr("kv_cells", 0)
+        if ent_cells <= 0:
+            return None
+        win_page = page_size
+        ent_page = (page_size // ratio) if ent_compact_b else page_size
+        ent_compact = 1 if ent_compact_b else 0
+        eff_ratio = 1 if ent_compact_b else ratio
+        ent_stride_b = (512 * 2) if ent_compact_b else (seq_stride * 2)
+        ent_runs_b = ent_compact_b or (
+            eff_ratio > 1
+            and eff_ratio <= 16
+            and ent_page % eff_ratio == 0
+            and ent_cells % eff_ratio == 0
+        )
+        ent_runs = 1 if ent_runs_b else 0
+        win_cells = max(ent_cells, 67108864)
+        map_win = TMA_MAP("cache", 0, [512, win_cells], [64, 1], [512 * 2], dtype.bf16, 128)
+        map_ent = TMA_MAP("entries", 0, [512, ent_cells], [64, 1], [ent_stride_b], dtype.bf16, 128)
+        map_win_run = TMA_MAP("cache", 0, [512, win_cells], [64, 16], [512 * 2], dtype.bf16, 128)
+        if ent_runs_b:
+            map_ent_run = TMA_MAP(
+                "entries",
+                0,
+                [512, eff_ratio, ent_cells // max(eff_ratio, 1)],
+                [64, 1, 16],
+                [ent_stride_b, ent_stride_b * eff_ratio],
+                dtype.bf16,
+                128,
+            )
+        else:
+            map_ent_run = TMA_MAP(
+                "entries",
+                0,
+                [512, 1, ent_cells],
+                [64, 1, 16],
+                [ent_stride_b, ent_stride_b],
+                dtype.bf16,
+                128,
+            )
+        win_raw = NULL_PTR
+        ent_raw = NULL_PTR
+        entry = "::pie::attn::compressed::sm100::pie_compressed_sparse<{}>".format(sel_s)
+    else:
+        return None
+
+    sms = dev.sm_count if dev.sm_count > 0 else 148
+    return launch(
+        source = "cuda/attn/compressed/prefill_sm100.cu",
+        entry = entry,
+        grid = [max(1, min(rows, sms)), 1, 1],
+        block = [384, 1, 1],
+        smem = sparse_smem,
+        max_dynamic_smem = sparse_smem,
+        arch_accelerated = True,
+        args = [
+            map_win,
+            map_ent,
+            map_win_run,
+            map_ent_run,
+            map_q,
+            OUT("0", offset = False),
+            IN("q", offset = False),
+            IN("positions", offset = False),
+            IN("requests", offset = False),
+            IN("8", offset = False) if has_floor else NULL_PTR,
+            IN_AUX("cache", 5),
+            IN_AUX("cache", 4),
+            IN_AUX("entries", 5),
+            IN_AUX("entries", 4),
+            IN("7", offset = False) if has_sel else NULL_PTR,
+            IN("6", offset = False),
+            WINDOW,
+            win_raw,
+            ent_raw,
+            i32_val(1 if sink_dt == dtype.f32 else 0),
+            i32_val(ent_runs),
+            i32_val(win_page),
+            i32_val(ent_page),
+            i32_val(ent_compact),
+            i32_val(eff_top_k),
+            i32_val(ratio),
+            i32_val(rows),
+            i32_val(q_w),
+            i32_val(out_cols),
+            f32_val(sm_scale * 1.4426950408889634),
+            i32_val(turn_dim),
+            f32_val(turn_theta),
+            f32_val(turn_factor),
+            f32_val(turn_low),
+            f32_val(turn_high),
+        ],
+    )
+
+kernel(
+    "fused.pool_attention",
+    target = "cuda",
+    stage = "post_anchor",
+    ins = ["q", "plan", "cache", "positions", "requests", "entries", "selection", "sink", "floor"],
+    outs = ["o_rot", "o_out"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _fused_pool_attention),
     ],
 )
 

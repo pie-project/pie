@@ -129,6 +129,10 @@ pub fn anchors(trace: &Trace, serves: Serves<'_>) -> Vec<Anchor> {
                 let mut ins = Vec::new();
                 trace.nodes[next as usize].op.inputs(&mut ins);
                 let first_guard = &trace.nodes[run[0] as usize].guard;
+                let whole_rows = chain::Rows {
+                    dim: product.dim,
+                    width: u64::from(product.rows),
+                };
                 for v in ins {
                     if let Def::Op(src) = trace.values[v.0 as usize].def
                         && src > at
@@ -137,11 +141,8 @@ pub fn anchors(trace: &Trace, serves: Serves<'_>) -> Vec<Anchor> {
                         && !run.contains(&src)
                         && run.len() < chain::MAX_CHAIN
                         && trace.nodes[src as usize].guard == *first_guard
-                        && chain::row_of(trace, src)
-                            == Some(chain::Rows {
-                                dim: product.dim,
-                                width: u64::from(product.rows),
-                            })
+                        && (chain::row_of(trace, src) == Some(whole_rows)
+                            || chain::joins_narrow(trace, src, whole_rows))
                     {
                         run.push(src);
                     }
@@ -615,7 +616,7 @@ fn joins(trace: &Trace, run: &[u32], node: u32, product: &Product) -> bool {
         dim: product.dim,
         width: u64::from(width),
     };
-    chain::row_of(trace, node) == Some(rows)
+    chain::row_of(trace, node) == Some(rows) || chain::joins_narrow(trace, node, rows)
 }
 
 /// The anchor `run` (the matmul, then its epilogue's ops) lowers to, or

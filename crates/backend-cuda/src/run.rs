@@ -387,6 +387,11 @@ pub struct RsSeat<'a> {
     /// The beam groups' fold table and its entries, where the fire stages
     /// folds: every recurrent layer folds them ahead of the body.
     pub folds: Option<(u64, u32)>,
+    /// Arming warm walk whose synthetic rows are never read: skip launching
+    /// `rs_ext_gather` / `rs_ext_land` outside graph capture (the small
+    /// 1-thread `rs_ext_csr` still lays valid `csr`/`ext_win` metadata, and
+    /// `Graph::capture` always records the real gather/land nodes).
+    pub skip_ext_copy: bool,
 }
 
 /// A recurrent pool as a one-token arm reads it: a lane of one row folds it
@@ -1350,6 +1355,16 @@ impl<'c> Run<'c> {
         Ok(ctx)
     }
 
+    /// Whether this walk is an arming warm walk (neither sizing nor recording a
+    /// graph) where synthetic extended rows are never read back, so
+    /// `rs_ext_gather` / `rs_ext_land` row copies can be skipped while
+    /// `rs_ext_csr` still lays valid layout metadata.
+    fn rs_skip_ext_copy(&self, seat: &RsSeat<'c>) -> bool {
+        seat.skip_ext_copy
+            && !crate::sizing::active()
+            && crate::device::graph::active_capture_epoch() == 0
+    }
+
     /// Value `id`'s extended rows: each lane's replayed buffer rows (when
     /// `buffered`) ahead of its own, which land in its buffer first.
     pub(crate) fn rs_extend(
@@ -1381,6 +1396,10 @@ impl<'c> Run<'c> {
             .map(|plane| seat.buffers.place(plane))
             .transpose()
             .map_err(|fault| Self::rs_fault(op, fault))?;
+        if self.rs_skip_ext_copy(seat) {
+            let _ = self.rs_laid(op)?;
+            return Ok(ext);
+        }
         let (indptr, lanes) = self.rs_indptr();
         let tables = self.rs_tables(seat);
         crate::kernels_cuda::runtime::channel::rs_ext_gather(
@@ -1454,6 +1473,9 @@ impl<'c> Run<'c> {
         let target = self.tensor(id);
         let row_bytes = Self::rs_row_bytes(op, ext, None)?;
         let layout = self.rs_laid(op)?;
+        if self.rs_skip_ext_copy(seat) {
+            return Ok(());
+        }
         let (indptr, lanes) = self.rs_indptr();
         let tables = self.rs_tables(seat);
         crate::kernels_cuda::runtime::channel::rs_ext_land(
@@ -3008,6 +3030,24 @@ impl<'c> Run<'c> {
 
     pub(crate) fn fire_lanes(&self) -> u32 {
         self.qo_indptr_absolute_host().len().saturating_sub(1) as u32
+    }
+
+    /// The most lanes this window carries over every launch of what is
+    /// configured now: an eager fire its own lanes, a captured body its lane
+    /// carve, and a captured body with none every one of `bucket_rows` a lane.
+    /// A plan sized to it (a prefill's CTA tile and padded grid) holds every
+    /// replay without assuming a lane a row where the carve says fewer.
+    pub(crate) fn lane_bound(&self, bucket_rows: u32) -> u32 {
+        let span = self.window().span();
+        let lanes = match self.standing().held {
+            Held::Eager => self.fire_lanes(),
+            Held::Captured {
+                lanes: Some((_, own)),
+                ..
+            } => own,
+            Held::Captured { lanes: None, .. } => bucket_rows,
+        };
+        lanes.max(span.lanes).max(1)
     }
 
     #[cfg(feature = "device")]

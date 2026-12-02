@@ -311,7 +311,8 @@ pattern_def(
 # ---------------------------------------------------------------------------
 # 10. fused.residual_add_rmsnorm_matmul_swiglu_matmul
 # ---------------------------------------------------------------------------
-def _pat_residual_add_rmsnorm_mlp(plus_one):
+def _pat_residual_add_rmsnorm_mlp(plus_one, act = None):
+    act = act if act != None else gating.swiglu()
     def trace(p):
         p.free("value")
         p.free("width")
@@ -322,7 +323,7 @@ def _pat_residual_add_rmsnorm_mlp(plus_one):
         p.export("out", out)
         packed = ops.linear.matmul(out, p.weight("gate_up", [2 * W, W]))
         p.name("packed", packed)
-        h = glu(packed, gating.swiglu(), W, None, None, None)
+        h = glu(packed, act, W, None, None, None)
         p.name("h", h)
         z = ops.linear.matmul(h, p.weight("down", [W, W]))
         p.export("z", z)
@@ -330,10 +331,18 @@ def _pat_residual_add_rmsnorm_mlp(plus_one):
 
 pattern_def(
     symbol = "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
-    patterns = [_pat_residual_add_rmsnorm_mlp(False), _pat_residual_add_rmsnorm_mlp(True)],
+    # Alts 2 and 3 gate by GEGLU (Gemma's MLP); `act` names the gating.
+    # The symbol keeps its swiglu name for this PR (a rename touches every
+    # backend's manifest).
+    patterns = [
+        _pat_residual_add_rmsnorm_mlp(False),
+        _pat_residual_add_rmsnorm_mlp(True),
+        _pat_residual_add_rmsnorm_mlp(False, gating.geglu_tanh()),
+        _pat_residual_add_rmsnorm_mlp(True, gating.geglu_tanh()),
+    ],
     ins = ["x", "y", "weight", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
     outs = ["y_out", "out", "z"],
-    attrs = ["plus_one", "eps", "intermediate", "gu_quant", "dn_quant"],
+    attrs = ["plus_one", "eps", "intermediate", "gu_quant", "dn_quant", "act"],
     priority = 610,
 )
 

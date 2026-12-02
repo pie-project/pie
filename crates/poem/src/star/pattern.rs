@@ -19,8 +19,8 @@ use poem_ir::kernel::BlasGemmKind;
 use poem_ir::{
     BindingAbi, BlasGemmPass, BoundAttr, BucketArm, ConcreteLaunchPlan, ConfigureVariant,
     ConstantValue, Dim, Dtype, GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg,
-    LaunchPass, LayoutReq, MosaicSpec, PassOp, PatternAlt, PatternSpec, PoemConfigureSpec,
-    RowSource, ScratchSpec, StepPrepareSpec, StructKind, TensorReq, WhenValue,
+    LaunchPass, LayoutReq, MemsetZeroPass, MosaicSpec, PassOp, PatternAlt, PatternSpec,
+    PoemConfigureSpec, RowSource, ScratchSpec, StepPrepareSpec, StructKind, TensorReq, WhenValue,
 };
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{
@@ -631,6 +631,22 @@ impl fmt::Display for BlasGemmPassValue {
 #[starlark_value(type = "blas_gemm_pass")]
 impl<'v> StarlarkValue<'v> for BlasGemmPassValue {}
 
+/// Per-fire device memory zeroing pass (`memset_zero(slot, bytes, offset=0)`).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct MemsetZeroPassValue(#[allocative(skip)] pub MemsetZeroPass);
+starlark_simple_value!(MemsetZeroPassValue);
+impl fmt::Display for MemsetZeroPassValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "memset_zero({}+{}, {}B)",
+            self.0.slot, self.0.offset, self.0.bytes
+        )
+    }
+}
+#[starlark_value(type = "memset_zero_pass")]
+impl<'v> StarlarkValue<'v> for MemsetZeroPassValue {}
+
 /// Multi-pass concrete launch plan (`plan(step_prepare=..., passes=[...])`).
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
 pub struct ConcretePlanValue(#[allocative(skip)] pub ConcreteLaunchPlan);
@@ -802,6 +818,7 @@ fn unpack_launch_args<'v>(args: NoneOr<UnpackList<Star<'v>>>) -> anyhow::Result<
                         "__LIVE_ROWS__" => Ok(LaunchArg::LiveRows),
                         "__BUCKET_ROWS__" => Ok(LaunchArg::BucketRows),
                         "__NULL__" => Ok(LaunchArg::NullPtr),
+                        "__TMA_NULL__" => Ok(LaunchArg::TmaNull),
                         other => anyhow::bail!("unexpected string launch arg `{other}`"),
                     };
                 }
@@ -1072,6 +1089,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
     const LIVE_ROWS: &str = "__LIVE_ROWS__";
     const BUCKET_ROWS_ARG: &str = "__BUCKET_ROWS__";
     const NULL_PTR: &str = "__NULL__";
+    const TMA_NULL: &str = "__TMA_NULL__";
 
     // ---- Uppercase v6 Tier-1 LaunchArg helpers (§4.3) ----
     #[allow(non_snake_case)]
@@ -1165,6 +1183,12 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         }))
     }
     #[allow(non_snake_case)]
+    fn EXPERT_WINDOW_BASE(slot: &str) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::ExpertWindowBase {
+            slot: slot.to_owned(),
+        }))
+    }
+    #[allow(non_snake_case)]
     fn TMA_MAP<'v>(
         slot: &str,
         plane: i32,
@@ -1173,7 +1197,33 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         strides: Star<'v>,
         dtype: Star<'v>,
         #[starlark(default = 0)] swizzle: i32,
+        #[starlark(default = NoneOr::None)] byte_offset: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] tma_fmt: NoneOr<Star<'v>>,
+        #[starlark(default = false)] expert_window: bool,
     ) -> anyhow::Result<LaunchArgValue> {
+        let byte_offset = match byte_offset {
+            NoneOr::None => 0,
+            NoneOr::Other(v) => unpack_u64(v)?,
+        };
+        let tma_fmt = match tma_fmt {
+            NoneOr::None => 0u8,
+            NoneOr::Other(v) => {
+                if let Some(s) = v.unpack_str() {
+                    match s {
+                        "default" | "" => 0u8,
+                        "16u4_align16b" | "u4x16_align16b" => 1u8,
+                        other => anyhow::bail!("TMA_MAP: unknown tma_fmt `{other}`"),
+                    }
+                } else {
+                    u8::try_from(unpack_u32(v)?)?
+                }
+            }
+        };
+        let slot = match slot {
+            "__SCRATCH__" => "SCRATCH",
+            "__ZEROED_SCRATCH__" => "ZEROED_SCRATCH",
+            other => other,
+        };
         Ok(LaunchArgValue(LaunchArg::TmaMap {
             slot: slot.to_owned(),
             plane: u8::try_from(plane)?,
@@ -1182,6 +1232,9 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             strides: unpack_tma_strides2(strides)?,
             dtype: unpack_dtype(dtype)?,
             swizzle: u8::try_from(swizzle)?,
+            byte_offset,
+            tma_fmt,
+            from_expert_window: expert_window,
         }))
     }
     #[allow(non_snake_case)]
@@ -1398,6 +1451,27 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         })
     }
 
+    fn memset_zero<'v>(
+        slot: &str,
+        bytes: Star<'v>,
+        #[starlark(default = NoneOr::None)] offset: NoneOr<Star<'v>>,
+    ) -> anyhow::Result<MemsetZeroPassValue> {
+        let slot = match slot {
+            "__SCRATCH__" => "SCRATCH",
+            "__ZEROED_SCRATCH__" => "ZEROED_SCRATCH",
+            other => other,
+        };
+        let offset = match offset {
+            NoneOr::None => 0,
+            NoneOr::Other(v) => unpack_u64(v)?,
+        };
+        Ok(MemsetZeroPassValue(MemsetZeroPass {
+            slot: slot.to_owned(),
+            offset,
+            bytes: unpack_u64(bytes)?,
+        }))
+    }
+
     fn blas_gemm(
         a: &str,
         b: &str,
@@ -1457,9 +1531,11 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 out_passes.push(PassOp::Launch(lp.pass.clone()));
             } else if let Some(bg) = item.downcast_ref::<BlasGemmPassValue>() {
                 out_passes.push(PassOp::BlasGemm(bg.0.clone()));
+            } else if let Some(mz) = item.downcast_ref::<MemsetZeroPassValue>() {
+                out_passes.push(PassOp::MemsetZero(mz.0.clone()));
             } else {
                 anyhow::bail!(
-                    "`plan(passes=[...])` items must be `launch(...)` or `blas_gemm(...)`, got {}",
+                    "`plan(passes=[...])` items must be `launch(...)`, `blas_gemm(...)`, or `memset_zero(...)`, got {}",
                     item.get_type()
                 );
             }

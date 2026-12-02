@@ -244,13 +244,13 @@ __device__ __forceinline__ size_t atom_at(int row, int col, int cols) {
 
 template <int kKind, int kFmtP, int kFmtQ, int kGranP, int kGranQ, int kBN, int kStages,
           int kSwap, int kPair, int kGroup, int kGlu, int kOut, int kMix>
-__global__ __launch_bounds__(kMix != 0 ? 224 + 32 * tc5k::kXWarps : 224, 1) void tc5_gemm(
-    const __grid_constant__ tc5::TmaMap map_p, const __grid_constant__ tc5::TmaMap map_q,
-    const __grid_constant__ tc5::TmaMap map_y, const __grid_constant__ tc5::TmaMap map_sfp,
-    const __grid_constant__ tc5::TmaMap map_sfq, bf16* __restrict__ y, int rows_p, int rows_q,
+__device__ __forceinline__ void tc5_gemm_body(
+    const tc5::TmaMap& map_p, const tc5::TmaMap& map_q,
+    const tc5::TmaMap& map_y, const tc5::TmaMap& map_sfp,
+    const tc5::TmaMap& map_sfq, bf16* __restrict__ y, int rows_p, int rows_q,
     int k, int ldy, float alpha, float* __restrict__ part, int splits,
     const int* __restrict__ group, int experts, int n_per, int m_max,
-    const float* __restrict__ alpha_e, Epi epi) {
+    const float* __restrict__ alpha_e, const Epi& epi) {
     using namespace tc5;
     static_assert(kBN % 32 == 0 && kBN >= 32 && kBN <= 256, "the Q tile is 32..256 rows");
     static_assert(kKind >= 0 && kKind <= 3, "four kinds");
@@ -1816,6 +1816,71 @@ __global__ __launch_bounds__(kMix != 0 ? 224 + 32 * tc5k::kXWarps : 224, 1) void
         tc_fence_after();
         tmem_dealloc<kPair>(tmem, kCols);
     }
+}
+
+template <int kKind, int kFmtP, int kFmtQ, int kGranP, int kGranQ, int kBN, int kStages,
+          int kSwap, int kPair, int kGroup, int kGlu, int kOut, int kMix>
+__global__ __launch_bounds__(kMix != 0 ? 224 + 32 * tc5k::kXWarps : 224, 1) void tc5_gemm(
+    const __grid_constant__ tc5::TmaMap map_p, const __grid_constant__ tc5::TmaMap map_q,
+    const __grid_constant__ tc5::TmaMap map_y, const __grid_constant__ tc5::TmaMap map_sfp,
+    const __grid_constant__ tc5::TmaMap map_sfq, bf16* __restrict__ y, int rows_p, int rows_q,
+    int k, int ldy, float alpha, float* __restrict__ part, int splits,
+    const int* __restrict__ group, int experts, int n_per, int m_max,
+    const float* __restrict__ alpha_e, Epi epi) {
+    tc5_gemm_body<kKind, kFmtP, kFmtQ, kGranP, kGranQ, kBN, kStages, kSwap, kPair, kGroup, kGlu,
+                  kOut, kMix>(map_p, map_q, map_y, map_sfp, map_sfq, y, rows_p, rows_q, k, ldy,
+                              alpha, part, splits, group, experts, n_per, m_max, alpha_e, epi);
+}
+
+template <int kKind, int kFmtP, int kFmtQ, int kGranP, int kGranQ, int kBN, int kStages,
+          int kSwap, int kPair, int kGroup, int kGlu, int kOut, int kMix>
+__global__ __launch_bounds__(kMix != 0 ? 224 + 32 * tc5k::kXWarps : 224, 1) void pie_tc5_gemm(
+    const __grid_constant__ tc5::TmaMap map_p, const __grid_constant__ tc5::TmaMap map_q,
+    const __grid_constant__ tc5::TmaMap map_y, const __grid_constant__ tc5::TmaMap map_sfp,
+    const __grid_constant__ tc5::TmaMap map_sfq, bf16* __restrict__ y, int rows_p, int rows_q,
+    int k, int ldy, float alpha, float* __restrict__ part, int splits,
+    const int* __restrict__ group, int experts, int n_per, int m_max,
+    const float* __restrict__ alpha_e,
+    int inter, float limit, float galpha, unsigned char* q, unsigned char* qs, float gscale,
+    const float* row_scale, int pad, const bf16* bias, const unsigned char* wsf,
+    const bf16* wzero, const float* wscale, const int* live, const float* in_scale,
+    int raster, long long slab, unsigned* tickets, int weights_ahead, int even_waves,
+    int route_cap, const u64* wtable, int wplanes, int wpad,
+    u64 wbase0, u64 wbase1, u64 wbase2,
+    long long wrow_bytes0, long long wrow_bytes1, long long wrow_bytes2) {
+    Epi epi;
+    epi.inter = inter;
+    epi.limit = limit;
+    epi.galpha = galpha;
+    epi.q = q;
+    epi.qs = qs;
+    epi.gscale = gscale;
+    epi.row_scale = row_scale;
+    epi.pad = pad;
+    epi.bias = bias;
+    epi.wsf = wsf;
+    epi.wzero = wzero;
+    epi.wscale = wscale;
+    epi.live = live;
+    epi.in_scale = in_scale;
+    epi.raster = raster;
+    epi.slab = slab;
+    epi.tickets = tickets;
+    epi.weights_ahead = weights_ahead;
+    epi.even_waves = even_waves;
+    epi.route_cap = route_cap;
+    epi.wtable = wtable;
+    epi.wplanes = wplanes;
+    epi.wpad = wpad;
+    epi.wbase[0] = wbase0;
+    epi.wbase[1] = wbase1;
+    epi.wbase[2] = wbase2;
+    epi.wrow_bytes[0] = wrow_bytes0;
+    epi.wrow_bytes[1] = wrow_bytes1;
+    epi.wrow_bytes[2] = wrow_bytes2;
+    tc5_gemm_body<kKind, kFmtP, kFmtQ, kGranP, kGranQ, kBN, kStages, kSwap, kPair, kGroup, kGlu,
+                  kOut, kMix>(map_p, map_q, map_y, map_sfp, map_sfq, y, rows_p, rows_q, k, ldy,
+                              alpha, part, splits, group, experts, n_per, m_max, alpha_e, epi);
 }
 
 // The split-K sums in f32, four at a time, to bf16: each split's slab

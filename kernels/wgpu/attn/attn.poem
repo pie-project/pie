@@ -348,8 +348,6 @@ def _wgpu_attn_kv_append(call, dev):
         return None
     if call.dtype("k") != dtype.bf16 or call.dtype("write_page") != dtype.u32 or call.dtype("write_offset") != dtype.u32:
         return None
-    if (not call.has("v") or call.attr("shared", False)) and not call.tuning("binds_overlap", False):
-        return None
     rows = call.rows("k")
     kw = call.cols("k")
     page_size = call.tuning("kv_page_size", call.attr("kv_page_size", 0))
@@ -361,14 +359,16 @@ def _wgpu_attn_kv_append(call, dev):
     if seq_stride != heads * head_dim:
         return None
     pool_words = call.tuning("pool_words", 65536)
-    k_origin = call.tuning("kv_origin_k", 0)
-    v_origin = call.tuning("kv_origin_v", 0)
-    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
-    v_stride = call.tuning("kv_page_stride_v", call.attr("kv_page_stride_v_elems", 0) // 2)
-    v_arg = IN("v") if call.has("v") else IN("k")
+    k_origin = call.tuning("pool_origin0", 0)
+    v_origin = call.tuning("pool_origin1", 0)
+    k_stride = call.tuning("pool_page_stride0", call.attr("kv_page_stride_k_elems", 0) // 2)
+    v_stride = call.tuning("pool_page_stride1", call.attr("kv_page_stride_v_elems", 0) // 2)
+    shared = (not call.has("v") or call.attr("shared", False)) and not call.tuning("binds_overlap", False)
+    entry = "attn_kv_append_shared_bf16" if shared else "attn_kv_append_bf16"
+    v_arg = NULL_PTR if shared else (IN("v") if call.has("v") else IN("k"))
     return launch(
         source = "../../include/slang_common/attn/kv_append.slang",
-        entry = "attn_kv_append_bf16",
+        entry = entry,
         grid = [((head_dim // 2) + 63) // 64, heads, rows],
         block = [64, 1, 1],
         args = [
@@ -405,11 +405,11 @@ def _wgpu_attn_mla_kv_append(call, dev):
         return None
     width = kv_c_w if kv_c_w >= k_pe_w else k_pe_w
     pool_words = call.tuning("pool_words", 65536)
-    k_origin = call.tuning("kv_origin_k", 0)
-    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+    k_origin = call.tuning("pool_origin0", 0)
+    k_stride = call.tuning("pool_page_stride0", call.attr("kv_page_stride_k_elems", 0) // 2)
     if k_pe_w > 0:
-        v_origin = call.tuning("kv_origin_v", 0)
-        v_stride = call.tuning("kv_page_stride_v", call.attr("kv_page_stride_v_elems", 0) // 2)
+        v_origin = call.tuning("pool_origin1", 0)
+        v_stride = call.tuning("pool_page_stride1", call.attr("kv_page_stride_v_elems", 0) // 2)
         k_pe_arg = IN("k_pe")
     else:
         v_origin = k_origin
@@ -453,8 +453,8 @@ def _wgpu_attn_index_block_mean(call, dev):
     if call.cols("entries") != head_dim:
         return None
     pool_words = call.tuning("pool_words", 65536)
-    k_origin = call.tuning("kv_origin_k", 0)
-    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+    k_origin = call.tuning("pool_origin0", 0)
+    k_stride = call.tuning("pool_page_stride0", call.attr("kv_page_stride_k_elems", 0) // 2)
     return launch(
         source = "../../include/slang_common/attn/pool.slang",
         entry = "attn_pool_block_mean_bf16",
