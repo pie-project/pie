@@ -15,6 +15,11 @@ pub struct Plan {
     /// cache shape takes them: each is read whole, in place, out of its own
     /// window (a diagnostic: the fallback a refused shape takes).
     unclaimed: bool,
+    /// No cache shape takes the token-id tables: each is read whole, in
+    /// place, out of its own window, as an unclaimed weight is. A held load
+    /// whose pool seating them would take past one buffer, where its kv
+    /// alone takes one, reads them so (`serve::tables_in_place`).
+    tables_in_place: bool,
     /// The chunk the pool's recipe aims near, where not the on-device
     /// Metal profile's (a diagnostic: records cut into pieces).
     chunk_bytes: Option<u64>,
@@ -70,6 +75,19 @@ impl Plan {
     #[must_use]
     pub fn unclaimed_weights(&self) -> bool {
         self.unclaimed
+    }
+
+    /// This plan reading the token-id tables in place (see
+    /// `tables_in_place`).
+    #[must_use]
+    pub fn with_tables_in_place(mut self) -> Plan {
+        self.tables_in_place = true;
+        self
+    }
+
+    #[must_use]
+    pub fn tables_in_place(&self) -> bool {
+        self.tables_in_place
     }
 
     /// This plan told the runtime holds the weights (see `weights_held`).

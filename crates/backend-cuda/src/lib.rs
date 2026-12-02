@@ -307,27 +307,25 @@ mod tests {
     /// one its dispatch fires.
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
-        let mut refused = std::collections::BTreeSet::new();
-        let platform = poem_ir::Platform::Cuda;
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
         let empty = std::collections::BTreeMap::new();
-        let whole = poem_compiler::catalog::deployments()
-            .filter_map(|row| Some((row.name.clone(), row.try_trace(platform).ok()?)));
-        let split = poem_compiler::catalog::traced_splits(platform).map(|(row, t)| (row.name, t));
-        for (name, trace) in whole.chain(split) {
-            #[cfg(feature = "rocm")]
-            let trace = crate::split_arm::split_into_arms(trace);
-            let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
-            for cover in &covered.covers {
-                for cand in &cover.candidates {
-                    if let Some(call) = cand.call.as_ref()
-                        && crate::dispatch::refuses_symbol(&call.symbol)
-                    {
-                        refused.insert(format!("{name}: {}", call.symbol));
-                    }
-                }
-            }
-        }
+        let refused: std::collections::BTreeSet<String> =
+            poem_compiler::catalog::sweep(poem_ir::Platform::Cuda, |row, trace| {
+                #[cfg(feature = "rocm")]
+                let trace = crate::split_arm::split_into_arms(trace);
+                let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
+                covered
+                    .covers
+                    .iter()
+                    .flat_map(|cover| &cover.candidates)
+                    .filter_map(|cand| cand.call.as_ref())
+                    .filter(|call| crate::dispatch::refuses_symbol(&call.symbol))
+                    .map(|call| format!("{}: {}", row.name, call.symbol))
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .flatten()
+            .collect();
         assert!(refused.is_empty(), "formed, then refused: {refused:?}");
     }
 

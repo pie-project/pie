@@ -503,6 +503,14 @@ impl Weights {
         tables[param] = Some(rows);
     }
 
+    /// Reads `param` whole again from the next fire on, through no weight
+    /// cache table (undoes [`Weights::read_through`]).
+    pub fn read_whole(&mut self, param: usize) {
+        if let Some(table) = self.table.1.get_mut(param) {
+            *table = None;
+        }
+    }
+
     /// Gives back `param`'s own allocation, where the load landed it in one
     /// (`store::streamed`): answers whether there was one. No fire reads it.
     pub fn release_hosted(&mut self, param: usize) -> bool {
@@ -517,7 +525,9 @@ impl Weights {
     /// A weight past what one buffer binds is cut into windows of whole
     /// `grain`s (a cache's entry group: no entry straddles two), the first
     /// at `handle`, the rest reached through addresses; with no `grain` it
-    /// is one window. `None` where it is not kept apart.
+    /// is one window. `None` where it is not kept apart. `in_place`, the
+    /// window is never copied into a buffer of the load's own (see
+    /// [`Buffer::window_in_place`]).
     pub fn open_filed(
         &mut self,
         device: &Context,
@@ -525,6 +535,7 @@ impl Weights {
         param: usize,
         handle: u32,
         grain: Option<u64>,
+        in_place: bool,
     ) -> Result<Option<Vec<(u64, crate::device::handles::Binding)>>> {
         let Some((map, offset, bytes)) = self.filed.get(&param).cloned() else {
             return Ok(None);
@@ -538,7 +549,11 @@ impl Weights {
         let mut pieces = Vec::new();
         for (start, len) in window_spans(bytes, span) {
             let cut = mapping::Cut::around(&map, offset + start, len);
-            let window = Buffer::window(device, std::sync::Arc::clone(&map), cut)?;
+            let window = if in_place {
+                Buffer::window_in_place(device, std::sync::Arc::clone(&map), cut)?
+            } else {
+                Buffer::window(device, std::sync::Arc::clone(&map), cut)?
+            };
             let view = cut.view(offset + start).unwrap_or(0);
             if start == 0 {
                 handles.rebind_at(handle, &window, view)?;
@@ -588,13 +603,14 @@ impl Weights {
     /// weight cache's params) does not take: such a weight is read whole,
     /// in place, and the load says which. A weight kept apart that neither
     /// a cache takes nor a window opens would be read from no memory at
-    /// all: the load is refused, naming it.
+    /// all: the load is refused, naming it. `in_place`, as `open_filed`'s.
     pub fn open_unclaimed(
         &mut self,
         device: &Context,
         handles: &Handles,
         trace: &Trace,
         claimed: &std::collections::BTreeSet<usize>,
+        in_place: bool,
     ) -> Result<()> {
         let unclaimed: Vec<usize> = self
             .filed
@@ -624,7 +640,7 @@ impl Weights {
                 }
             };
             if self
-                .open_filed(device, handles, param, handle, None)?
+                .open_filed(device, handles, param, handle, None, in_place)?
                 .is_none()
             {
                 return Err(Fault::Param {
