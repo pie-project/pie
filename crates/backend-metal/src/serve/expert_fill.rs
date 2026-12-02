@@ -50,7 +50,7 @@ impl crate::run::ExpertFill for PoolFill<'_> {
             .pools
             .row_bank(param)
             .ok_or_else(|| format!("param {param} is no table a cache streams by its rows"))?;
-        let atoms = blocks_of(ids, bank.rows, bank.block_rows);
+        let atoms = blocks_of(bank.first_atom, ids, bank.rows, bank.block_rows);
         if atoms.is_empty() {
             return Ok(());
         }
@@ -77,13 +77,14 @@ impl crate::run::ExpertFill for PoolFill<'_> {
     }
 }
 
-/// The blocks of `block_rows` rows the row `ids` name, each once and
-/// ascending; an id outside `0..rows` names none.
-fn blocks_of(ids: &[i32], rows: u64, block_rows: u32) -> Vec<u32> {
+/// The atoms of the blocks of `block_rows` rows the row `ids` name, each
+/// once and ascending, past the table's first atom `first` in its shape; an
+/// id outside `0..rows` names none.
+fn blocks_of(first: u32, ids: &[i32], rows: u64, block_rows: u32) -> Vec<u32> {
     let mut blocks: Vec<u32> = ids
         .iter()
         .filter_map(|&id| u64::try_from(id).ok().filter(|id| *id < rows))
-        .map(|id| (id / u64::from(block_rows.max(1))) as u32)
+        .map(|id| first + (id / u64::from(block_rows.max(1))) as u32)
         .collect();
     blocks.sort_unstable();
     blocks.dedup();
@@ -112,9 +113,11 @@ mod tests {
     #[test]
     fn a_gathers_rows_name_their_blocks_once() {
         assert_eq!(
-            super::blocks_of(&[9, 0, 17, 8, -1, 40], 40, 8),
+            super::blocks_of(0, &[9, 0, 17, 8, -1, 40], 40, 8),
             vec![0, 1, 2]
         );
-        assert_eq!(super::blocks_of(&[5, 5, 3], 6, 1), vec![3, 5]);
+        assert_eq!(super::blocks_of(0, &[5, 5, 3], 6, 1), vec![3, 5]);
+        // A table laid after another in its shape: its blocks are its atoms.
+        assert_eq!(super::blocks_of(100, &[5, 5, 3], 6, 1), vec![103, 105]);
     }
 }

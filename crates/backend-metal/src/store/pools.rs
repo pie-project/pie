@@ -665,6 +665,8 @@ pub struct RoutedBank {
 /// `block_rows` rows, the atom of row `r` being `r / block_rows`.
 #[derive(Debug, Clone, Copy)]
 pub struct RowBank {
+    /// The atom of the table's first row block in its shape.
+    pub first_atom: u32,
     pub rows: u64,
     pub block_rows: u32,
     /// The engine seats its atoms itself ([`Pools::ring_seat`]).
@@ -2498,6 +2500,7 @@ impl Pools {
             .find(|plane| plane.param == param)?;
         let block_rows = plane.piece_rows.max(1);
         Some(RowBank {
+            first_atom: plane.atom,
             rows: u64::from(plane.entries) * u64::from(block_rows),
             block_rows,
             ring: cache.ringed(),
