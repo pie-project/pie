@@ -91,6 +91,8 @@ flags! {
     GateSigmoidMul = "fuse.gate_sigmoid_mul" => "fused.gate_sigmoid_mul",
     Hadamard = "fuse.hadamard" => "fused.hadamard",
     Relu2 = "fuse.relu2" => "fused.relu2",
+    MulScalar = "fuse.mul_scalar" => "fused.mul_scalar",
+    SiluScaled = "fuse.silu_scaled" => "fused.silu_scaled",
     MoeSigmoidGateAdd = "fuse.moe_sigmoid_gate_add" => "fused.moe_sigmoid_gate_add",
     Modulate = "fuse.modulate" => "fused.modulate",
     MoeBiasSum = "fuse.moe_bias_sum" => "fused.moe_bias_sum",
