@@ -2485,16 +2485,33 @@ impl Pools {
         };
         match cache.ring_seat(atoms, seq, landed)? {
             Ok(fills) => {
-                let left = self.fill_hosted(&fills)?;
-                if left.is_empty() {
-                    Ok(())
-                } else {
-                    Err(Fault::Residency(format!(
-                        "{}: {} of a ring's slot fills land in no hosted chunk",
-                        cache.shape.name,
-                        left.len()
-                    )))
+                // A ring slot lies in the tables run, laid back to back, so
+                // one may cross a chunk's end: its bytes are written through
+                // the run's host spans, piece by piece, as the run's tables
+                // are (`Pools::run_table`).
+                for (to, bytes) in self.fill_hosted(&fills)? {
+                    let runs = self.pool.host_runs(to, bytes.len() as u64).map_err(|e| {
+                        Fault::Residency(format!(
+                            "{}: a ring slot's fill at pool byte {to} has no host span: {e}",
+                            cache.shape.name
+                        ))
+                    })?;
+                    for (done, len, host) in runs {
+                        let (done, len) = (done as usize, len as usize);
+                        // SAFETY: `len` bytes the pool maps on the host at
+                        // `host`, inside the ring slot, which no frame in
+                        // flight reads (the ring's fence).
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes[done..done + len].as_ptr(),
+                                host.as_ptr(),
+                                len,
+                            );
+                        }
+                    }
                 }
+                Ok(())
             }
             Err(short) => Err(Fault::RingShort {
                 shape: cache.shape.name.clone(),
