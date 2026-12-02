@@ -89,11 +89,16 @@ __global__ void embed_concat_mlxu8(const i32* __restrict__ ids, const u8* __rest
 }
 
 // An MXFP8 table: e4m3 codes under one ue8m0 exponent a 1x32 block, v =
-// code · 2^(e - 127), exact in bf16.
+// code · 2^(e - 127), exact in bf16. When `codes_table != nullptr`, row `id`
+// is read through `codes_table[id / block_rows]` and
+// `scale_table[id / block_rows]` (the weight cache's row tables), and
+// `hits[id / block_rows]` counts each row read once (at `at.w == 0`).
 template <class T>
 __global__ void embed_concat_mxfp8(const i32* __restrict__ ids, const u8* __restrict__ codes,
                                    const u8* __restrict__ scales, T* __restrict__ y, int rows, int heads, int width,
-                                   int vocab, const u32* __restrict__ win) {
+                                   int vocab, const u32* __restrict__ win,
+                                   const u64* __restrict__ codes_table, const u64* __restrict__ scale_table,
+                                   int block_rows, u32* __restrict__ hits) {
     ConcatAt at;
     if (!concat_at(rows, heads, width, win, at)) return;
     const long long slot = at.row * heads + at.head;
@@ -103,9 +108,21 @@ __global__ void embed_concat_mxfp8(const i32* __restrict__ ids, const u8* __rest
         *dst = from_f32<T>(0.f);
         return;
     }
-    const long long r = static_cast<long long>(id);
-    const float v = pie::linear::e4m3fn_value(codes[r * width + at.w]) *
-                    pie::linear::e8m0_value(scales[r * (width / 32) + at.w / 32]);
+    const u8* row_codes;
+    const u8* row_scales;
+    if (codes_table != nullptr) {
+        const int block = id / block_rows;
+        const long long local_row = id % block_rows;
+        row_codes = reinterpret_cast<const u8*>(codes_table[block]) + local_row * width;
+        row_scales = reinterpret_cast<const u8*>(scale_table[block]) + local_row * (width / 32);
+        if (hits != nullptr && at.w == 0) atomicAdd(&hits[block], 1u);
+    } else {
+        const long long r = static_cast<long long>(id);
+        row_codes = codes + r * width;
+        row_scales = scales + r * (width / 32);
+    }
+    const float v = pie::linear::e4m3fn_value(row_codes[at.w]) *
+                    pie::linear::e8m0_value(row_scales[at.w / 32]);
     *dst = from_f32<T>(v);
 }
 

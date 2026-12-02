@@ -1081,6 +1081,10 @@ def _embed(call, dev):
                 width,
                 vocab,
                 WINDOW,
+                NULL_PTR,
+                NULL_PTR,
+                1,
+                NULL_PTR,
             ],
         )
 

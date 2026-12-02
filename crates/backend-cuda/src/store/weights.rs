@@ -223,25 +223,41 @@ impl Pools {
     }
 
     /// Opens the cache of each row-streamed table: `hosts` gives each
-    /// table's mapped host copy by its param. Every block starts where that
+    /// plane's mapped host copy by its param. Every block starts where that
     /// copy has it, read in place until the runtime names a slot for it.
     pub fn seat_rows(&mut self, hosts: &[(u32, u64)]) -> Result<()> {
         self.row_caches.clear();
         for shape in &self.chunks.layout().rows {
-            let Some(&(_, host)) = hosts.iter().find(|(param, _)| *param == shape.param) else {
-                return Err(Fault::program(
-                    "store::rows",
-                    format!(
-                        "param {} streams by its rows and has no host copy",
-                        shape.param
-                    ),
-                ));
-            };
             let blocks = shape.blocks as usize;
+            tracing::info!(
+                "table {} row-streamed, floor {} bytes ({} of {} blocks of {} rows)",
+                shape.name,
+                u64::from(shape.floor.min(shape.blocks)) * shape.slot_bytes,
+                shape.floor.min(shape.blocks),
+                shape.blocks,
+                shape.block_rows,
+            );
+            let mut planes = Vec::with_capacity(shape.planes.len());
+            for plane in &shape.planes {
+                let Some(&(_, host)) = hosts.iter().find(|(param, _)| *param == plane.param)
+                else {
+                    return Err(Fault::program(
+                        "store::rows",
+                        format!(
+                            "param {} streams by its rows and has no host copy",
+                            plane.param
+                        ),
+                    ));
+                };
+                planes.push(RowBank {
+                    plane: *plane,
+                    host,
+                    table: crate::device::Buffer::zeroed(blocks * 8)?,
+                });
+            }
             let cache = RowCache {
                 shape: shape.clone(),
-                host,
-                table: crate::device::Buffer::zeroed(blocks * 8)?,
+                planes,
                 hits: crate::device::Buffer::zeroed(blocks * 4)?,
                 slots: vec![None; blocks],
             };
@@ -254,25 +270,31 @@ impl Pools {
     /// `stream` holds (a null stream: at once, before any fire).
     pub(super) fn stage_row_tables(&mut self, stream: *mut core::ffi::c_void) -> Result<()> {
         for at in 0..self.row_caches.len() {
-            let cache = &self.row_caches[at];
-            let block = u64::from(cache.shape.block_rows) * cache.shape.row_bytes;
-            let mut entries = Vec::with_capacity(cache.slots.len() * 8);
-            let stand_in = self
-                .stand_in
-                .then(|| cache.slots.iter().flatten().next().copied())
-                .flatten();
-            for (atom, slot) in cache.slots.iter().enumerate() {
-                let address = match slot.as_ref().or(stand_in.as_ref()) {
-                    Some(slot) => self.chunks.row_slot(&cache.shape, *slot)?,
-                    None => cache.host + atom as u64 * block,
-                };
-                entries.extend_from_slice(&address.to_le_bytes());
-            }
-            let cache = &mut self.row_caches[at];
-            if stream.is_null() {
-                cache.table.write(0, &entries)?;
-            } else {
-                cache.table.stage(stream, 0, &entries)?;
+            let plane_count = self.row_caches[at].planes.len();
+            for plane_idx in 0..plane_count {
+                let cache = &self.row_caches[at];
+                let bank = &cache.planes[plane_idx];
+                let block = u64::from(cache.shape.block_rows) * bank.plane.row_bytes;
+                let mut entries = Vec::with_capacity(cache.slots.len() * 8);
+                let stand_in = self
+                    .stand_in
+                    .then(|| cache.slots.iter().flatten().next().copied())
+                    .flatten();
+                for (atom, slot) in cache.slots.iter().enumerate() {
+                    let address = match slot.as_ref().or(stand_in.as_ref()) {
+                        Some(slot) => {
+                            self.chunks.row_slot(&cache.shape, *slot)? + bank.plane.offset
+                        }
+                        None => bank.host + atom as u64 * block,
+                    };
+                    entries.extend_from_slice(&address.to_le_bytes());
+                }
+                let bank = &mut self.row_caches[at].planes[plane_idx];
+                if stream.is_null() {
+                    bank.table.write(0, &entries)?;
+                } else {
+                    bank.table.stage(stream, 0, &entries)?;
+                }
             }
         }
         Ok(())
@@ -285,25 +307,30 @@ impl Pools {
             .layout()
             .rows
             .iter()
-            .map(|rows| rows.param)
+            .flat_map(|rows| rows.planes.iter().map(|plane| plane.param))
             .collect()
     }
 
-    /// The row table of each streamed table, by its param: what its gather
-    /// reads its rows through, counting each block's reads.
+    /// The row table of each streamed plane, by its param: what its gather
+    /// reads its rows through, counting each block's reads on the leading
+    /// plane of each shape.
     #[must_use]
     pub fn row_tables(&self) -> Vec<(u32, crate::kernels_cuda::linear::moe::RowTable)> {
         self.row_caches
             .iter()
-            .map(|cache| {
-                (
-                    cache.shape.param,
-                    crate::kernels_cuda::linear::moe::RowTable::located(
-                        cache.table.ptr(),
-                        cache.shape.block_rows,
-                    )
-                    .counting(cache.hits.ptr()),
-                )
+            .flat_map(|cache| {
+                let block_rows = cache.shape.block_rows;
+                let hits = cache.hits.ptr();
+                cache.planes.iter().map(move |bank| {
+                    let mut table = crate::kernels_cuda::linear::moe::RowTable::located(
+                        bank.table.ptr(),
+                        block_rows,
+                    );
+                    if bank.plane.counts {
+                        table = table.counting(hits);
+                    }
+                    (bank.plane.param, table)
+                })
             })
             .collect()
     }
@@ -409,22 +436,24 @@ impl Pools {
                 };
                 *seat = Some(resident.slot);
             }
-            let block = u64::from(shape.block_rows) * shape.row_bytes;
-            let table_bytes = shape.rows * shape.row_bytes;
-            let host = self.row_caches[at].host;
             let mut fills = Vec::new();
             for (atom, slot) in named.iter().enumerate() {
                 let Some(slot) = *slot else { continue };
                 if self.row_caches[at].slots[atom] == Some(slot) {
                     continue;
                 }
-                let from = atom as u64 * block;
-                let bytes = block.min(table_bytes.saturating_sub(from));
-                fills.push((
-                    self.chunks.row_slot(&shape, slot)?,
-                    host + from,
-                    usize::try_from(bytes).unwrap_or(0),
-                ));
+                let to = self.chunks.row_slot(&shape, slot)?;
+                for bank in &self.row_caches[at].planes {
+                    let block = u64::from(shape.block_rows) * bank.plane.row_bytes;
+                    let table_bytes = shape.rows * bank.plane.row_bytes;
+                    let from = atom as u64 * block;
+                    let bytes = block.min(table_bytes.saturating_sub(from));
+                    fills.push((
+                        to + bank.plane.offset,
+                        bank.host + from,
+                        usize::try_from(bytes).unwrap_or(0),
+                    ));
+                }
             }
             self.fill_weights(stream, &fills)?;
             self.row_caches[at].slots = named;
@@ -835,11 +864,13 @@ impl Pools {
             *total += align(bytes);
         };
         for cache in &self.row_caches {
-            lay(
-                cache.host,
-                cache.shape.rows * cache.shape.row_bytes,
-                &mut total,
-            );
+            for bank in &cache.planes {
+                lay(
+                    bank.host,
+                    cache.shape.rows * bank.plane.row_bytes,
+                    &mut total,
+                );
+            }
         }
         for cache in &self.expert_caches {
             for bank in &cache.planes {
@@ -879,7 +910,9 @@ impl Pools {
         let base = pinned.device();
         let mut copies = spans.iter().map(|&(at, _, _)| base + at);
         for cache in &mut self.row_caches {
-            cache.host = copies.next().unwrap_or(cache.host);
+            for bank in &mut cache.planes {
+                bank.host = copies.next().unwrap_or(bank.host);
+            }
         }
         for cache in &mut self.expert_caches {
             for bank in &mut cache.planes {
@@ -1139,16 +1172,26 @@ impl Pools {
     }
 }
 
-/// A row-streamed table's cache: where each block of its rows lies (a pool
-/// slot the runtime named, or the mapped host copy), the device table its
-/// gather reads them through, and each block's reads since last asked.
+/// One plane of a row-streamed table's cache: its slot offset and row stride,
+/// its mapped/filed/pinned host copy, and the device table its gather reads
+/// its blocks through.
 #[derive(Debug)]
-pub(super) struct RowCache {
-    pub(super) shape: layout::RowsShape,
-    /// The table's mapped host copy.
+pub(super) struct RowBank {
+    pub(super) plane: layout::RowPlane,
+    /// The plane's mapped host copy.
     pub(super) host: u64,
     /// A u64 address a block.
     pub(super) table: crate::device::Buffer,
+}
+
+/// A row-streamed table's cache: where each block of its rows lies (a pool
+/// slot the runtime named, or the mapped host copy), the per-plane device
+/// tables its gather reads them through, and each block's reads since last
+/// asked.
+#[derive(Debug)]
+pub(super) struct RowCache {
+    pub(super) shape: layout::RowsShape,
+    pub(super) planes: Vec<RowBank>,
     /// A u32 counter a block.
     pub(super) hits: crate::device::Buffer,
     /// The slot ref each block is cached in.
