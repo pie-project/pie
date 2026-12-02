@@ -194,6 +194,39 @@ fn outputs_of(op: &Operation) -> Vec<ValueId> {
     outs
 }
 
+/// A split point that is a rotation (Gemma 4's query on a layer that reads
+/// another's KV: norm, rope, then the arms' attention) moves back to the
+/// head of the elementwise chain only it reads, so each arm takes the norm
+/// with its own rope and `fused.norm_rope` forms over the pair. The walk
+/// takes the contiguous run just ahead of the rope and stops at any op that
+/// is not elementwise (the query's projection stays shared) and at any value
+/// a node past the rope or ahead of the run reads.
+fn rope_norm_head(trace: &Trace, split: usize, readers: &[Vec<usize>]) -> usize {
+    if !matches!(
+        trace.nodes[split].op,
+        Operation::Elemwise(Elemwise::Rope { .. })
+    ) {
+        return split;
+    }
+    let mut head = split;
+    while head > 0 {
+        let p = head - 1;
+        let node = &trace.nodes[p];
+        let private = node.guard == Guard::Always
+            && matches!(node.op, Operation::Elemwise(_))
+            && outputs_of(&node.op).iter().all(|o| {
+                readers[o.0 as usize]
+                    .iter()
+                    .all(|&r| r >= head && r <= split)
+            });
+        if !private {
+            break;
+        }
+        head = p;
+    }
+    head
+}
+
 /// The rewrite for arm node `x`, when it has one to make.
 fn clone_one(
     trace: &mut Trace,
@@ -259,6 +292,7 @@ fn clone_one(
                     })
             })
     })?;
+    let split = rope_norm_head(trace, split, &readers);
     // `x`'s unguarded ancestors from the split point on.
     let mut ancestors = vec![false; trace.nodes.len()];
     let mut stack = vec![x];

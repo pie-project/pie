@@ -6004,6 +6004,33 @@ mod rocm_attn_manifest_tests {
         );
         assert_eq!(glu(3584, "geglu_tanh").as_deref(), Some("pie_glu_bf16"));
         assert_eq!(glu(3580, "swiglu").as_deref(), Some("pie_glu_bf16"));
+        // Gemma's query on a layer that reads another's KV: main's one-pass
+        // norm and partial rotation, attrs positional as the binder states
+        // them (rotated, head_dim, rotary_dim, span, theta, eps).
+        let norm_rope = |weight: u32| {
+            first(
+                "fused.norm_rope",
+                &[
+                    ("x", 2048, Dtype::Bf16),
+                    ("positions", 1, Dtype::I32),
+                    ("weight", weight, Dtype::Bf16),
+                    ("q_out", 2048, Dtype::Bf16),
+                ],
+                &[
+                    ("0", BoundAttr::Str("first".into())),
+                    ("1", BoundAttr::U32(256)),
+                    ("2", BoundAttr::U32(64)),
+                    ("3", BoundAttr::U32(128)),
+                    ("4", BoundAttr::F32(10000.0)),
+                    ("5", BoundAttr::F32(1e-6)),
+                ],
+            )
+        };
+        assert_eq!(
+            norm_rope(256).as_deref(),
+            Some("::pie::elemwise::q_rmsnorm_rope_partial<128>")
+        );
+        assert_eq!(norm_rope(2048), None);
     }
 
     /// The norm-folded MLP's gate_up epilogue follows its gating: Qwen's
