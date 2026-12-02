@@ -1,4 +1,5 @@
 use super::ProcessId;
+use super::grant::Demand;
 use super::rank::Rank;
 use super::reclaim::Reclaim;
 use super::wait::EntryKey;
@@ -14,6 +15,8 @@ pub(super) struct VictimSet {
     pub(super) head: EntryKey,
     pub(super) head_pid: ProcessId,
     pub(super) deficit: Reclaim,
+    /// The head's ask for growth, before translating state into pages to evict.
+    pub(super) grow: Demand,
     /// Of `deficit.pages`, those that stand for state the head lacks: kv
     /// that parks frees chunks any shape opens ([`super::PoolPort::rs_as_pages`]),
     /// and the runs of chunks a bind short of guest-state room asks

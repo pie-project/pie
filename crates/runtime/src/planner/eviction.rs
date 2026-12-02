@@ -6,7 +6,7 @@ use crate::store::kv::page_table::ReclaimQuote;
 use crate::store::rs::RsUnits;
 
 use super::error::StarveCause;
-use super::grant::AllocationGrant;
+use super::grant::{AllocationGrant, Demand};
 use super::holdings::suspendable_rs_units;
 use super::plan::ServeOutcome;
 use super::pool::RunNeed;
@@ -337,14 +337,15 @@ impl ResidencyPlanner {
         self.pages_freed();
     }
 
-    pub(super) fn plan_eviction(self: &Arc<Self>) {
+    /// Plans a move to fund the head. Returns true if a grow was promised.
+    pub(super) fn plan_eviction(self: &Arc<Self>, no_grow: bool) -> bool {
         // A list compaction on its way fences its readers: no eviction
         // plans until it lands (it is in flight, and its room comes).
         if self.with_inner(|inner| inner.relocating.is_some()) {
-            return;
+            return false;
         }
         let Some(victims) = self.victim_set() else {
-            return;
+            return false;
         };
         let (swap_free, _) = self.swap_stats();
         let deficit = self.bytes_of(victims.deficit);
@@ -370,6 +371,14 @@ impl ResidencyPlanner {
         // take is found unhostable at its quote.
         let kv_deficit = victims.deficit.pages.saturating_sub(victims.rs_pages);
         let kv_own = victims.own_pages.min(kv_deficit);
+        let retry_grow = || {
+            // A target rise may have landed after the first grow check.
+            if !self.wait_on_grow(no_grow, victims.grow) {
+                return false;
+            }
+            self.plan_ended(victims.head, "eviction: waits on a grow", false, &[]);
+            true
+        };
         if victims.deficit.pages > 0 {
             // No room below for kv: only kv the head itself lacks waits on
             // it. Chunks a head's runs need empty as their occupants' guest
@@ -378,6 +387,9 @@ impl ResidencyPlanner {
             // a restore head with a plan (an eviction, or the compaction
             // after it) issuing nothing on a disk full of parked kv.
             if kv_own > 0 && (!self.port.suspend_capable() || swap_free == 0) {
+                if retry_grow() {
+                    return true;
+                }
                 self.plan_ended(
                     victims.head,
                     "no room below for the head's own kv",
@@ -387,7 +399,7 @@ impl ResidencyPlanner {
                 self.swap_bound.store(true, Ordering::Release);
                 self.note_short(victims.head, deficit, if host_short { deficit } else { 0 });
                 self.check_starvation(StarveCause::NoSwapRoom);
-                return;
+                return false;
             }
             // Kv the head lacks waits on the supply only while some is on
             // its way (`supply_stalled`: pages free, gathered, or an
@@ -409,7 +421,7 @@ impl ResidencyPlanner {
                 self.stats
                     .eviction_deferrals
                     .fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
         }
         let (model, engine) = self.port.locus();
@@ -542,7 +554,7 @@ impl ResidencyPlanner {
         {
             self.plan_ended(victims.head, "parked state moves down", host_short, &[]);
             self.note_short(victims.head, 0, 0);
-            return;
+            return false;
         }
         // A process made no progress since its last move is spared only
         // while something in flight may move it on: with nothing in flight
@@ -592,7 +604,7 @@ impl ResidencyPlanner {
                     &[],
                 );
                 self.note_short(victims.head, 0, 0);
-                return;
+                return false;
             }
         }
         // No eviction forms the head's runs (a chunk in every window holds
@@ -633,7 +645,7 @@ impl ResidencyPlanner {
                 "planner: no eviction forms the head's runs; a compaction moves chunks for them"
             );
             self.note_short(victims.head, 0, 0);
-            return;
+            return false;
         }
         let (candidates, wanted, occupants) =
             chunk_picks(candidates, victims.deficit, shape.as_ref(), map.as_ref());
@@ -716,7 +728,7 @@ impl ResidencyPlanner {
             );
             // The parked state's move funds it: nothing for the policy yet.
             self.note_short(victims.head, 0, 0);
-            return;
+            return false;
         }
         // A placement mismatch with nothing to move: its placement stands
         // and no move makes more room, so the takes decide. It is sent on
@@ -758,7 +770,7 @@ impl ResidencyPlanner {
             if let Some(notify) = self.returns.drain.get() {
                 notify.notify_one();
             }
-            return;
+            return false;
         }
         if picks.is_empty() {
             // Nothing the planner may move covers the head: it parks, its
@@ -803,7 +815,7 @@ impl ResidencyPlanner {
                 };
                 self.plan_ended(victims.head, end, host_short, &unhostable);
                 self.note_short(victims.head, 0, 0);
-                return;
+                return false;
             }
             // Room the governor's target holds back (segments it keeps
             // unmapped) is room no move here makes: the head waits on the
@@ -813,6 +825,8 @@ impl ResidencyPlanner {
             let held_back = self.port.held_back();
             if held_back > 0 {
                 self.stats.target_waits.fetch_add(1, Ordering::Relaxed);
+            } else if retry_grow() {
+                return true;
             }
             self.plan_ended(
                 victims.head,
@@ -944,7 +958,7 @@ impl ResidencyPlanner {
                 }
             }
             if held_back > 0 {
-                return;
+                return false;
             }
             // No move goes below: every candidate's move found no room on
             // the tiers below and nothing is in flight that frees any.
@@ -978,10 +992,10 @@ impl ResidencyPlanner {
                      moves chunks for the head, no one failed"
                 );
                 self.note_short(victims.head, 0, 0);
-                return;
+                return false;
             }
             if tier_full && self.fail_tiers_full(None) {
-                return;
+                return false;
             }
             if victims.deficit.pages == 0 {
                 self.check_rs_starvation(victims.head);
@@ -990,7 +1004,7 @@ impl ResidencyPlanner {
             } else if !self.check_hog(victims.head, victims.head_pid) {
                 self.check_starvation(StarveCause::NoEligibleVictim);
             }
-            return;
+            return false;
         }
         if self.commit_evictions(victims.head, picks, quiet) {
             self.plan_ended(victims.head, "evictions issued", host_short, &unhostable);
@@ -1008,6 +1022,7 @@ impl ResidencyPlanner {
             );
             self.note_short(victims.head, deficit, if host_short { deficit } else { 0 });
         }
+        false
     }
 
     /// Whether `pid`'s last refusal was taken with no fewer chunks free than
@@ -1172,19 +1187,20 @@ impl ResidencyPlanner {
             // A bind short of room is short the pages that, moved out
             // whole, free its chunks: free pages are no runs of chunks. So
             // is the restore of a process such a bind suspended.
-            let room = inner.room_pages(waiter).saturating_sub(expected.pages);
-            let own_pages = waiter
-                .kv_need()
-                .saturating_sub(inner.accum.len() as u32)
-                .saturating_sub(expected.pages.saturating_add(free));
+            let room = inner.room_pages(waiter);
+            let own_kv = waiter.kv_need().saturating_sub(inner.accum.len() as u32);
+            let own_pages = own_kv.saturating_sub(expected.pages.saturating_add(free));
+            let rs = waiter.rs_need();
+            let grow = Demand {
+                kv_pages: own_kv.saturating_add(room),
+                rs: rs.add(inner.seating_reserve(waiter.pid, rs_growth, rs, rs_total)),
+            };
+            let room = room.saturating_sub(expected.pages);
             let deficit = Reclaim {
                 pages: missing
                     .saturating_sub(expected.pages.saturating_add(free))
                     .saturating_add(room),
-                rs: waiter
-                    .rs_need()
-                    .add(inner.seating_reserve(waiter.pid, rs_growth, waiter.rs_need(), rs_total))
-                    .sub(rs_free.add(expected.rs)),
+                rs: grow.rs.sub(rs_free.add(expected.rs)),
             };
             if deficit == Reclaim::default() {
                 return None;
@@ -1295,6 +1311,7 @@ impl ResidencyPlanner {
                     head,
                     head_pid: waiter.pid,
                     deficit,
+                    grow,
                     // The bind's runs are state the head lacks, not kv to
                     // wait on the supply for: moved now, as nothing else
                     // frees their chunks.
