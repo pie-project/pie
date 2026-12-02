@@ -13,6 +13,15 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// `buffer` at `offset`, bound by no handle: what a kernel reaches only
+    /// through an address (a piece of a weight's window past the first).
+    pub(crate) fn of(buffer: &crate::device::alloc::Buffer, offset: u64) -> Binding {
+        Binding {
+            slab: buffer.slab().clone(),
+            offset,
+        }
+    }
+
     #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
     pub(crate) fn slab(&self) -> &Slab {
         &self.slab

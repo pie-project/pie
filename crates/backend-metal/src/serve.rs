@@ -2324,7 +2324,11 @@ impl Shell {
                 freed += usize::from(self.weights.release_hosted(*param));
             }
             tracing::info!(
-                tables = released.len(),
+                tables = released
+                    .iter()
+                    .map(|(param, _, _)| param)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
                 own_allocations = freed,
                 "the held weight set names every block: the row-streamed tables' own copies \
                  are given back"
@@ -2355,9 +2359,9 @@ impl Shell {
             if !cache.hosts_resident() && !cache.released() {
                 // A weight the load reads out of the serving file gets a
                 // window of its own now that a miss reads it in place.
-                cache.open_files(|param, handle| {
+                cache.open_files(|param, handle, grain| {
                     opened = true;
-                    weights.open_filed(device, handles, param, handle)
+                    weights.open_filed(device, handles, param, handle, Some(grain))
                 })?;
                 device.hold_resident(cache.host_slabs(), true)?;
                 cache.set_hosts_resident(true);

@@ -637,6 +637,49 @@ struct Host {
     /// Whether `binding` is the weight's own memory (a file weight's is a
     /// placeholder until [`Cache::open_files`]).
     opened: bool,
+    /// The windows past `binding` of a weight read in place through more
+    /// than one, each with the byte of the weight it starts at.
+    more: Vec<(u64, Binding)>,
+}
+
+impl Host {
+    /// The binding byte `at` of the weight lies in, and where in it.
+    fn at(&self, at: u64) -> (&Binding, u64) {
+        match window_of(self.more.iter().map(|(start, _)| *start), at) {
+            Some((k, local)) => (&self.more[k].1, local),
+            None => (&self.binding, at),
+        }
+    }
+}
+
+/// Of windows past the first starting at `starts` (ascending), the one byte
+/// `at` of the weight lies in and where in it; `None` for the first.
+fn window_of(
+    starts: impl DoubleEndedIterator<Item = u64> + ExactSizeIterator,
+    at: u64,
+) -> Option<(usize, u64)> {
+    starts
+        .enumerate()
+        .rev()
+        .find(|(_, start)| *start <= at)
+        .map(|(k, start)| (k, at - start))
+}
+
+#[cfg(test)]
+mod windows_in_place {
+    use super::window_of;
+
+    #[test]
+    fn a_block_is_read_through_the_window_that_holds_it() {
+        let starts = [100u64, 250];
+        assert_eq!(window_of(starts.into_iter(), 0), None);
+        assert_eq!(window_of(starts.into_iter(), 99), None);
+        assert_eq!(window_of(starts.into_iter(), 100), Some((0, 0)));
+        assert_eq!(window_of(starts.into_iter(), 249), Some((0, 149)));
+        assert_eq!(window_of(starts.into_iter(), 250), Some((1, 0)));
+        assert_eq!(window_of(starts.into_iter(), 10_000), Some((1, 9_750)));
+        assert_eq!(window_of(std::iter::empty(), 7), None);
+    }
 }
 
 /// Slots filled on the host from the serving file, in the file's order:
@@ -810,6 +853,7 @@ impl Cache {
                 handle,
                 opened: false,
                 file: file_of(param),
+                more: Vec::new(),
             }));
             let bound = handles.bind(&unlaid, 0, 0)?;
             tables.push((crate::inputs::Region::unplaced(0, unlaid.clone()), bound));
@@ -867,7 +911,10 @@ impl Cache {
     /// The weights' own copies the queue must keep resident: the slabs the
     /// kernels reach only through addresses.
     pub fn host_slabs(&self) -> impl Iterator<Item = &crate::device::alloc::Slab> {
-        self.hosts.iter().flatten().map(|host| host.binding.slab())
+        self.hosts.iter().flatten().flat_map(|host| {
+            std::iter::once(host.binding.slab())
+                .chain(host.more.iter().map(|(_, binding)| binding.slab()))
+        })
     }
 
     /// Rewrites every address table: an atom named a slot reads it through
@@ -902,9 +949,8 @@ impl Cache {
                                 ),
                             });
                         };
-                        slab_address(host.binding.slab())
-                            + host.binding.offset()
-                            + plane.entry_at(entry)
+                        let (binding, at) = host.at(plane.entry_at(entry));
+                        slab_address(binding.slab()) + binding.offset() + at
                     }
                 };
                 bytes.extend_from_slice(&address.to_le_bytes());
@@ -969,9 +1015,10 @@ impl Cache {
                     continue;
                 }
                 let (buffer, local) = into(to + plane.at);
+                let (binding, at) = host.at(plane.entry_at(entry));
                 frame.copy(
-                    host.binding.slab(),
-                    host.binding.offset() + plane.entry_at(entry),
+                    binding.slab(),
+                    binding.offset() + at,
                     buffer.slab(),
                     local,
                     bytes,
@@ -1035,20 +1082,25 @@ impl Cache {
     }
 
     /// Gives each weight read from the serving file, and bound to no
-    /// memory yet, the binding `open` answers for it (a window over the
-    /// file a miss reads in place), by param and handle. The caller
-    /// restages the tables after.
+    /// memory yet, the bindings `open` answers for it (the windows over the
+    /// file a miss reads in place, each with the byte of the weight it
+    /// starts at), by param, handle and the bytes of an entry group no
+    /// window may cut. The caller restages the tables after.
     pub fn open_files(
         &mut self,
-        mut open: impl FnMut(usize, u32) -> Result<Option<Binding>>,
+        mut open: impl FnMut(usize, u32, u64) -> Result<Option<Vec<(u64, Binding)>>>,
     ) -> Result<()> {
         for (host, plane) in self.hosts.iter_mut().zip(&self.shape.planes) {
             let Some(host) = host else { continue };
             if host.file.is_none() || host.opened {
                 continue;
             }
-            if let Some(binding) = open(plane.param, host.handle)? {
-                host.binding = binding;
+            if let Some(windows) = open(plane.param, host.handle, plane.stride)? {
+                let mut windows = windows.into_iter();
+                if let Some((_, first)) = windows.next() {
+                    host.binding = first;
+                }
+                host.more = windows.collect();
             }
             host.opened = true;
         }
@@ -1070,9 +1122,12 @@ impl Cache {
         self.hosts
             .iter_mut()
             .zip(&self.shape.planes)
-            .filter_map(|(host, plane)| {
-                host.take()
-                    .map(|host| (plane.param, host.handle, host.binding.slab().clone()))
+            .filter_map(|(host, plane)| host.take().map(|host| (plane.param, host)))
+            .flat_map(|(param, host)| {
+                std::iter::once(host.binding.slab().clone())
+                    .chain(host.more.iter().map(|(_, binding)| binding.slab().clone()))
+                    .map(move |slab| (param, host.handle, slab))
+                    .collect::<Vec<_>>()
             })
             .collect()
     }
