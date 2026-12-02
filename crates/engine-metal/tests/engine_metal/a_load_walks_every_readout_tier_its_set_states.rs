@@ -233,3 +233,51 @@ fn a_load_walks_the_guest_block_draft() {
     assert_eq!(logits.len(), 64);
     assert_eq!(shell.take_unbuilt_pipelines(), 0);
 }
+
+struct GridOnlySwitch;
+
+impl ForwardHybrid for GridOnlySwitch {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        let embed = Weight::sym("embed", [64, 64], Dtype::Bf16);
+        let x = ops::gather::embed(&inputs.tokens(), &embed, 64);
+        x.rec().declare_switch("geometry", &["off", "on"]);
+        let logits = ops::gather::gather_rows(&x, &inputs.readout_rows());
+        poem::output("logits", &logits, None);
+        let grid = inputs.on(poem::fact::switch_is("geometry", "on"));
+        let cells = ops::conv::cells(&grid.token_grid([1, 1, 1]), &grid.positions(), 0);
+        poem::output("cells", &cells, None);
+    }
+}
+
+#[test]
+fn a_load_skips_grid_only_switches_during_warmup() {
+    let _device = crate::device_alone();
+    let trace = poem::trace_hybrid("grid-only-switch", &GridOnlySwitch, Platform::Metal);
+    let fixture = fixture_from(trace, "grid-only-switch");
+    let mut shell = Shell::load(engine_metal::Boot {
+        trace: fixture.trace.clone(),
+        contract: &fixture.contract,
+        checkpoint: &fixture.container,
+        budget: poem_compiler::Budget::new(1, 16),
+        patches: None,
+        voxels: Some(poem_compiler::VoxelLadder::new(16, 1)),
+        profile: None,
+        page_size: 16,
+        context: 64,
+        slots: 1,
+        kv_budget: None,
+        allowance: engine::Allowance::WHOLE,
+        runahead: engine::runahead::Runahead::F1,
+        residency: engine_metal::ResidencyPlan::default(),
+        profiles: None,
+        top: engine_metal::Top::EveryRung,
+        measure: engine::rates::Measuring::Skip,
+    })
+    .expect("the grid-only fixture loads");
+    shell.warm_pipelines_over(&shell.step_shapes()).unwrap();
+    shell.seal_pipelines().expect("the pipelines seal");
+}

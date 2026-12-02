@@ -7,14 +7,19 @@ use super::stage::Form;
 use super::*;
 
 // One word per reachable class at each row kind, including its guest
-// switches. The dry lane has no guest channels, just as prepare sees it.
+// switches. The dry lane has no guest channels or clips.
 fn warm_forms(
-    facts: &poem_ir::Facts,
-    classes: &poem_ir::ClassTable,
+    trace: &Trace,
+    compiled: &CompiledModel,
     feeds: &crate::feeds::Feeds,
 ) -> [Vec<u64>; 2] {
+    use poem_ir::{Def, RuntimeInput::Grid, RuntimeInput::TokenGrid};
+    let facts = &trace.facts;
+    let grid_readers = poem_exec::feeds::classes_reading(trace, compiled, |def| {
+        matches!(def, Def::Input(Grid | TokenGrid { .. }))
+    });
     let mut forms = [Vec::new(), Vec::new()];
-    for (class, requests) in poem_exec::fire::landing_requests(facts, classes)
+    for (class, requests) in poem_exec::fire::landing_requests(facts, &compiled.classes)
         .into_iter()
         .enumerate()
     {
@@ -32,12 +37,13 @@ fn warm_forms(
         let Some(request) = picks[0].or(picks[1]) else {
             continue;
         };
-        if let Some((seat, _)) = feeds.inputs.iter().find(|(_, set)| set.contains(class)) {
+        let input = feeds.inputs.iter().find(|(_, set)| set.contains(class));
+        if input.is_some() || grid_readers.contains(class) {
             tracing::info!(
                 class,
                 switches = ?request.switches(),
-                input = seat.id,
-                "metal: skipping pipeline warmup for a class that reads guest input"
+                input = input.map(|(seat, _)| seat.id),
+                "metal: skipping pipeline warmup for a class that needs guest input or a clip"
             );
             continue;
         }
@@ -280,7 +286,7 @@ impl Shell {
         let context = self.paging().context().max(1);
         let standing = self.rung;
         self.warming = true;
-        let forms = warm_forms(&self.trace.facts, &self.compiled.classes, &self.feeds);
+        let forms = warm_forms(&self.trace, &self.compiled, &self.feeds);
         let facts = self.trace.facts.clone();
         // The walk's lanes name slot refs, as the runtime's do: each shape's
         // first slot past the engine's tables run (the null chunk and the
@@ -624,7 +630,7 @@ mod tests {
                     }
                 };
             let feeds = crate::feeds::Feeds::of(&trace, &compiled);
-            let forms = warm_forms(facts, &compiled.classes, &feeds);
+            let forms = warm_forms(&trace, &compiled, &feeds);
             let guest = poem_exec::feeds::classes_reading(&trace, &compiled, |def| {
                 matches!(def, Def::Input(RuntimeInput::Guest { .. }))
             });
@@ -690,7 +696,7 @@ mod tests {
         )
         .expect("the text fixture compiles");
         let feeds = crate::feeds::Feeds::of(&trace, &compiled);
-        let forms = warm_forms(facts, &compiled.classes, &feeds);
+        let forms = warm_forms(&trace, &compiled, &feeds);
         for (rows, words) in [2, 1].into_iter().zip(forms) {
             let expected: BTreeSet<_> = [false, true]
                 .into_iter()
