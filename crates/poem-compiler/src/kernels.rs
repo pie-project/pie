@@ -1287,7 +1287,8 @@ mod tests {
                         set_slot(&mut call, "kv_b", Dtype::Bf16, 16 * 256, 512);
                         set_slot(&mut call, "q_latent", Dtype::Bf16, 16, 16 * 512);
                         call.attrs.insert("heads".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+                        call.attrs
+                            .insert("kv_lora_rank".into(), BoundAttr::U32(512));
                         call.attrs.insert("nope_dim".into(), BoundAttr::U32(128));
                         call.attrs.insert("v_head_dim".into(), BoundAttr::U32(128));
                     }
@@ -1296,7 +1297,8 @@ mod tests {
                         set_slot(&mut call, "kv_b", Dtype::Bf16, 16 * 256, 512);
                         set_slot(&mut call, "o", Dtype::Bf16, 16, 16 * 128);
                         call.attrs.insert("heads".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+                        call.attrs
+                            .insert("kv_lora_rank".into(), BoundAttr::U32(512));
                         call.attrs.insert("v_head_dim".into(), BoundAttr::U32(128));
                         call.attrs.insert("nope_dim".into(), BoundAttr::U32(128));
                     }
@@ -1715,7 +1717,8 @@ mod tests {
                         call.attrs.insert("alpha".into(), BoundAttr::F32(2.0));
                         call.attrs.insert("sinkhorn".into(), BoundAttr::U32(20));
                         call.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
-                        call.tuning.insert("hc_mega_from".into(), BoundAttr::U32(43));
+                        call.tuning
+                            .insert("hc_mega_from".into(), BoundAttr::U32(43));
                         call.tuning
                             .insert("hc_mega_until".into(), BoundAttr::U32(1120));
                     }
@@ -1741,11 +1744,11 @@ mod tests {
                         call.attrs.insert("top_k".into(), BoundAttr::U32(0));
                         call.attrs.insert("rotated".into(), BoundAttr::Bool(false));
                         call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(512));
+                        call.attrs
+                            .insert("kv_seq_stride".into(), BoundAttr::U32(512));
                         call.attrs
                             .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-                        call.attrs
-                            .insert("kv_packed".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("kv_packed".into(), BoundAttr::Bool(true));
                         call.attrs
                             .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
                         call.attrs.insert("kv_cells".into(), BoundAttr::U32(1024));
@@ -1771,7 +1774,11 @@ mod tests {
                         set_slot(&mut call, "q_out", Dtype::Bf16, 16, 4 * 128);
                         // The spec's form names which pairs it rotates
                         // (`last`, or Gemma's shared-KV query's `first`).
-                        let rotated = if spec.form == "first" { "first" } else { "last" };
+                        let rotated = if spec.form == "first" {
+                            "first"
+                        } else {
+                            "last"
+                        };
                         call.attrs
                             .insert("rotated".into(), BoundAttr::Str(rotated.into()));
                         call.attrs.insert("head_dim".into(), BoundAttr::U32(128));

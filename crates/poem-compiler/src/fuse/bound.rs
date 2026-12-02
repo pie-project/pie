@@ -1317,7 +1317,11 @@ fn try_bind_builtin(
             build(
                 sym,
                 alt,
-                vec![Some(m.value("o")), Some(m.value("lse")), Some(m.value("sink"))],
+                vec![
+                    Some(m.value("o")),
+                    Some(m.value("lse")),
+                    Some(m.value("sink")),
+                ],
                 vec![Some(m.value("y"))],
                 vec![BoundAttr::U32(o_w.checked_div(heads).unwrap_or(0))],
             )
