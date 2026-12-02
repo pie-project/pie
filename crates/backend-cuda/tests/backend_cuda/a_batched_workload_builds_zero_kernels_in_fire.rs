@@ -148,7 +148,30 @@ fn a_batched_workload_builds_zero_kernels_in_fire() {
         held[slot as usize] += prompt.len() as u32;
     }
 
-    // 2. Mixed fire: 5 continuing decode lanes + 1 fresh prefill lane.
+    // 2. Mixed fire: 4 continuing decode lanes + 4 fresh prefill lanes
+    //    (exact fresh=4, continuing=4 split covering multi-lane prefill x
+    //    multi-lane decode near top bucket).
+    fire(
+        &mut shell,
+        &[
+            (0, &tok, held[0]),
+            (1, &tok, held[1]),
+            (2, &tok, held[2]),
+            (3, &tok, held[3]),
+            (5, &p_med, 0),
+            (6, &p_med, 0),
+            (7, &p_med, 0),
+            (8, &p_med, 0),
+        ],
+    );
+    for h in held.iter_mut().take(4) {
+        *h += 1;
+    }
+    for h in held.iter_mut().skip(5).take(4) {
+        *h += p_med.len() as u32;
+    }
+
+    // 3. Mixed fire: 5 continuing decode lanes + 1 fresh prefill lane (re-prefill slot 9).
     fire(
         &mut shell,
         &[
@@ -157,15 +180,21 @@ fn a_batched_workload_builds_zero_kernels_in_fire() {
             (2, &tok, held[2]),
             (3, &tok, held[3]),
             (4, &tok, held[4]),
-            (5, &p_med, 0),
+            (9, &p_med, 0),
         ],
     );
     for h in held.iter_mut().take(5) {
         *h += 1;
     }
-    held[5] += p_med.len() as u32;
+    held[9] += p_med.len() as u32;
 
-    // 3. Mixed fire: 6 continuing decode lanes + 2 fresh prefill lanes
+    // Reset slots 6..=9 to exercise fresh=2 continuing=6 and fresh=1 continuing=7/9.
+    for slot in 6..SLOTS {
+        shell.open(slot).expect("slot reopens");
+        held[slot as usize] = 0;
+    }
+
+    // 4. Mixed fire: 6 continuing decode lanes + 2 fresh prefill lanes
     //    (exact fresh=2, continuing=6 split where decode-side window.rows == 6).
     fire(
         &mut shell,
@@ -186,7 +215,7 @@ fn a_batched_workload_builds_zero_kernels_in_fire() {
     held[6] += p_med.len() as u32;
     held[7] += p_long.len() as u32;
 
-    // 4. Mixed fires: 7 continuing + 1 fresh, then 9 continuing + 1 fresh
+    // 5. Mixed fires: 7 continuing + 1 fresh, then 9 continuing + 1 fresh
     //    (covers both ROCm skinny 1..=8 and CUDA rows_skeleton / ROCm skinnyt 1..=16).
     fire(
         &mut shell,

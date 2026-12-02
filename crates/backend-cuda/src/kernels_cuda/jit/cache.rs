@@ -96,14 +96,25 @@ pub(crate) fn load(root: &Root, instantiation: &str) -> Result<Resolved, Fault> 
         // resolved a function out of it, and it is unloaded once here.
         unsafe { dr::cuModuleUnload(module) };
     })?;
-    tracing::info!(
-        root = root.name,
-        instantiation,
-        arch,
-        compiled,
-        ms = started.elapsed().as_secs_f64() * 1e3,
-        "resolved a device instantiation"
-    );
+    if crate::device::alloc::is_serving() {
+        tracing::warn!(
+            root = root.name,
+            instantiation,
+            arch,
+            compiled,
+            ms = started.elapsed().as_secs_f64() * 1e3,
+            "resolved a device instantiation during serving"
+        );
+    } else {
+        tracing::info!(
+            root = root.name,
+            instantiation,
+            arch,
+            compiled,
+            ms = started.elapsed().as_secs_f64() * 1e3,
+            "resolved a device instantiation"
+        );
+    }
     resolve_function(module, function)
 }
 

@@ -309,7 +309,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // product annotated as one `Binding::SynthAnchored` cover, before the
     // chains annotate, so a product's epilogue is its contraction skeleton's.
     #[cfg(not(feature = "rocm"))]
-    let anchored = if profile.synth_anchors && boot.world.size == 1 {
+    let anchored = if profile.synth_anchors {
         let skinny = !profile.synth_regions
             || crate::kernels_cuda::tuning::Tuning::of(&chip).gemm_skinny_rows() > 0;
         let (annotated, anchored) = crate::synth::annotate_anchors_with(boot.trace.clone(), skinny);

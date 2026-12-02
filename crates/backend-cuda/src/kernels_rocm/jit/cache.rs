@@ -89,14 +89,25 @@ pub(crate) fn load(root: &Root, instantiation: &str, ordinal: i32) -> Result<Res
             unsafe { (api.hip.hipModuleUnload)(module) };
         }
     })?;
-    tracing::info!(
-        root = root.name,
-        instantiation,
-        arch,
-        compiled,
-        ms = started.elapsed().as_secs_f64() * 1e3,
-        "resolved a device instantiation"
-    );
+    if crate::device::alloc::is_serving() {
+        tracing::warn!(
+            root = root.name,
+            instantiation,
+            arch,
+            compiled,
+            ms = started.elapsed().as_secs_f64() * 1e3,
+            "resolved a device instantiation during serving"
+        );
+    } else {
+        tracing::info!(
+            root = root.name,
+            instantiation,
+            arch,
+            compiled,
+            ms = started.elapsed().as_secs_f64() * 1e3,
+            "resolved a device instantiation"
+        );
+    }
     Ok(Resolved {
         _module: module,
         function,
