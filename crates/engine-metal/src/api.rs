@@ -806,6 +806,7 @@ impl Engine for Metal {
         let chunks = shell.chunk_facts().map_err(fault)?;
         shell.log_chunk_recipe(&chunks);
 
+        let declared_limit = budgets.context_declared.then_some(budgets.max_context);
         let caps = Capabilities {
             device: DeviceFacts {
                 backend: "metal".to_string(),
@@ -828,7 +829,7 @@ impl Engine for Metal {
                 max_lanes: budgets.max_lanes,
                 max_tokens: budgets.max_tokens,
                 max_page_refs: paging.pages_per_slot.saturating_mul(budgets.max_lanes),
-                max_context: paging.context(),
+                max_context: declared_limit.unwrap_or(context),
                 prefill_rows: shell
                     .neural_engine()
                     .map_or(0, crate::ane::Ane::prefill_rows),

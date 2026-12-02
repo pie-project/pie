@@ -88,6 +88,42 @@ fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String> {
         .map_err(|why| why.to_string())
 }
 
+#[test]
+fn a_declared_context_shrinks_to_fit() {
+    assert!((1..65_536).contains(&load_declared_context(65_536)));
+}
+
+#[test]
+fn an_unaligned_model_context_caps_the_served_length() {
+    assert_eq!(load_declared_context(65), 65);
+}
+
+fn load_declared_context(max_context: u32) -> u32 {
+    let _device = crate::device_alone();
+    let mini = super::a_scattered_pool_serves_the_same_logits::fixture_of("qwen3-micro-text", None);
+    let loaded = engine_metal::Metal::new(Default::default(), contract_for)
+        .load(LoadRequest {
+            trace: mini.trace.clone(),
+            checkpoint: Checkpoint::Path(mini.container.clone()),
+            budgets: Budgets {
+                max_context,
+                context_declared: true,
+                max_tokens: 16,
+                max_lanes: LANES,
+                ..Budgets::default()
+            },
+            residency: Residency {
+                device_kv_budget: Some(8 << 20),
+                ..Residency::default()
+            },
+            ordinal: 0,
+            frames_in_flight: 1,
+            steps: Default::default(),
+        })
+        .expect("the declared context loads");
+    loaded.caps.limits.max_context
+}
+
 /// A step of kv-less lanes, one a token, `routed` the ones naming an
 /// adapter.
 fn step_of(trace: &Trace, tokens: &[(u32, bool)]) -> Step {
