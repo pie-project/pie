@@ -201,9 +201,9 @@ __device__ __forceinline__ void tma_store_3d(const tc5::TmaMap* map, const void*
         : "memory");
 }
 
-__global__ void __launch_bounds__(384, 1) gdn_chunked(
-    const __grid_constant__ tc5::TmaMap map_qkv, const __grid_constant__ tc5::TmaMap map_out,
-    const Params p) {
+__device__ __forceinline__ void gdn_chunked_body(
+    const tc5::TmaMap& map_qkv, const tc5::TmaMap& map_out,
+    const Params& p) {
     using namespace tc5;
     extern __shared__ unsigned char smem_raw[];
     const u32 raw = smem_addr(smem_raw);
@@ -939,4 +939,34 @@ __global__ void __launch_bounds__(384, 1) gdn_chunked(
     }
 }
 
-}  // namespace pie::ssm::gdn
+__global__ void __launch_bounds__(384, 1) gdn_chunked(
+    const __grid_constant__ tc5::TmaMap map_qkv, const __grid_constant__ tc5::TmaMap map_out,
+    const Params p) {
+    gdn_chunked_body(map_qkv, map_out, p);
+}
+
+__global__ void __launch_bounds__(384, 1) pie_gdn_chunked_tc5(
+    const __grid_constant__ tc5::TmaMap map_qkv, const __grid_constant__ tc5::TmaMap map_out,
+    const float* __restrict__ gates, const StateRows rows, const u32* __restrict__ qo_indptr,
+    const int* __restrict__ commit_len, const int* __restrict__ begin_at,
+    const u8* __restrict__ write_state_mask, float* __restrict__ out, const u32* __restrict__ win,
+    int lanes, int K_h, int V_h, int write_state, float q_scale, int out_bf16) {
+    Params p{};
+    p.gates = gates;
+    p.rows = rows;
+    p.qo_indptr = qo_indptr;
+    p.commit_len = commit_len;
+    p.begin_at = begin_at;
+    p.write_state_mask = write_state_mask;
+    p.out = out;
+    p.win = win;
+    p.lanes = lanes;
+    p.K_h = K_h;
+    p.V_h = V_h;
+    p.write_state = write_state;
+    p.q_scale = q_scale;
+    p.out_bf16 = out_bf16;
+    gdn_chunked_body(map_qkv, map_out, p);
+}
+
+}  // namespace pie::ssm::sm100

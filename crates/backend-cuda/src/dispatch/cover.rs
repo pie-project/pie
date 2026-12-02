@@ -76,6 +76,12 @@ impl Run<'_> {
                 }
                 #[cfg(not(feature = "rocm"))]
                 Binding::SynthAnchored(key) if cover.ins.len() >= 2 => {
+                    if self
+                        .anchored_split_rows(nodes, &cover.outs)
+                        .map_err(crate::error::kernel)?
+                    {
+                        return Ok(true);
+                    }
                     let cache = cand.synth.as_ref().and_then(|s| s.cache);
                     self.anchored(
                         cover.ins[0],

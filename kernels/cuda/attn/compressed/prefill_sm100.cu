@@ -221,10 +221,10 @@ __device__ __forceinline__ void widen_tile(unsigned char* tile, const u32* l, co
 // NVFP4 entries): the issuers load a key's bytes and widen them into the
 // tile's swizzled bf16 rows themselves, in place of the TMA gathers.
 template <bool kSelected, int kWF = 0, int kPF = 0>
-__global__ __launch_bounds__(384, 1) void sparse(
-    const __grid_constant__ tc5::TmaMap map_win, const __grid_constant__ tc5::TmaMap map_ent,
-    const __grid_constant__ tc5::TmaMap map_win_run, const __grid_constant__ tc5::TmaMap map_ent_run,
-    const __grid_constant__ tc5::TmaMap map_q, const Params p) {
+__device__ __forceinline__ void sparse_body(
+    const tc5::TmaMap& map_win, const tc5::TmaMap& map_ent,
+    const tc5::TmaMap& map_win_run, const tc5::TmaMap& map_ent_run,
+    const tc5::TmaMap& map_q, const Params& p) {
     using namespace tc5;
     const int live = p.live != nullptr ? static_cast<int>(p.live[0]) : p.rows;
     const int base = p.live != nullptr ? static_cast<int>(p.live[1]) : 0;
@@ -622,6 +622,85 @@ __global__ __launch_bounds__(384, 1) void sparse(
         tc_fence_after();
         tmem_dealloc(tmem, kCols);
     }
+}
+
+template <bool kSelected, int kWF = 0, int kPF = 0>
+__global__ __launch_bounds__(384, 1) void sparse(
+    const __grid_constant__ tc5::TmaMap map_win, const __grid_constant__ tc5::TmaMap map_ent,
+    const __grid_constant__ tc5::TmaMap map_win_run, const __grid_constant__ tc5::TmaMap map_ent_run,
+    const __grid_constant__ tc5::TmaMap map_q, const Params p) {
+    sparse_body<kSelected, kWF, kPF>(map_win, map_ent, map_win_run, map_ent_run, map_q, p);
+}
+
+template <bool kSelected, int kWF = 0, int kPF = 0>
+__global__ __launch_bounds__(384, 1) void pie_compressed_sparse(
+    const __grid_constant__ tc5::TmaMap map_win,
+    const __grid_constant__ tc5::TmaMap map_ent,
+    const __grid_constant__ tc5::TmaMap map_win_run,
+    const __grid_constant__ tc5::TmaMap map_ent_run,
+    const __grid_constant__ tc5::TmaMap map_q,
+    u16* __restrict__ o,
+    const u16* __restrict__ q,
+    const int* __restrict__ positions,
+    const int* __restrict__ requests,
+    const int* __restrict__ floors,
+    const u32* __restrict__ win_indptr,
+    const u32* __restrict__ win_indices,
+    const u32* __restrict__ ent_indptr,
+    const u32* __restrict__ ent_indices,
+    const int* __restrict__ selection,
+    const void* __restrict__ sinks,
+    const u32* __restrict__ live,
+    const std::uint8_t* __restrict__ win_raw,
+    const std::uint8_t* __restrict__ ent_raw,
+    int sinks_f32,
+    int ent_runs,
+    int win_page,
+    int ent_page,
+    int ent_compact,
+    int top_k,
+    int ratio,
+    int rows,
+    int q_stride,
+    int o_stride,
+    float scale_log2,
+    int turn_dim,
+    float turn_theta,
+    float turn_factor,
+    float turn_low,
+    float turn_high) {
+    Params p{};
+    p.o = o;
+    p.q = q;
+    p.positions = positions;
+    p.requests = requests;
+    p.floors = floors;
+    p.win_indptr = win_indptr;
+    p.win_indices = win_indices;
+    p.ent_indptr = ent_indptr;
+    p.ent_indices = ent_indices;
+    p.selection = selection;
+    p.sinks = sinks;
+    p.live = live;
+    p.win_raw = win_raw;
+    p.ent_raw = ent_raw;
+    p.sinks_f32 = sinks_f32;
+    p.ent_runs = ent_runs;
+    p.win_page = win_page;
+    p.ent_page = ent_page;
+    p.ent_compact = ent_compact;
+    p.top_k = top_k;
+    p.ratio = ratio;
+    p.rows = rows;
+    p.q_stride = q_stride;
+    p.o_stride = o_stride;
+    p.scale_log2 = scale_log2;
+    p.turn.dim = turn_dim;
+    p.turn.theta = turn_theta;
+    p.turn.factor = turn_factor;
+    p.turn.low = turn_low;
+    p.turn.high = turn_high;
+    sparse_body<kSelected, kWF, kPF>(map_win, map_ent, map_win_run, map_ent_run, map_q, p);
 }
 
 // DeepSeek's quantized rows (`prim/kv_rows.cuh`, format F) widened for the

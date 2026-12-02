@@ -399,6 +399,19 @@ impl Shell {
     /// Nothing launches, copies or commits; the slabs are laid at what the
     /// walk asked before any fire runs, and none is allocated later.
     pub(super) fn size_arming(&mut self) -> Result<Option<crate::sizing::Footprint>> {
+        // The walk names the dynamic entries arming will ask for, compiled
+        // after it one module a source (`LoadedPacks::flush_deferred`); an
+        // entry the compiler declines there (a ROCm scratch spill) leaves
+        // the walk to size its fallback, so it walks again.
+        self.packs.begin_deferring();
+        let walked = self.size_arming_walk();
+        if self.packs.flush_deferred() && walked.is_ok() {
+            return self.size_arming_walk();
+        }
+        walked
+    }
+
+    fn size_arming_walk(&mut self) -> Result<Option<crate::sizing::Footprint>> {
         let targets = self
             .lattice_targets()
             .map_or_else(Vec::new, |lattice| lattice.targets);

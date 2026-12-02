@@ -168,8 +168,8 @@ __device__ __forceinline__ void find_digit(const int (&c)[4], int top, int need,
     whole = found[2] != 0;
 }
 
-__global__ void __launch_bounds__(split::kThreads, 1) index_select_split(const SplitParams p,
-                                                                       i32* __restrict__ selection) {
+__device__ __forceinline__ void index_select_split_body(const SplitParams& p,
+                                                        i32* __restrict__ selection) {
     using namespace split;
     // All of it dynamic, so a launch past 48 KB opts in whatever the split.
     extern __shared__ __align__(16) unsigned char smem[];
@@ -448,6 +448,89 @@ __global__ void __launch_bounds__(split::kThreads, 1) index_select_split(const S
         }
     }
     if (cluster) ranks_wait();
+}
+
+__global__ void __launch_bounds__(split::kThreads, 1) index_select_split(const SplitParams p,
+                                                                       i32* __restrict__ selection) {
+    index_select_split_body(p, selection);
+}
+
+__global__ void __launch_bounds__(split::kThreads, 1) pie_index_select_split(
+    const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ page_indptr,
+    const u32* __restrict__ last_page_lens,
+    const float* __restrict__ scores,
+    const u32* __restrict__ win,
+    int requests,
+    int page_size,
+    int score_stride,
+    int top_k,
+    int ratio,
+    int rows,
+    int ranks,
+    i32* __restrict__ selection) {
+    SplitParams p{};
+    p.qo_indptr = qo_indptr;
+    p.page_indptr = page_indptr;
+    p.last_page_lens = last_page_lens;
+    p.scores = scores;
+    p.win = win;
+    p.requests = requests;
+    p.page_size = page_size;
+    p.score_stride = score_stride;
+    p.top_k = top_k;
+    p.ratio = ratio;
+    p.rows = rows;
+    p.ranks = ranks;
+    index_select_split_body(p, selection);
+}
+
+template <bool kRadix>
+__global__ void __launch_bounds__(kBlock) pie_index_select_rows(
+    const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ page_indptr,
+    const u32* __restrict__ last_page_lens,
+    const float* __restrict__ scores,
+    const u32* __restrict__ win,
+    int requests,
+    int page_size,
+    int score_stride,
+    int top_k,
+    int ratio,
+    int rows,
+    i32* __restrict__ selection) {
+    SplitParams p{};
+    p.qo_indptr = qo_indptr;
+    p.page_indptr = page_indptr;
+    p.last_page_lens = last_page_lens;
+    p.scores = scores;
+    p.win = win;
+    p.requests = requests;
+    p.page_size = page_size;
+    p.score_stride = score_stride;
+    p.top_k = top_k;
+    p.ratio = ratio;
+    p.rows = rows;
+    p.ranks = 1;
+    const int t = static_cast<int>(blockIdx.x);
+    const int live = p.win != nullptr ? min(static_cast<int>(p.win[0]), p.rows) : p.rows;
+    if (t >= live) return;
+    const int base_row = p.win != nullptr ? static_cast<int>(p.win[1]) : 0;
+    const int R = (p.win != nullptr && static_cast<int>(p.win[2]) < p.requests) ? static_cast<int>(p.win[2])
+                                                                               : p.requests;
+    const RowInfo ri = row_info(p, t, R);
+    const int tid = static_cast<int>(threadIdx.x);
+    i32* srow = selection + static_cast<long long>(base_row + t) * p.top_k;
+    if (ri.nkeys <= p.top_k) {
+        for (int n = tid; n < p.top_k; n += kBlock) srow[n] = (n < ri.nkeys) ? n : -1;
+        return;
+    }
+    const float* frow = p.scores + static_cast<long long>(t) * p.score_stride;
+    if constexpr (kRadix) {
+        select_top_radix(frow, ri.nkeys, p.top_k, srow, tid);
+    } else {
+        select_top(frow, ri.nkeys, p.top_k, srow, tid);
+    }
 }
 
 }  // namespace pie::attn::index
