@@ -1815,11 +1815,11 @@ impl ResolveParams {
                 .max(tuning.dense_batch_until());
             // ROCm's hipBLASLt keeps exact-`m` plans up to `EXACT_M_CAP`
             // (already covered by `1..=exact`) and keys larger `m` by
-            // power-of-two prefill rungs. Walk every power-of-two rung up to
-            // `max_lanes.min(max_rows)` plus the cap itself (which resolves
-            // its ceiling rung when `cap` is not a power of two).
+            // quarter-octave buckets. Walk every bucket edge and power-of-two
+            // rung up to `max_lanes.min(max_rows)` plus the cap itself (which
+            // resolves its ceiling bucket when `cap` is not an edge).
             let cap = max_lanes.min(max_rows);
-            let mut extra = Vec::new();
+            let mut extra = crate::kernels_cuda::hip::lt::plan_rungs(cap);
             let mut rung = 1u32;
             while rung <= cap {
                 extra.push(rung);
@@ -1920,6 +1920,10 @@ pub(crate) fn stated_resolve_specs(params: &ResolveParams) -> ResolvePlan {
             None => break,
         }
     }
+    // ROCm keys hipBLASLt plans past its exact rows by quarter octave: walk
+    // every bucket's edges so each plan resolves at load.
+    #[cfg(feature = "rocm")]
+    prefill_lens.extend(crate::kernels_cuda::hip::lt::plan_rungs(max_rows));
     for extra in [64u32, max_rows] {
         if extra >= 1 && extra <= max_rows {
             prefill_lens.push(extra);
@@ -2053,9 +2057,11 @@ mod resolve_coverage_tests {
         // Arbitrary unpadded prefill token counts across `1..=max_rows`
         // (including non-buckets, odd counts, and `m=6860` observed on
         // Qwen3.5 GDN mixed prefill).
+        // Quarter-octave bucket edges on both sides too (41, 2049, 2561, ...).
         let arbitrary_prefill_m: &[u32] = &[
-            1, 2, 3, 5, 7, 17, 31, 32, 33, 37, 48, 63, 65, 96, 127, 137, 192, 255, 257, 513, 1023,
-            1966, 2945, 4095, 4097, 6859, 6860, 8191, 8192,
+            1, 2, 3, 5, 7, 17, 31, 32, 33, 37, 40, 41, 48, 49, 63, 65, 80, 81, 96, 127, 137, 192,
+            255, 257, 513, 1023, 1966, 2048, 2049, 2051, 2560, 2561, 2945, 3584, 3585, 4095, 4097,
+            5121, 6859, 6860, 7169, 8191, 8192,
         ];
 
         #[cfg(feature = "rocm")]
@@ -2176,7 +2182,7 @@ mod resolve_coverage_tests {
                     )
                 })
                 .collect();
-            for &m_seen in arbitrary_prefill_m.iter().filter(|&&m| m <= np2_max_rows) {
+            for m_seen in 1..=np2_max_rows {
                 let key = select_instantiation_key(
                     &tuning,
                     Some(&route_tables[0]),
