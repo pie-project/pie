@@ -21,6 +21,7 @@ use crate::codegen::fault::M3_THREADS_EXCEEDED;
 use crate::codegen::lane_scratch::LANE_SCRATCH;
 use crate::codegen::op_view::{OpView, result_bases};
 use crate::codegen::slots::Slots;
+use crate::codegen::temporary::{TemporaryNeed, ValueTemporary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -142,10 +143,17 @@ pub fn reduce_dispatch_levels(last: u32) -> Vec<u32> {
     (0..reduce_levels(last)).step_by(2).collect()
 }
 
+/// A reduction the runtime folds through word planes of the temporaries
+/// (`m1_reduce_*_part`, `m4_reduce_partial`).
+#[must_use]
+pub const fn is_plane_reduce(tag: u8) -> bool {
+    matches!(tag, tags::REDUCE_SUM | tags::REDUCE_MAX | tags::REDUCE_MIN)
+}
+
 #[must_use]
 pub fn op_step_kind(tag: u8, pred_tag: u8, argmax_over_f32: bool) -> StepKind {
     match tag {
-        tags::REDUCE_SUM | tags::REDUCE_MAX | tags::REDUCE_MIN => StepKind::Reduce,
+        tag if is_plane_reduce(tag) => StepKind::Reduce,
         tags::REDUCE_ARGMAX => {
             if argmax_over_f32 {
                 StepKind::Argmax
@@ -647,6 +655,11 @@ inline uint m4_spread_index(const M4Spread s, const M1ValueDesc bd0, const M1Val
 
 const MAX_SPLIT_REDUCTIONS: usize = 64;
 
+/// The most groups the host dispatches for a streamed step, so the most
+/// candidates an argmax keeps a row.
+pub const STREAMED_MAX_GROUPS: u32 = 64;
+pub const ARGMAX_CANDIDATE_BYTES: u64 = 16;
+
 /// A select's state and histograms in the region's temporaries: the
 /// runtime's `M4_SEL_BYTES` (16 rows of 3200 bytes).
 const SELECT_BYTES: usize = 16 * 3200;
@@ -662,28 +675,55 @@ pub const fn is_streamed_select(tag: u8, pred_tag: u8) -> bool {
         )
 }
 
-/// What the streamed form of `plan`'s region `region` takes of a lane's
-/// temporary area: each select's [`SELECT_BYTES`] at its bottom, and above
-/// them the split reductions' planes in what the whole-value rule leaves
-/// (`m4_plane_bytes`).
+/// The streamed kernel's select state, split planes, and launch workspaces.
 #[must_use]
-pub fn streamed_temporary_need(
+pub fn streamed_temporary_needs(
     plan: &crate::codegen::launch::LaunchStagePlan,
     region: usize,
-) -> crate::codegen::temporary::TemporaryNeed {
-    let selects = plan.fused.get(region).map_or(0, |region| {
-        region
-            .nodes
-            .iter()
-            .filter_map(|&node| plan.ops.get(node as usize))
-            .filter(|op| is_streamed_select(op.tag, op.pred_tag))
-            .count()
-    });
-    crate::codegen::temporary::TemporaryNeed {
-        fixed: (selects * SELECT_BYTES) as u64,
-        per_row: None,
-        above_whole: true,
+    steps: impl Iterator<Item = (StepKind, u32)>,
+) -> Vec<TemporaryNeed> {
+    let Some(region) = plan.fused.get(region) else {
+        return Vec::new();
+    };
+    let ops = region
+        .nodes
+        .iter()
+        .filter_map(|&node| plan.ops.get(node as usize));
+    let selects = ops
+        .clone()
+        .filter(|op| is_streamed_select(op.tag, op.pred_tag))
+        .count();
+    let select_bytes = (selects * SELECT_BYTES) as u64;
+    let mut needs = Vec::new();
+    if select_bytes != 0 {
+        needs.push(TemporaryNeed {
+            fixed: select_bytes,
+            ..TemporaryNeed::default()
+        });
     }
+    // A split reduction may share a Wide dispatch. Bound those planes by the
+    // number of eligible op tags, including any that the emitter ran as Reduce.
+    // m4_plane_bytes divides the available space into equal aligned planes.
+    let reductions = ops
+        .filter(|op| is_plane_reduce(op.tag))
+        .filter_map(|op| op.args.first().copied())
+        .collect::<Vec<_>>();
+    let planes = reductions.len().min(MAX_SPLIT_REDUCTIONS) as u64;
+    needs.extend(reductions.into_iter().map(|value| TemporaryNeed {
+        fixed: select_bytes,
+        ..TemporaryNeed::for_value(value, ValueTemporary::SplitReduction(planes))
+    }));
+    needs.extend(steps.filter_map(|(kind, input)| {
+        let need = match kind {
+            StepKind::Reduce => ValueTemporary::RowReduction,
+            StepKind::Argmax => {
+                ValueTemporary::Rows(u64::from(STREAMED_MAX_GROUPS) * ARGMAX_CANDIDATE_BYTES)
+            }
+            _ => return None,
+        };
+        Some(TemporaryNeed::for_value(input, need))
+    }));
+    needs
 }
 
 enum Plan {
@@ -1474,6 +1514,8 @@ pub fn emit_streamed_region(
             "    ptir_m1_execute_part({}u, status, descriptors, lane_params + {node}, {}, {}, {}, {}, {}, temporary, m4_gtid, m4_gthreads);\n",
             op.tag, slots.a0, slots.a1, slots.a2, slots.o0, slots.o1
         );
+        // Reductions dispatch and size scratch from the descriptor the shader reads.
+        let input = op.args.first().copied().unwrap_or(base);
         let plan = match kind {
             StepKind::Single if is_streamed_select(op.tag, op.pred_tag) => Plan::Select {
                 node: node_u32,
@@ -1562,9 +1604,8 @@ pub fn emit_streamed_region(
                 Plan::Single(body)
             }
             StepKind::Reduce => {
-                let input = reads.first().copied().unwrap_or(base);
                 let dtype = wire_dtype(value_types, input).unwrap_or(3);
-                let len = key_of(op.args.first().copied().unwrap_or(input));
+                let len = key_of(input);
                 let two_level = format!(
                     "    m4_reduce_two_levels({}u, {}, {}, temporary, descriptors[lane_params[{node}].a0], step.level, m4_group.x, m3_tid, m3_threads, m3_tgbuf, m4_simd_lane, m4_simd_id);\n",
                     op.tag, slots.a0, slots.o0
@@ -1585,14 +1626,14 @@ pub fn emit_streamed_region(
                     "    if (step.level == 0u) m4_gumbel_partial({}, {}, {}, {}, temporary, descriptors[lane_params[{node}].a0], descriptors[lane_params[{node}].a1], descriptors[lane_params[{node}].a2], descriptors[lane_params[{node}].imm], m4_group.x, m4_groups.x, m3_tid, m3_threads, m3_tgbuf);\n    else {{ if (m4_group.x != 0) return; m4_argmax_final(temporary, {}, descriptors[lane_params[{node}].a0], step.groups, m3_tid, m3_threads, m3_tgbuf); }}\n",
                     slots.a0, slots.a1, slots.a2, slots.o1, slots.o0
                 ),
-                input: reads.first().copied().unwrap_or(base),
+                input,
             },
             StepKind::Argmax => Plan::Argmax {
                 text: format!(
                     "    if (step.level == 0u) m4_argmax_partial({}, temporary, descriptors[lane_params[{node}].a0], m4_group.x, m4_groups.x, m3_tid, m3_threads, m3_tgbuf);\n    else {{ if (m4_group.x != 0) return; m4_argmax_final(temporary, {}, descriptors[lane_params[{node}].a0], step.groups, m3_tid, m3_threads, m3_tgbuf); }}\n",
                     slots.a0, slots.o0
                 ),
-                input: reads.first().copied().unwrap_or(base),
+                input,
             },
             StepKind::Partial => unreachable!("op_step_kind never answers Partial"),
         };
@@ -1847,12 +1888,13 @@ pub fn emit_streamed_region(
                 two_level,
             } => {
                 if *split && planes_used < split_count {
-                    if sched.open.is_none() && sched.reads_pending(&[*input]) {
+                    let source = sched.alias.resolve(*input);
+                    if sched.open.is_none() && sched.reads_pending(&[source]) {
                         sched.flush_pending();
                     }
                     sched.ensure_open(*input, StepKind::Partial, len, |o| {
                         o.len.as_ref().is_none_or(|l| l == len)
-                            && !o.prologue_writes.contains(input)
+                            && !o.prologue_writes.contains(&source)
                     });
                     sched.close_loop();
                     let plane = planes_used;
