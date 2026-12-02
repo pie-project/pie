@@ -1234,6 +1234,8 @@ struct StageBuilder<'a> {
     stage: u32,
     new_params: Vec<poem_ir::Param>,
     param_map: BTreeMap<u32, u32>,
+    /// Whether a value of the whole trace reads each param.
+    read: Vec<bool>,
     new_caches: Vec<poem_ir::CacheRow>,
     cache_map: BTreeMap<u32, u32>,
     new_banks: Vec<poem_ir::BankDecl>,
@@ -1250,6 +1252,26 @@ struct StageBuilder<'a> {
 }
 
 impl<'a> StageBuilder<'a> {
+    /// Carries in, right behind the weight `p` (where a loader looks for
+    /// them: `poem_ir::residency::leads`), the planes stored beside it
+    /// (`name.scales`, `name.biases`, ...) that no value of the whole trace
+    /// reads on its own: a loader pairs them with their weight by name, so a
+    /// stage holding the weight holds them too.
+    fn carry_planes(&mut self, p: u32) {
+        let stem = format!("{}.", self.whole.params[p as usize].name);
+        for (at, plane) in self.whole.params.iter().enumerate() {
+            let at = at as u32;
+            if self.read[at as usize]
+                || self.param_map.contains_key(&at)
+                || !plane.name.starts_with(&stem)
+            {
+                continue;
+            }
+            self.param_map.insert(at, self.new_params.len() as u32);
+            self.new_params.push(plane.clone());
+        }
+    }
+
     fn new(whole: &'a Trace, val_stage: &'a [Option<u32>], stage: u32) -> Self {
         Self {
             whole,
@@ -1257,6 +1279,15 @@ impl<'a> StageBuilder<'a> {
             stage,
             new_params: Vec::new(),
             param_map: BTreeMap::new(),
+            read: {
+                let mut read = vec![false; whole.params.len()];
+                for v in &whole.values {
+                    if let Def::Weight(p) = v.def {
+                        read[p as usize] = true;
+                    }
+                }
+                read
+            },
             new_caches: Vec::new(),
             cache_map: BTreeMap::new(),
             new_banks: Vec::new(),
@@ -1317,12 +1348,15 @@ impl<'a> StageBuilder<'a> {
                 Def::Bank(mapped_b)
             }
             Def::Weight(p) => {
-                let mapped_p = *self.param_map.entry(*p).or_insert_with(|| {
-                    let next = self.new_params.len() as u32;
+                if let Some(&mapped_p) = self.param_map.get(p) {
+                    Def::Weight(mapped_p)
+                } else {
+                    let mapped_p = self.new_params.len() as u32;
+                    self.param_map.insert(*p, mapped_p);
                     self.new_params.push(self.whole.params[*p as usize].clone());
-                    next
-                });
-                Def::Weight(mapped_p)
+                    self.carry_planes(*p);
+                    Def::Weight(mapped_p)
+                }
             }
             Def::Cache(c) => {
                 let mapped_c = *self.cache_map.entry(*c).or_insert_with(|| {
