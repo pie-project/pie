@@ -816,6 +816,12 @@ impl Run<'_> {
     }
 
     fn linear(&mut self, op: &Linear) -> Result<(), crate::kernels_metal::Error> {
+        // A routed bank whose experts the pool does not all seat has the
+        // experts this fire routes to seated first: its select reads slots
+        // only, never a window over the serving file.
+        if let Linear::MoeSelect { bank, routes, .. } = op {
+            self.fill_routed(*bank, *routes)?;
+        }
         // The register expert tiles' grouping landed the riding shared
         // expert's gate.
         if let Linear::Matmul { y, .. } = op
@@ -1665,5 +1671,52 @@ impl Run<'_> {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
         }
+    }
+}
+
+impl Run<'_> {
+    /// Seats the experts this fire's `routes` name of routed bank `bank`,
+    /// where its select must have them seated first ([`crate::run::ExpertFill`]):
+    /// the routes are read back to the host, every earlier part of the fire
+    /// landed, so the fill reuses no slot a frame in flight reads. CUDA's
+    /// staged experts read their routes the same way
+    /// (`engine::chunk::routed_experts`). A dry walk reads no routes and
+    /// seats nothing.
+    fn fill_routed(
+        &self,
+        bank: poem_ir::ValueId,
+        routes: poem_ir::ValueId,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        const OP: &str = "linear.moe_select";
+        let Some(fill) = self.expert_fill() else {
+            return Ok(());
+        };
+        let Some(poem_ir::Def::Weight(param)) = self.values().get(bank.0 as usize).map(|d| &d.def)
+        else {
+            return Ok(());
+        };
+        let param = *param as usize;
+        let Some(experts) = fill.experts(param) else {
+            return Ok(());
+        };
+        if self.is_dry() {
+            return Ok(());
+        }
+        let routes = self.tensor(routes)?;
+        let count = routes.rows as usize * routes.width as usize;
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = self.host_read(OP, routes, count * 4)?;
+        let picked: Vec<i32> = bytes
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let named = engine::chunk::routed_experts(&picked, experts);
+        if named.is_empty() {
+            return Ok(());
+        }
+        crate::run::seat_routed(fill, param, &named)
+            .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })
     }
 }

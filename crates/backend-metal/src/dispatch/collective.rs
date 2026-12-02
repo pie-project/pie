@@ -373,7 +373,7 @@ impl Run<'_> {
     /// The host bytes of `t` for a host-bridged collective, the device
     /// drained first: read in place where its buffer is shared, else blitted
     /// through the shell's shared staging (an arena slot is private).
-    fn host_read(
+    pub(super) fn host_read(
         &self,
         op: &'static str,
         t: crate::kernels_metal::Tensor,

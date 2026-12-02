@@ -32,6 +32,7 @@ use engine::frame::{Demand, Enqueued as EnqueuedPhase, Prepared as PreparedPhase
 use engine::runahead::Runahead;
 use eta_ir::registry::Stage;
 
+mod expert_fill;
 mod harvest;
 mod pipelines;
 mod programs;

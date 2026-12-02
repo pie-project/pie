@@ -198,6 +198,78 @@ pub(crate) struct HostStaging<'c> {
     pub ran: &'c std::cell::Cell<u64>,
 }
 
+/// What seats a routed bank's experts by a fire's routes before its select
+/// reads them, where the pool does not seat every expert of the bank: no
+/// GPU read on Metal reaches a window over the serving file past memory, so
+/// a layer whose experts are not all seated is filled from the file first
+/// (CUDA's staged experts, on the weight cache's floor ring).
+pub(crate) trait ExpertFill {
+    /// The experts of routed bank `param`, where its select must have the
+    /// experts its routes name seated first; `None` where every expert is
+    /// seated, or no cache streams it.
+    fn experts(&self, param: usize) -> Option<u32>;
+    /// Seats `experts` (ascending, each once) of bank `param` and points its
+    /// table at them: every earlier part of this fire has landed.
+    fn fill(&self, param: usize, experts: &[i32]) -> std::result::Result<(), String>;
+    /// The first of `experts` (bank `param`'s, just filled) a piece of
+    /// which no slot holds: the host's record of the seats, so a select
+    /// never reads past every slot.
+    fn unseated(&self, param: usize, experts: &[i32]) -> Option<i32>;
+}
+
+/// Seats `experts` of routed bank `param` through `fill` and refuses, naming
+/// the expert, where any is left without a slot: a select reads a fire's
+/// routed experts from slots only, never a window over the serving file.
+pub(crate) fn seat_routed(
+    fill: &dyn ExpertFill,
+    param: usize,
+    experts: &[i32],
+) -> std::result::Result<(), String> {
+    fill.fill(param, experts)?;
+    match fill.unseated(param, experts) {
+        None => Ok(()),
+        Some(expert) => Err(format!(
+            "the select of routed bank param {param} reads expert {expert}, which no slot holds \
+             after its fill: a fire's routed experts are read from slots only, never a window \
+             over the serving file"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::{ExpertFill, seat_routed};
+
+    /// A fill that seats every expert but `drops`.
+    struct Fill {
+        drops: Option<i32>,
+    }
+
+    impl ExpertFill for Fill {
+        fn experts(&self, _: usize) -> Option<u32> {
+            Some(8)
+        }
+        fn fill(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn unseated(&self, _: usize, experts: &[i32]) -> Option<i32> {
+            experts.iter().copied().find(|e| Some(*e) == self.drops)
+        }
+    }
+
+    #[test]
+    fn a_routed_expert_left_without_a_slot_is_refused_by_name() {
+        assert!(seat_routed(&Fill { drops: None }, 7, &[1, 3, 6]).is_ok());
+        let refused = seat_routed(&Fill { drops: Some(3) }, 7, &[1, 3, 6]).unwrap_err();
+        assert!(
+            refused.contains("param 7") && refused.contains("expert 3"),
+            "{refused}"
+        );
+        // An expert the fire does not route to is not asked after.
+        assert!(seat_routed(&Fill { drops: Some(4) }, 7, &[1, 3, 6]).is_ok());
+    }
+}
+
 pub struct Run<'c> {
     ctx: &'c Ctx<'c>,
 
@@ -238,6 +310,9 @@ pub struct Run<'c> {
     /// blits a private operand through: the device that mints it and the
     /// buffer it keeps across fires.
     host_staging: Option<HostStaging<'c>>,
+    /// What seats a routed bank's experts by this fire's routes
+    /// ([`ExpertFill`]); `None` where the pool seats every expert.
+    expert_fill: Option<&'c dyn ExpertFill>,
     /// The tensor-parallel group this walk's collectives exchange through.
     #[cfg(target_vendor = "apple")]
     tp: Option<&'c crate::tp::TpGroup>,
@@ -423,6 +498,7 @@ impl<'c> Run<'c> {
             dry: false,
             host_comm: None,
             host_staging: None,
+            expert_fill: None,
             #[cfg(target_vendor = "apple")]
             tp: None,
             tp_rank: 0,
@@ -480,6 +556,18 @@ impl<'c> Run<'c> {
     pub(crate) fn with_host_staging(mut self, staging: Option<HostStaging<'c>>) -> Self {
         self.host_staging = staging;
         self
+    }
+
+    /// Attaches what seats a routed bank's experts by this fire's routes
+    /// before its select reads them ([`ExpertFill`]).
+    #[must_use]
+    pub(crate) fn with_expert_fill(mut self, fill: Option<&'c dyn ExpertFill>) -> Self {
+        self.expert_fill = fill;
+        self
+    }
+
+    pub(crate) fn expert_fill(&self) -> Option<&'c dyn ExpertFill> {
+        self.expert_fill
     }
 
     /// A shared (host-visible) buffer of at least `bytes`, bound: the handle
