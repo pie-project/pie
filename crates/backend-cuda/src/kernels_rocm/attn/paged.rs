@@ -167,165 +167,6 @@ fn decode_waves(group: u32, head_dim: u32) -> u32 {
         .unwrap_or(1)
 }
 
-/// Whether the matrix-core decode weighs values on the matrix core too (`PVM`).
-#[must_use]
-pub const fn mfma_pvm(group: u32, head_dim: u32) -> bool {
-    32 * group > head_dim || 8 * group + head_dim / 4 >= 128
-}
-
-/// Shared-memory bytes required by vector `paged_decode`.
-#[must_use]
-const fn decode_vec_lds_bytes(group: u32, head_dim: u32, waves: u32) -> u64 {
-    (group as u64 * head_dim as u64 * (1 + waves as u64) + 2 * waves as u64 * group as u64) * 4
-}
-
-fn decode_mfma_entry(
-    head_dim: u32,
-    group: u32,
-    hnd_layout: bool,
-    waves: u32,
-    pvm: bool,
-    fp8: bool,
-    masked: bool,
-) -> String {
-    let hnd = if hnd_layout { "true" } else { "false" };
-    format!(
-        "::pie::attn::paged_decode_mfma<{head_dim}, {group}, {hnd}, {waves}, true, {pvm}, {fp8}, {masked}>"
-    )
-}
-
-fn decode_vec_entry(
-    head_dim: u32,
-    group: u32,
-    waves: u32,
-    hnd_layout: bool,
-    fp8: bool,
-    masked: bool,
-) -> String {
-    let hnd = if hnd_layout { "true" } else { "false" };
-    format!("::pie::attn::paged_decode<{head_dim}, {group}, {waves}, {hnd}, {fp8}, {masked}>")
-}
-
-fn merge_entry(head_dim: u32) -> String {
-    format!("::pie::attn::merge_partials<{head_dim}>")
-}
-
-/// A built-in `attn/paged.hip` instantiation resolved ahead of serving.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PagedKernel {
-    pub entry: String,
-}
-
-impl PagedKernel {
-    pub fn load(&self) -> Result<(), Error> {
-        kernel(FILE, &self.entry).load()
-    }
-}
-
-/// All built-in decode and merge instantiations reachable for a trace's
-/// `Attn::Paged` geometry across every runtime work-item count (`waves` = 4
-/// and 8 where both are reachable, plus `merge_partials` for split-KV fires).
-#[must_use]
-pub fn preload_decode_entries(
-    head_dim: u32,
-    group: u32,
-    hnd_layout: bool,
-    fp8: bool,
-    masked: bool,
-) -> Vec<PagedKernel> {
-    if !matches!(head_dim, 64 | 128 | 256 | 512) || group == 0 {
-        return Vec::new();
-    }
-    let mut entries = Vec::new();
-    if group <= 16 && head_dim.is_multiple_of(32) {
-        let pvm = mfma_pvm(group, head_dim);
-        let waves_choices: &[u32] = if pvm && head_dim > 128 { &[4] } else { &[4, 8] };
-        for &waves in waves_choices {
-            entries.push(PagedKernel {
-                entry: decode_mfma_entry(head_dim, group, hnd_layout, waves, pvm, fp8, masked),
-            });
-        }
-    } else {
-        let waves = decode_waves(group, head_dim);
-        if decode_vec_lds_bytes(group, head_dim, waves) <= 65_536 {
-            entries.push(PagedKernel {
-                entry: decode_vec_entry(head_dim, group, waves, hnd_layout, fp8, masked),
-            });
-        }
-    }
-    entries.push(PagedKernel {
-        entry: merge_entry(head_dim),
-    });
-    entries
-}
-
-/// Built-in prefill and merge instantiations reachable for a trace's
-/// `Attn::Paged` geometry.
-#[must_use]
-pub fn preload_prefill_entries(
-    head_dim: u32,
-    hnd_layout: bool,
-    causal: bool,
-    fp8: bool,
-    masked: bool,
-    selected: bool,
-    has_rel: bool,
-) -> Vec<PagedKernel> {
-    if !matches!(head_dim, 64 | 128 | 256 | 512) {
-        return Vec::new();
-    }
-    let hnd = if hnd_layout { "true" } else { "false" };
-    let causal_str = if causal { "true" } else { "false" };
-    let mut entries = Vec::new();
-    if selected {
-        if matches!(head_dim, 128 | 256) && causal && !fp8 {
-            entries.push(PagedKernel {
-                entry: format!("::pie::attn::paged_prefill_selected<{head_dim}, {hnd}>"),
-            });
-            entries.push(PagedKernel {
-                entry: merge_entry(head_dim),
-            });
-        }
-        return entries;
-    }
-    if masked {
-        if !fp8 && !has_rel {
-            if matches!(head_dim, 128 | 256) {
-                if causal {
-                    entries.push(PagedKernel {
-                        entry: format!("::pie::attn::paged_prefill_unmasked_of<{head_dim}, {hnd}>"),
-                    });
-                }
-                entries.push(PagedKernel {
-                    entry: format!(
-                        "::pie::attn::paged_prefill_masked<{head_dim}, {hnd}, {causal_str}>"
-                    ),
-                });
-            } else {
-                entries.push(PagedKernel {
-                    entry: format!("::pie::attn::paged_prefill_wide_masked<{head_dim}, {hnd}>"),
-                });
-            }
-            entries.push(PagedKernel {
-                entry: merge_entry(head_dim),
-            });
-        }
-        return entries;
-    }
-    let family = if matches!(head_dim, 128 | 256) {
-        "paged_prefill"
-    } else {
-        "paged_prefill_wide"
-    };
-    entries.push(PagedKernel {
-        entry: format!("::pie::attn::{family}<{head_dim}, {hnd}, {causal_str}, {fp8}>"),
-    });
-    entries.push(PagedKernel {
-        entry: merge_entry(head_dim),
-    });
-    entries
-}
-
 /// The grid a decode plan may fill without splitting the kv: a few blocks
 /// per CU, over the kv heads each request launches.
 #[must_use]
@@ -413,6 +254,7 @@ pub fn decode(
             args.lse = lse;
         }
     }
+    let hnd = if shape.hnd_layout { "true" } else { "false" };
     let fp8 = kv::native_e4m3(pool);
     // The matrix-core decode takes a group within one 16-column tile; a
     // wider group takes the vector decode.
@@ -432,7 +274,8 @@ pub fn decode(
         // G=16): there the matrix core's accumulator tiles sit in the
         // AGPRs, the round's value rows staged in LDS a column half at a
         // time past 256-wide heads.
-        let pvm = mfma_pvm(group, shape.head_dim);
+        let (g, d) = (group, shape.head_dim);
+        let pvm = 32 * g > d || 8 * g + d / 4 >= 128;
         // Eight wavefronts, or four (three or four blocks a CU, not one)
         // once the grid is two blocks a CU; four where the staged rows are
         // 256 columns wide.
@@ -442,14 +285,10 @@ pub fn decode(
             8
         };
         (
-            decode_mfma_entry(
+            format!(
+                "::pie::attn::paged_decode_mfma<{}, {group}, {hnd}, {waves}, true, {pvm}, {fp8}, {}>",
                 shape.head_dim,
-                group,
-                shape.hnd_layout,
-                waves,
-                pvm,
-                fp8,
-                mask.is_some(),
+                mask.is_some()
             ),
             64 * waves,
         )
@@ -458,7 +297,9 @@ pub fn decode(
         // `paged_decode` declares `__shared__ float qs[G][D]`, `part_m/part_l[WAVES][G]`,
         // and `part_o[WAVES][G][D]`; refuse before HIPRTC if LDS exceeds the 64 KiB cap
         // (e.g. `hd=512, group=64` wants 262,656 B and must route through prefill).
-        let lds_bytes = decode_vec_lds_bytes(group, shape.head_dim, waves);
+        let lds_bytes = (u64::from(group) * u64::from(shape.head_dim) * (1 + u64::from(waves))
+            + 2 * u64::from(waves) * u64::from(group))
+            * 4;
         if lds_bytes > 65_536 {
             return Err(refuse(
                 op,
@@ -470,13 +311,10 @@ pub fn decode(
             ));
         }
         (
-            decode_vec_entry(
+            format!(
+                "::pie::attn::paged_decode<{}, {group}, {waves}, {hnd}, {fp8}, {}>",
                 shape.head_dim,
-                group,
-                waves,
-                shape.hnd_layout,
-                fp8,
-                mask.is_some(),
+                mask.is_some()
             ),
             64 * waves,
         )
@@ -791,8 +629,11 @@ fn merge(ctx: &Ctx, op: &'static str, parts: &Partials) -> Result<(), Error> {
     }
     ctx.fire(
         op,
-        Fire::at(kernel(FILE, &merge_entry(parts.head_dim)))
-            .apply(Launch::grid([blocks, 1, 1], [256, 1, 1])),
+        Fire::at(kernel(
+            FILE,
+            &format!("::pie::attn::merge_partials<{}>", parts.head_dim),
+        ))
+        .apply(Launch::grid([blocks, 1, 1], [256, 1, 1])),
         &[
             ArgValue::Ptr(parts.parts),
             ArgValue::Ptr(parts.part_lse),
@@ -805,98 +646,4 @@ fn merge(ctx: &Ctx, op: &'static str, parts: &Partials) -> Result<(), Error> {
             ctx.stage(),
         ],
     )
-}
-
-#[cfg(test)]
-mod preload_tests {
-    use super::*;
-
-    #[test]
-    fn decode_preload_covers_both_waves_for_non_pvm_wide_and_single_wave_for_pvm_gt_128() {
-        let q35: Vec<String> = preload_decode_entries(256, 4, false, false, true)
-            .into_iter()
-            .map(|k| k.entry)
-            .collect();
-        assert_eq!(
-            q35,
-            vec![
-                "::pie::attn::paged_decode_mfma<256, 4, false, 4, true, false, false, true>",
-                "::pie::attn::paged_decode_mfma<256, 4, false, 8, true, false, false, true>",
-                "::pie::attn::merge_partials<256>",
-            ]
-        );
-
-        let gemma_256: Vec<String> = preload_decode_entries(256, 8, false, false, true)
-            .into_iter()
-            .map(|k| k.entry)
-            .collect();
-        assert_eq!(
-            gemma_256,
-            vec![
-                "::pie::attn::paged_decode_mfma<256, 8, false, 4, true, true, false, true>",
-                "::pie::attn::merge_partials<256>",
-            ]
-        );
-
-        let gemma_512: Vec<String> = preload_decode_entries(512, 4, false, false, true)
-            .into_iter()
-            .map(|k| k.entry)
-            .collect();
-        assert_eq!(
-            gemma_512,
-            vec![
-                "::pie::attn::paged_decode_mfma<512, 4, false, 4, true, true, false, true>",
-                "::pie::attn::merge_partials<512>",
-            ]
-        );
-
-        let wide_gqa: Vec<String> = preload_decode_entries(512, 64, false, false, false)
-            .into_iter()
-            .map(|k| k.entry)
-            .collect();
-        assert_eq!(wide_gqa, vec!["::pie::attn::merge_partials<512>"]);
-    }
-
-    #[test]
-    fn prefill_preload_matches_masked_and_unmasked_families() {
-        let masked_256: Vec<String> =
-            preload_prefill_entries(256, false, true, false, true, false, false)
-                .into_iter()
-                .map(|k| k.entry)
-                .collect();
-        assert_eq!(
-            masked_256,
-            vec![
-                "::pie::attn::paged_prefill_unmasked_of<256, false>",
-                "::pie::attn::paged_prefill_masked<256, false, true>",
-                "::pie::attn::merge_partials<256>",
-            ]
-        );
-
-        let wide_512: Vec<String> =
-            preload_prefill_entries(512, false, true, false, true, false, false)
-                .into_iter()
-                .map(|k| k.entry)
-                .collect();
-        assert_eq!(
-            wide_512,
-            vec![
-                "::pie::attn::paged_prefill_wide_masked<512, false>",
-                "::pie::attn::merge_partials<512>",
-            ]
-        );
-
-        let plain_128: Vec<String> =
-            preload_prefill_entries(128, false, true, false, false, false, false)
-                .into_iter()
-                .map(|k| k.entry)
-                .collect();
-        assert_eq!(
-            plain_128,
-            vec![
-                "::pie::attn::paged_prefill<128, false, true, false>",
-                "::pie::attn::merge_partials<128>",
-            ]
-        );
-    }
 }

@@ -244,6 +244,14 @@ pub struct Shell {
     /// The target arming fires is past its kind's widest bucket
     /// (`record::Fire::cold`).
     arm_cold: bool,
+    /// Sizing-walk toggle: prepare the synthetic fire as unpadded/eager
+    /// (`bodied = false`, `fire.capture = false`) so unpadded lane counts and
+    /// eager attention schedules resolve every reachable instantiation at load.
+    size_force_eager: bool,
+    /// Sizing-walk toggle: omit Tier-1 `.poem` packs during the built-in arm
+    /// resolution sub-pass so every built-in fallback arm resolves through the
+    /// real dispatch graph without hardcoding kernel lists.
+    size_bypass_packs: bool,
     /// How the arming fire's lanes treat their recurrent rows: a buffering
     /// treatment is recorded with lanes that land and replay nothing.
     arm_rs: record::RsBody,

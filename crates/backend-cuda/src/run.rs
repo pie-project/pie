@@ -737,6 +737,10 @@ pub struct Run<'c> {
 
     /// Loaded Layer-1 binaries and Layer-2 `.so`/static plugins for this Shell.
     packs: Option<&'c crate::plugins::LoadedPacks>,
+    /// Sizing-only mode: bypass Tier-1 `.poem` primitives (and covers whose
+    /// interior nodes all hold arena slots) so built-in fallback arms resolve
+    /// deterministically at load.
+    resolving_builtins: bool,
 
     /// This rank's expert-parallel group, where the trace dispatches.
     ep: Option<&'c crate::ep::EpRank>,
@@ -828,6 +832,7 @@ impl<'c> Run<'c> {
             expert: &[],
             regions: &crate::synth::NONE,
             packs: None,
+            resolving_builtins: false,
             ep: None,
             host_comm: HostCommMode::Disabled,
             gpu_comm: GpuCommMode::Disabled,
@@ -853,6 +858,16 @@ impl<'c> Run<'c> {
     pub fn packs(mut self, packs: &'c crate::plugins::LoadedPacks) -> Self {
         self.packs = Some(packs);
         self
+    }
+
+    #[must_use]
+    pub fn resolving_builtins(mut self, yes: bool) -> Self {
+        self.resolving_builtins = yes;
+        self
+    }
+
+    pub(crate) fn resolving_builtins_on(&self) -> bool {
+        self.resolving_builtins
     }
 
     pub(crate) fn loaded_packs(&self) -> Option<&'c crate::plugins::LoadedPacks> {

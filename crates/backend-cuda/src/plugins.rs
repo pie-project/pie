@@ -292,6 +292,29 @@ impl ParamPack {
     }
 }
 
+/// Number of concurrent per-stream `step_prepare` plan slots carved inside
+/// `ctx.scratch_stream("poem.step_plan.pool")` so multi-window / alternating
+/// layers reuse prepared plans while unseen serving keys never decline on late
+/// buffer allocation.
+#[cfg(feature = "device")]
+const STEP_PLAN_SLOTS: usize = 8;
+
+#[cfg(feature = "device")]
+#[derive(Clone, Copy, Default)]
+struct PlanResources {
+    step_plan: Option<(u64, usize)>,
+    scratch_ptr: u64,
+    zeroed_ptr: u64,
+}
+
+#[cfg(feature = "device")]
+#[derive(Default)]
+struct StepPlanPoolState {
+    slot_of: HashMap<(u64, String), usize>,
+    next_slot: HashMap<u64, usize>,
+    written: HashMap<(u64, usize), (String, PreparedStepWriter)>,
+}
+
 /// Runtime container of all loaded Layer-1 binaries, v6 `.poem` `configure(call, dev)`
 /// plans/JIT modules, and Layer-2 `.so`/static plugins for one loaded [`crate::serve::Shell`].
 pub struct LoadedPacks {
@@ -341,6 +364,12 @@ pub struct LoadedPacks {
     /// address).
     #[cfg(feature = "device")]
     dynamic_step_plans: std::sync::Mutex<HashMap<(String, u64), Buffer>>,
+    /// High-water 256-byte-aligned stride for `ctx.scratch_stream("poem.step_plan.pool")`.
+    #[cfg(feature = "device")]
+    step_plan_stride: std::sync::atomic::AtomicUsize,
+    /// Per-stream slot assignment and step-local writer tracking for `poem.step_plan.pool`.
+    #[cfg(feature = "device")]
+    step_plan_pool_state: std::sync::Mutex<StepPlanPoolState>,
     /// Dynamically grown ephemeral scratch slab for direct primitive dispatch,
     /// one per stream, for the same reason: split-KV counters and partials are
     /// window-relative rows, so two streams sharing one slab collide.
@@ -413,6 +442,10 @@ impl Default for LoadedPacks {
             prepared_step_keys: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            step_plan_stride: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "device")]
+            step_plan_pool_state: std::sync::Mutex::new(StepPlanPoolState::default()),
             #[cfg(feature = "device")]
             dynamic_scratch: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -534,6 +567,10 @@ impl LoadedPacks {
             prepared_step_keys: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
             dynamic_step_plans: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            step_plan_stride: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "device")]
+            step_plan_pool_state: std::sync::Mutex::new(StepPlanPoolState::default()),
             #[cfg(feature = "device")]
             dynamic_scratch: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "device")]
@@ -1092,6 +1129,10 @@ impl LoadedPacks {
         if let Ok(mut keys) = self.prepared_step_keys.lock() {
             keys.clear();
         }
+        #[cfg(feature = "device")]
+        if let Ok(mut st) = self.step_plan_pool_state.lock() {
+            st.written.clear();
+        }
         for slab in self.step_plans.values() {
             let Some(plugin) = self.registry.get(&slab.plugin_key) else {
                 continue;
@@ -1378,6 +1419,9 @@ impl LoadedPacks {
         call: &BoundCall,
         meta: PrimitiveMeta,
     ) -> std::result::Result<bool, KernelError> {
+        if run.resolving_builtins_on() {
+            return Ok(false);
+        }
         #[cfg(feature = "device")]
         {
             let Some(&spec_idx) = self.primitive_specs.get(call.symbol.as_str()) else {
@@ -1499,7 +1543,11 @@ impl LoadedPacks {
             let capturing = crate::device::alloc::is_capturing(stream);
             let serving = crate::device::alloc::is_serving();
 
-            let Some((scratch_override_ptr, zeroed_override_ptr)) = self.ensure_plan_resources(
+            let Some(PlanResources {
+                step_plan: step_plan_override,
+                scratch_ptr: scratch_override_ptr,
+                zeroed_ptr: zeroed_override_ptr,
+            }) = self.ensure_plan_resources(
                 run.ctx(),
                 spec_idx,
                 &cfg.base_dir,
@@ -1570,6 +1618,7 @@ impl LoadedPacks {
                 live_rows,
                 bucket_rows,
                 seq_kv_meta_ptr,
+                step_plan_override,
                 scratch_override_ptr,
                 zeroed_override_ptr,
                 meta,
@@ -2244,7 +2293,7 @@ impl LoadedPacks {
         stream: *mut c_void,
         capturing: bool,
         serving: bool,
-    ) -> std::result::Result<Option<(u64, u64)>, KernelError> {
+    ) -> std::result::Result<Option<PlanResources>, KernelError> {
         let mut needed_passes: Vec<(&str, &str, bool, u32, u32)> = Vec::new();
         if let Some(prep) = &plan.step_prepare {
             needed_passes.push((
@@ -2290,6 +2339,14 @@ impl LoadedPacks {
                     .is_some_and(|m| m.contains_key(&dyn_key));
                 if !already_dyn {
                     if capturing || serving {
+                        if serving {
+                            tracing::warn!(
+                                op,
+                                entry,
+                                rel_path,
+                                "declining Tier-1 entry during serving because no load walk compiled it"
+                            );
+                        }
                         return Ok(None);
                     }
                     // The size-only walk names what arming will ask for; it is
@@ -2353,32 +2410,83 @@ impl LoadedPacks {
             let _ = cluster;
         }
 
-        if let Some(prep) = &plan.step_prepare {
+        let step_plan_override = if let Some(prep) = &plan.step_prepare {
             let need = prep.plan_bytes.max(64) as usize;
-            let mut map = self
-                .dynamic_step_plans
-                .lock()
-                .map_err(|_| KernelError::Backend {
-                    op,
-                    detail: "dynamic_step_plans mutex poisoned".into(),
-                })?;
-            let slab = (prep.key.clone(), stream as u64);
-            let needs_alloc = map.get(&slab).is_none_or(|b| b.bytes() < need);
-            if needs_alloc {
-                if capturing || serving {
-                    return Ok(None);
+            let aligned = need.next_multiple_of(256);
+            let stride = if capturing || serving {
+                self.step_plan_stride
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            } else {
+                self.step_plan_stride
+                    .fetch_max(aligned, std::sync::atomic::Ordering::Relaxed)
+                    .max(aligned)
+            };
+            let pool_bytes = stride.saturating_mul(STEP_PLAN_SLOTS);
+            if stride >= aligned
+                && pool_bytes > 0
+                && let Ok(base) = ctx.scratch_stream(op, "poem.step_plan.pool", pool_bytes)
+                && !base.is_null()
+            {
+                let slot = {
+                    let mut st =
+                        self.step_plan_pool_state
+                            .lock()
+                            .map_err(|_| KernelError::Backend {
+                                op,
+                                detail: "step_plan_pool_state mutex poisoned".into(),
+                            })?;
+                    let s_key = stream as u64;
+                    if let Some(&existing) = st.slot_of.get(&(s_key, prep.key.clone())) {
+                        existing
+                    } else {
+                        let cur = st.next_slot.entry(s_key).or_insert(0);
+                        let chosen = *cur % STEP_PLAN_SLOTS;
+                        *cur = cur.wrapping_add(1);
+                        st.slot_of
+                            .retain(|(st_id, _), slot| !(*st_id == s_key && *slot == chosen));
+                        st.slot_of.insert((s_key, prep.key.clone()), chosen);
+                        chosen
+                    }
+                };
+                Some(((base as u64) + (slot * stride) as u64, slot))
+            } else {
+                let mut map = self
+                    .dynamic_step_plans
+                    .lock()
+                    .map_err(|_| KernelError::Backend {
+                        op,
+                        detail: "dynamic_step_plans mutex poisoned".into(),
+                    })?;
+                let slab = (prep.key.clone(), stream as u64);
+                let needs_alloc = map.get(&slab).is_none_or(|b| b.bytes() < need);
+                if needs_alloc {
+                    if capturing || serving {
+                        if serving {
+                            tracing::warn!(
+                                op,
+                                key = %prep.key,
+                                need,
+                                stride,
+                                "declining Tier-1 step_prepare during serving due to missing plan slab"
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
+                        op,
+                        detail: format!("alloc step_plan failed: {e}"),
+                    })?;
+                    if let Some(old) = map.insert(slab, buf)
+                        && let Ok(mut retired) = self.retired_slabs.lock()
+                    {
+                        retired.push(old);
+                    }
                 }
-                let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
-                    op,
-                    detail: format!("alloc step_plan failed: {e}"),
-                })?;
-                if let Some(old) = map.insert(slab, buf)
-                    && let Ok(mut retired) = self.retired_slabs.lock()
-                {
-                    retired.push(old);
-                }
+                None
             }
-        }
+        } else {
+            None
+        };
 
         let scratch_override_ptr = if plan.scratch_bytes > 0 {
             let need = plan.scratch_bytes as usize;
@@ -2451,7 +2559,11 @@ impl LoadedPacks {
             0
         };
 
-        Ok(Some((scratch_override_ptr, zeroed_override_ptr)))
+        Ok(Some(PlanResources {
+            step_plan: step_plan_override,
+            scratch_ptr: scratch_override_ptr,
+            zeroed_ptr: zeroed_override_ptr,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2635,7 +2747,11 @@ impl LoadedPacks {
             let stream = run.ctx().stream();
             let capturing = crate::device::alloc::is_capturing(stream);
             let serving = crate::device::alloc::is_serving();
-            let Some((scratch_override_ptr, zeroed_override_ptr)) = self.ensure_plan_resources(
+            let Some(PlanResources {
+                step_plan: step_plan_override,
+                scratch_ptr: scratch_override_ptr,
+                zeroed_ptr: zeroed_override_ptr,
+            }) = self.ensure_plan_resources(
                 run.ctx(),
                 spec_idx,
                 &cfg.base_dir,
@@ -2690,6 +2806,7 @@ impl LoadedPacks {
                 live_rows,
                 bucket_rows,
                 seq_kv_meta_ptr,
+                step_plan_override,
                 scratch_override_ptr,
                 zeroed_override_ptr,
                 meta,
@@ -2730,6 +2847,7 @@ impl LoadedPacks {
             live_rows,
             bucket_rows,
             0,
+            None,
             0,
             0,
             PrimitiveMeta::default(),
@@ -2751,6 +2869,7 @@ impl LoadedPacks {
         live_rows: u32,
         bucket_rows: u32,
         seq_kv_meta_ptr: u64,
+        step_plan_override: Option<(u64, usize)>,
         scratch_override_ptr: u64,
         zeroed_override_ptr: u64,
         meta: PrimitiveMeta,
@@ -2770,21 +2889,24 @@ impl LoadedPacks {
             let span = run.window().span();
             let gathered = run.window().gathered.is_some();
             let step_plan_ptr = if let Some(prep) = &plan.step_prepare {
-                let ptr = self
-                    .dynamic_step_plans
-                    .lock()
-                    .ok()
-                    .and_then(|m| {
-                        m.get(&(prep.key.clone(), run.ctx().stream() as u64))
-                            .map(Buffer::ptr)
-                    })
-                    .or_else(|| {
-                        self.step_plans
-                            .get(&prep.key)
-                            .and_then(|s| s.device.as_ref())
-                            .map(Buffer::ptr)
-                    })
-                    .unwrap_or(0);
+                let ptr = if let Some((override_ptr, _)) = step_plan_override {
+                    override_ptr
+                } else {
+                    self.dynamic_step_plans
+                        .lock()
+                        .ok()
+                        .and_then(|m| {
+                            m.get(&(prep.key.clone(), run.ctx().stream() as u64))
+                                .map(Buffer::ptr)
+                        })
+                        .or_else(|| {
+                            self.step_plans
+                                .get(&prep.key)
+                                .and_then(|s| s.device.as_ref())
+                                .map(Buffer::ptr)
+                        })
+                        .unwrap_or(0)
+                };
                 // Track the exact last writer `(stage_key, lane_offset, lanes,
                 // gathered, capture_epoch, stream)` of `prep.key`'s shared slab.
                 // On a whole-fire armed body (`run.is_whole_fire()`), every region's
@@ -2803,26 +2925,43 @@ impl LoadedPacks {
                     .kv_cache
                     .and_then(|vid| run.kv_table_and_pool(vid))
                     .map_or(0u32, |(t, _)| t + 1);
+                let stream_id = run.ctx().stream() as u64;
                 let writer = (
                     stage_key,
                     span.lane_offset,
                     span.lanes,
                     gathered,
                     capture_epoch,
-                    run.ctx().stream() as u64,
+                    stream_id,
                     kv_table_key,
                 );
-                let should_run = self
-                    .prepared_step_keys
-                    .lock()
-                    .map(|mut keys| {
-                        let same = keys.get(&prep.key).copied() == Some(writer);
-                        if !same {
-                            keys.insert(prep.key.clone(), writer);
-                        }
-                        !same
-                    })
-                    .unwrap_or(true);
+                let should_run = if let Some((_, slot)) = step_plan_override {
+                    self.step_plan_pool_state
+                        .lock()
+                        .map(|mut st| {
+                            let same = st
+                                .written
+                                .get(&(stream_id, slot))
+                                .is_some_and(|(k, w)| k == &prep.key && *w == writer);
+                            if !same {
+                                st.written
+                                    .insert((stream_id, slot), (prep.key.clone(), writer));
+                            }
+                            !same
+                        })
+                        .unwrap_or(true)
+                } else {
+                    self.prepared_step_keys
+                        .lock()
+                        .map(|mut keys| {
+                            let same = keys.get(&prep.key).copied() == Some(writer);
+                            if !same {
+                                keys.insert(prep.key.clone(), writer);
+                            }
+                            !same
+                        })
+                        .unwrap_or(true)
+                };
                 if should_run {
                     self.launch_one_pass(
                         run,
@@ -3240,6 +3379,7 @@ impl LoadedPacks {
                 live_rows,
                 bucket_rows,
                 seq_kv_meta_ptr,
+                step_plan_override,
                 scratch_override_ptr,
                 zeroed_override_ptr,
                 meta,

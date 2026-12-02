@@ -198,6 +198,7 @@ impl Shell {
             pad: self.pad,
             arming: self.arming,
             arm_cold: self.arm_cold,
+            size_bypass_packs: self.size_bypass_packs,
             golden_arm: self.golden_arm,
             cache: &mut self.cache,
             programs: &mut self.programs,
@@ -301,6 +302,7 @@ struct FireCtx<'a> {
     pad: bool,
     arming: bool,
     arm_cold: bool,
+    size_bypass_packs: bool,
     golden_arm: Golden,
     cache: &'a mut GraphCache,
     programs: &'a mut ProgramPlane,
@@ -1027,6 +1029,7 @@ impl FireCtx<'_> {
         .expert(&self.compiled.expert)
         .regions(self.regions)
         .packs(self.packs)
+        .resolving_builtins(self.size_bypass_packs)
         .ep(self.ep)
         .with_host_comm(self.host_comm)
         .with_gpu_comm(self.gpu_comm)
