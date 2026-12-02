@@ -529,9 +529,15 @@ impl Shape {
                 .params
                 .iter()
                 .any(|&p| poem_compiler::chunk::weights::packed(trace.params[p as usize].dtype));
-            for (k, &param) in bank.params.iter().enumerate() {
+            let mut counted = false;
+            for &param in &bank.params {
                 let param = param as usize;
                 let held = &trace.params[param];
+                // A scalar an expert no routed arm reads (an NVFP4 bank's
+                // input scales) is not streamed: it stays a dense weight.
+                if held.shape.len() < 2 && !streamed.contains(&param) {
+                    continue;
+                }
                 if !streamed.contains(&param) || held.shape.first().copied() != Some(experts) {
                     return None;
                 }
@@ -574,8 +580,9 @@ impl Shape {
                     piece_rows: u32::try_from(piece_rows).ok()?,
                     at: used,
                     bytes: experts * rows * row,
-                    counts: k == 0,
+                    counts: !counted,
                 });
+                counted = true;
                 used += piece;
             }
             if used > slot.bytes {

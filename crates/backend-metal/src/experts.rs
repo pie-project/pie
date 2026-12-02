@@ -11,6 +11,10 @@ pub struct Plan {
     /// The weight cache states no weight shape: every table and bank is
     /// read whole, as before the cache (a diagnostic, for comparing).
     whole_weights: bool,
+    /// The weights the cache would stream are kept apart as for it, and no
+    /// cache shape takes them: each is read whole, in place, out of its own
+    /// window (a diagnostic: the fallback a refused shape takes).
+    unclaimed: bool,
     /// The chunk the pool's recipe aims near, where not the on-device
     /// Metal profile's (a diagnostic: records cut into pieces).
     chunk_bytes: Option<u64>,
@@ -48,6 +52,19 @@ impl Plan {
     #[must_use]
     pub fn whole_weights(&self) -> bool {
         self.whole_weights
+    }
+
+    /// This plan keeping the cache's weights apart with no cache shape
+    /// taking any of them (see `unclaimed`).
+    #[must_use]
+    pub fn with_unclaimed_weights(mut self) -> Plan {
+        self.unclaimed = true;
+        self
+    }
+
+    #[must_use]
+    pub fn unclaimed_weights(&self) -> bool {
+        self.unclaimed
     }
 
     /// This plan told the runtime holds the weights (see `weights_held`).
