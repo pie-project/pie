@@ -227,12 +227,13 @@ def conv_finish(y, c, coeff):
         return y
     return ops.ssm.dyn_conv(y, coeff, c.base, 1, c.taps, c.group)
 
-def arm(d, inputs, fused, h_block, block_draft):
+def arm(d, inputs, fused, h_block, block_draft, base):
     """The drafted block's hidden rows, from the trunk's `fused` taps and
     the block's embedded `h_block`."""
     h_ctx = ops.elemwise.rmsnorm_plus_one(fused, d.hidden_norm, d.hidden_norm_eps)
     ctx_positions = inputs.positions().on(~block_draft)
-    for b in d.blocks:
+
+    def append_context(_l, b, _carried):
         a = b.attn
         hd = a.head_dim
         k = biased(ops.linear.matmul(h_ctx, a.k_proj), a.k_bias)
@@ -241,10 +242,11 @@ def arm(d, inputs, fused, h_block, block_draft):
         k = ops.elemwise.rope(k, ctx_positions, hd, a.theta, rotary.partial(a.rotary_dim))
         ops.attn.kv_append(k, v, inputs.kv(a.kv), inputs.write_page(a.kv), inputs.write_offset(a.kv))
 
+    inputs.fold_layers(d.blocks, None, append_context, base = base)
     input_block = inputs.on(block_draft)
     block_positions = inputs.positions().on(block_draft)
-    h = h_block
-    for b in d.blocks:
+
+    def block(_l, b, h):
         a = b.attn
         hd = a.head_dim
         plan = ops.attn.plan_prefill(input_block, a.q_heads, a.kv_heads, hd, b.window)
@@ -270,7 +272,9 @@ def arm(d, inputs, fused, h_block, block_draft):
             b.mlp.down,
         )
         f = conv_finish(f, b.mlp_conv, mlp_coeff)
-        h = ops.elemwise.residual_add(f, h)
+        return ops.elemwise.residual_add(f, h)
+
+    h = inputs.fold_layers(d.blocks, h_block, block, base = base)
     return ops.elemwise.rmsnorm_plus_one(h, d.norm, d.norm_eps)
 
 def plant_readout(d, logits, inputs, read, block_draft):

@@ -319,8 +319,8 @@ pub struct ChunkRecipe {
 /// states it to the engine's ring hook ([`RingLayout`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowedRow {
-    /// The model's layer; `None` for a row no layer reads (its own).
-    pub layer: Option<u32>,
+    /// The model's layer as numbered in the trace.
+    pub layer: u32,
     /// The layer's kv cache rows, in the order the buffer slot lays them.
     pub rows: Vec<RowId>,
     /// W: the rows the layer attends back over, its own included.
@@ -804,6 +804,8 @@ pub enum ChunkError {
     Uncuttable { row: RowId, bytes: u64, most: u64 },
     #[error("an expert of {bytes} bytes fits no chunk of at most {most} bytes, whole or cut")]
     Expert { bytes: u64, most: u64 },
+    #[error("windowed cache row {row:?} has no trace layer")]
+    UnnumberedWindow { row: RowId },
     #[error("the engine's ring region does not hang together: {0}")]
     Ring(String),
 }
@@ -835,22 +837,24 @@ pub fn plan_windowed(
     plan_with(trace, budgets, profile, Some(ring))
 }
 
-/// The windowed layers of `rows`, by layer (a row no layer reads its own),
-/// ascending.
-fn windowed_layers(rows: &[&TokenRow]) -> Vec<WindowedRow> {
+/// The windowed layers of `rows`, by ascending trace layer.
+fn windowed_layers(rows: &[&TokenRow]) -> Result<Vec<WindowedRow>, ChunkError> {
     let mut sorted: Vec<&TokenRow> = rows.to_vec();
-    sorted.sort_by_key(|r| (r.layer.unwrap_or(u32::MAX), r.id));
+    sorted.sort_by_key(|r| (r.layer, r.id));
     let mut out: Vec<WindowedRow> = Vec::new();
     for row in sorted {
+        let layer = row
+            .layer
+            .ok_or(ChunkError::UnnumberedWindow { row: row.id })?;
         let window = row.window.unwrap_or(0);
         match out.last_mut() {
-            Some(last) if row.layer.is_some() && last.layer == row.layer => {
+            Some(last) if last.layer == layer => {
                 last.rows.push(row.id);
                 last.window = last.window.max(window);
                 last.per_token += row.per_token();
             }
             _ => out.push(WindowedRow {
-                layer: row.layer,
+                layer,
                 rows: vec![row.id],
                 window,
                 per_token: row.per_token(),
@@ -858,7 +862,7 @@ fn windowed_layers(rows: &[&TokenRow]) -> Vec<WindowedRow> {
             }),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Checks the engine's ring answer against the layers asked about.
@@ -1043,7 +1047,7 @@ fn plan_with(
     let windowing = match ring {
         Some(hook) if !windowed.is_empty() => {
             let (bytes, runs, _) = token_layout(&windowed, page, align);
-            let layers = windowed_layers(&windowed);
+            let layers = windowed_layers(&windowed)?;
             let region = hook.ring_region(
                 &layers,
                 &WindowBufferSlot {

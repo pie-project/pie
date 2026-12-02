@@ -83,6 +83,9 @@ pub struct Facts {
     /// states no head.
     #[serde(default)]
     pub draft_depth: Option<u32>,
+    /// The first layer number reserved for a secondary stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_layer_base: Option<u32>,
 }
 
 impl Facts {

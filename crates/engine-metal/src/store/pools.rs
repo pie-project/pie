@@ -527,12 +527,10 @@ impl Rows {
                         .layers
                         .iter()
                         .zip(&windowed.region.layer_bytes)
-                        .filter_map(|(layer, &bytes)| {
-                            Some(engine::chunk::WindowedLayer {
-                                layer: layer.layer?,
-                                window: layer.window,
-                                bytes,
-                            })
+                        .map(|(layer, &bytes)| engine::chunk::WindowedLayer {
+                            layer: layer.layer,
+                            window: layer.window,
+                            bytes,
                         })
                         .collect(),
                 })

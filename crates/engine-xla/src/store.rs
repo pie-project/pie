@@ -1439,12 +1439,10 @@ impl Pools {
         let mut windowed: Vec<engine::chunk::WindowedLayer> = recipe
             .layers
             .iter()
-            .filter_map(|l| {
-                Some(engine::chunk::WindowedLayer {
-                    layer: l.layer?,
-                    window: l.window,
-                    bytes: rows * l.per_token,
-                })
+            .map(|l| engine::chunk::WindowedLayer {
+                layer: l.layer,
+                window: l.window,
+                bytes: rows * l.per_token,
             })
             .collect();
         let laid: u64 = windowed.iter().map(|l| l.bytes).sum();

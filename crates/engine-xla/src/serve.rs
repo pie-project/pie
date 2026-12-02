@@ -849,7 +849,7 @@ impl Shell {
         // packs one; the store lays its own runs around it.
         // Windowed layers as ring + buffer: the recipe
         // asks the store's ring hook where the rings lie.
-        let recipe = poem_compiler::chunk::plan_windowed(
+        let recipe = match poem_compiler::chunk::plan_windowed(
             &boot.trace,
             &budgets,
             &poem_compiler::DeviceProfile {
@@ -857,8 +857,13 @@ impl Shell {
                 ..poem_compiler::DeviceProfile::default()
             },
             &crate::store::Rings,
-        )
-        .ok();
+        ) {
+            Ok(recipe) => Some(recipe),
+            Err(why @ poem_compiler::chunk::ChunkError::UnnumberedWindow { .. }) => {
+                return Err(Fault::Recipe(why.to_string()));
+            }
+            Err(_) => None,
+        };
         let target = recipe
             .as_ref()
             .map_or(crate::store::layout::TARGET_CHUNK, |recipe| {
