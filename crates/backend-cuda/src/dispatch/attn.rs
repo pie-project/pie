@@ -1266,6 +1266,16 @@ impl Run<'_> {
                 {
                     let q_rag = self.ragged_lanes(*q);
                     let o_t = self.tensor(*o);
+                    let pool = self.pool(*cache);
+                    let q_pe_t = self.tensor(*q_pe);
+                    let rope_ok = q_pe_t.width == 0
+                        || (q_pe_t.ptr.is_multiple_of(16)
+                            && (pool.keys.dtype == dtype::Dtype::U8
+                                || pool.values.ptr.is_multiple_of(16)));
+                    let aligned16 = q_rag.data.ptr.is_multiple_of(16)
+                        && o_t.ptr.is_multiple_of(16)
+                        && pool.keys.ptr.is_multiple_of(16)
+                        && rope_ok;
                     let causal = !self.is_step_window();
                     if o_t.rows > 0
                         && q_rag.indptr.dtype == dtype::Dtype::I32
@@ -1282,10 +1292,12 @@ impl Run<'_> {
                                 poem_ir::BoundAttr::U32(0),
                                 poem_ir::BoundAttr::U32(o_t.rows),
                                 poem_ir::BoundAttr::U32(q_rag.indptr.rows - 1),
+                                poem_ir::BoundAttr::Bool(aligned16),
                             ],
                             crate::plugins::PrimitiveMeta {
                                 kv_cache: Some(*cache),
                                 kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                ragged_indptr_ptr: q_rag.indptr.ptr,
                                 live_rows: o_t.rows,
                                 ..Default::default()
                             },
@@ -1510,6 +1522,8 @@ impl Run<'_> {
                 {
                     let q_rag = self.ragged_lanes(*q);
                     let sel_t = self.tensor(*selection);
+                    let aligned16 =
+                        q_rag.data.ptr.is_multiple_of(16) && self.pool(*keys).keys.ptr.is_multiple_of(16);
                     if sel_t.rows > 0
                         && q_rag.indptr.dtype == dtype::Dtype::I32
                         && q_rag.indptr.rows > 1
@@ -1525,10 +1539,12 @@ impl Run<'_> {
                                 poem_ir::BoundAttr::U32(*ratio),
                                 poem_ir::BoundAttr::U32(sel_t.rows),
                                 poem_ir::BoundAttr::U32(q_rag.indptr.rows - 1),
+                                poem_ir::BoundAttr::Bool(aligned16),
                             ],
                             crate::plugins::PrimitiveMeta {
                                 kv_cache: Some(*keys),
                                 kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                ragged_indptr_ptr: q_rag.indptr.ptr,
                                 live_rows: sel_t.rows,
                                 ..Default::default()
                             },

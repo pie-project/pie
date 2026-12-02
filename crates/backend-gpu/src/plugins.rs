@@ -573,6 +573,7 @@ impl LoadedGpuPacks {
                                     .map_err(crate::error::kernel)?;
                                 }
                             }
+                            poem_ir::PassOp::MemsetZero(_) => {}
                         }
                     }
                 }
@@ -703,6 +704,7 @@ impl LoadedGpuPacks {
                     })
                     .map_err(crate::error::kernel)?;
                 }
+                poem_ir::PassOp::MemsetZero(_) => return Ok(false),
             }
         }
         Ok(true)
@@ -827,18 +829,6 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
                 );
                 snap.tuning.insert(
                     "pool_page_stride1".into(),
-                    BoundAttr::U32(pool.page_stride[1]),
-                );
-                snap.tuning
-                    .insert("kv_origin_k".into(), BoundAttr::U32(pool.origin[0]));
-                snap.tuning
-                    .insert("kv_origin_v".into(), BoundAttr::U32(pool.origin[1]));
-                snap.tuning.insert(
-                    "kv_page_stride_k".into(),
-                    BoundAttr::U32(pool.page_stride[0]),
-                );
-                snap.tuning.insert(
-                    "kv_page_stride_v".into(),
                     BoundAttr::U32(pool.page_stride[1]),
                 );
                 snap.tuning.insert(
@@ -1343,7 +1333,9 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
         | LaunchArg::NullPtr
         | LaunchArg::StateRows { .. }
         | LaunchArg::ExpertTable { .. }
-        | LaunchArg::TmaMap { .. } => {
+        | LaunchArg::ExpertWindowBase { .. }
+        | LaunchArg::TmaMap { .. }
+        | LaunchArg::TmaNull => {
             out.push(run.ctx.absent().map_err(crate::error::kernel)?);
             Ok(())
         }
@@ -2315,13 +2307,24 @@ mod tests {
             .insert("kv_head_stride".into(), BoundAttr::U32(128));
         c.tuning
             .insert("kv_seq_stride".into(), BoundAttr::U32(512));
+        c.tuning.insert("pool_origin0".into(), BoundAttr::U32(128));
+        c.tuning.insert("pool_origin1".into(), BoundAttr::U32(4224));
         c.tuning
-            .insert("kv_page_stride_k".into(), BoundAttr::U32(4096));
+            .insert("pool_page_stride0".into(), BoundAttr::U32(4096));
         c.tuning
-            .insert("kv_page_stride_v".into(), BoundAttr::U32(4096));
+            .insert("pool_page_stride1".into(), BoundAttr::U32(4096));
         let (vp, wp) = eval_both("attn.kv_append", &c);
         assert_eq!(count_storage_buffers_for(&first_launch(&vp), false), 8);
         assert_eq!(count_storage_buffers_for(&first_launch(&wp), true), 5);
+        // Verify shared-plane (k == v) form under `!binds_overlap` emits `attn_kv_append_shared_bf16`.
+        let mut c_shared = c.clone();
+        c_shared.attrs.insert("shared".into(), BoundAttr::Bool(true));
+        c_shared
+            .tuning
+            .insert("binds_overlap".into(), BoundAttr::Bool(false));
+        let (vp_s, wp_s) = eval_both("attn.kv_append", &c_shared);
+        assert_eq!(first_launch(&vp_s).entry, "attn_kv_append_shared_bf16");
+        assert_eq!(first_launch(&wp_s).entry, "attn_kv_append_shared_bf16");
 
         let mut c = CallSnapshot {
             symbol: "attn.mla_absorb_q".into(),
@@ -2479,7 +2482,9 @@ mod tests {
                     | LaunchArg::StepPlan
                     | LaunchArg::RaggedIndptr { .. }
                     | LaunchArg::ExpertTable { .. }
+                    | LaunchArg::ExpertWindowBase { .. }
                     | LaunchArg::TmaMap { .. }
+                    | LaunchArg::TmaNull
                     | LaunchArg::ScratchPtr
                     | LaunchArg::ScratchPtrOffset(_)
                     | LaunchArg::ExtraPtr

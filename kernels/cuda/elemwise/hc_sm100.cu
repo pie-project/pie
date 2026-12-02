@@ -399,14 +399,14 @@ __device__ __forceinline__ void hc_mega_norm(const HcMegaParams& p, HcMegaMisc& 
 // (32 x 128 x 4), 64-byte swizzled; the f32 post and combine gates
 // `[rows][4]` and `[rows][16]` (4 x 128, 16 x 128).
 template <int H, bool EMIT>
-__global__ void __launch_bounds__(kMegaThreads, 1) hc_fold_pre_tc5(
-    const __grid_constant__ tc5::TmaMap map_fn,
-    const __grid_constant__ tc5::TmaMap map_x,
-    const __grid_constant__ tc5::TmaMap map_res,
-    const __grid_constant__ tc5::TmaMap map_out,
-    const __grid_constant__ tc5::TmaMap map_post,
-    const __grid_constant__ tc5::TmaMap map_comb,
-    const __grid_constant__ HcMegaParams p)
+__device__ __forceinline__ void hc_fold_pre_tc5_body(
+    const tc5::TmaMap& map_fn,
+    const tc5::TmaMap& map_x,
+    const tc5::TmaMap& map_res,
+    const tc5::TmaMap& map_out,
+    const tc5::TmaMap& map_post,
+    const tc5::TmaMap& map_comb,
+    const HcMegaParams& p)
 {
     using namespace tc5;
     static_assert(H % 1024 == 0, "a finisher thread takes whole runs of eight, 128 a pass");
@@ -824,6 +824,80 @@ __global__ void __launch_bounds__(kMegaThreads, 1) hc_fold_pre_tc5(
             p.sync[kSyncExit] = 0;
         }
     }
+}
+
+template <int H, bool EMIT>
+__global__ void __launch_bounds__(kMegaThreads, 1) hc_fold_pre_tc5(
+    const __grid_constant__ tc5::TmaMap map_fn,
+    const __grid_constant__ tc5::TmaMap map_x,
+    const __grid_constant__ tc5::TmaMap map_res,
+    const __grid_constant__ tc5::TmaMap map_out,
+    const __grid_constant__ tc5::TmaMap map_post,
+    const __grid_constant__ tc5::TmaMap map_comb,
+    const __grid_constant__ HcMegaParams p)
+{
+    hc_fold_pre_tc5_body<H, EMIT>(map_fn, map_x, map_res, map_out, map_post, map_comb, p);
+}
+
+template <int H, bool EMIT>
+__global__ void __launch_bounds__(kMegaThreads, 1) pie_hc_fold_pre_tc5(
+    const __grid_constant__ tc5::TmaMap map_fn,
+    const __grid_constant__ tc5::TmaMap map_x,
+    const __grid_constant__ tc5::TmaMap map_res,
+    const __grid_constant__ tc5::TmaMap map_out,
+    const __grid_constant__ tc5::TmaMap map_post,
+    const __grid_constant__ tc5::TmaMap map_comb,
+    const bf16* __restrict__ x,
+    const bf16* __restrict__ residual,
+    const float* __restrict__ post_in,
+    const float* __restrict__ comb_in,
+    bf16* __restrict__ folded,
+    const float* __restrict__ scale,
+    const float* __restrict__ base,
+    float* __restrict__ post_out,
+    float* __restrict__ comb_out,
+    const bf16* __restrict__ weight,
+    bf16* __restrict__ y,
+    u8* __restrict__ codes,
+    u8* __restrict__ atoms,
+    float* __restrict__ part,
+    unsigned* __restrict__ sync,
+    tc5::TmaMap* __restrict__ maps,
+    const u32* __restrict__ win,
+    int rows,
+    int splits,
+    int sinkhorn,
+    float mix_eps,
+    float gate_eps,
+    float alpha,
+    float norm_eps)
+{
+    HcMegaParams p{};
+    p.x = x;
+    p.residual = residual;
+    p.post_in = post_in;
+    p.comb_in = comb_in;
+    p.folded = folded;
+    p.scale = scale;
+    p.base = base;
+    p.post_out = post_out;
+    p.comb_out = comb_out;
+    p.weight = weight;
+    p.y = y;
+    p.codes = codes;
+    p.atoms = atoms;
+    p.part = part;
+    p.sync = sync;
+    p.maps = maps;
+    p.win = win;
+    p.rows = rows;
+    p.splits = splits;
+    p.sinkhorn = sinkhorn;
+    p.mix_eps = mix_eps;
+    p.gate_eps = gate_eps;
+    p.alpha = alpha;
+    p.norm_eps = norm_eps;
+    hc_fold_pre_tc5_body<H, EMIT>(map_fn, map_x, map_res, map_out, map_post, map_comb, p);
 }
 
 }

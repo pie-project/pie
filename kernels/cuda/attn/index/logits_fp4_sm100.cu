@@ -178,7 +178,7 @@ __device__ __forceinline__ void walk_tasks(const Fp4Params& p, int live, int R, 
 
 // H heads a row (32 or 64): up to 128 / H rows a pass.
 template <int H>
-__global__ __launch_bounds__(logits_fp4::kThreads, 1) void index_logits_fp4(const Fp4Params p) {
+__device__ __forceinline__ void index_logits_fp4_body(const Fp4Params& p) {
     using namespace tc5;
     using namespace logits_fp4;
     constexpr int RP = 128 / H;
@@ -493,6 +493,51 @@ __global__ __launch_bounds__(logits_fp4::kThreads, 1) void index_logits_fp4(cons
         tc_fence_after();
         tmem_dealloc(tmem, kCols);
     }
+}
+
+template <int H>
+__global__ __launch_bounds__(logits_fp4::kThreads, 1) void index_logits_fp4(const Fp4Params p) {
+    index_logits_fp4_body<H>(p);
+}
+
+template <int H>
+__global__ __launch_bounds__(logits_fp4::kThreads, 1) void pie_index_logits_fp4(
+    const unsigned short* __restrict__ q,
+    const unsigned short* __restrict__ w,
+    const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ page_indices,
+    const u32* __restrict__ page_indptr,
+    const u32* __restrict__ last_page_lens,
+    float* __restrict__ scores,
+    const unsigned char* __restrict__ plane,
+    const u32* __restrict__ win,
+    int requests,
+    int heads,
+    int page_size,
+    int score_stride,
+    int top_k,
+    int ratio,
+    int per_shift,
+    int rows) {
+    Fp4Params p{};
+    p.q = q;
+    p.w = w;
+    p.qo_indptr = qo_indptr;
+    p.page_indices = page_indices;
+    p.page_indptr = page_indptr;
+    p.last_page_lens = last_page_lens;
+    p.scores = scores;
+    p.plane = plane;
+    p.win = win;
+    p.requests = requests;
+    p.heads = heads;
+    p.page_size = page_size;
+    p.score_stride = score_stride;
+    p.top_k = top_k;
+    p.ratio = ratio;
+    p.per_shift = per_shift;
+    p.rows = rows;
+    index_logits_fp4_body<H>(p);
 }
 
 }  // namespace pie::attn::index

@@ -136,9 +136,9 @@ __device__ __forceinline__ unsigned key_of(float v) {
 // logits round to bf16 before they are scored, as the bf16 product the
 // unfused path lands. The host splits K no finer than its 64-wide blocks.
 template <int kGroups, int kBN, int kSplit, int kStages, int kScore, bool kRound>
-__global__ __launch_bounds__(gate_tc5::kThreads, 1) void moe_gate_tc5(
-    const __grid_constant__ tc5::TmaMap map_w, const __grid_constant__ tc5::TmaMap map_x,
-    const gate_tc5::Params p) {
+__device__ __forceinline__ void moe_gate_tc5_body(
+    const tc5::TmaMap& map_w, const tc5::TmaMap& map_x,
+    const gate_tc5::Params& p) {
     using namespace tc5;
     using namespace gate_tc5;
     static_assert(kGroups >= 1 && kGroups <= 4, "512 experts at most: four 128-lane accumulators");
@@ -430,6 +430,33 @@ __global__ __launch_bounds__(gate_tc5::kThreads, 1) void moe_gate_tc5(
             p.weights[static_cast<long long>(row) * K + lane] = w;
         }
     }
+}
+
+template <int kGroups, int kBN, int kSplit, int kStages, int kScore, bool kRound>
+__global__ __launch_bounds__(gate_tc5::kThreads, 1) void moe_gate_tc5(
+    const __grid_constant__ tc5::TmaMap map_w, const __grid_constant__ tc5::TmaMap map_x,
+    const gate_tc5::Params p) {
+    moe_gate_tc5_body<kGroups, kBN, kSplit, kStages, kScore, kRound>(map_w, map_x, p);
+}
+
+template <int kGroups, int kBN, int kSplit, int kStages, int kScore, bool kRound>
+__global__ __launch_bounds__(gate_tc5::kThreads, 1) void pie_moe_gate_tc5(
+    const __grid_constant__ tc5::TmaMap map_w, const __grid_constant__ tc5::TmaMap map_x,
+    const float* bias, const bf16* gain, i32* routes, float* weights, const u32* win,
+    int rows, int k, int experts, int top_k, int renormalize, float scaling) {
+    gate_tc5::Params p;
+    p.bias = bias;
+    p.gain = gain;
+    p.routes = routes;
+    p.weights = weights;
+    p.win = win;
+    p.rows = rows;
+    p.k = k;
+    p.experts = experts;
+    p.top_k = top_k;
+    p.renormalize = renormalize;
+    p.scaling = scaling;
+    moe_gate_tc5_body<kGroups, kBN, kSplit, kStages, kScore, kRound>(map_w, map_x, p);
 }
 
 }  // namespace pie::linear

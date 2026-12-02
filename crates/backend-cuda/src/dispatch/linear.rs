@@ -273,18 +273,25 @@ impl Run<'_> {
                 if self.dense_weight(*w)
                     && self.tensor(*act).dtype == Dtype::Bf16
                     && self.tensor(*y).rows > 0
-                    && self.try_linear_primitive(
+                {
+                    let aligned16 = self.tensor(*act).ptr.is_multiple_of(16)
+                        && self.tensor(*w).ptr.is_multiple_of(16)
+                        && self.tensor(*y).ptr.is_multiple_of(16);
+                    if self.try_linear_primitive(
                         "linear.matmul",
-                        vec![Some(*act), Some(*w)],
+                        vec![Some(*act), Some(*w), None],
                         vec![Some(*y)],
                         vec![
                             poem_ir::BoundAttr::Bool(false),
-                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(aligned16),
+                            poem_ir::BoundAttr::Str(String::new()),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
                         ],
                         crate::plugins::PrimitiveMeta::default(),
-                    )?
-                {
-                    return Ok(());
+                    )? {
+                        return Ok(());
+                    }
                 }
                 linear::gemm::matmul_f32(
                     self.ctx(),
@@ -313,18 +320,25 @@ impl Run<'_> {
                 if self.dense_weight(*w)
                     && self.tensor(*act).dtype == Dtype::Bf16
                     && self.tensor(*y).rows > 0
-                    && self.try_linear_primitive(
+                {
+                    let aligned16 = self.tensor(*act).ptr.is_multiple_of(16)
+                        && self.tensor(*w).ptr.is_multiple_of(16)
+                        && self.tensor(*y).ptr.is_multiple_of(16);
+                    if self.try_linear_primitive(
                         "linear.matmul",
-                        vec![Some(*act), Some(*w)],
+                        vec![Some(*act), Some(*w), None],
                         vec![Some(*y)],
                         vec![
                             poem_ir::BoundAttr::Bool(false),
-                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(aligned16),
+                            poem_ir::BoundAttr::Str(String::new()),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
                         ],
                         crate::plugins::PrimitiveMeta::default(),
-                    )?
-                {
-                    return Ok(());
+                    )? {
+                        return Ok(());
+                    }
                 }
                 match self.maybe_tiled_planes(*w) {
                     Some((codes, scales, biases)) => {
@@ -1516,18 +1530,57 @@ impl Run<'_> {
                 && matches!(codes.dtype, Dtype::Mxfp4 | Dtype::U8)
                 && biases.is_none()
                 && takes
-                && linear::moe::select_mxfp4_w4a8(
+            {
+                let x_t = self.tensor(x);
+                let routes_t = self.tensor(routes);
+                let y_t = self.tensor(y);
+                let t = self.ctx().tuning();
+                let from = t.mxfp4_w4a8_from();
+                let windowed = table.located && table.window != (0, 0);
+                let tabled = table.tabled() && !windowed;
+                let ws = t.mxfp4_w4a8_ws()
+                    && x_t.width.is_multiple_of(256)
+                    && y_t.width.is_multiple_of(8);
+                if matches!(gran, 32 | 128)
+                    && from > 0
+                    && routes_t.rows * routes_t.width >= from
+                    && x_t.dtype == Dtype::Bf16
+                    && y_t.dtype == Dtype::Bf16
+                    && x_t.width > 0
+                    && x_t.width.is_multiple_of(128)
+                    && t.mxfp4_w4a8_tma()
+                    && (table.tabled() || codes.ptr.is_multiple_of(16))
+                    && self.try_linear_primitive(
+                        "linear.moe_select",
+                        vec![Some(x), Some(bank), Some(routes)],
+                        vec![Some(y)],
+                        vec![
+                            poem_ir::BoundAttr::Str("mxfp4_w4a8_tma".to_owned()),
+                            poem_ir::BoundAttr::U32(gran),
+                            poem_ir::BoundAttr::Bool(tabled),
+                            poem_ir::BoundAttr::Bool(windowed),
+                            poem_ir::BoundAttr::Bool(ws),
+                        ],
+                        crate::plugins::PrimitiveMeta {
+                            expert_bank: Some(bank),
+                            ..Default::default()
+                        },
+                    )?
+                {
+                    return counted(self);
+                }
+                if linear::moe::select_mxfp4_w4a8(
                     self.ctx(),
-                    self.tensor(x),
+                    x_t,
                     codes,
                     scales,
-                    self.tensor(routes),
+                    routes_t,
                     &mut self.tensor(y),
                     gran,
                     table,
-                )?
-            {
-                return counted(self);
+                )? {
+                    return counted(self);
+                }
             }
             // An NVFP4 bank against NVFP4 rows (W4A4), as the release asks,
             // on the block-scaled mma.sync (`kernel.moe.nvfp4_w4a4_from`).
@@ -1777,23 +1830,46 @@ impl Run<'_> {
             return act_quant::matmul_held(self.ctx(), OP, planes, act.rows, weight, &mut out, 1.0);
         }
         match (codes.dtype, quant) {
-            (Dtype::Mxfp4 | Dtype::U8, ActQuant::E4m3 { gran }) => act_quant::matmul(
-                self.ctx(),
-                OP,
-                act_quant::Format::E4m3 { gran },
-                act_quant::Source::rows(act, None),
-                act_quant::Weight {
-                    codes: codes.ptr,
-                    scales: scales.ptr,
-                    n,
-                    k,
-                    elem: linear::gemm_sm100::Elem::E2m1,
-                    gran: 32,
-                    laid: true,
-                },
-                &mut out,
-                1.0,
-            ),
+            (Dtype::Mxfp4 | Dtype::U8, ActQuant::E4m3 { gran }) => {
+                let aligned16 = act.ptr.is_multiple_of(16)
+                    && codes.ptr.is_multiple_of(16)
+                    && scales.ptr.is_multiple_of(16)
+                    && out.ptr.is_multiple_of(16);
+                if act.rows > 0
+                    && self.try_linear_primitive(
+                        "linear.matmul",
+                        vec![Some(act_id), Some(w), None],
+                        vec![Some(y)],
+                        vec![
+                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(aligned16),
+                            poem_ir::BoundAttr::Str("mxfp4_e4m3".to_owned()),
+                            poem_ir::BoundAttr::U32(gran),
+                            poem_ir::BoundAttr::U32(32),
+                        ],
+                        crate::plugins::PrimitiveMeta::default(),
+                    )?
+                {
+                    return Ok(());
+                }
+                act_quant::matmul(
+                    self.ctx(),
+                    OP,
+                    act_quant::Format::E4m3 { gran },
+                    act_quant::Source::rows(act, None),
+                    act_quant::Weight {
+                        codes: codes.ptr,
+                        scales: scales.ptr,
+                        n,
+                        k,
+                        elem: linear::gemm_sm100::Elem::E2m1,
+                        gran: 32,
+                        laid: true,
+                    },
+                    &mut out,
+                    1.0,
+                )
+            }
             // The tcgen05 GEMM takes its alpha from the host, and an NVFP4
             // projection's (`input_scale · tensor scale`) lives on the device.
             (stored, quant) => Err(crate::kernels_cuda::Error::Backend {
@@ -1882,6 +1958,8 @@ impl Run<'_> {
                             .to_string(),
                     });
                 }
+                let x_id = x;
+                let routes_id = routes;
                 let x = self.tensor(x);
                 let routes = self.tensor(routes);
                 if table.streams() {
@@ -1895,6 +1973,50 @@ impl Run<'_> {
                     && routes.rows * routes.width >= self.ctx().tuning().fp8a8_from
                     && linear::moe::fp8_select_takes(x, self.tensor(y).width)
                 {
+                    let n_w = self.tensor(y).width;
+                    let route_count = routes.rows * routes.width;
+                    let experts = codes.rows.clamp(1, linear::moe::EXPERT_CAP);
+                    let per = route_count.div_ceil(experts);
+                    let t = self.ctx().tuning();
+                    let ws_from = t.fp8a8_ws_from();
+                    let windowed = table.tabled() && table.window != (0, 0);
+                    let mode = if !table.streams()
+                        && ws_from > 0
+                        && per >= ws_from
+                        && t.fp8a8_tma()
+                        && n_w.is_multiple_of(256)
+                        && !t.fp8a8_ws_narrow()
+                    {
+                        Some("fp8a8_tma")
+                    } else if !table.streams()
+                        && !(ws_from > 0 && per >= ws_from)
+                        && t.fp8a8_wgtma
+                    {
+                        Some("fp8a8_wgtma")
+                    } else {
+                        None
+                    };
+                    if let Some(mode) = mode
+                        && (!table.tabled() || windowed)
+                        && self.try_linear_primitive(
+                            "linear.moe_select",
+                            vec![Some(x_id), Some(bank), Some(routes_id)],
+                            vec![Some(y)],
+                            vec![
+                                poem_ir::BoundAttr::Str(mode.to_owned()),
+                                poem_ir::BoundAttr::U32(128),
+                                poem_ir::BoundAttr::Bool(table.tabled()),
+                                poem_ir::BoundAttr::Bool(windowed),
+                                poem_ir::BoundAttr::Bool(false),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                expert_bank: Some(bank),
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
                     return linear::moe::select_fp8_w8a8(
                         self.ctx(),
                         x,
@@ -2161,6 +2283,27 @@ impl Run<'_> {
                     1.0,
                 );
             }
+        }
+        let aligned16 = act.ptr.is_multiple_of(16)
+            && codes.ptr.is_multiple_of(16)
+            && atoms.ptr.is_multiple_of(16)
+            && out.ptr.is_multiple_of(16);
+        if act.rows > 0
+            && self.try_linear_primitive(
+                "linear.matmul",
+                vec![Some(act_id), Some(w), Some(block_scales)],
+                vec![Some(y)],
+                vec![
+                    poem_ir::BoundAttr::Bool(false),
+                    poem_ir::BoundAttr::Bool(aligned16),
+                    poem_ir::BoundAttr::Str("fp8_e4m3".to_owned()),
+                    poem_ir::BoundAttr::U32(block),
+                    poem_ir::BoundAttr::U32(block),
+                ],
+                crate::plugins::PrimitiveMeta::default(),
+            )?
+        {
+            return Ok(());
         }
         act_quant::matmul(
             self.ctx(),

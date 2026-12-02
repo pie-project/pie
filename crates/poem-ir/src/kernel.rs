@@ -247,6 +247,11 @@ pub enum LaunchArg {
     ExpertTable {
         slot: String,
     },
+    /// Base device address of the located MoE expert window (`EXPERT_WINDOW_BASE(slot)`):
+    /// `bank_table(slot).window.0`, or `0` for contiguous resident banks.
+    ExpertWindowBase {
+        slot: String,
+    },
     /// By-value 128-byte (64B-aligned) CUDA `CUtensorMap` descriptor (`TMA_MAP(...)`).
     TmaMap {
         slot: String,
@@ -256,7 +261,19 @@ pub enum LaunchArg {
         strides: [u64; 2],
         dtype: crate::Dtype,
         swizzle: u8,
+        /// Constant byte offset added to the resolved base pointer (e.g. `SCRATCH` sub-slab).
+        #[serde(default)]
+        byte_offset: u64,
+        /// TMA element-format override: `0` = derive from `dtype`, `1` = `CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B`.
+        #[serde(default)]
+        tma_fmt: u8,
+        /// When `true`, resolve base pointer from `bank_table(slot).window.0` (if non-zero)
+        /// and allow `dims[1] == 0` / `dims[2] == u32::MAX` to derive extent from `window.1`.
+        #[serde(default)]
+        from_expert_window: bool,
     },
+    /// All-zero 128-byte (64B-aligned) dummy `CUtensorMap` descriptor (`TMA_NULL`).
+    TmaNull,
     /// Host-side live row count (`u32`), patched in CUDA Graphs via `cuGraphExecKernelNodeSetParams`.
     LiveRows,
     /// Captured bucket row ceiling (`u32`).
@@ -427,11 +444,25 @@ pub struct StepPrepareSpec {
     pub pass: LaunchPass,
 }
 
+/// Per-fire device memory zeroing pass (`memset_zero(slot, bytes, offset=0)`).
+///
+/// Clears `bytes` starting at `slot` + `offset` on the active execution stream
+/// (CUDA Graph capture-safe). `slot` may be `"SCRATCH"`, `"ZEROED_SCRATCH"`, or
+/// an output tensor slot name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemsetZeroPass {
+    pub slot: String,
+    #[serde(default)]
+    pub offset: u64,
+    pub bytes: u64,
+}
+
 /// One pass operation in a concrete Tier-1 launch plan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PassOp {
     Launch(LaunchPass),
     BlasGemm(BlasGemmPass),
+    MemsetZero(MemsetZeroPass),
 }
 
 /// Fully concrete Tier-1 launch plan returned by `configure(call, dev)` at
