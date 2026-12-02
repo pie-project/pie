@@ -170,18 +170,11 @@ pub(crate) fn act_x_wt(
     let handle: cublasHandle_t = ctx.cublas(op)?.cast::<cublasContext>();
     let call = Call { act, w, y, m, n, k };
     let tuning = ctx.tuning();
-    // A product bound by its weight's read streams it once. During a size-only
-    // walk with route measurement active (`ctx.routes().is_some()`), keep
-    // falling through after `Skinny` so `LT_WORKSPACE` is also sized for any
-    // bucket where `routes_by_body()` later forces `Serves::Lt`.
+    // A product bound by its weight's read streams it once.
     if let Some(skeleton) = streamed(ctx, Epilogue::store(), w, m, n, k) {
         skeleton.fire(ctx, Epilogue::store(), w, act, &[], &[y], None, m, n, k)?;
-        if !(crate::kernels_cuda::sizing::active()
-            && matches!(skeleton, Skeleton::Skinny)
-            && ctx.routes().is_some())
-        {
-            return Ok(());
-        }
+        size_lt_leg(ctx, op, skeleton)?;
+        return Ok(());
     }
     // A prefill's wide product on cuBLAS's own algorithm with a split's
     // partials summed in bf16, as torch runs it by default
@@ -272,6 +265,27 @@ pub(crate) fn act_x_wt(
     Ok(())
 }
 
+/// In a size-only walk with the routes laid, a product the skinny skeleton
+/// serves is one the routes may later serve on cuBLASLt
+/// (`routes_by_body`): its cuBLASLt workspace is sized too, the slab alone,
+/// asking cuBLASLt for no plan or heuristic of a product the walk does not
+/// run on it. True where it sized it.
+fn size_lt_leg(ctx: &Ctx, op: &'static str, skeleton: Skeleton) -> Result<bool, Error> {
+    if !(crate::kernels_cuda::sizing::active()
+        && matches!(skeleton, Skeleton::Skinny)
+        && ctx.routes().is_some())
+    {
+        return Ok(false);
+    }
+    let tuning = ctx.tuning();
+    let want = with_device(|device| {
+        device.configure((tuning.gemm_workspace_mb() as usize) << 20);
+        device.lt.workspace_bytes
+    });
+    ctx.scratch_stream(op, LT_WORKSPACE, want)?;
+    Ok(true)
+}
+
 /// The cuBLASLt workspace a product runs with: the stream's slab of `want`
 /// bytes, or none on a context that lays no such slab (a heuristic that
 /// needs one is then not chosen).
@@ -305,12 +319,13 @@ pub(crate) fn anchored(
     }
     if let Some(skeleton) = streamed(ctx, epi, w, m, n, k) {
         skeleton.fire(ctx, epi, w, act, ins, outs, paging, m, n, k)?;
-        if !(crate::kernels_cuda::sizing::active()
-            && matches!(skeleton, Skeleton::Skinny)
-            && ctx.routes().is_some())
+        // The unfused leg's products, where the routes serve it on cuBLASLt.
+        if size_lt_leg(ctx, op, skeleton)?
+            && let Some(row_bytes) = unfused_row_bytes(epi, n)
         {
-            return Ok(true);
+            ctx.scratch_stream(op, ANCHOR_PRODUCTS, unfused_run(row_bytes, m) * row_bytes)?;
         }
+        return Ok(true);
     }
     if let [out] = outs
         && epi.parts() == 1
@@ -409,7 +424,7 @@ fn unfused(
     };
     let wide = n as usize * epi.parts() as usize;
     let row_bytes = wide * epi.product_bytes();
-    let run = (UNFUSED_BYTES / row_bytes).clamp(1, m as usize);
+    let run = unfused_run(row_bytes, m);
     let products = ctx
         .scratch_stream(op, ANCHOR_PRODUCTS, run * row_bytes)?
         .addr() as u64;
@@ -488,6 +503,18 @@ fn product(
 
 /// The most scratch the unfused leg's products take at once.
 const UNFUSED_BYTES: usize = 256 << 20;
+
+/// The bytes a row of the unfused leg's products takes, where the row
+/// skeleton carries the leg.
+fn unfused_row_bytes(epi: &Epilogue, n: i32) -> Option<usize> {
+    RowLeg::of(epi, n.unsigned_abs())?;
+    Some(n as usize * epi.parts() as usize * epi.product_bytes())
+}
+
+/// The rows of `m` the unfused leg lands at once.
+fn unfused_run(row_bytes: usize, m: i32) -> usize {
+    (UNFUSED_BYTES / row_bytes).clamp(1, m as usize)
+}
 
 /// The plane an anchored region's unfused leg lands its products in.
 const ANCHOR_PRODUCTS: &str = "linear.anchor_products";
