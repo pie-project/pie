@@ -489,17 +489,45 @@ extern "C" __global__ void pie_gate_sigmoid_mul_bf16(
     uint32_t per_head,
     float scale
 ) {
+    // Flat over the live rows' elements, four (8 bytes) a thread where the
+    // rows and planes allow: at decode rows a block a row left the
+    // sigmoid's ALU too few threads in flight. Each element rounds as the
+    // row-per-block walk rounded it.
     uint32_t live_rows, row_offset;
     resolve_row_window(win, live_rows_fallback, live_rows, row_offset);
-    const uint32_t row = blockIdx.x;
-    if (row >= live_rows) return;
-    const size_t x_base = static_cast<size_t>(row + row_offset) * width;
-    const size_t g_base = static_cast<size_t>(row + row_offset) * gate_width;
+    if (width == 0u) return;
+    const size_t live = static_cast<size_t>(live_rows) * width;
+    const pie::bf16* xr = x + static_cast<size_t>(row_offset) * width;
+    const pie::bf16* gr = gate + static_cast<size_t>(row_offset) * gate_width;
+    pie::bf16* yr = y + static_cast<size_t>(row_offset) * width;
     const uint32_t head_dim = (per_head && gate_width > 0u) ? (width / gate_width) : 1u;
-    for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
+    auto gated = [&](size_t row, uint32_t c, float xv) {
         const uint32_t gc = per_head ? (c / head_dim) : c;
-        const float sig = 1.0f / (1.0f + expf(-pie::to_f32(gate[g_base + gc])));
-        y[x_base + c] = pie::from_f32<pie::bf16>(pie::to_f32(x[x_base + c]) * (sig * scale));
+        const float sig = 1.0f / (1.0f + expf(-pie::to_f32(gr[row * gate_width + gc])));
+        return pie::from_f32<pie::bf16>(xv * (sig * scale));
+    };
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const size_t first = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t ends = reinterpret_cast<size_t>(xr) | reinterpret_cast<size_t>(yr);
+    if (width % 4u == 0u && (ends & (4u * sizeof(pie::bf16) - 1u)) == 0u) {
+        struct alignas(8) Pack {
+            pie::bf16 v[4];
+        };
+        for (size_t p = first; p < live / 4u; p += stride) {
+            const size_t i = 4u * p;
+            const size_t row = i / width;
+            const uint32_t c = static_cast<uint32_t>(i - row * width);
+            Pack v = reinterpret_cast<const Pack*>(xr)[p];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) v.v[e] = gated(row, c + e, pie::to_f32(v.v[e]));
+            reinterpret_cast<Pack*>(yr)[p] = v;
+        }
+        return;
+    }
+    for (size_t i = first; i < live; i += stride) {
+        const size_t row = i / width;
+        const uint32_t c = static_cast<uint32_t>(i - row * width);
+        yr[i] = gated(row, c, pie::to_f32(xr[i]));
     }
 }
 

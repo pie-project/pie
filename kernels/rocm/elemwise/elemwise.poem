@@ -330,8 +330,8 @@ def _rocm_gate_sigmoid_mul_bf16(call, dev):
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_gate_sigmoid_mul_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [_hip_block(w), 1, 1],
+        grid = [max(1, (call.bucket_rows * w // 4 + 255) // 256), 1, 1],
+        block = [256, 1, 1],
         args = [IN("x"), IN("gate"), OUT("y"), WINDOW, LIVE_ROWS, w, gw, per_head, scale],
     )
 
