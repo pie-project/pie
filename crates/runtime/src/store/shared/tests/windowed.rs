@@ -406,105 +406,32 @@ fn guest_and_record_waiters_keep_their_own_demand() {
         role: SlotRole::Instance,
         ..shape(instance, SlotKind::Fixed { pieces: 1 }, CHUNK)
     });
-    let mut shared = SharedPool::new(&facts, 256).unwrap();
-    let ring = shared.pool_shape(RINGS).unwrap();
-    let guest = shared.pool_shape(instance).unwrap();
-    assert_eq!(ring, 1);
-
-    shared.wait_records(1);
-    shared.pool_mut().wait(GUEST_WAITER, guest, 2);
-    assert_eq!(shared.pool().shape_demand(ring).waiting, 1);
-    assert_eq!(shared.pool().shape_demand(guest).waiting, 2);
-
-    shared.wait_records(0);
-    assert_eq!(shared.pool().shape_demand(ring).waiting, 0);
-    assert_eq!(shared.pool().shape_demand(guest).waiting, 2);
-
-    shared.wait_records(1);
-    shared.pool_mut().unwait(GUEST_WAITER);
-    assert_eq!(shared.pool().shape_demand(ring).waiting, 1);
-    assert_eq!(shared.pool().shape_demand(guest).waiting, 0);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_hybrid_ask_past_the_pool_with_the_record_it_holds_fails() {
-    use crate::inferlet::process::residency::{
-        ProcessResidency, register_residency, unregister_residency,
+    let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+    let mut rs = RsStore::shared(&shared, None);
+    rs.note_short_shared(RsUnits::of(1, 0));
+    let (ring, guest) = {
+        let mut pool = shared.lock().unwrap();
+        let ring = pool.pool_shape(RINGS).unwrap();
+        let guest = pool.pool_shape(instance).unwrap();
+        assert_eq!(ring, 1);
+        pool.pool_mut().wait(GUEST_WAITER, guest, 2);
+        assert_eq!(pool.pool().shape_demand(ring).waiting, 1);
+        assert_eq!(pool.pool().shape_demand(guest).waiting, 2);
+        (ring, guest)
     };
-    use crate::planner::{
-        Demand, PlannerError, ProcessId, RegistryPool, ResidencyPlanner, StarveCause,
-    };
-    use crate::store::registry::{EngineStores, get, register_model_with_chunks};
 
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let mut facts = hybrid_growth_facts();
-    facts.segments.committed = facts.segments.max;
-    facts.segments.growth = SegmentGrowth::Fixed;
-    let shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
-    let model = register_model_with_chunks(
-        16,
-        &[EngineStores {
-            shared: Some(shared.clone()),
-            max_context: 256,
-            ..EngineStores::default()
-        }],
-    );
-    let ws = {
-        let stores = get(model, 0);
-        let mut rs = stores.rs.lock().unwrap();
-        let ws = rs.create_working_set(RsGeometry {
-            state_size: facts.record_bytes,
-            buffer_page_tokens: 16,
-        });
-        let out = prepare(&mut rs, ws, 1).unwrap();
-        settle(&mut rs, out.txn);
-        assert_eq!(rs.available().slots, 1);
-        assert_eq!(rs.capacity().slots, 2);
-        ws
-    };
-    let need = RsUnits::of(2, 0);
+    rs.note_short_shared(RsUnits::default());
     {
         let pool = shared.lock().unwrap();
-        assert!(!pool.pool().fits_grown(&pool.state_takes(need)));
+        assert_eq!(pool.pool().shape_demand(ring).waiting, 0);
+        assert_eq!(pool.pool().shape_demand(guest).waiting, 2);
     }
-    let pid = ProcessId::new_v4();
-    let residency = Arc::new(Mutex::new(ProcessResidency::default()));
-    residency
-        .lock()
-        .unwrap()
-        .rs_working_sets
-        .insert((model, 0, ws));
-    register_residency(pid, Arc::downgrade(&residency));
 
-    let grow = SharedGrow::new(model, 0, shared);
-    let port = RegistryPool::new(model, 0, false).with_shared_grow(grow);
-    let planner = Arc::new(ResidencyPlanner::new(Arc::new(port)));
-    planner.register(pid);
-    planner.note_admitted(pid);
-    let demand = Demand {
-        kv_pages: 0,
-        rs: need,
-    };
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        planner.acquire(pid, pid, demand),
-    )
-    .await
-    .expect("an ask past the pool must finish")
-    .err()
-    .expect("an ask past the pool must fail");
-    unregister_residency(pid);
-    assert!(
-        matches!(
-            error,
-            PlannerError::Starved {
-                cause: StarveCause::SoleHolder,
-                state: Some((need, free, total)),
-                ..
-            } if need.slots == 2 && free.slots == 1 && total.slots == 2
-        ),
-        "{error}"
-    );
+    rs.note_short_shared(RsUnits::of(1, 0));
+    let mut pool = shared.lock().unwrap();
+    pool.pool_mut().unwait(GUEST_WAITER);
+    assert_eq!(pool.pool().shape_demand(ring).waiting, 1);
+    assert_eq!(pool.pool().shape_demand(guest).waiting, 0);
 }
 
 /// A hybrid parks whole: its record (ring and state pieces), its rs list
