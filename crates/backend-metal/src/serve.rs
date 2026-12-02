@@ -472,7 +472,10 @@ const ANE_COMPILE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20
 /// The weight shape kinds whose atoms a commit seats in its ring before it
 /// reads them ([`Pools::ring_seat`]): a ring-filled load of any other kind is
 /// refused at load.
-const RING_SEATED: &[engine::chunk::WeightKind] = &[engine::chunk::WeightKind::Expert, engine::chunk::WeightKind::Rows];
+const RING_SEATED: &[engine::chunk::WeightKind] = &[
+    engine::chunk::WeightKind::Expert,
+    engine::chunk::WeightKind::Rows,
+];
 
 impl Shell {
     /// Waits until every Neural Engine program this load would split work
@@ -1829,6 +1832,10 @@ impl PreparedLoad<'_> {
             by_size.sort_by_key(|&at| std::cmp::Reverse(chunks(&weight_caches[at])));
             // Ring the largest shapes until the rest seat whole; laying the
             // rings takes chunks of the pool, so check again after each lay.
+            // The rings lie in the tables run, which the pool's bytes leave
+            // out: they are counted with the model's bytes, before each lay,
+            // so the pool laid around them shrinks by them.
+            let model_base = model_bytes.get();
             let mut next = by_size.into_iter();
             while !whole(&ring, &layout) {
                 let Some(at) = next.next() else { break };
@@ -1841,6 +1848,7 @@ impl PreparedLoad<'_> {
                     .sum();
                 let ring_chunks =
                     u32::try_from(ring_bytes.div_ceil(rows.chunk_bytes.max(1))).unwrap_or(u32::MAX);
+                model_bytes.set(model_base + u64::from(ring_chunks) * rows.chunk_bytes);
                 (paging, pool_bytes, layout) =
                     room(tables_chunks.saturating_add(ring_chunks)).lay()?;
             }
@@ -1864,8 +1872,6 @@ impl PreparedLoad<'_> {
                     cache.shape.name, cache.shape.count, cache.shape.kind
                 )));
             }
-            // The rings lie in the pool's tables run, which the pool's bytes
-            // count already: they are not the model's bytes too.
             for (cache, _) in weight_caches.iter().zip(&ring).filter(|(_, r)| **r) {
                 tracing::info!(
                     "{}: ring-filled, a ring of {} slots of {} bytes: the pool cannot seat its {} \
