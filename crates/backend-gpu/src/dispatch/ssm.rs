@@ -126,7 +126,7 @@ impl<B: GpuApi> Run<'_, B> {
 
     /// The seat of a buffering fire whose window replays its lanes'
     /// buffered rows through the extended run.
-    fn rs_extending(&self) -> Option<std::sync::Arc<crate::rs::Seat>> {
+    pub(super) fn rs_extending(&self) -> Option<std::sync::Arc<crate::rs::Seat>> {
         self.rs_seat()
             .filter(|seat| !seat.carries(self.window().span.lane_offset))
     }

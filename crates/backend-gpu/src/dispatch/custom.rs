@@ -16,9 +16,26 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
             crate::kernels_slang::encode::Target::Spirv
         );
         let packs = crate::plugins::builtin_packs(is_vulkan);
-        for cand in &cover.candidates {
-            if packs.try_dispatch(self, cand, rows)? {
-                return Ok(true);
+        // A cover landing a value the rs buffer extends (`fused.gdn_gates`'s
+        // gates in a fire that replays its lanes' buffered rows) runs this
+        // shell's arm, which lands it extended for the recurrence reading it
+        // (`Run::rs_ext_of`); a pack's kernel writes the fire's own rows only.
+        // Interim: once the committed scan forms its buffered rows' gates
+        // from the Ba plane itself (as the carried step does), the gates need
+        // no extended landing and this skip goes.
+        let lands_extended = self.rs_extending().is_some_and(|seat| {
+            cover
+                .candidates
+                .iter()
+                .filter_map(|cand| cand.call.as_ref())
+                .flat_map(|call| call.outs.iter().flatten())
+                .any(|value| seat.layout.out_of.contains_key(&value.0))
+        });
+        if !lands_extended {
+            for cand in &cover.candidates {
+                if packs.try_dispatch(self, cand, rows)? {
+                    return Ok(true);
+                }
             }
         }
         for cand in &cover.candidates {
