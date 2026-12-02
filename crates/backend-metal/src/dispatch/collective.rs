@@ -6,7 +6,10 @@ use crate::run::Run;
 
 impl DispatchCollective for Run<'_> {
     fn dispatch(&mut self, op: &Collective) -> Result<(), KernelError> {
-        self.collective(op).map_err(crate::error::kernel)
+        let since = std::time::Instant::now();
+        let r = self.collective(op).map_err(crate::error::kernel);
+        crate::diag::clock::add(&crate::diag::clock::COLL_NS, &crate::diag::clock::COLL_N, since);
+        r
     }
 }
 

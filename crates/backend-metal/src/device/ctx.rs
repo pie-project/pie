@@ -891,7 +891,9 @@ impl Frame {
                 });
             }
             if let Some(buffer) = self.flushed.borrow().last().cloned() {
+                let since = std::time::Instant::now();
                 buffer.waitUntilCompleted();
+                crate::diag::clock::add(&crate::diag::clock::SYNC_NS, &crate::diag::clock::SYNC_N, since);
             }
             Ok(())
         }

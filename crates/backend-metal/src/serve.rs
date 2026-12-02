@@ -3365,8 +3365,9 @@ impl engine::frame::Shell for Shell {
         // ran since the last fire (the load's tuning and warm runs before
         // the first, behind-serving slices between fires) is let go.
         crate::encode::reset_kernel_profile();
+        crate::diag::clock::reset();
         let walked = self.walk_once(&prepared)?;
-        fire_trace(|| "forward-encoded".to_string());
+        fire_trace(|| format!("forward-encoded {}", crate::diag::clock::line()));
         let profile = crate::encode::kernel_profile();
         if !profile.is_empty() {
             let total: u64 = profile.iter().map(|(_, ns, _)| ns).sum();
