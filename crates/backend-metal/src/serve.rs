@@ -976,7 +976,7 @@ fn place_weights(
     // chunk, the list slot (its tokens are the kv page size), where
     // every fixed row's pieces lie in a record, and the weight slots.
     let recipe = crate::chunks::recipe_near(&boot.trace, budgets, boot.residency.chunk_bytes())?;
-    let weight_caches = if boot.residency.whole_weights() {
+    let weight_caches = if boot.residency.whole_weights() || boot.residency.unclaimed_weights() {
         Vec::new()
     } else {
         Shell::weight_caches(device, &handles, &mut weights, &boot.trace, &recipe)?
@@ -986,7 +986,7 @@ fn place_weights(
         .iter()
         .flat_map(|cache| cache.shape.planes.iter().map(|plane| plane.param))
         .collect();
-    weights.open_unclaimed(device, &handles, &claimed)?;
+    weights.open_unclaimed(device, &handles, &boot.trace, &claimed)?;
     handles.seal();
     Ok(Placed {
         handles,
