@@ -397,6 +397,12 @@ impl Recorder {
         self.at.set(Some(layer));
     }
 
+    pub(crate) fn note_secondary_layers(&self, base: u32) {
+        let mut trace = self.inner.borrow_mut();
+        let cutoff = &mut trace.facts.secondary_layer_base;
+        *cutoff = Some(cutoff.map_or(base, |first| first.min(base)));
+    }
+
     pub fn leave(&self) {
         self.at.set(None);
     }

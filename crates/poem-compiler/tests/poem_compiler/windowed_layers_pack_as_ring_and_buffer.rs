@@ -287,6 +287,29 @@ fn a_depth_cut_keeps_every_draft_ring_at_its_full_trunk_offset() {
 }
 
 #[test]
+fn the_decoder_layer_count_excludes_numbered_draft_layers() {
+    let mut deployment = catalog::deployment("qwen36-35b-a3b-dflash2-u4g64-kv-bf16")
+        .unwrap()
+        .clone();
+    let flux = catalog::deployment("flux2-klein-4b-bf16-kv-bf16").unwrap();
+    for platform in [Platform::Metal, Platform::Cuda, Platform::Vulkan] {
+        assert_eq!(
+            flux.trace(platform).decoder_layers(),
+            27,
+            "FLUX.2 {platform:?}"
+        );
+        for (cut, expected) in [(None, 40), (Some(2), 2)] {
+            deployment.deploy.layers = cut;
+            assert_eq!(
+                deployment.trace(platform).decoder_layers(),
+                expected,
+                "{platform:?} with depth override {cut:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn an_extended_gemma_trunk_keeps_its_rings_separate_from_draft_rings() {
     let deployment = catalog::repository()
         .parse("gemma4-26b-a4b-dflash-u4g64-kv-bf16-l31")

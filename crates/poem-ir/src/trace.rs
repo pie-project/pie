@@ -291,13 +291,17 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// The model's decoder layers: one past the deepest layer a node states,
-    /// 0 where none states one.
+    /// One past the deepest numbered layer before any secondary stack, or zero.
     #[must_use]
     pub fn decoder_layers(&self) -> u32 {
         self.nodes
             .iter()
             .filter_map(|n| n.layer)
+            .filter(|&layer| {
+                self.facts
+                    .secondary_layer_base
+                    .is_none_or(|base| layer < base)
+            })
             .max()
             .map_or(0, |l| l + 1)
     }

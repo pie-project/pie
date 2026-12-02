@@ -266,7 +266,12 @@ fn input_methods(builder: &mut MethodsBuilder) {
                     .with(std::cell::Cell::get)
                     .map_or(usize::MAX, |n| n as usize),
             ),
-            NoneOr::Other(base) => (base, usize::MAX),
+            NoneOr::Other(base) => {
+                if !layers.items.is_empty() {
+                    rec.note_secondary_layers(base);
+                }
+                (base, usize::MAX)
+            }
         };
         for (l, layer) in layers.items.into_iter().enumerate().take(keep) {
             let l = base
