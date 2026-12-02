@@ -1,8 +1,58 @@
 //! The shell's pipelines: the cover fingerprint, the pipeline cache keys and
 //! archive, and the load's walk that warms every step shape's pipelines.
 
+use poem_ir::Builtin;
+
 use super::stage::Form;
 use super::*;
+
+// One word per reachable class at each row kind, including its guest
+// switches. The dry lane has no guest channels or clips.
+fn warm_forms(
+    trace: &Trace,
+    compiled: &CompiledModel,
+    feeds: &crate::feeds::Feeds,
+) -> [Vec<u64>; 2] {
+    use poem_ir::{Def, RuntimeInput::Grid, RuntimeInput::TokenGrid};
+    let facts = &trace.facts;
+    let grid_readers = poem_exec::feeds::classes_reading(trace, compiled, |def| {
+        matches!(def, Def::Input(Grid | TokenGrid { .. }))
+    });
+    let mut forms = [Vec::new(), Vec::new()];
+    for (class, requests) in poem_exec::fire::landing_requests(facts, &compiled.classes)
+        .into_iter()
+        .enumerate()
+    {
+        let pick = |single: bool| {
+            requests.iter().find(|request| {
+                (request.query_len() == 1) == single
+                    && request.departures()
+                        == usize::from(!single)
+                            + usize::from(request.drafts())
+                            + usize::from(request.captures_scores())
+                            + request.switches().len()
+            })
+        };
+        let picks = [pick(false), pick(true)];
+        let Some(request) = picks[0].or(picks[1]) else {
+            continue;
+        };
+        let input = feeds.inputs.iter().find(|(_, set)| set.contains(class));
+        if input.is_some() || grid_readers.contains(class) {
+            tracing::info!(
+                class,
+                switches = ?request.switches(),
+                input = input.map(|(seat, _)| seat.id),
+                "metal: skipping pipeline warmup for a class that needs guest input or a clip"
+            );
+            continue;
+        }
+        for (words, request) in forms.iter_mut().zip(picks) {
+            words.extend(request.map(|request| facts.word(request)));
+        }
+    }
+    forms
+}
 
 impl Shell {
     /// What the runtime's host cover depends on here
@@ -236,36 +286,8 @@ impl Shell {
         let context = self.paging().context().max(1);
         let standing = self.rung;
         self.warming = true;
-        // The forms the walk fires, from the plan: every word a request
-        // reaches that serving arms (a plain one, a drafter's verify: plain
-        // but for reading its pass's drafts, and one capturing its
-        // attention scores, alone or with drafts), at each rung's prompt
-        // and at one row; and on a model serving rs verbs, each under every
-        // verb a lane takes (a fold, a buffer folding nothing, a buffer
-        // replaying what it held and folding it), so its verify and drain
-        // kernels are built too. A guest program's pipelines are built at
-        // its registration, not here.
+        let forms = warm_forms(&self.trace, &self.compiled, &self.feeds);
         let facts = self.trace.facts.clone();
-        let mut forms: Vec<(bool, bool)> = facts
-            .requests()
-            .iter()
-            .filter(|request| {
-                request.departures()
-                    == usize::from(request.query_len() != 1)
-                        + usize::from(request.drafts())
-                        + usize::from(request.captures_scores())
-            })
-            .map(|request| (request.drafts(), request.captures_scores()))
-            .collect();
-        forms.sort_unstable();
-        forms.dedup();
-        let word = |rows: u32, (drafts, scores): (bool, bool)| {
-            facts.word(
-                &poem::Request::new(rows, false)
-                    .drafting(drafts)
-                    .capturing_scores(scores),
-            )
-        };
         // The walk's lanes name slot refs, as the runtime's do: each shape's
         // first slot past the engine's tables run (the null chunk and the
         // tables, chunks 0..1+tables, are no slot's), inside the pool
@@ -368,11 +390,8 @@ impl Shell {
         };
         // What the walk fires, each once: (rung, prompt rows, rows read
         // out, form, verb), a prompt of one row the decode forms.
-        #[allow(clippy::type_complexity)]
-        let mut fired: std::collections::HashSet<(u32, u32, u32, (bool, bool), usize)> =
-            std::collections::HashSet::new();
-        #[allow(clippy::type_complexity)]
-        let mut plan: Vec<(u32, u32, u32, (bool, bool), usize)> = Vec::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut plan = Vec::new();
         for shape in &steps.shapes {
             // The arena's rung the shape runs at: its own, or the
             // narrowest past it (a lattice's last rung is one fire's tokens).
@@ -413,13 +432,15 @@ impl Shell {
                 }
             }
             for (rows, reads) in fires {
-                let rows = rows.min(top);
-                let reads = reads.min(rows);
-                for &form in forms
-                    .iter()
-                    .filter(|(_, scores)| !scores || octaves.contains(&rung))
-                {
-                    for verb in verbs_of(shape.treatment) {
+                for verb in verbs_of(shape.treatment) {
+                    let rows = rows
+                        .min(top)
+                        .min(context.saturating_sub(verbs[verb].1))
+                        .max(1);
+                    let reads = reads.min(rows);
+                    for &form in forms[usize::from(rows == 1)].iter().filter(|&&word| {
+                        !facts.holds(word, Builtin::Scores) || octaves.contains(&rung)
+                    }) {
                         let key = (rung, rows, reads, form, verb);
                         if fired.insert(key) {
                             plan.push(key);
@@ -437,13 +458,11 @@ impl Shell {
         let walked = (|| -> Result<u32> {
             let mut fires = 0u32;
             for (rung, rows, reads, form, verb) in plan {
-                let (drafts, _) = form;
                 let (verb, held) = (&verbs[verb].0, verbs[verb].1);
-                let rows = rows.min(context.saturating_sub(held)).max(1);
                 let reads = reads.min(rows).min(readouts).max(1);
                 // A draft head takes a token and its trunk logits at each
                 // position. The speculative pass reads every row.
-                if drafts && reads != rows {
+                if facts.holds(form, Builtin::Drafts) && reads != rows {
                     continue;
                 }
                 if self.rung != rung {
@@ -462,14 +481,14 @@ impl Shell {
                     readout: (reads > 1).then_some(&tail[..]),
                     ..Seated::of(Lane {
                         slot: 0,
-                        word: word(rows, form),
+                        word: form,
                         tokens: &tokens,
                     })
                 }];
                 // Each dropped fire's command buffer goes back with its own
                 // pool: left to the thread's, a walk of more fires than the
                 // queue holds command buffers blocks making the next one.
-                pooled(|| -> Result<()> {
+                let fired = pooled(|| -> Result<()> {
                     let prepared = FrameShell::prepare(
                         self,
                         StepView {
@@ -488,7 +507,11 @@ impl Shell {
                         drop(self.walk(&prepared, Form::DryAlone)?);
                     }
                     Ok(())
-                })?;
+                });
+                // Every fire seats the same synthetic record: none may
+                // inherit the last one's fold, as no runtime record does.
+                self.frozen_ahead.clear();
+                fired?;
                 fires += 1;
             }
             Ok(fires)
@@ -566,7 +589,133 @@ fn routing(tuning: &kernels_metal::Tuning, family: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::routing;
+    use std::collections::BTreeSet;
+
+    use super::{routing, warm_forms};
+
+    #[test]
+    fn catalog_guest_switch_warmup_classes_need_no_feeds_or_grid() {
+        use poem_compiler::{Budget, Budgets, DeviceProfile, PatchLadder, VoxelLadder};
+        use poem_ir::{Def, RowAxis, RuntimeInput, Ty};
+
+        let mut checked = 0;
+        let mut faults = Vec::new();
+        for deployment in poem_compiler::catalog::deployments() {
+            let trace = deployment.trace(poem::Platform::Metal);
+            let facts = &trace.facts;
+            if facts.switches.is_empty() {
+                continue;
+            }
+            checked += 1;
+            let name = &deployment.name;
+            let has_axis = |axis| {
+                trace.values.iter().any(|value| {
+                    matches!(&value.ty, Ty::Tensor { shape, .. }
+                        if shape.first().and_then(|dim| dim.axis()) == Some(axis))
+                })
+            };
+            let mut budgets = Budgets::of(Budget::new(4, 4096));
+            if has_axis(RowAxis::Patches) {
+                budgets = budgets.with_patches(PatchLadder::new(4096, 4));
+            }
+            if has_axis(RowAxis::Voxels) {
+                budgets = budgets.with_voxels(VoxelLadder::new(4096, 4));
+            }
+            let compiled =
+                match poem_compiler::compile_axes(&trace, &budgets, &DeviceProfile::default()) {
+                    Ok(compiled) => compiled,
+                    Err(why) => {
+                        faults.push(format!("{name}: {why}"));
+                        continue;
+                    }
+                };
+            let feeds = crate::feeds::Feeds::of(&trace, &compiled);
+            let forms = warm_forms(&trace, &compiled, &feeds);
+            let guest = poem_exec::feeds::classes_reading(&trace, &compiled, |def| {
+                matches!(def, Def::Input(RuntimeInput::Guest { .. }))
+            });
+            let token_grid = poem_exec::feeds::classes_reading(&trace, &compiled, |def| {
+                matches!(def, Def::Input(RuntimeInput::TokenGrid { .. }))
+            });
+            let grid = poem_exec::feeds::classes_reading(&trace, &compiled, |def| {
+                matches!(def, Def::Input(RuntimeInput::Grid))
+            });
+            let class_of = |word| compiled.classes.class_of(word & compiled.classes.mask);
+            for (rows, words) in [2, 1].into_iter().zip(forms) {
+                let Some(default) = class_of(facts.word(&poem::Request::new(rows, false))) else {
+                    faults.push(format!("{name}, {rows} row(s): default has no class"));
+                    continue;
+                };
+                let mut kept_default = false;
+                for word in words {
+                    let class = class_of(word).expect("a selected word lands in a class");
+                    kept_default |= class == default;
+                    for (kind, readers) in [
+                        ("Guest", &guest),
+                        ("TokenGrid", &token_grid),
+                        ("Grid", &grid),
+                    ] {
+                        if readers.contains(class) {
+                            faults.push(format!("{name}, {rows} row(s): kept class {class}, word {word:#x}, reads {kind}"));
+                        }
+                    }
+                }
+                let requires_channel = feeds
+                    .inputs
+                    .iter()
+                    .any(|(_, readers)| readers.contains(default));
+                let needs_input =
+                    requires_channel || grid.contains(default) || token_grid.contains(default);
+                if kept_default == needs_input {
+                    faults.push(format!(
+                        "{name}, {rows} row(s): default class {default} kept={kept_default}, needs a guest input or clip={needs_input}"
+                    ));
+                }
+            }
+        }
+        a_load_without_guest_switches_keeps_the_builtin_warmup_forms();
+        assert!(checked > 0, "the catalog contains guest-switch deployments");
+        assert!(
+            faults.is_empty(),
+            "checked {checked} deployments:\n{}",
+            faults.join("\n")
+        );
+    }
+
+    fn a_load_without_guest_switches_keeps_the_builtin_warmup_forms() {
+        let trace = poem_compiler::catalog::trace_of(
+            "qwen3-micro-text",
+            poem::Dtype::Bf16,
+            poem::Dtype::Bf16,
+            poem::Platform::Metal,
+        );
+        let facts = &trace.facts;
+        assert!(facts.switches.is_empty());
+        let compiled = poem_compiler::compile(
+            &trace,
+            &poem_compiler::Budget::new(1, 16),
+            &poem_compiler::DeviceProfile::default(),
+        )
+        .expect("the text fixture compiles");
+        let feeds = crate::feeds::Feeds::of(&trace, &compiled);
+        let forms = warm_forms(&trace, &compiled, &feeds);
+        for (rows, words) in [2, 1].into_iter().zip(forms) {
+            let expected: BTreeSet<_> = [false, true]
+                .into_iter()
+                .flat_map(|drafts| {
+                    [false, true].into_iter().map(move |scores| {
+                        facts.word(
+                            &poem::Request::new(rows, false)
+                                .drafting(drafts)
+                                .capturing_scores(scores),
+                        )
+                    })
+                })
+                .collect();
+            assert_eq!(words.len(), expected.len(), "one form per class");
+            assert_eq!(words.into_iter().collect::<BTreeSet<_>>(), expected);
+        }
+    }
 
     /// A load's routing text is its decisions', whatever dense picks its
     /// fires have read; a changed decision or fact is another text.

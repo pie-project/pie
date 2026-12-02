@@ -26,6 +26,22 @@ pub use packing::{
 pub use sink::{At, Cursor, EagerSink, EventId, Sink};
 pub use walk::{Filter, Phases, Regions, Units, walk, walk_phases, walk_regions};
 
+/// Each class's requests, the plainest first.
+#[must_use]
+pub fn landing_requests(
+    facts: &poem_ir::Facts,
+    classes: &poem_ir::ClassTable,
+) -> Vec<Vec<poem_ir::Request>> {
+    let mut landing = vec![Vec::new(); classes.classes.len()];
+    for request in facts.requests() {
+        let word = facts.word(&request) & classes.mask;
+        if let Some(class) = classes.class_of(word) {
+            landing[class].push(request);
+        }
+    }
+    landing
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
     UnknownWord {
