@@ -43,6 +43,36 @@ impl<B: GpuApi> Run<'_, B> {
 }
 
 impl<B: GpuApi> Run<'_, B> {
+    fn try_attn_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<poem_ir::ValueId>>,
+        outs: Vec<Option<poem_ir::ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+    ) -> Result<bool, crate::kernels_slang::Error> {
+        let is_vulkan = matches!(
+            self.ctx.target(),
+            crate::kernels_slang::encode::Target::Spirv
+        );
+        let packs = crate::plugins::builtin_packs(is_vulkan);
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs.try_dispatch_primitive(self, &call, 0).map_err(|e| {
+            crate::kernels_slang::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            }
+        })
+    }
+
     fn prefill_tables(
         &self,
         plan: poem_ir::ValueId,
@@ -373,6 +403,26 @@ impl<B: GpuApi> Run<'_, B> {
                 sm_scale,
                 o,
             } => {
+                let seg_frames = match segment {
+                    poem_ir::VoxelSegment::Clip => 0i32,
+                    poem_ir::VoxelSegment::Frames(n) => i32::try_from(*n).unwrap_or(i32::MAX),
+                };
+                let self_qkv = q == k && k == v;
+                if (matches!(segment, poem_ir::VoxelSegment::Clip)
+                    || matches!(segment, poem_ir::VoxelSegment::Frames(n) if *n > 0))
+                    && self.try_attn_primitive(
+                        "attn.voxel",
+                        vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
+                        vec![Some(*o)],
+                        vec![
+                            poem_ir::BoundAttr::I32(seg_frames),
+                            poem_ir::BoundAttr::F32(*sm_scale),
+                            poem_ir::BoundAttr::Bool(self_qkv),
+                        ],
+                    )?
+                {
+                    return Ok(());
+                }
                 // One value at several of the three is one tensor, so the
                 // kernel can read it through one binding where the host
                 // refuses overlapping views (`Encode::binds_overlap`).
@@ -598,16 +648,29 @@ impl<B: GpuApi> Run<'_, B> {
                 head_dim,
                 sm_scale,
                 o,
-            } => crate::kernels_slang::attn::dense::bidirectional(
-                self.ctx,
-                self.tensor(*q),
-                self.tensor(*k),
-                self.tensor(*v),
-                self.tensor(*segments),
-                *head_dim,
-                *sm_scale,
-                self.tensor(*o),
-            ),
+            } => {
+                if self.try_attn_primitive(
+                    "attn.dense",
+                    vec![Some(*q), Some(*k), Some(*v), Some(*segments)],
+                    vec![Some(*o)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*head_dim),
+                        poem_ir::BoundAttr::F32(*sm_scale),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::attn::dense::bidirectional(
+                    self.ctx,
+                    self.tensor(*q),
+                    self.tensor(*k),
+                    self.tensor(*v),
+                    self.tensor(*segments),
+                    *head_dim,
+                    *sm_scale,
+                    self.tensor(*o),
+                )
+            }
             Attn::Ragged {
                 q,
                 k,
@@ -652,6 +715,29 @@ impl<B: GpuApi> Run<'_, B> {
                         return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
                     }
                 };
+                if stated.is_none() {
+                    let self_kv = self.uncut(*q_indptr) == self.uncut(*kv_indptr);
+                    if self.try_attn_primitive(
+                        "attn.ragged",
+                        vec![
+                            Some(*q),
+                            Some(*k),
+                            Some(*v),
+                            Some(*q_indptr),
+                            Some(*kv_indptr),
+                        ],
+                        vec![Some(*o)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*head_dim),
+                            poem_ir::BoundAttr::U32(*kv_heads),
+                            poem_ir::BoundAttr::F32(*sm_scale),
+                            poem_ir::BoundAttr::Bool(self_kv),
+                            poem_ir::BoundAttr::Bool(false),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                }
                 crate::kernels_slang::attn::dense::ragged(
                     self.ctx,
                     self.uncut(*q),
@@ -744,16 +830,31 @@ impl<B: GpuApi> Run<'_, B> {
                 write_page,
                 write_offset,
             } => {
-                let ([k, v], window) = self.windowed([*k, *v]);
-                let ([write_page, write_offset], tables) =
-                    self.windowed([*write_page, *write_offset]);
+                let ([tk, tv], window) = self.windowed([*k, *v]);
+                let ([twp, two], tables) = self.windowed([*write_page, *write_offset]);
+                if window.row0 == tables.row0
+                    && self.try_attn_primitive(
+                        "attn.kv_append",
+                        vec![
+                            Some(*k),
+                            Some(*v),
+                            Some(*cache),
+                            Some(*write_page),
+                            Some(*write_offset),
+                        ],
+                        vec![],
+                        vec![poem_ir::BoundAttr::Bool(tk == tv)],
+                    )?
+                {
+                    return Ok(());
+                }
                 crate::kernels_slang::attn::kv_append::kv_append(
                     self.ctx,
-                    k,
-                    v,
+                    tk,
+                    tv,
                     self.pool(*cache),
-                    write_page,
-                    write_offset,
+                    twp,
+                    two,
                     crate::kernels_slang::attn::kv_append::Rows {
                         window,
                         tables: tables.row0,
@@ -767,15 +868,30 @@ impl<B: GpuApi> Run<'_, B> {
                 write_page,
                 write_offset,
             } => {
-                let ([plane], window) = self.windowed([*plane]);
-                let ([write_page, write_offset], tables) =
-                    self.windowed([*write_page, *write_offset]);
+                let ([tplane], window) = self.windowed([*plane]);
+                let ([twp, two], tables) = self.windowed([*write_page, *write_offset]);
+                if window.row0 == tables.row0
+                    && self.try_attn_primitive(
+                        "attn.kv_append",
+                        vec![
+                            Some(*plane),
+                            None,
+                            Some(*cache),
+                            Some(*write_page),
+                            Some(*write_offset),
+                        ],
+                        vec![],
+                        vec![poem_ir::BoundAttr::Bool(true)],
+                    )?
+                {
+                    return Ok(());
+                }
                 crate::kernels_slang::attn::kv_append::kv_append_shared(
                     self.ctx,
-                    plane,
+                    tplane,
                     self.pool(*cache),
-                    write_page,
-                    write_offset,
+                    twp,
+                    two,
                     crate::kernels_slang::attn::kv_append::Rows {
                         window,
                         tables: tables.row0,
@@ -810,16 +926,31 @@ impl<B: GpuApi> Run<'_, B> {
                 nope_dim,
                 v_head_dim,
                 q_latent,
-            } => crate::kernels_slang::attn::mla::absorb_q(
-                self.ctx,
-                self.tensor(*q_nope),
-                self.tensor(*kv_b),
-                *heads,
-                *kv_lora_rank,
-                *nope_dim,
-                *v_head_dim,
-                self.tensor(*q_latent),
-            ),
+            } => {
+                if self.try_attn_primitive(
+                    "attn.mla_absorb_q",
+                    vec![Some(*q_nope), Some(*kv_b)],
+                    vec![Some(*q_latent)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*heads),
+                        poem_ir::BoundAttr::U32(*kv_lora_rank),
+                        poem_ir::BoundAttr::U32(*nope_dim),
+                        poem_ir::BoundAttr::U32(*v_head_dim),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::attn::mla::absorb_q(
+                    self.ctx,
+                    self.tensor(*q_nope),
+                    self.tensor(*kv_b),
+                    *heads,
+                    *kv_lora_rank,
+                    *nope_dim,
+                    *v_head_dim,
+                    self.tensor(*q_latent),
+                )
+            }
             Attn::MlaAbsorbOut {
                 latent,
                 kv_b,
@@ -828,39 +959,70 @@ impl<B: GpuApi> Run<'_, B> {
                 v_head_dim,
                 nope_dim,
                 o,
-            } => crate::kernels_slang::attn::mla::absorb_out(
-                self.ctx,
-                self.tensor(*latent),
-                self.tensor(*kv_b),
-                *heads,
-                *kv_lora_rank,
-                *v_head_dim,
-                *nope_dim,
-                self.tensor(*o),
-            ),
+            } => {
+                if self.try_attn_primitive(
+                    "attn.mla_absorb_out",
+                    vec![Some(*latent), Some(*kv_b)],
+                    vec![Some(*o)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*heads),
+                        poem_ir::BoundAttr::U32(*kv_lora_rank),
+                        poem_ir::BoundAttr::U32(*v_head_dim),
+                        poem_ir::BoundAttr::U32(*nope_dim),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::attn::mla::absorb_out(
+                    self.ctx,
+                    self.tensor(*latent),
+                    self.tensor(*kv_b),
+                    *heads,
+                    *kv_lora_rank,
+                    *v_head_dim,
+                    *nope_dim,
+                    self.tensor(*o),
+                )
+            }
             Attn::MlaKvAppend {
                 kv_c,
                 k_pe,
                 cache,
                 write_page,
                 write_offset,
-            } => match k_pe {
-                Some(k_pe) => crate::kernels_slang::attn::mla::kv_append(
-                    self.ctx,
-                    self.tensor(*kv_c),
-                    self.tensor(*k_pe),
-                    self.pool(*cache),
-                    self.tensor(*write_page),
-                    self.tensor(*write_offset),
-                ),
-                None => crate::kernels_slang::attn::index::kv_append(
-                    self.ctx,
-                    self.tensor(*kv_c),
-                    self.pool(*cache),
-                    self.tensor(*write_page),
-                    self.tensor(*write_offset),
-                ),
-            },
+            } => {
+                if self.try_attn_primitive(
+                    "attn.mla_kv_append",
+                    vec![
+                        Some(*kv_c),
+                        *k_pe,
+                        Some(*cache),
+                        Some(*write_page),
+                        Some(*write_offset),
+                    ],
+                    vec![],
+                    vec![],
+                )? {
+                    return Ok(());
+                }
+                match k_pe {
+                    Some(k_pe) => crate::kernels_slang::attn::mla::kv_append(
+                        self.ctx,
+                        self.tensor(*kv_c),
+                        self.tensor(*k_pe),
+                        self.pool(*cache),
+                        self.tensor(*write_page),
+                        self.tensor(*write_offset),
+                    ),
+                    None => crate::kernels_slang::attn::index::kv_append(
+                        self.ctx,
+                        self.tensor(*kv_c),
+                        self.pool(*cache),
+                        self.tensor(*write_page),
+                        self.tensor(*write_offset),
+                    ),
+                }
+            }
 
             // The per-head log-sum-exp a sink rescales by is landed on CUDA alone.
             Attn::MlaPaged { lse: Some(_), .. } => {
@@ -884,6 +1046,19 @@ impl<B: GpuApi> Run<'_, B> {
                 lse: _,
                 selection: None,
             } => {
+                if self.try_attn_primitive(
+                    "attn.mla_paged",
+                    vec![Some(*q), Some(*q_pe), None, Some(*cache)],
+                    vec![Some(*o)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*heads),
+                        poem_ir::BoundAttr::U32(*kv_lora_rank),
+                        poem_ir::BoundAttr::F32(*sm_scale),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
                 let (positions, request_of_token) = {
                     let fire = self.bindings();
                     (fire.positions, fire.tables.request_of_token)
@@ -929,6 +1104,19 @@ impl<B: GpuApi> Run<'_, B> {
                 lse: _,
                 window: None,
             } => {
+                if self.try_attn_primitive(
+                    "attn.mla_paged",
+                    vec![Some(*q), Some(*q_pe), Some(*selection), Some(*cache)],
+                    vec![Some(*o)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*heads),
+                        poem_ir::BoundAttr::U32(*kv_lora_rank),
+                        poem_ir::BoundAttr::F32(*sm_scale),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
                 let (positions, request_of_token) = {
                     let fire = self.bindings();
                     (fire.positions, fire.tables.request_of_token)
@@ -1005,15 +1193,28 @@ impl<B: GpuApi> Run<'_, B> {
                 head_dim,
                 ratio,
                 entries,
-            } => crate::kernels_slang::attn::index::block_mean(
-                self.ctx,
-                self.tensor(*boundary_pos),
-                self.tensor(*boundary_req),
-                self.pool(*keys),
-                *head_dim,
-                *ratio,
-                self.tensor(*entries),
-            ),
+            } => {
+                if self.try_attn_primitive(
+                    "attn.index_block_mean",
+                    vec![Some(*boundary_pos), Some(*boundary_req), Some(*keys)],
+                    vec![Some(*entries)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*head_dim),
+                        poem_ir::BoundAttr::U32(*ratio),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::attn::index::block_mean(
+                    self.ctx,
+                    self.tensor(*boundary_pos),
+                    self.tensor(*boundary_req),
+                    self.pool(*keys),
+                    *head_dim,
+                    *ratio,
+                    self.tensor(*entries),
+                )
+            }
             Attn::PoolBoundary {
                 positions,
                 row_valid,
@@ -1022,6 +1223,18 @@ impl<B: GpuApi> Run<'_, B> {
                 boundary_req,
                 boundary_rope,
             } => {
+                if self.try_attn_primitive(
+                    "attn.pool_boundary",
+                    vec![Some(*positions), Some(*row_valid)],
+                    vec![
+                        Some(*boundary_pos),
+                        Some(*boundary_req),
+                        Some(*boundary_rope),
+                    ],
+                    vec![poem_ir::BoundAttr::U32(*ratio)],
+                )? {
+                    return Ok(());
+                }
                 if self.is_step_window() {
                     crate::kernels_slang::attn::pool::boundary_decode(
                         self.ctx,

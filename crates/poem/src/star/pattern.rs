@@ -957,6 +957,8 @@ fn build_generic_launch<'v>(
                 programmatic: false,
                 constants: Vec::new(),
                 threadgroup_mem: Vec::new(),
+                tier: 0,
+                page_strides_slot: None,
                 args: unpack_launch_args(args)?,
             }]
         }
@@ -1168,24 +1170,44 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
     fn KV_PAGES(
         #[starlark(require = pos)] slot: &str,
         #[starlark(default = 0)] plane: i32,
+        #[starlark(default = false)] mutable: bool,
     ) -> anyhow::Result<LaunchArgValue> {
         Ok(LaunchArgValue(LaunchArg::KvPages {
             slot: slot.to_owned(),
             plane: u8::try_from(plane)?,
+            mutable,
         }))
     }
     #[allow(non_snake_case)]
-    fn KV_K(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+    fn KV_K(
+        #[starlark(require = pos)] slot: &str,
+        #[starlark(default = false)] mutable: bool,
+    ) -> anyhow::Result<LaunchArgValue> {
         Ok(LaunchArgValue(LaunchArg::KvPages {
             slot: slot.to_owned(),
             plane: 0,
+            mutable,
         }))
     }
     #[allow(non_snake_case)]
-    fn KV_V(#[starlark(require = pos)] slot: &str) -> anyhow::Result<LaunchArgValue> {
+    fn KV_V(
+        #[starlark(require = pos)] slot: &str,
+        #[starlark(default = false)] mutable: bool,
+    ) -> anyhow::Result<LaunchArgValue> {
         Ok(LaunchArgValue(LaunchArg::KvPages {
             slot: slot.to_owned(),
             plane: 1,
+            mutable,
+        }))
+    }
+    #[allow(non_snake_case)]
+    fn POOL_SEGMENTS(
+        #[starlark(require = pos)] slot: &str,
+        #[starlark(default = false)] mutable: bool,
+    ) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::PoolSegments {
+            slot: slot.to_owned(),
+            mutable,
         }))
     }
     #[allow(non_snake_case)]
@@ -1306,6 +1328,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] threadgroup_mem: NoneOr<
             UnpackList<i32>,
         >,
+        #[starlark(require = named, default = "baseline")] tier: &str,
+        #[starlark(require = named, default = NoneOr::None)] page_strides_slot: NoneOr<String>,
         #[starlark(require = named, default = 0)] scratch_bytes: i64,
         #[starlark(require = named, default = 0)] zeroed_bytes: i64,
         #[starlark(require = named, default = NoneOr::None)] key: NoneOr<String>,
@@ -1314,6 +1338,15 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         let smem_u32 = u32::try_from(if smem > 0 { smem } else { shared_mem_bytes }).unwrap_or(0);
         let cluster_u32 = u32::try_from(cluster)
             .map_err(|_| anyhow::anyhow!("launch: negative cluster {cluster}"))?;
+        let tier_u8 = match tier {
+            "baseline" | "" => 0u8,
+            "subgroup" => 1u8,
+            "fp16" => 2u8,
+            "coopmat" => 3u8,
+            other => {
+                anyhow::bail!("launch: unknown tier `{other}` (baseline, subgroup, fp16, coopmat)")
+            }
+        };
         let tg_mem = match threadgroup_mem {
             NoneOr::None => Vec::new(),
             NoneOr::Other(list) => list
@@ -1336,6 +1369,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 programmatic,
                 constants: unpack_constants(constants)?,
                 threadgroup_mem: tg_mem,
+                tier: tier_u8,
+                page_strides_slot: page_strides_slot.into_option(),
                 args: unpack_launch_args(args)?,
             },
             step_key: key.into_option(),
@@ -1625,6 +1660,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 programmatic: false,
                 constants: Vec::new(),
                 threadgroup_mem: Vec::new(),
+                tier: 0,
+                page_strides_slot: None,
                 args: unpack_launch_args(args)?,
             },
             step_key: None,

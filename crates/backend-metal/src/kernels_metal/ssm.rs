@@ -143,6 +143,42 @@ fn gdn_scan_launch_at(
     ))
 }
 
+/// Whether the tuned `gdn_scan` / `gdn_staged` fast scan would handle this
+/// shape (so `dispatch::ssm` lets the tuned Rust launcher run instead of the
+/// baseline `gated_delta.metal` manifest).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gated_delta_uses_fast_scan(
+    tuning: &crate::kernels_metal::Tuning,
+    k_heads: u32,
+    v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+    rows: u32,
+    lanes: u32,
+    chunked: bool,
+) -> bool {
+    let shape = Delta {
+        k_heads,
+        v_heads,
+        k_dim,
+        v_dim,
+    };
+    if chunked {
+        gdn_staged_launch_at(&shape, lanes, rows, tuning.gdn_scan()).is_some()
+            || gdn_scan_launch_at(&shape, lanes, lanes_rows(tuning.gdn_scan()), gdn_scan_point)
+                .is_some()
+    } else {
+        gdn_scan_launch_at(
+            &shape,
+            rows,
+            lanes_rows(tuning.gdn_scan()),
+            gdn_scan_step_point,
+        )
+        .is_some()
+    }
+}
+
 fn head_width(op: &'static str, width: u32, what: &'static str) -> Result<(), Error> {
     if width > SCAN_HEAD_MAX {
         return Err(refuse(

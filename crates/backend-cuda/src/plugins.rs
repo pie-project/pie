@@ -5074,7 +5074,7 @@ fn eval_launch_arg(
             pack.push_u64(ptr);
             Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
         }
-        LaunchArg::KvPages { slot, plane } => {
+        LaunchArg::KvPages { slot, plane, .. } => {
             let ptr = find_in_slot(call, slots, slot)
                 .or(meta.kv_cache)
                 .and_then(|vid| resolve_kv_pool(run, vid, meta.kv_pool_mode))
@@ -5087,6 +5087,10 @@ fn eval_launch_arg(
                 });
             pack.push_u64(ptr);
             Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
+        }
+        LaunchArg::PoolSegments { .. } => {
+            pack.push_u64(0);
+            Ok(PatchParam::Fixed8(0u64.to_le_bytes()))
         }
         LaunchArg::SeqKvMeta => {
             pack.push_u64(seq_kv_meta_ptr);

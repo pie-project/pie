@@ -295,17 +295,67 @@ kernel(
     ],
 )
 
-# 8. gather.embed (dense bf16 & dense concat bf16)
+# 8. gather.embed (dense bf16, dense concat bf16, weighted bf16, banked affine)
 def _vk_embed(call, dev):
-    if call.attr("mode", 0) != 0:
-        return None
-    if call.dtype("ids") != dtype.i32 or call.dtype("table") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+    mode = call.attr("mode", 0)
+    if call.dtype("ids") != dtype.i32 or call.dtype("y") != dtype.bf16:
         return None
     vocab = call.attr("vocab", 0)
     concat = call.attr("concat", False)
     y_rows = call.rows("y")
     y_width = call.cols("y")
     if vocab <= 0 or y_rows <= 0 or y_width <= 0 or call.rows("ids") != y_rows:
+        return None
+    if mode == 1:
+        if not call.has("weights") or call.dtype("weights") != dtype.f32 or call.dtype("table") != dtype.bf16:
+            return None
+        taps = call.cols("ids")
+        if taps <= 0 or call.rows("weights") != y_rows or call.cols("weights") != taps or y_width % 2 != 0:
+            return None
+        words = y_width // 2
+        return launch(
+            source = "../../include/slang_common/gather/embed.slang",
+            entry = "gather_embed_weighted_bf16",
+            grid = [(words + 255) // 256, y_rows, 1],
+            block = [256, 1, 1],
+            args = [IN("ids"), IN("weights"), IN("table", offset = False), OUT("y"), i32_val(y_width), i32_val(vocab), i32_val(taps), i32_val(y_rows)],
+        )
+    if mode == 2:
+        group = call.attr("group", call.tuning("bank_group", 0))
+        bits = call.attr("code_bits", call.tuning("bank_bits", 0))
+        has_biases = call.tuning("bank_has_biases", True)
+        if not has_biases or group not in (32, 64, 128) or bits not in (2, 4, 8):
+            return None
+        first = call.attr("vocab_offset", 0)
+        if concat:
+            heads = call.cols("ids")
+            if heads <= 0 or y_width % heads != 0:
+                return None
+            row_width = y_width // heads
+            slices = y_rows * heads
+        else:
+            row_width = y_width
+            slices = y_rows
+        if row_width <= 0 or row_width % 2 != 0 or row_width % group != 0:
+            return None
+        words = row_width // 2
+        return launch(
+            source = "../../include/slang_common/gather/embed.slang",
+            entry = "gather_embed_affine_bf16_gs_{}_b_{}".format(group, bits),
+            grid = [(words + 255) // 256, slices, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("table", offset = False),
+                IN_AUX("table", 0),
+                IN_AUX("table", 1),
+                IN("ids"),
+                OUT("y"),
+                i32_val(row_width),
+                i32_val(vocab),
+                i32_val(first),
+            ],
+        )
+    if mode != 0 or call.dtype("table") != dtype.bf16:
         return None
     if concat:
         heads = call.cols("ids")
@@ -333,10 +383,236 @@ kernel(
     "gather.embed",
     target = "vulkan",
     stage = "pre",
-    ins = ["ids", "table"],
+    ins = ["ids", "table", "weights"],
     outs = ["y"],
     attrs = ["mode", "vocab", "concat", "aligned16", "vocab_offset", "band", "group", "code_bits", "codes_lo", "codes_hi"],
     variants = [
         variant(when = {"table.dtype": dtype.bf16}, configure = _vk_embed),
+        variant(when = {"table.dtype": dtype.u8}, configure = _vk_embed),
     ],
+)
+
+# 9. gather.split_cols (2-way split_rows & 3-way split_qkv)
+def _vk_split_cols(call, dev):
+    dt = call.dtype("x")
+    rows = call.rows("x")
+    x_w = call.cols("x")
+    if rows <= 0 or x_w <= 0 or not call.has("o0") or not call.has("o1"):
+        return None
+    if call.dtype("o0") != dt or call.dtype("o1") != dt:
+        return None
+    w0 = call.cols("o0")
+    w1 = call.cols("o1")
+    if w0 <= 0 or w1 <= 0:
+        return None
+    if call.has("o2"):
+        if dt != dtype.bf16 or call.dtype("o2") != dtype.bf16:
+            return None
+        w2 = call.cols("o2")
+        if w1 != w2 or w0 + 2 * w1 != x_w or w0 % 2 != 0 or w1 % 2 != 0:
+            return None
+        qw = w0 // 2
+        kvw = w1 // 2
+        return launch(
+            source = "../../include/slang_common/gather/rows.slang",
+            entry = "gather_rows_split_qkv_words",
+            grid = [(qw + 2 * kvw + 255) // 256, rows, 1],
+            block = [256, 1, 1],
+            args = [IN("x"), OUT("o0"), OUT("o1"), OUT("o2"), qw, kvw],
+        )
+    if dt != dtype.bf16 and dt != dtype.f32:
+        return None
+    if w0 + w1 != x_w:
+        return None
+    lw = _vk_words(dt, w0)
+    rw = _vk_words(dt, w1)
+    if lw <= 0 or rw <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/gather/rows.slang",
+        entry = "gather_rows_split_words",
+        grid = [(lw + rw + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("o0"), OUT("o1"), lw, rw],
+    )
+
+kernel(
+    "gather.split_cols",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["o0", "o1", "o2"],
+    attrs = ["aligned16"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_split_cols),
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_split_cols),
+    ],
+)
+
+# 10. gather.grid_taps
+def _vk_grid_taps(call, dev):
+    if call.dtype("positions") != dtype.i32 or call.dtype("grids") != dtype.i32 or call.dtype("segments") != dtype.i32:
+        return None
+    if call.dtype("ids") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    bilinear = call.attr("bilinear", True)
+    side = call.attr("side", 0)
+    taps = 4 if bilinear else 2
+    rows = call.rows("positions")
+    images = call.rows("segments") - 1
+    if rows <= 0 or images <= 0 or side <= 0:
+        return None
+    if call.cols("positions") != 3 or call.cols("grids") != 3 or call.cols("ids") != taps or call.cols("weights") != taps:
+        return None
+    return launch(
+        source = "../../include/slang_common/gather/pixels.slang",
+        entry = "gather_pixels_grid_taps",
+        grid = [(rows + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("positions"),
+            IN("grids"),
+            IN("segments"),
+            OUT("ids"),
+            OUT("weights"),
+            i32_val(0 if bilinear else 1),
+            i32_val(side),
+            i32_val(images),
+            i32_val(rows),
+        ],
+    )
+
+kernel(
+    "gather.grid_taps",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["positions", "grids", "segments"],
+    outs = ["ids", "weights"],
+    attrs = ["bilinear", "side"],
+    variants = [variant(when = {"positions.dtype": dtype.i32}, configure = _vk_grid_taps)],
+)
+
+# 11. gather.pack_rows
+def _vk_pack_rows(call, dev):
+    dt = call.dtype("y")
+    if call.dtype("x") != dt or call.dtype("perm") != dtype.i32:
+        return None
+    count = call.rows("y")
+    width = call.cols("y")
+    if count <= 0 or width <= 0 or call.cols("x") != width or call.rows("perm") * call.cols("perm") < count:
+        return None
+    pitch = _vk_words(dt, width)
+    if pitch <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/gather/rows.slang",
+        entry = "gather_rows_words",
+        grid = [(pitch + 255) // 256, count, 1],
+        block = [256, 1, 1],
+        args = [IN_WIDE("x"), OUT("y"), IN("perm"), pitch, count],
+    )
+
+kernel(
+    "gather.pack_rows",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x", "perm"],
+    outs = ["y"],
+    attrs = ["aligned16", "aligned4"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_pack_rows),
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_pack_rows),
+        variant(when = {"x.dtype": dtype.i32}, configure = _vk_pack_rows),
+    ],
+)
+
+# 12. gather.unpack_rows
+def _vk_unpack_rows(call, dev):
+    dt = call.dtype("x")
+    if call.dtype("y") != dt or call.dtype("perm") != dtype.i32:
+        return None
+    count = call.rows("x")
+    width = call.cols("x")
+    if count <= 0 or width <= 0 or call.cols("y") != width or call.rows("perm") * call.cols("perm") < count:
+        return None
+    pitch = _vk_words(dt, width)
+    if pitch <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/gather/rows.slang",
+        entry = "gather_rows_scatter_words",
+        grid = [(pitch + 255) // 256, count, 1],
+        block = [256, 1, 1],
+        args = [IN("x"), OUT_WIDE("y"), IN("perm"), pitch, count],
+    )
+
+kernel(
+    "gather.unpack_rows",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x", "perm"],
+    outs = ["y"],
+    attrs = ["aligned16", "aligned4"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _vk_unpack_rows),
+        variant(when = {"x.dtype": dtype.f32}, configure = _vk_unpack_rows),
+        variant(when = {"x.dtype": dtype.i32}, configure = _vk_unpack_rows),
+    ],
+)
+
+# 13. gather.group_first
+def _vk_group_first(call, dev):
+    if call.dtype("x") != dtype.f32 or call.dtype("y") != dtype.f32:
+        return None
+    if call.dtype("csr") != dtype.i32 or call.dtype("groups") != dtype.i32 or call.dtype("lanes") != dtype.i32:
+        return None
+    y_rows = call.rows("y")
+    y_w = call.cols("y")
+    csr_rows = call.rows("csr")
+    if y_rows <= 0 or y_w <= 0 or call.cols("x") != y_w or csr_rows <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/conv/cells.slang",
+        entry = "conv_cells_group_first",
+        grid = [(y_rows + 63) // 64, 1, 1],
+        block = [64, 1, 1],
+        args = [IN("x"), IN("csr"), IN("groups"), IN("lanes"), OUT("y"), y_w, call.rows("x"), call.rows("groups"), csr_rows - 1, y_rows],
+    )
+
+kernel(
+    "gather.group_first",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["x", "csr", "groups", "lanes"],
+    outs = ["y"],
+    attrs = [],
+    variants = [variant(when = {"x.dtype": dtype.f32}, configure = _vk_group_first)],
+)
+
+# 14. gather.group_rows
+def _vk_group_rows(call, dev):
+    if call.dtype("y") != dtype.f32 or call.cols("y") != 1:
+        return None
+    if call.dtype("csr") != dtype.i32 or call.dtype("groups") != dtype.i32 or call.dtype("lanes") != dtype.i32:
+        return None
+    y_rows = call.rows("y")
+    csr_rows = call.rows("csr")
+    if y_rows <= 0 or csr_rows <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/conv/cells.slang",
+        entry = "conv_cells_group_rows",
+        grid = [(y_rows + 63) // 64, 1, 1],
+        block = [64, 1, 1],
+        args = [IN("csr"), IN("groups"), IN("lanes"), OUT("y"), call.rows("groups"), csr_rows - 1, y_rows],
+    )
+
+kernel(
+    "gather.group_rows",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["csr", "groups", "lanes"],
+    outs = ["y"],
+    attrs = [],
+    variants = [variant(when = {"csr.dtype": dtype.i32}, configure = _vk_group_rows)],
 )

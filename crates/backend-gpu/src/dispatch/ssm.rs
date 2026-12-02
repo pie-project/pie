@@ -11,6 +11,36 @@ impl<B: GpuApi> DispatchSsm for Run<'_, B> {
 }
 
 impl<B: GpuApi> Run<'_, B> {
+    fn try_ssm_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<ValueId>>,
+        outs: Vec<Option<ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+    ) -> Result<bool, crate::kernels_slang::Error> {
+        let is_vulkan = matches!(
+            self.ctx.target(),
+            crate::kernels_slang::encode::Target::Spirv
+        );
+        let packs = crate::plugins::builtin_packs(is_vulkan);
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs.try_dispatch_primitive(self, &call, 0).map_err(|e| {
+            crate::kernels_slang::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            }
+        })
+    }
+
     fn state_pool(&self, id: ValueId) -> StatePool {
         let pool = self.recurrent(id);
         StatePool {
@@ -543,7 +573,31 @@ impl<B: GpuApi> Run<'_, B> {
                 y,
                 ..
             } => {
-                if self.is_step_window() {
+                let is_step = self.is_step_window();
+                if self.ctx.naming().is_none() && (is_step || self.rs_snapshots().is_none()) {
+                    let (lanes, csr_at) = if is_step {
+                        (0u32, 0u32)
+                    } else {
+                        let csr = self.csr();
+                        (csr.lanes, csr.at)
+                    };
+                    if self.try_ssm_primitive(
+                        "ssm.causal_conv1d",
+                        vec![Some(*x), Some(*weight), Some(*state)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*conv_width),
+                            poem_ir::BoundAttr::U32(*dilation),
+                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(!is_step),
+                            poem_ir::BoundAttr::U32(lanes),
+                            poem_ir::BoundAttr::U32(csr_at),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                }
+                if is_step {
                     conv1d::conv1d(
                         ctx,
                         self.attended(*x),
@@ -579,7 +633,32 @@ impl<B: GpuApi> Run<'_, B> {
                 y,
                 ..
             } => {
-                if self.is_step_window() {
+                let is_step = self.is_step_window();
+                if self.ctx.naming().is_none() && (is_step || self.rs_snapshots().is_none()) {
+                    let (lanes, csr_at) = if is_step {
+                        (0u32, 0u32)
+                    } else {
+                        let csr = self.csr();
+                        (csr.lanes, csr.at)
+                    };
+                    if self.try_ssm_primitive(
+                        "ssm.gated_delta",
+                        vec![Some(*qkv), Some(*gates), Some(*state)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*k_heads),
+                            poem_ir::BoundAttr::U32(*v_heads),
+                            poem_ir::BoundAttr::U32(*k_dim),
+                            poem_ir::BoundAttr::U32(*v_dim),
+                            poem_ir::BoundAttr::Bool(!is_step),
+                            poem_ir::BoundAttr::U32(lanes),
+                            poem_ir::BoundAttr::U32(csr_at),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                }
+                if is_step {
                     gdn_recurrent::gated_delta(
                         ctx,
                         self.tuning().recurrent(),
@@ -623,6 +702,38 @@ impl<B: GpuApi> Run<'_, B> {
                 gate_floor,
                 y,
             } => {
+                let is_step = self.is_step_window();
+                if self.ctx.naming().is_none() && (is_step || self.rs_snapshots().is_none()) {
+                    let (lanes, csr_at) = if is_step {
+                        (0u32, 0u32)
+                    } else {
+                        let csr = self.csr();
+                        (csr.lanes, csr.at)
+                    };
+                    if self.try_ssm_primitive(
+                        "ssm.kda",
+                        vec![
+                            Some(*mixed),
+                            Some(*f),
+                            Some(*b),
+                            Some(*dt_bias),
+                            Some(*a_log),
+                            Some(*state),
+                        ],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*heads),
+                            poem_ir::BoundAttr::U32(*head_dim),
+                            poem_ir::BoundAttr::F32(*norm_eps),
+                            poem_ir::BoundAttr::F32(*gate_floor),
+                            poem_ir::BoundAttr::Bool(!is_step),
+                            poem_ir::BoundAttr::U32(lanes),
+                            poem_ir::BoundAttr::U32(csr_at),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                }
                 let gates = self.kda_gates(
                     self.slang_of(*f),
                     self.slang_of(*b),
@@ -633,7 +744,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *norm_eps,
                     *gate_floor,
                 );
-                if self.is_step_window() {
+                if is_step {
                     kda::kda(
                         ctx,
                         self.tuning().recurrent().tier,

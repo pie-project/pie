@@ -1581,3 +1581,325 @@ kernel(
         variant(when = {"x.dtype": dtype.f32}, configure = _metal_elemwise_rope_axes),
     ],
 )
+
+# ---------------------------------------------------------------------------
+# Migrated Fused Covers (previously in arms.poem):
+#   fused.hadamard, fused.hc_gates, fused.hc_collapse, fused.hc_fold, fused.norm_gate
+# ---------------------------------------------------------------------------
+
+# F1. fused.hadamard (blockwise butterfly FWHT, optional sign diagonal)
+def _metal_hadamard(call, dev):
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        dt_suf = "bfloat16"
+    elif dt == dtype.f32:
+        dt_suf = "float32"
+    else:
+        return None
+    block = call.attr("block", 64)
+    if block == 64 or block == 128 or block == 256:
+        entry = "fwht_simd_{}_n_{}".format(dt_suf, block)
+        threads = 32
+    elif block == 512 or block == 1024:
+        entry = "fwht_tg_{}_n_{}".format(dt_suf, block)
+        threads = 256
+    else:
+        return None
+    rows = _rows(call)
+    width = call.cols("x")
+    if rows <= 0 or width <= 0 or width % block != 0:
+        return None
+    signs_width = 0
+    if call.has("signs"):
+        if call.dtype("signs") != dt:
+            return None
+        signs_width = call.rows("signs") * call.cols("signs")
+        if signs_width <= 0 or signs_width % block != 0:
+            return None
+    nblocks = (rows * width) // block
+    if nblocks <= 0:
+        return None
+    return launch(
+        source = "pointwise.metal",
+        entry = entry,
+        grid = [nblocks, 1, 1],
+        block = [threads, 1, 1],
+        args = [OUT("y"), IN("signs", offset = False), signs_width],
+    )
+
+kernel(
+    "fused.hadamard",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "signs"],
+    outs = ["y"],
+    attrs = ["block"],
+    inplace = {"y": "x"},
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_hadamard),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_hadamard),
+    ],
+)
+
+# F2. fused.hc_gates
+def _metal_hc_gates(call, dev):
+    if call.dtype("streams") != dtype.bf16 or call.dtype("mixes") != dtype.f32:
+        return None
+    if call.dtype("scale") != dtype.f32 or call.dtype("base") != dtype.f32:
+        return None
+    rows = _rows(call)
+    hidden = call.cols("x")
+    wide = call.cols("streams")
+    if rows <= 0 or hidden <= 0 or wide <= 0 or wide % hidden != 0:
+        return None
+    fan = wide // hidden
+    if fan <= 0 or fan > 8:
+        return None
+    independent = call.attr("independent", False)
+    comb = 0 if independent else 1
+    gate_eps = call.attr("gate_eps", 1e-6)
+    alpha = call.attr("alpha", 2.0)
+    sinkhorn = call.attr("sinkhorn", 20)
+    chunks = (hidden + 255) // 256
+    return launch(
+        source = "hc.metal",
+        entry = "hc_gates_bfloat16",
+        grid = [rows, chunks, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("mixes"),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("streams"),
+            OUT("post"),
+            OUT("comb"),
+            OUT("x"),
+            i32_val(fan),
+            i32_val(hidden),
+            gate_eps,
+            alpha,
+            i32_val(sinkhorn),
+            i32_val(comb),
+        ],
+    )
+
+kernel(
+    "fused.hc_gates",
+    target = "metal",
+    stage = "pre",
+    ins = ["mixes", "streams", "scale", "base"],
+    outs = ["x", "post", "comb"],
+    attrs = ["independent", "streams", "gate_eps", "alpha", "sinkhorn"],
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _metal_hc_gates)],
+)
+
+# F3. fused.hc_collapse
+def _metal_hc_collapse(call, dev):
+    if call.dtype("streams") != dtype.bf16 or call.dtype("mixes") != dtype.f32:
+        return None
+    if call.dtype("scale") != dtype.f32 or call.dtype("base") != dtype.f32:
+        return None
+    rows = _rows(call)
+    hidden = call.cols("y")
+    wide = call.cols("streams")
+    if rows <= 0 or hidden <= 0 or wide <= 0 or wide % hidden != 0:
+        return None
+    fan = wide // hidden
+    if fan <= 0 or fan > 8 or call.cols("mixes") != fan:
+        return None
+    hc_eps = call.attr("hc_eps", 1e-6)
+    return launch(
+        source = "hc.metal",
+        entry = "hc_collapse_bfloat16",
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("mixes"),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("streams"),
+            OUT("y"),
+            i32_val(fan),
+            i32_val(hidden),
+            hc_eps,
+        ],
+    )
+
+kernel(
+    "fused.hc_collapse",
+    target = "metal",
+    stage = "pre",
+    ins = ["mixes", "streams", "scale", "base"],
+    outs = ["y"],
+    attrs = ["streams", "hc_eps"],
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _metal_hc_collapse)],
+)
+
+# F4. fused.hc_fold
+def _metal_hc_fold(call, dev):
+    if call.dtype("x") != dtype.bf16 or call.dtype("streams") != dtype.bf16:
+        return None
+    if call.dtype("post_mix") != dtype.f32 or call.dtype("comb_mix") != dtype.f32:
+        return None
+    rows = _rows(call)
+    hidden = call.cols("x")
+    wide = call.cols("y")
+    if rows <= 0 or hidden <= 0 or wide <= 0 or wide % hidden != 0:
+        return None
+    fan = wide // hidden
+    if fan <= 0 or fan > 8:
+        return None
+    tg = min(256, hidden)
+    return launch(
+        source = "hc.metal",
+        entry = "hc_fold_bfloat16",
+        grid = [(hidden + tg - 1) // tg, rows, 1],
+        block = [tg, 1, 1],
+        args = [
+            IN("x"),
+            IN("streams"),
+            IN("post_mix"),
+            IN("comb_mix"),
+            OUT("y"),
+            i32_val(rows),
+            i32_val(fan),
+            i32_val(hidden),
+        ],
+    )
+
+kernel(
+    "fused.hc_fold",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "streams", "post_mix", "comb_mix"],
+    outs = ["y"],
+    attrs = [],
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_hc_fold)],
+)
+
+# F5. fused.norm_gate
+def _metal_norm_gate(call, dev):
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        dt_suf = "bfloat16"
+    elif dt == dtype.f16:
+        dt_suf = "float16"
+    else:
+        return None
+    has_scale = call.has("scale")
+    has_res = call.has("res")
+    has_gate = call.has("gate")
+    if has_res != has_gate:
+        return None
+    if has_gate and call.dtype("gate") != dtype.f32:
+        return None
+    if has_scale and call.dtype("scale") != dt:
+        return None
+    if has_res and call.dtype("res") != dt:
+        return None
+    has_next = call.has("next_weight") and call.has("z")
+    if has_next and (call.dtype("next_weight") != dt or call.dtype("z") != dt):
+        return None
+    rows = _rows(call)
+    width = call.cols("y")
+    if rows <= 0 or width <= 0 or call.dtype("y") != dt:
+        return None
+    eps = call.attr("eps", 1e-6)
+    temperature = call.attr("temperature", 1.0)
+    next_eps = call.attr("next_eps", 0.0)
+    if next_eps == None:
+        next_eps = 0.0
+    next_plus_one = 1 if (has_next and call.attr("next_plus_one", False)) else 0
+    threads = min(1024, ((((width + 7) // 8) + 31) // 32) * 32)
+    entry = ("norm_gate_next_" if has_next else "norm_gate_") + dt_suf
+    return launch(
+        source = "norm.metal",
+        entry = entry,
+        grid = [rows, 1, 1],
+        block = [threads, 1, 1],
+        args = [
+            IN("x"),
+            IN("scale", offset = False),
+            IN("res"),
+            IN("gate", offset = False),
+            OUT("y"),
+            eps,
+            temperature,
+            i32_val(width),
+            1 if has_scale else 0,
+            1 if has_res else 0,
+            IN("next_weight", offset = False),
+            next_eps,
+            next_plus_one,
+            OUT("z"),
+        ],
+    )
+
+kernel(
+    "fused.norm_gate",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "scale", "res", "gate", "next_weight"],
+    outs = ["y", "z"],
+    attrs = ["eps", "temperature", "next_eps", "next_plus_one"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_norm_gate),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_norm_gate),
+    ],
+)
+
+# P6. elemwise.relative_bucket_bias
+def _metal_relative_bucket_bias(call, dev):
+    dt = call.dtype("embedding")
+    if dt == dtype.bf16:
+        entry = "relative_bucket_bias_bfloat16"
+    elif dt == dtype.f32:
+        entry = "relative_bucket_bias_float32"
+    else:
+        return None
+    if call.dtype("y") != dtype.f32:
+        return None
+    heads = call.rows("y")
+    max_len = call.attr("max_len", 0)
+    num_buckets = call.attr("num_buckets", 0)
+    bidirectional = call.attr("bidirectional", True)
+    log_ratio = call.attr("log_ratio", 0.0)
+    if heads <= 0 or max_len <= 0 or num_buckets < 4:
+        return None
+    span = 2 * max_len - 1
+    if call.cols("y") != span:
+        return None
+    stride = call.cols("embedding")
+    if call.rows("embedding") < num_buckets or stride < heads:
+        return None
+    tg = min(256, span)
+    return launch(
+        source = "pointwise.metal",
+        entry = entry,
+        grid = [(span + tg - 1) // tg, heads, 1],
+        block = [tg, 1, 1],
+        args = [
+            IN("embedding"),
+            OUT("y"),
+            heads,
+            span,
+            max_len,
+            stride,
+            num_buckets,
+            1 if bidirectional else 0,
+            log_ratio,
+        ],
+    )
+
+kernel(
+    "elemwise.relative_bucket_bias",
+    target = "metal",
+    stage = "pre",
+    ins = ["embedding"],
+    outs = ["y"],
+    attrs = ["max_len", "num_buckets", "bidirectional", "log_ratio"],
+    variants = [
+        variant(when = {"embedding.dtype": dtype.bf16}, configure = _metal_relative_bucket_bias),
+        variant(when = {"embedding.dtype": dtype.f32}, configure = _metal_relative_bucket_bias),
+    ],
+)

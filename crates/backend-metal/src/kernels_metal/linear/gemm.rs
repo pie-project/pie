@@ -173,6 +173,30 @@ pub fn record_shapes(on: bool) -> Vec<(u32, u32, bool, u32)> {
     })
 }
 
+/// Records a dense bf16 matmul shape when pipeline warm-up shape recording is active.
+pub(crate) fn note_shape(rows: u32, columns: u32, contraction: u32, f32_out: bool) {
+    RECORDED.with(|recorded| {
+        if let Some(recorded) = recorded.borrow_mut().as_mut() {
+            let most = recorded
+                .entry((columns, contraction, f32_out))
+                .or_insert(0);
+            *most = (*most).max(rows);
+        }
+    });
+}
+
+/// Whether `tuning` picks the few-row vector forms for this dense bf16 matmul.
+#[must_use]
+pub(crate) fn uses_few_rows(tuning: &Tuning, rows: u32, columns: u32, contraction: u32) -> bool {
+    few_rows(tuning, rows, columns, contraction)
+}
+
+/// Whether `tuning` picks the MPP tensor-op tile for this dense bf16 matmul.
+#[must_use]
+pub(crate) fn uses_mpp(tuning: &Tuning, rows: u32, columns: u32, contraction: u32) -> bool {
+    mpp_fit(tuning, rows, columns, contraction).is_some()
+}
+
 pub fn act_x_wt(
     ctx: &Ctx<'_>,
     tuning: &Tuning,

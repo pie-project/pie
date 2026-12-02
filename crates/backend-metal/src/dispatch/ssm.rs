@@ -10,6 +10,36 @@ impl DispatchSsm for Run<'_> {
 }
 
 impl Run<'_> {
+    fn try_ssm_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<poem_ir::ValueId>>,
+        outs: Vec<Option<poem_ir::ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+    ) -> Result<bool, crate::kernels_metal::Error> {
+        let packs = crate::plugins::builtin_packs();
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs.try_dispatch_primitive(self, &call, 0).map_err(|e| {
+            crate::kernels_metal::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            }
+        })
+    }
+
+    fn ssm_lanes(&self) -> Result<u32, crate::kernels_metal::Error> {
+        Ok(self.qo_indptr()?.rows.saturating_sub(1))
+    }
+
     /// Whether this fire buffers `x`, a recurrence input, in the rs list:
     /// a conv whose output no deferred recurrence reads commits as it runs.
     fn rs_buffers(&self, x: poem_ir::ValueId) -> bool {
@@ -43,6 +73,36 @@ impl Run<'_> {
                 state_dim,
                 y,
             } => {
+                let snaps = self.rs_snapshots(*state)?;
+                if snaps.is_none() {
+                    let chunked = !self.is_step_window();
+                    let lanes = if chunked { self.ssm_lanes()? } else { 0 };
+                    if self.try_ssm_primitive(
+                        "ssm.mamba2",
+                        vec![
+                            Some(*xbc),
+                            Some(*dt),
+                            Some(*z),
+                            Some(*a_log),
+                            Some(*dt_bias),
+                            Some(*d),
+                            Some(*norm),
+                            Some(*state),
+                        ],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*heads),
+                            poem_ir::BoundAttr::U32(*groups),
+                            poem_ir::BoundAttr::U32(*state_dim),
+                            poem_ir::BoundAttr::F32(*eps),
+                            poem_ir::BoundAttr::Bool(chunked),
+                            poem_ir::BoundAttr::U32(lanes),
+                            poem_ir::BoundAttr::Bool(true),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                }
                 let m = ssm::Mamba2 {
                     a_log: self.tensor(*a_log)?,
                     dt_bias: self.tensor(*dt_bias)?,
@@ -53,7 +113,6 @@ impl Run<'_> {
                     groups: *groups,
                 };
                 let (dt, z, y) = (self.tensor(*dt), self.tensor(*z), self.tensor(*y));
-                let snaps = self.rs_snapshots(*state)?;
                 if self.is_step_window() && snaps.is_none() {
                     return ssm::mamba2(
                         self.ctx(),
@@ -300,6 +359,28 @@ impl Run<'_> {
                 bias,
             } => {
                 let snaps = self.rs_snapshots(*state)?;
+                if snaps.is_none() {
+                    let chunked = !self.is_step_window();
+                    let lanes = if chunked { self.ssm_lanes()? } else { 0 };
+                    let x_w = self.tensor(*x)?.width;
+                    if self.try_ssm_primitive(
+                        "ssm.causal_conv1d",
+                        vec![Some(*x), Some(*weight), *bias, None, Some(*state)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*conv_width),
+                            poem_ir::BoundAttr::U32(*dilation),
+                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(chunked),
+                            poem_ir::BoundAttr::U32(lanes),
+                            poem_ir::BoundAttr::U32(x_w),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(true),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                }
                 if self.is_step_window() && snaps.is_none() {
                     ssm::causal_conv1d(
                         self.ctx(),
@@ -337,6 +418,28 @@ impl Run<'_> {
                 y,
             } => {
                 let snaps = self.rs_snapshots(*state)?;
+                if snaps.is_none() {
+                    let chunked = !self.is_step_window();
+                    let lanes = if chunked { self.ssm_lanes()? } else { 0 };
+                    let x_w = self.tensor(*x)?.width;
+                    if self.try_ssm_primitive(
+                        "ssm.causal_conv1d",
+                        vec![Some(*x), Some(*weight), None, *coeff, Some(*state)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*conv_width),
+                            poem_ir::BoundAttr::U32(1),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(chunked),
+                            poem_ir::BoundAttr::U32(lanes),
+                            poem_ir::BoundAttr::U32(x_w),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(true),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                }
                 let coeff = coeff.map(|k| self.tensor(k)).transpose()?;
                 if self.is_step_window() && snaps.is_none() {
                     ssm::short_conv(
@@ -375,13 +478,30 @@ impl Run<'_> {
             } => {
                 // The convolved rows' projections on the register tile read
                 // their input table as the convolution lays it.
+                let producer = self.producer_table(*y)?;
+                if producer.is_none() {
+                    let lanes = self.ssm_lanes()?;
+                    if self.try_ssm_primitive(
+                        "ssm.dyn_conv",
+                        vec![Some(*x), Some(*coeff), Some(*base)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*side),
+                            poem_ir::BoundAttr::U32(*taps),
+                            poem_ir::BoundAttr::U32(*group),
+                            poem_ir::BoundAttr::U32(lanes),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                }
                 let (x, coeff, base, out) = (
                     self.ragged(*x),
                     self.tensor(*coeff),
                     self.tensor(*base),
                     self.tensor(*y),
                 );
-                match self.producer_table(*y)? {
+                match producer {
                     Some((table, counters)) => ssm::dyn_conv::block_dyn_conv_table(
                         self.ctx(),
                         x?,
@@ -418,6 +538,40 @@ impl Run<'_> {
                 y,
             } => {
                 let snaps = self.rs_snapshots(*state)?;
+                if snaps.is_none() {
+                    let chunked = !self.is_step_window();
+                    let lanes = if chunked { self.ssm_lanes()? } else { 0 };
+                    let qkv_rows = self.tensor(*qkv)?.rows;
+                    if !ssm::gated_delta_uses_fast_scan(
+                        self.tuning(),
+                        *k_heads,
+                        *v_heads,
+                        *k_dim,
+                        *v_dim,
+                        qkv_rows,
+                        lanes,
+                        chunked,
+                    ) && self.try_ssm_primitive(
+                        "ssm.gated_delta",
+                        vec![Some(*qkv), Some(*gates), Some(*state)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*k_heads),
+                            poem_ir::BoundAttr::U32(*v_heads),
+                            poem_ir::BoundAttr::U32(*k_dim),
+                            poem_ir::BoundAttr::U32(*v_dim),
+                            poem_ir::BoundAttr::F32(1.0 / (*k_dim as f32).sqrt()),
+                            poem_ir::BoundAttr::Bool(chunked),
+                            poem_ir::BoundAttr::U32(lanes),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(true),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                }
                 if self.is_step_window() && snaps.is_none() {
                     ssm::gated_delta(
                         self.ctx(),
@@ -500,6 +654,31 @@ impl Run<'_> {
                 gate_floor,
                 y,
             } => {
+                let chunked = !self.is_step_window();
+                let lanes = if chunked { self.ssm_lanes()? } else { 0 };
+                if self.try_ssm_primitive(
+                    "ssm.kda",
+                    vec![
+                        Some(*mixed),
+                        Some(*f),
+                        Some(*b),
+                        Some(*dt_bias),
+                        Some(*a_log),
+                        Some(*state),
+                    ],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*heads),
+                        poem_ir::BoundAttr::U32(*head_dim),
+                        poem_ir::BoundAttr::F32(*norm_eps),
+                        poem_ir::BoundAttr::F32(*gate_floor),
+                        poem_ir::BoundAttr::Bool(chunked),
+                        poem_ir::BoundAttr::U32(lanes),
+                        poem_ir::BoundAttr::Bool(true),
+                    ],
+                )? {
+                    return Ok(());
+                }
                 if self.is_step_window() {
                     ssm::kda_step(
                         self.ctx(),

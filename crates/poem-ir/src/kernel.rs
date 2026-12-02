@@ -199,6 +199,14 @@ pub enum LaunchArg {
     KvPages {
         slot: String,
         plane: u8,
+        #[serde(default)]
+        mutable: bool,
+    },
+    /// Chunked state/KV/expert pool segment buffers (`POOL_SEGMENTS(slot)` — 4 segments on Vulkan / 1 on WGPU `.s1`).
+    PoolSegments {
+        slot: String,
+        #[serde(default)]
+        mutable: bool,
     },
     /// Unified per-step sequence KV metadata buffer (`SEQ_KV_META`).
     SeqKvMeta,
@@ -334,6 +342,12 @@ pub struct LaunchPass {
     /// Metal multi-slot `[[threadgroup(i)]]` memory byte sizes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub threadgroup_mem: Vec<u32>,
+    /// Compute execution tier for Slang/GPU backends: `0` = baseline, `1` = subgroup, `2` = fp16, `3` = coopmat.
+    #[serde(default)]
+    pub tier: u8,
+    /// Optional KV pool slot name whose page strides / metadata should be bound (Metal `Fire::page_strides`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_strides_slot: Option<String>,
     /// Ordered kernel parameter bindings.
     #[serde(default)]
     pub args: Vec<LaunchArg>,

@@ -6,6 +6,23 @@
 def _rows(call):
     return call.bucket_rows * call.fan
 
+def _log2(x):
+    e = 0.0
+    v = x * 1.0
+    for _ in range(64):
+        if v >= 2.0:
+            v = v * 0.5
+            e = e + 1.0
+        elif v < 1.0:
+            v = v * 2.0
+            e = e - 1.0
+        else:
+            break
+    y = (v - 1.0) / (v + 1.0)
+    y2 = y * y
+    ln_v = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0)))))
+    return e + ln_v / 0.6931471805599453
+
 def _metal_mla_latents_bf16(call, dev):
     total = call.cols("kv_a")
     rank = call.attr("kv_lora_rank", 512)
@@ -26,6 +43,139 @@ kernel(
     target = "metal",
     stage = "pre",
     variants = [variant(when = {"kv_a.dtype": dtype.bf16}, configure = _metal_mla_latents_bf16)],
+)
+
+# fused.mla_latents_rope: split kv_a -> (rmsnorm(kv_c), rope(k_pe)).
+# BoundCall order (`bound.rs`): ins = [kv_a, positions, weight], outs = [kv_c, k_pe],
+# attrs = [kv_lora_rank, eps, rope_dim, span, theta].
+def _metal_mla_latents_rope_bf16(call, dev):
+    total = call.cols("kv_a")
+    rank = call.attr("kv_lora_rank", 512)
+    rope_dim = call.attr("rope_dim", call.cols("k_pe"))
+    if rope_dim <= 0:
+        rope_dim = call.cols("k_pe")
+    theta = call.attr("theta", 10000.0)
+    eps = call.attr("eps", 1e-6)
+    rows = _rows(call)
+    if rows <= 0 or rank <= 0 or rope_dim <= 0 or rope_dim % 2 != 0 or total < rank + rope_dim:
+        return None
+    if call.cols("k_pe") != rope_dim or theta <= 0.0:
+        return None
+    if call.has("positions") and call.dtype("positions") != dtype.i32:
+        return None
+    pairs = rope_dim // 2
+    if pairs > 1024:
+        return None
+    tg = 128 if rank <= 256 else 256
+    return plan(passes = [
+        launch(
+            source = "mla.metal",
+            entry = "mla_latents_bfloat16",
+            grid = [rows, 1, 1],
+            block = [tg, 1, 1],
+            args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), rank, rope_dim, total, eps],
+        ),
+        launch(
+            source = "../elemwise/rope_neox.metal",
+            entry = "neox_mb_bfloat16",
+            grid = [1, 1, rows],
+            block = [pairs, 1, 1],
+            args = [OUT("k_pe"), IN("positions"), _log2(theta), i32_val(rope_dim), i32_val(pairs)],
+        ),
+    ])
+
+kernel(
+    "fused.mla_latents_rope",
+    target = "metal",
+    stage = "pre",
+    ins = ["kv_a", "positions", "weight"],
+    outs = ["kv_c", "k_pe"],
+    attrs = ["kv_lora_rank", "eps", "rope_dim", "span", "theta"],
+    variants = [variant(when = {"kv_a.dtype": dtype.bf16}, configure = _metal_mla_latents_rope_bf16)],
+)
+
+# fused.index_rope: in-place partial rotary on indexer queries (`attn/index.metal`).
+def _metal_index_rope_bf16(call, dev):
+    if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
+        return None
+    rows = _rows(call)
+    head_dim = call.attr("head_dim", 0)
+    rope_dim = call.attr("rope_dim", 0)
+    theta = call.attr("theta", 10000.0)
+    q_width = call.cols("q")
+    if rows <= 0 or head_dim <= 0 or q_width <= 0 or q_width % head_dim != 0:
+        return None
+    heads = q_width // head_dim
+    if rope_dim <= 0 or rope_dim % 2 != 0 or rope_dim > head_dim or rope_dim > 256:
+        return None
+    block = max(32, ((heads + 31) // 32) * 32)
+    if block > 1024:
+        return None
+    return launch(
+        source = "index.metal",
+        entry = "index_q_rope_bfloat16",
+        grid = [1, rows, 1],
+        block = [block, 1, 1],
+        args = [
+            OUT("q_out"),
+            IN("positions"),
+            i32_val(heads),
+            i32_val(head_dim),
+            i32_val(rope_dim),
+            theta,
+        ],
+    )
+
+kernel(
+    "fused.index_rope",
+    target = "metal",
+    stage = "pre",
+    ins = ["q", "positions"],
+    outs = ["q_out"],
+    attrs = ["heads", "head_dim", "rope_dim", "theta"],
+    inplace = {"q_out": "q"},
+    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _metal_index_rope_bf16)],
+)
+
+# fused.index_layernorm_rope: in-place LayerNorm + partial RoPE on indexer keys (`attn/index.metal`).
+def _metal_index_layernorm_rope_bf16(call, dev):
+    if call.dtype("k") != dtype.bf16 or call.dtype("positions") != dtype.i32:
+        return None
+    rows = _rows(call)
+    head_dim = call.cols("k")
+    eps = call.attr("eps", 1e-6)
+    rope_dim = call.attr("rope_dim", 0)
+    theta = call.attr("theta", 10000.0)
+    if rows <= 0 or head_dim <= 0:
+        return None
+    if rope_dim <= 0 or rope_dim % 2 != 0 or rope_dim > head_dim or rope_dim > 256:
+        return None
+    return launch(
+        source = "index.metal",
+        entry = "index_knorm_rope_bfloat16",
+        grid = [1, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            OUT("k_out"),
+            IN("weight", offset = False),
+            IN("bias", offset = False),
+            IN("positions"),
+            i32_val(head_dim),
+            i32_val(rope_dim),
+            theta,
+            eps,
+        ],
+    )
+
+kernel(
+    "fused.index_layernorm_rope",
+    target = "metal",
+    stage = "pre",
+    ins = ["k", "positions", "weight", "bias"],
+    outs = ["k_out"],
+    attrs = ["eps", "rope_dim", "theta"],
+    inplace = {"k_out": "k"},
+    variants = [variant(when = {"k.dtype": dtype.bf16}, configure = _metal_index_layernorm_rope_bf16)],
 )
 
 # fused.sink / fused.sink_rows: an attention's rows rescaled by their sinks
@@ -77,4 +227,699 @@ kernel(
     stage = "post_chain",
     unconditional = True,
     variants = [variant(when = {"o.dtype": dtype.bf16}, configure = _metal_sink_rows)],
+)
+
+# ---------------------------------------------------------------------------
+# Direct Primitive Ops:
+#   attn.kv_append, attn.mla_absorb_q, attn.mla_absorb_out, attn.mla_kv_append,
+#   attn.dense, attn.ragged, attn.voxel, attn.pool_boundary, attn.paged
+# ---------------------------------------------------------------------------
+
+# P1. attn.kv_append (BF16, Q8, KvU4 packed sym4, and shared-plane KV)
+def _metal_kv_append(call, dev):
+    if call.dtype("k") != dtype.bf16:
+        return None
+    if call.has("v") and call.dtype("v") != dtype.bf16:
+        return None
+    if call.dtype("write_page") != dtype.u32 or call.dtype("write_offset") != dtype.u32:
+        return None
+    rows = call.rows("k")
+    width = call.cols("k")
+    page_size = call.tuning("kv_page_size", call.attr("kv_page_size", 0))
+    head_dim = call.tuning("kv_head_stride", call.attr("kv_head_stride", 0))
+    seq_stride = call.tuning("kv_seq_stride", call.attr("kv_seq_stride", 0))
+    if rows <= 0 or width <= 0 or page_size <= 0 or head_dim <= 0 or width % head_dim != 0:
+        return None
+    heads = width // head_dim
+    if seq_stride != heads * head_dim:
+        return None
+    if call.has("v") and (call.rows("v") != rows or call.cols("v") != width):
+        return None
+    keys_dt = call.tuning("kv_keys_dtype", "bf16" if call.attr("kv_bf16", True) else "other")
+    values_dt = call.tuning("kv_values_dtype", keys_dt)
+    kv_q8 = call.tuning("kv_q8", False)
+    if kv_q8 and keys_dt == "bf16" and values_dt == "bf16" and (head_dim in (64, 128, 256, 512)):
+        source = "q8_write.metal"
+        entry = "kv_append_paged_q8"
+        grid = [1, heads, rows]
+        block = [32, 1, 1]
+    elif keys_dt == "bf16":
+        if head_dim > 1024:
+            return None
+        source = "kv_write.metal"
+        entry = "kv_append_paged_bfloat16"
+        grid = [1, heads, rows]
+        block = [head_dim, 1, 1]
+    elif keys_dt == "kv_u4" and (head_dim == 128 or head_dim == 256):
+        source = "kv_write.metal"
+        entry = "kv_append_paged_pack_sym4_bfloat16_d_{}".format(head_dim)
+        grid = [1, heads, rows]
+        block = [head_dim, 1, 1]
+    else:
+        return None
+    v_arg = IN("v") if call.has("v") else IN("k")
+    return launch(
+        source = source,
+        entry = entry,
+        grid = grid,
+        block = block,
+        page_strides_slot = "cache",
+        args = [
+            IN("k"),
+            v_arg,
+            KV_K("cache", mutable = True),
+            KV_V("cache", mutable = True),
+            NULL_PTR,
+            i32_val(head_dim),
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            NULL_PTR,
+            i32_val(page_size),
+            NULL_PTR,
+            i32_val(heads),
+            IN("write_page"),
+            IN("write_offset"),
+            i32_val(0),
+            KV_PAGES("cache", plane = 4),
+            KV_PAGES("cache", plane = 5),
+            u64_val(0),
+            u64_val(0),
+        ],
+    )
+
+kernel(
+    "attn.kv_append",
+    target = "metal",
+    stage = "pre",
+    ins = ["k", "v", "cache", "write_page", "write_offset"],
+    outs = [],
+    attrs = [
+        "k_rows", "num_requests", "kv_bf16", "kv_fp8", "kv_layout_hnd",
+        "kv_has_envelopes", "kv_page_size", "kv_head_stride", "kv_seq_stride",
+        "kv_page_stride_k_elems", "kv_page_stride_v_elems",
+    ],
+    variants = [
+        variant(when = {"k.dtype": dtype.bf16}, configure = _metal_kv_append),
+    ],
+)
+
+# P2. attn.mla_absorb_q
+def _metal_mla_absorb_q(call, dev):
+    if call.dtype("q_nope") != dtype.bf16:
+        return None
+    if call.has("kv_b") and call.dtype("kv_b") != dtype.bf16:
+        return None
+    if call.has("q_latent") and call.dtype("q_latent") != dtype.bf16:
+        return None
+    rows = call.rows("q_nope")
+    heads = call.attr("heads", 0)
+    rank = call.attr("kv_lora_rank", 0)
+    nope = call.attr("nope_dim", 64)
+    v_dim = call.attr("v_head_dim", 64)
+    if rows <= 0 or heads <= 0 or rank <= 0 or nope <= 0 or v_dim <= 0:
+        return None
+    if call.has("q_latent") and (call.rows("q_latent") != rows or call.cols("q_latent") != heads * rank):
+        return None
+    tg = min(32, rank)
+    return launch(
+        source = "mla.metal",
+        entry = "mla_absorb_q_bfloat16",
+        grid = [(rank + tg - 1) // tg, heads, rows],
+        block = [tg, 1, 1],
+        args = [
+            IN("q_nope"),
+            IN("kv_b", offset = False),
+            OUT("q_latent"),
+            i32_val(heads),
+            i32_val(rank),
+            i32_val(nope),
+            i32_val(v_dim),
+        ],
+    )
+
+kernel(
+    "attn.mla_absorb_q",
+    target = "metal",
+    stage = "pre",
+    ins = ["q_nope", "kv_b"],
+    outs = ["q_latent"],
+    attrs = ["heads", "kv_lora_rank", "nope_dim", "v_head_dim"],
+    variants = [
+        variant(when = {"q_nope.dtype": dtype.bf16}, configure = _metal_mla_absorb_q),
+    ],
+)
+
+# P3. attn.mla_absorb_out
+def _metal_mla_absorb_out(call, dev):
+    if call.dtype("o") != dtype.bf16:
+        return None
+    if call.has("latent") and call.dtype("latent") != dtype.bf16:
+        return None
+    if call.has("kv_b") and call.dtype("kv_b") != dtype.bf16:
+        return None
+    rows = call.rows("latent") if call.has("latent") else call.rows("o")
+    heads = call.attr("heads", 0)
+    rank = call.attr("kv_lora_rank", 0)
+    v_dim = call.attr("v_head_dim", 64)
+    nope = call.attr("nope_dim", 64)
+    if rows <= 0 or heads <= 0 or rank <= 0 or v_dim <= 0:
+        return None
+    if call.has("latent") and call.cols("latent") != heads * rank:
+        return None
+    if call.cols("o") != heads * v_dim or call.rows("o") != rows:
+        return None
+    tg = min(32, v_dim)
+    return launch(
+        source = "mla.metal",
+        entry = "mla_absorb_out_bfloat16",
+        grid = [(v_dim + tg - 1) // tg, heads, rows],
+        block = [tg, 1, 1],
+        args = [
+            IN("latent"),
+            IN("kv_b", offset = False),
+            OUT("o"),
+            i32_val(heads),
+            i32_val(rank),
+            i32_val(v_dim),
+            i32_val(nope),
+        ],
+    )
+
+kernel(
+    "attn.mla_absorb_out",
+    target = "metal",
+    stage = "pre",
+    ins = ["latent", "kv_b"],
+    outs = ["o"],
+    attrs = ["heads", "kv_lora_rank", "v_head_dim", "nope_dim"],
+    variants = [
+        variant(when = {"o.dtype": dtype.bf16}, configure = _metal_mla_absorb_out),
+    ],
+)
+
+# P4. attn.mla_kv_append (both MLA kv_c+k_pe and indexer kv_c-only)
+def _metal_mla_kv_append(call, dev):
+    if call.dtype("kv_c") != dtype.bf16:
+        return None
+    rows = call.rows("kv_c")
+    kv_c_w = call.cols("kv_c")
+    has_k_pe = call.has("k_pe")
+    k_pe_w = call.cols("k_pe") if has_k_pe else 0
+    if has_k_pe and (call.dtype("k_pe") != dtype.bf16 or call.rows("k_pe") != rows):
+        return None
+    page_size = call.tuning("kv_page_size", call.attr("kv_page_size", 0))
+    if rows <= 0 or page_size <= 0:
+        return None
+    width = max(kv_c_w, k_pe_w)
+    if width <= 0:
+        return None
+    if not has_k_pe:
+        seq_stride = call.tuning("kv_seq_stride", kv_c_w)
+        if seq_stride != kv_c_w:
+            return None
+    if call.has("write_page") and (call.dtype("write_page") != dtype.u32 or call.dtype("write_offset") != dtype.u32):
+        return None
+    tg = min(256, width)
+    return launch(
+        source = "mla.metal",
+        entry = "mla_kv_append_bfloat16",
+        grid = [(width + tg - 1) // tg, rows, 1],
+        block = [tg, 1, 1],
+        page_strides_slot = "cache",
+        args = [
+            IN("kv_c"),
+            IN("k_pe") if has_k_pe else IN("kv_c"),
+            KV_K("cache", mutable = True),
+            KV_V("cache", mutable = True),
+            IN("write_page"),
+            IN("write_offset"),
+            i32_val(page_size),
+            i32_val(kv_c_w),
+            i32_val(k_pe_w),
+            KV_PAGES("cache", plane = 4),
+            KV_PAGES("cache", plane = 5),
+            u64_val(0),
+            u64_val(0),
+        ],
+    )
+
+kernel(
+    "attn.mla_kv_append",
+    target = "metal",
+    stage = "pre",
+    ins = ["kv_c", "k_pe", "cache", "write_page", "write_offset"],
+    outs = [],
+    attrs = [
+        "ckv_rows", "num_requests", "kv_page_size", "kv_keys_dtype",
+        "kv_values_dtype", "kv_keys_width", "kv_page_stride_k_elems",
+        "kv_page_stride_v_elems",
+    ],
+    variants = [
+        variant(when = {"kv_c.dtype": dtype.bf16}, configure = _metal_mla_kv_append),
+    ],
+)
+
+# P5. attn.dense (bidirectional segmented vision attention)
+def _metal_attn_dense(call, dev):
+    if call.dtype("q") != dtype.bf16 or call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+        return None
+    if call.dtype("segments") != dtype.i32:
+        return None
+    head_dim = call.attr("head_dim", 0)
+    sm_scale = call.attr("sm_scale", 0.0)
+    if head_dim <= 0 or head_dim > 256:
+        return None
+    if head_dim <= 64:
+        stamp = 64
+    elif head_dim <= 128:
+        stamp = 128
+    else:
+        stamp = 256
+    rows = call.rows("q")
+    q_w = call.cols("q")
+    k_w = call.cols("k")
+    if rows <= 0 or q_w <= 0 or k_w <= 0 or q_w % head_dim != 0 or k_w % head_dim != 0:
+        return None
+    num_q_heads = q_w // head_dim
+    num_kv_heads = k_w // head_dim
+    if num_q_heads % num_kv_heads != 0:
+        return None
+    if call.rows("o") != rows or call.cols("o") != q_w or call.rows("k") != call.rows("v") or call.cols("v") != k_w:
+        return None
+    images = call.rows("segments") - 1
+    if images <= 0:
+        return None
+    return launch(
+        source = "dense.metal",
+        entry = "dense_bidirectional_bfloat16_d_{}".format(stamp),
+        grid = [num_q_heads, rows, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("q"),
+            IN("k"),
+            IN("v"),
+            OUT("o"),
+            IN("segments"),
+            i32_val(images),
+            i32_val(num_q_heads),
+            i32_val(num_kv_heads),
+            i32_val(head_dim),
+            sm_scale,
+        ],
+    )
+
+kernel(
+    "attn.dense",
+    target = "metal",
+    stage = "pre",
+    ins = ["q", "k", "v", "segments"],
+    outs = ["o"],
+    attrs = ["head_dim", "sm_scale", "q_rows", "num_segments"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _metal_attn_dense),
+    ],
+)
+
+# P6. attn.ragged (segments + relative-bias masks; custom mask falls back cleanly to Rust)
+def _metal_attn_ragged(call, dev):
+    if call.dtype("q") != dtype.bf16 or call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+        return None
+    head_dim = call.attr("head_dim", 0)
+    kv_heads = call.attr("kv_heads", 0)
+    sm_scale = call.attr("sm_scale", 0.0)
+    mask_kind = call.attr("mask_kind", "none")
+    max_len = call.attr("max_len", 0)
+    if mask_kind != "none" and mask_kind != "bias":
+        return None
+    rows = call.rows("q")
+    q_w = call.cols("q")
+    k_w = call.cols("k")
+    if rows <= 0 or head_dim <= 0 or head_dim > 256 or kv_heads <= 0:
+        return None
+    if q_w % head_dim != 0 or k_w != kv_heads * head_dim or call.cols("v") != k_w or call.rows("k") != call.rows("v"):
+        return None
+    if call.rows("o") != rows or call.cols("o") != q_w:
+        return None
+    q_heads = q_w // head_dim
+    if q_heads % kv_heads != 0:
+        return None
+    if call.has("q_indptr") and call.has("kv_indptr"):
+        if call.dtype("q_indptr") != dtype.i32 or call.dtype("kv_indptr") != dtype.i32:
+            return None
+        entries = min(call.rows("q_indptr") * call.cols("q_indptr"), call.rows("kv_indptr") * call.cols("kv_indptr"))
+        segments = entries - 1
+    else:
+        segments = 1
+    if segments <= 0:
+        return None
+    if mask_kind == "bias":
+        if not call.has("bias") or call.dtype("bias") != dtype.f32 or max_len <= 0:
+            return None
+        span = 2 * max_len - 1
+        if call.rows("bias") * call.cols("bias") < q_heads * span:
+            return None
+        m0 = IN("bias", offset = False)
+        m1 = i32_val(max_len)
+    else:
+        m0 = NULL_PTR
+        m1 = i32_val(0)
+    if head_dim == 64 or head_dim == 128:
+        return launch(
+            source = "ragged.metal",
+            entry = "ragged_mma_bfloat16_d_{}_{}".format(head_dim, mask_kind),
+            grid = [q_heads, max(1, (rows + 31) // 32), 1],
+            block = [128, 1, 1],
+            args = [
+                IN_WIDE("q"),
+                IN_WIDE("k"),
+                IN_WIDE("v"),
+                OUT_WIDE("o"),
+                IN_WIDE("q_indptr"),
+                IN_WIDE("kv_indptr"),
+                i32_val(segments),
+                i32_val(kv_heads),
+                sm_scale,
+                m0,
+                m1,
+                i32_val(rows),
+                NULL_PTR,
+                NULL_PTR,
+            ],
+        )
+    if head_dim <= 32:
+        w_tag = 32
+    elif head_dim <= 64:
+        w_tag = 64
+    elif head_dim <= 128:
+        w_tag = 128
+    else:
+        w_tag = 256
+    return launch(
+        source = "ragged.metal",
+        entry = "ragged_scalar_bfloat16_d_{}_{}".format(w_tag, mask_kind),
+        grid = [q_heads, rows, 1],
+        block = [128, 1, 1],
+        args = [
+            IN_WIDE("q"),
+            IN_WIDE("k"),
+            IN_WIDE("v"),
+            OUT_WIDE("o"),
+            IN_WIDE("q_indptr"),
+            IN_WIDE("kv_indptr"),
+            i32_val(segments),
+            i32_val(q_heads),
+            i32_val(kv_heads),
+            i32_val(head_dim),
+            sm_scale,
+            m0,
+            m1,
+            NULL_PTR,
+            NULL_PTR,
+        ],
+    )
+
+kernel(
+    "attn.ragged",
+    target = "metal",
+    stage = "pre",
+    ins = ["q", "k", "v", "q_indptr", "kv_indptr", "bias"],
+    outs = ["o"],
+    attrs = ["head_dim", "kv_heads", "sm_scale", "mask_kind", "max_len"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _metal_attn_ragged),
+    ],
+)
+
+# P7. attn.voxel (VAE mid-block attention over spatial clips)
+def _metal_attn_voxel(call, dev):
+    if call.dtype("q") != dtype.bf16 or call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+        return None
+    if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
+        return None
+    clips = call.rows("grid")
+    channels = call.cols("q")
+    rows = call.rows("q")
+    if clips <= 0 or rows <= 0 or channels <= 0 or channels > 1024:
+        return None
+    if call.cols("k") != channels or call.cols("v") != channels or call.cols("o") != channels or call.rows("o") != rows:
+        return None
+    if channels <= 256:
+        stamp = 256
+    elif channels <= 512:
+        stamp = 512
+    else:
+        stamp = 1024
+    seg_frames = call.attr("seg_frames", 0)
+    sm_scale = call.attr("sm_scale", 0.0)
+    return launch(
+        source = "voxel.metal",
+        entry = "voxel_attention_bfloat16_c_{}".format(stamp),
+        grid = [rows, 1, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("q"),
+            IN("k"),
+            IN("v"),
+            OUT("o"),
+            IN("grid"),
+            channels,
+            clips,
+            i32_val(seg_frames),
+            sm_scale,
+            GRID_BASE(0),
+        ],
+    )
+
+kernel(
+    "attn.voxel",
+    target = "metal",
+    stage = "pre",
+    ins = ["q", "k", "v", "grid"],
+    outs = ["o"],
+    attrs = ["seg_frames", "sm_scale", "q_rows", "lanes", "aligned16"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _metal_attn_voxel),
+    ],
+)
+
+# P8. attn.pool_boundary (decode + prefill)
+def _metal_attn_pool_boundary(call, dev):
+    if call.dtype("positions") != dtype.i32 or call.dtype("row_valid") != dtype.u8:
+        return None
+    if call.dtype("boundary_pos") != dtype.i32 or call.dtype("boundary_req") != dtype.i32 or call.dtype("boundary_rope") != dtype.i32:
+        return None
+    rows = call.rows("boundary_pos")
+    ratio = call.attr("ratio", 0)
+    if rows <= 0 or ratio <= 0:
+        return None
+    is_step = call.attr("is_step", True)
+    entry = "pool_boundary_decode" if is_step else "pool_boundary_prefill"
+    return launch(
+        source = "pool.metal",
+        entry = entry,
+        grid = [(rows + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("positions"),
+            OUT("boundary_pos"),
+            OUT("boundary_req"),
+            OUT("boundary_rope"),
+            i32_val(rows),
+            i32_val(ratio),
+            IN("row_valid"),
+            EXTRA_PTR,
+        ],
+    )
+
+kernel(
+    "attn.pool_boundary",
+    target = "metal",
+    stage = "pre",
+    ins = ["positions", "row_valid"],
+    outs = ["boundary_pos", "boundary_req", "boundary_rope"],
+    attrs = ["ratio", "rows", "is_step", "num_requests"],
+    variants = [
+        variant(when = {"positions.dtype": dtype.i32}, configure = _metal_attn_pool_boundary),
+    ],
+)
+
+# P9. attn.paged (standard single-pass BF16 decode/prefill & Q8 decode;
+# split-KV / MPP / KvU4 / relative / selected decline cleanly to Rust arbiter)
+def _metal_attn_paged(call, dev):
+    if call.dtype("q") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+        return None
+    head_dim = call.attr("head_dim", 0)
+    if head_dim != 64 and head_dim != 128 and head_dim != 256 and head_dim != 512:
+        return None
+    rows = call.rows("q")
+    q_w = call.cols("q")
+    if rows <= 0 or q_w <= 0 or q_w % head_dim != 0:
+        return None
+    if call.rows("o") != rows or call.cols("o") != q_w:
+        return None
+    q_heads = q_w // head_dim
+    kv_heads = call.attr("kv_heads", 0)
+    if kv_heads <= 0 or q_heads % kv_heads != 0:
+        return None
+    gqa = q_heads // kv_heads
+    page_size = call.tuning("kv_page_size", call.attr("kv_page_size", 16))
+    if page_size <= 0:
+        return None
+    keys_dt = call.tuning("kv_keys_dtype", "bf16")
+    values_dt = call.tuning("kv_values_dtype", "bf16")
+    if keys_dt != "bf16" or values_dt != "bf16":
+        return None
+    sm_scale = call.attr("sm_scale", 0.125)
+    window = call.attr("window", 0)
+    causal = call.attr("causal", True)
+    is_decode = call.attr("is_decode", True)
+    use_mma = call.attr("use_mma", False)
+    has_lse = call.has("lse") and call.dtype("lse") == dtype.f32
+    if has_lse and (call.rows("lse") != rows or call.cols("lse") != q_heads):
+        return None
+    kv_q8 = call.tuning("kv_q8", False)
+    if kv_q8:
+        if not causal:
+            return None
+        # Paired Q8 decode or MPP Q8 handled by Rust arbiter
+        if head_dim == 256 and page_size == 32 and window == 0 and (not has_lse) and gqa % 2 == 0 and rows < 8:
+            return None
+        entry = ("q8_decode_lse_bfloat16_d_{}" if has_lse else "q8_decode_bfloat16_d_{}").format(head_dim)
+        args = [
+            IN("q"),
+            KV_K("cache"),
+            KV_V("cache"),
+            OUT("o"),
+            i32_val(gqa),
+            IN_AUX("plan", 0),
+            IN_AUX("plan", 1),
+            KV_PAGES("cache", plane = 2),
+            KV_PAGES("cache", plane = 3),
+            i32_val(page_size),
+            i32_val(kv_heads),
+            sm_scale,
+            IN_AUX("plan", 2),
+            IN_AUX("plan", 4),
+            IN_AUX("plan", 3),
+            i32_val(window),
+            NULL_PTR,
+        ]
+        if has_lse:
+            args.append(OUT("lse"))
+        args = args + [
+            KV_PAGES("cache", plane = 4),
+            KV_PAGES("cache", plane = 5),
+            u64_val(0),
+            u64_val(0),
+        ]
+        return launch(
+            source = "q8_decode.metal",
+            entry = entry,
+            grid = [q_heads, rows, 1],
+            block = [1024, 1, 1],
+            args = args,
+        )
+    if is_decode:
+        if not causal:
+            return None
+        entry = ("sdpa_paged_decode_lse_bfloat16_d_{}" if has_lse else "sdpa_paged_decode_bfloat16_d_{}").format(head_dim)
+        args = [
+            IN("q"),
+            KV_K("cache"),
+            KV_V("cache"),
+            OUT("o"),
+            i32_val(gqa),
+            IN_AUX("plan", 0),
+            IN_AUX("plan", 1),
+            KV_PAGES("cache", plane = 2),
+            KV_PAGES("cache", plane = 3),
+            i32_val(page_size),
+            i32_val(kv_heads),
+            sm_scale,
+            IN_AUX("plan", 2),
+            IN_AUX("plan", 4),
+            IN_AUX("plan", 3),
+            i32_val(window),
+            NULL_PTR,
+        ]
+        if has_lse:
+            args.append(OUT("lse"))
+        args = args + [
+            KV_PAGES("cache", plane = 4),
+            KV_PAGES("cache", plane = 5),
+            u64_val(0),
+            u64_val(0),
+        ]
+        return launch(
+            source = "sdpa_paged.metal",
+            entry = entry,
+            grid = [q_heads, rows, 1],
+            block = [1024, 1, 1],
+            page_strides_slot = "cache",
+            args = args,
+        )
+    # Prefill (tiled or MMA)
+    args = [
+        IN("q"),
+        KV_K("cache"),
+        KV_V("cache"),
+        OUT("o"),
+        i32_val(gqa),
+        IN_AUX("plan", 0),
+        IN_AUX("plan", 1),
+        KV_PAGES("cache", plane = 2),
+        KV_PAGES("cache", plane = 3),
+        i32_val(page_size),
+        i32_val(kv_heads),
+        sm_scale,
+        IN_AUX("plan", 2),
+        IN_AUX("plan", 4),
+        IN_AUX("plan", 3),
+        i32_val(window if causal else -1),
+        NULL_PTR,
+        i32_val(rows),
+    ]
+    if has_lse:
+        args.append(OUT("lse"))
+    args = args + [
+        KV_PAGES("cache", plane = 4),
+        KV_PAGES("cache", plane = 5),
+        u64_val(0),
+        u64_val(0),
+    ]
+    row_tiles = max(1, (rows + 31) // 32)
+    if use_mma and causal:
+        if head_dim == 64:
+            entry = "sdpa_paged_mma_lse_bfloat16_d_64" if has_lse else "sdpa_paged_mma_bfloat16_d_64"
+            threads = 128
+        else:
+            entry = ("sdpa_paged_mma_wide_lse_bfloat16_d_{}" if has_lse else "sdpa_paged_mma_wide_bfloat16_d_{}").format(head_dim)
+            threads = head_dim
+        return launch(
+            source = "sdpa_paged_mma.metal",
+            entry = entry,
+            grid = [q_heads, row_tiles, 1],
+            block = [threads, 1, 1],
+            args = args,
+        )
+    entry = ("sdpa_paged_tiled_lse_bfloat16_d_{}" if has_lse else "sdpa_paged_tiled_bfloat16_d_{}").format(head_dim)
+    return launch(
+        source = "sdpa_paged.metal",
+        entry = entry,
+        grid = [q_heads, row_tiles, 1],
+        block = [1024, 1, 1],
+        args = args,
+    )
+
+kernel(
+    "attn.paged",
+    target = "metal",
+    stage = "pre",
+    ins = ["q", "plan", "cache"],
+    outs = ["o", "lse"],
+    attrs = ["head_dim", "kv_heads", "sm_scale", "window", "causal", "is_decode", "use_mma"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _metal_attn_paged),
+    ],
 )

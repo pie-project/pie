@@ -339,3 +339,273 @@ pub fn sigmoid_mul(ctx: &Ctx<'_>, gate: Tensor, x: Tensor) -> Result<(), Error> 
         &[x.arg_mut(), gate.arg(), n.arg()],
     )
 }
+
+/// General 2D broadcast binary op across all 14 `BinaryOp`s and mixed f32/bf16 dtypes.
+/// `op`: `0=add, 1=sub, 2=mul, 3=div, 4=mod, 5=max, 6=min, 7=pow,
+/// 8=gt, 9=ge, 10=eq, 11=ne, 12=lt, 13=le`.
+#[allow(clippy::too_many_arguments)]
+pub fn binary_broadcast(
+    ctx: &Ctx<'_>,
+    op: u32,
+    x: Tensor,
+    x_rows: u32,
+    x_w: u32,
+    x_is_weight: bool,
+    y: Tensor,
+    y_rows: u32,
+    y_w: u32,
+    y_is_weight: bool,
+    z: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.binary";
+    let entry = match (x.dtype, y.dtype, z.dtype) {
+        (Dtype::F32, Dtype::F32, Dtype::F32) => "elemwise_pointwise_binary_broadcast_f32_f32_f32",
+        (Dtype::Bf16, Dtype::Bf16, Dtype::Bf16) => {
+            "elemwise_pointwise_binary_broadcast_bf16_bf16_bf16"
+        }
+        (Dtype::F32, Dtype::Bf16, Dtype::F32) => "elemwise_pointwise_binary_broadcast_f32_bf16_f32",
+        (Dtype::Bf16, Dtype::F32, Dtype::F32) => "elemwise_pointwise_binary_broadcast_bf16_f32_f32",
+        (Dtype::Bf16, Dtype::Bf16, Dtype::F32) => {
+            "elemwise_pointwise_binary_broadcast_bf16_bf16_f32"
+        }
+        (Dtype::F32, Dtype::F32, Dtype::Bf16) => "elemwise_pointwise_binary_broadcast_f32_f32_bf16",
+        (Dtype::F32, Dtype::Bf16, Dtype::Bf16) => {
+            "elemwise_pointwise_binary_broadcast_f32_bf16_bf16"
+        }
+        (Dtype::Bf16, Dtype::F32, Dtype::Bf16) => {
+            "elemwise_pointwise_binary_broadcast_bf16_f32_bf16"
+        }
+        (xd, yd, zd) => return Err(refuse(OP, format!("{xd:?} op({op}) {yd:?} into {zd:?}"))),
+    };
+    let (n, grid) = flat(OP, z)?;
+    let same = x == y && x_rows == y_rows && x_w == y_w && x_is_weight == y_is_weight;
+    let flags = u32::from(x_is_weight) | (u32::from(y_is_weight) << 1) | (u32::from(same) << 2);
+    ctx.fire(
+        Fire::at(POINTWISE, entry).apply(grid),
+        &[
+            x.arg(),
+            if same { ctx.absent()? } else { y.arg() },
+            z.arg_mut(),
+            n.arg(),
+            z.width.arg(),
+            x_rows.arg(),
+            x_w.arg(),
+            y_rows.arg(),
+            y_w.arg(),
+            op.arg(),
+            flags.arg(),
+        ],
+    )
+}
+
+/// Complete 17-op unary kernel (`0=exp, 1=log, 2=recip, 3=sin, 4=cos, 5=sqrt,
+/// 6=rsqrt, 7=tanh, 8=erf, 9=floor, 10=neg, 11=abs, 12=sign, 13=sigmoid,
+/// 14=silu, 15=gelu, 16=gelu_tanh`), supporting both out-of-place and in-place.
+pub fn unary_op(ctx: &Ctx<'_>, op: u32, x: Tensor, y: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.unary";
+    if x.dtype != y.dtype {
+        return Err(refuse(OP, format!("{:?} into {:?}", x.dtype, y.dtype)));
+    }
+    let entry = dtype_dispatch!(OP, y.dtype, {
+        Bf16 => "elemwise_pointwise_unary_op_bf16",
+        F32 => "elemwise_pointwise_unary_op_f32",
+    });
+    let (n, grid) = flat(OP, y)?;
+    let in_place = x.buf == y.buf;
+    ctx.fire(
+        Fire::at(POINTWISE, entry).apply(grid),
+        &[
+            if in_place { ctx.absent()? } else { x.arg() },
+            y.arg_mut(),
+            n.arg(),
+            op.arg(),
+            u32::from(in_place).arg(),
+        ],
+    )
+}
+
+/// 2D broadcast select: `out = (cond != 0) ? a : b`.
+pub fn select_broadcast(
+    ctx: &Ctx<'_>,
+    cond: Tensor,
+    a: Tensor,
+    b: Tensor,
+    out: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.select";
+    if a.dtype != out.dtype || b.dtype != out.dtype {
+        return Err(refuse(
+            OP,
+            format!(
+                "cond {:?}, a {:?}, b {:?} into {:?}",
+                cond.dtype, a.dtype, b.dtype, out.dtype
+            ),
+        ));
+    }
+    let entry = match (cond.dtype, out.dtype) {
+        (Dtype::F32, Dtype::F32) => "elemwise_pointwise_select_f32_f32",
+        (Dtype::F32, Dtype::Bf16) => "elemwise_pointwise_select_f32_bf16",
+        (Dtype::Bf16, Dtype::F32) => "elemwise_pointwise_select_bf16_f32",
+        (Dtype::Bf16, Dtype::Bf16) => "elemwise_pointwise_select_bf16_bf16",
+        (cd, od) => return Err(refuse(OP, format!("cond {cd:?} into {od:?}"))),
+    };
+    let (n, grid) = flat(OP, out)?;
+    let a_eq_cond = a == cond;
+    let b_eq_cond = b == cond;
+    let b_eq_a = !b_eq_cond && b == a;
+    let flags = u32::from(a_eq_cond) | (u32::from(b_eq_cond) << 1) | (u32::from(b_eq_a) << 2);
+    ctx.fire(
+        Fire::at(POINTWISE, entry).apply(grid),
+        &[
+            cond.arg(),
+            if a_eq_cond { ctx.absent()? } else { a.arg() },
+            if b_eq_cond || b_eq_a {
+                ctx.absent()?
+            } else {
+                b.arg()
+            },
+            out.arg_mut(),
+            n.arg(),
+            out.width.arg(),
+            cond.rows.arg(),
+            cond.width.arg(),
+            a.rows.arg(),
+            a.width.arg(),
+            b.rows.arg(),
+            b.width.arg(),
+            flags.arg(),
+        ],
+    )
+}
+
+/// Axis reduction (`op`: `0=Sum, 1=Max, 2=Min`; `axis_kind`: `0=Row, 1=Head, 2=Stride`) -> f32.
+pub fn reduce_axis(
+    ctx: &Ctx<'_>,
+    op: u32,
+    axis_kind: u32,
+    axis_param: u32,
+    x: Tensor,
+    out: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.reduce";
+    if out.dtype != Dtype::F32 {
+        return Err(refuse(OP, format!("reduce output {:?} != F32", out.dtype)));
+    }
+    let entry = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => "elemwise_pointwise_reduce_bf16",
+        F32 => "elemwise_pointwise_reduce_f32",
+    });
+    let [out_n, _, _] = elementwise(OP, out.width, out.rows)?;
+    let grid_x = out_n.min(65_535);
+    let grid_y = out_n.div_ceil(grid_x);
+    ctx.fire(
+        Fire::at(POINTWISE, entry).apply(Grid::of([grid_x * GROUP, grid_y, 1], [GROUP, 1, 1])),
+        &[
+            x.arg(),
+            out.arg_mut(),
+            out_n.arg(),
+            out.width.arg(),
+            x.width.arg(),
+            op.arg(),
+            axis_kind.arg(),
+            axis_param.arg(),
+            grid_x.arg(),
+        ],
+    )
+}
+
+/// Constant scalar fill over `out` (`f32` or `bf16`).
+pub fn fill(ctx: &Ctx<'_>, value: f32, out: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.fill";
+    let entry = dtype_dispatch!(OP, out.dtype, {
+        Bf16 => "elemwise_pointwise_fill_bf16",
+        F32 => "elemwise_pointwise_fill_f32",
+    });
+    let (n, grid) = flat(OP, out)?;
+    ctx.fire(
+        Fire::at(POINTWISE, entry).apply(grid),
+        &[out.arg_mut(), value.arg(), n.arg()],
+    )
+}
+
+/// Column index `0..width` as f32 across `[rows, width]`.
+pub fn iota(ctx: &Ctx<'_>, out: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.iota";
+    if out.dtype != Dtype::F32 {
+        return Err(refuse(OP, format!("iota output {:?} != F32", out.dtype)));
+    }
+    let (n, grid) = flat(OP, out)?;
+    ctx.fire(
+        Fire::at(POINTWISE, "elemwise_pointwise_iota_f32").apply(grid),
+        &[out.arg_mut(), n.arg(), out.width.arg()],
+    )
+}
+
+/// Clamped in-row gather: `out[r, c] = x[r, clamp(uint(at[r, c]), 0, x.width - 1)]`.
+pub fn peer_gather(ctx: &Ctx<'_>, x: Tensor, at: Tensor, out: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.peer";
+    if x.dtype != out.dtype || at.dtype != Dtype::F32 {
+        return Err(refuse(
+            OP,
+            format!(
+                "x {:?}, at {:?} into {:?}",
+                x.dtype, at.dtype, out.dtype
+            ),
+        ));
+    }
+    let entry = dtype_dispatch!(OP, out.dtype, {
+        Bf16 => "elemwise_pointwise_peer_bf16",
+        F32 => "elemwise_pointwise_peer_f32",
+    });
+    let (n, grid) = flat(OP, out)?;
+    ctx.fire(
+        Fire::at(POINTWISE, entry).apply(grid),
+        &[
+            x.arg(),
+            at.arg(),
+            out.arg_mut(),
+            n.arg(),
+            x.width.arg(),
+            out.width.arg(),
+        ],
+    )
+}
+
+/// bf16 values widened to f32.
+pub fn cast_bf16_to_f32(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.cast";
+    if x.dtype != Dtype::Bf16 || o.dtype != Dtype::F32 {
+        return Err(refuse(OP, format!("{:?} into {:?}", x.dtype, o.dtype)));
+    }
+    let (n, grid) = flat(OP, o)?;
+    ctx.fire(
+        Fire::at(POINTWISE, "elemwise_pointwise_cast_bf16_to_f32").apply(grid),
+        &[x.arg(), o.arg_mut(), n.arg()],
+    )
+}
+
+/// i32 values converted to f32.
+pub fn cast_i32_to_f32(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.cast";
+    if x.dtype != Dtype::I32 || o.dtype != Dtype::F32 {
+        return Err(refuse(OP, format!("{:?} into {:?}", x.dtype, o.dtype)));
+    }
+    let (n, grid) = flat(OP, o)?;
+    ctx.fire(
+        Fire::at(POINTWISE, "elemwise_pointwise_cast_i32_to_f32").apply(grid),
+        &[x.arg(), o.arg_mut(), n.arg()],
+    )
+}
+
+/// f32 values truncated to i32.
+pub fn cast_f32_to_i32(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
+    const OP: &str = "elemwise.cast";
+    if x.dtype != Dtype::F32 || o.dtype != Dtype::I32 {
+        return Err(refuse(OP, format!("{:?} into {:?}", x.dtype, o.dtype)));
+    }
+    let (n, grid) = flat(OP, o)?;
+    ctx.fire(
+        Fire::at(POINTWISE, "elemwise_pointwise_cast_f32_to_i32").apply(grid),
+        &[x.arg(), o.arg_mut(), n.arg()],
+    )
+}

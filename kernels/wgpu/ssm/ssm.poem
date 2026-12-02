@@ -1,6 +1,7 @@
 # WebGPU WGSL SSM Kernel Manifest (`kernels/wgpu/ssm/ssm.poem`).
-# Enforces <= 8 storage buffers and <= 16 KB workgroup shared memory.
+# Enforces <= 8 storage buffers (with `.s1` one-segment pool builds) and <= 16 KB workgroup shared memory.
 
+# 1. fused.gdn_gates (4 storage buffers)
 def _wgpu_gdn_gates(call, dev):
     if dev.max_storage_buffers < 4:
         return None
@@ -24,4 +25,188 @@ kernel(
     variants = [
         variant(when = {"ba.dtype": dtype.bf16}, configure = _wgpu_gdn_gates),
     ],
+)
+
+# 2. ssm.causal_conv1d (step: 5 bufs in `.s1` / 8 bufs 4-seg; chunked: 6 bufs in `.s1`)
+def _wgpu_causal_conv1d(call, dev):
+    if dev.max_storage_buffers < 5:
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("weight") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    if call.attr("residual", False):
+        return None
+    channels = call.cols("x")
+    rows = call.rows("x")
+    conv_width = call.attr("conv_width", 0)
+    dilation = call.attr("dilation", 1)
+    if rows <= 0 or channels <= 0 or channels % 2 != 0 or conv_width <= 0 or dilation <= 0:
+        return None
+    if (conv_width - 1) * dilation + 1 > 64:
+        return None
+    pool_words = call.tuning("pool_words", 65536)
+    origin = call.tuning("state_origin", 0)
+    slot_stride = call.tuning("state_slot_stride", 512)
+    pieces = call.tuning("state_pieces", 1)
+    piece_first = call.tuning("state_piece_first", 0)
+    piece_atoms = call.tuning("state_piece_atoms", 65535)
+    if piece_atoms < channels and piece_atoms % 2 != 0:
+        return None
+    pairs = channels // 2
+    gx = (pairs + 127) // 128
+    if call.attr("chunked", False):
+        if dev.max_storage_buffers < 6:
+            return None
+        lanes = call.attr("lanes", 0)
+        csr_at = call.attr("csr_at", 0)
+        if lanes <= 0:
+            return None
+        return launch(
+            source = "../../include/slang_common/ssm/conv1d.slang",
+            entry = "ssm_conv1d_chunked_bf16",
+            grid = [gx, lanes, 1],
+            block = [128, 1, 1],
+            args = [
+                IN("x"), RAGGED_INDPTR("csr"), IN("weight", offset = False), IN_AUX("state", 0), OUT("y"),
+                POOL_SEGMENTS("state", mutable = True),
+                pool_words, origin, slot_stride, pieces, piece_first, piece_atoms,
+                i32_val(channels), i32_val(conv_width), i32_val(dilation), WINDOW, csr_at,
+            ],
+        )
+    return launch(
+        source = "../../include/slang_common/ssm/conv1d.slang",
+        entry = "ssm_conv1d_bf16",
+        grid = [gx, rows, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("x"), IN("weight", offset = False), IN_AUX("state", 0), OUT("y"),
+            POOL_SEGMENTS("state", mutable = True),
+            pool_words, origin, slot_stride, pieces, piece_first, piece_atoms,
+            i32_val(channels), i32_val(conv_width), i32_val(dilation), WINDOW,
+        ],
+    )
+
+kernel(
+    "ssm.causal_conv1d",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "weight", "state"],
+    outs = ["y"],
+    attrs = ["conv_width", "dilation", "residual", "chunked", "lanes", "csr_at"],
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_causal_conv1d)],
+)
+
+# 3. ssm.gated_delta (step: 5 bufs in `.s1`; chunked: 6 bufs in `.s1`; baseline WGSL tier)
+def _wgpu_gated_delta(call, dev):
+    if dev.max_storage_buffers < 5 or dev.max_smem < 2048:
+        return None
+    if call.dtype("qkv") != dtype.bf16 or call.dtype("gates") != dtype.f32 or call.dtype("y") != dtype.f32:
+        return None
+    k_heads = call.attr("k_heads", 0)
+    v_heads = call.attr("v_heads", 0)
+    k_dim = call.attr("k_dim", 0)
+    v_dim = call.attr("v_dim", 0)
+    rows = call.rows("qkv")
+    if rows <= 0 or k_heads <= 0 or v_heads <= 0 or k_dim <= 0 or v_dim <= 0 or v_heads % k_heads != 0:
+        return None
+    if k_dim > 256:
+        return None
+    pool_words = call.tuning("pool_words", 65536)
+    origin = call.tuning("state_origin", 0)
+    slot_stride = call.tuning("state_slot_stride", 512)
+    pieces = call.tuning("state_pieces", 1)
+    piece_first = call.tuning("state_piece_first", 0)
+    piece_atoms = call.tuning("state_piece_atoms", 65535)
+    vec_ok = (pool_words % 4 == 0) and (origin % 4 == 0) and (slot_stride % 4 == 0)
+    regs_shape = (k_dim == 128) and (v_dim <= 128) and vec_ok
+    if call.attr("chunked", False):
+        if dev.max_storage_buffers < 6:
+            return None
+        lanes = call.attr("lanes", 0)
+        csr_at = call.attr("csr_at", 0)
+        if lanes <= 0:
+            return None
+        reg_min = call.tuning("recurrent_register_min_rows", 1)
+        use_reg = regs_shape and rows >= reg_min
+        entry = "ssm_gdn_recurrent_chunked_r128_bf16" if use_reg else "ssm_gdn_recurrent_chunked_bf16"
+        return launch(
+            source = "../../include/slang_common/ssm/gdn_recurrent.slang",
+            entry = entry,
+            grid = [1, v_heads, lanes],
+            block = [128, 1, 1],
+            smem = 2048,
+            args = [
+                IN("qkv"), RAGGED_INDPTR("csr"), IN("gates"), IN_AUX("state", 0), OUT("y"),
+                POOL_SEGMENTS("state", mutable = True),
+                pool_words, origin, slot_stride, pieces, piece_first, piece_atoms,
+                i32_val(k_heads), i32_val(v_heads), i32_val(k_dim), i32_val(v_dim), WINDOW, csr_at,
+            ],
+        )
+    entry = "ssm_gdn_recurrent_r128_bf16" if regs_shape else "ssm_gdn_recurrent_bf16"
+    return launch(
+        source = "../../include/slang_common/ssm/gdn_recurrent.slang",
+        entry = entry,
+        grid = [1, v_heads, rows],
+        block = [128, 1, 1],
+        smem = 2048,
+        args = [
+            IN("qkv"), IN("gates"), IN_AUX("state", 0), OUT("y"),
+            POOL_SEGMENTS("state", mutable = True),
+            pool_words, origin, slot_stride, pieces, piece_first, piece_atoms,
+            i32_val(k_heads), i32_val(v_heads), i32_val(k_dim), i32_val(v_dim), WINDOW,
+        ],
+    )
+
+kernel(
+    "ssm.gated_delta",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["qkv", "gates", "state"],
+    outs = ["y"],
+    attrs = ["k_heads", "v_heads", "k_dim", "v_dim", "chunked", "lanes", "csr_at"],
+    variants = [variant(when = {"qkv.dtype": dtype.bf16}, configure = _wgpu_gated_delta)],
+)
+
+# 4. ssm.kda (step only on WGPU: 7 own + 1 `.s1` = 8 storage buffers; chunked needs 9 -> Rust fallback)
+def _wgpu_kda(call, dev):
+    if dev.max_storage_buffers < 8 or dev.max_smem < 3072:
+        return None
+    if call.attr("chunked", False):
+        return None
+    if call.dtype("mixed") != dtype.bf16 or call.dtype("dt_bias") != dtype.f32 or call.dtype("a_log") != dtype.f32 or call.dtype("y") != dtype.f32:
+        return None
+    heads = call.attr("heads", 0)
+    head_dim = call.attr("head_dim", 0)
+    norm_eps = call.attr("norm_eps", 1e-5)
+    gate_floor = call.attr("gate_floor", 0.0)
+    rows = call.rows("mixed")
+    if rows <= 0 or heads <= 0 or head_dim <= 0 or head_dim > 256:
+        return None
+    pool_words = call.tuning("pool_words", 65536)
+    origin = call.tuning("state_origin", 0)
+    slot_stride = call.tuning("state_slot_stride", 512)
+    pieces = call.tuning("state_pieces", 1)
+    piece_first = call.tuning("state_piece_first", 0)
+    piece_atoms = call.tuning("state_piece_atoms", 65535)
+    return launch(
+        source = "../../include/slang_common/ssm/kda.slang",
+        entry = "ssm_kda_bf16",
+        grid = [1, heads, rows],
+        block = [128, 1, 1],
+        smem = 3072,
+        args = [
+            IN("mixed"), IN("f"), IN("b"), IN("dt_bias", offset = False), IN("a_log", offset = False), IN_AUX("state", 0), OUT("y"),
+            POOL_SEGMENTS("state", mutable = True),
+            pool_words, origin, slot_stride, pieces, piece_first, piece_atoms,
+            i32_val(heads), i32_val(head_dim), norm_eps, gate_floor, 0,
+        ],
+    )
+
+kernel(
+    "ssm.kda",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["mixed", "f", "b", "dt_bias", "a_log", "state"],
+    outs = ["y"],
+    attrs = ["heads", "head_dim", "norm_eps", "gate_floor", "chunked", "lanes", "csr_at"],
+    variants = [variant(when = {"mixed.dtype": dtype.bf16}, configure = _wgpu_kda)],
 )

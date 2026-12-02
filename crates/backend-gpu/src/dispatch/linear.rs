@@ -250,6 +250,16 @@ impl<B: GpuApi> Run<'_, B> {
                 logits: false,
                 ..
             } if self.tensor(*act).dtype == poem_ir::Dtype::F32 && self.banked(*w).is_none() => {
+                if self.ctx.naming().is_none()
+                    && self.try_linear_primitive(
+                        "linear.matmul",
+                        vec![Some(*act), Some(*w)],
+                        vec![Some(*y)],
+                        vec![poem_ir::BoundAttr::Bool(false)],
+                    )?
+                {
+                    return Ok(());
+                }
                 let (act_t, w_t, y_t) = (self.tensor(*act), self.tensor(*w), self.tensor(*y));
                 if w_t.dtype == poem_ir::Dtype::F32
                     && y_t.dtype == poem_ir::Dtype::F32
@@ -276,37 +286,49 @@ impl<B: GpuApi> Run<'_, B> {
                 quant: None,
                 logits: false,
                 ..
-            } => match self.banked(*w) {
-                Some(bank) => {
-                    let capacity = self.capacity(*act).min(self.capacity(*y));
-                    let (act, y) = (self.tensor(*act), self.tensor(*y));
-                    let ladder = self.qmm_ladder(act, y, bank, capacity);
-                    crate::kernels_slang::linear::qmm::matmul(
-                        self.ctx, &ladder, act, bank, y, capacity,
-                    )
+            } => {
+                if self.ctx.naming().is_none()
+                    && self.try_linear_primitive(
+                        "linear.matmul",
+                        vec![Some(*act), Some(*w)],
+                        vec![Some(*y)],
+                        vec![poem_ir::BoundAttr::Bool(false)],
+                    )?
+                {
+                    return Ok(());
                 }
-
-                None => match self.maybe_stored(*w) {
-                    Some(block) => crate::kernels_slang::linear::kquant::matmul(
-                        self.ctx,
-                        self.tuning().kquant(),
-                        self.tensor(*act),
-                        block,
-                        self.tensor(*y),
-                    ),
-                    None => self.gemm(*act, *w, |tactic| {
-                        let ([act, y], window) = self.windowed([*act, *y]);
-                        crate::kernels_slang::linear::gemm::matmul(
-                            self.ctx,
-                            tactic,
-                            act,
-                            self.tensor(*w),
-                            y,
-                            window,
+                match self.banked(*w) {
+                    Some(bank) => {
+                        let capacity = self.capacity(*act).min(self.capacity(*y));
+                        let (act, y) = (self.tensor(*act), self.tensor(*y));
+                        let ladder = self.qmm_ladder(act, y, bank, capacity);
+                        crate::kernels_slang::linear::qmm::matmul(
+                            self.ctx, &ladder, act, bank, y, capacity,
                         )
-                    }),
-                },
-            },
+                    }
+
+                    None => match self.maybe_stored(*w) {
+                        Some(block) => crate::kernels_slang::linear::kquant::matmul(
+                            self.ctx,
+                            self.tuning().kquant(),
+                            self.tensor(*act),
+                            block,
+                            self.tensor(*y),
+                        ),
+                        None => self.gemm(*act, *w, |tactic| {
+                            let ([act, y], window) = self.windowed([*act, *y]);
+                            crate::kernels_slang::linear::gemm::matmul(
+                                self.ctx,
+                                tactic,
+                                act,
+                                self.tensor(*w),
+                                y,
+                                window,
+                            )
+                        }),
+                    },
+                }
+            }
             Linear::Matmul {
                 act,
                 w,
@@ -314,41 +336,54 @@ impl<B: GpuApi> Run<'_, B> {
                 quant: None,
                 logits: true,
                 ..
-            } => match self.banked(*w) {
-                Some(bank) => {
-                    let capacity = self.capacity(*act).min(self.capacity(*y));
-                    let (act, y) = (self.tensor(*act), self.tensor(*y));
-                    let pieces = self.bank_pieces(*w);
-                    if !pieces.is_empty() {
-                        return self.logits_by_pieces(act, pieces, y, capacity);
-                    }
-                    let ladder = self.qmm_ladder(act, y, bank, capacity);
-                    crate::kernels_slang::linear::qmm::lm_head(
-                        self.ctx, &ladder, act, bank, y, capacity,
-                    )
+            } => {
+                if self.ctx.naming().is_none()
+                    && self.bank_pieces(*w).is_empty()
+                    && self.try_linear_primitive(
+                        "linear.matmul",
+                        vec![Some(*act), Some(*w)],
+                        vec![Some(*y)],
+                        vec![poem_ir::BoundAttr::Bool(true)],
+                    )?
+                {
+                    return Ok(());
                 }
-
-                None => match self.maybe_stored(*w) {
-                    Some(block) => crate::kernels_slang::linear::kquant::lm_head(
-                        self.ctx,
-                        self.tuning().kquant(),
-                        self.tensor(*act),
-                        block,
-                        self.tensor(*y),
-                    ),
-                    None => self.gemm(*act, *w, |tactic| {
-                        let ([act, y], window) = self.windowed([*act, *y]);
-                        crate::kernels_slang::linear::gemm::lm_head(
-                            self.ctx,
-                            tactic,
-                            act,
-                            self.tensor(*w),
-                            y,
-                            window,
+                match self.banked(*w) {
+                    Some(bank) => {
+                        let capacity = self.capacity(*act).min(self.capacity(*y));
+                        let (act, y) = (self.tensor(*act), self.tensor(*y));
+                        let pieces = self.bank_pieces(*w);
+                        if !pieces.is_empty() {
+                            return self.logits_by_pieces(act, pieces, y, capacity);
+                        }
+                        let ladder = self.qmm_ladder(act, y, bank, capacity);
+                        crate::kernels_slang::linear::qmm::lm_head(
+                            self.ctx, &ladder, act, bank, y, capacity,
                         )
-                    }),
-                },
-            },
+                    }
+
+                    None => match self.maybe_stored(*w) {
+                        Some(block) => crate::kernels_slang::linear::kquant::lm_head(
+                            self.ctx,
+                            self.tuning().kquant(),
+                            self.tensor(*act),
+                            block,
+                            self.tensor(*y),
+                        ),
+                        None => self.gemm(*act, *w, |tactic| {
+                            let ([act, y], window) = self.windowed([*act, *y]);
+                            crate::kernels_slang::linear::gemm::lm_head(
+                                self.ctx,
+                                tactic,
+                                act,
+                                self.tensor(*w),
+                                y,
+                                window,
+                            )
+                        }),
+                    },
+                }
+            }
 
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
@@ -387,14 +422,31 @@ impl<B: GpuApi> Run<'_, B> {
                 scale: None,
                 score: poem_ir::RouteScore::Softmax,
                 ..
-            } => crate::kernels_slang::linear::moe::route::topk_softmax(
-                self.ctx,
-                self.tensor(*logits),
-                *experts,
-                *top_k,
-                self.tensor(*routes),
-                self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), None, None, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("softmax".into()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::F32(1.0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::linear::moe::route::topk_softmax(
+                    self.ctx,
+                    self.tensor(*logits),
+                    *experts,
+                    *top_k,
+                    self.tensor(*routes),
+                    self.tensor(*weights),
+                )
+            }
             Linear::MoeRoute {
                 logits,
                 scale: Some(scale),
@@ -404,15 +456,32 @@ impl<B: GpuApi> Run<'_, B> {
                 weights,
                 score: poem_ir::RouteScore::Softmax,
                 ..
-            } => crate::kernels_slang::linear::moe::route::topk_softmax_scaled(
-                self.ctx,
-                self.tensor(*logits),
-                self.tensor(*scale),
-                *experts,
-                *top_k,
-                self.tensor(*routes),
-                self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), None, Some(*scale), None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("softmax".into()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::F32(1.0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::linear::moe::route::topk_softmax_scaled(
+                    self.ctx,
+                    self.tensor(*logits),
+                    self.tensor(*scale),
+                    *experts,
+                    *top_k,
+                    self.tensor(*routes),
+                    self.tensor(*weights),
+                )
+            }
 
             Linear::MoeRoute {
                 logits,
@@ -429,29 +498,46 @@ impl<B: GpuApi> Run<'_, B> {
                         ..
                     },
                 ..
-            } => match bias {
-                Some(bias) => crate::kernels_slang::linear::moe::route::topk_sigmoid_biased(
-                    self.ctx,
-                    self.tensor(*logits),
-                    self.tensor(*bias),
-                    *experts,
-                    *top_k,
-                    *renormalize,
-                    *scaling,
-                    self.tensor(*routes),
-                    self.tensor(*weights),
-                ),
-                None => crate::kernels_slang::linear::moe::route::topk_sigmoid(
-                    self.ctx,
-                    self.tensor(*logits),
-                    *experts,
-                    *top_k,
-                    *renormalize,
-                    *scaling,
-                    self.tensor(*routes),
-                    self.tensor(*weights),
-                ),
-            },
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), *bias, None, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("sigmoid".into()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(*renormalize),
+                        poem_ir::BoundAttr::F32(*scaling),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                match bias {
+                    Some(bias) => crate::kernels_slang::linear::moe::route::topk_sigmoid_biased(
+                        self.ctx,
+                        self.tensor(*logits),
+                        self.tensor(*bias),
+                        *experts,
+                        *top_k,
+                        *renormalize,
+                        *scaling,
+                        self.tensor(*routes),
+                        self.tensor(*weights),
+                    ),
+                    None => crate::kernels_slang::linear::moe::route::topk_sigmoid(
+                        self.ctx,
+                        self.tensor(*logits),
+                        *experts,
+                        *top_k,
+                        *renormalize,
+                        *scaling,
+                        self.tensor(*routes),
+                        self.tensor(*weights),
+                    ),
+                }
+            }
             Linear::MoeRoute {
                 logits,
                 bias: Some(bias),
@@ -461,15 +547,32 @@ impl<B: GpuApi> Run<'_, B> {
                 weights,
                 score: poem_ir::RouteScore::Predict,
                 ..
-            } => crate::kernels_slang::linear::moe::route::predict_route(
-                self.ctx,
-                self.tensor(*logits),
-                self.tensor(*bias),
-                *experts,
-                *top_k,
-                self.tensor(*routes),
-                self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), Some(*bias), None, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("predict".into()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::F32(1.0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::linear::moe::route::predict_route(
+                    self.ctx,
+                    self.tensor(*logits),
+                    self.tensor(*bias),
+                    *experts,
+                    *top_k,
+                    self.tensor(*routes),
+                    self.tensor(*weights),
+                )
+            }
 
             Linear::MoeRoute {
                 logits,
@@ -486,17 +589,34 @@ impl<B: GpuApi> Run<'_, B> {
                         ..
                     },
                 ..
-            } => crate::kernels_slang::linear::moe::route::topk_sqrt_softplus(
-                self.ctx,
-                self.tensor(*logits),
-                self.tensor(*bias),
-                *experts,
-                *top_k,
-                *renormalize,
-                *scaling,
-                self.tensor(*routes),
-                self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), Some(*bias), None, None, None],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("sqrt_softplus".into()),
+                        poem_ir::BoundAttr::U32(*experts),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(*renormalize),
+                        poem_ir::BoundAttr::F32(*scaling),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::linear::moe::route::topk_sqrt_softplus(
+                    self.ctx,
+                    self.tensor(*logits),
+                    self.tensor(*bias),
+                    *experts,
+                    *top_k,
+                    *renormalize,
+                    *scaling,
+                    self.tensor(*routes),
+                    self.tensor(*weights),
+                )
+            }
 
             Linear::MoeRoute {
                 ids: Some(ids),
@@ -514,18 +634,35 @@ impl<B: GpuApi> Run<'_, B> {
                         ..
                     },
                 ..
-            } => crate::kernels_slang::linear::moe::route::hash_route(
-                self.ctx,
-                self.tensor(*ids),
-                self.tensor(*tid2eid),
-                self.tensor(*logits),
-                *vocab,
-                *top_k,
-                *renormalize,
-                *scaling,
-                self.tensor(*routes),
-                self.tensor(*weights),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.moe_route",
+                    vec![Some(*logits), None, None, Some(*ids), Some(*tid2eid)],
+                    vec![Some(*routes), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Str("hash".into()),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(*top_k),
+                        poem_ir::BoundAttr::Bool(*renormalize),
+                        poem_ir::BoundAttr::F32(*scaling),
+                        poem_ir::BoundAttr::U32(*vocab),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::linear::moe::route::hash_route(
+                    self.ctx,
+                    self.tensor(*ids),
+                    self.tensor(*tid2eid),
+                    self.tensor(*logits),
+                    *vocab,
+                    *top_k,
+                    *renormalize,
+                    *scaling,
+                    self.tensor(*routes),
+                    self.tensor(*weights),
+                )
+            }
             // The forms no builder makes.
             Linear::MoeRoute { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
@@ -697,15 +834,29 @@ impl<B: GpuApi> Run<'_, B> {
                 routes,
                 y: _,
                 y_out,
-            } => crate::kernels_slang::linear::lora::correct(
-                self.ctx,
-                self.tuning().lora_tier(),
-                self.tensor(*x),
-                self.tensor(*bank_a),
-                self.tensor(*bank_b),
-                self.tensor(*routes),
-                self.tensor(*y_out),
-            ),
+            } => {
+                if self.try_linear_primitive(
+                    "linear.lora_correct",
+                    vec![Some(*x), Some(*bank_a), Some(*bank_b), Some(*routes)],
+                    vec![Some(*y_out)],
+                    vec![
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::linear::lora::correct(
+                    self.ctx,
+                    self.tuning().lora_tier(),
+                    self.tensor(*x),
+                    self.tensor(*bank_a),
+                    self.tensor(*bank_b),
+                    self.tensor(*routes),
+                    self.tensor(*y_out),
+                )
+            }
             Linear::MoeCombine {
                 routed,
                 weights: Some(weights),

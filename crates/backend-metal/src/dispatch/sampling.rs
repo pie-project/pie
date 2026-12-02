@@ -85,17 +85,41 @@ impl Run<'_> {
                 succ,
                 first,
                 picks,
-            } => sampling::selector_walk::walk(
-                self.ctx(),
-                self.ragged(*cand)?,
-                self.tensor(*unary)?,
-                hp.map(|hp| self.tensor(hp)).transpose()?,
-                self.tensor(*tokens)?,
-                self.tensor(*pred)?,
-                self.tensor(*succ)?,
-                *first,
-                self.tensor(*picks)?,
-            ),
+            } => {
+                let ragged = self.ragged(*cand)?;
+                let lanes = ragged.indptr.rows.saturating_sub(1);
+                if lanes > 0
+                    && self.try_sampling_primitive(
+                        "sampling.selector_walk",
+                        vec![
+                            Some(*cand),
+                            Some(*unary),
+                            *hp,
+                            Some(*tokens),
+                            Some(*pred),
+                            Some(*succ),
+                        ],
+                        vec![Some(*picks)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*first),
+                            poem_ir::BoundAttr::U32(lanes),
+                        ],
+                    )?
+                {
+                    return Ok(());
+                }
+                sampling::selector_walk::walk(
+                    self.ctx(),
+                    ragged,
+                    self.tensor(*unary)?,
+                    hp.map(|hp| self.tensor(hp)).transpose()?,
+                    self.tensor(*tokens)?,
+                    self.tensor(*pred)?,
+                    self.tensor(*succ)?,
+                    *first,
+                    self.tensor(*picks)?,
+                )
+            }
             Sampling::MarkovWalk { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }

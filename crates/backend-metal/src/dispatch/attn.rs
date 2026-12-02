@@ -12,6 +12,33 @@ impl DispatchAttn for Run<'_> {
 }
 
 impl Run<'_> {
+    fn try_attn_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<poem_ir::ValueId>>,
+        outs: Vec<Option<poem_ir::ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+        meta: crate::plugins::PrimitiveMeta,
+    ) -> Result<bool, crate::kernels_metal::Error> {
+        let packs = crate::plugins::builtin_packs();
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs
+            .try_dispatch_primitive_meta(self, &call, 0, meta)
+            .map_err(|e| crate::kernels_metal::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            })
+    }
+
     fn requests(&self) -> crate::run::Ran<u32> {
         Ok(u32::try_from(self.qo_indptr_host()?.len().saturating_sub(1)).unwrap_or(u32::MAX))
     }
@@ -81,20 +108,48 @@ impl Run<'_> {
                 segment,
                 sm_scale,
                 o,
-            } => attn::voxel::attention(
-                self.ctx(),
-                self.tensor(*q)?,
-                self.tensor(*k)?,
-                self.tensor(*v)?,
-                self.tensor(*grid)?,
-                match segment {
-                    poem_ir::VoxelSegment::Clip => attn::voxel::Segment::Clip,
-                    poem_ir::VoxelSegment::Frames(n) => attn::voxel::Segment::Frames(*n),
-                },
-                *sm_scale,
-                self.tensor(*o)?,
-                self.grid_base(*grid, *q)?,
-            ),
+            } => {
+                let base = self.grid_base(*grid, *q)?;
+                let seg_frames = match segment {
+                    poem_ir::VoxelSegment::Clip => Some(0i32),
+                    poem_ir::VoxelSegment::Frames(0) => None,
+                    poem_ir::VoxelSegment::Frames(n) => Some(i32::try_from(*n).unwrap_or(i32::MAX)),
+                };
+                if let Some(seg_frames) = seg_frames
+                    && self.try_attn_primitive(
+                        "attn.voxel",
+                        vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
+                        vec![Some(*o)],
+                        vec![
+                            poem_ir::BoundAttr::I32(seg_frames),
+                            poem_ir::BoundAttr::F32(*sm_scale),
+                            poem_ir::BoundAttr::U32(self.tensor(*q)?.rows),
+                            poem_ir::BoundAttr::U32(self.tensor(*grid)?.rows),
+                            poem_ir::BoundAttr::Bool(true),
+                        ],
+                        crate::plugins::PrimitiveMeta {
+                            grid_bases: [base, 0],
+                            extra_buf: None,
+                        },
+                    )?
+                {
+                    return Ok(());
+                }
+                attn::voxel::attention(
+                    self.ctx(),
+                    self.tensor(*q)?,
+                    self.tensor(*k)?,
+                    self.tensor(*v)?,
+                    self.tensor(*grid)?,
+                    match segment {
+                        poem_ir::VoxelSegment::Clip => attn::voxel::Segment::Clip,
+                        poem_ir::VoxelSegment::Frames(n) => attn::voxel::Segment::Frames(*n),
+                    },
+                    *sm_scale,
+                    self.tensor(*o)?,
+                    base,
+                )
+            }
             Attn::Plan {
                 kv_indptr: _,
                 kv_indices: _,
@@ -156,7 +211,7 @@ impl Run<'_> {
                 cache,
                 window,
                 head_dim,
-                kv_heads: _,
+                kv_heads,
                 causal: true,
                 floor: None,
                 sm_scale,
@@ -169,6 +224,29 @@ impl Run<'_> {
             } if self.is_decode_plan(*plan)
                 || (self.reads_out(*q) && self.attends_a_row_a_lane(*q)) =>
             {
+                let q_rows = self.tensor(*q)?.rows;
+                if self.is_decode_plan(*plan)
+                    && !self.reads_out(*q)
+                    && !(self.tuning().sdpa_split_bf16() && q_rows >= 8)
+                    && !self.tuning().sdpa_mpp()
+                    && self.try_attn_primitive(
+                        "attn.paged",
+                        vec![Some(*q), Some(*plan), Some(*cache)],
+                        vec![Some(*o), None],
+                        vec![
+                            poem_ir::BoundAttr::U32(*head_dim),
+                            poem_ir::BoundAttr::U32(*kv_heads),
+                            poem_ir::BoundAttr::F32(*sm_scale),
+                            poem_ir::BoundAttr::U32(window.unwrap_or(0)),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(false),
+                        ],
+                        crate::plugins::PrimitiveMeta::default(),
+                    )?
+                {
+                    return Ok(());
+                }
                 attn::arbiter::decode_with_scratch(
                     self.ctx(),
                     self.tuning(),
@@ -204,20 +282,51 @@ impl Run<'_> {
                 selected: None,
                 rel: None,
                 lse: None,
-            } => attn::arbiter::prefill_with_scratch(
-                self.ctx(),
-                self.ragged(*q)?,
-                self.prefill_plan(*plan)?,
-                self.pool(*cache)?,
-                *window,
-                *head_dim,
-                *kv_heads,
-                *sm_scale,
-                self.tensor(*o)?,
-                self.requests()?,
-                self.tuning(),
-                &|rows, width| self.partials_for(rows, width),
-            ),
+            } => {
+                let q_rows = self.tensor(*q)?.rows;
+                let reqs = self.requests()?;
+                if !self.tuning().sdpa_mpp()
+                    && !self.tuning().sdpa_split_bf16()
+                    && self.try_attn_primitive(
+                        "attn.paged",
+                        vec![Some(*q), Some(*plan), Some(*cache)],
+                        vec![Some(*o), None],
+                        vec![
+                            poem_ir::BoundAttr::U32(*head_dim),
+                            poem_ir::BoundAttr::U32(*kv_heads),
+                            poem_ir::BoundAttr::F32(*sm_scale),
+                            poem_ir::BoundAttr::U32(window.unwrap_or(0)),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(!attn::arbiter::should_tile(
+                                q_rows,
+                                reqs,
+                                self.tuning(),
+                            )),
+                            poem_ir::BoundAttr::Bool(attn::arbiter::should_mma(
+                                *head_dim,
+                                self.tuning(),
+                            )),
+                        ],
+                        crate::plugins::PrimitiveMeta::default(),
+                    )?
+                {
+                    return Ok(());
+                }
+                attn::arbiter::prefill_with_scratch(
+                    self.ctx(),
+                    self.ragged(*q)?,
+                    self.prefill_plan(*plan)?,
+                    self.pool(*cache)?,
+                    *window,
+                    *head_dim,
+                    *kv_heads,
+                    *sm_scale,
+                    self.tensor(*o)?,
+                    reqs,
+                    self.tuning(),
+                    &|rows, width| self.partials_for(rows, width),
+                )
+            }
             // Inkling's: a relative bias and log scale, the log-sum-exp
             // landed where the row's sinks read it (Inkling 2's), else not
             // (Inkling 1's).
@@ -377,16 +486,32 @@ impl Run<'_> {
                 head_dim,
                 sm_scale,
                 o,
-            } => attn::dense::bidirectional(
-                self.ctx(),
-                self.tensor(*q)?,
-                self.tensor(*k)?,
-                self.tensor(*v)?,
-                self.tensor(*segments)?,
-                *head_dim,
-                *sm_scale,
-                self.tensor(*o)?,
-            ),
+            } => {
+                if self.try_attn_primitive(
+                    "attn.dense",
+                    vec![Some(*q), Some(*k), Some(*v), Some(*segments)],
+                    vec![Some(*o)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*head_dim),
+                        poem_ir::BoundAttr::F32(*sm_scale),
+                        poem_ir::BoundAttr::U32(self.tensor(*q)?.rows),
+                        poem_ir::BoundAttr::U32(self.tensor(*segments)?.rows.saturating_sub(1)),
+                    ],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                attn::dense::bidirectional(
+                    self.ctx(),
+                    self.tensor(*q)?,
+                    self.tensor(*k)?,
+                    self.tensor(*v)?,
+                    self.tensor(*segments)?,
+                    *head_dim,
+                    *sm_scale,
+                    self.tensor(*o)?,
+                )
+            }
             Attn::Paged {
                 kv_heads: _,
                 causal,
@@ -431,7 +556,7 @@ impl Run<'_> {
                 cache,
                 window,
                 head_dim,
-                kv_heads: _,
+                kv_heads,
                 causal: true,
                 floor: None,
                 sm_scale,
@@ -441,18 +566,39 @@ impl Run<'_> {
                 bias: None,
                 selected: None,
                 rel: None,
-            } if self.is_decode_plan(*plan) => attn::decode_lse(
-                self.ctx(),
-                self.tuning(),
-                self.tensor(*q)?,
-                self.decode_plan(*plan)?,
-                self.pool(*cache)?,
-                *window,
-                *head_dim,
-                *sm_scale,
-                self.tensor(*o)?,
-                self.tensor(*lse)?,
-            ),
+            } if self.is_decode_plan(*plan) => {
+                if !self.tuning().sdpa_mpp()
+                    && self.try_attn_primitive(
+                        "attn.paged",
+                        vec![Some(*q), Some(*plan), Some(*cache)],
+                        vec![Some(*o), Some(*lse)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*head_dim),
+                            poem_ir::BoundAttr::U32(*kv_heads),
+                            poem_ir::BoundAttr::F32(*sm_scale),
+                            poem_ir::BoundAttr::U32(window.unwrap_or(0)),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(false),
+                        ],
+                        crate::plugins::PrimitiveMeta::default(),
+                    )?
+                {
+                    return Ok(());
+                }
+                attn::decode_lse(
+                    self.ctx(),
+                    self.tuning(),
+                    self.tensor(*q)?,
+                    self.decode_plan(*plan)?,
+                    self.pool(*cache)?,
+                    *window,
+                    *head_dim,
+                    *sm_scale,
+                    self.tensor(*o)?,
+                    self.tensor(*lse)?,
+                )
+            }
             Attn::Paged {
                 kv_heads: _,
                 causal,
@@ -505,47 +651,111 @@ impl Run<'_> {
                 causal: true,
                 selected: None,
                 rel: None,
-            } => attn::arbiter::prefill_lse(
-                self.ctx(),
-                self.ragged(*q)?,
-                self.prefill_plan(*plan)?,
-                self.pool(*cache)?,
-                *window,
-                *head_dim,
-                *kv_heads,
-                *sm_scale,
-                self.tensor(*o)?,
-                self.tensor(*lse)?,
-                self.requests()?,
-                self.tuning(),
-            ),
+            } => {
+                let q_rows = self.tensor(*q)?.rows;
+                let reqs = self.requests()?;
+                if !self.tuning().sdpa_mpp()
+                    && self.try_attn_primitive(
+                        "attn.paged",
+                        vec![Some(*q), Some(*plan), Some(*cache)],
+                        vec![Some(*o), Some(*lse)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*head_dim),
+                            poem_ir::BoundAttr::U32(*kv_heads),
+                            poem_ir::BoundAttr::F32(*sm_scale),
+                            poem_ir::BoundAttr::U32(window.unwrap_or(0)),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(!attn::arbiter::should_tile(
+                                q_rows,
+                                reqs,
+                                self.tuning(),
+                            )),
+                            poem_ir::BoundAttr::Bool(attn::arbiter::should_mma(
+                                *head_dim,
+                                self.tuning(),
+                            )),
+                        ],
+                        crate::plugins::PrimitiveMeta::default(),
+                    )?
+                {
+                    return Ok(());
+                }
+                attn::arbiter::prefill_lse(
+                    self.ctx(),
+                    self.ragged(*q)?,
+                    self.prefill_plan(*plan)?,
+                    self.pool(*cache)?,
+                    *window,
+                    *head_dim,
+                    *kv_heads,
+                    *sm_scale,
+                    self.tensor(*o)?,
+                    self.tensor(*lse)?,
+                    reqs,
+                    self.tuning(),
+                )
+            }
             Attn::KvAppend {
                 k,
                 v: Some(v),
                 cache,
                 write_page,
                 write_offset,
-            } => attn::kv_append(
-                self.ctx(),
-                self.tensor(*k)?,
-                self.tensor(*v)?,
-                self.pool(*cache)?,
-                self.tensor(*write_page)?,
-                self.tensor(*write_offset)?,
-            ),
+            } => {
+                if self.try_attn_primitive(
+                    "attn.kv_append",
+                    vec![
+                        Some(*k),
+                        Some(*v),
+                        Some(*cache),
+                        Some(*write_page),
+                        Some(*write_offset),
+                    ],
+                    vec![],
+                    vec![],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                attn::kv_append(
+                    self.ctx(),
+                    self.tensor(*k)?,
+                    self.tensor(*v)?,
+                    self.pool(*cache)?,
+                    self.tensor(*write_page)?,
+                    self.tensor(*write_offset)?,
+                )
+            }
             Attn::KvAppend {
                 k: plane,
                 v: None,
                 cache,
                 write_page,
                 write_offset,
-            } => attn::kv_append_shared(
-                self.ctx(),
-                self.tensor(*plane)?,
-                self.pool(*cache)?,
-                self.tensor(*write_page)?,
-                self.tensor(*write_offset)?,
-            ),
+            } => {
+                if self.try_attn_primitive(
+                    "attn.kv_append",
+                    vec![
+                        Some(*plane),
+                        None,
+                        Some(*cache),
+                        Some(*write_page),
+                        Some(*write_offset),
+                    ],
+                    vec![],
+                    vec![],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                attn::kv_append_shared(
+                    self.ctx(),
+                    self.tensor(*plane)?,
+                    self.pool(*cache)?,
+                    self.tensor(*write_page)?,
+                    self.tensor(*write_offset)?,
+                )
+            }
 
             Attn::MlaPlan {
                 kv_indptr,
@@ -574,16 +784,32 @@ impl Run<'_> {
                 nope_dim,
                 v_head_dim,
                 q_latent,
-            } => attn::mla::absorb_q(
-                self.ctx(),
-                self.tensor(*q_nope)?,
-                self.tensor(*kv_b)?,
-                *heads,
-                *kv_lora_rank,
-                *nope_dim,
-                *v_head_dim,
-                self.tensor(*q_latent)?,
-            ),
+            } => {
+                if self.try_attn_primitive(
+                    "attn.mla_absorb_q",
+                    vec![Some(*q_nope), Some(*kv_b)],
+                    vec![Some(*q_latent)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*heads),
+                        poem_ir::BoundAttr::U32(*kv_lora_rank),
+                        poem_ir::BoundAttr::U32(*nope_dim),
+                        poem_ir::BoundAttr::U32(*v_head_dim),
+                    ],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                attn::mla::absorb_q(
+                    self.ctx(),
+                    self.tensor(*q_nope)?,
+                    self.tensor(*kv_b)?,
+                    *heads,
+                    *kv_lora_rank,
+                    *nope_dim,
+                    *v_head_dim,
+                    self.tensor(*q_latent)?,
+                )
+            }
             Attn::MlaAbsorbOut {
                 latent,
                 kv_b,
@@ -592,39 +818,72 @@ impl Run<'_> {
                 v_head_dim,
                 nope_dim,
                 o,
-            } => attn::mla::absorb_out(
-                self.ctx(),
-                self.tensor(*latent)?,
-                self.tensor(*kv_b)?,
-                *heads,
-                *kv_lora_rank,
-                *v_head_dim,
-                *nope_dim,
-                self.tensor(*o)?,
-            ),
+            } => {
+                if self.try_attn_primitive(
+                    "attn.mla_absorb_out",
+                    vec![Some(*latent), Some(*kv_b)],
+                    vec![Some(*o)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*heads),
+                        poem_ir::BoundAttr::U32(*kv_lora_rank),
+                        poem_ir::BoundAttr::U32(*v_head_dim),
+                        poem_ir::BoundAttr::U32(*nope_dim),
+                    ],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                attn::mla::absorb_out(
+                    self.ctx(),
+                    self.tensor(*latent)?,
+                    self.tensor(*kv_b)?,
+                    *heads,
+                    *kv_lora_rank,
+                    *v_head_dim,
+                    *nope_dim,
+                    self.tensor(*o)?,
+                )
+            }
             Attn::MlaKvAppend {
                 kv_c,
                 k_pe,
                 cache,
                 write_page,
                 write_offset,
-            } => match k_pe {
-                Some(k_pe) => attn::mla::kv_append(
-                    self.ctx(),
-                    self.tensor(*kv_c)?,
-                    self.tensor(*k_pe)?,
-                    self.pool(*cache)?,
-                    self.tensor(*write_page)?,
-                    self.tensor(*write_offset)?,
-                ),
-                None => attn::index::kv_append(
-                    self.ctx(),
-                    self.tensor(*kv_c)?,
-                    self.pool(*cache)?,
-                    self.tensor(*write_page)?,
-                    self.tensor(*write_offset)?,
-                ),
-            },
+            } => {
+                if self.try_attn_primitive(
+                    "attn.mla_kv_append",
+                    vec![
+                        Some(*kv_c),
+                        *k_pe,
+                        Some(*cache),
+                        Some(*write_page),
+                        Some(*write_offset),
+                    ],
+                    vec![],
+                    vec![],
+                    crate::plugins::PrimitiveMeta::default(),
+                )? {
+                    return Ok(());
+                }
+                match k_pe {
+                    Some(k_pe) => attn::mla::kv_append(
+                        self.ctx(),
+                        self.tensor(*kv_c)?,
+                        self.tensor(*k_pe)?,
+                        self.pool(*cache)?,
+                        self.tensor(*write_page)?,
+                        self.tensor(*write_offset)?,
+                    ),
+                    None => attn::index::kv_append(
+                        self.ctx(),
+                        self.tensor(*kv_c)?,
+                        self.pool(*cache)?,
+                        self.tensor(*write_page)?,
+                        self.tensor(*write_offset)?,
+                    ),
+                }
+            }
             // The per-head log-sum-exp a sink rescales by is landed for a selection alone.
             Attn::MlaPaged {
                 lse: Some(_),
@@ -769,7 +1028,31 @@ impl Run<'_> {
                     (
                         RaggedMask::None | RaggedMask::GroupBlockDiagonal | RaggedMask::Stated,
                         None,
-                    ) => attn::ragged::RaggedMask::Segments,
+                    ) => {
+                        if self.try_attn_primitive(
+                            "attn.ragged",
+                            vec![
+                                Some(*q),
+                                Some(*k),
+                                Some(*v),
+                                Some(*q_indptr),
+                                Some(*kv_indptr),
+                                None,
+                            ],
+                            vec![Some(*o)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::U32(*kv_heads),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::Str("none".to_owned()),
+                                poem_ir::BoundAttr::U32(0),
+                            ],
+                            crate::plugins::PrimitiveMeta::default(),
+                        )? {
+                            return Ok(());
+                        }
+                        attn::ragged::RaggedMask::Segments
+                    }
                     (RaggedMask::RelativeBias { .. }, Some(_)) => {
                         return Err(crate::kernels_metal::Error::Backend {
                             op: "attn.ragged",
@@ -780,6 +1063,28 @@ impl Run<'_> {
                         });
                     }
                     (RaggedMask::RelativeBias { table, max_len }, None) => {
+                        if self.try_attn_primitive(
+                            "attn.ragged",
+                            vec![
+                                Some(*q),
+                                Some(*k),
+                                Some(*v),
+                                Some(*q_indptr),
+                                Some(*kv_indptr),
+                                Some(*table),
+                            ],
+                            vec![Some(*o)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*head_dim),
+                                poem_ir::BoundAttr::U32(*kv_heads),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::Str("bias".to_owned()),
+                                poem_ir::BoundAttr::U32(*max_len),
+                            ],
+                            crate::plugins::PrimitiveMeta::default(),
+                        )? {
+                            return Ok(());
+                        }
                         attn::ragged::RaggedMask::RelativeBias {
                             table: self.tensor(*table)?,
                             max_len: *max_len,
@@ -900,11 +1205,32 @@ impl Run<'_> {
                 boundary_req,
                 boundary_rope,
             } => {
-                if self.is_step_window() {
+                let req_of_token = self.cut_rows(self.bindings().tables.request_of_token)?;
+                let is_step = self.is_step_window();
+                let b_rows = self.tensor(*boundary_pos)?.rows;
+                let reqs = self.requests()?;
+                if self.try_attn_primitive(
+                    "attn.pool_boundary",
+                    vec![Some(*positions), Some(*row_valid)],
+                    vec![Some(*boundary_pos), Some(*boundary_req), Some(*boundary_rope)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*ratio),
+                        poem_ir::BoundAttr::U32(b_rows),
+                        poem_ir::BoundAttr::Bool(is_step),
+                        poem_ir::BoundAttr::U32(reqs),
+                    ],
+                    crate::plugins::PrimitiveMeta {
+                        grid_bases: [0, 0],
+                        extra_buf: Some(req_of_token.arg()),
+                    },
+                )? {
+                    return Ok(());
+                }
+                if is_step {
                     attn::pool::boundary_decode(
                         self.ctx(),
                         self.tensor(*positions)?,
-                        self.cut_rows(self.bindings().tables.request_of_token)?,
+                        req_of_token,
                         self.tensor(*row_valid)?,
                         *ratio,
                         self.tensor(*boundary_pos)?,
@@ -915,7 +1241,7 @@ impl Run<'_> {
                     attn::pool::boundary_prefill(
                         self.ctx(),
                         self.ragged(*positions)?,
-                        self.cut_rows(self.bindings().tables.request_of_token)?,
+                        req_of_token,
                         self.tensor(*row_valid)?,
                         *ratio,
                         self.tensor(*boundary_pos)?,
