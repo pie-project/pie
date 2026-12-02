@@ -239,8 +239,7 @@ impl Pools {
             );
             let mut planes = Vec::with_capacity(shape.planes.len());
             for plane in &shape.planes {
-                let Some(&(_, host)) = hosts.iter().find(|(param, _)| *param == plane.param)
-                else {
+                let Some(&(_, host)) = hosts.iter().find(|(param, _)| *param == plane.param) else {
                     return Err(Fault::program(
                         "store::rows",
                         format!(

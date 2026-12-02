@@ -1066,11 +1066,7 @@ fn fold_merges(trace: &Trace, placements: &mut [Placement]) -> Result<(), Error>
 ///
 /// Skipped on `Platform::Wgpu` (WebGPU validation rejects binding the same
 /// storage buffer as both read-only and read-write in one dispatch).
-fn fold_dead_pointwise_in_place(
-    trace: &Trace,
-    conc: &Concurrency,
-    placements: &mut [Placement],
-) {
+fn fold_dead_pointwise_in_place(trace: &Trace, conc: &Concurrency, placements: &mut [Placement]) {
     if trace.platform == Platform::Wgpu {
         return;
     }

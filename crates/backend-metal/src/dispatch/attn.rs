@@ -1212,7 +1212,11 @@ impl Run<'_> {
                 if self.try_attn_primitive(
                     "attn.pool_boundary",
                     vec![Some(*positions), Some(*row_valid)],
-                    vec![Some(*boundary_pos), Some(*boundary_req), Some(*boundary_rope)],
+                    vec![
+                        Some(*boundary_pos),
+                        Some(*boundary_req),
+                        Some(*boundary_rope),
+                    ],
                     vec![
                         poem_ir::BoundAttr::U32(*ratio),
                         poem_ir::BoundAttr::U32(b_rows),

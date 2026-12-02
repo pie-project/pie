@@ -382,7 +382,10 @@ mod tests {
             decode_sym.clone(),
             decode_sym.replace("BatchDecodeWithPagedKVCacheKernel", "pie_fa2_decode_paged"),
             prefill_sym.clone(),
-            prefill_sym.replace("BatchPrefillWithPagedKVCacheKernel", "pie_fa2_prefill_paged"),
+            prefill_sym.replace(
+                "BatchPrefillWithPagedKVCacheKernel",
+                "pie_fa2_prefill_paged",
+            ),
             prefill_ragged_symbol(OP, &prefill, RaggedArm::Full).expect("a ragged prefill"),
         ];
         let listed: &[(&str, &[&str])] = &[

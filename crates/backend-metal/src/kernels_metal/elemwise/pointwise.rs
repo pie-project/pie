@@ -468,10 +468,7 @@ pub fn cast(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
         (Dtype::Bf16, Dtype::F16) => "cast_bf16_to_f16",
         (Dtype::F16, Dtype::Bf16) => "cast_f16_to_bf16",
         (from, to) => {
-            return Err(refuse(
-                OP,
-                format!("unsupported cast {from:?} -> {to:?}"),
-            ));
+            return Err(refuse(OP, format!("unsupported cast {from:?} -> {to:?}")));
         }
     };
     activation(ctx, OP, entry, x, o)
@@ -658,14 +655,23 @@ pub fn reduce_axis(
     match axis_kind {
         0 => {
             if o.width != 1 {
-                return Err(refuse(OP, format!("row reduce expects output width 1, got {}", o.width)));
+                return Err(refuse(
+                    OP,
+                    format!("row reduce expects output width 1, got {}", o.width),
+                ));
             }
         }
         1 => {
-            if axis_param == 0 || !x.width.is_multiple_of(axis_param) || o.width != x.width / axis_param {
+            if axis_param == 0
+                || !x.width.is_multiple_of(axis_param)
+                || o.width != x.width / axis_param
+            {
                 return Err(refuse(
                     OP,
-                    format!("head reduce param {axis_param} incompatible with {} -> {}", x.width, o.width),
+                    format!(
+                        "head reduce param {axis_param} incompatible with {} -> {}",
+                        x.width, o.width
+                    ),
                 ));
             }
         }
@@ -673,7 +679,10 @@ pub fn reduce_axis(
             if axis_param == 0 || !x.width.is_multiple_of(axis_param) || o.width != axis_param {
                 return Err(refuse(
                     OP,
-                    format!("stride reduce param {axis_param} incompatible with {} -> {}", x.width, o.width),
+                    format!(
+                        "stride reduce param {axis_param} incompatible with {} -> {}",
+                        x.width, o.width
+                    ),
                 ));
             }
         }

@@ -301,19 +301,13 @@ impl fmt::Display for LeafOp {
                 signed,
                 src_dt,
                 dst_dt,
-            } => write!(
-                f,
-                "BitUnpack({bits}b, signed={signed}, {src_dt}->{dst_dt})"
-            ),
+            } => write!(f, "BitUnpack({bits}b, signed={signed}, {src_dt}->{dst_dt})"),
             LeafOp::Rope {
                 turn,
                 has_freqs,
                 has_k,
                 q_dt,
-            } => write!(
-                f,
-                "Rope({turn:?}, freqs={has_freqs}, k={has_k}, {q_dt})"
-            ),
+            } => write!(f, "Rope({turn:?}, freqs={has_freqs}, k={has_k}, {q_dt})"),
             LeafOp::RopeAxes { form, x_dt } => write!(f, "RopeAxes({form}, {x_dt})"),
             LeafOp::RelativeBucketBias { emb_dt } => {
                 write!(f, "RelativeBucketBias({emb_dt})")
@@ -511,11 +505,7 @@ fn classify_elemwise(trace: &Trace, ew: &Elemwise) -> LeafOp {
             dst_dt: val_dtype(trace, *y),
         },
         Elemwise::Rope {
-            q,
-            k,
-            turn,
-            freqs,
-            ..
+            q, k, turn, freqs, ..
         } => LeafOp::Rope {
             turn: match turn {
                 Turn::Full { interleaved } => RopeTurnKind::Full {
@@ -603,11 +593,7 @@ fn supports_cuda_or_rocm_floor(op: &LeafOp, is_rocm: bool) -> bool {
             turn, has_freqs, ..
         } => {
             if *has_freqs {
-                !is_rocm
-                    && !matches!(
-                        turn,
-                        RopeTurnKind::MropeBlocked | RopeTurnKind::MropeSplit
-                    )
+                !is_rocm && !matches!(turn, RopeTurnKind::MropeBlocked | RopeTurnKind::MropeSplit)
             } else {
                 true
             }
@@ -628,11 +614,7 @@ fn supports_xla_floor(op: &LeafOp) -> bool {
     match op {
         LeafOp::Unary { dst_dt, .. } | LeafOp::Fill { dst_dt } => fdt(*dst_dt),
         LeafOp::Binary { z_dt, bcast, .. } => {
-            idt(*z_dt)
-                && !matches!(
-                    bcast,
-                    BroadcastKind::Weight1DRepeat | BroadcastKind::Other
-                )
+            idt(*z_dt) && !matches!(bcast, BroadcastKind::Weight1DRepeat | BroadcastKind::Other)
         }
         LeafOp::Select { y_dt, bcast, .. } => {
             fdt(*y_dt)
@@ -845,12 +827,7 @@ fn run_backend_covers(
                 |s| s.stage == KernelStage::PostAnchor,
                 &locked,
             );
-            select::annotate_specs_where(
-                t,
-                catalog,
-                |s| s.stage == KernelStage::PostChain,
-                &locked,
-            )
+            select::annotate_specs_where(t, catalog, |s| s.stage == KernelStage::PostChain, &locked)
         }
         Backend::Metal | Backend::Vulkan | Backend::Wgpu | Backend::Xla | Backend::Cerebras => {
             select::annotate_specs(raw, catalog, &locked)
@@ -1052,7 +1029,10 @@ _case("short_conv_coeff", lambda p: p.export("out", ops.ssm.short_conv(p.rows("x
         }
     }
 
-    eprintln!("\n=== RETIRED-OP HELPER CENSUS ({} helpers) ===", cases.len());
+    eprintln!(
+        "\n=== RETIRED-OP HELPER CENSUS ({} helpers) ===",
+        cases.len()
+    );
     for backend in Backend::ALL {
         let total_uncov = uncovered_all.get(&backend).map_or(0, BTreeMap::len);
         let curr_gaps = current_floor_gaps.get(&backend).map_or(0, BTreeMap::len);
@@ -1204,8 +1184,12 @@ fn catalog_deployment_leaf_elemwise_census_across_all_6_backends() {
     );
     for backend in Backend::ALL {
         let ops = uncovered_by_backend.get(&backend);
-        let curr_gaps = current_gaps_by_backend.get(&backend).map_or(0, BTreeMap::len);
-        let tgt_gaps = target_gaps_by_backend.get(&backend).map_or(0, BTreeMap::len);
+        let curr_gaps = current_gaps_by_backend
+            .get(&backend)
+            .map_or(0, BTreeMap::len);
+        let tgt_gaps = target_gaps_by_backend
+            .get(&backend)
+            .map_or(0, BTreeMap::len);
         eprintln!(
             "\n[{:>8}] uncovered_leaf_kinds={}, current_floor_gaps={curr_gaps}, target_floor_gaps={tgt_gaps}",
             backend.name(),

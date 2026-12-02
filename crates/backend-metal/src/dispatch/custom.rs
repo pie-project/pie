@@ -827,8 +827,17 @@ impl Run<'_> {
                     poem_ir::GridRule::Upsample {
                         factor,
                         keep_first_frame,
-                    } => (1, factor, [0; 3], [0; 3], [0; 3], u32::from(keep_first_frame)),
-                    poem_ir::GridRule::Shuffle { r, trim_t } => (2, r, [0; 3], [0; 3], [0; 3], trim_t),
+                    } => (
+                        1,
+                        factor,
+                        [0; 3],
+                        [0; 3],
+                        [0; 3],
+                        u32::from(keep_first_frame),
+                    ),
+                    poem_ir::GridRule::Shuffle { r, trim_t } => {
+                        (2, r, [0; 3], [0; 3], [0; 3], trim_t)
+                    }
                     poem_ir::GridRule::Unshuffle { r } => (3, r, [0; 3], [0; 3], [0; 3], 0),
                     poem_ir::GridRule::AvgDown { factor } => (4, factor, [0; 3], [0; 3], [0; 3], 0),
                 };

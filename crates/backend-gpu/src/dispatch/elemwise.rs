@@ -326,7 +326,12 @@ impl<B: GpuApi> Run<'_, B> {
                     self.ctx, ct, at, bt, yt,
                 )
             }
-            Elemwise::Reduce { x, op: rop, axis, y } => {
+            Elemwise::Reduce {
+                x,
+                op: rop,
+                axis,
+                y,
+            } => {
                 let (op_code, op_name) = match rop {
                     poem_ir::ReduceOp::Sum => (0u32, "sum"),
                     poem_ir::ReduceOp::Max => (1, "max"),
