@@ -271,10 +271,12 @@ __device__ __forceinline__ void skinny_bf16_body(const bf16* __restrict__ weight
     const b128* act_g = reinterpret_cast<const b128*>(act);
     // A normed activation stages behind two barriers: put this wavefront's
     // first weight round in flight ahead of them, so the stream is not held
-    // back by the norm.
+    // back by the norm. One row only: past it the held round spills (a
+    // two-row GLU, four rows of anything).
+    constexpr bool PREFETCH = NORM && ROWS == 1;
     const int n_first = (blockIdx.x * waves + wave) * YT;
     skinny_v4 wpre[WR][UNRL];
-    if constexpr (NORM) {
+    if constexpr (PREFETCH) {
         if (wave < waves && n_first < N) {
 #pragma unroll
             for (int u = 0; u < UNRL; ++u) {
@@ -324,7 +326,7 @@ __device__ __forceinline__ void skinny_bf16_body(const bf16* __restrict__ weight
         for (int p0 = 0; p0 < packs; p0 += STEP) {
             skinny_v4 wv[WR][UNRL];
             b128 xv[ROWS][UNRL];
-            if (NORM && n0 == n_first && p0 == 0) {
+            if (PREFETCH && n0 == n_first && p0 == 0) {
 #pragma unroll
                 for (int u = 0; u < UNRL; ++u)
 #pragma unroll
@@ -477,9 +479,12 @@ __global__ __launch_bounds__(1024) void pie_skinny_bf16(
 // block's chunk, so D[r][j] is a real partial dot; up to four rows an MFMA.
 // KS wavefronts split a tile's K and meet in LDS in slice order. The
 // activation sits in LDS (rows padded a chunk for the banks) or L2 (ACT_G).
+// `live_rows` (at most ROWS) bounds the rows read and stored: the rest
+// stage as zeros and store nothing. The unwindowed kernel passes ROWS.
 template <int ROWS, int G, int UNRL, int EPI = kSkinnyStore, bool ACT_G = false, int KS = 1>
-__global__ __launch_bounds__(1024) void skinny4_bf16(const bf16* __restrict__ weight, const bf16* __restrict__ act,
-                                                     bf16* __restrict__ out, int N, int K, int waves, float cap) {
+__device__ __forceinline__ void skinny4_bf16_body(const bf16* __restrict__ weight, const bf16* __restrict__ act,
+                                                  bf16* __restrict__ out, int N, int K, int waves, float cap,
+                                                  int live_rows) {
     constexpr bool SWIGLU = EPI == kSkinnySwiglu || EPI == kSkinnyGeglu;
     constexpr int WG = SWIGLU ? 2 * G : G;  // four-row weight groups a wavefront streams
     constexpr int RB = (ROWS + 3) / 4;      // four-row activation blocks
@@ -491,9 +496,13 @@ __global__ __launch_bounds__(1024) void skinny4_bf16(const bf16* __restrict__ we
     const int stride = packs + 1;  // LDS row stride in packs
     const b128* act_g = reinterpret_cast<const b128*>(act);
     if constexpr (!ACT_G) {
-        for (int e = wave * kWave + l; e < ROWS * packs; e += blockDim.y * kWave) {
+        for (int e = wave * kWave + l; e < live_rows * packs; e += blockDim.y * kWave) {
             const int r = e / packs;
             act_s[r * stride + (e - r * packs)] = act_g[e];
+        }
+        for (int e = live_rows * packs + wave * kWave + l; e < ROWS * packs; e += blockDim.y * kWave) {
+            const int r = e / packs;
+            act_s[r * stride + (e - r * packs)] = b128{};
         }
         __syncthreads();
     }
@@ -502,7 +511,7 @@ __global__ __launch_bounds__(1024) void skinny4_bf16(const bf16* __restrict__ we
     // This lane's activation row in each block, clamped (rows past ROWS are zeroed).
     int arow[RB];
 #pragma unroll
-    for (int rb = 0; rb < RB; ++rb) arow[rb] = min(4 * rb + i, ROWS - 1);
+    for (int rb = 0; rb < RB; ++rb) arow[rb] = min(4 * rb + i, live_rows - 1);
     const int ks = KS == 1 ? 0 : wave % KS;
     const int tpb = waves / KS;  // tiles a block a round
     const int tw = wave / KS;
@@ -550,7 +559,7 @@ __global__ __launch_bounds__(1024) void skinny4_bf16(const bf16* __restrict__ we
                         } else {
                             x = act_s[arow[rb] * stride + cc];
                         }
-                        const bool live = c < ce && 4 * rb + i < ROWS;
+                        const bool live = c < ce && 4 * rb + i < live_rows;
                         xv[rb][u] = live ? x : b128{};
                     }
                 }
@@ -615,7 +624,7 @@ __global__ __launch_bounds__(1024) void skinny4_bf16(const bf16* __restrict__ we
 #pragma unroll
                     for (int r = 0; r < 4; ++r) {
                         const int row = 4 * rb + r;
-                        if (row >= ROWS) continue;
+                        if (row >= live_rows) continue;
                         float v = acc[rb][g][r];
                         if constexpr (SWIGLU) {
                             const float gt = to_f32(from_f32<bf16>(v));
@@ -633,6 +642,38 @@ __global__ __launch_bounds__(1024) void skinny4_bf16(const bf16* __restrict__ we
             }
         }
     }
+}
+
+template <int ROWS, int G, int UNRL, int EPI = kSkinnyStore, bool ACT_G = false, int KS = 1>
+__global__ __launch_bounds__(1024) void skinny4_bf16(const bf16* __restrict__ weight, const bf16* __restrict__ act,
+                                                     bf16* __restrict__ out, int N, int K, int waves, float cap) {
+    skinny4_bf16_body<ROWS, G, UNRL, EPI, ACT_G, KS>(weight, act, out, N, K, waves, cap, ROWS);
+}
+
+// The `.poem` wrapper: the whole-product kernel under `PieWindow`, the
+// window's live rows read and stored (past four rows, where the diagonal
+// kernel's registers hold one round).
+template <int ROWS, int G, int UNRL, int EPI = kSkinnyStore, bool ACT_G = false, int KS = 1>
+__global__ __launch_bounds__(1024) void pie_skinny4_bf16(
+    const bf16* __restrict__ weight,
+    const bf16* __restrict__ act,
+    bf16* __restrict__ out,
+    const u32* __restrict__ win,
+    u32 host_live_rows,
+    int N,
+    int K,
+    int waves,
+    float cap,
+    int act_uses_win,
+    int out_uses_win
+) {
+    int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
+    if (live <= 0) return;
+    if (live > ROWS) live = ROWS;
+    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
+    const long long k_off = (act_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(K);
+    const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
+    skinny4_bf16_body<ROWS, G, UNRL, EPI, ACT_G, KS>(weight, act + k_off, out + n_off, N, K, waves, cap, live);
 }
 
 // ------------------------------------------------------------ skinnyt --

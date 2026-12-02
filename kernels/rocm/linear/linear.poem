@@ -34,9 +34,59 @@ kernel(
 # 3 (softcap), as `kernels_rocm/linear/gemv.rs` `skinny` launched them on
 # main. None past four rows, a ragged K or rows the LDS cannot stage, where
 # the caller's own plan (hipBLASLt plus its epilogue) stands.
+# Five to eight rows on the whole-product kernel (`pie_skinny4_bf16`), as
+# `kernels_rocm/linear/gemv.rs` `skinny_plan` walks them past
+# `gemm_skinny_quad_from` on a bank of at least 8192 rows: the activation
+# staged in LDS where it fits (one block of twelve wavefronts a CU), else
+# read from L2 (two blocks of eight). A long K splits its tiles across two
+# wavefronts. None for a short bank or a ragged K.
+_ROCM_QUAD_MIN_ROWS = 8192
+_ROCM_QUAD_SPLIT_K = 12288
+_ROCM_SKINNY_LDS = 65536
+
+def _rocm_skinny4_epi(call, dev, epi, out, n, cap, m, k):
+    glu = epi == 2
+    rows = 2 * n if glu else n
+    if k <= 0 or n <= 0 or k % 8 != 0 or rows < _ROCM_QUAD_MIN_ROWS:
+        return None
+    cus = max(dev.sm_count, 1)
+    ks = 2 if k >= _ROCM_QUAD_SPLIT_K else 1
+    staged = m * (k // 8 + 1) * 16
+    groups = 2 if glu else 1
+    red = 12 * ((m + 3) // 4) * groups * 64 if ks > 1 else 0
+    if staged + red <= _ROCM_SKINNY_LDS:
+        g, unrl, waves, grid, act_g, smem = 1, (2 if glu else 4), 12, cus, False, staged + red
+    else:
+        g, unrl, waves, grid, act_g = (2 if glu else 4), (1 if glu else 2), 8, 2 * cus, True
+        smem = 8 * ((m + 3) // 4) * (2 * g if glu else g) * 64 if ks > 1 else 0
+    return launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny4_bf16<{}, {}, {}, {}, {}, {}>".format(
+            m, g, unrl, epi, "true" if act_g else "false", ks
+        ),
+        grid = [grid, 1, 1],
+        block = [64, waves, 1],
+        shared_mem_bytes = smem,
+        args = [
+            IN("w", offset = False),
+            IN("act"),
+            OUT(out),
+            WINDOW,
+            LIVE_ROWS,
+            n,
+            k,
+            waves,
+            cap,
+            1,
+            1,
+        ],
+    )
+
 def _rocm_skinny_epi(call, dev, epi, out, n, cap):
     m = call.bucket_rows
     k = call.cols("act")
+    if m > 4 and m <= 8:
+        return _rocm_skinny4_epi(call, dev, epi, out, n, cap, m, k)
     if m <= 0 or m > 4 or k <= 0 or n <= 0 or k % 8 != 0 or k > 8192:
         return None
     glu = epi == 2
