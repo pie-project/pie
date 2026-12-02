@@ -156,17 +156,20 @@ fn every_windowed_deployment_plans_on_cuda_and_metal() {
     let budgets = Budgets::of(Budget::default());
     let mut failures = Vec::new();
     let mut planned = 0;
-    for deployment in catalog::deployments().chain(catalog::splits()) {
-        for (platform, preset) in [
-            (Platform::Cuda, ChunkProfile::SERVER_CUDA),
-            (Platform::Metal, ChunkProfile::ON_DEVICE_METAL),
+    let traces = catalog::deployments()
+        .map(|deployment| (deployment.clone(), deployment.trace(Platform::Cuda)))
+        .chain(catalog::traced_splits(Platform::Cuda));
+    for (deployment, cuda) in traces {
+        let metal = deployment.trace(Platform::Metal);
+        for (platform, preset, trace) in [
+            (Platform::Cuda, ChunkProfile::SERVER_CUDA, &cuda),
+            (Platform::Metal, ChunkProfile::ON_DEVICE_METAL, &metal),
         ] {
-            let trace = deployment.trace(platform);
-            let rows = windowed_rows(&trace);
+            let rows = windowed_rows(trace);
             if rows.is_empty() {
                 continue;
             }
-            match chunk::plan_windowed(&trace, &budgets, &on(preset), &Paged) {
+            match chunk::plan_windowed(trace, &budgets, &on(preset), &Paged) {
                 Ok(recipe) => {
                     facts_hold(&recipe);
                     let ring = recipe.windowed.as_ref().unwrap();
@@ -186,7 +189,6 @@ fn every_windowed_deployment_plans_on_cuda_and_metal() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    println!("{planned} windowed deployment/platform pairs planned");
     assert!(planned > 0);
 }
 
@@ -282,6 +284,23 @@ fn a_depth_cut_keeps_every_draft_ring_at_its_full_trunk_offset() {
             assert_ne!(appends[0], appends[1], "context and draft row guards");
         }
     }
+}
+
+#[test]
+fn an_extended_gemma_trunk_keeps_its_rings_separate_from_draft_rings() {
+    let deployment = catalog::repository()
+        .parse("gemma4-26b-a4b-dflash-u4g64-kv-bf16-l31")
+        .unwrap();
+    deployment.model.admits(&deployment.deploy).unwrap();
+    let trace = deployment.trace(Platform::Cuda);
+    let recipe = plan(&trace, &Plain(256));
+    let rings = &recipe.windowed.as_ref().unwrap().layers;
+    let tail: Vec<_> = rings
+        .iter()
+        .filter(|ring| ring.layer >= deployment.model.layers)
+        .map(|ring| (ring.layer, ring.rows.len()))
+        .collect();
+    assert_eq!(tail, [(30, 1), (31, 1), (32, 1), (33, 1), (34, 1)]);
 }
 
 #[test]
