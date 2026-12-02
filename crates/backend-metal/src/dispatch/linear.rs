@@ -1752,11 +1752,15 @@ impl Run<'_> {
     }
 
     /// Seats the rows this fire's `ids` name of ring-filled table `table`
-    /// before its gather reads them.
+    /// (gathered over a vocabulary of `vocab` rows) before its gather reads
+    /// them: of a tensor-parallel rank's band of a vocab-split table, the
+    /// rows of its band, each id read past the band's start as the gather
+    /// reads it (`gather::band_start`).
     pub(crate) fn fill_rows(
         &self,
         ids: poem_ir::ValueId,
         table: poem_ir::ValueId,
+        vocab: u32,
     ) -> Result<(), crate::kernels_metal::Error> {
         const OP: &str = "gather.embed";
         let Some(fill) = self.expert_fill() else {
@@ -1765,11 +1769,22 @@ impl Run<'_> {
         let Some(param) = self.weight_param(table) else {
             return Ok(());
         };
-        if fill.rows(param).is_none() {
+        let Some(rows) = fill.rows(param) else {
             return Ok(());
-        }
+        };
         let Some(picked) = self.ring_ids(OP, ids)? else {
             return Ok(());
+        };
+        let start = crate::kernels_metal::gather::band_start(
+            u32::try_from(rows).unwrap_or(u32::MAX),
+            vocab,
+            self.tp_rank(),
+        );
+        let picked: Vec<i32> = match i32::try_from(start) {
+            Ok(0) => picked,
+            Ok(start) => picked.iter().map(|id| id.saturating_sub(start)).collect(),
+            // A band past what an i32 id names holds none of them.
+            Err(_) => Vec::new(),
         };
         fill.fill_rows(param, &picked)
             .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })

@@ -42,8 +42,11 @@ impl Run<'_> {
     fn gather(&mut self, op: &Gather) -> Result<(), crate::kernels_metal::Error> {
         // A ring-filled table has the rows this fire's ids name seated
         // first: its gather reads slots only, never a window over the file.
-        if let Gather::Embed { ids, table, .. } = op {
-            self.fill_rows(*ids, *table)?;
+        if let Gather::Embed {
+            ids, table, vocab, ..
+        } = op
+        {
+            self.fill_rows(*ids, *table, *vocab)?;
         }
         match op {
             Gather::NgramIds {
@@ -247,8 +250,13 @@ impl Run<'_> {
                         });
                     }
                 };
+                // A tensor-parallel rank's band of a vocab-split table
+                // (fewer rows than the vocabulary it is gathered over) holds
+                // the rank's rows of it, which the trace's all-reduce after
+                // the gather sums: ids are read past the band's start.
                 let codes = self.tensor(*table)?;
                 let guard = codes.rows.min(*vocab);
+                let offset = gather::band_start(codes.rows, *vocab, self.tp_rank());
                 gather::embed_concat_mxfp8(
                     self.ctx(),
                     self.tensor(*ids)?,
@@ -256,6 +264,7 @@ impl Run<'_> {
                     self.tensor(*scales)?,
                     rows,
                     guard,
+                    offset,
                     self.tensor(*y)?,
                 )
             }

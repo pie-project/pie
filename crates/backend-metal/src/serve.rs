@@ -539,7 +539,13 @@ impl Shell {
             return Ok(Vec::new());
         }
         let mut caches = Vec::with_capacity(shapes.len());
-        for shape in shapes {
+        for mut shape in shapes {
+            // A tensor-parallel rank's share of a plane the serving file
+            // stores whole, in no one run of it, is filled an entry's runs at
+            // a time into the cache's slots alone.
+            for plane in &mut shape.planes {
+                plane.share = weights.share(plane.param).cloned();
+            }
             // A token-id table goes through the weight cache in every load,
             // as routed banks do: the decision, named.
             if shape.kind == engine::chunk::WeightKind::Rows {
@@ -1814,7 +1820,29 @@ impl PreparedLoad<'_> {
         // wired, past what memory holds). The shapes that fit are seated
         // whole, the smallest first, so a table that fits stays held while a
         // routed bank past memory rings.
-        let mut ring = vec![false; weight_caches.len()];
+        // A shape holding a tensor-parallel rank's share of a plane the
+        // serving file stores whole, in no one run of it, is ring-filled
+        // whatever the pool seats: no window reads it in place
+        // (`Cache::rings_only`). Only a load whose weights the runtime holds
+        // rings; any other is refused by name.
+        let mut ring: Vec<bool> = weight_caches
+            .iter()
+            .map(|cache| crate::store::streamed::Cache::rings_only(&cache.shape))
+            .collect();
+        if let Some(cache) = weight_caches
+            .iter()
+            .find(|cache| crate::store::streamed::Cache::rings_only(&cache.shape))
+            && !boot.residency.weights_held()
+        {
+            return Err(Fault::Residency(format!(
+                "{}: a tensor-parallel rank's share of a plane the serving file stores whole, \
+                 in no one run of it, is read only from slots the engine fills from the file \
+                 (a ring), and this load's weights are not held, so the runtime would name \
+                 slots and leave the rest read in place: hold the weights, or serve an \
+                 artifact imported for this tensor-parallel width",
+                cache.shape.name
+            )));
+        }
         if boot.residency.weights_held() && !weight_caches.is_empty() {
             let chunks = |cache: &crate::store::streamed::Cache| {
                 cache.shape.count.div_ceil(cache.shape.per_chunk.max(1))
@@ -1836,10 +1864,16 @@ impl PreparedLoad<'_> {
             // out: they are counted with the model's bytes, before each lay,
             // so the pool laid around them shrinks by them.
             let model_base = model_bytes.get();
+            by_size.retain(|&at| !ring[at]);
             let mut next = by_size.into_iter();
-            while !whole(&ring, &layout) {
-                let Some(at) = next.next() else { break };
-                ring[at] = true;
+            // The shapes ringed whatever the pool seats are laid first.
+            let mut forced = ring.iter().any(|ringed| *ringed);
+            while forced || !whole(&ring, &layout) {
+                if !forced {
+                    let Some(at) = next.next() else { break };
+                    ring[at] = true;
+                }
+                forced = false;
                 let ring_bytes: u64 = weight_caches
                     .iter()
                     .zip(&ring)
