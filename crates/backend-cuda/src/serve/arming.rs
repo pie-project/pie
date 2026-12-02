@@ -449,10 +449,226 @@ impl Shell {
         // The voxel walk is a plain fire: no recurrent treatment.
         self.arm_rs = record::RsBody::Folds;
         if walked.is_ok() {
+            walked = self.resolve_stated_arms();
+        }
+        if walked.is_ok() {
             walked = self.size_voxels();
         }
         let footprint = crate::sizing::end();
         walked.map(|()| Some(footprint))
+    }
+
+    /// Deterministically resolves every instantiation reachable across the
+    /// load's stated `(lanes, rung)` space and built-in fallback arms under
+    /// `crate::sizing` (no GPU launches, no hardcoded kernel lists).
+    ///
+    /// Why a single pass here instead of relying on `lattice_targets` alone:
+    /// 1. `lattice_targets` walks only bucket-aligned decode lane counts and
+    ///    single-decode-lane mixed steps, missing non-bucket small-batch row
+    ///    counts (`m = 3, 5, 6, 7` in eager fires or multi-lane mixed windows)
+    ///    and short-prefill tiles (`cta_tile_q = 16`).
+    /// 2. Tier-1 `.poem` packs intercept normal sizing walks, leaving built-in
+    ///    fallback arms (`attn`, `merge`, `skinny`/`linear`, `elemwise`, `ssm`,
+    ///    `moe`) unwalked until a serving/capture decline or runtime grid-size
+    ///    flip (`enable_cuda_graph` true vs false) reaches them.
+    fn resolve_stated_arms(&mut self) -> Result<()> {
+        let ceiling = self.lane_ceiling();
+        if ceiling == 0 {
+            return Ok(());
+        }
+        let seats = self.held.len() as u32;
+        let max_lanes = self.fire_lanes().min(seats).min(ceiling);
+        if max_lanes == 0 {
+            return Ok(());
+        }
+        let context = if self.page_tables == 0 {
+            self.budget.max_tokens
+        } else {
+            self.pools.paging().context()
+        };
+        let top_bucket = self
+            .budget
+            .buckets
+            .last()
+            .copied()
+            .unwrap_or(self.budget.max_tokens);
+        let max_rows = self.budget.max_tokens.min(context).min(top_bucket);
+        if max_rows == 0 {
+            return Ok(());
+        }
+
+        let classes = self.compiled.classes.classes.len();
+        let textual = |class: usize| !self.media.contains(class);
+        let plain_class = |class: usize| {
+            textual(class)
+                && self.tiers.plain.contains(class)
+                && self.landing[class].iter().any(poem_ir::Request::plain)
+        };
+        let decoders: Vec<usize> = self
+            .decoding
+            .iter()
+            .filter(|&class| plain_class(class))
+            .collect();
+        let prefillers: Vec<usize> = (0..classes)
+            .filter(|&class| !self.decoding.contains(class) && plain_class(class))
+            .collect();
+        if decoders.is_empty() && prefillers.is_empty() {
+            return Ok(());
+        }
+
+        let dry_walk = |shell: &mut Self,
+                        lanes: &[LaneRows],
+                        eager: bool,
+                        bypass_packs: bool|
+         -> Result<()> {
+            shell.size_force_eager = eager;
+            shell.size_bypass_packs = bypass_packs;
+            let owned = shell.synthetic_lanes_with(lanes, &[]);
+            let res = shell
+                .fire_synthetic(&owned)
+                .and_then(|()| shell.device.synchronize());
+            shell.size_force_eager = false;
+            shell.size_bypass_packs = false;
+            match res {
+                Ok(()) => Ok(()),
+                Err(why) if bypass_packs => {
+                    // Some traces contain `.poem`-only ops with no built-in
+                    // fallback (e.g. `attn.dense` on CUDA): skip cleanly
+                    // rather than failing the load.
+                    tracing::debug!(
+                        "built-in arm resolution dry-walk skipped ({lanes:?}, eager={eager}): {why}"
+                    );
+                    Ok(())
+                }
+                Err(why) => Err(Fault::Unbound {
+                    what: format!(
+                        "the stated-arm size-only walk ({lanes:?}, eager={eager}): {why}"
+                    ),
+                }),
+            }
+        };
+
+        self.arm_rs = record::RsBody::Folds;
+
+        // 1. Primary (`.poem` enabled) unpadded/eager small-batch decode lane
+        //    counts (1..=min(max_lanes, 16)) and multi-lane mixed / short-to-top
+        //    eager prefill shapes derived from the stated step set.
+        let small_decode_cap = max_lanes.min(max_rows).min(16);
+        for &class in &decoders {
+            for lanes in 1..=small_decode_cap {
+                let spec = vec![(class, 1u32); lanes as usize];
+                dry_walk(self, &spec, true, false)?;
+            }
+        }
+        let mut eager_prefill_lens: Vec<u32> = [1u32, 2, 4, 8, 16, 64, max_rows]
+            .into_iter()
+            .filter(|&r| r >= 1 && r <= max_rows)
+            .collect();
+        eager_prefill_lens.sort_unstable();
+        eager_prefill_lens.dedup();
+        for &class in &prefillers {
+            for &rows in &eager_prefill_lens {
+                dry_walk(self, &[(class, rows)], true, false)?;
+            }
+        }
+        if max_lanes >= 2 && max_rows >= 2 {
+            let mixed_decode_cap = (max_lanes - 1).min(8);
+            let mut mixed_decodes: Vec<u32> = [1u32, 2, 4, 5, 8]
+                .into_iter()
+                .filter(|&d| d >= 1 && d <= mixed_decode_cap && d < max_rows)
+                .collect();
+            if mixed_decodes.is_empty() {
+                mixed_decodes.push(1);
+            }
+            for &decode in &decoders {
+                for &prefill in &prefillers {
+                    for &d_lanes in &mixed_decodes {
+                        let room = max_rows - d_lanes;
+                        let mut p_lens: Vec<u32> = [1u32, 2, 64.min(room)]
+                            .into_iter()
+                            .filter(|&r| r >= 1 && r <= room)
+                            .collect();
+                        p_lens.sort_unstable();
+                        p_lens.dedup();
+                        for &p_rows in &p_lens {
+                            let mut spec = vec![(decode, 1u32); d_lanes as usize];
+                            spec.push((prefill, p_rows));
+                            dry_walk(self, &spec, false, false)?;
+                            dry_walk(self, &spec, true, false)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Built-in fallback arm resolution (`size_bypass_packs = true`):
+        //    walk representative capturable (`enable_cuda_graph = true`, hitting
+        //    split-KV / merge / high-occupancy waves) and eager (`enable_cuda_graph
+        //    = false`, hitting low-occupancy waves and unpadded 1..=8 rows)
+        //    shapes directly through `Run::dispatch`.
+        let builtin_decode_cap = max_lanes.min(max_rows).min(8);
+        let decode_top = self
+            .bucket_for(ceiling)
+            .unwrap_or(ceiling)
+            .min(max_lanes)
+            .min(max_rows);
+        let mut builtin_decode_lanes: Vec<u32> = (1..=builtin_decode_cap).collect();
+        if decode_top > builtin_decode_cap {
+            builtin_decode_lanes.push(decode_top);
+        }
+        for &class in &decoders {
+            for &lanes in &builtin_decode_lanes {
+                let spec = vec![(class, 1u32); lanes as usize];
+                dry_walk(self, &spec, false, true)?;
+                dry_walk(self, &spec, true, true)?;
+            }
+        }
+
+        let mut builtin_prefill_lens: Vec<u32> = [1u32, 4, 8, 64, max_rows]
+            .into_iter()
+            .filter(|&r| r >= 1 && r <= max_rows)
+            .collect();
+        if let Some(&first) = self.budget.buckets.first()
+            && first >= 1
+            && first <= max_rows
+        {
+            builtin_prefill_lens.push(first);
+        }
+        builtin_prefill_lens.sort_unstable();
+        builtin_prefill_lens.dedup();
+        for &class in &prefillers {
+            for &rows in &builtin_prefill_lens {
+                dry_walk(self, &[(class, rows)], false, true)?;
+                dry_walk(self, &[(class, rows)], true, true)?;
+            }
+        }
+        if max_lanes >= 2 && max_rows >= 2 {
+            let p_rows = 64u32.min(max_rows - 1).max(1);
+            for &decode in &decoders {
+                for &prefill in &prefillers {
+                    let spec = vec![(decode, 1u32), (prefill, p_rows)];
+                    dry_walk(self, &spec, false, true)?;
+                    dry_walk(self, &spec, true, true)?;
+                }
+            }
+        }
+        if self.buffers.is_some() {
+            self.arm_rs = record::RsBody::Buffers;
+            if let Some(&class) = decoders.first() {
+                dry_walk(self, &[(class, 1)], false, true)?;
+                dry_walk(self, &[(class, 1)], true, true)?;
+            }
+            if let Some(&class) = prefillers.first() {
+                let rows = 64u32.min(max_rows).max(1);
+                dry_walk(self, &[(class, rows)], false, true)?;
+                dry_walk(self, &[(class, rows)], true, true)?;
+            }
+        }
+
+        self.arm_rs = record::RsBody::Folds;
+        self.size_force_eager = false;
+        self.size_bypass_packs = false;
+        Ok(())
     }
 
     /// The size-only walk of a voxel fire at the ladder's top: the lattice

@@ -524,14 +524,25 @@ impl Shell {
         weights: &mut Weights,
         trace: &Trace,
         recipe: &poem_compiler::chunk::ChunkRecipe,
-        rows: bool,
     ) -> Result<Vec<crate::store::streamed::Cache>> {
-        let shapes = crate::store::streamed::Shape::of(trace, recipe, rows);
+        let shapes = crate::store::streamed::Shape::of(trace, recipe);
         if shapes.is_empty() || !device.hold_resident(std::iter::empty(), true)? {
             return Ok(Vec::new());
         }
         let mut caches = Vec::with_capacity(shapes.len());
         for shape in shapes {
+            // A token-id table goes through the weight cache in every load,
+            // as routed banks do: the decision, named.
+            if shape.kind == engine::chunk::WeightKind::Rows {
+                tracing::info!(
+                    "table {} row-streamed, floor {} bytes ({} of {} blocks of {} rows)",
+                    shape.name,
+                    u64::from(shape.floor) * shape.slot_bytes,
+                    shape.floor,
+                    shape.count,
+                    shape.planes.first().map_or(0, |plane| plane.piece_rows),
+                );
+            }
             let cache = crate::store::streamed::Cache::open(
                 device,
                 handles,
@@ -965,24 +976,17 @@ fn place_weights(
     // chunk, the list slot (its tokens are the kv page size), where
     // every fixed row's pieces lie in a record, and the weight slots.
     let recipe = crate::chunks::recipe_near(&boot.trace, budgets, boot.residency.chunk_bytes())?;
-    let weight_caches = if boot.residency.whole_weights() {
+    let weight_caches = if boot.residency.whole_weights() || boot.residency.unclaimed_weights() {
         Vec::new()
     } else {
-        Shell::weight_caches(
-            device,
-            &handles,
-            &mut weights,
-            &boot.trace,
-            &recipe,
-            boot.residency.rows_streamed(),
-        )?
+        Shell::weight_caches(device, &handles, &mut weights, &boot.trace, &recipe)?
     };
     // A weight kept apart that no cache takes is read whole, in place.
     let claimed: std::collections::BTreeSet<usize> = weight_caches
         .iter()
         .flat_map(|cache| cache.shape.planes.iter().map(|plane| plane.param))
         .collect();
-    weights.open_unclaimed(device, &handles, &claimed)?;
+    weights.open_unclaimed(device, &handles, &boot.trace, &claimed)?;
     handles.seal();
     Ok(Placed {
         handles,

@@ -21,7 +21,10 @@ pub(super) struct WindowsMemo {
     bucket: u32,
     copies: bool,
     windows: Windows,
-    packed: Vec<i32>,
+    /// Shared with the steps it serves: a fresh prompt's table is megabytes
+    /// of carve, and a copy a step cost a millisecond where its pages
+    /// faulted.
+    packed: std::sync::Arc<Vec<i32>>,
 }
 
 impl FrameShell for Shell {
@@ -2375,7 +2378,7 @@ impl Shell {
         let (mut windows, boundaries) = match held {
             Some(at) => {
                 let memo = &self.windows_memo[at];
-                (memo.windows.clone(), memo.packed.clone())
+                (memo.windows.clone(), std::sync::Arc::clone(&memo.packed))
             }
             None => {
                 let windows = Windows::of(
@@ -2393,7 +2396,7 @@ impl Shell {
                     },
                     self.inputs.window_slots(),
                 )?;
-                let packed = windows.packed();
+                let packed = std::sync::Arc::new(windows.packed());
                 if windows.copied() == 0 {
                     if self.windows_memo.len() >= WINDOWS_MEMO {
                         self.windows_memo.remove(0);
@@ -2408,7 +2411,7 @@ impl Shell {
                         bucket,
                         copies: copies_here,
                         windows: windows.clone(),
-                        packed: packed.clone(),
+                        packed: std::sync::Arc::clone(&packed),
                     });
                 }
                 (windows, packed)
@@ -2442,6 +2445,7 @@ impl Shell {
             .present_in_order()
             .any(|class| self.eager_classes.contains(class as usize));
         let bodied = records_bodies
+            && !self.size_force_eager
             && !stated_eager
             && !tapped
             && snapshots_fit
@@ -2605,7 +2609,7 @@ impl Shell {
             &crate::inputs::Fire {
                 tokens: &tokens,
                 positions: &positions,
-                windows: &boundaries,
+                windows: &boundaries[..],
                 readout_rows: &readout_rows,
                 readout_live,
                 qo_absolute: &qo_absolute,

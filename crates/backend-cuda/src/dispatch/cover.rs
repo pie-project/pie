@@ -102,6 +102,9 @@ impl Run<'_> {
                     return Ok(true);
                 }
                 Binding::Pack(_) => {
+                    if self.resolving_builtins_on() && nodes.iter().all(|n| self.runs_node(n)) {
+                        continue;
+                    }
                     if let Some(packs) = self.loaded_packs()
                         && let Some(ran) = packs.try_dispatch(self, cover_id, cand, rows)?
                     {
