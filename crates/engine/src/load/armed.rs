@@ -31,16 +31,24 @@ pub fn drafts_only(request: &Request) -> bool {
     request.drafts() && request.departures() == usize::from(request.query_len() != 1) + 1
 }
 
+/// Whether only its query length and carrying media set `request` apart.
+#[must_use]
+pub fn media_only(request: &Request) -> bool {
+    request.has_media() && request.departures() == usize::from(request.query_len() != 1) + 1
+}
+
 /// The classes a lattice names and arms, of `landing` (each class's
-/// requests): a plain request's, a scored one's ([`scores_only`]), and a
-/// drafter's verify's ([`drafts_only`], where `drafter` says the class
-/// writes an output only drafting classes write).
+/// requests): a plain request's, a scored one's ([`scores_only`]), a plain
+/// media request's ([`media_only`]), and a drafter's verify's
+/// ([`drafts_only`], where `drafter` says the class writes an output only
+/// drafting classes write).
 #[must_use]
 pub fn lattice_classes(landing: &[Vec<Request>], drafter: impl Fn(usize) -> bool) -> ClassSet {
     ClassSet::of((0..landing.len()).filter(|&class| {
         let requests = &landing[class];
         requests.iter().any(Request::plain)
             || requests.iter().any(scores_only)
+            || requests.iter().any(media_only)
             || (requests.iter().any(drafts_only) && drafter(class))
     }))
 }
@@ -135,6 +143,20 @@ mod tests {
         assert!(
             scored_classes(&landing).is_empty(),
             "a class that also serves plain requests must not be restricted to sparse scored buckets"
+        );
+    }
+
+    #[test]
+    fn a_plain_media_class_is_armed_while_adapted_media_stays_eager() {
+        let plain = Request::new(24, false);
+        let media = Request::new(24, false).with_media(true);
+        let adapted_media = Request::new(24, false).with_media(true).adapted(true);
+        let landing = vec![vec![plain], vec![media], vec![adapted_media]];
+        let armed = lattice_classes(&landing, |_| false);
+        assert!(armed.contains(0) && armed.contains(1));
+        assert!(
+            !armed.contains(2),
+            "a media lane with an adapter is not plain media"
         );
     }
 }
