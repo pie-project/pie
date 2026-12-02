@@ -1329,6 +1329,13 @@ fn warm(
         })?;
         Ok(Tensor::new(handle, place.rows, place.width, place.dtype))
     };
+    // One handle a param: a bank reads its scales and zero points through
+    // their own rows' handles, so a plane kept apart and opened later
+    // (`Weights::open_unclaimed`) is opened for the bank too.
+    let rows: Vec<Tensor> = (0..trace.params.len())
+        .map(row)
+        .collect::<std::result::Result<_, _>>()?;
+    let row = |index: usize| -> std::result::Result<Tensor, Option<String>> { Ok(rows[index]) };
     let mut table = Vec::with_capacity(places.len());
     for (index, param) in trace.params.iter().enumerate() {
         let entry = match pairings.get(param.name.as_str()) {

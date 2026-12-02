@@ -390,6 +390,21 @@ def unread_input_scales(w):
     count = w.shape[0]
     return tensor(input_scales_name(w.name), constant(w.name + ".input_scales", [1.0] * count, [count], dtype.f32), raw(dtype.f32), shape = [count])
 
+def nvfp4_round_trip(reads, name, expr, shape):
+    n, r, k = shape[0], shape[1], shape[2]
+    NV = encoding(dtype.nvfp4)
+    BF16 = raw(dtype.bf16)
+    F32 = raw(dtype.f32)
+    q = name + ".q"
+    reads.extend([
+        tensor(q, expr.cast(NV), NV, shape = shape, internal = True),
+        tensor(name + ".sc", out(q + ".scales").cast(F32), F32, internal = True),
+        tensor(name + ".bl", out(q).scale_by(out(name + ".sc")), BF16, internal = True),
+        tensor(name + ".gn", out(q + ".global_scales").transmute([n, r, 1], F32), F32, shape = [n, r, 1], internal = True),
+        tensor(name + ".dq", out(name + ".bl").scale_by(out(name + ".gn")), BF16, internal = True),
+    ])
+    return out(name + ".dq")
+
 def checkpoints(m):
     c = m.spec
     trunk = "model.llm."
@@ -458,7 +473,20 @@ def checkpoints(m):
             else:
                 gate_up = first(src(w13)).gather(1, apart)
                 down = first(src(w2))
+            # DIAGNOSTIC (not for commit): a bf16 deployment reads its shared
+            # experts and layer 2's bf16 experts through an NVFP4 round trip,
+            # as the [bf16, nvfp4] deployment encodes them.
+            if f.gate_up.dtype == dtype.bf16:
+                shared_gate_up = nvfp4_round_trip(reads, f.gate_up.name + ".shared_rt", shared_gate_up, [c.sink, 2 * c.moe_inter, c.hidden])
+                shared_w2 = nvfp4_round_trip(reads, f.down.name + ".shared_rt", shared_w2, [c.sink, c.hidden, c.moe_inter])
+                if not has(w13 + ".scale"):
+                    gate_up = nvfp4_round_trip(reads, f.gate_up.name + ".routed_rt", gate_up, [c.experts, 2 * c.moe_inter, c.hidden])
+                    down = nvfp4_round_trip(reads, f.down.name + ".routed_rt", down, [c.experts, c.hidden, c.moe_inter])
             # The routed experts, then the shared ones.
+            if f.gate_up.dtype == dtype.bf16:
+                reads.push(tensor(f.gate_up.name, concat(0, [gate_up, shared_gate_up]), raw(dtype.bf16)))
+                reads.push(tensor(f.down.name, concat(0, [down, shared_w2]), raw(dtype.bf16)))
+                continue
             reads.read_expr(f.gate_up, concat(0, [gate_up, shared_gate_up]))
             if f.gate_up.dtype == dtype.nvfp4:
                 # An encode lands the codes, scales and tensor scales; no
