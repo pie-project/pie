@@ -388,7 +388,8 @@ def _rocm_turned_norm_mlp(call, dev, m, k, inter, n):
     pass1 = _rocm_turn_norm_launch(m, 2 * inter, inter, k, dev, _rocm_mlp_epi(call), "gate_up", SCRATCH, 0, eps, plus_one)
     if pass1 == None:
         return None
-    return plan(passes = [pass1, _rocm_mlp_down(m, n, inter, cus)], scratch_bytes = m * inter * 2)
+    down = blas_gemm("SCRATCH", "down", "z", m, n, inter)
+    return plan(passes = [pass1, down], scratch_bytes = m * inter * 2)
 
 # The down pass of a normed MLP past four rows: the gated rows from scratch
 # on the skinny kernel, the output windowed.

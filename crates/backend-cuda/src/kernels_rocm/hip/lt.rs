@@ -62,32 +62,67 @@ pub const WORKSPACE: usize = 128 << 20;
 /// Row counts `1..=EXACT_M_CAP` (decode and small mixed-fire readouts) keep
 /// exact-`m` plans so hipBLASLt selects exact small-`m` heuristics with zero
 /// runtime layout creation. Larger `m` (arbitrary prefill token counts) key
-/// their plan by the next power-of-two bucket upper bound and pass actual `m`
-/// in runtime matrix layouts while reusing the bucket's pre-selected algorithm.
+/// their plan by a [`BUCKET_STEPS`]-step bucket between powers of two and
+/// pass actual `m` in runtime matrix layouts while reusing the bucket's
+/// pre-selected algorithm.
 pub(crate) const EXACT_M_CAP: u32 = 32;
+
+/// Buckets an octave `(p, 2p]` of prefill `m` splits into: a power-of-two
+/// bucket ran a ~2050-row Qwen3.5 prefill on the algorithm hipBLASLt picks
+/// for 4096 rows, 4% behind the exact-`m` choice.
+const BUCKET_STEPS: u32 = 4;
 
 /// Ranked heuristic algorithms retained per bucketed plan (`m > EXACT_M_CAP`)
 /// so a mid-bucket runtime `m` can try the next pre-selected algorithm before
 /// falling back to rocBLAS if the top bucket heuristic rejects that `m`.
 const BUCKET_ALGOS: usize = 4;
 
-/// Normalises `m` to its plan-cache key: exact for `m <= EXACT_M_CAP`, and
-/// the next power-of-two prefill rung above it.
+/// Normalises `m` to its plan-cache key: exact for `m <= EXACT_M_CAP` and at
+/// a power of two; else the upper edge of its `p / BUCKET_STEPS`-wide step
+/// in the octave above the power of two `p` below it. The heuristic queried
+/// at the upper edge ran a ~2050-row Qwen3.5 prefill level with the
+/// exact-`m` choice; at the lower edge (2048) it ran 3.5% behind.
 #[must_use]
-pub(crate) const fn plan_m(m: u32) -> u32 {
-    if m <= EXACT_M_CAP {
-        m
-    } else {
-        match m.checked_next_power_of_two() {
-            Some(rung) => rung,
-            None => m,
+pub(crate) fn plan_m(m: u32) -> u32 {
+    if m <= EXACT_M_CAP || m.is_power_of_two() {
+        return m;
+    }
+    let p = 1u32 << (31 - m.leading_zeros());
+    let step = u64::from(p / BUCKET_STEPS);
+    u32::try_from(u64::from(m).div_ceil(step) * step).unwrap_or(m)
+}
+
+/// Every plan key a prefill of `1..=max_rows` rows can take past
+/// [`EXACT_M_CAP`]: each step edge of each octave up to `max_rows`, and
+/// `max_rows`' own key.
+#[must_use]
+pub(crate) fn plan_rungs(max_rows: u32) -> Vec<u32> {
+    let mut rungs = Vec::new();
+    let mut p = EXACT_M_CAP.next_power_of_two();
+    while p <= max_rows {
+        let step = p / BUCKET_STEPS;
+        for j in 0..=BUCKET_STEPS {
+            match p.checked_add(j * step) {
+                Some(edge) if edge <= max_rows => rungs.push(edge),
+                _ => break,
+            }
+        }
+        match p.checked_mul(2) {
+            Some(next) => p = next,
+            None => break,
         }
     }
+    if max_rows > EXACT_M_CAP {
+        rungs.push(max_rows);
+    }
+    rungs.sort_unstable();
+    rungs.dedup();
+    rungs
 }
 
 /// The cache key a [`Plan`] is built and looked up under for `s`.
 #[must_use]
-pub(crate) const fn plan_shape(s: Shape) -> Shape {
+pub(crate) fn plan_shape(s: Shape) -> Shape {
     Shape {
         m: plan_m(s.m),
         ..s
@@ -500,8 +535,8 @@ pub fn waves(s: Shape) -> Result<Option<f64>, String> {
 /// Enqueues `y = x · wᵀ (+ bias)` on `stream`. `Ok(false)` when hipBLASLt
 /// offers no algorithm for the shape: the shape's route is then the
 /// caller's other one (rocBLAS, the routed select), every fire of it alike.
-/// Plans are keyed by [`plan_shape`] (exact `m` up to [`EXACT_M_CAP`],
-/// power-of-two bucket upper bound above it) so every arbitrary prefill `m`
+/// Plans are keyed by [`plan_shape`] (exact `m` up to [`EXACT_M_CAP`], a
+/// quarter-octave bucket above it) so every arbitrary prefill `m`
 /// reuses a stated load-time plan and passes actual `m` in its runtime matrix
 /// layouts without building a new plan mid-serve. A hipBLASLt that did not
 /// load is refused.
@@ -559,7 +594,7 @@ pub unsafe fn matmul(
     }
     let (alpha, beta) = (1f32, 0f32);
     if s.m == key.m {
-        // Exact match (`s.m <= EXACT_M_CAP` or exact power-of-two bucket):
+        // Exact match (`s.m <= EXACT_M_CAP`, or a bucket's own edge):
         // reuse the cached layouts and top heuristic directly.
         // SAFETY: the caller's ranges match the plan's shape; alpha and beta
         // are host f32 as the f32 scale type reads them.
@@ -640,20 +675,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plan_m_keeps_small_m_exact_and_buckets_prefill_to_powers_of_two() {
+    fn plan_m_keeps_small_m_exact_and_buckets_prefill_by_quarter_octaves() {
         for m in 0..=EXACT_M_CAP {
             assert_eq!(plan_m(m), m, "small m={m} must stay exact");
         }
-        assert_eq!(plan_m(EXACT_M_CAP + 1), 64);
-        assert_eq!(plan_m(48), 64);
-        assert_eq!(plan_m(64), 64);
-        assert_eq!(plan_m(65), 128);
-        assert_eq!(plan_m(2945), 4096);
-        assert_eq!(plan_m(4096), 4096);
-        assert_eq!(plan_m(4097), 8192);
-        assert_eq!(plan_m(6860), 8192);
-        assert_eq!(plan_m(8192), 8192);
-        assert_eq!(plan_m(u32::MAX), u32::MAX);
+        for (m, key) in [
+            (EXACT_M_CAP + 1, 40),
+            (48, 48),
+            (49, 56),
+            (64, 64),
+            (65, 80),
+            (2049, 2560),
+            (2051, 2560),
+            (2945, 3072),
+            (4095, 4096),
+            (4096, 4096),
+            (4097, 5120),
+            (6860, 7168),
+            (8192, 8192),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert_eq!(plan_m(m), key, "m={m}");
+        }
+        // Every m up to a ragged ceiling keys a rung the load walks.
+        let keys: Vec<u32> = plan_rungs(6860).into_iter().map(plan_m).collect();
+        for m in EXACT_M_CAP + 1..=6860 {
+            assert!(
+                keys.contains(&plan_m(m)),
+                "m={m} keys a plan no rung resolves"
+            );
+        }
 
         let gdn = Shape {
             m: 6860,
@@ -663,6 +714,6 @@ mod tests {
             groups: 1,
             f32_out: false,
         };
-        assert_eq!(plan_shape(gdn), Shape { m: 8192, ..gdn });
+        assert_eq!(plan_shape(gdn), Shape { m: 7168, ..gdn });
     }
 }
