@@ -2962,6 +2962,24 @@ impl<'c> Run<'c> {
         self.qo_indptr_absolute_host().len().saturating_sub(1) as u32
     }
 
+    /// The most lanes this window carries over every launch of what is
+    /// configured now: an eager fire its own lanes, a captured body its lane
+    /// carve, and a captured body with none every one of `bucket_rows` a lane.
+    /// A plan sized to it (a prefill's CTA tile and padded grid) holds every
+    /// replay without assuming a lane a row where the carve says fewer.
+    pub(crate) fn lane_bound(&self, bucket_rows: u32) -> u32 {
+        let span = self.window().span();
+        let lanes = match self.standing().held {
+            Held::Eager => self.fire_lanes(),
+            Held::Captured {
+                lanes: Some((_, own)),
+                ..
+            } => own,
+            Held::Captured { lanes: None, .. } => bucket_rows,
+        };
+        lanes.max(span.lanes).max(1)
+    }
+
     #[cfg(feature = "device")]
     pub(crate) fn is_absolute_base(&self) -> bool {
         self.absolute_base()

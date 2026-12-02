@@ -2370,7 +2370,7 @@ impl LoadedPacks {
             };
 
             let max_lanes = if kv_info.is_some() {
-                run.fire_lanes().max(span.lanes).max(bucket_rows).max(1)
+                run.lane_bound(bucket_rows)
             } else {
                 0
             };

@@ -560,11 +560,7 @@ impl Run<'_> {
                         } else {
                             q_t.rows
                         };
-                        let max_lanes = self
-                            .fire_lanes()
-                            .max(span.lanes)
-                            .max(self.window_bucket_rows(live_rows))
-                            .max(1);
+                        let max_lanes = self.lane_bound(self.window_bucket_rows(live_rows));
                         let mask_bits_ptr = self
                             .applied_masks(*mask)
                             .or_else(|| (!*causal).then(|| self.maybe_mask_bits()).flatten())
@@ -779,11 +775,7 @@ impl Run<'_> {
                             } else {
                                 q_t.rows
                             };
-                            let max_lanes = self
-                                .fire_lanes()
-                                .max(span.lanes)
-                                .max(self.window_bucket_rows(live_rows))
-                                .max(1);
+                            let max_lanes = self.lane_bound(self.window_bucket_rows(live_rows));
                             let mask_bits_ptr = self
                                 .applied_masks(*mask)
                                 .or_else(|| (!*causal).then(|| self.maybe_mask_bits()).flatten())

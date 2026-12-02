@@ -91,6 +91,64 @@ impl Run<'_> {
         }
     }
 
+    /// An anchored region that is a product packed along its weight's rows
+    /// and cut in two after it (Qwen3.5's qkv|z): from
+    /// `kernel.gemm.split_rows_from` rows, where `kernel.elemwise.rows_vec`
+    /// holds, each half lands from its own slice of the weight rows, so the
+    /// packed rows are never written and cut. False where the region is
+    /// another, or a short fire's (the skeleton's skinny product lands it).
+    pub(super) fn anchored_split_rows(
+        &mut self,
+        nodes: &[poem_ir::Node],
+        outs: &[ValueId],
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        use poem_ir::{Gather, Operation};
+        let [product, split] = nodes else {
+            return Ok(false);
+        };
+        let Operation::Linear(Linear::Matmul {
+            act,
+            w,
+            input_scales: None,
+            scales: None,
+            quant: None,
+            logits: false,
+            y,
+        }) = &product.op
+        else {
+            return Ok(false);
+        };
+        let Operation::Gather(Gather::SplitCols { x, widths, outs: halves }) = &split.op else {
+            return Ok(false);
+        };
+        let ([top, _], [left, right]) = (widths.as_slice(), halves.as_slice()) else {
+            return Ok(false);
+        };
+        if x != y || outs != [*left, *right] {
+            return Ok(false);
+        }
+        let a = self.tensor(*act);
+        let tuning = self.ctx().tuning();
+        if !tuning.rows_vec()
+            || a.dtype != Dtype::Bf16
+            || a.rows < tuning.gemm_split_rows_from()
+            || !self.dense_weight(*w)
+        {
+            return Ok(false);
+        }
+        let weight = self.tensor(*w);
+        let (mut l, mut r) = (self.tensor(*left), self.tensor(*right));
+        if weight.dtype != Dtype::Bf16 || l.width != *top || weight.rows != l.width + r.width {
+            return Ok(false);
+        }
+        let cut = u64::from(*top) * u64::from(weight.width) * 2;
+        let upper = Tensor::new(weight.ptr, *top, weight.width, weight.dtype);
+        let lower = Tensor::new(weight.ptr + cut, r.width, weight.width, weight.dtype);
+        linear::gemm::matmul(self.ctx(), a, upper, &mut l)?;
+        linear::gemm::matmul(self.ctx(), a, lower, &mut r)?;
+        Ok(true)
+    }
+
     /// A `fused.epilogue`: an anchored region's epilogue over the product
     /// `y` its own op landed, on the row skeleton.
     pub(super) fn epilogue(
