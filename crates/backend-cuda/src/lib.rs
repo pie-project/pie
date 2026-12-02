@@ -92,7 +92,6 @@ pub fn retired_forms() -> &'static [(&'static str, &'static str)] {
         ("fused.matmul_glu", ""),
         ("fused.matmul_softcap", ""),
         ("fused.matmul_bias", ""),
-        ("fused.qkv_fused_qknorm_rope_vnorm_write", ""),
         ("fused.norm_rope_last_append", ""),
         ("fused.q_gate_norm_rope_append", "unwritten"),
     ]
@@ -271,11 +270,6 @@ mod tests {
                                     ) =>
                                 {
                                     (bf16(&probe, *act) && bf16(&probe, *w), narrow(&probe, *y))
-                                }
-                                Some(Operation::Gather(poem_ir::Gather::SplitQkvPadded {
-                                    ..
-                                })) if *kernel == "fused.qkv_fused_qknorm_rope_vnorm_write" => {
-                                    (false, false)
                                 }
                                 _ => (true, false),
                             };

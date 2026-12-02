@@ -544,6 +544,14 @@ mod tests {
                     "{gpu}"
                 );
                 assert_eq!(tuning.decode_gqa_deep_64(), b200, "{gpu}");
+                // Consumer/workstation Blackwell (`sm_120`/`sm_121`) enables the
+                // MXFP4 W4A8 2-TMA MoE select (`select_fp4_sm120.cu`).
+                assert_eq!(
+                    tuning.mxfp4_w4a8_from(),
+                    if major == 12 { 256 } else { 0 },
+                    "{gpu}"
+                );
+                assert_eq!(tuning.mxfp4_w4a8_tma(), major == 12, "{gpu}");
                 // B200 alone lands a hyper-connection seam in one launch,
                 // from 43 to 1120 rows.
                 assert_eq!(tuning.hc_mega_from(), if b200 { 43 } else { 0 }, "{gpu}");
@@ -567,6 +575,8 @@ mod tests {
                         merge_warp: false,
                         mxfp4_mma_until: defaults.mxfp4_mma_until(),
                         mxfp4_mma_from: defaults.mxfp4_mma_from(),
+                        mxfp4_w4a8_from: defaults.mxfp4_w4a8_from(),
+                        mxfp4_w4a8_tma: false,
                         prefill_tc5: false,
                         prefill_wide_sliding: false,
                         decode_grouped_prefill_from: 0,

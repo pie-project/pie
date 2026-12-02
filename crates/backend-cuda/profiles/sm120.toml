@@ -17,6 +17,9 @@ ssm.gdn_fused_scan = true
 # before, its TTFT 19% (RTX 4090), 27% (PRO 6000) and 73% (A40) longer.
 moe.mxfp4_mma_from = 28
 moe.mxfp4_mma_until = 16777216
+# MXFP4 W4A8 2-TMA MoE select (`select_fp4_sm120.cu`), enabled across sm_12x.
+moe.mxfp4_w4a8_from = 256
+moe.mxfp4_w4a8_tma = true
 
 # A prefill's fire on eight buckets a doubling from 256 rows: its GEMMs run
 # its bucket's rows, and a 556-row prompt padded to 1024 ran 84% more of
