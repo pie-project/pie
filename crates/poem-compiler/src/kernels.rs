@@ -134,19 +134,36 @@ pub fn load_catalog(target: &str) -> CompiledCatalog {
     if reference_floor_enabled() {
         return empty_catalog();
     }
-    #[cfg(not(all(feature = "star", not(target_arch = "wasm32"))))]
-    {
-        builtin_catalog(target)
-    }
+    #[allow(unused_mut)]
+    let mut patterns = builtin_patterns().to_vec();
+    #[allow(unused_mut)]
+    let mut specs = builtin_specs(target).to_vec();
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]
+    if let Some(pie_home) = std::env::var_os("PIE_HOME") {
+        let root = std::path::PathBuf::from(pie_home).join("kernels");
+        overlay_user_dir(&root, target, &mut patterns, &mut specs);
+    }
+    skip_named(&mut specs);
+    CompiledCatalog::compile(patterns, specs)
+}
+
+/// Drops the kernel specs `PIE_KERNELS_SKIP` names (a comma list of symbols
+/// or symbol prefixes, e.g. `fused.hc,fused.residual_add_rmsnorm`), for
+/// bisecting which cover serves a model wrong against the Reference Floor;
+/// `PIE_KERNELS_LIST=1` prints every symbol the catalog keeps.
+fn skip_named(specs: &mut Vec<KernelSpec>) {
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut patterns = builtin_patterns().to_vec();
-        let mut specs = builtin_specs(target).to_vec();
-        if let Some(pie_home) = std::env::var_os("PIE_HOME") {
-            let root = std::path::PathBuf::from(pie_home).join("kernels");
-            overlay_user_dir(&root, target, &mut patterns, &mut specs);
+        if let Ok(skip) = std::env::var("PIE_KERNELS_SKIP") {
+            let names: Vec<&str> = skip.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            specs.retain(|spec| !names.iter().any(|name| spec.symbol.starts_with(name)));
         }
-        CompiledCatalog::compile(patterns, specs)
+        if std::env::var("PIE_KERNELS_LIST").is_ok_and(|v| v == "1") {
+            let mut symbols: Vec<&str> = specs.iter().map(|spec| spec.symbol.as_str()).collect();
+            symbols.sort_unstable();
+            symbols.dedup();
+            eprintln!("kernel catalog keeps {}: {}", symbols.len(), symbols.join(" "));
+        }
     }
 }
 
