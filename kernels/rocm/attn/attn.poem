@@ -460,6 +460,11 @@ def _rocm_q_gate_norm_rope_append(call, dev):
     k_eps = call.attr("k_eps", q_eps)
     theta = call.attr("theta", 10000.0)
     q_split_arg = OUT("q") if (call.attr("written", False) and call.has("q")) else NULL_PTR
+    # Multimodal rope (the patterns' mrope alt): a (t, h, w) position a row,
+    # pair p of the first `rotary` turning by its interleaved section's axis.
+    mrope = call.attr("mrope", False)
+    if mrope and call.cols("positions") != 3:
+        return None
 
     return launch(
         source = "qkv_fused.hip",
@@ -493,6 +498,9 @@ def _rocm_q_gate_norm_rope_append(call, dev):
             span,
             theta,
             u64_val(stride),
+            1 if mrope else 0,
+            call.attr("s1", 0) if mrope else 0,
+            call.attr("s2", 0) if mrope else 0,
         ],
     )
 

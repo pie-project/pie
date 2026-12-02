@@ -316,7 +316,8 @@ __device__ __forceinline__ void q_gate_k_norm_rope_append_impl(
     bf16* __restrict__ v_pages, const u32* __restrict__ w_page, const u32* __restrict__ w_off,
     const u8* __restrict__ row_valid, const u32* __restrict__ win, int num_q_heads, int num_kv_heads,
     int page_size, bool hnd_layout, float q_eps, float k_eps, int rotary_dim, int span, float theta,
-    long long stride, u32 live_rows_fallback = 0x7fffffffu) {
+    long long stride, u32 live_rows_fallback = 0x7fffffffu, bool mrope = false, int mrope_s1 = 0,
+    int mrope_s2 = 0) {
     static_assert(HEAD_DIM % 8 == 0 && HEAD_DIM / 8 <= kWave, "a lane holds one pack of a head");
     constexpr int PACKS = HEAD_DIM / 8;
     using P8 = Pack8<bf16>;
@@ -326,10 +327,21 @@ __device__ __forceinline__ void q_gate_k_norm_rope_append_impl(
     const int r = static_cast<int>(blockIdx.x);
     if (!window.live(r) || (win == nullptr && static_cast<u32>(r) >= live_rows_fallback)) return;
     const long long row = window.plane(r);
-    // The row's rotation, once a block rather than once a lane a head.
-    const int pos = positions[row];
+    // The row's rotation, once a block rather than once a lane a head. Under
+    // multimodal rope a row holds a (t, h, w) position and pair p turns by
+    // the axis `rope_mrope`'s interleaved sections give it.
     const int pairs = rotary_dim / 2;
-    for (int p = threadIdx.x; p < pairs; p += blockDim.x) elemwise::rotation(pos, p, span, theta, rot_c[p], rot_s[p]);
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+        int pos;
+        if (mrope) {
+            const int m = p % 3;
+            const int axis = m == 1 && p < 3 * mrope_s1 ? 1 : (m == 2 && p < 3 * mrope_s2 ? 2 : 0);
+            pos = positions[row * 3 + axis];
+        } else {
+            pos = positions[row];
+        }
+        elemwise::rotation(pos, p, span, theta, rot_c[p], rot_s[p]);
+    }
     __syncthreads();
     const int wave = threadIdx.x / kWave, ln = lane();
     const int head = static_cast<int>(blockIdx.y) * WAVES + wave;
@@ -496,7 +508,8 @@ extern "C" __global__ __launch_bounds__(128) void pie_qkv_fused_block_bf16(
     const pie::u32* __restrict__ win, pie::u32 live_rows_fallback,                         \
     pie::u32 num_q_heads, pie::u32 num_kv_heads, pie::u32 page_size,                       \
     pie::u32 hnd_layout, float q_eps, float k_eps, pie::u32 rotary_dim,                    \
-    pie::u32 span, float theta, pie::u64 stride
+    pie::u32 span, float theta, pie::u64 stride, pie::u32 mrope, pie::u32 mrope_s1,         \
+    pie::u32 mrope_s2
 
 #define PIE_ROCM_QGATE_CALL(HD)                                                            \
     pie::custom::q_gate_k_norm_rope_append_impl<HD, 4>(                                    \
@@ -505,7 +518,8 @@ extern "C" __global__ __launch_bounds__(128) void pie_qkv_fused_block_bf16(
         static_cast<int>(num_q_heads), static_cast<int>(num_kv_heads),                     \
         static_cast<int>(page_size), hnd_layout != 0u, q_eps, k_eps,                       \
         static_cast<int>(rotary_dim), static_cast<int>(span), theta,                       \
-        static_cast<long long>(stride), live_rows_fallback)
+        static_cast<long long>(stride), live_rows_fallback, mrope != 0u,                   \
+        static_cast<int>(mrope_s1), static_cast<int>(mrope_s2))
 
 extern "C" __global__ __launch_bounds__(4 * pie::kWave) void pie_q_gate_norm_rope_append_d64(PIE_ROCM_QGATE_ARGS) { PIE_ROCM_QGATE_CALL(64); }
 extern "C" __global__ __launch_bounds__(4 * pie::kWave) void pie_q_gate_norm_rope_append_d128(PIE_ROCM_QGATE_ARGS) { PIE_ROCM_QGATE_CALL(128); }
