@@ -525,6 +525,14 @@ fn eval_metal_arg(
     scratch_bytes: u64,
 ) -> Result<ArgValue, KernelError> {
     match arg {
+        LaunchArg::RsWrite { .. } => Err(KernelError::Backend {
+            op: "poem_launch",
+            detail: "RS_WRITE is not served on Metal".to_owned(),
+        }),
+        LaunchArg::Tickets { .. } => Err(KernelError::Backend {
+            op: "poem_launch",
+            detail: "TICKETS is not served on Metal".to_owned(),
+        }),
         LaunchArg::InPtr { slot, .. } => {
             let Some(vid) = find_in_slot(call, slots, slot) else {
                 return run.ctx().absent().map_err(crate::error::kernel);

@@ -921,6 +921,14 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
         call.attrs.get(idx)
     };
     match arg {
+        LaunchArg::RsWrite { .. } => Err(poem_exec::KernelError::Backend {
+            op: "poem_launch",
+            detail: "RS_WRITE is not served on the GPU (Vulkan/WGPU) engine".to_owned(),
+        }),
+        LaunchArg::Tickets { .. } => Err(poem_exec::KernelError::Backend {
+            op: "poem_launch",
+            detail: "TICKETS is not served on the GPU (Vulkan/WGPU) engine".to_owned(),
+        }),
         LaunchArg::PoolSegments { slot, mutable } => {
             if let Some(vid) = find_in(slot)
                 && matches!(
@@ -2317,6 +2325,7 @@ mod tests {
             for arg in &pass.args {
                 match arg {
                     LaunchArg::PoolSegments { .. } => storage += 4,
+                    LaunchArg::RsWrite { .. } | LaunchArg::Tickets { .. } => storage += 1,
                     LaunchArg::InPtr { .. }
                     | LaunchArg::InWidePtr { .. }
                     | LaunchArg::InAuxPtr { .. }

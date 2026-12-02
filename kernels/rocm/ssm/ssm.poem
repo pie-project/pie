@@ -818,3 +818,76 @@ kernel(
         variant(when = {"xbc.dtype": dtype.bf16}, configure = _rocm_mamba2),
     ],
 )
+
+# The gated-delta decode step in one launch (`gdn.hip`
+# `ssm_gdn_step_fused`): the split, the conv over the lane's window and its
+# store, the gates, and the recurrence with its state store, as main's
+# `kernels_rocm::ssm::gdn_step_fused` launched it. Each recurrent pool comes
+# in as its `STATE_ROWS` (the conv window's cut along its channels, the
+# state's along its value heads) then its `RS_WRITE` flag and mask; a fire
+# whose rows the launch cannot take (not a step window, buffered or extended
+# rows) declines at `RS_WRITE` and runs the step as its primitives. Forms
+# over the arm's own copy of the shared chain (`split_arm::ARM_CLONES`).
+_ROCM_GDN_HEAD = 128
+_ROCM_GDN_TICKETS = 65536
+
+def _rocm_gdn_step(call, dev):
+    k_heads = call.attr("k_heads", 0)
+    v_heads = call.attr("v_heads", 0)
+    if call.attr("k_dim", 0) != _ROCM_GDN_HEAD or call.attr("v_dim", 0) != _ROCM_GDN_HEAD:
+        return None
+    if k_heads <= 0 or v_heads <= 0 or v_heads % k_heads != 0:
+        return None
+    conv_width = call.attr("conv_width", 0)
+    if conv_width < 2 or conv_width > 4 or call.attr("dilation", 0) != 1:
+        return None
+    if call.dtype("ba") != dtype.bf16 or call.dtype("dt_bias") != dtype.bf16:
+        return None
+    if call.dtype("a_log") != dtype.f32 or call.dtype("y") != dtype.f32:
+        return None
+    if call.dtype("qkv") != dtype.bf16 or call.dtype("z") != dtype.bf16:
+        return None
+    channels = 2 * k_heads * _ROCM_GDN_HEAD + v_heads * _ROCM_GDN_HEAD
+    vw = v_heads * _ROCM_GDN_HEAD
+    if call.attr("width", 0) != channels:
+        return None
+    if call.cols("qkvz") != channels + vw or call.cols("qkv") != channels:
+        return None
+    if call.cols("z") != vw or call.cols("ba") != 2 * v_heads:
+        return None
+    n = max(call.bucket_rows, 1)
+    if n * k_heads > _ROCM_GDN_TICKETS:
+        return None
+    return launch(
+        source = "gdn.hip",
+        entry = "::pie::attn::ssm_gdn_step_fused<128, 128, 256, 4>",
+        grid = [v_heads, n, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("qkvz"),
+            IN("conv_weight", offset = False),
+            STATE_ROWS("conv_state", conv = True, atoms_attr = "width"),
+            RS_WRITE("conv_state", conv = True),
+            IN("ba"),
+            IN("a_log", offset = False),
+            IN("dt_bias", offset = False),
+            STATE_ROWS("state", atoms_attr = "v_heads"),
+            RS_WRITE("state"),
+            OUT("qkv"),
+            OUT("z"),
+            OUT("y"),
+            TICKETS(_ROCM_GDN_TICKETS),
+            i32_val(k_heads),
+            i32_val(v_heads),
+            i32_val(conv_width),
+            0.08838834764831845,
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "fused.gdn_step",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"qkvz.dtype": dtype.bf16}, configure = _rocm_gdn_step)],
+)

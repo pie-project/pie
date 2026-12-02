@@ -1916,6 +1916,28 @@ mod tests {
                             set_slot(&mut call, slot, Dtype::Bf16, 16, 128);
                         }
                     }
+                    "fused.gdn_step" => {
+                        // Qwen3.5-0.8B's block: 16 key and 16 value heads of 128.
+                        set_slot(&mut call, "qkvz", Dtype::Bf16, 1, 8192);
+                        set_slot(&mut call, "conv_weight", Dtype::Bf16, 6144, 4);
+                        set_slot(&mut call, "ba", Dtype::Bf16, 1, 32);
+                        set_slot(&mut call, "dt_bias", Dtype::Bf16, 1, 16);
+                        set_slot(&mut call, "a_log", Dtype::F32, 1, 16);
+                        set_slot(&mut call, "qkv", Dtype::Bf16, 1, 6144);
+                        set_slot(&mut call, "z", Dtype::Bf16, 1, 2048);
+                        set_slot(&mut call, "y", Dtype::F32, 1, 2048);
+                        for (name, v) in [
+                            ("width", 6144),
+                            ("conv_width", 4),
+                            ("dilation", 1),
+                            ("k_heads", 16),
+                            ("v_heads", 16),
+                            ("k_dim", 128),
+                            ("v_dim", 128),
+                        ] {
+                            call.attrs.insert(name.into(), BoundAttr::U32(v));
+                        }
+                    }
                     "fused.sink" | "fused.sink_rows" => {
                         set_slot(&mut call, "o", Dtype::Bf16, 16, 512);
                         set_slot(&mut call, "lse", Dtype::F32, 16, 4);
@@ -2002,8 +2024,21 @@ mod tests {
                             if let Some(param_cnt) =
                                 abi_check::cuda_or_hip_param_count(src, base_entry)
                             {
+                                // `RS_WRITE` lands as two parameters (the flag, then
+                                // the mask); every other argument as one.
+                                let params: usize = pass
+                                    .args
+                                    .iter()
+                                    .map(|a| {
+                                        if matches!(a, poem_ir::LaunchArg::RsWrite { .. }) {
+                                            2
+                                        } else {
+                                            1
+                                        }
+                                    })
+                                    .sum();
                                 assert_eq!(
-                                    pass.args.len(),
+                                    params,
                                     param_cnt,
                                     "[{target}] `{}` entry `{}` in `{full}`: manifest passes {} args, shader takes {param_cnt} params",
                                     spec.symbol,
@@ -2386,6 +2421,11 @@ mod tests {
                     | LaunchArg::ZeroedScratchPtr
                     | LaunchArg::NullPtr => storage += 1,
                     LaunchArg::StateRows { .. } => scalar_bytes += 56,
+                    LaunchArg::RsWrite { .. } => {
+                        scalar_bytes += 4;
+                        storage += 1;
+                    }
+                    LaunchArg::Tickets { .. } => storage += 1,
                     LaunchArg::DeviceWindowPtr
                     | LaunchArg::GridBase { .. }
                     | LaunchArg::LiveRows

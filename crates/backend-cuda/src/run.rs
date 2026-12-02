@@ -2487,6 +2487,24 @@ impl<'c> Run<'c> {
         }
     }
 
+    /// Whether this compile serves `node`: every value it reads or makes
+    /// that the arena holds has its slot (a regime split's twin that no
+    /// class of the compile runs has none).
+    pub(crate) fn runs_node(&self, node: &poem_ir::Node) -> bool {
+        let mut values = Vec::new();
+        poem_ir::Operands::inputs(&node.op, &mut values);
+        poem_ir::Operands::outputs(&node.op, &mut values);
+        values.iter().all(|v| {
+            let at = v.0 as usize;
+            match self.values.get(at).map(|d| &d.def) {
+                Some(Def::Op(_) | Def::Merge(_)) => {
+                    self.arena.slots.get(at).copied().flatten().is_some()
+                }
+                _ => true,
+            }
+        })
+    }
+
     pub(crate) fn ragged(&self, id: ValueId) -> RaggedTensor {
         RaggedTensor {
             data: self.tensor(id),

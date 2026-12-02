@@ -264,16 +264,40 @@ impl Uses {
                 readers[v.0 as usize].push(i as u32);
             }
         }
-        for decl in &trace.values {
-            if let Def::Merge(arms) = &decl.def {
-                for (arm, _) in arms {
-                    held[arm.0 as usize] = true;
-                }
-            }
-        }
         for output in &trace.outputs {
             for v in output.values() {
                 held[v.0 as usize] = true;
+            }
+        }
+        // A merge holds its arms only where something reads it (a node, an
+        // output, or a merge that is read in turn): a regime split's
+        // desugared twins land in a merge whether or not anything reads it,
+        // and a dead one would hold a matched value as read outside the
+        // match (a one-token conv's output, which the fused step keeps).
+        let mut live: Vec<bool> = (0..trace.values.len())
+            .map(|v| !readers[v].is_empty() || held[v])
+            .collect();
+        loop {
+            let mut grew = false;
+            for (v, decl) in trace.values.iter().enumerate() {
+                if let Def::Merge(arms) = &decl.def
+                    && live[v]
+                {
+                    for (arm, _) in arms {
+                        let a = arm.0 as usize;
+                        if !held[a] {
+                            held[a] = true;
+                            grew = true;
+                        }
+                        if !live[a] {
+                            live[a] = true;
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
             }
         }
         let trees = trace.nodes.iter().map(|n| tree::of(&n.op)).collect();

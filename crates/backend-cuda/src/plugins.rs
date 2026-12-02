@@ -2582,6 +2582,12 @@ impl LoadedPacks {
             if plan_requires_cuda_only(plan) {
                 return Ok(false);
             }
+            // A plan that writes a recurrent pool's rows (`RS_WRITE`)
+            // declines a fire whose rows it cannot take, as `configure`
+            // returning None would: the cover falls through to its children.
+            if plan_writes_rs(plan) && !rs_write_takes(run, call) {
+                return Ok(false);
+            }
             let span = run.window().span();
             let gathered = run.window().gathered.is_some();
             let step_plan_ptr = if let Some(prep) = &plan.step_prepare {
@@ -3058,6 +3064,13 @@ impl LoadedPacks {
             });
         };
         if crate::sizing::active() {
+            // The slabs a pass takes by name are sized by the walk here, as
+            // a built-in arm takes them under it: the tickets scratch.
+            for arg in &pass.args {
+                if let LaunchArg::Tickets { count } = arg {
+                    tickets(run, *count)?;
+                }
+            }
             return Ok(());
         }
 
@@ -4951,6 +4964,61 @@ fn resolve_kv_pool(
     }
 }
 
+/// Whether any pass of `plan` writes a recurrent pool's rows (`RS_WRITE`).
+#[cfg(feature = "device")]
+fn plan_writes_rs(plan: &ConcreteLaunchPlan) -> bool {
+    plan.passes.iter().any(|op| {
+        matches!(op, PassOp::Launch(pass)
+            if pass.args.iter().any(|arg| matches!(arg, LaunchArg::RsWrite { .. })))
+    })
+}
+
+/// Whether an `RS_WRITE` launch takes this fire's recurrent rows: a step
+/// window (a row a lane), no extended rows, and no value of the call
+/// buffered (a lane carrying rows past its commit, which the carried
+/// kernels take). Anything else falls through to the cover's children.
+#[cfg(feature = "device")]
+fn rs_write_takes(run: &Run<'_>, call: &BoundCall) -> bool {
+    rs_takes(
+        run.is_step_window(),
+        run.rs_extended(),
+        call.ins
+            .iter()
+            .chain(call.outs.iter())
+            .flatten()
+            .any(|&v| run.rs_buffered(v)),
+    )
+}
+
+#[cfg(feature = "device")]
+const fn rs_takes(step_window: bool, extended: bool, buffered: bool) -> bool {
+    step_window && !extended && !buffered
+}
+
+#[cfg(all(test, feature = "rocm"))]
+pub(crate) const fn rs_takes_for_test(step_window: bool, extended: bool, buffered: bool) -> bool {
+    rs_takes(step_window, extended, buffered)
+}
+
+/// `TICKETS(count)`: the context's device tickets scratch.
+#[cfg(feature = "device")]
+fn tickets(run: &Run<'_>, count: u32) -> std::result::Result<u64, KernelError> {
+    #[cfg(feature = "rocm")]
+    {
+        run.ctx()
+            .tickets("poem.tickets", count)
+            .map_err(crate::error::kernel)
+    }
+    #[cfg(not(feature = "rocm"))]
+    {
+        let _ = (run, count);
+        Err(KernelError::Backend {
+            op: "poem.tickets",
+            detail: "TICKETS is not served on CUDA".to_owned(),
+        })
+    }
+}
+
 #[cfg(feature = "device")]
 #[allow(clippy::too_many_arguments)]
 fn eval_launch_arg(
@@ -5145,6 +5213,29 @@ fn eval_launch_arg(
             })?;
             pack.push_state_rows(&sr);
             Ok(PatchParam::Fixed8(0u64.to_le_bytes()))
+        }
+        LaunchArg::RsWrite { slot, conv: _ } => {
+            let Some(vid) = find_in_slot(call, slots, slot).or(meta.state_cache) else {
+                return Err(KernelError::Backend {
+                    op: "poem_rs_write",
+                    detail: format!("unknown state cache slot `{slot}`"),
+                });
+            };
+            // The lanes `STATE_ROWS` of the slot reads: the mask is a table
+            // a lane, indexed as the rows' ids are.
+            let pool = if stage_ptr != 0 || lane_shaped || meta.unwindowed {
+                run.recurrent_absolute(vid)
+            } else {
+                run.recurrent(vid)
+            };
+            pack.push_u32(u32::from(pool.write_state));
+            pack.push_u64(pool.write_state_mask.ptr);
+            Ok(PatchParam::Fixed8(0u64.to_le_bytes()))
+        }
+        LaunchArg::Tickets { count } => {
+            let ptr = tickets(run, *count)?;
+            pack.push_u64(ptr);
+            Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
         }
         LaunchArg::RaggedIndptr { slot } => {
             let ptr = if meta.ragged_indptr_ptr != 0 {

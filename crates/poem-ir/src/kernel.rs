@@ -218,6 +218,23 @@ pub enum LaunchArg {
         conv: bool,
         atoms_attr: String,
     },
+    /// A recurrent pool's write flag and per-lane write mask for `slot`
+    /// (`RS_WRITE(slot, conv)`): the pool's `write_state` as a `bool`
+    /// parameter, then its `write_state_mask` pointer (null where absent),
+    /// resolved over the same lanes as `STATE_ROWS` of the slot. A fire
+    /// whose recurrent rows such a launch cannot take (buffered or extended
+    /// rows, a window that is not a step) declines its plan, as `configure`
+    /// returning None would, so the cover falls through to its children for
+    /// that fire. Backends without recurrent pools refuse it by name.
+    RsWrite {
+        slot: String,
+        conv: bool,
+    },
+    /// The context's device tickets scratch of `count` 4-byte counters, laid
+    /// zeroed and put back to zero by the launch (`TICKETS(count)`).
+    Tickets {
+        count: u32,
+    },
     /// Device pointer to ragged sequence `qo_indptr` for `slot` (`RAGGED_INDPTR(slot)`).
     RaggedIndptr {
         slot: String,

@@ -1128,6 +1128,24 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             atoms_attr: atoms_attr.to_owned(),
         }))
     }
+    /// A recurrent pool's write flag and write mask (`LaunchArg::RsWrite`).
+    #[allow(non_snake_case)]
+    fn RS_WRITE(
+        slot: &str,
+        #[starlark(default = false)] conv: bool,
+    ) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::RsWrite {
+            slot: slot.to_owned(),
+            conv,
+        }))
+    }
+    /// The context's device tickets scratch of `count` counters.
+    #[allow(non_snake_case)]
+    fn TICKETS(count: i32) -> anyhow::Result<LaunchArgValue> {
+        Ok(LaunchArgValue(LaunchArg::Tickets {
+            count: u32::try_from(count)?,
+        }))
+    }
     #[allow(non_snake_case)]
     fn RAGGED_INDPTR(slot: &str) -> anyhow::Result<LaunchArgValue> {
         Ok(LaunchArgValue(LaunchArg::RaggedIndptr {
