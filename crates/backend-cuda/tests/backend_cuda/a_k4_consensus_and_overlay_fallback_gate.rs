@@ -27,33 +27,23 @@ impl Drop for Scratch {
     }
 }
 
-struct EnvGuard {
-    prev: Option<std::ffi::OsString>,
+fn write_f32s(path: &Path, vals: &[f32]) {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, bytes).expect("write f32 output");
 }
 
-impl EnvGuard {
-    fn set_pie_home(dir: &Path) -> Self {
-        let prev = std::env::var_os("PIE_HOME");
-        #[allow(unsafe_code)]
-        // SAFETY: test-only serialized environment mutation restored on Drop.
-        unsafe {
-            std::env::set_var("PIE_HOME", dir);
-        }
-        Self { prev }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        #[allow(unsafe_code)]
-        // SAFETY: restores the prior `PIE_HOME` value captured before the test mutated it.
-        unsafe {
-            match &self.prev {
-                Some(v) => std::env::set_var("PIE_HOME", v),
-                None => std::env::remove_var("PIE_HOME"),
-            }
-        }
-    }
+fn read_f32s(path: &Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).expect("read f32 output");
+    assert_eq!(bytes.len() % 4, 0);
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
@@ -120,34 +110,25 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
         return;
     }
 
-    let dir = std::env::temp_dir().join(format!("pie-k4-overlay-gpu-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let _scratch = Scratch(dir.clone());
-
     let base_trace = poem_compiler::catalog::trace_of(
         "qwen3-micro-text",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,
     );
-    let ckpt = dir.join("qwen3-micro-text.zt");
-    write_checkpoint(&ckpt, &base_trace);
-
-    let source = ztensor::Source::open(&ckpt).expect("open checkpoint");
-    let contract = poem::import::own_contract(&source, &base_trace.params, 1, Platform::Cuda)
-        .expect("contract");
-    drop(source);
-
     let prompt = [7u32, 13, 19, 29];
     let word = base_trace
         .facts
         .word(&Request::new(prompt.len() as u32, false));
 
-    let fire_with = |no_kernels: bool| -> Result<Vec<f32>, String> {
+    let fire_with = |dir: &Path, ckpt: &Path, no_kernels: bool| -> Result<Vec<f32>, String> {
+        let source = ztensor::Source::open(ckpt).expect("open checkpoint");
+        let contract = poem::import::own_contract(&source, &base_trace.params, 1, Platform::Cuda)
+            .expect("contract");
+        drop(source);
         let knobs = backend_cuda::Knobs {
             chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
-            profiles: Some(dir.clone()),
+            profiles: Some(dir.to_path_buf()),
             no_kernels,
             ..Default::default()
         };
@@ -156,7 +137,7 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
             ..crate::common::boot(
                 base_trace.clone(),
                 &contract,
-                &ckpt,
+                ckpt,
                 Budget::new(1, CEILING),
                 CEILING,
                 1,
@@ -174,8 +155,63 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
             .map_err(|e| e.to_string())
     };
 
+    // Child process entrypoints: run under an isolated process-scoped `PIE_HOME`
+    // so the parent test process NEVER mutates `PIE_HOME` across concurrent tests.
+    if let Ok(mode) = std::env::var("PIE_TEST_K4_OVERLAY_CHILD") {
+        let dir = PathBuf::from(
+            std::env::var_os("PIE_TEST_K4_DIR").expect("PIE_TEST_K4_DIR set for child"),
+        );
+        let ckpt = dir.join("qwen3-micro-text.zt");
+        match mode.as_str() {
+            "broken_poem" => {
+                let recovered = fire_with(&dir, &ckpt, false)
+                    .expect("broken .poem overlay must atomically roll back to built-ins");
+                write_f32s(&dir.join("out_poem.bin"), &recovered);
+            }
+            "broken_cu" => {
+                let err = fire_with(&dir, &ckpt, false)
+                    .expect_err("broken .cu overlay must return clean NVRTC error");
+                eprintln!("[K4 Overlay Failure] broken .cu cleanly rejected at load: {err}");
+                let floor = fire_with(&dir, &ckpt, true)
+                    .expect("no_kernels Reference Floor must bypass broken overlay");
+                write_f32s(&dir.join("out_floor.bin"), &floor);
+            }
+            other => panic!("unexpected PIE_TEST_K4_OVERLAY_CHILD mode: {other}"),
+        }
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("pie-k4-overlay-gpu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let _scratch = Scratch(dir.clone());
+
+    let ckpt = dir.join("qwen3-micro-text.zt");
+    write_checkpoint(&ckpt, &base_trace);
+
     // Baseline clean built-in run.
-    let baseline = fire_with(false).expect("baseline fire");
+    let baseline = fire_with(&dir, &ckpt, false).expect("baseline fire");
+
+    let run_child = |mode: &str, pie_home: &Path| {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "a_k4_consensus_and_overlay_fallback_gate::a_k4_broken_user_overlay_falls_back_safely_on_gpu",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PIE_TEST_K4_OVERLAY_CHILD", mode)
+            .env("PIE_TEST_K4_DIR", &dir)
+            .env("PIE_HOME", pie_home)
+            .output()
+            .expect("spawn K4 overlay child");
+        assert!(
+            out.status.success(),
+            "K4 overlay child ({mode}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    };
 
     // 1. Broken `.poem` syntax in `$PIE_HOME/kernels/` -> atomic rollback to built-in!
     let bad_poem_home = dir.join("bad_poem_home");
@@ -185,17 +221,14 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
         "def invalid_syntax(:\n    ???\n",
     )
     .unwrap();
-    {
-        let _guard = EnvGuard::set_pie_home(&bad_poem_home);
-        let recovered =
-            fire_with(false).expect("broken .poem overlay must atomically roll back to built-ins");
-        let cos = cosine(&baseline, &recovered);
-        eprintln!("[K4 Overlay Fallback] broken .poem -> built-in cos={cos:.6}");
-        assert!(
-            cos >= 0.999999,
-            "expected exact built-in recovery, got cos={cos}"
-        );
-    }
+    run_child("broken_poem", &bad_poem_home);
+    let recovered = read_f32s(&dir.join("out_poem.bin"));
+    let cos = cosine(&baseline, &recovered);
+    eprintln!("[K4 Overlay Fallback] broken .poem -> built-in cos={cos:.6}");
+    assert!(
+        cos >= 0.999999,
+        "expected exact built-in recovery, got cos={cos}"
+    );
 
     // 2. Non-compiling `.cu` overlay overriding `fused.rmsnorm` -> returns clean
     //    error on load (no crash/panic), and `no_kernels: true` falls back cleanly
@@ -229,14 +262,9 @@ kernel(
 "#,
     )
     .unwrap();
-    {
-        let _guard = EnvGuard::set_pie_home(&bad_cu_home);
-        let err = fire_with(false).expect_err("broken .cu overlay must return clean NVRTC error");
-        eprintln!("[K4 Overlay Failure] broken .cu cleanly rejected at load: {err}");
-
-        let floor = fire_with(true).expect("no_kernels Reference Floor must bypass broken overlay");
-        let cos = cosine(&baseline, &floor);
-        eprintln!("[K4 Overlay Fallback] --no-kernels Reference Floor cos={cos:.6}");
-        assert!(cos >= 0.9999, "Reference Floor fallback cos={cos}");
-    }
+    run_child("broken_cu", &bad_cu_home);
+    let floor = read_f32s(&dir.join("out_floor.bin"));
+    let cos = cosine(&baseline, &floor);
+    eprintln!("[K4 Overlay Fallback] --no-kernels Reference Floor cos={cos:.6}");
+    assert!(cos >= 0.9999, "Reference Floor fallback cos={cos}");
 }

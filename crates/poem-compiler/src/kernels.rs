@@ -159,6 +159,7 @@ pub fn all_catalog() -> CompiledCatalog {
         let mut spec = KernelSpec::builtin("all", pat.symbol.clone(), pat.form.clone());
         spec.priority = pat.priority;
         spec.unconditional = crate::fuse::cover::is_unconditional_pack_rule(&pat.symbol);
+        spec.may_decline = !spec.unconditional;
         spec.forbids_aliasing = matches!(
             pat.symbol.as_str(),
             "fused.residual_add_rmsnorm_matmul"
@@ -170,6 +171,9 @@ pub fn all_catalog() -> CompiledCatalog {
             "fused.residual_add" | "fused.residual_add_rmsnorm" | "fused.rmsnorm_residual_add"
         ) {
             spec.inplace.push(("y_out".into(), "y".into()));
+        }
+        if pat.symbol.as_str() == "fused.softcap" {
+            spec.inplace.push(("y_out".into(), "x".into()));
         }
         specs.push(spec);
     }

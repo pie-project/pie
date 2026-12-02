@@ -657,6 +657,8 @@ instantiate_binary_broadcast(f32_f16_f32, float, half, float)
 instantiate_binary_broadcast(f16_f32_f32, half, float, float)
 instantiate_binary_broadcast(f16_f16_f32, half, half, float)
 instantiate_binary_broadcast(f32_f32_f16, float, float, half)
+instantiate_binary_broadcast(f32_f16_f16, float, half, half)
+instantiate_binary_broadcast(f16_f32_f16, half, float, half)
 
 // op_code: 0=exp, 1=log, 2=recip, 3=sin, 4=cos, 5=sqrt, 6=rsqrt, 7=tanh,
 //          8=erf, 9=floor, 10=neg, 11=abs, 12=sign, 13=sigmoid, 14=silu,

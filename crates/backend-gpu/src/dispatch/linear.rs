@@ -250,14 +250,12 @@ impl<B: GpuApi> Run<'_, B> {
                 logits: false,
                 ..
             } if self.tensor(*act).dtype == poem_ir::Dtype::F32 && self.banked(*w).is_none() => {
-                if self.ctx.naming().is_none()
-                    && self.try_linear_primitive(
-                        "linear.matmul",
-                        vec![Some(*act), Some(*w)],
-                        vec![Some(*y)],
-                        vec![poem_ir::BoundAttr::Bool(false)],
-                    )?
-                {
+                if self.try_linear_primitive(
+                    "linear.matmul",
+                    vec![Some(*act), Some(*w)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::Bool(false)],
+                )? {
                     return Ok(());
                 }
                 let (act_t, w_t, y_t) = (self.tensor(*act), self.tensor(*w), self.tensor(*y));
@@ -287,14 +285,12 @@ impl<B: GpuApi> Run<'_, B> {
                 logits: false,
                 ..
             } => {
-                if self.ctx.naming().is_none()
-                    && self.try_linear_primitive(
-                        "linear.matmul",
-                        vec![Some(*act), Some(*w)],
-                        vec![Some(*y)],
-                        vec![poem_ir::BoundAttr::Bool(false)],
-                    )?
-                {
+                if self.try_linear_primitive(
+                    "linear.matmul",
+                    vec![Some(*act), Some(*w)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::Bool(false)],
+                )? {
                     return Ok(());
                 }
                 match self.banked(*w) {
@@ -337,8 +333,7 @@ impl<B: GpuApi> Run<'_, B> {
                 logits: true,
                 ..
             } => {
-                if self.ctx.naming().is_none()
-                    && self.bank_pieces(*w).is_empty()
+                if self.bank_pieces(*w).is_empty()
                     && self.try_linear_primitive(
                         "linear.matmul",
                         vec![Some(*act), Some(*w)],

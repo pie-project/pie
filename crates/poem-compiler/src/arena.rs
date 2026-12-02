@@ -1,6 +1,6 @@
 use poem_ir::{
-    ClassSet, ClassTable, CoverId, Def, Dim, Dtype, Operands, RowAxis, RuntimeInput, StructKind,
-    Trace, Ty, ValueId,
+    ClassSet, ClassTable, CoverId, Def, Dim, Dtype, Elemwise, Operands, Operation, Platform,
+    RowAxis, RuntimeInput, StructKind, Trace, Ty, ValueId,
 };
 
 use crate::budget::Budgets;
@@ -684,6 +684,8 @@ fn carve_filtered(
     fold_in_place(trace, classes, &mut placements)?;
     fold_merges(trace, &mut placements)?;
     flatten(&mut placements);
+    fold_dead_pointwise_in_place(trace, conc, &mut placements);
+    flatten(&mut placements);
     let (mut spans, live_in) = lives(trace, &placements, classes);
     outlive_the_region(trace, conc, &mut spans);
     if let Some(active) = active {
@@ -1050,6 +1052,144 @@ fn fold_merges(trace: &Trace, placements: &mut [Placement]) -> Result<(), Error>
         }
     }
     Ok(())
+}
+
+/// Folds uncovered 1:1 pointwise `Elemwise::Unary` and `Elemwise::Binary` ops
+/// in place onto a dead last-use `Placement::Arena` operand of identical
+/// `(bytes, rows, width, dtype)` so retired in-place activations (`Elemwise::Act`)
+/// do not double peak arena memory when unfused.
+///
+/// Skipped on `Platform::Wgpu` (WebGPU validation rejects binding the same
+/// storage buffer as both read-only and read-write in one dispatch).
+fn fold_dead_pointwise_in_place(
+    trace: &Trace,
+    conc: &Concurrency,
+    placements: &mut [Placement],
+) {
+    if trace.platform == Platform::Wgpu {
+        return;
+    }
+    let n_vals = placements.len();
+    let cover_of = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+
+    // Track per-root readers, writers, and output membership across the trace.
+    let mut is_output = vec![false; n_vals];
+    for output in &trace.outputs {
+        for v in core::iter::once(output.value).chain(output.grid) {
+            let r = root(placements, v);
+            if let Some(slot) = is_output.get_mut(r.0 as usize) {
+                *slot = true;
+            }
+        }
+    }
+    // Also mark values touched by any Merge (already aliased to their merge root,
+    // so checking `r_out == out` plus `writers[r_out].len() == 1` protects merges).
+    let mut readers: Vec<Vec<u32>> = vec![Vec::new(); n_vals];
+    let mut writers: Vec<Vec<u32>> = vec![Vec::new(); n_vals];
+    let mut buf = Vec::new();
+    for (at, node) in trace.nodes.iter().enumerate() {
+        let at = at as u32;
+        buf.clear();
+        node.op.inputs(&mut buf);
+        for &v in &buf {
+            let r = root(placements, v);
+            if let Some(list) = readers.get_mut(r.0 as usize) {
+                list.push(at);
+            }
+        }
+        buf.clear();
+        node.op.outputs(&mut buf);
+        for &v in &buf {
+            let r = root(placements, v);
+            if let Some(list) = writers.get_mut(r.0 as usize) {
+                list.push(at);
+            }
+        }
+    }
+
+    let same_arena_rect = |placements: &[Placement], a: ValueId, b: ValueId| -> bool {
+        match (placements.get(a.0 as usize), placements.get(b.0 as usize)) {
+            (
+                Some(Placement::Arena {
+                    bytes: ab,
+                    rows: ar,
+                    width: aw,
+                    dtype: ad,
+                    ..
+                }),
+                Some(Placement::Arena {
+                    bytes: bb,
+                    rows: br,
+                    width: bw,
+                    dtype: bd,
+                    ..
+                }),
+            ) => (ab, ar, aw, ad) == (bb, br, bw, bd),
+            _ => false,
+        }
+    };
+
+    let is_scalar_or_weight = |v: ValueId| -> bool {
+        match trace.values.get(v.0 as usize).map(|d| &d.def) {
+            Some(Def::Weight(_)) => true,
+            Some(Def::Op(def_node)) => matches!(
+                trace.nodes.get(*def_node as usize).map(|n| &n.op),
+                Some(Operation::Elemwise(Elemwise::Fill { .. }))
+            ),
+            _ => false,
+        }
+    };
+
+    for (at, node) in trace.nodes.iter().enumerate() {
+        if cover_of[at].is_some() {
+            continue;
+        }
+        let (out, src): (ValueId, ValueId) = match &node.op {
+            Operation::Elemwise(Elemwise::Unary {
+                x,
+                y,
+                op: poem_ir::UnaryOp::Tanh,
+            }) => (*y, *x),
+            Operation::Elemwise(Elemwise::Binary {
+                x,
+                y,
+                z,
+                op: poem_ir::BinaryOp::Mul,
+            }) if is_scalar_or_weight(*y) => (*z, *x),
+            _ => continue,
+        };
+        let r_out = root(placements, out);
+        if r_out != out || !placements[out.0 as usize].is_arena() {
+            continue;
+        }
+        if writers[out.0 as usize].len() != 1 || writers[out.0 as usize][0] != at as u32 {
+            continue;
+        }
+        let j = at as u32;
+        let reg_j = conc.region_of(j);
+        let r_src = root(placements, src);
+        if r_src == r_out || is_output[r_src.0 as usize] {
+            continue;
+        }
+        if !same_arena_rect(placements, r_src, r_out) {
+            continue;
+        }
+        let src_dead_after_j = readers[r_src.0 as usize]
+            .iter()
+            .all(|&k| k <= j && conc.region_of(k) == reg_j)
+            && writers[r_src.0 as usize]
+                .iter()
+                .all(|&w| w < j && conc.region_of(w) == reg_j);
+        if !src_dead_after_j {
+            continue;
+        }
+        placements[out.0 as usize] = Placement::Alias(r_src);
+        let out_readers = core::mem::take(&mut readers[out.0 as usize]);
+        let out_writers = core::mem::take(&mut writers[out.0 as usize]);
+        readers[r_src.0 as usize].extend(out_readers);
+        writers[r_src.0 as usize].extend(out_writers);
+        is_output[r_src.0 as usize] |= is_output[out.0 as usize];
+    }
 }
 
 fn share(

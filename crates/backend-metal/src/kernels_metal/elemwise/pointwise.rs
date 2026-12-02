@@ -509,6 +509,8 @@ pub fn binary_broadcast(
         (Dtype::F16, Dtype::F32, Dtype::F32) => "binary_broadcast_f16_f32_f32",
         (Dtype::F16, Dtype::F16, Dtype::F32) => "binary_broadcast_f16_f16_f32",
         (Dtype::F32, Dtype::F32, Dtype::F16) => "binary_broadcast_f32_f32_f16",
+        (Dtype::F32, Dtype::F16, Dtype::F16) => "binary_broadcast_f32_f16_f16",
+        (Dtype::F16, Dtype::F32, Dtype::F16) => "binary_broadcast_f16_f32_f16",
         (xd, yd, zd) => {
             return Err(refuse(
                 OP,

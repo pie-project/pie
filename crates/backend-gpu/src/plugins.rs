@@ -413,49 +413,177 @@ impl LoadedGpuPacks {
             && self.max_storage_buffers
                 < crate::kernels_slang::POOL_OWN_MAX + crate::kernels_slang::SEGMENTS as u32;
         let call_snap = build_gpu_call_snapshot(run, call, slots, bucket_rows, one_segment);
-        let snap_key = fingerprint_call_snapshot(&call_snap);
-        let cache_key = (spec_idx, bucket_rows, snap_key);
-        let cached = self
-            .plans
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&cache_key).cloned());
-        let plan_opt = match cached {
-            Some(existing) => existing,
-            None => {
-                let dev_snap = poem::star::pattern::DevSnapshot {
-                    target: self.target.to_owned(),
-                    max_smem: self.max_workgroup_mem,
-                    max_smem_optin: self.max_workgroup_mem,
-                    max_storage_buffers: self.max_storage_buffers,
-                    ..Default::default()
-                };
-                let computed =
-                    poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
-                        .map_err(|e| poem_exec::KernelError::Backend {
-                            op: "gpu_poem_configure",
-                            detail: format!("configure() failed for `{}`: {e}", call.symbol),
-                        })?;
-                if let Ok(mut g) = self.plans.lock() {
-                    g.insert(cache_key, computed.clone());
+
+        let eval_plan = |snap: &poem::star::pattern::CallSnapshot| -> Result<
+            Option<poem_ir::ConcreteLaunchPlan>,
+            poem_exec::KernelError,
+        > {
+            let snap_key = fingerprint_call_snapshot(snap);
+            let cache_key = (spec_idx, snap.bucket_rows, snap_key);
+            let cached = self
+                .plans
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&cache_key).cloned());
+            let plan_opt = match cached {
+                Some(existing) => existing,
+                None => {
+                    let dev_snap = poem::star::pattern::DevSnapshot {
+                        target: self.target.to_owned(),
+                        max_smem: self.max_workgroup_mem,
+                        max_smem_optin: self.max_workgroup_mem,
+                        max_storage_buffers: self.max_storage_buffers,
+                        ..Default::default()
+                    };
+                    let computed =
+                        poem::star::pattern::eval_configure_variants(cfg, snap, &dev_snap)
+                            .map_err(|e| poem_exec::KernelError::Backend {
+                                op: "gpu_poem_configure",
+                                detail: format!("configure() failed for `{}`: {e}", call.symbol),
+                            })?;
+                    if let Ok(mut g) = self.plans.lock() {
+                        g.insert(cache_key, computed.clone());
+                    }
+                    computed
                 }
-                computed
+            };
+            let Some(plan) = plan_opt else {
+                return Ok(None);
+            };
+            // Enforce storage buffer (accounting for WGPU `.s1` one-segment pool builds)
+            // and workgroup memory caps on every pass before firing.
+            for op in &plan.passes {
+                if let poem_ir::PassOp::Launch(pass) = op
+                    && (count_storage_buffers_for(pass, one_segment) > self.max_storage_buffers
+                        || pass.shared_mem_bytes > self.max_workgroup_mem)
+                {
+                    return Ok(None);
+                }
             }
-        };
-        let Some(plan) = plan_opt else {
-            return Ok(false);
+            Ok(Some(plan))
         };
 
-        // Enforce storage buffer (accounting for WGPU `.s1` one-segment pool builds)
-        // and workgroup memory caps on every pass before firing.
-        for op in &plan.passes {
-            if let poem_ir::PassOp::Launch(pass) = op
-                && (count_storage_buffers_for(pass, one_segment) > self.max_storage_buffers
-                    || pass.shared_mem_bytes > self.max_workgroup_mem)
-            {
-                return Ok(false);
+        // During load-time arming (`ctx.naming().is_some()`), probe every
+        // representative row count up to `names.most_rows()` so every pipeline
+        // that any serving rung may launch is pre-compiled at load (`built_in_fire == 0`).
+        if let Some(names) = run.ctx.naming() {
+            use crate::backend::Tactics as _;
+            use crate::kernels_slang::Tier;
+
+            let most_rows = names.most_rows().max(bucket_rows);
+            let mut probes: Vec<u32> = [1u32, 2, 4, 8, 16, 32, 64, 128, 256, most_rows]
+                .into_iter()
+                .filter(|&r| r >= 1 && r <= most_rows)
+                .collect();
+            probes.push(bucket_rows);
+            probes.sort_unstable();
+            probes.dedup();
+
+            // Dynamic row slots (non-weight, non-cache slots carrying `tensor_rows`).
+            let dynamic_row_slots: Vec<String> = if let Some(tr) = tensor_rows {
+                let mut names_vec = Vec::new();
+                for (idx, opt_vid) in call.ins.iter().enumerate() {
+                    let Some(vid) = opt_vid else { continue };
+                    let def = run.values().get(vid.0 as usize).map(|d| &d.def);
+                    if matches!(def, Some(poem_ir::Def::Weight(_) | poem_ir::Def::Cache(_))) {
+                        continue;
+                    }
+                    let slot_name = slots
+                        .and_then(|s| s.0.get(idx))
+                        .cloned()
+                        .unwrap_or_else(|| idx.to_string());
+                    if call_snap.rows.get(&slot_name) == Some(&tr) {
+                        names_vec.push(slot_name);
+                    }
+                }
+                for (idx, opt_vid) in call.outs.iter().enumerate() {
+                    let Some(vid) = opt_vid else { continue };
+                    let _ = vid;
+                    let slot_name = slots
+                        .and_then(|s| s.1.get(idx))
+                        .cloned()
+                        .unwrap_or_else(|| format!("out{idx}"));
+                    if call_snap.rows.get(&slot_name) == Some(&tr)
+                        && !names_vec.contains(&slot_name)
+                    {
+                        names_vec.push(slot_name);
+                    }
+                }
+                names_vec
+            } else {
+                Vec::new()
+            };
+
+            let dev_tier = run.tier();
+            let mut plans_for_naming: Vec<poem_ir::ConcreteLaunchPlan> = Vec::new();
+            let mut any_declined = false;
+            for &r in &probes {
+                let mut probe = call_snap.clone();
+                probe.bucket_rows = r;
+                let scaled_rows = r.saturating_mul(fan);
+                for slot_name in &dynamic_row_slots {
+                    probe.rows.insert(slot_name.clone(), scaled_rows);
+                }
+                let coopmat = matches!(dev_tier, Tier::Coopmat)
+                    || matches!(run.tuning().gemm(dev_tier, r).tier, Tier::Coopmat);
+                probe
+                    .tuning
+                    .insert("has_coopmat".into(), poem_ir::BoundAttr::Bool(coopmat));
+                match eval_plan(&probe)? {
+                    Some(plan) => {
+                        if !plans_for_naming.contains(&plan) {
+                            plans_for_naming.push(plan);
+                        }
+                    }
+                    None => {
+                        any_declined = true;
+                    }
+                }
             }
+
+            if !plans_for_naming.is_empty() {
+                names.fork();
+                for (way, plan) in plans_for_naming.iter().enumerate() {
+                    if way > 0 {
+                        names.or();
+                    }
+                    for op in &plan.passes {
+                        match op {
+                            poem_ir::PassOp::Launch(pass) => {
+                                let fire = launch_pass_to_gpu_fire(pass);
+                                names.either(&[fire]).map_err(crate::error::kernel)?;
+                            }
+                            poem_ir::PassOp::BlasGemm(bg) => {
+                                if let (Some(a_id), Some(b_id), Some(out_id)) =
+                                    (find_in(&bg.a), find_in(&bg.b), find_out(&bg.out))
+                                    && run.banked(b_id).is_none()
+                                    && run.maybe_stored(b_id).is_none()
+                                {
+                                    run.gemm(a_id, b_id, |tactic| {
+                                        let ([act, y], window) = run.windowed([a_id, out_id]);
+                                        crate::kernels_slang::linear::gemm::matmul(
+                                            run.ctx,
+                                            tactic,
+                                            act,
+                                            run.tensor(b_id),
+                                            y,
+                                            window,
+                                        )
+                                    })
+                                    .map_err(crate::error::kernel)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                names.join();
+            }
+            return Ok(!plans_for_naming.is_empty() && !any_declined);
         }
+
+        let Some(plan) = eval_plan(&call_snap)? else {
+            return Ok(false);
+        };
 
         // Resolve per-dispatch spatial scratch planes if the plan requests scratch.
         let scratch_planes: Option<(crate::kernels_slang::Tensor, crate::kernels_slang::Tensor)> =
@@ -630,9 +758,12 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
         "has_subgroup".into(),
         BoundAttr::Bool(!matches!(dev_tier, Tier::Baseline)),
     );
+    let gemm_tactic = run.tuning().gemm(dev_tier, bucket_rows);
     snap.tuning.insert(
         "has_coopmat".into(),
-        BoundAttr::Bool(matches!(dev_tier, Tier::Coopmat)),
+        BoundAttr::Bool(
+            matches!(dev_tier, Tier::Coopmat) || matches!(gemm_tactic.tier, Tier::Coopmat),
+        ),
     );
     snap.tuning
         .insert("one_segment".into(), BoundAttr::Bool(one_segment));
@@ -696,6 +827,18 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
                 );
                 snap.tuning.insert(
                     "pool_page_stride1".into(),
+                    BoundAttr::U32(pool.page_stride[1]),
+                );
+                snap.tuning
+                    .insert("kv_origin_k".into(), BoundAttr::U32(pool.origin[0]));
+                snap.tuning
+                    .insert("kv_origin_v".into(), BoundAttr::U32(pool.origin[1]));
+                snap.tuning.insert(
+                    "kv_page_stride_k".into(),
+                    BoundAttr::U32(pool.page_stride[0]),
+                );
+                snap.tuning.insert(
+                    "kv_page_stride_v".into(),
                     BoundAttr::U32(pool.page_stride[1]),
                 );
                 snap.tuning.insert(
@@ -2312,10 +2455,10 @@ mod tests {
         use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
         use poem_ir::{BoundAttr, Dtype, LaunchArg, LaunchPass, PassOp};
         use std::collections::HashMap;
-        use std::path::{Path, PathBuf};
+        use std::path::Path;
         use std::process::Command;
 
-        let slangc = std::env::var_os("PIE_SLANGC").map(PathBuf::from);
+        let slangc = crate::kernels_slang::synth::slangc_path();
         let slang_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../kernels/include/slang_common");
 

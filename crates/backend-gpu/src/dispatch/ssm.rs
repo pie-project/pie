@@ -574,7 +574,7 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => {
                 let is_step = self.is_step_window();
-                if self.ctx.naming().is_none() && (is_step || self.rs_snapshots().is_none()) {
+                if is_step || self.rs_snapshots().is_none() {
                     let (lanes, csr_at) = if is_step {
                         (0u32, 0u32)
                     } else {
@@ -634,7 +634,7 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => {
                 let is_step = self.is_step_window();
-                if self.ctx.naming().is_none() && (is_step || self.rs_snapshots().is_none()) {
+                if is_step || self.rs_snapshots().is_none() {
                     let (lanes, csr_at) = if is_step {
                         (0u32, 0u32)
                     } else {
@@ -703,7 +703,7 @@ impl<B: GpuApi> Run<'_, B> {
                 y,
             } => {
                 let is_step = self.is_step_window();
-                if self.ctx.naming().is_none() && (is_step || self.rs_snapshots().is_none()) {
+                if is_step || self.rs_snapshots().is_none() {
                     let (lanes, csr_at) = if is_step {
                         (0u32, 0u32)
                     } else {

@@ -13,30 +13,39 @@ pub use crate::rope::RopeScaling;
 
 use crate::Recorder;
 
+fn binary_as(x: &Value, y: &Value, op: poem_ir::BinaryOp, dtype: Dtype) -> Value {
+    let r = x.rec();
+    let mut ty = broadcast_ty(x, y, op);
+    if let Ty::Tensor { dtype: dt, .. } = &mut ty {
+        *dt = dtype;
+    }
+    let z = r.fresh(ty);
+    r.push(
+        Elemwise::Binary {
+            x: x.id(),
+            y: y.id(),
+            z: z.id(),
+            op,
+        },
+        &[x, y],
+    );
+    z
+}
+
 pub fn mul_scalar(s: f32, x: &Value) -> Value {
-    let dt = x.dtype();
     let k = fill(x, s);
-    let y = mul(x, &k);
-    if dt == Dtype::F32 { y } else { cast(&y, dt) }
+    binary_as(x, &k, poem_ir::BinaryOp::Mul, x.dtype())
 }
 
 pub fn silu_scaled(s: f32, x: &Value) -> Value {
-    let dt = x.dtype();
     let k = fill(x, s);
-    let scaled = mul(x, &k);
-    let act = unary(&scaled, poem_ir::UnaryOp::Silu);
-    if dt == Dtype::F32 {
-        act
-    } else {
-        cast(&act, dt)
-    }
+    let scaled = binary_as(x, &k, poem_ir::BinaryOp::Mul, x.dtype());
+    unary(&scaled, poem_ir::UnaryOp::Silu)
 }
 
 pub fn scale(s: &Weight, x: &Value) -> Value {
     let sw = x.rec().weight_value(s);
-    let dt = x.dtype();
-    let y = mul(x, &sw);
-    if y.dtype() == dt { y } else { cast(&y, dt) }
+    binary_as(x, &sw, poem_ir::BinaryOp::Mul, x.dtype())
 }
 
 /// `q`'s heads, and `k`'s where given, turned by their `positions` as
