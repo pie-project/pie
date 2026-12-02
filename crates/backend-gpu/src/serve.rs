@@ -12261,6 +12261,32 @@ impl<B: Serve> Shell<Named<B>> {
                     });
                 }
             }
+            // A step of each servable class: lanes of a row each, which
+            // walk their keys as decodes (whole, or split by the device's
+            // want) where a lane of the rung's rows walks them as a prompt.
+            // At a rung of one row the fires above were these; the cuts
+            // below hold such lanes only where their trio is servable.
+            if tokens > 1 {
+                let lanes = tokens.min(u32::try_from(self.held.len()).unwrap_or(u32::MAX));
+                let servable: Vec<usize> = (0..classes)
+                    .filter(|&c| !unservable.iter().any(|held| held.class == c))
+                    .collect();
+                for class in servable {
+                    let step: Vec<(usize, u32)> = (0..lanes.max(1)).map(|_| (class, 1)).collect();
+                    if let Some(refusal) = self.name_fire(&step, &mut found, None)? {
+                        tracing::warn!(
+                            class,
+                            rung = tokens,
+                            "the kernels refuse a step of this lane class, so the load holds it \
+                             unservable and refuses a bind that only such classes serve: {refusal}"
+                        );
+                        unservable.push(crate::naming::Unservable {
+                            class,
+                            why: refusal.to_string(),
+                        });
+                    }
+                }
+            }
             // Three lanes of a row or more each.
             if tokens >= naming_lanes() && self.held.len() >= naming_lanes() as usize {
                 mixed = true;
