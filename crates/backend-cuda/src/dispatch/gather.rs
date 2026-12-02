@@ -471,7 +471,21 @@ impl Run<'_> {
                 weights: None,
                 concat: true,
             } => {
-                {
+                // Streamed by its rows: its codes and its exponents each
+                // through their row table, or neither.
+                let codes_at = self.row_table(*table);
+                let scales_at = self.row_table(*scales);
+                let rows = match (codes_at.table != 0, scales_at.table != 0) {
+                    (true, true) => Some((codes_at, scales_at)),
+                    (false, false) => None,
+                    _ => {
+                        return Err(crate::kernels_cuda::Error::Backend {
+                            op: "gather.embed",
+                            detail: "mxfp8 codes and exponents streamed apart".to_string(),
+                        });
+                    }
+                };
+                if rows.is_none() {
                     let ids_t = self.tensor(*ids);
                     let tbl = self.tensor(*table);
                     let sc = self.tensor(*scales);
@@ -509,6 +523,7 @@ impl Run<'_> {
                     self.tensor(*ids),
                     self.tensor(*table),
                     self.tensor(*scales),
+                    rows,
                     *vocab,
                     &mut self.tensor(*y),
                 )

@@ -20,7 +20,7 @@ const KV_HEADS: u32 = 2;
 const SM_SCALE: f32 = 0.0625;
 const KV_ROW: &str = "kv";
 const PAGE: u32 = 16;
-const SLOTS: u32 = 8;
+const SLOTS: u32 = 10;
 
 /// Miniature GQA + SwiGLU layer matching Qwen3.5's `(hd=256, q_heads=8,
 /// kv_heads=2, group=4)` attention and dense linear geometry.
@@ -122,40 +122,33 @@ fn a_batched_workload_builds_zero_kernels_in_fire() {
             .expect("serving fire succeeds")
     };
 
-    // 1. Short, medium, and batched prefills (exercises cta_tile_q = 16/64/128).
-    let p_short: Vec<u32> = vec![1, 2];
+    // 1. Short (including non-bucket 3/5/6/7), medium, and batched prefills.
+    let p_2: Vec<u32> = vec![1, 2];
+    let p_3: Vec<u32> = vec![3, 4, 5];
+    let p_5: Vec<u32> = vec![6, 7, 8, 9, 10];
+    let p_6: Vec<u32> = vec![11, 12, 13, 14, 15, 16];
+    let p_7: Vec<u32> = vec![17, 18, 19, 20, 21, 22, 23];
     let p_med: Vec<u32> = (0..19).map(|i| (i * 5 + 3) % VOCAB).collect();
     let p_long: Vec<u32> = (0..41).map(|i| (i * 7 + 11) % VOCAB).collect();
 
-    fire(&mut shell, &[(0, &p_short, 0)]);
-    held[0] += p_short.len() as u32;
+    fire(&mut shell, &[(0, &p_2, 0)]);
+    held[0] += p_2.len() as u32;
 
-    fire(&mut shell, &[(1, &p_med, 0), (2, &p_long, 0)]);
-    held[1] += p_med.len() as u32;
-    held[2] += p_long.len() as u32;
-
-    // 2. Mixed steps with 1, 2, 3 decode lanes alongside a short & medium prefill.
+    // Non-bucket prefill-side row counts (3, 5, 6, 7) inside mixed fires
+    // alongside continuing decode lanes.
     let tok = [5u32];
-    fire(&mut shell, &[(0, &tok, held[0]), (3, &p_short, 0)]);
-    held[0] += 1;
-    held[3] += p_short.len() as u32;
-
-    fire(
-        &mut shell,
-        &[
-            (0, &tok, held[0]),
-            (1, &tok, held[1]),
-            (2, &tok, held[2]),
-            (4, &p_med, 0),
-        ],
-    );
-    for h in held.iter_mut().take(3) {
-        *h += 1;
+    for (slot, prompt) in [(1u32, &p_3), (2, &p_5), (3, &p_6), (4, &p_7)] {
+        let mut mixed: Vec<(u32, &[u32], u32)> =
+            (0..slot).map(|d| (d, &tok[..], held[d as usize])).collect();
+        mixed.push((slot, prompt, 0));
+        fire(&mut shell, &mixed);
+        for d in 0..slot {
+            held[d as usize] += 1;
+        }
+        held[slot as usize] += prompt.len() as u32;
     }
-    held[4] += p_med.len() as u32;
 
-    // 3. Mixed step with 5 decode lanes + 1 prefill lane (explicitly covers
-    //    5-lane batch decode window alongside prefill).
+    // 2. Mixed fire: 5 continuing decode lanes + 1 fresh prefill lane.
     fire(
         &mut shell,
         &[
@@ -172,14 +165,70 @@ fn a_batched_workload_builds_zero_kernels_in_fire() {
     }
     held[5] += p_med.len() as u32;
 
-    // Open remaining two slots via batched prefill.
-    fire(&mut shell, &[(6, &p_short, 0), (7, &p_med, 0)]);
-    held[6] += p_short.len() as u32;
-    held[7] += p_med.len() as u32;
+    // 3. Mixed fire: 6 continuing decode lanes + 2 fresh prefill lanes
+    //    (exact fresh=2, continuing=6 split where decode-side window.rows == 6).
+    fire(
+        &mut shell,
+        &[
+            (0, &tok, held[0]),
+            (1, &tok, held[1]),
+            (2, &tok, held[2]),
+            (3, &tok, held[3]),
+            (4, &tok, held[4]),
+            (5, &tok, held[5]),
+            (6, &p_med, 0),
+            (7, &p_long, 0),
+        ],
+    );
+    for h in held.iter_mut().take(6) {
+        *h += 1;
+    }
+    held[6] += p_med.len() as u32;
+    held[7] += p_long.len() as u32;
 
-    // 4. Batched decode across EVERY lane count 1..=8 (including 3, 5, 6, 7),
-    //    spanning multiple decode steps so KV lengths grow across page boundaries.
-    for round in 0..4u32 {
+    // 4. Mixed fires: 7 continuing + 1 fresh, then 9 continuing + 1 fresh
+    //    (covers both ROCm skinny 1..=8 and CUDA rows_skeleton / ROCm skinnyt 1..=16).
+    fire(
+        &mut shell,
+        &[
+            (0, &tok, held[0]),
+            (1, &tok, held[1]),
+            (2, &tok, held[2]),
+            (3, &tok, held[3]),
+            (4, &tok, held[4]),
+            (5, &tok, held[5]),
+            (6, &tok, held[6]),
+            (8, &p_med, 0),
+        ],
+    );
+    for h in held.iter_mut().take(7) {
+        *h += 1;
+    }
+    held[8] += p_med.len() as u32;
+
+    fire(
+        &mut shell,
+        &[
+            (0, &tok, held[0]),
+            (1, &tok, held[1]),
+            (2, &tok, held[2]),
+            (3, &tok, held[3]),
+            (4, &tok, held[4]),
+            (5, &tok, held[5]),
+            (6, &tok, held[6]),
+            (7, &tok, held[7]),
+            (8, &tok, held[8]),
+            (9, &p_5, 0),
+        ],
+    );
+    for h in held.iter_mut().take(9) {
+        *h += 1;
+    }
+    held[9] += p_5.len() as u32;
+
+    // 5. Batched decode across EVERY lane count 1..=10 (including 3, 5, 6, 7, 9, 10),
+    //    spanning multiple rounds so KV lengths grow across page boundaries.
+    for round in 0..3u32 {
         for n_lanes in 1..=SLOTS {
             let batch: Vec<(u32, &[u32], u32)> = (0..n_lanes)
                 .map(|slot| (slot, &tok[..], held[slot as usize]))

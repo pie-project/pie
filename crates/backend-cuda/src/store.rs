@@ -2438,7 +2438,7 @@ fn lay(
     } else {
         Vec::new()
     };
-    layout::Layout::of(&recipe, &streamed, &banks)
+    layout::Layout::of(trace, &recipe, &streamed, &banks)
 }
 
 /// The chunks a pool of `pages` kv pages takes: the null chunk, the pages'
@@ -2840,11 +2840,16 @@ mod tests {
             // Ten blocks of a streamed table, three a chunk: four chunks.
             rows: vec![layout::RowsShape {
                 id: engine::chunk::ShapeId(layout::WEIGHTS),
-                param: 0,
+                name: "param 0".to_owned(),
+                planes: vec![layout::RowPlane {
+                    param: 0,
+                    offset: 0,
+                    row_bytes: CHUNK / 3,
+                    counts: true,
+                }],
                 slot_bytes: CHUNK / 3,
                 per_chunk: 3,
                 block_rows: 1,
-                row_bytes: CHUNK / 3,
                 rows: 10,
                 blocks: 10,
                 floor: 1,

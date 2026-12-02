@@ -489,6 +489,7 @@ mod tests {
                 &[
                     "::pie::gather::embed_concat_e4m3<::pie::bf16>",
                     "::pie::gather::embed_concat_e4m3_vec16<::pie::bf16, false>",
+                    "::pie::gather::embed_concat_e4m3_vec16<::pie::bf16, true>",
                 ],
             ),
             (

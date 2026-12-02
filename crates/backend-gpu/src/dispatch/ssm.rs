@@ -269,6 +269,40 @@ impl<B: GpuApi> Run<'_, B> {
         }
     }
 
+    /// The gates a committed delta scan reads over its extended rows, formed
+    /// here from the gate prep `gates` comes from: its `[b | a]` extended by
+    /// the lane's buffered rows (the Ba plane, which this extension also
+    /// lays the fire's own rows in), as the carried step forms its buffered
+    /// rows' gates. `fused.gdn_gates` writes the fire's own rows only,
+    /// whichever kernel runs it; no op lands the gates extended.
+    fn committed_gates(
+        &self,
+        op: &'static str,
+        seat: &crate::rs::Seat,
+        gates: ValueId,
+    ) -> Result<crate::kernels_slang::Tensor, crate::kernels_slang::Error> {
+        let Some((_, m)) = poem_ir::gdn_gates_of_slices(self.nodes(), self.values(), gates) else {
+            return Err(crate::kernels_slang::Error::Backend {
+                op,
+                detail: format!(
+                    "the gates value {} no gate prep forms, which a committed scan forms over its extended rows",
+                    gates.0
+                ),
+            });
+        };
+        let ext_ba = self.rs_extend(op, seat, m.ba)?;
+        let ext_gates = self.rs_out(op, seat, gates)?;
+        gdn_prep::gdn_prep(
+            self.ctx,
+            ext_ba,
+            self.slang_of(m.dt_bias),
+            self.slang_of(m.a_log),
+            ext_gates,
+            crate::kernels_slang::ssm::RowSpan::whole(ext_ba),
+        )?;
+        Ok(ext_gates)
+    }
+
     pub(super) fn gdn_gates_op(
         &mut self,
         ba: ValueId,
@@ -276,20 +310,6 @@ impl<B: GpuApi> Run<'_, B> {
         a_log: ValueId,
         gates: ValueId,
     ) -> Result<(), crate::kernels_slang::Error> {
-        if let Some(seat) = self.rs_extending() {
-            const OP: &str = "ssm.gdn_gates";
-            let ext_ba = self.rs_extend(OP, &seat, ba)?;
-            let ext_gates = self.rs_out(OP, &seat, gates)?;
-            gdn_prep::gdn_prep(
-                self.ctx,
-                ext_ba,
-                self.slang_of(dt_bias),
-                self.slang_of(a_log),
-                ext_gates,
-                crate::kernels_slang::ssm::RowSpan::whole(ext_ba),
-            )?;
-            return self.rs_land(OP, &seat, ext_gates, gates);
-        }
         gdn_prep::gdn_prep(
             self.ctx,
             self.attended(ba),
@@ -495,7 +515,7 @@ impl<B: GpuApi> Run<'_, B> {
                 let (carry, keys) = self.carried(OP, &seat, *state, crate::rs::Role::Keys)?;
                 let (_, u) = self.carried(OP, &seat, *state, crate::rs::Role::U)?;
                 let ext_qkv = self.rs_ext_of(OP, &seat, *qkv)?;
-                let ext_gates = self.rs_ext_of(OP, &seat, *gates)?;
+                let ext_gates = self.committed_gates(OP, &seat, *gates)?;
                 let ext_y = self.rs_out(OP, &seat, *y)?;
                 for (csr, committed, pool, row0) in self.committed_batches(&seat, *state) {
                     gdn_recurrent::gated_delta_committed(

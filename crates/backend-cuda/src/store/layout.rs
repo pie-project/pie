@@ -347,17 +347,32 @@ pub struct Layout {
 /// The first weight shape's id; the shapes after it follow.
 pub const WEIGHTS: u32 = 4;
 
-/// A table a token-id gather reads, streamed by its rows: a slot holds a
-/// block of `block_rows` rows of `row_bytes`, of the table's `rows`.
+/// One plane of a row-streamed table: `param`, its `offset` inside a slot
+/// holding `block_rows` rows of every plane in the shape, its stored bytes a
+/// row, and whether reads of this plane count toward the shape's hits (the
+/// first plane).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowPlane {
+    pub param: u32,
+    pub offset: u64,
+    pub row_bytes: u64,
+    pub counts: bool,
+}
+
+/// A table (or group of companion/same-shape tables) a token-id gather reads,
+/// streamed by its rows: a slot holds a block of `block_rows` rows of each
+/// plane in [`Self::planes`], of the table's `rows`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowsShape {
     pub id: ShapeId,
-    /// The trace's param the table is.
-    pub param: u32,
+    /// Comma-joined trace param names of the table(s) in this shape.
+    pub name: String,
+    /// Planes laid side by side in each slot of this shape (one plane for a
+    /// plain bf16 table, `[codes, exps]` for an MXFP8 Engram table, etc.).
+    pub planes: Vec<RowPlane>,
     pub slot_bytes: u64,
     pub per_chunk: u32,
     pub block_rows: u32,
-    pub row_bytes: u64,
     /// The table's rows.
     pub rows: u64,
     /// The blocks the table makes: its atoms.
@@ -839,51 +854,125 @@ fn packed_unread() -> bool {
     }
 }
 
-/// The tables of `trace` this engine streams by their rows: read only by the
-/// plain embedding gather (the one whose kernel reads a row table), a bf16
-/// plane of its own with no companion, out of the checkpoint.
+/// Whether every read of param `at` in `trace` satisfies `reads` (and at
+/// least one node reads it).
+fn read_only_by(
+    trace: &poem_ir::Trace,
+    at: usize,
+    reads: impl Fn(&poem_ir::Operation) -> bool,
+) -> bool {
+    use poem_ir::{Def, Operands};
+    let mut inputs = Vec::new();
+    let mut read = false;
+    for node in &trace.nodes {
+        inputs.clear();
+        node.op.inputs(&mut inputs);
+        let touches = inputs.iter().any(|v| {
+            matches!(trace.values.get(v.0 as usize).map(|d| &d.def),
+                Some(Def::Weight(w)) if *w as usize == at)
+        });
+        if !touches {
+            continue;
+        }
+        if !reads(&node.op) {
+            return false;
+        }
+        read = true;
+    }
+    read
+}
+
+/// The tables of `trace` this engine streams by their rows, in every load
+/// (the runtime then holds or streams them as it does routed banks): read
+/// only by the embedding gather, out of the checkpoint: a bf16 plane of its
+/// own with no companion ([`token_rows`]), or MXFP8 codes beside their e8m0
+/// exponents read side by side ([`mxfp8_rows`]).
 #[must_use]
 pub fn streamed_rows(trace: &poem_ir::Trace) -> Vec<usize> {
-    use poem_ir::residency::{Residency, residency};
-    use poem_ir::{Def, Gather, Operands, Operation};
+    let mut tables = token_rows(trace);
+    tables.extend(mxfp8_rows(trace));
+    tables.sort_unstable();
+    tables.dedup();
+    tables
+}
+
+/// The MXFP8 tables of `trace` (e4m3 codes beside their e8m0 exponents, one
+/// a 1x32 block of a row: an Engram table) read only by the side-by-side
+/// gather (`embed_concat_mxfp8`), out of the checkpoint; with their
+/// exponents.
+#[must_use]
+pub fn mxfp8_rows(trace: &poem_ir::Trace) -> Vec<usize> {
+    use poem_ir::residency::{Residency, leads, residency};
+    use poem_ir::{Def, Dtype, Gather, Operation};
     let classes = residency(trace);
-    let mut out = Vec::new();
-    let mut inputs = Vec::new();
-    'params: for (at, param) in trace.params.iter().enumerate() {
+    let weight = |id: &poem_ir::ValueId, at: usize| {
+        matches!(trace.values.get(id.0 as usize).map(|d| &d.def),
+            Some(Def::Weight(w)) if *w as usize == at)
+    };
+    let lead = leads(trace);
+    let mut tables = Vec::new();
+    for at in 0..trace.params.len() {
+        let param = &trace.params[at];
         if !matches!(classes[at], Residency::Rows(_))
-            || param.dtype != poem_ir::Dtype::Bf16
+            || param.dtype != Dtype::E4m3
             || param.shape.len() != 2
             || param.source != poem_ir::ParamSource::Checkpoint
         {
             continue;
         }
-        let mut read = false;
-        for node in &trace.nodes {
-            inputs.clear();
-            node.op.inputs(&mut inputs);
-            let reads = inputs.iter().any(|v| {
-                matches!(trace.values.get(v.0 as usize).map(|d| &d.def),
-                    Some(Def::Weight(w)) if *w as usize == at)
-            });
-            if !reads {
-                continue;
-            }
-            match &node.op {
-                Operation::Gather(Gather::Embed {
+        let Some(exps) = (0..trace.params.len()).find(|&q| {
+            q != at
+                && lead[q] == at
+                && trace.params[q].dtype == Dtype::E8m0
+                && trace.params[q].source == poem_ir::ParamSource::Checkpoint
+                && trace.params[q].shape.first() == param.shape.first()
+        }) else {
+            continue;
+        };
+        let gathered = |q: usize| {
+            read_only_by(trace, q, |op| {
+                matches!(op, Operation::Gather(Gather::Embed {
+                    table,
+                    scales: Some(scales),
                     weights: None,
-                    scales: None,
-                    concat: false,
+                    concat: true,
                     vocab,
                     ..
-                }) if u64::from(*vocab) == param.shape[0] => read = true,
-                _ => continue 'params,
-            }
-        }
-        if read {
-            out.push(at);
+                }) if weight(table, at)
+                    && weight(scales, exps)
+                    && u64::from(*vocab) == param.shape[0])
+            })
+        };
+        if gathered(at) && gathered(exps) {
+            tables.extend([at, exps]);
         }
     }
-    out
+    tables
+}
+
+/// [`streamed_rows`]' tables of plain bf16 rows.
+fn token_rows(trace: &poem_ir::Trace) -> Vec<usize> {
+    use poem_ir::residency::{Residency, residency};
+    use poem_ir::{Dtype, Gather, Operation};
+    let classes = residency(trace);
+    (0..trace.params.len())
+        .filter(|&at| {
+            let param = &trace.params[at];
+            matches!(classes[at], Residency::Rows(_))
+                && param.dtype == Dtype::Bf16
+                && param.shape.len() == 2
+                && param.source == poem_ir::ParamSource::Checkpoint
+                && read_only_by(trace, at, |op| {
+                    matches!(op, Operation::Gather(Gather::Embed {
+                        weights: None,
+                        scales: None,
+                        concat: false,
+                        vocab,
+                        ..
+                    }) if u64::from(*vocab) == param.shape[0])
+                })
+        })
+        .collect()
 }
 
 /// The rs list: a slot holds `slot.tokens` buffered rows of every recurrent
@@ -1161,6 +1250,7 @@ impl Layout {
     /// bytes; a weight slot the recipe lays with a plane outside them stays
     /// as the load seats it, no atom of it cached.
     pub fn of(
+        trace: &poem_ir::Trace,
         recipe: &ChunkRecipe,
         streamed: &[usize],
         banks: &[(usize, u64, u64)],
@@ -1227,31 +1317,75 @@ impl Layout {
             .transpose()?;
         let (_, segment_chunks) = recipe.profile.segment(chunk_bytes);
         let mut rows = Vec::new();
-        for &param in streamed {
-            let slot = recipe.weights.iter().find(|slot| {
-                slot.kind == poem_compiler::chunk::WeightKind::Rows
-                    && slot.pieces == 1
-                    && matches!(slot.banks.as_slice(), [bank] if bank.params == [param as u32])
-            });
-            // A table the recipe lays with others is served from its host
-            // copy, no row of it cached.
-            let Some(slot) = slot else { continue };
+        for slot in &recipe.weights {
+            if slot.kind != poem_compiler::chunk::WeightKind::Rows || slot.pieces != 1 {
+                continue;
+            }
+            let [bank] = slot.banks.as_slice() else {
+                continue;
+            };
+            let params: Vec<usize> = bank.params.iter().map(|&p| p as usize).collect();
+            let table_rows = bank.atoms;
+            let Ok(block_rows) = u32::try_from(slot.atoms_per_slot) else {
+                continue;
+            };
+            if params.is_empty()
+                || block_rows == 0
+                || table_rows == 0
+                || !params.iter().all(|p| {
+                    streamed.contains(p)
+                        && trace
+                            .params
+                            .get(*p)
+                            .and_then(|param| param.shape.first().copied())
+                            == Some(table_rows)
+                })
+            {
+                continue;
+            }
+            let mut planes = Vec::with_capacity(params.len());
+            let mut used = 0u64;
+            let mut valid = true;
+            for (k, &param) in params.iter().enumerate() {
+                let full = poem_compiler::chunk::weights::plane_bytes(&trace.params[param]);
+                let Some(row_bytes) = full.checked_div(table_rows) else {
+                    valid = false;
+                    break;
+                };
+                if row_bytes * table_rows != full {
+                    valid = false;
+                    break;
+                }
+                let stride = u64::from(block_rows) * row_bytes;
+                planes.push(RowPlane {
+                    param: param as u32,
+                    offset: used,
+                    row_bytes,
+                    counts: k == 0,
+                });
+                used = used.saturating_add(stride);
+            }
+            if !valid || used > slot.bytes || slot.bytes > chunk_bytes {
+                continue;
+            }
             let per_chunk = u32::try_from(chunk_bytes / slot.bytes.max(1)).unwrap_or(u32::MAX);
-            let block_rows = u32::try_from(slot.atoms_per_slot)
-                .unwrap_or(u32::MAX)
-                .max(1);
-            let table_rows = slot.banks[0].atoms;
+            let blocks = u32::try_from(table_rows.div_ceil(u64::from(block_rows)))
+                .unwrap_or(u32::MAX);
+            let name = params
+                .iter()
+                .map(|&p| trace.params[p].name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
             rows.push(RowsShape {
                 id: ShapeId(WEIGHTS + rows.len() as u32),
-                param: param as u32,
+                name,
+                planes,
                 slot_bytes: slot.bytes,
                 per_chunk: per_chunk.max(1),
                 block_rows,
-                row_bytes: slot.atom_bytes,
                 rows: table_rows,
-                blocks: u32::try_from(table_rows.div_ceil(u64::from(block_rows)))
-                    .unwrap_or(u32::MAX),
-                floor: u32::try_from(slot.floor).unwrap_or(u32::MAX),
+                blocks,
+                floor: u32::try_from(slot.floor).unwrap_or(u32::MAX).min(blocks),
             });
         }
         let mut experts = Vec::new();
@@ -1489,5 +1623,69 @@ mod tests {
         // tier of its own, are the same bytes.
         let (instance, channel) = (&shapes[3], &shapes[4]);
         assert_eq!(place(instance, 0).start, place(channel, 0).start);
+    }
+
+    /// A held or streaming load states a token-id table (here DeepSeek-V4.1's
+    /// Engram MXFP8 codes and exponents) as a `RowsShape` and excludes it from
+    /// dense `resident_bytes`, matching Metal option B (`d9faa1207`).
+    #[test]
+    fn a_held_load_states_mxfp8_token_tables_as_rows_shapes() {
+        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
+        let trace = poem_compiler::catalog::deployment(NAME)
+            .cloned()
+            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
+            .unwrap_or_else(|| panic!("no package spells `{NAME}`"))
+            .trace(poem_ir::Platform::Cuda);
+        let host = mxfp8_rows(&trace);
+        assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
+        let streamed = streamed_rows(&trace);
+        for &p in &host {
+            assert!(
+                streamed.contains(&p),
+                "`{}` missing from streamed_rows",
+                trace.params[p].name
+            );
+        }
+        let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(1, 256));
+        let profile = poem_compiler::DeviceProfile {
+            chunk: poem_compiler::chunk::ChunkProfile::SERVER_CUDA.paged(16, 0),
+            ..poem_compiler::DeviceProfile::default()
+        };
+        let view = crate::weights::laid_view(&trace);
+        let recipe = poem_compiler::chunk::plan(&view, &budgets, &profile)
+            .expect("the chunk recipe plans");
+        let layout = Layout::of(&trace, &recipe, &streamed, &[]).expect("layout builds");
+        for &p in &host {
+            assert!(
+                layout
+                    .rows
+                    .iter()
+                    .any(|shape| shape.planes.iter().any(|plane| plane.param == p as u32)),
+                "`{}` is stated as no RowsShape: {:?}",
+                trace.params[p].name,
+                layout.rows.iter().map(|r| &r.name).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            layout.rows.iter().any(|shape| shape.name.contains(".engram.")),
+            "no Engram table named in RowsShape: {:?}",
+            layout.rows.iter().map(|r| &r.name).collect::<Vec<_>>()
+        );
+        // A held load that files/hosts streamed_rows never charges the Engram
+        // tables in dense `resident_bytes`.
+        let mut plan = crate::experts::Plan::default();
+        let whole = plan.resident_bytes(&trace).expect("whole bytes");
+        plan.file_weights(&trace, &streamed, false, false)
+            .expect("file streamed rows");
+        let after = plan.resident_bytes(&trace).expect("after bytes");
+        let planes = crate::weights::plane_bytes(&trace).expect("plane bytes");
+        let engram_bytes: u64 = host
+            .iter()
+            .map(|&p| planes[p].next_multiple_of(crate::weights::ALIGN))
+            .sum();
+        assert!(
+            after + engram_bytes <= whole,
+            "resident_bytes {after} still charges the {engram_bytes}-byte Engram table (whole {whole})"
+        );
     }
 }
