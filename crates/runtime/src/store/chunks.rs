@@ -57,15 +57,6 @@ pub struct ShapePool<I> {
     id: PhantomData<I>,
 }
 
-/// The waiter a store's shortfall is recorded under in a shared pool, one a
-/// store: the shape's id, the records' past every shape's.
-fn waiter(backing: &Backing) -> u64 {
-    match backing {
-        Backing::Shape(_, shape) => u64::from(*shape),
-        Backing::Own(_) | Backing::Records(_) => u64::MAX,
-    }
-}
-
 impl<I: PoolId> ShapePool<I> {
     /// Calls `signal` each time this pool's ids come free, where they come
     /// from: its own slot pool, or the shared one it takes a shape of.
@@ -522,7 +513,6 @@ impl<I: PoolId> ShapePool<I> {
     /// Records that waiters are short `ids` of this pool, replacing what
     /// they were short before.
     pub fn wait(&mut self, ids: u64) {
-        let waiter = waiter(&self.slots);
         match &mut self.slots {
             Backing::Own(pool) => {
                 if ids == 0 {
@@ -533,6 +523,7 @@ impl<I: PoolId> ShapePool<I> {
             }
             Backing::Shape(shared, shape) => {
                 let mut shared = shared.lock().unwrap();
+                let waiter = u64::from(*shape);
                 if ids == 0 {
                     shared.pool_mut().unwait(waiter);
                 } else {
@@ -540,16 +531,7 @@ impl<I: PoolId> ShapePool<I> {
                 }
             }
             Backing::Records(shared) => {
-                let mut shared = shared.lock().unwrap();
-                let first = shared.fixed().first().copied();
-                match first {
-                    Some(shape) if ids > 0 => {
-                        shared
-                            .pool_mut()
-                            .wait(waiter, shape.pool, ids * u64::from(shape.pieces))
-                    }
-                    _ => shared.pool_mut().unwait(waiter),
-                }
+                shared.lock().unwrap().wait_records(ids);
             }
         }
     }
