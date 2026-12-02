@@ -62,6 +62,11 @@ pub struct Weights {
     /// mapping and each one's offset in it, so a pool slot is filled from
     /// the file without touching the mapping's pages.
     filed: BTreeMap<usize, (std::sync::Arc<Mapping>, u64, u64)>,
+    /// Of `filed`, the tensor-parallel rank's shares of planes the file
+    /// stores whole that lie in no one run of it: each is read only into
+    /// the weight cache's slots, an entry's runs at a time
+    /// (`store::streamed::Plane::share`), and never through a window.
+    shares: BTreeMap<usize, crate::store::streamed::Share>,
     /// Of `filed`, the windows past the first of a weight read in place
     /// through more than one (`Weights::open_filed`).
     pieces: BTreeMap<usize, Vec<Buffer>>,
@@ -300,6 +305,7 @@ impl Weights {
             decoded: Vec::new(),
             hosted,
             filed: BTreeMap::new(),
+            shares: BTreeMap::new(),
             pieces: BTreeMap::new(),
             window_ceiling: None,
             places,
@@ -508,6 +514,7 @@ impl Weights {
     /// (`store::streamed`): answers whether there was one. No fire reads it.
     pub fn release_hosted(&mut self, param: usize) -> bool {
         self.filed.remove(&param);
+        self.shares.remove(&param);
         self.pieces.remove(&param);
         self.hosted.remove(&param).is_some()
     }
@@ -530,6 +537,14 @@ impl Weights {
         let Some((map, offset, bytes)) = self.filed.get(&param).cloned() else {
             return Ok(None);
         };
+        if self.shares.contains_key(&param) {
+            return Err(Fault::Param {
+                name: format!("param {param}"),
+                why: "is a tensor-parallel rank's share of a plane the serving file stores \
+                      whole, which lies in no one run of the file: no window reads it in \
+                      place, only the weight cache's ring of slots filled from the file",
+            });
+        }
         // A window spans whole pages around its bytes: a page either side.
         let most = mapping::ceiling(device.max_buffer())
             .min(self.window_ceiling.unwrap_or(u64::MAX))
@@ -611,6 +626,15 @@ impl Weights {
         };
         let mut whole = Vec::new();
         for param in unclaimed {
+            if self.shares.contains_key(&param) {
+                return Err(Fault::Param {
+                    name: named(param),
+                    why: "is a tensor-parallel rank's share of a plane the serving file \
+                          stores whole, in no one run of it, kept apart for the weight \
+                          cache, and no cache shape takes it: no window reads it in place, \
+                          so it would be read from no memory",
+                });
+            }
             let handle = match self.table.0.get(param).copied().flatten() {
                 Some(WeightRow::Dense(plane)) => plane.buf,
                 Some(WeightRow::Planes(bank)) => bank.codes.buf,
@@ -654,6 +678,15 @@ impl Weights {
     #[must_use]
     pub fn filed_bytes(&self) -> u64 {
         self.filed.values().map(|(_, _, bytes)| *bytes).sum()
+    }
+
+    /// How `param`'s bytes lie in the serving file where they are a
+    /// tensor-parallel rank's share of a plane it stores whole, in no one
+    /// run of it (see `shares`): the weight cache fills its entries run by
+    /// run.
+    #[must_use]
+    pub fn share(&self, param: usize) -> Option<&crate::store::streamed::Share> {
+        self.shares.get(&param)
     }
 
     /// Where `param` lies in the serving file, where a warm held load
@@ -1138,56 +1171,7 @@ impl From<Option<String>> for Unwarmed {
     }
 }
 
-/// A tensor-parallel rank's share of a plane the serving artifact stores
-/// whole, in the plane's own bytes: `outer` blocks `pitch` bytes apart
-/// (the plane's axes ahead of the cut, row-major), and of each block the
-/// runs `(start, len)` the rank holds, in the order it holds them. A cut
-/// on the plane's outermost axis (or one whose outer axes are all one
-/// wide) is one block, and a share of one run of it lies in place; a cut
-/// further in repeats in every block, and the rank's bytes are those runs
-/// gathered, block after block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Share {
-    outer: u64,
-    pitch: u64,
-    runs: Vec<(u64, u64)>,
-}
-
-impl Share {
-    /// The bytes the rank holds.
-    fn bytes(&self) -> u64 {
-        self.outer * self.runs.iter().map(|&(_, len)| len).sum::<u64>()
-    }
-
-    /// Where the share lies in the plane as one run: its first byte.
-    fn contiguous(&self) -> Option<u64> {
-        match self.runs.as_slice() {
-            [(start, _)] if self.outer == 1 => Some(*start),
-            [(0, len)] if *len == self.pitch => Some(0),
-            _ => None,
-        }
-    }
-
-    /// Each run the share reads, `(byte of the plane, len)`, in the order
-    /// the rank holds them.
-    fn spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        (0..self.outer).flat_map(move |block| {
-            self.runs
-                .iter()
-                .map(move |&(start, len)| (block * self.pitch + start, len))
-        })
-    }
-
-    /// The rank's bytes of `plane` (the stored plane, whole).
-    #[cfg(test)]
-    fn gather(&self, plane: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(usize::try_from(self.bytes()).unwrap_or(0));
-        for (start, len) in self.spans() {
-            out.extend_from_slice(&plane[start as usize..(start + len) as usize]);
-        }
-        out
-    }
-}
+use crate::store::streamed::Share;
 
 /// The share of the stored plane `object` (`len` bytes laid out as its
 /// logical `shape` states, row-major, at one width of bits an element) that
@@ -1336,54 +1320,33 @@ fn picks(
 /// Where a warm load seats a plane the artifact stores whole and this
 /// tensor-parallel rank holds a share of (`share`, of the stored plane at
 /// `offset`): in place where the share is one run starting on a matrix
-/// operand's alignment (`Apart` for a weight the cache streams), else
-/// gathered into the store, run by run, read from the file. A weight the
-/// cache streams is read from the file one entry at a time, each entry one
-/// run (`store::streamed::Plane`), so a share of many runs is refused,
-/// with why: gathering it would hold the rank's whole share of a weight
-/// that is streamed because it does not fit.
+/// operand's alignment (`Apart` for a weight the cache streams); a weight
+/// the cache streams whose share is anything else is filled into its slots
+/// from the file, an entry's runs at a time (`store::streamed::Plane::share`),
+/// and read from nowhere else; any other is gathered into the store, run by
+/// run, read from the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Shared {
     InPlace(u64),
     Gathered(Vec<(u64, u64)>),
+    Filled,
 }
 
-fn seat_share(share: &Share, offset: u64, streamed: bool) -> std::result::Result<Shared, String> {
+fn seat_share(share: &Share, offset: u64, streamed: bool) -> Shared {
     if let Some(start) = share.contiguous()
         && (offset + start).is_multiple_of(ALIGN)
     {
-        return Ok(Shared::InPlace(offset + start));
+        return Shared::InPlace(offset + start);
     }
     if streamed {
-        let runs = share.outer * share.runs.len() as u64;
-        return Err(if runs == 1 {
-            format!(
-                "is streamed by the weight cache, and this rank's share of it starts at \
-                 byte {} of the file, off the {ALIGN}-byte alignment a matrix operand \
-                 on this device wants",
-                offset + share.contiguous().unwrap_or(0),
-            )
-        } else {
-            format!(
-                "is streamed by the weight cache, and this rank's share of it is {runs} \
-                 runs of the stored plane ({} of each {}-byte block, {} bytes in all): \
-                 the cache reads each entry out of the serving file as one run \
-                 (`Plane {{ stride, pieces, piece }}`), so no entry addresses this \
-                 share in place, and gathering it would hold the rank's whole share \
-                 of a weight streamed because it does not fit. Serve it expert-parallel, \
-                 or from an artifact imported for this tensor-parallel width",
-                share.runs.len(),
-                share.pitch,
-                share.bytes(),
-            )
-        });
+        return Shared::Filled;
     }
-    Ok(Shared::Gathered(
+    Shared::Gathered(
         share
             .spans()
             .map(|(start, len)| (offset + start, len))
             .collect(),
-    ))
+    )
 }
 
 /// The refusal of a load whose tensor-parallel rank `partition` holds a
@@ -1470,6 +1433,10 @@ fn warm(
     // in place: the store's offset each lands at and the file's runs it
     // gathers, in order.
     let mut gathered: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
+    // The weights the cache streams whose share is filled into its slots
+    // run by run ([`Shared::Filled`]): each one's share and the bytes of
+    // the stored plane it lies in.
+    let mut shares: BTreeMap<usize, (Share, u64)> = BTreeMap::new();
     let mut stored = 0u64;
     for (index, param) in trace.params.iter().enumerate() {
         let place = &places[index];
@@ -1534,10 +1501,7 @@ fn warm(
                     ),
                 ));
             }
-            Some(
-                seat_share(&share, offset, apart.contains(&index))
-                    .map_err(|why| refuse(&param.name, why))?,
-            )
+            Some((seat_share(&share, offset, apart.contains(&index)), share))
         } else {
             None
         };
@@ -1562,8 +1526,15 @@ fn warm(
         objects.push(object);
         let offset = match share {
             None => offset,
-            Some(Shared::InPlace(at)) => at,
-            Some(Shared::Gathered(runs)) => {
+            Some((Shared::InPlace(at), _)) => at,
+            Some((Shared::Filled, share)) => {
+                // Read from the file into the cache's slots alone: the
+                // window it is kept out of spans the whole stored plane.
+                shares.insert(index, (share, length));
+                seats.push(Seat::Apart(offset));
+                continue;
+            }
+            Some((Shared::Gathered(runs), _)) => {
                 gathered.push((store_bytes, runs));
                 seats.push(Seat::Store(store_bytes));
                 store_bytes += place.reserved;
@@ -1729,7 +1700,12 @@ fn warm(
         .iter()
         .enumerate()
         .filter_map(|(index, seat)| match seat {
-            Seat::Apart(offset) => Some((*offset, places[index].full)),
+            Seat::Apart(offset) => Some((
+                *offset,
+                shares
+                    .get(&index)
+                    .map_or(places[index].full, |&(_, stored)| stored),
+            )),
             _ => None,
         })
         .collect();
@@ -1869,6 +1845,10 @@ fn warm(
         decoded: Vec::new(),
         hosted,
         filed,
+        shares: shares
+            .into_iter()
+            .map(|(index, (share, _))| (index, share))
+            .collect(),
         pieces: BTreeMap::new(),
         window_ceiling: None,
         places: Vec::new(),
@@ -2170,19 +2150,19 @@ mod shares {
             assert_eq!(share.contiguous(), Some(at));
             assert_eq!(
                 seat_share(&share, offset, false),
-                Ok(Shared::InPlace(offset + at))
+                Shared::InPlace(offset + at)
             );
             // A streamed weight's share of one run is read in place too.
             assert_eq!(
                 seat_share(&share, offset, true),
-                Ok(Shared::InPlace(offset + at))
+                Shared::InPlace(offset + at)
             );
         }
         let share = share_of(&scales, "q_up.scales", &[32768, 20], 1_310_720, rank(1))
             .expect("a row cut of bf16 scales is a byte range");
         assert_eq!(
             seat_share(&share, offset, false),
-            Ok(Shared::InPlace(offset + 655_360))
+            Shared::InPlace(offset + 655_360)
         );
         // A routed bank's MXFP4 codes cut on the experts' rows of one expert
         // are as contiguous where the bank holds one expert.
@@ -2190,15 +2170,16 @@ mod shares {
         let share = share_of(&bank, "bank", &[1, 64, 64], 2048, rank(1)).expect("a byte range");
         assert_eq!(share.contiguous(), Some(1024));
         // One run off the alignment (an attention sink of 64 bf16 rows, rank
-        // 1's 64 bytes in) is gathered: a matrix operand wants 256.
+        // 1's 64 bytes in) is gathered: a matrix operand wants 256. A streamed
+        // one is filled into the cache's slots.
         let sink = Expr::src("sink").shard(0);
         let share = share_of(&sink, "sink", &[64], 128, rank(1)).expect("a byte range");
         assert_eq!(share.contiguous(), Some(64));
         assert_eq!(
             seat_share(&share, offset, false),
-            Ok(Shared::Gathered(vec![(offset + 64, 64)]))
+            Shared::Gathered(vec![(offset + 64, 64)])
         );
-        assert!(seat_share(&share, offset, true).is_err());
+        assert_eq!(seat_share(&share, offset, true), Shared::Filled);
     }
 
     /// A strided share is the rank's bytes exactly: the ones the cold road's
@@ -2253,7 +2234,7 @@ mod shares {
                     .expect("the cold road lands it");
                 assert_eq!(share.gather(&whole), cold, "rank {r}'s `{name}`");
                 // Seated, the runs are the plane's, at its offset, in order.
-                let Ok(Shared::Gathered(runs)) = seat_share(&share, 512, false) else {
+                let Shared::Gathered(runs) = seat_share(&share, 512, false) else {
                     panic!("`{name}` is gathered");
                 };
                 let read: Vec<u8> = runs
@@ -2281,6 +2262,109 @@ mod shares {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The weight cache's plane of a routed bank a rank holds a strided
+    /// share of: each entry (an expert, or a piece of its rows) is filled
+    /// from the runs of the stored bank its bytes of the share lie in, back
+    /// to back into its slot, and the slot then holds exactly the rank's
+    /// bytes of that entry. At one rank an entry is the one run it was.
+    #[test]
+    fn a_multi_run_entry_fills_a_slot_with_exactly_the_ranks_bytes() {
+        use crate::store::streamed::{FileRun, Plane};
+        // A bank of 4 experts of 8 rows of 64 one-byte codes, each byte its
+        // own (mod 251, so neighbours differ).
+        let (experts, rows, cols) = (4u64, 8u64, 64u64);
+        let whole: Vec<u8> = (0..experts * rows * cols)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let file_at = 4096u64;
+        let mut file = vec![0xAAu8; file_at as usize];
+        file.extend_from_slice(&whole);
+        file.extend_from_slice(&[0x55; 512]);
+        // DeepSeek-V4.1-Flash's two cuts of a routed bank: `down` on each
+        // row's columns, `gate_up` two legs of an expert's rows, each cut.
+        let down = Expr::src("bank").shard(2);
+        let gate_up = Expr::concat(
+            1,
+            vec![
+                Expr::src("bank").slice(1, 0, 4).shard(1),
+                Expr::src("bank").slice(1, 4, 4).shard(1),
+            ],
+        );
+        for (cut, expr) in [("down", &down), ("gate_up", &gate_up)] {
+            for r in 0..2 {
+                let share = share_of(
+                    expr,
+                    "bank",
+                    &[experts, rows, cols],
+                    whole.len() as u64,
+                    rank(r),
+                )
+                .expect("runs of the bank");
+                let local = share.gather(&whole);
+                let (local_rows, row) = match cut {
+                    "down" => (rows, cols / 2),
+                    _ => (rows / 2, cols),
+                };
+                for pieces in [1u32, 2] {
+                    let piece_rows = local_rows / u64::from(pieces);
+                    let plane = Plane {
+                        param: 0,
+                        atom: 0,
+                        entries: experts as u32 * pieces,
+                        stride: local_rows * row,
+                        pieces,
+                        piece: piece_rows * row,
+                        piece_rows: piece_rows as u32,
+                        at: 0,
+                        bytes: experts * local_rows * row,
+                        counts: true,
+                        share: Some(share.clone()),
+                    };
+                    for entry in 0..plane.entries {
+                        // The fill as the cache states it: file runs, a slot apart.
+                        let mut runs = Vec::new();
+                        for (from, into, len) in plane.file_runs(entry) {
+                            FileRun::push(&mut runs, file_at + from, into, len);
+                        }
+                        let mut slot = vec![0u8; plane.piece as usize];
+                        for run in &runs {
+                            for k in 0..run.count {
+                                let from = (run.from + k * run.len) as usize;
+                                let to = (run.to + k * run.stride) as usize;
+                                slot[to..to + run.len as usize]
+                                    .copy_from_slice(&file[from..from + run.len as usize]);
+                            }
+                        }
+                        let at = (u64::from(entry / pieces) * plane.stride
+                            + u64::from(entry % pieces) * plane.piece)
+                            as usize;
+                        assert_eq!(
+                            slot,
+                            local[at..at + plane.piece as usize],
+                            "`{cut}` rank {r}, {pieces} piece(s), entry {entry}"
+                        );
+                    }
+                }
+            }
+        }
+        // At one rank (no share) an entry is the one run it always was.
+        let plane = Plane {
+            param: 0,
+            atom: 0,
+            entries: 8,
+            stride: 1024,
+            pieces: 2,
+            piece: 512,
+            piece_rows: 4,
+            at: 0,
+            bytes: 4096,
+            counts: true,
+            share: None,
+        };
+        assert_eq!(plane.file_runs(0), vec![(0, 0, 512)]);
+        assert_eq!(plane.file_runs(3), vec![(1024 + 512, 0, 512)]);
+    }
+
     #[test]
     fn a_share_no_byte_range_names_is_refused_by_name() {
         // A cast reads no byte range of the stored plane.
@@ -2300,8 +2384,8 @@ mod shares {
         let why = share_of(&narrow, "w", &[4, 2], 4, Partition::new(1, 2)).expect_err("a nibble");
         assert!(why.contains("inside a byte"), "{why}");
         // A routed bank the cache streams, cut inside each expert, as
-        // DeepSeek-V4.1-Flash's `mlp.down` is at TP=2: refused, for the cache
-        // reads one run an entry.
+        // DeepSeek-V4.1-Flash's `mlp.down` is at TP=2: filled into the
+        // cache's slots, an entry's runs at a time.
         let down = Expr::src("down").shard(2);
         let share = share_of(&down, "down", &[4, 8, 64], 1024, Partition::new(1, 2))
             .expect("runs of the bank");
@@ -2313,9 +2397,7 @@ mod shares {
                 runs: vec![(16, 16)]
             }
         );
-        let why = seat_share(&share, 0, true).expect_err("streamed and strided");
-        assert!(why.contains("streamed by the weight cache"), "{why}");
-        assert!(why.contains("32 runs"), "{why}");
+        assert_eq!(seat_share(&share, 0, true), Shared::Filled);
         // The load's refusal names the plane, the rank and the artifact.
         let fault = unshared(
             "layers.8.mlp.down",

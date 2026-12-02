@@ -2734,14 +2734,18 @@ impl Pools {
                         let to = run.to + entry * run.stride;
                         if from < window || from + run.len > window + held {
                             // The window: from here through the runs that
-                            // follow on in the file, at most `RUN` (or this
-                            // run's rest, if longer).
+                            // follow on in the file (past at most the
+                            // group's `gap` of bytes between two), at most
+                            // `RUN` (or this run's rest, if longer).
                             let mut end = run.from + run.bytes();
                             for next in &group.runs[at + 1..] {
-                                if next.from != end || end + next.bytes() - from > RUN {
+                                if next.from < end
+                                    || next.from - end > group.gap
+                                    || next.from + next.bytes() - from > RUN
+                                {
                                     break;
                                 }
-                                end += next.bytes();
+                                end = next.from + next.bytes();
                             }
                             group.read(from, end - from, bytes)?;
                             (window, held) = (from, end - from);

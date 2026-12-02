@@ -124,10 +124,18 @@ pub fn streamed_rows(trace: &Trace) -> Vec<usize> {
     tables
 }
 
+/// Whether a table of `rows` rows gathered over a vocabulary of `vocab`
+/// holds it: all of it, or a tensor-parallel rank's band of a vocab-split
+/// table (one of `vocab / rows` equal bands), which the gather guards at
+/// its rows as it does the whole.
+fn banded(vocab: u64, rows: u64) -> bool {
+    rows > 0 && vocab >= rows && vocab.is_multiple_of(rows)
+}
+
 /// The MXFP8 tables of `trace` (e4m3 codes beside their e8m0 exponents, one
 /// a 1x32 block of a row: an Engram table) read only by the side-by-side
 /// gather (`embed_concat_mxfp8`), out of the checkpoint; with their
-/// exponents.
+/// exponents: the whole table, or a tensor-parallel rank's band of it.
 #[must_use]
 pub fn mxfp8_rows(trace: &Trace) -> Vec<usize> {
     use poem_ir::Dtype;
@@ -169,7 +177,7 @@ pub fn mxfp8_rows(trace: &Trace) -> Vec<usize> {
                     ..
                 }) if weight(table, at)
                     && weight(scales, exps)
-                    && u64::from(*vocab) == param.shape[0])
+                    && banded(u64::from(*vocab), param.shape[0]))
             })
         };
         if gathered(at) && gathered(exps) {
@@ -361,6 +369,108 @@ pub struct Plane {
     pub bytes: u64,
     /// Whether its reads are the atoms' use record.
     pub counts: bool,
+    /// How the weight's bytes lie in the serving file where they are not
+    /// its own bytes back to back there: a tensor-parallel rank's share of
+    /// a plane the artifact stores whole ([`Share`]). An entry then reads
+    /// the runs of the file its bytes of the share lie in, packed back to
+    /// back into its slot ([`Plane::file_runs`]), so only a slot filled from
+    /// the file holds it: nothing reads it in place. `None` (every load at
+    /// one rank): each entry is the one run it always was.
+    pub share: Option<Share>,
+}
+
+/// A tensor-parallel rank's share of a plane the serving artifact stores
+/// whole, in the plane's own bytes: `outer` blocks `pitch` bytes apart
+/// (the plane's axes ahead of the cut, row-major), and of each block the
+/// runs `(start, len)` the rank holds, in the order it holds them. The
+/// rank's weight is those runs back to back, block after block. A cut on
+/// the plane's outermost axis (or one whose outer axes are all one wide)
+/// is one block; a cut further in repeats in every block (an expert's
+/// half of each row: one run a row of each expert).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Share {
+    pub outer: u64,
+    pub pitch: u64,
+    pub runs: Vec<(u64, u64)>,
+}
+
+impl Share {
+    /// The bytes the rank holds.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.outer * self.block()
+    }
+
+    /// The rank's bytes of one block.
+    fn block(&self) -> u64 {
+        self.runs.iter().map(|&(_, len)| len).sum()
+    }
+
+    /// Where the share lies in the plane as one run: its first byte.
+    #[must_use]
+    pub fn contiguous(&self) -> Option<u64> {
+        match self.runs.as_slice() {
+            [(start, _)] if self.outer == 1 => Some(*start),
+            [(0, len)] if *len == self.pitch => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Each run the share reads, `(byte of the plane, len)`, in the order
+    /// the rank holds them.
+    pub fn spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        (0..self.outer).flat_map(move |block| {
+            self.runs
+                .iter()
+                .map(move |&(start, len)| (block * self.pitch + start, len))
+        })
+    }
+
+    /// Where bytes `at..at + len` of the rank's weight lie in the plane:
+    /// each run `(byte of the plane, byte past at, len)`, in order, runs
+    /// that follow one another in the plane joined.
+    #[must_use]
+    pub fn locate(&self, at: u64, len: u64) -> Vec<(u64, u64, u64)> {
+        let block = self.block();
+        let mut out: Vec<(u64, u64, u64)> = Vec::new();
+        if block == 0 {
+            return out;
+        }
+        let end = (at + len).min(self.bytes());
+        let mut x = at;
+        while x < end {
+            let (outer, mut within) = (x / block, x % block);
+            for &(start, run) in &self.runs {
+                if x >= end {
+                    break;
+                }
+                if within >= run {
+                    within -= run;
+                    continue;
+                }
+                let take = (run - within).min(end - x);
+                let from = outer * self.pitch + start + within;
+                match out.last_mut() {
+                    Some((held, _, bytes)) if *held + *bytes == from => *bytes += take,
+                    _ => out.push((from, x - at, take)),
+                }
+                x += take;
+                within = 0;
+            }
+        }
+        out
+    }
+
+    /// The rank's bytes of `plane` (the stored plane, whole).
+    #[cfg(test)]
+    #[must_use]
+    pub fn gather(&self, plane: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(usize::try_from(self.bytes()).unwrap_or(0));
+        for (start, len) in self.spans() {
+            out.extend_from_slice(&plane[start as usize..(start + len) as usize]);
+        }
+        out
+    }
 }
 
 impl Plane {
@@ -377,6 +487,31 @@ impl Plane {
         let held = self.stride.min(self.bytes.saturating_sub(group));
         let start = u64::from(entry % pieces) * self.piece;
         self.piece.min(held.saturating_sub(start))
+    }
+
+    /// The runs of the serving file entry `entry` is filled from, each
+    /// `(byte past the weight's first there, byte past the entry's place in
+    /// its slot, len)`: the one run `(entry_at, 0, entry_bytes)` where the
+    /// weight lies back to back in the file, else the runs its bytes of the
+    /// rank's share lie in ([`Share::locate`]).
+    #[must_use]
+    pub fn file_runs(&self, entry: u32) -> Vec<(u64, u64, u64)> {
+        let (at, bytes) = (self.entry_at(entry), self.entry_bytes(entry));
+        if bytes == 0 {
+            return Vec::new();
+        }
+        match &self.share {
+            None => vec![(at, 0, bytes)],
+            Some(share) => share.locate(at, bytes),
+        }
+    }
+
+    /// The bytes of the file a fill reads through between two of its runs
+    /// rather than read apart (`FileFills::gap`): a share's block, where
+    /// the runs of one entry lie a block apart; none where an entry is one
+    /// run.
+    fn gap(&self) -> u64 {
+        self.share.as_ref().map_or(0, |share| share.pitch)
     }
 }
 
@@ -479,6 +614,7 @@ impl Shape {
                 at: used,
                 bytes: rows * row,
                 counts: k == 0,
+                share: None,
             });
             used += stride;
         }
@@ -581,6 +717,7 @@ impl Shape {
                     at: used,
                     bytes: experts * rows * row,
                     counts: !counted,
+                    share: None,
                 });
                 counted = true;
                 used += piece;
@@ -690,6 +827,12 @@ mod windows_in_place {
 pub struct FileFills {
     pub file: std::sync::Arc<crate::mapping::Mapping>,
     pub runs: Vec<FileRun>,
+    /// The bytes of the file between two runs a fill reads through rather
+    /// than read the runs apart: a rank's share of a plane stored whole
+    /// reads runs a block apart (half of each row of an expert), which one
+    /// read of the span serves at twice the bytes rather than one read a
+    /// row. None where runs join only end to end.
+    pub gap: u64,
 }
 
 /// One run of [`FileFills`].
@@ -971,8 +1114,17 @@ impl Cache {
                                 ),
                             });
                         };
-                        let (binding, at) = host.at(plane.entry_at(entry));
-                        slab_address(binding.slab()) + binding.offset() + at
+                        // A rank's share of a plane the file stores whole
+                        // lies in no one run of it: nothing reads it in
+                        // place, and the address stays null until the ring
+                        // is laid (`Cache::ring_lay`), which every such
+                        // shape is before any fire (`Cache::rings_only`).
+                        if plane.share.is_some() {
+                            0
+                        } else {
+                            let (binding, at) = host.at(plane.entry_at(entry));
+                            slab_address(binding.slab()) + binding.offset() + at
+                        }
                     }
                 };
                 bytes.extend_from_slice(&address.to_le_bytes());
@@ -1028,12 +1180,9 @@ impl Cache {
                     continue;
                 }
                 if let Some((_, at)) = &host.file {
-                    FileRun::push(
-                        &mut file_fills,
-                        at + plane.entry_at(entry),
-                        to + plane.at,
-                        bytes,
-                    );
+                    for (from, into, len) in plane.file_runs(entry) {
+                        FileRun::push(&mut file_fills, at + from, to + plane.at + into, len);
+                    }
                     continue;
                 }
                 let (buffer, local) = into(to + plane.at);
@@ -1055,6 +1204,7 @@ impl Cache {
                 fills.push(FileFills {
                     file: std::sync::Arc::clone(file),
                     runs: file_fills,
+                    gap: plane.gap(),
                 });
             }
         }
@@ -1117,6 +1267,14 @@ impl Cache {
             if host.file.is_none() || host.opened {
                 continue;
             }
+            if plane.share.is_some() {
+                return Err(Fault::Residency(format!(
+                    "{}: param {} is a tensor-parallel rank's share of a plane the serving file \
+                     stores whole, and no window over the file reads it in place: only a \
+                     ring-filled cache holds it",
+                    self.shape.name, plane.param
+                )));
+            }
             if let Some(windows) = open(plane.param, host.handle, plane.stride)? {
                 let mut windows = windows.into_iter();
                 if let Some((_, first)) = windows.next() {
@@ -1175,6 +1333,14 @@ impl Cache {
         self.stage(None)
     }
 
+    /// Whether a weight of `shape` is read only from slots the engine fills
+    /// from the serving file: a tensor-parallel rank's share of a plane the
+    /// file stores whole ([`Plane::share`]), which no window reads in place.
+    #[must_use]
+    pub fn rings_only(shape: &Shape) -> bool {
+        shape.planes.iter().any(|plane| plane.share.is_some())
+    }
+
     /// Whether the engine fills this shape's slots itself ([`Cache::ring_lay`]).
     #[must_use]
     pub fn ringed(&self) -> bool {
@@ -1226,20 +1392,15 @@ impl Cache {
                     u64::from(entry) * 8,
                     &(ring.gpu + to + plane.at).to_le_bytes(),
                 )?;
-                let bytes = plane.entry_bytes(entry);
-                if bytes > 0 {
-                    FileRun::push(
-                        &mut runs,
-                        at + plane.entry_at(entry),
-                        ring.from + to + plane.at,
-                        bytes,
-                    );
+                for (from, into, len) in plane.file_runs(entry) {
+                    FileRun::push(&mut runs, at + from, ring.from + to + plane.at + into, len);
                 }
             }
             if !runs.is_empty() {
                 fills.push(FileFills {
                     file: std::sync::Arc::clone(file),
                     runs,
+                    gap: plane.gap(),
                 });
             }
         }
