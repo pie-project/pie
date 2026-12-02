@@ -283,6 +283,32 @@ pub fn desugar_regime_splits(
         })
         .collect();
 
+    let mut old_readers: Vec<Vec<usize>> = vec![Vec::new(); trace.values.len()];
+    {
+        let mut ins = Vec::new();
+        for (i, n) in old_nodes.iter().enumerate() {
+            ins.clear();
+            n.op.inputs(&mut ins);
+            for &v in &ins {
+                if let Some(list) = old_readers.get_mut(v.0 as usize) {
+                    list.push(i);
+                }
+            }
+        }
+    }
+    let mut output_values: BTreeSet<ValueId> = BTreeSet::new();
+    for out in &trace.outputs {
+        output_values.extend(out.values());
+    }
+    let mut existing_merge_arms: BTreeSet<ValueId> = BTreeSet::new();
+    for decl in &trace.values {
+        if let Def::Merge(arms) = &decl.def {
+            for &(arm, _) in arms {
+                existing_merge_arms.insert(arm);
+            }
+        }
+    }
+
     let mut old_idx = 0usize;
     while old_idx < old_nodes.len() {
         // Pure-math `sink(o, lse, sink_w, head_dim)` span following a regime-split
@@ -303,15 +329,30 @@ pub fn desugar_regime_splits(
         {
             let start = new_nodes.len() as u32;
             let base_guard = old_nodes[old_idx].guard.clone();
+            let span_range = old_idx..old_idx + sink_len;
+            let escapes_sink = |v: ValueId| {
+                output_values.contains(&v)
+                    || existing_merge_arms.contains(&v)
+                    || old_readers
+                        .get(v.0 as usize)
+                        .is_some_and(|rs| rs.iter().any(|r| !span_range.contains(r)))
+            };
             let mut orig_span_outs: Vec<ValueId> = Vec::with_capacity(sink_len);
             for sub in &old_nodes[old_idx..old_idx + sink_len] {
                 sub.op.outputs(&mut orig_span_outs);
             }
-            let mut arm_outs_by_orig: HashMap<ValueId, Vec<(ValueId, Guard)>> = orig_span_outs
+            let escaping_outs: BTreeSet<ValueId> = orig_span_outs
+                .iter()
+                .copied()
+                .filter(|&v| escapes_sink(v))
+                .collect();
+            let mut arm_outs_by_orig: HashMap<ValueId, Vec<(ValueId, Guard)>> = escaping_outs
                 .iter()
                 .map(|&v| (v, Vec::with_capacity(o_arms.len())))
                 .collect();
-            for ((o_arm, arm_g), (lse_arm, _)) in o_arms.into_iter().zip(lse_arms) {
+            for (arm_idx, ((o_arm, arm_g), (lse_arm, _))) in
+                o_arms.into_iter().zip(lse_arms).enumerate()
+            {
                 let eff_guard = Guard::and(base_guard.clone(), arm_g);
                 let mut val_map: HashMap<ValueId, ValueId> = HashMap::with_capacity(sink_len + 2);
                 val_map.insert(sm.o, o_arm);
@@ -321,12 +362,18 @@ pub fn desugar_regime_splits(
                     let mut sub_outs = Vec::new();
                     sub.op.outputs(&mut sub_outs);
                     for orig_out in sub_outs {
-                        let fresh = ValueId(trace.values.len() as u32);
-                        let ty = trace.values[orig_out.0 as usize].ty.clone();
-                        trace.values.push(ValueDecl {
-                            def: Def::Op(sub_idx),
-                            ty,
-                        });
+                        let fresh = if arm_idx == 0 && !escaping_outs.contains(&orig_out) {
+                            trace.values[orig_out.0 as usize].def = Def::Op(sub_idx);
+                            orig_out
+                        } else {
+                            let id = ValueId(trace.values.len() as u32);
+                            let ty = trace.values[orig_out.0 as usize].ty.clone();
+                            trace.values.push(ValueDecl {
+                                def: Def::Op(sub_idx),
+                                ty,
+                            });
+                            id
+                        };
                         val_map.insert(orig_out, fresh);
                         if let Some(list) = arm_outs_by_orig.get_mut(&orig_out) {
                             list.push((fresh, eff_guard.clone()));
@@ -463,6 +510,44 @@ pub fn desugar_regime_splits(
             continue;
         }
 
+        // If this regime-split attention op is immediately followed by a
+        // pure-math `sink(o, lse, ...)` consuming its outputs, emit each arm's
+        // `[attn_arm, sink_arm...]` contiguously so every arm (decode AND
+        // prefill) is directly contiguous for `fused.lse_sink` matching.
+        let paired_sink = poem_ir::decode_sink_prefix(&old_nodes[old_idx..]).filter(|(_, sm)| {
+            orig_outs.contains(&sm.o)
+                && orig_outs.contains(&sm.lse)
+                && old_nodes[old_idx].guard == node.guard
+        });
+        let mut sink_orig_outs: Vec<ValueId> = Vec::new();
+        let mut paired_escaping: BTreeSet<ValueId> = BTreeSet::new();
+        let mut sink_arm_outs_by_orig: HashMap<ValueId, Vec<(ValueId, Guard)>> = HashMap::new();
+        if let Some((sink_len, _)) = &paired_sink {
+            let span_range = (old_idx - 1)..(old_idx + *sink_len);
+            let escapes_paired = |v: ValueId| {
+                output_values.contains(&v)
+                    || existing_merge_arms.contains(&v)
+                    || old_readers
+                        .get(v.0 as usize)
+                        .is_some_and(|rs| rs.iter().any(|r| !span_range.contains(r)))
+            };
+            for &v in &orig_outs {
+                if escapes_paired(v) {
+                    paired_escaping.insert(v);
+                }
+            }
+            sink_orig_outs.reserve(*sink_len);
+            for sub in &old_nodes[old_idx..old_idx + *sink_len] {
+                sub.op.outputs(&mut sink_orig_outs);
+            }
+            for &v in &sink_orig_outs {
+                if escapes_paired(v) {
+                    paired_escaping.insert(v);
+                    sink_arm_outs_by_orig.insert(v, Vec::with_capacity(reachable.len()));
+                }
+            }
+        }
+
         let mut arm_outs_per_output: Vec<Vec<(ValueId, Guard)>> =
             vec![Vec::with_capacity(reachable.len()); orig_outs.len()];
 
@@ -475,7 +560,10 @@ pub fn desugar_regime_splits(
             for (k, &orig_out) in orig_outs.iter().enumerate() {
                 let is_struct =
                     matches!(trace.values[orig_out.0 as usize].ty, poem_ir::Ty::Struct(_));
-                let fresh_id = if is_struct && arm_idx == 0 {
+                let reuse_orig = arm_idx == 0
+                    && (is_struct
+                        || (paired_sink.is_some() && !paired_escaping.contains(&orig_out)));
+                let fresh_id = if reuse_orig {
                     trace.values[orig_out.0 as usize].def = Def::Op(arm_node_idx);
                     orig_out
                 } else {
@@ -569,25 +657,97 @@ pub fn desugar_regime_splits(
 
             if let Some(prep) = &arm.prepare {
                 prepare_map
-                    .entry((prep.clone(), arm_guard))
+                    .entry((prep.clone(), arm_guard.clone()))
                     .or_default()
                     .push(arm_node_idx);
+            }
+
+            if let Some((sink_len, ref sm)) = paired_sink {
+                let mut val_map: HashMap<ValueId, ValueId> = HashMap::with_capacity(sink_len + 2);
+                val_map.insert(sm.o, out_replace[&sm.o]);
+                val_map.insert(sm.lse, out_replace[&sm.lse]);
+                for sub in &old_nodes[old_idx..old_idx + sink_len] {
+                    let sub_idx = new_nodes.len() as u32;
+                    let mut sub_outs = Vec::new();
+                    sub.op.outputs(&mut sub_outs);
+                    for orig_out in sub_outs {
+                        let fresh = if arm_idx == 0 && !paired_escaping.contains(&orig_out) {
+                            trace.values[orig_out.0 as usize].def = Def::Op(sub_idx);
+                            orig_out
+                        } else {
+                            let id = ValueId(trace.values.len() as u32);
+                            let ty = trace.values[orig_out.0 as usize].ty.clone();
+                            trace.values.push(ValueDecl {
+                                def: Def::Op(sub_idx),
+                                ty,
+                            });
+                            id
+                        };
+                        val_map.insert(orig_out, fresh);
+                        if let Some(list) = sink_arm_outs_by_orig.get_mut(&orig_out) {
+                            list.push((fresh, arm_guard.clone()));
+                        }
+                    }
+                    let sink_op = crate::tree::remap(&sub.op, &|id| {
+                        if let Some(&mapped) = val_map.get(&id) {
+                            return mapped;
+                        }
+                        if let Some(arms) = struct_arms.get(&id)
+                            && let Some((arm_v, _)) =
+                                arms.iter().find(|(_, ag)| arm_guard.implies(ag))
+                        {
+                            return *arm_v;
+                        }
+                        id
+                    });
+                    new_nodes.push(Node {
+                        op: sink_op,
+                        guard: arm_guard.clone(),
+                    });
+                    report.arm_nodes_created += 1;
+                }
             }
         }
 
         // Replace each original non-struct output IN PLACE with a standard
         // `Def::Merge` (zero PhantomDefs, zero downstream remapping needed);
         // struct outputs (e.g. `AttnPlan`) thread per-arm via `struct_arms`.
-        for (k, &orig_out) in orig_outs.iter().enumerate() {
-            if matches!(trace.values[orig_out.0 as usize].ty, poem_ir::Ty::Struct(_)) {
-                struct_arms.insert(orig_out, arm_outs_per_output[k].clone());
-            } else {
-                trace.values[orig_out.0 as usize].def = Def::Merge(arm_outs_per_output[k].clone());
-                report.merges_created += 1;
+        if let Some((sink_len, _)) = paired_sink {
+            for (k, &orig_out) in orig_outs.iter().enumerate() {
+                if matches!(trace.values[orig_out.0 as usize].ty, poem_ir::Ty::Struct(_)) {
+                    struct_arms.insert(orig_out, arm_outs_per_output[k].clone());
+                } else if paired_escaping.contains(&orig_out) {
+                    trace.values[orig_out.0 as usize].def =
+                        Def::Merge(arm_outs_per_output[k].clone());
+                    report.merges_created += 1;
+                }
             }
+            for orig_out in sink_orig_outs {
+                if let Some(arms) = sink_arm_outs_by_orig.remove(&orig_out) {
+                    trace.values[orig_out.0 as usize].def = Def::Merge(arms);
+                    report.merges_created += 1;
+                }
+            }
+            report.expanded_nodes += 2;
+            let end = new_nodes.len() as u32;
+            old_to_new.push(start..end);
+            for _ in 0..sink_len {
+                old_to_new.push(start..end);
+            }
+            old_idx += sink_len;
+        } else {
+            for (k, &orig_out) in orig_outs.iter().enumerate() {
+                if matches!(trace.values[orig_out.0 as usize].ty, poem_ir::Ty::Struct(_)) {
+                    struct_arms.insert(orig_out, arm_outs_per_output[k].clone());
+                } else {
+                    trace.values[orig_out.0 as usize].def =
+                        Def::Merge(arm_outs_per_output[k].clone());
+                    report.merges_created += 1;
+                }
+            }
+            report.expanded_nodes += 1;
+            old_to_new.push(start..new_nodes.len() as u32);
         }
-        report.expanded_nodes += 1;
-        old_to_new.push(start..new_nodes.len() as u32);
     }
 
     trace.nodes = new_nodes;

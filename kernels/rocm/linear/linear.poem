@@ -973,3 +973,47 @@ kernel(
         variant(when = {"routed.dtype": dtype.f16}, configure = _rocm_linear_moe_combine),
     ],
 )
+
+# ---------------------------------------------------------------------------
+# The routed experts' biases summed onto the activation (`fused.moe_bias_sum`,
+# gpt-oss's): y = x + sum_k weights[k] * bias[routes[k]], main's
+# `moe_bias_sum` (`moe.hip`) over the bias bank as the weight cache places it
+# (`EXPERT_TABLE`), 256 columns a block as main's `elementwise_rows`. Unfused,
+# it ran as a weighted row gather and a residual add.
+# ---------------------------------------------------------------------------
+def _rocm_moe_bias_sum(call, dev):
+    for slot in ["x", "bias", "routes", "weights", "y"]:
+        if not call.has(slot):
+            return None
+    w = call.cols("y")
+    top_k = call.cols("routes")
+    if w <= 0 or top_k <= 0 or call.cols("x") != w:
+        return None
+    if call.dtype("routes") != dtype.i32 or call.dtype("weights") != dtype.f32:
+        return None
+    if call.dtype("bias") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    return launch(
+        source = "moe.hip",
+        entry = "::pie::linear::moe_bias_sum<::pie::bf16>",
+        grid = [max(call.bucket_rows, 1), (w + 255) // 256, 1],
+        block = [256, 1, 1],
+        args = [
+            OUT("y"),
+            IN("x"),
+            IN("bias", offset = False),
+            IN("routes"),
+            IN("weights"),
+            i32_val(top_k),
+            i32_val(w),
+            WINDOW,
+            EXPERT_TABLE("bias"),
+        ],
+    )
+
+kernel(
+    "fused.moe_bias_sum",
+    target = "rocm",
+    stage = "pre",
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_moe_bias_sum)],
+)

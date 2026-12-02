@@ -56,6 +56,29 @@ __global__ void sink_rescale(T* __restrict__ o, const float* __restrict__ lse,
     *out = x;
 }
 
+// `sink_rescale` read from `o` and landed in `y`, the Tier-1 `fused.sink`
+// (`attn.poem`): `y` is `o` where the arena lays the scaled rows in place,
+// a plane of its own where it does not. The same scale, rounded once.
+template <class T, class S, int V>
+__global__ void pie_sink_rescale(const T* __restrict__ o, const float* __restrict__ lse,
+                                 const S* __restrict__ sinks, T* __restrict__ y, i32 N,
+                                 i32 num_q_heads, i32 head_dim, const u32* __restrict__ win) {
+    const Window window{win};
+    const int t = static_cast<int>(blockIdx.x);
+    const int i = static_cast<int>(blockIdx.y * blockDim.x + threadIdx.x);
+    if (t >= N || i >= num_q_heads * head_dim / V || !window.live(t)) return;
+    const long long row = window.plane(t);
+    const int h = V * i / head_dim;
+
+    const float lse_val = lse[row * num_q_heads + h];
+    const float r = isfinite(lse_val) ? 1.f / (1.f + __expf(-(lse_val * kLn2 - static_cast<float>(sinks[h])))) : 1.f;
+
+    HeadRun<T, V> x = reinterpret_cast<const HeadRun<T, V>*>(o + row * num_q_heads * head_dim)[i];
+#pragma unroll
+    for (int j = 0; j < V; ++j) x.v[j] = from_f32<T>(to_f32(x.v[j]) * r);
+    reinterpret_cast<HeadRun<T, V>*>(y + row * num_q_heads * head_dim)[i] = x;
+}
+
 // o = (o1·2^lse1 + o2·2^lse2) / (2^lse1 + 2^lse2), lse = log2 of the
 // denominator. A side whose lse is not finite saw no key and drops out; the
 // copy is skipped where the output already is that side.

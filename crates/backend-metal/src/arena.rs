@@ -382,6 +382,7 @@ mod tests {
             live_in: Vec::new(),
             cover_scratch: Vec::new(),
             bytes,
+            classes: None,
         };
         let rungs = vec![
             (256, map(1 << 20)),

@@ -69,6 +69,55 @@ template <typename T, bool ZERO_OOB>
 
 instantiate_embed_dense(bfloat16, bfloat)
 
+// An MXFP8 table's rows side by side (an Engram table): e4m3 codes, one
+// e8m0 exponent a 1x32 block of each row, each element decoded on the gather
+// as the host decodes it (the code in f32 times `2^(e - 127)`, exact, rounded
+// to `T` once). A token's id past the table lands zeros.
+inline float mx_e4m3(uchar b) {
+  const uint e = (b >> 3) & 0xF;
+  const uint m = b & 0x7;
+  if (e == 0xF && m == 0x7) {
+    return NAN;
+  }
+  const float v = e == 0 ? float(m) * as_type<float>(uint(118) << 23)
+                         : (1.0f + float(m) * 0.125f) * as_type<float>((e + 120u) << 23);
+  return (b & 0x80) ? -v : v;
+}
+
+inline float mx_e8m0(uchar s) {
+  return as_type<float>(s == 0 ? uint(1) << 22 : uint(s) << 23);
+}
+
+template <typename T>
+[[kernel]] void embed_concat_mxfp8(
+    const device int* ids        [[buffer(0)]],
+    const device uchar* codes    [[buffer(1)]],
+    const device uchar* exps     [[buffer(2)]],
+    device T* y                  [[buffer(3)]],
+    const constant int& hidden   [[buffer(4)]],
+    const constant int& vocab    [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]) {
+  const int c = int(tid.x);
+  if (c >= hidden) {
+    return;
+  }
+  const size_t n = size_t(tid.y);
+  const int raw = ids[n];
+  const size_t at = n * size_t(hidden) + size_t(c);
+  if (raw < 0 || raw >= vocab) {
+    y[at] = T(0);
+    return;
+  }
+  const size_t row = size_t(raw);
+  const uchar code = codes[row * size_t(hidden) + size_t(c)];
+  const uchar e = exps[row * size_t(hidden / 32) + size_t(c / 32)];
+  y[at] = static_cast<T>(mx_e4m3(code) * mx_e8m0(e));
+}
+
+template [[host_name("embed_concat_mxfp8_bfloat16")]] [[kernel]] void embed_concat_mxfp8<bfloat>(
+    const device int*, const device uchar*, const device uchar*, device bfloat*,
+    const constant int&, const constant int&, uint2);
+
 // A tensor-parallel rank's band of a vocab-split table: this rank holds rows
 // `[offset, offset + local)` of the vocabulary. A token in the band lands its
 // row; any other lands zeros, which the following all-reduce sums over the

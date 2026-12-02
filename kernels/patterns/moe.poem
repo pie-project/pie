@@ -155,8 +155,36 @@ _MOE_EXPERT_ALTS.append(_pat_moe_experts_dsv4)
 pattern_def(
     symbol = "fused.moe_experts",
     patterns = _MOE_EXPERT_ALTS,
-    ins = ["x", "bank", "bias", "down", "down_bias", "routes", "weights", "shared", "gate", "route_scale"],
+    ins = [
+        "x",
+        "routes",
+        "weights",
+        "bank",
+        "down",
+        "bias",
+        "down_bias",
+        "bank_in_scales",
+        "down_in_scales",
+        "route_scale",
+        "shared",
+        "gate",
+    ],
     outs = ["y"],
+    attrs = [
+        "bank_quantized",
+        "bank_quant",
+        "down_quantized",
+        "down_quant",
+        "act",
+        "act_param",
+        "up_cap",
+        "limit",
+        "intermediate",
+        "weights_first",
+        "norm_eps",
+        "norm_gate_scale",
+        "gated_shared",
+    ],
     priority = 570,
 )
 
@@ -188,8 +216,17 @@ for _s in range(3):
 pattern_def(
     symbol = "fused.moe_select_glu",
     patterns = _MOE_SEL_ALTS,
-    ins = ["x", "bank", "bias", "routes"],
+    ins = ["x", "bank", "routes", "bias", "in_scales"],
     outs = ["y"],
+    attrs = [
+        "quantized",
+        "quant",
+        "act",
+        "act_param",
+        "up_cap",
+        "limit",
+        "intermediate",
+    ],
     priority = 560,
 )
 

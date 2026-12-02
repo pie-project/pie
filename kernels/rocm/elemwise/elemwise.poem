@@ -83,6 +83,11 @@ kernel(
 )
 
 # 3. fused.residual_add_rmsnorm
+# A bf16 (or absent) weight runs main's row kernel (`norm.hip`
+# `residual_add_rmsnorm<bf16, 256, PLUS_ONE>`): eight lanes a pack, the
+# summed row kept in registers from the add to the scale. The flat kernel
+# below (scalar loads, the stream stored and read back) took 11 us a row on
+# gpt-oss-20b's 2880-wide rows against main's 4. An f32 weight keeps it.
 def _rocm_residual_add_rmsnorm_bf16(call, dev):
     w = call.cols("x")
     if w <= 0:
@@ -90,6 +95,14 @@ def _rocm_residual_add_rmsnorm_bf16(call, dev):
     plus_one = 1 if call.attr("plus_one", False) else 0
     eps = call.attr("eps", 1e-5)
     w_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
+    if w_f32 == 0 and call.dtype("y") == dtype.bf16 and call.dtype("out") == dtype.bf16:
+        return launch(
+            source = "norm.hip",
+            entry = "::pie::elemwise::residual_add_rmsnorm<::pie::bf16, 256, {}>".format("true" if plus_one else "false"),
+            grid = [call.bucket_rows, 1, 1],
+            block = [256, 1, 1],
+            args = [IN("x"), IN("y"), OUT("y_out"), IN("weight", offset = False), OUT("out"), i32_val(w), eps, WINDOW],
+        )
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_residual_add_rmsnorm_bf16",

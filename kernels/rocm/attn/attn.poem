@@ -460,6 +460,11 @@ def _rocm_q_gate_norm_rope_append(call, dev):
     k_eps = call.attr("k_eps", q_eps)
     theta = call.attr("theta", 10000.0)
     q_split_arg = OUT("q") if (call.attr("written", False) and call.has("q")) else NULL_PTR
+    # Multimodal rope (the patterns' mrope alt): a (t, h, w) position a row,
+    # pair p of the first `rotary` turning by its interleaved section's axis.
+    mrope = call.attr("mrope", False)
+    if mrope and call.cols("positions") != 3:
+        return None
 
     return launch(
         source = "qkv_fused.hip",
@@ -493,6 +498,9 @@ def _rocm_q_gate_norm_rope_append(call, dev):
             span,
             theta,
             u64_val(stride),
+            1 if mrope else 0,
+            call.attr("s1", 0) if mrope else 0,
+            call.attr("s2", 0) if mrope else 0,
         ],
     )
 
@@ -1378,4 +1386,44 @@ kernel(
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_selected_attn),
     ],
+)
+
+# ---------------------------------------------------------------------------
+# An attention's rows rescaled by its sinks after its log-sum-exp landed
+# (`fused.sink`, gpt-oss's): main's `sink_rescale` (`attention.hip`), read
+# from `o` and landed in `y` (`pie_sink_rescale`), V elements a thread over
+# blocks of 256 as `kernels_rocm::attn::per_head_elementwise` launched it.
+# Unfused, the sink ran as nine kernels a layer (fills, row chains, a select).
+# ---------------------------------------------------------------------------
+def _rocm_sink(call, dev):
+    hd = call.attr("head_dim", 0)
+    w = call.cols("o")
+    if hd <= 0 or w <= 0 or w % hd != 0 or call.dtype("lse") != dtype.f32:
+        return None
+    if call.dtype("sink") == dtype.f32:
+        s = "float"
+    elif call.dtype("sink") == dtype.bf16:
+        s = "::pie::bf16"
+    else:
+        return None
+    heads = w // hd
+    vec = 8 if hd % 8 == 0 else 1
+    threads = heads * hd // vec
+    rows = max(call.bucket_rows, 1)
+    return launch(
+        source = "attention.hip",
+        entry = "::pie::attn::pie_sink_rescale<::pie::bf16, {}, {}>".format(s, vec),
+        grid = [rows, (threads + 255) // 256, 1],
+        block = [256, 1, 1],
+        args = [IN("o"), IN("lse"), IN("sink", offset = False), OUT("y"), i32_val(rows), i32_val(heads), i32_val(hd), WINDOW],
+    )
+
+# Annotated with the other pre covers: as a post-chain leaf the row chains
+# claimed the sink's nodes first.
+kernel(
+    "fused.sink",
+    target = "rocm",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"o.dtype": dtype.bf16}, configure = _rocm_sink)],
 )

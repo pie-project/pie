@@ -160,23 +160,58 @@ def _pat_q_gate(written):
         )
     return trace
 
+# The same prologue turned by multimodal rope (Qwen3.5 / Qwen3-VL): a
+# (t, h, w) position a row, `sections` naming which pairs of the first
+# `rotary` turn by which axis, laid out interleaved.
+def _pat_q_gate_mrope(written):
+    def trace(p):
+        p.free("value")
+        d = p.u32("d")
+        qg = p.rows("qg", 2 * W)
+        if not written:
+            p.require("qg", req(dtype = dtype.bf16))
+        q, gate = ops.gather.split_q_gate(qg, d)
+        if written:
+            p.export("q", q)
+        else:
+            p.name("q", q)
+        p.export("gate", gate)
+        qn = rmsnorm_per_head_plus_one(q, p.weight("q_norm", [1]), d, 1e-5)
+        p.name("qn", qn)
+        kn = rmsnorm_per_head_plus_one(p.rows("k", W), p.weight("k_norm", [1]), d, 1e-5)
+        p.name("kn", kn)
+        q_out, k_out = ops.elemwise.rope(
+            qn,
+            p.tensor("positions", ["tokens", 3], dtype.i32),
+            d,
+            p.f32("theta"),
+            rotary.mrope([p.u32("s0"), p.u32("s1"), p.u32("s2")], "interleaved", p.u32("rotary")),
+            k = kn,
+        )
+        p.export("q_out", q_out)
+        p.name("k_out", k_out)
+        ops.attn.kv_append(
+            k_out, p.rows("v", W), p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1)
+        )
+    return trace
+
 pattern_def(
     symbol = "fused.q_gate_norm_rope_append",
     form = "written",
-    patterns = [_pat_q_gate(True)],
+    patterns = [_pat_q_gate(True), _pat_q_gate_mrope(True)],
     ins = ["qg", "k", "v", "q_norm", "k_norm", "positions", "cache", "write_page", "write_offset"],
     outs = ["q", "gate", "q_out"],
-    attrs = ["written", "head_dim", "q_eps", "k_eps", "rotary", "span", "theta"],
+    attrs = ["written", "head_dim", "q_eps", "k_eps", "rotary", "span", "theta", "mrope", "s1", "s2"],
     priority = 330,
 )
 
 pattern_def(
     symbol = "fused.q_gate_norm_rope_append",
     form = "unwritten",
-    patterns = [_pat_q_gate(False)],
+    patterns = [_pat_q_gate(False), _pat_q_gate_mrope(False)],
     ins = ["qg", "k", "v", "q_norm", "k_norm", "positions", "cache", "write_page", "write_offset"],
     outs = ["q", "gate", "q_out"],
-    attrs = ["written", "head_dim", "q_eps", "k_eps", "rotary", "span", "theta"],
+    attrs = ["written", "head_dim", "q_eps", "k_eps", "rotary", "span", "theta", "mrope", "s1", "s2"],
     priority = 260,
 )
 

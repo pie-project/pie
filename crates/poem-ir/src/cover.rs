@@ -773,25 +773,6 @@ pub fn elided_values(trace: &Trace, classes: &ClassTable) -> Vec<bool> {
         return elided;
     }
 
-    // Collect every value that escapes via trace outputs or Def::Merge arms.
-    let mut escaped = vec![false; trace.values.len()];
-    for out in &trace.outputs {
-        for v in out.values() {
-            if let Some(slot) = escaped.get_mut(v.0 as usize) {
-                *slot = true;
-            }
-        }
-    }
-    for decl in &trace.values {
-        if let Def::Merge(arms) = &decl.def {
-            for &(arm, _) in arms {
-                if let Some(slot) = escaped.get_mut(arm.0 as usize) {
-                    *slot = true;
-                }
-            }
-        }
-    }
-
     // Collect all reader nodes for every ValueId.
     let mut readers: Vec<Vec<u32>> = vec![Vec::new(); trace.values.len()];
     let mut ins = Vec::new();
@@ -802,6 +783,45 @@ pub fn elided_values(trace: &Trace, classes: &ClassTable) -> Vec<bool> {
             if let Some(list) = readers.get_mut(v.0 as usize) {
                 list.push(j as u32);
             }
+        }
+    }
+
+    // Collect every value that escapes via trace outputs or live `Def::Merge`
+    // arms (a merge is live only where a node, output, or live merge reads it).
+    let mut escaped = vec![false; trace.values.len()];
+    for out in &trace.outputs {
+        for v in out.values() {
+            if let Some(slot) = escaped.get_mut(v.0 as usize) {
+                *slot = true;
+            }
+        }
+    }
+    let mut live: Vec<bool> = (0..trace.values.len())
+        .map(|v| !readers[v].is_empty() || escaped[v])
+        .collect();
+    loop {
+        let mut grew = false;
+        for (v, decl) in trace.values.iter().enumerate() {
+            if let Def::Merge(arms) = &decl.def
+                && live[v]
+            {
+                for &(arm, _) in arms {
+                    let a = arm.0 as usize;
+                    if a < escaped.len() {
+                        if !escaped[a] {
+                            escaped[a] = true;
+                            grew = true;
+                        }
+                        if !live[a] {
+                            live[a] = true;
+                            grew = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
         }
     }
 

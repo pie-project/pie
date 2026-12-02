@@ -361,6 +361,8 @@ pub struct LoadedPacks {
     plan_states: HashMap<u32, PlanState>,
     #[cfg(feature = "device")]
     allow_overlays: bool,
+    #[cfg(feature = "device")]
+    tuning: crate::kernels_cuda::tuning::Tuning,
     device: DeviceMeta,
 }
 
@@ -412,6 +414,8 @@ impl Default for LoadedPacks {
             plan_states: HashMap::new(),
             #[cfg(feature = "device")]
             allow_overlays: true,
+            #[cfg(feature = "device")]
+            tuning: crate::kernels_cuda::tuning::Tuning::DEFAULT,
             device: DeviceMeta::default(),
         }
     }
@@ -527,6 +531,8 @@ impl LoadedPacks {
             plan_states: HashMap::new(),
             #[cfg(feature = "device")]
             allow_overlays,
+            #[cfg(feature = "device")]
+            tuning: device.ctx().tuning(),
             device: meta,
         };
         for p in patterns {
@@ -1457,6 +1463,7 @@ impl LoadedPacks {
             let serving = crate::device::alloc::is_serving();
 
             let Some((scratch_override_ptr, zeroed_override_ptr)) = self.ensure_plan_resources(
+                run.ctx(),
                 spec_idx,
                 &cfg.base_dir,
                 &plan,
@@ -1725,8 +1732,9 @@ impl LoadedPacks {
                 };
                 let slots = self.slots.get(&call.symbol).cloned();
                 for &probe_rows in &[1u32, 16, 64, 256, 1024] {
-                    let call_snap =
+                    let mut call_snap =
                         build_call_snapshot_from_trace(trace, call, slots.as_ref(), probe_rows);
+                    populate_tuning_snapshot(&self.tuning, &mut call_snap.tuning);
                     let Ok(Some(plan)) =
                         poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
                     else {
@@ -1772,7 +1780,9 @@ impl LoadedPacks {
         let mut step_preps: HashMap<String, u64> = HashMap::new();
 
         for &probe_rows in &[1u32, 16, 64, 256, 1024] {
-            let call_snap = build_call_snapshot_from_trace(trace, call, slots.as_ref(), probe_rows);
+            let mut call_snap =
+                build_call_snapshot_from_trace(trace, call, slots.as_ref(), probe_rows);
+            populate_tuning_snapshot(&self.tuning, &mut call_snap.tuning);
             let plan = poem::star::pattern::eval_configure_variants(cfg, &call_snap, &dev_snap)
                 .map_err(|e| {
                     Fault::Unsupported(format!("configure() failed for `{}`: {e}", call.symbol))
@@ -2094,6 +2104,7 @@ impl LoadedPacks {
     #[allow(clippy::too_many_arguments)]
     fn ensure_plan_resources(
         &self,
+        ctx: &crate::kernels_cuda::Ctx,
         spec_idx: usize,
         base_dir: &str,
         plan: &ConcreteLaunchPlan,
@@ -2223,30 +2234,36 @@ impl LoadedPacks {
 
         let scratch_override_ptr = if plan.scratch_bytes > 0 {
             let need = plan.scratch_bytes as usize;
-            let mut guard = self
-                .dynamic_scratch
-                .lock()
-                .map_err(|_| KernelError::Backend {
-                    op,
-                    detail: "dynamic_scratch mutex poisoned".into(),
-                })?;
-            let at = stream as u64;
-            let needs_alloc = guard.get(&at).is_none_or(|b| b.bytes() < need);
-            if needs_alloc {
-                if capturing || serving {
-                    return Ok(None);
+            if let Ok(ptr) = ctx.scratch_stream(op, "poem.configure.scratch", need)
+                && !ptr.is_null()
+            {
+                ptr as u64
+            } else {
+                let mut guard = self
+                    .dynamic_scratch
+                    .lock()
+                    .map_err(|_| KernelError::Backend {
+                        op,
+                        detail: "dynamic_scratch mutex poisoned".into(),
+                    })?;
+                let at = stream as u64;
+                let needs_alloc = guard.get(&at).is_none_or(|b| b.bytes() < need);
+                if needs_alloc {
+                    if capturing || serving {
+                        return Ok(None);
+                    }
+                    let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
+                        op,
+                        detail: format!("alloc scratch failed: {e}"),
+                    })?;
+                    if let Some(old) = guard.insert(at, buf)
+                        && let Ok(mut retired) = self.retired_slabs.lock()
+                    {
+                        retired.push(old);
+                    }
                 }
-                let buf = Buffer::zeroed(need).map_err(|e| KernelError::Backend {
-                    op,
-                    detail: format!("alloc scratch failed: {e}"),
-                })?;
-                if let Some(old) = guard.insert(at, buf)
-                    && let Ok(mut retired) = self.retired_slabs.lock()
-                {
-                    retired.push(old);
-                }
+                guard.get(&at).map_or(0, Buffer::ptr)
             }
-            guard.get(&at).map_or(0, Buffer::ptr)
         } else {
             0
         };
@@ -2374,11 +2391,24 @@ impl LoadedPacks {
             } else {
                 0
             };
+            let routes_vid = find_in_slot(call, slots, "routes");
             let mode_hash = if kv_info.is_some() {
                 hash_primitive_call(run, call, kv_slot_vid, None)
                     ^ (u64::from(is_decode_opt.unwrap_or(false)) << 1)
                     ^ (u64::from(mask_bits_ptr != 0) << 2)
                     ^ (u64::from(max_lanes) << 8)
+            } else if let Some(rv) = routes_vid {
+                let mut h = u64::from(run.tensor(rv).rows);
+                for (shift, slot_name) in [(24u32, "bank"), (28u32, "down")] {
+                    if let Some(bv) = find_in_slot(call, slots, slot_name) {
+                        let tbl = run.bank_table(bv);
+                        let bits = u64::from(tbl.streams())
+                            | (u64::from(tbl.tabled()) << 1)
+                            | (u64::from(tbl.hits != 0) << 2);
+                        h ^= bits << shift;
+                    }
+                }
+                h
             } else {
                 0
             };
@@ -2458,6 +2488,7 @@ impl LoadedPacks {
             let capturing = crate::device::alloc::is_capturing(stream);
             let serving = crate::device::alloc::is_serving();
             let Some((scratch_override_ptr, zeroed_override_ptr)) = self.ensure_plan_resources(
+                run.ctx(),
                 spec_idx,
                 &cfg.base_dir,
                 &plan,
@@ -3871,7 +3902,31 @@ pub(crate) fn build_call_snapshot_from_trace(
             snap.dtypes.insert(name.clone(), *dtype);
             snap.rows.insert(name.clone(), r);
             snap.cols.insert(name.clone(), w);
-            snap.strides.insert(name, w);
+            snap.strides.insert(name.clone(), w);
+            if matches!(dtype, dtype::Dtype::Mxfp4 | dtype::Dtype::Nvfp4) {
+                snap.attrs
+                    .insert(format!("{name}_planes_ok"), BoundAttr::Bool(true));
+                snap.attrs
+                    .insert(format!("{name}_scales_dtype"), BoundAttr::Str("u8".into()));
+                snap.attrs.insert(
+                    format!("{name}_has_aux1"),
+                    BoundAttr::Bool(*dtype == dtype::Dtype::Nvfp4),
+                );
+                snap.attrs
+                    .insert(format!("{name}_scale_atoms"), BoundAttr::Bool(false));
+                snap.attrs
+                    .insert(format!("{name}_streamed"), BoundAttr::Bool(false));
+                snap.attrs
+                    .insert(format!("{name}_tabled"), BoundAttr::Bool(false));
+                snap.attrs
+                    .insert(format!("{name}_has_hits"), BoundAttr::Bool(false));
+                snap.attrs
+                    .insert(format!("{name}_host"), BoundAttr::Bool(false));
+                snap.attrs
+                    .insert(format!("{name}_has_bf16_copy"), BoundAttr::Bool(false));
+                snap.attrs
+                    .insert(format!("{name}_has_fp8_copy"), BoundAttr::Bool(false));
+            }
         } else {
             if let Some(decl) = trace.values.get(vid.0 as usize)
                 && let poem_ir::Def::Cache(c) = decl.def
@@ -4028,9 +4083,18 @@ fn populate_tuning_snapshot(
             ("mxfp4_mma_from", t.mxfp4_mma_from),
             ("mxfp4_mma_until", t.mxfp4_mma_until),
             ("mxfp4_mma_per_from", t.mxfp4_mma_per_from),
+            ("mxfp4_staged_from", t.mxfp4_staged_from),
+            ("mxfp4_staged_narrow_until", t.mxfp4_staged_narrow_until),
+            ("mxfp4_run_until", t.mxfp4_run_until),
+            ("mxfp4_cvt_ksplit_until", t.mxfp4_cvt_ksplit_until),
+            ("mxfp4_bf16_from", t.mxfp4_bf16_from),
+            ("mxfp4_fp8_from", t.mxfp4_fp8_from),
+            ("mxfp4_w4a8_from", t.mxfp4_w4a8_from),
             ("mxfp4_grouped_reuse", t.mxfp4_grouped_reuse),
             ("nvfp4_mma_from", t.nvfp4_mma_from),
             ("nvfp4_mma_until", t.nvfp4_mma_until),
+            ("nvfp4_wide_from", t.nvfp4_wide_from),
+            ("nvfp4_w4a4_from", t.nvfp4_w4a4_from),
             ("moe_mega_until", t.moe_mega_until),
             ("moe_mega_bf16_from", t.moe_mega_bf16_from),
             ("qkv_rows_from", t.qkv_rows_from),
@@ -4146,7 +4210,43 @@ fn build_call_snapshot_from_run(
             snap.dtypes.insert(name.clone(), dt);
             snap.rows.insert(name.clone(), rows);
             snap.cols.insert(name.clone(), cols);
-            snap.strides.insert(name, cols);
+            snap.strides.insert(name.clone(), cols);
+            if let Some((repacked, atoms, lanes, scales_dt, has_aux1, is_host)) =
+                run.weight_plane_flags(*vid)
+            {
+                let tbl = run.bank_table(*vid);
+                snap.attrs.insert(
+                    format!("{name}_planes_ok"),
+                    BoundAttr::Bool(!repacked && !lanes),
+                );
+                snap.attrs.insert(
+                    format!("{name}_scales_dtype"),
+                    BoundAttr::Str(format!("{scales_dt:?}").to_lowercase()),
+                );
+                snap.attrs
+                    .insert(format!("{name}_has_aux1"), BoundAttr::Bool(has_aux1));
+                snap.attrs
+                    .insert(format!("{name}_scale_atoms"), BoundAttr::Bool(atoms));
+                snap.attrs
+                    .insert(format!("{name}_streamed"), BoundAttr::Bool(tbl.streams()));
+                snap.attrs
+                    .insert(format!("{name}_tabled"), BoundAttr::Bool(tbl.tabled()));
+                snap.attrs
+                    .insert(format!("{name}_has_hits"), BoundAttr::Bool(tbl.hits != 0));
+                snap.attrs
+                    .insert(format!("{name}_host"), BoundAttr::Bool(is_host));
+                #[cfg(feature = "cuda")]
+                {
+                    snap.attrs.insert(
+                        format!("{name}_has_bf16_copy"),
+                        BoundAttr::Bool(run.mxfp4_bf16_bank(*vid).is_some()),
+                    );
+                    snap.attrs.insert(
+                        format!("{name}_has_fp8_copy"),
+                        BoundAttr::Bool(run.mxfp4_fp8_bank(*vid).is_some()),
+                    );
+                }
+            }
         } else {
             if let Some((_, pool)) = run.kv_table_and_pool(*vid) {
                 #[allow(clippy::useless_conversion)]
@@ -5407,6 +5507,99 @@ mod tests {
 mod rocm_attn_manifest_tests {
     use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
     use poem_ir::{BoundAttr, Dtype, KernelImpl};
+
+    /// gpt-oss-20b's decode on main's kernels: the residual norm on the
+    /// packed row kernel, the attention sink on `sink_rescale`'s math, the
+    /// experts' bias sum on `moe_bias_sum` over the placed bias bank.
+    #[test]
+    fn rocm_gpt_oss_norm_sink_and_bias_sum_take_mains_kernels() {
+        let specs = poem_compiler::kernels::builtin_specs("rocm");
+        let cfg = |sym: &str| match &specs
+            .iter()
+            .find(|s| s.symbol == sym)
+            .unwrap_or_else(|| panic!("rocm catalog missing `{sym}`"))
+            .impl_
+        {
+            KernelImpl::PoemConfigure(cfg) => cfg.clone(),
+            _ => panic!("`{sym}` must be PoemConfigure"),
+        };
+        let dev = DevSnapshot {
+            target: "rocm".to_owned(),
+            sm_major: 9,
+            sm_minor: 4,
+            sm_count: 304,
+            max_smem: 65536,
+            max_smem_optin: 65536,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
+            rows_vec: false,
+        };
+        let entry = |sym: &str, slots: &[(&str, Dtype, u32)], attrs: &[(&str, BoundAttr)]| {
+            let mut call = CallSnapshot {
+                symbol: sym.to_owned(),
+                bucket_rows: 1,
+                ..Default::default()
+            };
+            for (slot, dt, cols) in slots {
+                call.dtypes.insert((*slot).into(), *dt);
+                call.cols.insert((*slot).into(), *cols);
+            }
+            for (name, v) in attrs {
+                call.attrs.insert((*name).into(), v.clone());
+            }
+            let plan = eval_configure_variants(&cfg(sym), &call, &dev)
+                .expect("configure evaluates")
+                .unwrap_or_else(|| panic!("`{sym}` declined gpt-oss's shape"));
+            match &plan.passes[0] {
+                poem_ir::PassOp::Launch(p) => p.entry.clone(),
+                other => panic!("expected a launch, got {other:?}"),
+            }
+        };
+        let b = Dtype::Bf16;
+        assert_eq!(
+            entry(
+                "fused.residual_add_rmsnorm",
+                &[
+                    ("x", b, 2880),
+                    ("y", b, 2880),
+                    ("weight", b, 2880),
+                    ("y_out", b, 2880),
+                    ("out", b, 2880)
+                ],
+                &[("eps", BoundAttr::F32(1e-5))],
+            ),
+            "::pie::elemwise::residual_add_rmsnorm<::pie::bf16, 256, false>"
+        );
+        assert_eq!(
+            entry(
+                "fused.sink",
+                &[
+                    ("o", b, 64 * 64),
+                    ("lse", Dtype::F32, 64),
+                    ("sink", b, 64),
+                    ("y", b, 64 * 64)
+                ],
+                &[("head_dim", BoundAttr::U32(64))],
+            ),
+            "::pie::attn::pie_sink_rescale<::pie::bf16, ::pie::bf16, 8>"
+        );
+        assert_eq!(
+            entry(
+                "fused.moe_bias_sum",
+                &[
+                    ("x", b, 2880),
+                    ("bias", b, 2880),
+                    ("routes", Dtype::I32, 4),
+                    ("weights", Dtype::F32, 4),
+                    ("y", b, 2880)
+                ],
+                &[],
+            ),
+            "::pie::linear::moe_bias_sum<::pie::bf16>"
+        );
+    }
 
     #[test]
     fn rocm_attn_paged_decode_selects_mfma_and_prefill_selects_mfma_with_k1_fallback() {
