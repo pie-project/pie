@@ -1699,6 +1699,7 @@ impl Run<'_> {
         let Some(experts) = fill.experts(param) else {
             return Ok(());
         };
+        let routes_value = routes;
         let routes = self.tensor(routes)?;
         let count = routes.rows as usize * routes.width as usize;
         if count == 0 {
@@ -1713,6 +1714,11 @@ impl Run<'_> {
                 routes.dtype,
             );
             return crate::kernels_metal::gather::concat_cols(self.ctx(), &[routes], staged);
+        }
+        // The layer's other bank over the same routes: its experts were
+        // seated with the first (a slot holds every bank of its layer).
+        if self.seat_once(routes_value) {
+            return Ok(());
         }
         let bytes = self.host_read(OP, routes, count * 4)?;
         let picked: Vec<i32> = bytes

@@ -313,6 +313,10 @@ pub struct Run<'c> {
     /// What seats a routed bank's experts by this fire's routes
     /// ([`ExpertFill`]); `None` where the pool seats every expert.
     expert_fill: Option<&'c dyn ExpertFill>,
+    /// The routes (value, region, run, tail) whose experts were seated last:
+    /// a slot holds every bank of its layer, so the layer's other selects
+    /// over the same routes need no second readback.
+    seated_routes: std::cell::Cell<Option<(u32, u32, u32, bool)>>,
     /// The tensor-parallel group this walk's collectives exchange through.
     #[cfg(target_vendor = "apple")]
     tp: Option<&'c crate::tp::TpGroup>,
@@ -499,6 +503,7 @@ impl<'c> Run<'c> {
             host_comm: None,
             host_staging: None,
             expert_fill: None,
+            seated_routes: std::cell::Cell::new(None),
             #[cfg(target_vendor = "apple")]
             tp: None,
             tp_rank: 0,
@@ -568,6 +573,18 @@ impl<'c> Run<'c> {
 
     pub(crate) fn expert_fill(&self) -> Option<&'c dyn ExpertFill> {
         self.expert_fill
+    }
+
+    /// Marks `routes` seated at the walk's place, answering whether they
+    /// already were (see `seated_routes`).
+    pub(crate) fn seat_once(&self, routes: ValueId) -> bool {
+        let key = (
+            routes.0,
+            self.place.region.get(),
+            self.place.run.get(),
+            self.place.tail.get(),
+        );
+        self.seated_routes.replace(Some(key)) == Some(key)
     }
 
     /// A shared (host-visible) buffer of at least `bytes`, bound: the handle
