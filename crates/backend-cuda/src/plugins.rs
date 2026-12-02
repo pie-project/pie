@@ -6585,6 +6585,7 @@ mod rocm_attn_manifest_tests {
         //    selectable by `kernels/rocm/linear/linear.poem` across catalog decode shapes.
         let norm_mm_cfg = find_cfg("fused.residual_add_rmsnorm_matmul");
         let norm_mlp_cfg = find_cfg("fused.residual_add_rmsnorm_matmul_swiglu_matmul");
+        let prenorm_mlp_cfg = find_cfg("fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul");
         let plain_mlp_cfg = find_cfg("fused.matmul_swiglu_matmul");
 
         let proj_shapes: &[(u32, u32)] = &[
@@ -6762,15 +6763,48 @@ mod rocm_attn_manifest_tests {
         );
         // Gemma 4's normed GEGLU MLP past four rows (K 2560, past the
         // turned kernel's 2048): the gate_up on the normed whole-product
-        // kernel, as main's quad route ran it.
-        for &m in &[5u32, 6, 7, 8] {
+        // kernel, as main's quad route ran it; behind its post-norm residual
+        // (the fused sublayer norm), on the kernel that stages that norm too.
+        for (&m, pre) in [1u32, 2, 3, 5, 6, 7, 8]
+            .iter()
+            .flat_map(|m| [(m, false), (m, true)])
+        {
             let (k, inter, n) = (2560u32, 10_240u32, 2560u32);
+            // Past four rows the sublayer norm's rows norm in their own
+            // pass ahead of the plain whole-product skinny.
+            let (symbol, cfg, kernel) = match (pre, m > 4) {
+                (true, true) => (
+                    "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul",
+                    prenorm_mlp_cfg,
+                    "pie_prenorm_rows_bf16",
+                ),
+                (true, false) => (
+                    "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul",
+                    prenorm_mlp_cfg,
+                    "pie_skinny_prenorm_bf16",
+                ),
+                (false, true) => (
+                    "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
+                    norm_mlp_cfg,
+                    "pie_skinny4_norm_bf16",
+                ),
+                (false, false) => (
+                    "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
+                    norm_mlp_cfg,
+                    "pie_skinny_norm_bf16",
+                ),
+            };
             let mut call = CallSnapshot {
-                symbol: "fused.residual_add_rmsnorm_matmul_swiglu_matmul".to_owned(),
+                symbol: symbol.to_owned(),
                 bucket_rows: m,
                 ..Default::default()
             };
-            for (slot, cols) in [
+            let pre_slots: &[(&str, u32)] = if pre {
+                &[("pre_weight", k), ("t", k)]
+            } else {
+                &[]
+            };
+            for &(slot, cols) in [
                 ("x", k),
                 ("y", k),
                 ("weight", k),
@@ -6779,9 +6813,15 @@ mod rocm_attn_manifest_tests {
                 ("y_out", k),
                 ("out", k),
                 ("z", n),
-            ] {
+            ]
+            .iter()
+            .chain(pre_slots)
+            {
                 call.dtypes.insert(slot.into(), Dtype::Bf16);
                 call.cols.insert(slot.into(), cols);
+            }
+            if pre {
+                call.attrs.insert("pre_eps".into(), BoundAttr::F32(1e-6));
             }
             call.attrs.insert("plus_one".into(), BoundAttr::Bool(false));
             call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
@@ -6789,22 +6829,46 @@ mod rocm_attn_manifest_tests {
                 .insert("intermediate".into(), BoundAttr::U32(inter));
             call.attrs
                 .insert("act".into(), BoundAttr::Str("geglu_tanh".into()));
-            let plan = eval_configure_variants(norm_mlp_cfg, &call, &mi300x)
+            let plan = eval_configure_variants(cfg, &call, &mi300x)
                 .expect("gemma norm_mlp configure")
                 .unwrap_or_else(|| panic!("Gemma 4's normed GEGLU MLP serves {m} rows"));
             let poem_ir::PassOp::Launch(first) = &plan.passes[0] else {
                 panic!("Gemma 4 GEGLU gate_up at {m} rows is a launch");
             };
             let first = first.entry.clone();
-            assert_eq!(
-                first,
-                format!("::pie::linear::pie_skinny4_norm_bf16<{m}, 1, 2, 2, 1>"),
-                "Gemma 4 GEGLU gate_up at {m} rows"
-            );
-            assert!(
-                matches!(plan.passes.get(1), Some(poem_ir::PassOp::BlasGemm(_))),
-                "Gemma 4 down at {m} rows on hipBLASLt"
-            );
+            if m > 4 && pre {
+                assert_eq!(
+                    first, "::pie::linear::pie_prenorm_rows_bf16<512, 1>",
+                    "Gemma 4 post-norm residual rows at {m} rows"
+                );
+                let Some(poem_ir::PassOp::Launch(gate_up)) = plan.passes.get(1) else {
+                    panic!("Gemma 4 GEGLU gate_up at {m} rows is a launch");
+                };
+                assert_eq!(
+                    gate_up.entry,
+                    format!("::pie::linear::pie_skinny4_bf16<{m}, 1, 2, 2, false, 1>"),
+                    "Gemma 4 GEGLU gate_up at {m} rows behind its post-norm residual"
+                );
+                assert!(
+                    matches!(plan.passes.get(2), Some(poem_ir::PassOp::BlasGemm(_))),
+                    "Gemma 4 down at {m} rows on hipBLASLt"
+                );
+            } else if m > 4 {
+                assert_eq!(
+                    first,
+                    format!("::pie::linear::{kernel}<{m}, 1, 2, 2, 1>"),
+                    "Gemma 4 GEGLU gate_up at {m} rows ({symbol})"
+                );
+                assert!(
+                    matches!(plan.passes.get(1), Some(poem_ir::PassOp::BlasGemm(_))),
+                    "Gemma 4 down at {m} rows on hipBLASLt"
+                );
+            } else {
+                assert!(
+                    first.starts_with(&format!("::pie::linear::{kernel}<{m}, ")),
+                    "Gemma 4 GEGLU gate_up at {m} rows ({symbol}): {first}"
+                );
+            }
             for op in &plan.passes {
                 if let poem_ir::PassOp::Launch(p) = op {
                     gemma.insert(p.entry.clone());
@@ -6923,6 +6987,14 @@ mod rocm_attn_manifest_tests {
             {
                 src.push_str(&format!(
                     "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, const ::pie::u32* __restrict__, ::pie::u32, int, int, int, float, int, int);\n"
+                ));
+            } else if sym.starts_with("::pie::linear::pie_prenorm_rows_bf16<") {
+                src.push_str(&format!(
+                    "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, const ::pie::u32* __restrict__, ::pie::u32, int, float, int, float, int);\n"
+                ));
+            } else if sym.starts_with("::pie::linear::pie_skinny_prenorm_bf16<") {
+                src.push_str(&format!(
+                    "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, const ::pie::u32* __restrict__, ::pie::u32, int, int, int, float, int, float, int, int);\n"
                 ));
             } else if sym.starts_with("::pie::linear::pie_skinnyt_bf16<") {
                 src.push_str(&format!(

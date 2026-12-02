@@ -47,6 +47,7 @@ flags! {
     ResidualAdd = "fuse.residual_add" => "fused.residual_add",
     ResidualAddRmsnormMatmul = "fuse.residual_add_rmsnorm_matmul" => "fused.residual_add_rmsnorm_matmul",
     ResidualAddRmsnormMatmulSwigluMatmul = "fuse.residual_add_rmsnorm_matmul_swiglu_matmul" => "fused.residual_add_rmsnorm_matmul_swiglu_matmul",
+    RmsnormResidualAddRmsnormMatmulGluMatmul = "fuse.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul" => "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul",
     MatmulSwigluMatmul = "fuse.matmul_swiglu_matmul" => "fused.matmul_swiglu_matmul",
     MatmulGlu = "fuse.matmul_glu" => "fused.matmul_glu",
     Glu = "fuse.glu" => "fused.glu",

@@ -347,6 +347,46 @@ pattern_def(
 )
 
 # ---------------------------------------------------------------------------
+# 10b. fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul: an MLP behind a
+#      post-norm residual (Gemma's): the sublayer's output RMSNormed, added
+#      to the stream, normed again and through the gated MLP. Its own symbol
+#      (not an alt of 10) because it reads one weight and lands one value
+#      more; a backend without it keeps 10 plus 8.
+# ---------------------------------------------------------------------------
+def _pat_rmsnorm_residual_add_rmsnorm_mlp(plus_one, act):
+    def trace(p):
+        p.free("value")
+        p.free("width")
+        p.free("widths")
+        t = rmsnorm(p.rows("x", W), p.weight("pre_weight", [W]), 1e-5)
+        p.export("t", t)
+        y_out = residual_add(t, p.rows("y", W))
+        p.export("y_out", y_out)
+        out = _norm(p, y_out, "weight", plus_one)
+        p.export("out", out)
+        packed = ops.linear.matmul(out, p.weight("gate_up", [2 * W, W]))
+        p.name("packed", packed)
+        h = glu(packed, act, W, None, None, None)
+        p.name("h", h)
+        z = ops.linear.matmul(h, p.weight("down", [W, W]))
+        p.export("z", z)
+    return trace
+
+pattern_def(
+    symbol = "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul",
+    patterns = [
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(False, gating.swiglu()),
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(True, gating.swiglu()),
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(False, gating.geglu_tanh()),
+        _pat_rmsnorm_residual_add_rmsnorm_mlp(True, gating.geglu_tanh()),
+    ],
+    ins = ["x", "y", "pre_weight", "weight", "gate_up", "down", "gu_in_s", "gu_sc", "dn_in_s", "dn_sc"],
+    outs = ["t", "y_out", "out", "z"],
+    attrs = ["pre_eps", "plus_one", "eps", "intermediate", "gu_quant", "dn_quant", "act"],
+    priority = 615,
+)
+
+# ---------------------------------------------------------------------------
 # 11. fused.l2_clip (scaled, bare): each head's vector, times its per-channel
 #     scale where given, scaled down to L2 norm `threshold` where longer.
 # ---------------------------------------------------------------------------

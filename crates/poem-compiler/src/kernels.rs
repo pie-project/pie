@@ -164,6 +164,7 @@ pub fn all_catalog() -> CompiledCatalog {
             pat.symbol.as_str(),
             "fused.residual_add_rmsnorm_matmul"
                 | "fused.residual_add_rmsnorm_matmul_swiglu_matmul"
+                | "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul"
                 | "fused.lse_sink"
         );
         if matches!(
@@ -497,11 +498,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_catalog_loads_all_67_symbols_and_all_backends_with_zero_star_files() {
+    fn builtin_catalog_loads_all_68_symbols_and_all_backends_with_zero_star_files() {
         let pats = builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 67, "expected 67 unique symbols");
+        assert_eq!(unique_syms.len(), 68, "expected 68 unique symbols");
         assert!(builtin_specs("cuda").len() >= 25);
         assert!(builtin_specs("rocm").len() >= 4);
         assert!(builtin_specs("metal").len() >= 5);
@@ -2107,6 +2108,21 @@ mod tests {
                             .insert("weights_first".into(), BoundAttr::Bool(false));
                         call.attrs
                             .insert("gated_shared".into(), BoundAttr::Bool(false));
+                    }
+                    "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul" => {
+                        // Gemma 4 E4B's MLP behind its post-norm residual at
+                        // eight rows, where the ROCm kernel serves it.
+                        call.bucket_rows = 8;
+                        for slot in ["x", "y", "y_out", "out", "t", "weight", "pre_weight"] {
+                            set_slot(&mut call, slot, Dtype::Bf16, 8, 2560);
+                        }
+                        set_slot(&mut call, "gate_up", Dtype::Bf16, 20_480, 2560);
+                        set_slot(&mut call, "down", Dtype::Bf16, 2560, 10_240);
+                        set_slot(&mut call, "z", Dtype::Bf16, 8, 2560);
+                        call.attrs
+                            .insert("intermediate".into(), BoundAttr::U32(10_240));
+                        call.attrs
+                            .insert("act".into(), BoundAttr::Str("geglu_tanh".into()));
                     }
                     _ => {}
                 }

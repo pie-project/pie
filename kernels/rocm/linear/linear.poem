@@ -44,8 +44,14 @@ _ROCM_QUAD_MIN_ROWS = 8192
 _ROCM_QUAD_SPLIT_K = 12288
 _ROCM_SKINNY_LDS = 65536
 
-def _rocm_skinny4_epi(call, dev, epi, out, n, cap, m, k):
-    glu = epi == 2
+# `io` names the operands ([weight, activation, output, activation windowed,
+# output windowed]; the call's `w`, `act` and `out` by default), `glu`
+# whether the store gates a packed bank (GEGLU's epilogue by default).
+def _rocm_skinny4_epi(call, dev, epi, out, n, cap, m, k, io = None, glu = None):
+    if glu == None:
+        glu = epi == 2
+    if io == None:
+        io = [IN("w", offset = False), IN("act"), OUT(out), 1, 1]
     rows = 2 * n if glu else n
     if k <= 0 or n <= 0 or k % 8 != 0 or rows < _ROCM_QUAD_MIN_ROWS:
         return None
@@ -67,19 +73,7 @@ def _rocm_skinny4_epi(call, dev, epi, out, n, cap, m, k):
         grid = [grid, 1, 1],
         block = [64, waves, 1],
         shared_mem_bytes = smem,
-        args = [
-            IN("w", offset = False),
-            IN("act"),
-            OUT(out),
-            WINDOW,
-            LIVE_ROWS,
-            n,
-            k,
-            waves,
-            cap,
-            1,
-            1,
-        ],
+        args = io[:3] + [WINDOW, LIVE_ROWS, n, k, waves, cap] + io[3:],
     )
 
 def _rocm_skinny_epi(call, dev, epi, out, n, cap):
@@ -425,48 +419,93 @@ def _rocm_mlp_down(m, n, inter, cus):
 # on the whole-product skinny, the residual add and RMSNorm staging its rows
 # and the gating in its store (main's gemv.rs quad route for Gemma 4's
 # GEGLU), into scratch; the down pass on hipBLASLt or the skinny kernel.
-def _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi):
+# Under `pre` (the post-norm residual's sublayer norm ahead of the residual
+# add) the rows norm first, a block each, into scratch past the gated rows:
+# staged in every block of the product, the two norms' reductions held its
+# weight stream back longer than the separate pass takes.
+def _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
     if k <= 0 or k % 8 != 0 or k // 8 > 1024 or 2 * inter < _ROCM_QUAD_MIN_ROWS:
         return None
     cus = max(dev.sm_count, 1)
-    ks = 2 if k >= _ROCM_QUAD_SPLIT_K else 1
-    red = 12 * ((m + 3) // 4) * 2 * 64 if ks > 1 else 0
-    smem = m * (k // 8 + 1) * 16 + max(red, m * 16)
-    if smem > _ROCM_SKINNY_LDS:
-        return None
     eps = call.attr("eps", 1e-5)
     plus_one = 1 if call.attr("plus_one", False) else 0
-    gate_up = launch(
-        source = "gemv.hip",
-        entry = "::pie::linear::pie_skinny4_norm_bf16<{}, 1, 2, {}, {}>".format(m, epi, ks),
-        grid = [cus, 1, 1],
-        block = [64, 12, 1],
-        shared_mem_bytes = smem,
-        args = [
-            IN("gate_up", offset = False),
-            IN("x"),
-            IN("y"),
-            IN("weight", offset = False),
-            OUT("y_out"),
-            OUT("out"),
-            SCRATCH,
-            WINDOW,
-            LIVE_ROWS,
-            inter,
-            k,
-            12,
-            eps,
-            plus_one,
-            0,
-        ],
-    )
+    gated = m * inter * 2
+    if pre:
+        packs = k // 8
+        block = 64
+        for _ in range(3):
+            if block < packs:
+                block = block * 2
+        ppt = (packs + block - 1) // block
+        if ppt > 4:
+            return None
+        norm = launch(
+            source = "gemv.hip",
+            entry = "::pie::linear::pie_prenorm_rows_bf16<{}, {}>".format(block, ppt),
+            grid = [m, 1, 1],
+            block = [block, 1, 1],
+            args = [
+                IN("x"),
+                IN("y"),
+                IN("pre_weight", offset = False),
+                IN("weight", offset = False),
+                OUT("t"),
+                OUT("y_out"),
+                OUT("out"),
+                SCRATCH_AT(gated),
+                WINDOW,
+                LIVE_ROWS,
+                k,
+                call.attr("pre_eps", 1e-5),
+                0,
+                eps,
+                plus_one,
+            ],
+        )
+        io = [IN("gate_up", offset = False), SCRATCH_AT(gated), SCRATCH, 0, 0]
+        gate_up = _rocm_skinny4_epi(call, dev, epi, None, inter, 0.0, m, k, io = io, glu = True)
+        if gate_up == None:
+            return None
+        passes = [norm, gate_up]
+        scratch = gated + m * k * 2
+    else:
+        ks = 2 if k >= _ROCM_QUAD_SPLIT_K else 1
+        red = 12 * ((m + 3) // 4) * 2 * 64 if ks > 1 else 0
+        smem = m * (k // 8 + 1) * 16 + max(red, m * 16)
+        if smem > _ROCM_SKINNY_LDS:
+            return None
+        passes = [launch(
+            source = "gemv.hip",
+            entry = "::pie::linear::pie_skinny4_norm_bf16<{}, 1, 2, {}, {}>".format(m, epi, ks),
+            grid = [cus, 1, 1],
+            block = [64, 12, 1],
+            shared_mem_bytes = smem,
+            args = [
+                IN("gate_up", offset = False),
+                IN("x"),
+                IN("y"),
+                IN("weight", offset = False),
+                OUT("y_out"),
+                OUT("out"),
+                SCRATCH,
+                WINDOW,
+                LIVE_ROWS,
+                inter,
+                k,
+                12,
+                eps,
+                plus_one,
+                0,
+            ],
+        )]
+        scratch = gated
     # A short bank over a gated row past the LDS reads it from L2 on the
     # skinny kernel, where hipBLASLt (main's route there) runs it faster.
-    if m * inter * 2 > _ROCM_SKINNY_LDS and n < _ROCM_QUAD_MIN_ROWS:
+    if gated > _ROCM_SKINNY_LDS and n < _ROCM_QUAD_MIN_ROWS:
         down = blas_gemm("SCRATCH", "down", "z", m, n, inter)
     else:
         down = _rocm_mlp_down(m, n, inter, cus)
-    return plan(passes = [gate_up, down], scratch_bytes = m * inter * 2)
+    return plan(passes = passes + [down], scratch_bytes = scratch)
 
 # The gate_up pass's epilogue for the MLP's gating (`act`, the patterns'
 # alts): SwiGLU 1, GEGLU (tanh) 2; any other gating declines.
@@ -504,6 +543,13 @@ def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
         if turned != None:
             return turned
         return _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi)
+    return _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi)
+
+# One to four rows of a normed MLP: the gate_up on the skinny kernel, the
+# residual add and RMSNorm (under `pre`, the sublayer norm ahead of them too)
+# staging its rows and the gating in its store, into scratch; the down pass
+# on the skinny kernel.
+def _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre = False):
     if m <= 0 or m > 4 or k <= 0 or inter <= 0 or n <= 0 or k % 8 != 0 or inter % 8 != 0 or k > 8192:
         return None
     if m * k * 2 + m * 16 > 65536:
@@ -519,29 +565,21 @@ def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
     smem2 = 0 if act_g2 else (m * inter * 2)
     eps = call.attr("eps", 1e-5)
     plus_one = 1 if call.attr("plus_one", False) else 0
+    if pre:
+        name = "pie_skinny_prenorm_bf16"
+        rows = [IN("x"), IN("y"), IN("pre_weight", offset = False), IN("weight", offset = False), OUT("t")]
+        norm = [call.attr("pre_eps", 1e-5), 0, eps, plus_one]
+    else:
+        name = "pie_skinny_norm_bf16"
+        rows = [IN("x"), IN("y"), IN("weight", offset = False)]
+        norm = [eps, plus_one]
     pass1 = launch(
         source = "gemv.hip",
-        entry = "::pie::linear::pie_skinny_norm_bf16<{}, {}, {}, {}>".format(m, yt1, unrl1, epi),
+        entry = "::pie::linear::{}<{}, {}, {}, {}>".format(name, m, yt1, unrl1, epi),
         grid = [grid1, 1, 1],
         block = [64, bw1, 1],
         shared_mem_bytes = m * k * 2,
-        args = [
-            IN("gate_up", offset = False),
-            IN("x"),
-            IN("y"),
-            IN("weight", offset = False),
-            OUT("y_out"),
-            OUT("out"),
-            SCRATCH,
-            WINDOW,
-            LIVE_ROWS,
-            inter,
-            k,
-            min(waves1, bw1),
-            eps,
-            plus_one,
-            0,
-        ],
+        args = [IN("gate_up", offset = False)] + rows + [OUT("y_out"), OUT("out"), SCRATCH, WINDOW, LIVE_ROWS, inter, k, min(waves1, bw1)] + norm + [0],
     )
     pass2 = launch(
         source = "gemv.hip",
@@ -571,6 +609,39 @@ kernel(
     stage = "pre",
     forbids_aliasing = True,
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_rmsnorm_mlp_bf16)],
+)
+
+# An MLP behind a post-norm residual (Gemma's): up to four rows, and five to
+# eight the turned kernel declines, stage the sublayer norm, residual add and
+# MLP norm in the skinny gate_up. Elsewhere it declines to the residual's own
+# cover and the normed MLP's.
+def _rocm_rmsnorm_residual_add_rmsnorm_mlp_bf16(call, dev):
+    epi = _rocm_mlp_epi(call)
+    if epi == None:
+        return None
+    if call.attr("gu_quant") != None or call.attr("dn_quant") != None:
+        return None
+    for slot in ["y", "pre_weight", "weight", "gate_up", "down"]:
+        if not call.has(slot) or call.dtype(slot) != dtype.bf16:
+            return None
+    m = call.bucket_rows
+    k = call.cols("x")
+    inter = call.attr("intermediate", 0)
+    n = call.cols("z")
+    if m <= 4:
+        return _rocm_skinny_norm_mlp(call, dev, m, k, inter, n, epi, pre = True)
+    if m > 8 or inter <= 0 or n <= 0 or inter % 8 != 0 or 2 * inter >= 65536:
+        return None
+    if _rocm_turned_norm_mlp(call, dev, m, k, inter, n) != None:
+        return None
+    return _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi, pre = True)
+
+kernel(
+    "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul",
+    target = "rocm",
+    stage = "pre",
+    forbids_aliasing = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_rmsnorm_residual_add_rmsnorm_mlp_bf16)],
 )
 
 def _rocm_matmul_swiglu_matmul_bf16(call, dev):

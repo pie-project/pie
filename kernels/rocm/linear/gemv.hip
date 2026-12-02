@@ -130,7 +130,9 @@ __device__ __forceinline__ void skinny_put(bf16* out, long long at, float v) {
 // then `h · rsqrt(mean(h²) + eps) · w` (w + 1 under `plus_one`; landed in
 // `out` by the first block too, for the rows' other readers), each rounded
 // to bf16 as `ResidualAddRmsnorm` lands them. Every block norms its own
-// copy; none waits on another.
+// copy; none waits on another. A PRE stage norms `x` first,
+// `x · rsqrt(mean(x²) + pre_eps) · pre_w` rounded to bf16 as `Rmsnorm` lands
+// it (landed in `t_out` by the first block where given), and adds that.
 struct SkinnyNorm {
     const bf16* x;
     const bf16* y;
@@ -139,6 +141,10 @@ struct SkinnyNorm {
     bf16* out;
     float eps;
     int plus_one;
+    const bf16* pre_w = nullptr;
+    bf16* t_out = nullptr;
+    float pre_eps = 0.f;
+    int pre_plus_one = 0;
 };
 
 // Stages `ROWS` rows normed as `SkinnyNorm` says into `dst`, a row every
@@ -147,13 +153,15 @@ struct SkinnyNorm {
 // `residual_add_rmsnorm`'s packed path sums it, so a product over them lands
 // the unfused path's bits. `t` of `threads` is the calling thread; `sums`
 // is LDS for ROWS x kNormGroups floats (a row's first then holds its inverse
-// root). Ends past a barrier.
+// root). Ends past a barrier. Under PRE `pre` is `SkinnyNorm`'s pre-norm
+// and `sums` holds ROWS floats more, the rows' pre-norm inverse roots.
 constexpr int kNormBlock = 256, kNormPpt = 4, kNormGroups = kNormBlock / kWave;
-template <int ROWS, bool WINDOWED = false>
+template <int ROWS, bool WINDOWED = false, bool PRE = false>
 __device__ __forceinline__ void skinny_norm_stage(const bf16* __restrict__ nx, const bf16* __restrict__ ny,
                                                   const bf16* __restrict__ nw, bf16* __restrict__ ny_out,
                                                   bf16* __restrict__ nout, float eps, int plus_one, int K, int pitch,
-                                                  int t, int threads, b128* dst, float* sums, int live_rows = ROWS) {
+                                                  int t, int threads, b128* dst, float* sums, int live_rows = ROWS,
+                                                  const SkinnyNorm pre = {}) {
     if constexpr (WINDOWED) {
         if (live_rows <= 0) return;
         if (live_rows > ROWS) live_rows = ROWS;
@@ -165,6 +173,48 @@ __device__ __forceinline__ void skinny_norm_stage(const bf16* __restrict__ nx, c
     const b128* wg = reinterpret_cast<const b128*>(nw);
     b128* og = reinterpret_cast<b128*>(ny_out);
     const int live = (min(packs, kNormBlock) + kWave - 1) / kWave, span = live * kWave;
+    float* pre_inv = sums + ROWS * kNormGroups;
+    if constexpr (PRE) {
+        for (int i = t; i < ROWS * kNormGroups; i += threads)
+            if (i % kNormGroups >= live) sums[i] = 0.f;
+        for (int item = t; item < ROWS * span; item += threads) {
+            int row = 0;
+            int v = item;
+            if constexpr (ROWS > 1) {
+                row = item / span;
+                v = item - row * span;
+            }
+            float local = 0.f;
+            bool active = true;
+            if constexpr (WINDOWED && ROWS > 1) {
+                active = row < live_rows;
+            }
+            if (active) {
+#pragma unroll
+                for (int p = 0; p < kNormPpt; ++p) {
+                    const int i = v + p * kNormBlock;
+                    if (i < packs) {
+                        const b128 xv = xg[row * packs + i];
+                        const bf16* xe = reinterpret_cast<const bf16*>(&xv);
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const float h = to_f32(xe[e]);
+                            local = fmaf(h, h, local);
+                        }
+                    }
+                }
+            }
+            const float total = wave_sum(local);
+            if (l == 0) sums[row * kNormGroups + v / kWave] = total;
+        }
+        __syncthreads();
+        if (t < ROWS) {
+            float total = 0.f;
+            for (int w = 0; w < kNormGroups; ++w) total += sums[t * kNormGroups + w];
+            pre_inv[t] = rsqrtf(total / static_cast<float>(K) + pre.pre_eps);
+        }
+        __syncthreads();
+    }
     for (int i = t; i < ROWS * kNormGroups; i += threads)
         if (i % kNormGroups >= live) sums[i] = 0.f;
     for (int item = t; item < ROWS * span; item += threads) {
@@ -185,7 +235,20 @@ __device__ __forceinline__ void skinny_norm_stage(const bf16* __restrict__ nx, c
                 const int i = v + p * kNormBlock;
                 if (i < packs) {
                     const int g = row * packs + i;
-                    const b128 xv = xg[g], yv = yg[g];
+                    b128 xv = xg[g];
+                    const b128 yv = yg[g];
+                    if constexpr (PRE) {
+                        const float inv = pre_inv[row];
+                        const b128 pv = reinterpret_cast<const b128*>(pre.pre_w)[i];
+                        bf16* xm = reinterpret_cast<bf16*>(&xv);
+                        const bf16* pe = reinterpret_cast<const bf16*>(&pv);
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const float w = to_f32(pe[e]) + (pre.pre_plus_one ? 1.f : 0.f);
+                            xm[e] = from_f32<bf16>(to_f32(xm[e]) * inv * w);
+                        }
+                        if (blockIdx.x == 0 && pre.t_out != nullptr) reinterpret_cast<b128*>(pre.t_out)[g] = xv;
+                    }
                     const bf16* xe = reinterpret_cast<const bf16*>(&xv);
                     const bf16* ye = reinterpret_cast<const bf16*>(&yv);
                     b128 hv;
@@ -252,12 +315,13 @@ __device__ __forceinline__ void skinny_norm_stage(const SkinnyNorm norm, int K, 
 }
 
 template <int ROWS, int YT, int UNRL, int EPI = kSkinnyStore, bool ACT_G = false, bool NORM = false,
-          bool WINDOWED = false>
+          bool WINDOWED = false, bool PRE = false>
 __device__ __forceinline__ void skinny_bf16_body(const bf16* __restrict__ weight, const bf16* __restrict__ act,
                                                  bf16* __restrict__ out, int N, int K, int waves, float cap,
                                                  const bf16* __restrict__ nx, const bf16* __restrict__ ny,
                                                  const bf16* __restrict__ nw, bf16* __restrict__ ny_out,
-                                                 bf16* __restrict__ nout, float eps, int plus_one, int live_rows) {
+                                                 bf16* __restrict__ nout, float eps, int plus_one, int live_rows,
+                                                 const SkinnyNorm pre = {}) {
     constexpr bool SWIGLU = EPI == kSkinnySwiglu || EPI == kSkinnyGeglu;  // two weight rows a column
     constexpr int WR = SWIGLU ? 2 * YT : YT;  // weight rows a wavefront streams
     static_assert(!NORM || !ACT_G, "a normed activation stages in LDS");
@@ -291,9 +355,9 @@ __device__ __forceinline__ void skinny_bf16_body(const bf16* __restrict__ weight
         }
     }
     if constexpr (NORM) {
-        __shared__ float sums[ROWS * kNormGroups];
-        skinny_norm_stage<ROWS, WINDOWED>(nx, ny, nw, ny_out, nout, eps, plus_one, K, packs, wave * kWave + l,
-                                          blockDim.y * kWave, act_s, sums, live_rows);
+        __shared__ float sums[ROWS * kNormGroups + (PRE ? ROWS : 0)];
+        skinny_norm_stage<ROWS, WINDOWED, PRE>(nx, ny, nw, ny_out, nout, eps, plus_one, K, packs, wave * kWave + l,
+                                               blockDim.y * kWave, act_s, sums, live_rows, pre);
     } else if constexpr (!ACT_G) {
         if constexpr (WINDOWED && ROWS > 1) {
             const int live_packs = live_rows * packs;
@@ -446,6 +510,50 @@ __global__ __launch_bounds__(1024) void pie_skinny_norm_bf16(
         (y_out != nullptr) ? (y_out + k_off) : nullptr,
         (norm_out != nullptr) ? (norm_out + k_off) : nullptr,
         eps, plus_one, live);
+}
+
+// `pie_skinny_norm_bf16` with `x` RMSNormed ahead of the residual add (by
+// `pre_w`, `pre_eps`, `pre_plus_one`; the normed rows landed in `t_out` by
+// the first block where given): one to four rows of an MLP's gate_up behind
+// a post-norm residual.
+template <int ROWS, int YT, int UNRL, int EPI = kSkinnyStore>
+__global__ __launch_bounds__(1024) void pie_skinny_prenorm_bf16(
+    const bf16* __restrict__ weight,
+    const bf16* __restrict__ x,
+    const bf16* __restrict__ y,
+    const bf16* __restrict__ pre_w,
+    const bf16* __restrict__ norm_w,
+    bf16* __restrict__ t_out,
+    bf16* __restrict__ y_out,
+    bf16* __restrict__ norm_out,
+    bf16* __restrict__ out,
+    const u32* __restrict__ win,
+    u32 host_live_rows,
+    int N,
+    int K,
+    int waves,
+    float pre_eps,
+    int pre_plus_one,
+    float eps,
+    int plus_one,
+    int out_uses_win
+) {
+    const int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
+    if (live <= 0) return;
+    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
+    const long long k_off = row_off * static_cast<long long>(K);
+    const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
+    SkinnyNorm pre{};
+    pre.pre_w = pre_w;
+    pre.t_out = (t_out != nullptr) ? (t_out + k_off) : nullptr;
+    pre.pre_eps = pre_eps;
+    pre.pre_plus_one = pre_plus_one;
+    skinny_bf16_body<ROWS, YT, UNRL, EPI, false, true, true, true>(
+        weight, nullptr, out + n_off, N, K, waves, 0.f,
+        x + k_off, y + k_off, norm_w,
+        (y_out != nullptr) ? (y_out + k_off) : nullptr,
+        (norm_out != nullptr) ? (norm_out + k_off) : nullptr,
+        eps, plus_one, live, pre);
 }
 
 template <int ROWS, int YT, int UNRL, int EPI = kSkinnyStore, bool ACT_G = false>
@@ -715,6 +823,112 @@ __global__ __launch_bounds__(1024) void pie_skinny4_norm_bf16(
     const SkinnyNorm norm{x + k_off, y + k_off, norm_w, (y_out != nullptr) ? (y_out + k_off) : nullptr,
                           (norm_out != nullptr) ? (norm_out + k_off) : nullptr, eps, plus_one};
     skinny4_bf16_body<ROWS, G, UNRL, EPI, false, KS, true>(weight, nullptr, out + n_off, N, K, waves, 0.f, live, norm);
+}
+
+// A post-norm residual's rows ahead of a product, one block a row: `x`
+// RMSNormed by `pre_w` (landed in `t_out` where given), added to `y` (landed
+// in `y_out`), RMSNormed again by `norm_w` (landed in `norm_out` where
+// given, and in `rows`, packed from row 0 for the product to read), each
+// rounded to bf16 as the unfused ops land them. PPT packs a thread.
+template <int BLOCK, int PPT>
+__global__ __launch_bounds__(BLOCK) void pie_prenorm_rows_bf16(
+    const bf16* __restrict__ x,
+    const bf16* __restrict__ y,
+    const bf16* __restrict__ pre_w,
+    const bf16* __restrict__ norm_w,
+    bf16* __restrict__ t_out,
+    bf16* __restrict__ y_out,
+    bf16* __restrict__ norm_out,
+    bf16* __restrict__ rows,
+    const u32* __restrict__ win,
+    u32 host_live_rows,
+    int K,
+    float pre_eps,
+    int pre_plus_one,
+    float eps,
+    int plus_one
+) {
+    __shared__ float part[2][BLOCK / kWave];
+    const int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
+    const int r = static_cast<int>(blockIdx.x);
+    const int packs = K / 8, tid = static_cast<int>(threadIdx.x), w = tid / kWave;
+    if (r >= live) {
+        // A row past the live ones reads as zeros to a product that streams
+        // its activation from memory.
+        b128* zero = reinterpret_cast<b128*>(rows) + static_cast<long long>(r) * packs;
+        for (int i = tid; i < packs; i += BLOCK) zero[i] = b128{};
+        return;
+    }
+    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
+    const long long at = (row_off + r) * static_cast<long long>(packs);
+    const b128* xg = reinterpret_cast<const b128*>(x) + at;
+    const b128* yg = reinterpret_cast<const b128*>(y) + at;
+    auto block_sum = [&](float v, int slot) {
+        v = wave_sum(v);
+        if (lane() == 0) part[slot][w] = v;
+        __syncthreads();
+        float total = 0.f;
+#pragma unroll
+        for (int i = 0; i < BLOCK / kWave; ++i) total += part[slot][i];
+        return total;
+    };
+    b128 held[PPT];
+    float ss = 0.f;
+#pragma unroll
+    for (int p = 0; p < PPT; ++p) {
+        const int i = tid + p * BLOCK;
+        if (i < packs) {
+            held[p] = xg[i];
+            const bf16* e = reinterpret_cast<const bf16*>(&held[p]);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float v = to_f32(e[j]);
+                ss = fmaf(v, v, ss);
+            }
+        }
+    }
+    const float inv1 = rsqrtf(block_sum(ss, 0) / static_cast<float>(K) + pre_eps);
+    float hs = 0.f;
+#pragma unroll
+    for (int p = 0; p < PPT; ++p) {
+        const int i = tid + p * BLOCK;
+        if (i < packs) {
+            const b128 pv = reinterpret_cast<const b128*>(pre_w)[i], yv = yg[i];
+            bf16* e = reinterpret_cast<bf16*>(&held[p]);
+            const bf16* pe = reinterpret_cast<const bf16*>(&pv);
+            const bf16* ye = reinterpret_cast<const bf16*>(&yv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float wt = to_f32(pe[j]) + (pre_plus_one ? 1.f : 0.f);
+                e[j] = from_f32<bf16>(to_f32(e[j]) * inv1 * wt);
+            }
+            if (t_out != nullptr) reinterpret_cast<b128*>(t_out)[at + i] = held[p];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                e[j] = from_f32<bf16>(to_f32(ye[j]) + to_f32(e[j]));
+                const float h = to_f32(e[j]);
+                hs += h * h;
+            }
+            if (y_out != nullptr) reinterpret_cast<b128*>(y_out)[at + i] = held[p];
+        }
+    }
+    const float inv2 = rsqrtf(block_sum(hs, 1) / static_cast<float>(K) + eps);
+#pragma unroll
+    for (int p = 0; p < PPT; ++p) {
+        const int i = tid + p * BLOCK;
+        if (i < packs) {
+            const b128 wv = reinterpret_cast<const b128*>(norm_w)[i];
+            bf16* e = reinterpret_cast<bf16*>(&held[p]);
+            const bf16* we = reinterpret_cast<const bf16*>(&wv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float wt = to_f32(we[j]) + (plus_one ? 1.f : 0.f);
+                e[j] = from_f32<bf16>(to_f32(e[j]) * inv2 * wt);
+            }
+            if (norm_out != nullptr) reinterpret_cast<b128*>(norm_out)[at + i] = held[p];
+            reinterpret_cast<b128*>(rows)[static_cast<long long>(r) * packs + i] = held[p];
+        }
+    }
 }
 
 // ------------------------------------------------------------ skinnyt --

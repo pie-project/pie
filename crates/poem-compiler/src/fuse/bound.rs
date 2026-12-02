@@ -1169,6 +1169,51 @@ fn try_bind_builtin(
             )
         }
 
+        "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul" => {
+            let rms = all_rmsnorms(&nodes);
+            let (pre, post) = (rms.first()?, rms.get(1)?);
+            let plus_one = matches!(post.weight, NormWeight::PlusOne(_));
+            let gm = find_glu(&nodes, values)?;
+            let (gu_in_s, gu_sc, gu_q) = matmul_opt_scales(m.op("packed"));
+            let (dn_in_s, dn_sc, dn_q) = matmul_opt_scales(m.op("z"));
+            build(
+                sym,
+                alt,
+                vec![
+                    Some(m.value("x")),
+                    Some(m.value("y")),
+                    Some(m.value("pre_weight")),
+                    Some(m.value("weight")),
+                    Some(m.value("gate_up")),
+                    Some(m.value("down")),
+                    gu_in_s,
+                    gu_sc,
+                    dn_in_s,
+                    dn_sc,
+                ],
+                vec![
+                    Some(m.value("t")),
+                    Some(m.value("y_out")),
+                    Some(m.value("out")),
+                    Some(m.value("z")),
+                ],
+                vec![
+                    BoundAttr::F32(pre.eps),
+                    BoundAttr::Bool(plus_one),
+                    BoundAttr::F32(post.eps),
+                    BoundAttr::U32(gm.intermediate),
+                    quant_str(gu_q),
+                    quant_str(dn_q),
+                    BoundAttr::Str(
+                        match gm.act {
+                            poem_ir::GluAct::GegluTanh => "geglu_tanh",
+                            _ => "swiglu",
+                        }
+                        .into(),
+                    ),
+                ],
+            )
+        }
         // -----------------------------------------------------------------
         // 5. MoE Compound
         // -----------------------------------------------------------------
