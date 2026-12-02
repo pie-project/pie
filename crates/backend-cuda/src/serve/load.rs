@@ -1731,6 +1731,7 @@ impl Shell {
             arming_at_load: false,
             rearming: false,
             arm_only: None,
+            arm_timing_only: false,
             walked_launches: std::collections::HashMap::new(),
             steps: engine::StepShapes::default(),
             walked: std::collections::HashMap::new(),

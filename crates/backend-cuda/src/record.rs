@@ -1282,7 +1282,10 @@ impl Bodies {
                 // A cold capture refused (something it walks wants making
                 // first): the key warms on its next fire and captures after.
                 match captured {
-                    Err(_) if cold && warmed < WARM_FIRES => {
+                    Err(why) if cold && warmed < WARM_FIRES => {
+                        if crate::serve::diag::on().arm_trace {
+                            eprintln!("[arm-trace] cold capture refused for {key}: {why}");
+                        }
                         self.map.cold_refused.insert(key);
                         return Ok(());
                     }

@@ -245,6 +245,12 @@ const STAGING: [&str; 6] = [
 /// its snapshots and its fold).
 const RING: [&str; 1] = ["copy_runs"];
 
+/// The kernels an extended recurrent fire lays its window layout and copies
+/// rows with (`rs_ext_csr`, `rs_ext_gather`, `rs_ext_land`): preloaded ahead
+/// of arming so cold captures record them without an arming warm walk copying
+/// synthetic rows.
+const RS_EXT: [&str; 3] = ["rs_ext_csr", "rs_ext_gather", "rs_ext_land"];
+
 fn load_all(names: &[&str]) -> Result<(), Error> {
     for name in names {
         kernel(FILE, &format!("::pie::runtime::channel::{name}")).load()?;
@@ -267,6 +273,12 @@ pub fn load_gather_kernels() -> Result<(), Error> {
 /// windowed layers.
 pub fn load_ring_kernels() -> Result<(), Error> {
     load_all(&RING)
+}
+
+/// Loads [`RS_EXT`], as [`load_wave_kernels`] does its own: for a load whose
+/// recurrent layers buffer rows.
+pub fn load_rs_ext_kernels() -> Result<(), Error> {
+    load_all(&RS_EXT)
 }
 
 pub fn pull_validate(
@@ -1019,14 +1031,15 @@ mod preloads {
     /// by the first serving fire that reaches it.
     #[test]
     fn every_fired_kernel_is_preloaded_or_walked() {
-        const WALKED: [&str; 5] = [
-            "mask_from_commit",
-            "rs_scatter",
-            "rs_ext_csr",
-            "rs_ext_gather",
-            "rs_ext_land",
-        ];
-        let held: Vec<&str> = [&super::WAVE[..], &super::STAGING, &super::RING, &WALKED].concat();
+        const WALKED: [&str; 2] = ["mask_from_commit", "rs_scatter"];
+        let held: Vec<&str> = [
+            &super::WAVE[..],
+            &super::STAGING,
+            &super::RING,
+            &super::RS_EXT,
+            &WALKED,
+        ]
+        .concat();
         let mut fired: Vec<&str> = include_str!("channel.rs")
             .split("kernel(FILE, \"::pie::runtime::channel::")
             .skip(1)
