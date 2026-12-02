@@ -2407,11 +2407,11 @@ impl Pools {
         device: &Context,
         handles: &Handles,
         mut caches: Vec<super::streamed::Cache>,
-        ringed: bool,
+        ring: &[bool],
     ) -> Result<()> {
-        for cache in &mut caches {
+        for (at, cache) in caches.iter_mut().enumerate() {
             cache.lay(handles, |bytes| self.run_table(device, bytes))?;
-            if ringed {
+            if ring.get(at).copied().unwrap_or(false) {
                 // The ring's slots and its zero slot, in the tables run.
                 let from = self.table_run.0;
                 let bytes = super::streamed::Cache::ring_bytes_for(&cache.shape);
@@ -2791,7 +2791,8 @@ impl Pools {
     /// of its own; `None` past the pool.
     fn preseat_from(&self, mut first: u32) -> Option<engine::chunk::WeightResidency> {
         let mut resident = Vec::new();
-        for cache in &self.weight_caches {
+        // A ring-filled shape is the engine's own: none of its atoms is seated.
+        for cache in self.weight_caches.iter().filter(|cache| !cache.ringed()) {
             let per_chunk = cache.shape.per_chunk.max(1);
             resident.extend(
                 (0..cache.shape.count).map(|atom| engine::chunk::ResidentWeight {

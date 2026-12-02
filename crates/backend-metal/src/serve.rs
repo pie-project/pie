@@ -1803,19 +1803,58 @@ impl PreparedLoad<'_> {
         // the serving file, into a ring of its own slots in the tables run
         // (each shape's floor), and reads no weight in place: a window over
         // the file the GPU reads is wired, past what memory holds.
-        let shapes: Vec<(u32, u32)> = weight_caches
-            .iter()
-            .map(|cache| (cache.shape.count, cache.shape.per_chunk))
-            .collect();
-        let ringed = boot.residency.weights_held()
-            && !weight_caches.is_empty()
-            && !Pools::seats_every_atom(&layout, &shapes);
+        // Each shape the pool cannot seat whole beside the seats (and the
+        // shapes seated whole before it) is ring-filled: its atoms are
+        // filled from the serving file, at each commit, into a ring of the
+        // engine's own slots in the tables run (the shape's floor), and no
+        // weight is read in place (a window over the file the GPU reads is
+        // wired, past what memory holds). The shapes that fit are seated
+        // whole, the smallest first, so a table that fits stays held while a
+        // routed bank past memory rings.
+        let mut ring = vec![false; weight_caches.len()];
+        if boot.residency.weights_held() && !weight_caches.is_empty() {
+            let chunks = |cache: &crate::store::streamed::Cache| {
+                cache.shape.count.div_ceil(cache.shape.per_chunk.max(1))
+            };
+            let whole = |ring: &[bool], layout: &crate::store::layout::Layout| {
+                let kept: Vec<(u32, u32)> = weight_caches
+                    .iter()
+                    .zip(ring)
+                    .filter(|(_, ringed)| !**ringed)
+                    .map(|(cache, _)| (cache.shape.count, cache.shape.per_chunk))
+                    .collect();
+                Pools::seats_every_atom(layout, &kept)
+            };
+            let mut by_size: Vec<usize> = (0..weight_caches.len()).collect();
+            by_size.sort_by_key(|&at| std::cmp::Reverse(chunks(&weight_caches[at])));
+            // Ring the largest shapes until the rest seat whole; laying the
+            // rings takes chunks of the pool, so check again after each lay.
+            let mut next = by_size.into_iter();
+            while !whole(&ring, &layout) {
+                let Some(at) = next.next() else { break };
+                ring[at] = true;
+                let ring_bytes: u64 = weight_caches
+                    .iter()
+                    .zip(&ring)
+                    .filter(|(_, ringed)| **ringed)
+                    .map(|(cache, _)| crate::store::streamed::Cache::ring_bytes_for(&cache.shape))
+                    .sum();
+                let ring_chunks =
+                    u32::try_from(ring_bytes.div_ceil(rows.chunk_bytes.max(1))).unwrap_or(u32::MAX);
+                (paging, pool_bytes, layout) =
+                    room(tables_chunks.saturating_add(ring_chunks)).lay()?;
+            }
+        }
+        let ringed = ring.iter().any(|r| *r);
         if ringed {
             // Until a commit seats the atoms it reads, a ring slot no atom
             // fills reads the zero slot: such a load is refused by name,
             // never served.
             if let Some(cache) = weight_caches
                 .iter()
+                .zip(&ring)
+                .filter(|(_, ringed)| **ringed)
+                .map(|(cache, _)| cache)
                 .find(|cache| !RING_SEATED.contains(&cache.shape.kind))
             {
                 return Err(Fault::Residency(format!(
@@ -1827,13 +1866,14 @@ impl PreparedLoad<'_> {
             }
             let ring_bytes: u64 = weight_caches
                 .iter()
-                .map(|cache| crate::store::streamed::Cache::ring_bytes_for(&cache.shape))
+                .zip(&ring)
+                .filter(|(_, ringed)| **ringed)
+                .map(|(cache, _)| crate::store::streamed::Cache::ring_bytes_for(&cache.shape))
                 .sum();
             let ring_chunks =
                 u32::try_from(ring_bytes.div_ceil(rows.chunk_bytes.max(1))).unwrap_or(u32::MAX);
             model_bytes.set(model_bytes.get() + u64::from(ring_chunks) * rows.chunk_bytes);
-            (paging, pool_bytes, layout) = room(tables_chunks.saturating_add(ring_chunks)).lay()?;
-            for cache in &weight_caches {
+            for (cache, _) in weight_caches.iter().zip(&ring).filter(|(_, r)| **r) {
                 tracing::info!(
                     "{}: ring-filled, a ring of {} slots of {} bytes: the pool cannot seat its {} \
                      atoms beside the seats, so each commit's atoms are filled from the serving \
@@ -1960,7 +2000,7 @@ impl PreparedLoad<'_> {
             scratch.bytes(),
         )?;
         scratch.seat(arena.store().clone(), arena.scratch_at());
-        pools.seat_weights(&device, &handles, weight_caches, ringed)?;
+        pools.seat_weights(&device, &handles, weight_caches, &ring)?;
         weights.lay_banks(&handles, |bytes| pools.run_table(&device, bytes))?;
         if scratch.constant_bytes() > 0 {
             scratch.lay_constants(pools.run_table(&device, scratch.constant_bytes())?)?;
@@ -1970,7 +2010,7 @@ impl PreparedLoad<'_> {
         // A load whose weights the runtime holds seats every atom in pool
         // slots itself, from the serving file where it reads them there,
         // and states where (`WeightShape::seated`); the runtime adopts it.
-        if boot.residency.weights_held() && !pools.weight_caches().is_empty() && !pools.rings() {
+        if boot.residency.weights_held() && pools.weight_caches().iter().any(|c| !c.ringed()) {
             match pools.preseat_plan() {
                 Some(plan) => {
                     let started = std::time::Instant::now();
