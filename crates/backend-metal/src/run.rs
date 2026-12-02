@@ -215,6 +215,12 @@ pub(crate) trait ExpertFill {
     /// which no slot holds: the host's record of the seats, so a select
     /// never reads past every slot.
     fn unseated(&self, param: usize, experts: &[i32]) -> Option<i32>;
+    /// The rows of table `param`, where a gather must have the rows its ids
+    /// name seated first (a ring-filled table); `None` otherwise.
+    fn rows(&self, param: usize) -> Option<u64>;
+    /// Seats the blocks of table `param` the rows `ids` name, refusing by
+    /// name where any is left without a slot.
+    fn fill_rows(&self, param: usize, ids: &[i32]) -> std::result::Result<(), String>;
 }
 
 /// Seats `experts` of routed bank `param` through `fill` and refuses, naming
@@ -254,6 +260,12 @@ mod seat_tests {
         }
         fn unseated(&self, _: usize, experts: &[i32]) -> Option<i32> {
             experts.iter().copied().find(|e| Some(*e) == self.drops)
+        }
+        fn rows(&self, _: usize) -> Option<u64> {
+            None
+        }
+        fn fill_rows(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
+            Ok(())
         }
     }
 

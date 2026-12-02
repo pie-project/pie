@@ -40,6 +40,11 @@ impl Run<'_> {
     }
 
     fn gather(&mut self, op: &Gather) -> Result<(), crate::kernels_metal::Error> {
+        // A ring-filled table has the rows this fire's ids name seated
+        // first: its gather reads slots only, never a window over the file.
+        if let Gather::Embed { ids, table, .. } = op {
+            self.fill_rows(*ids, *table)?;
+        }
         match op {
             Gather::NgramIds {
                 ids,

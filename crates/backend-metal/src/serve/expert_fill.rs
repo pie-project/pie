@@ -38,12 +38,56 @@ impl crate::run::ExpertFill for PoolFill<'_> {
             })
     }
 
+    fn rows(&self, param: usize) -> Option<u64> {
+        self.pools
+            .row_bank(param)
+            .filter(|bank| bank.ring)
+            .map(|bank| bank.rows)
+    }
+
+    fn fill_rows(&self, param: usize, ids: &[i32]) -> Result<(), String> {
+        let bank = self
+            .pools
+            .row_bank(param)
+            .ok_or_else(|| format!("param {param} is no table a cache streams by its rows"))?;
+        let atoms = blocks_of(ids, bank.rows, bank.block_rows);
+        if atoms.is_empty() {
+            return Ok(());
+        }
+        let landed = self.pools.commit_seq();
+        let seq = self.pools.next_commit_seq();
+        self.pools
+            .ring_seat(param, &atoms, seq, landed)
+            .map_err(|e| format!("seating {} row blocks of param {param}: {e}", atoms.len()))?;
+        match self.pools.first_unseated(param, &atoms) {
+            None => Ok(()),
+            Some(block) => Err(format!(
+                "the gather of table param {param} reads row block {block}, which no slot holds \
+                 after its fill: a fire's rows are read from slots only, never a window over \
+                 the serving file"
+            )),
+        }
+    }
+
     fn unseated(&self, param: usize, experts: &[i32]) -> Option<i32> {
         let bank = self.pools.routed_bank(param)?;
         let atoms = atoms_of(bank.first_atom, bank.pieces, experts);
         let atom = self.pools.first_unseated(param, &atoms)?;
         Some(((atom - bank.first_atom) / bank.pieces.max(1)) as i32)
     }
+}
+
+/// The blocks of `block_rows` rows the row `ids` name, each once and
+/// ascending; an id outside `0..rows` names none.
+fn blocks_of(ids: &[i32], rows: u64, block_rows: u32) -> Vec<u32> {
+    let mut blocks: Vec<u32> = ids
+        .iter()
+        .filter_map(|&id| u64::try_from(id).ok().filter(|id| *id < rows))
+        .map(|id| (id / u64::from(block_rows.max(1))) as u32)
+        .collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    blocks
 }
 
 /// The atoms of `experts` of a layer whose first atom is `first`, `pieces`
@@ -63,5 +107,14 @@ mod tests {
     #[test]
     fn an_experts_atoms_are_its_pieces_past_its_layers_first() {
         assert_eq!(super::atoms_of(768, 2, &[0, 3]), vec![768, 769, 774, 775]);
+    }
+
+    #[test]
+    fn a_gathers_rows_name_their_blocks_once() {
+        assert_eq!(
+            super::blocks_of(&[9, 0, 17, 8, -1, 40], 40, 8),
+            vec![0, 1, 2]
+        );
+        assert_eq!(super::blocks_of(&[5, 5, 3], 6, 1), vec![3, 5]);
     }
 }

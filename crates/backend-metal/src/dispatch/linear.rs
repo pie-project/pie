@@ -1675,13 +1675,54 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
+    /// The ids `value` holds, read back to the host for a ring fill, where
+    /// this walk has not read the same value at the same place already
+    /// (`Run::seat_once`); a dry walk only builds the readback's pipeline.
+    pub(crate) fn ring_ids(
+        &self,
+        op: &'static str,
+        value: poem_ir::ValueId,
+    ) -> Result<Option<Vec<i32>>, crate::kernels_metal::Error> {
+        let t = self.tensor(value)?;
+        let count = t.rows as usize * t.width as usize;
+        if count == 0 {
+            return Ok(None);
+        }
+        if self.is_dry() {
+            let staged = crate::kernels_metal::Tensor::new(
+                self.host_staged((count * 4) as u64)?,
+                t.rows,
+                t.width,
+                t.dtype,
+            );
+            crate::kernels_metal::gather::concat_cols(self.ctx(), &[t], staged)?;
+            return Ok(None);
+        }
+        if self.seat_once(value) {
+            return Ok(None);
+        }
+        let bytes = self.host_read(op, t, count * 4)?;
+        Ok(Some(
+            bytes
+                .chunks_exact(4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
+        ))
+    }
+
+    fn weight_param(&self, id: poem_ir::ValueId) -> Option<usize> {
+        match self.values().get(id.0 as usize).map(|d| &d.def) {
+            Some(poem_ir::Def::Weight(param)) => Some(*param as usize),
+            _ => None,
+        }
+    }
+
     /// Seats the experts this fire's `routes` name of routed bank `bank`,
     /// where its select must have them seated first ([`crate::run::ExpertFill`]):
     /// the routes are read back to the host, every earlier part of the fire
     /// landed, so the fill reuses no slot a frame in flight reads. CUDA's
     /// staged experts read their routes the same way
-    /// (`engine::chunk::routed_experts`). A dry walk reads no routes and
-    /// seats nothing.
+    /// (`engine::chunk::routed_experts`).
     fn fill_routed(
         &self,
         bank: poem_ir::ValueId,
@@ -1691,45 +1732,46 @@ impl Run<'_> {
         let Some(fill) = self.expert_fill() else {
             return Ok(());
         };
-        let Some(poem_ir::Def::Weight(param)) = self.values().get(bank.0 as usize).map(|d| &d.def)
-        else {
+        let Some(param) = self.weight_param(bank) else {
             return Ok(());
         };
-        let param = *param as usize;
         let Some(experts) = fill.experts(param) else {
             return Ok(());
         };
-        let routes_value = routes;
-        let routes = self.tensor(routes)?;
-        let count = routes.rows as usize * routes.width as usize;
-        if count == 0 {
-            return Ok(());
-        }
-        // A dry walk builds the readback's pipeline and reads nothing back.
-        if self.is_dry() {
-            let staged = crate::kernels_metal::Tensor::new(
-                self.host_staged((count * 4) as u64)?,
-                routes.rows,
-                routes.width,
-                routes.dtype,
-            );
-            return crate::kernels_metal::gather::concat_cols(self.ctx(), &[routes], staged);
-        }
-        // The layer's other bank over the same routes: its experts were
+        // The layer's other bank over the same routes finds its experts
         // seated with the first (a slot holds every bank of its layer).
-        if self.seat_once(routes_value) {
+        let Some(picked) = self.ring_ids(OP, routes)? else {
             return Ok(());
-        }
-        let bytes = self.host_read(OP, routes, count * 4)?;
-        let picked: Vec<i32> = bytes
-            .chunks_exact(4)
-            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
+        };
         let named = engine::chunk::routed_experts(&picked, experts);
         if named.is_empty() {
             return Ok(());
         }
         crate::run::seat_routed(fill, param, &named)
+            .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })
+    }
+
+    /// Seats the rows this fire's `ids` name of ring-filled table `table`
+    /// before its gather reads them.
+    pub(crate) fn fill_rows(
+        &self,
+        ids: poem_ir::ValueId,
+        table: poem_ir::ValueId,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        const OP: &str = "gather.embed";
+        let Some(fill) = self.expert_fill() else {
+            return Ok(());
+        };
+        let Some(param) = self.weight_param(table) else {
+            return Ok(());
+        };
+        if fill.rows(param).is_none() {
+            return Ok(());
+        }
+        let Some(picked) = self.ring_ids(OP, ids)? else {
+            return Ok(());
+        };
+        fill.fill_rows(param, &picked)
             .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })
     }
 }

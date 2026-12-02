@@ -661,6 +661,16 @@ pub struct RoutedBank {
     pub ring: bool,
 }
 
+/// A table streamed by its rows, as a gather reads it: blocks of
+/// `block_rows` rows, the atom of row `r` being `r / block_rows`.
+#[derive(Debug, Clone, Copy)]
+pub struct RowBank {
+    pub rows: u64,
+    pub block_rows: u32,
+    /// The engine seats its atoms itself ([`Pools::ring_seat`]).
+    pub ring: bool,
+}
+
 /// The first byte of physical slot `slot` of `shape`.
 fn slot_at(layout: &Layout, shape: &Slots, slot: u32) -> u64 {
     u64::from(slot / shape.per_chunk) * layout.chunk_bytes
@@ -2469,6 +2479,27 @@ impl Pools {
             experts: plane.entries / pieces,
             first_atom: plane.atom,
             pieces,
+            ring: cache.ringed(),
+        })
+    }
+
+    /// The table `param` (any of its planes) is, where a cache streams it by
+    /// its rows.
+    #[must_use]
+    pub fn row_bank(&self, param: usize) -> Option<RowBank> {
+        let cache = self.cache_of(param)?;
+        if cache.shape.kind != engine::chunk::WeightKind::Rows {
+            return None;
+        }
+        let plane = cache
+            .shape
+            .planes
+            .iter()
+            .find(|plane| plane.param == param)?;
+        let block_rows = plane.piece_rows.max(1);
+        Some(RowBank {
+            rows: u64::from(plane.entries) * u64::from(block_rows),
+            block_rows,
             ring: cache.ringed(),
         })
     }
