@@ -129,3 +129,31 @@ pub struct WeightHeld {
     /// Atoms read from the host copy, or streamed through staging.
     pub host: u32,
 }
+
+/// The experts a fire's `routes` name, each once and ascending: what a
+/// backend that seats a routed bank's experts by the fire's routes copies in
+/// before its select reads them (CUDA's staged experts, Metal's layer fill).
+/// A route outside `0..experts` (a pad row's leftover, a sink's) names none.
+#[must_use]
+pub fn routed_experts(routes: &[i32], experts: u32) -> Vec<i32> {
+    let mut named: Vec<i32> = routes
+        .iter()
+        .copied()
+        .filter(|e| u32::try_from(*e).is_ok_and(|e| e < experts))
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    named
+}
+
+#[cfg(test)]
+mod routed_tests {
+    use super::routed_experts;
+
+    #[test]
+    fn routes_name_each_expert_once_and_pads_name_none() {
+        assert_eq!(routed_experts(&[5, 2, 5, -1, 9, 2, 8], 9), vec![2, 5, 8]);
+        assert!(routed_experts(&[-1, 9, 12], 9).is_empty());
+        assert_eq!(routed_experts(&[0, 0, 0], 1), vec![0]);
+    }
+}

@@ -27,6 +27,7 @@ mod weight;
 
 pub use weight::{
     ResidentWeight, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape, WeightUses,
+    routed_experts,
 };
 
 /// A slot shape, by its place in [`ChunkFacts::shapes`]' ids.
