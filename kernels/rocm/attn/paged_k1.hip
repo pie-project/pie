@@ -667,14 +667,27 @@ extern "C" __global__ void pie_paged_mfma_decode_prepare(
         return;
     }
 
+    // Every lane's page count once: the first kPrepStaged in LDS, where the
+    // chunk search's rounds re-read them (each round's global re-read was a
+    // memory latency, ~1 us of the step's critical path), the rest re-read.
+    constexpr uint32_t kPrepStaged = 2048u;
+    __shared__ uint32_t staged[kPrepStaged];
+    auto pages_of = [&](uint32_t s) -> uint32_t {
+        if (s < kPrepStaged) return staged[s];
+        const uint32_t lane = lane_off + s;
+        const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
+        return (p_cnt > 0u) ? p_cnt : 1u;
+    };
     uint32_t local_max_p = 1u;
     for (uint32_t s = tid; s < num_seqs; s += wave) {
         const uint32_t lane = lane_off + s;
         const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
         const uint32_t eff = (p_cnt > 0u) ? p_cnt : 1u;
+        if (s < kPrepStaged) staged[s] = eff;
         if (eff > local_max_p) local_max_p = eff;
     }
     const uint32_t max_pages = paged_wave_max_u32(local_max_p);
+    __syncthreads();
 
     const uint32_t cap = (max_splits_cap == 0u) ? 1u : max_splits_cap;
     const uint32_t eff_floor_toks = (chunk_floor_tokens > 0u) ? chunk_floor_tokens : 64u;
@@ -683,41 +696,97 @@ extern "C" __global__ void pie_paged_mfma_decode_prepare(
     uint32_t lo = (floor_pages > min_for_splits) ? floor_pages : min_for_splits;
     if (num_seqs >= padded_batch) lo = max_pages;
     uint32_t hi = (max_pages > lo) ? max_pages : lo;
-    for (int iter = 0; iter < 24 && lo < hi; ++iter) {
-        const uint32_t mid = lo + ((hi - lo) >> 1);
-        uint32_t local_sum = 0u;
-        for (uint32_t s = tid; s < num_seqs; s += wave) {
-            const uint32_t lane = lane_off + s;
-            const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
-            const uint32_t eff = (p_cnt > 0u) ? p_cnt : 1u;
-            local_sum += (eff + mid - 1u) / mid;
+    // The smallest chunk in [lo, hi] whose chunks fit `padded_batch` (`hi`'s
+    // do). Few sequences: every wave lane tests its own candidate, 64 a
+    // round, and the first that fits bounds the next round (a few rounds
+    // in place of a bisection's dozen, each a reduction). Many: bisection,
+    // its sums spread over the wave. Both land the bisection's chunk: the
+    // fit only loosens as the chunk grows.
+    if (num_seqs <= 2u * wave && hi - lo < (1u << 20)) {
+        while (lo < hi) {
+            const uint32_t span = hi - lo;
+            const uint32_t c = lo + static_cast<uint32_t>((static_cast<uint64_t>(span) * (tid + 1u)) / wave);
+            uint32_t sum = 0u;
+            for (uint32_t s = 0u; s < num_seqs && sum <= padded_batch; ++s) sum += (pages_of(s) + c - 1u) / c;
+            const unsigned long long fit = __ballot(sum <= padded_batch);
+            const uint32_t first = static_cast<uint32_t>(__ffsll(static_cast<long long>(fit)) - 1);
+            const uint32_t below =
+                first == 0u ? lo
+                            : lo + static_cast<uint32_t>((static_cast<uint64_t>(span) * first) / wave) + 1u;
+            hi = lo + static_cast<uint32_t>((static_cast<uint64_t>(span) * (first + 1u)) / wave);
+            lo = below;
         }
-        if (paged_wave_sum_u32(local_sum) <= padded_batch) hi = mid;
-        else lo = mid + 1u;
+    } else {
+        for (int iter = 0; iter < 24 && lo < hi; ++iter) {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+            uint32_t local_sum = 0u;
+            for (uint32_t s = tid; s < num_seqs; s += wave) local_sum += (pages_of(s) + mid - 1u) / mid;
+            if (paged_wave_sum_u32(local_sum) <= padded_batch) hi = mid;
+            else lo = mid + 1u;
+        }
     }
 
-    if (tid == 0u) {
-        uint32_t cursor = 0u;
-        o_indptr[0] = 0;
-        for (uint32_t s = 0u; s < num_seqs; ++s) {
-            const uint32_t lane = lane_off + s;
-            const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
-            const uint32_t eff = (p_cnt > 0u) ? p_cnt : 1u;
-            uint32_t chunks = (eff + lo - 1u) / lo;
+    // The work items in lane order, as the serial walk laid them: a
+    // sequence's first item is the scan of the chunks before it, the items
+    // and the offsets clamped at `padded_batch`. The sequences' ends staged,
+    // every wave lane fills its own items (a sequence's run of them, written
+    // by one lane, was most of the pass at a few long sequences).
+    __shared__ uint32_t ends[kPrepStaged];
+    const bool staged_ends = num_seqs <= kPrepStaged;
+    if (tid == 0u) o_indptr[0] = 0;
+    uint32_t base = 0u;
+    for (uint32_t s0 = 0u; s0 < num_seqs; s0 += wave) {
+        const uint32_t s = s0 + tid;
+        uint32_t chunks = 0u;
+        if (s < num_seqs) {
+            chunks = (pages_of(s) + lo - 1u) / lo;
             if (chunks == 0u) chunks = 1u;
-            for (uint32_t c = 0u; c < chunks && cursor < padded_batch; ++c) {
-                req_idx[cursor] = static_cast<int32_t>(lane);
-                kv_tile[cursor] = static_cast<int32_t>(c);
-                valid[cursor] = 1u;
-                ++cursor;
+        }
+        uint32_t incl = chunks;
+        for (uint32_t o = 1u; o < wave; o <<= 1) {
+            const uint32_t v = static_cast<uint32_t>(__shfl_up(static_cast<int>(incl), o));
+            if (tid >= o) incl += v;
+        }
+        if (s < num_seqs) {
+            const uint32_t end = base + incl;
+            o_indptr[s + 1u] = static_cast<int32_t>(end < padded_batch ? end : padded_batch);
+            if (staged_ends) {
+                ends[s] = end;
+            } else {
+                const uint32_t first = end - chunks;
+                const uint32_t lane = lane_off + s;
+                for (uint32_t c = 0u; c < chunks && first + c < padded_batch; ++c) {
+                    req_idx[first + c] = static_cast<int32_t>(lane);
+                    kv_tile[first + c] = static_cast<int32_t>(c);
+                    valid[first + c] = 1u;
+                }
             }
-            o_indptr[s + 1u] = static_cast<int32_t>(cursor);
         }
-        for (uint32_t bx = cursor; bx < padded_batch; ++bx) {
-            req_idx[bx] = static_cast<int32_t>(lane_off);
-            kv_tile[bx] = 0;
-            valid[bx] = 0u;
+        base += static_cast<uint32_t>(__shfl(static_cast<int>(incl), static_cast<int>(wave - 1u)));
+    }
+    const uint32_t cursor = (base < padded_batch) ? base : padded_batch;
+    if (staged_ends) {
+        __syncthreads();
+        for (uint32_t bx = tid; bx < cursor; bx += wave) {
+            // The sequence whose items cover bx: the first end past it.
+            uint32_t a = 0u, z = num_seqs - 1u;
+            while (a < z) {
+                const uint32_t m = (a + z) >> 1;
+                if (ends[m] > bx) z = m;
+                else a = m + 1u;
+            }
+            const uint32_t first = (a == 0u) ? 0u : ends[a - 1u];
+            req_idx[bx] = static_cast<int32_t>(lane_off + a);
+            kv_tile[bx] = static_cast<int32_t>(bx - first);
+            valid[bx] = 1u;
         }
+    }
+    for (uint32_t bx = cursor + tid; bx < padded_batch; bx += wave) {
+        req_idx[bx] = static_cast<int32_t>(lane_off);
+        kv_tile[bx] = 0;
+        valid[bx] = 0u;
+    }
+    if (tid == 0u) {
         hdr->kv_chunk_size = static_cast<int32_t>(lo * page_size);
         hdr->partition = (cursor > num_seqs) ? 1 : 0;
         hdr->live_rows = num_seqs;
