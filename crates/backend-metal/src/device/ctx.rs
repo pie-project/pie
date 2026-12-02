@@ -502,6 +502,20 @@ impl Context {
         Ok(opened)
     }
 
+    /// Makes what this context's frames read resident before the first one
+    /// that reads it: the residency set asked resident, then one empty frame
+    /// committed and waited for, so the first fire after ready pays no
+    /// first-submit wiring of the pool and spans. Answers how long it took.
+    pub fn warm_residency(&self) -> Result<std::time::Duration> {
+        let began = std::time::Instant::now();
+        #[cfg(target_vendor = "apple")]
+        if let Some(sparse) = self.sparse.get() {
+            sparse.request_residency();
+        }
+        self.frame()?.commit()?;
+        Ok(began.elapsed())
+    }
+
     /// Keeps `slabs` resident for every frame on this context's queue (or
     /// lets them go, `keep` false), through the Metal 4 residency set the
     /// queue carries: answers false where there is none.
