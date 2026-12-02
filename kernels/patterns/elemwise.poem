@@ -218,6 +218,43 @@ pattern_def(
 )
 
 # ---------------------------------------------------------------------------
+# fused.mul_scalar / fused.silu_scaled: `x * s` and `silu(x * s)` by a constant
+# `s`, which the frontend writes as a per-row f32 fill, a broadcast multiply
+# and (where `x` is not f32) a cast back to `x`'s dtype. One pass with the
+# constant stated, where a backend serves the symbol; a backend that does not
+# keeps the three ops. Below every pattern that holds one of these (softcap).
+# ---------------------------------------------------------------------------
+def _pat_mul_scalar(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        p.export("y", ops.elemwise.mul_scalar(p.f32("s"), x))
+    return trace
+
+pattern_def(
+    symbol = "fused.mul_scalar",
+    patterns = [_pat_mul_scalar(False), _pat_mul_scalar(True)],
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["s"],
+    priority = 40,
+)
+
+def _pat_silu_scaled(is_f32):
+    def trace(p):
+        x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
+        p.export("y", ops.elemwise.silu_scaled(p.f32("s"), x))
+    return trace
+
+pattern_def(
+    symbol = "fused.silu_scaled",
+    patterns = [_pat_silu_scaled(False), _pat_silu_scaled(True)],
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["s"],
+    priority = 45,
+)
+
+# ---------------------------------------------------------------------------
 # 10. fused.relu2
 # ---------------------------------------------------------------------------
 def _pat_relu2(p):

@@ -555,6 +555,13 @@ fn try_bind_builtin(
             vec![Some(m.value("y_out"))],
             vec![],
         ),
+        "fused.mul_scalar" | "fused.silu_scaled" => build(
+            sym,
+            alt,
+            vec![Some(m.value("x"))],
+            vec![Some(m.value("y"))],
+            vec![BoundAttr::F32(m.f32("s"))],
+        ),
         "fused.softcap" => build(
             sym,
             alt,

@@ -189,6 +189,54 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_relu2_bf16)],
 )
 
+# fused.mul_scalar / fused.silu_scaled: one pass, the constant stated.
+def _metal_stated_scalar(call, entry):
+    w = call.cols("x")
+    if w <= 0:
+        return None
+    g, b = _flat(w * _rows(call))
+    return launch(
+        source = "pointwise.metal",
+        entry = entry,
+        grid = g,
+        block = b,
+        args = [IN("x"), OUT("y"), call.attr("s", 1.0)],
+    )
+
+def _metal_mul_scalar_bf16(call, dev):
+    return _metal_stated_scalar(call, "mul_scalar_stated_bfloat16")
+
+def _metal_mul_scalar_f32(call, dev):
+    return _metal_stated_scalar(call, "mul_scalar_stated_float32")
+
+def _metal_silu_scaled_bf16(call, dev):
+    return _metal_stated_scalar(call, "silu_scaled_stated_bfloat16")
+
+def _metal_silu_scaled_f32(call, dev):
+    return _metal_stated_scalar(call, "silu_scaled_stated_float32")
+
+kernel(
+    "fused.mul_scalar",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_mul_scalar_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_mul_scalar_f32),
+    ],
+)
+
+kernel(
+    "fused.silu_scaled",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_silu_scaled_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_silu_scaled_f32),
+    ],
+)
+
 # 6. fused.clamp
 def _metal_clamp_bf16(call, dev):
     w = call.cols("x")

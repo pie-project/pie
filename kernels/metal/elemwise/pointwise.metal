@@ -557,6 +557,45 @@ template <typename T>
 instantiate_binary_mul_row_scalar(bfloat16, bfloat)
 instantiate_binary_mul_row_scalar(float32, float)
 
+// `fused.mul_scalar`: `x * s` by a constant `s`, in f32, rounded to `x`'s
+// dtype; what the frontend's fill, broadcast multiply and cast compute.
+template <typename T>
+[[kernel]] void mul_scalar_stated(
+    const device T* x                [[buffer(0)]],
+    device T* y                      [[buffer(1)]],
+    const constant float& s          [[buffer(2)]],
+    uint gid                         [[thread_position_in_grid]]) {
+  y[gid] = static_cast<T>(static_cast<float>(x[gid]) * s);
+}
+
+#define instantiate_mul_scalar_stated(name, itype)                     \
+  template [[host_name("mul_scalar_stated_" #name)]]                   \
+  [[kernel]] void mul_scalar_stated<itype>(                            \
+      const device itype*, device itype*, const constant float&, uint);
+
+instantiate_mul_scalar_stated(bfloat16, bfloat)
+instantiate_mul_scalar_stated(float32, float)
+
+// `fused.silu_scaled`: `silu(x * s)` by a constant `s`, in f32, rounded to
+// `x`'s dtype.
+template <typename T>
+[[kernel]] void silu_scaled_stated(
+    const device T* x                [[buffer(0)]],
+    device T* y                      [[buffer(1)]],
+    const constant float& s          [[buffer(2)]],
+    uint gid                         [[thread_position_in_grid]]) {
+  const float v = static_cast<float>(x[gid]) * s;
+  y[gid] = static_cast<T>(v / (1.0f + precise::exp(-v)));
+}
+
+#define instantiate_silu_scaled_stated(name, itype)                    \
+  template [[host_name("silu_scaled_stated_" #name)]]                  \
+  [[kernel]] void silu_scaled_stated<itype>(                           \
+      const device itype*, device itype*, const constant float&, uint);
+
+instantiate_silu_scaled_stated(bfloat16, bfloat)
+instantiate_silu_scaled_stated(float32, float)
+
 // ---------------------------------------------------------------------------
 // Complete leaf elemwise floor: general 2D broadcast binary, all 17 unary ops,
 // broadcast select, axis reduce (Row / Head / Stride), iota, and peer gather.
