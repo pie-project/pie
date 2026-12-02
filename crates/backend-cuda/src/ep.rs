@@ -913,6 +913,7 @@ mod tests {
             live_in: Vec::new(),
             cover_scratch: Vec::new(),
             bytes: 0,
+            classes: None,
         }
     }
 

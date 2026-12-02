@@ -274,6 +274,7 @@ impl Arena {
         map: &ArenaMap,
         forked: bool,
         rows: poem_compiler::FireRows,
+        present: &[u32],
     ) -> Result<Arc<SlotTable>> {
         if self.rungs.is_empty() {
             return self.slots(pools, map, rows);
@@ -281,15 +282,18 @@ impl Arena {
         let chosen = if forked {
             map
         } else {
-            self.rungs
-                .iter()
-                .find(|(tokens, _)| {
-                    u64::from(*tokens) >= rows.tokens && u64::from(*tokens) >= rows.lanes
-                })
-                .map_or(map, |(_, rung)| rung)
+            self.rung_for(rows, present).unwrap_or(map)
         };
         let base = pools.activation_base() + self.reserved.saturating_sub(self.top + chosen.bytes);
         self.carved(base, chosen, rows)
+    }
+
+    /// The narrowest rung that holds a fire of `rows` whose classes are
+    /// `present`: wide enough, and carved for every class the fire runs. The
+    /// one-token rung keeps the decode classes alone, and a one-token fire of
+    /// another class (a prefill of one row) reads values only it would hold.
+    fn rung_for(&self, rows: poem_compiler::FireRows, present: &[u32]) -> Option<&ArenaMap> {
+        rung_for(&self.rungs, rows, present)
     }
 
     /// Reads `into.len()` bytes at `at` on `stream` (the shell's own), and
@@ -384,6 +388,24 @@ pub fn carve(base: u64, map: &ArenaMap, rows: poem_compiler::FireRows) -> Result
     })
 }
 
+fn rung_for<'a>(
+    rungs: &'a [(u32, ArenaMap)],
+    rows: poem_compiler::FireRows,
+    present: &[u32],
+) -> Option<&'a ArenaMap> {
+    rungs
+        .iter()
+        .find(|(tokens, map)| {
+            u64::from(*tokens) >= rows.tokens
+                && u64::from(*tokens) >= rows.lanes
+                && map
+                    .classes
+                    .as_ref()
+                    .is_none_or(|kept| present.iter().all(|&class| kept.contains(class as usize)))
+        })
+        .map(|(_, rung)| rung)
+}
+
 #[cfg(test)]
 mod tests {
     use poem::Platform;
@@ -413,6 +435,7 @@ mod tests {
             live_in: Vec::new(),
             cover_scratch: Vec::new(),
             bytes,
+            classes: None,
         };
         let mut arena = Arena::reserve(3000).with_rungs(vec![(256, map(1000)), (1024, map(2000))]);
         arena.committed = 3000;
@@ -423,6 +446,52 @@ mod tests {
         arena.reach_lanes(2048);
         assert_eq!(arena.rungs(None), vec![(256, 0), (1024, 0)]);
         assert_eq!(arena.carve_of(None, 1, 1), 3000);
+    }
+
+    /// The one-token rung keeps the decode classes alone
+    /// (`arena_decode_rung`): a one-token fire of another class (a prefill
+    /// of one row, a regime split's twin arm) takes the next rung that holds
+    /// its class, never one whose carve elided the values it reads.
+    #[test]
+    fn a_one_token_fire_of_another_class_never_takes_the_decode_rung() {
+        let map = |bytes, classes: Option<poem_ir::ClassSet>| ArenaMap {
+            placements: Vec::new(),
+            spans: Vec::new(),
+            live_in: Vec::new(),
+            cover_scratch: Vec::new(),
+            bytes,
+            classes,
+        };
+        let decode = poem_ir::ClassSet::of(16..32usize);
+        let rungs = vec![(1, map(100, Some(decode))), (8, map(200, None))];
+        let one = poem_compiler::FireRows::text_only(1, 1);
+        let bytes = |present: &[u32]| super::rung_for(&rungs, one, present).map(|m| m.bytes);
+        assert_eq!(
+            bytes(&[16]),
+            Some(100),
+            "a decode fire takes the decode rung"
+        );
+        assert_eq!(
+            bytes(&[16, 20]),
+            Some(100),
+            "every class it runs is a decode class"
+        );
+        assert_eq!(
+            bytes(&[0]),
+            Some(200),
+            "a one-row prefill takes the next rung"
+        );
+        assert_eq!(
+            bytes(&[16, 0]),
+            Some(200),
+            "one class outside the carve is enough"
+        );
+        let none = vec![(1, map(100, Some(poem_ir::ClassSet::of(16..32usize))))];
+        assert_eq!(
+            super::rung_for(&none, one, &[0]).map(|m| m.bytes),
+            None,
+            "no rung holds it: the fire lays the whole arena"
+        );
     }
 
     /// A wider rung whose carve the packer laid in less than a narrower
@@ -436,6 +505,7 @@ mod tests {
             live_in: Vec::new(),
             cover_scratch: Vec::new(),
             bytes,
+            classes: None,
         };
         let mut arena = Arena::reserve(3000).with_rungs(vec![
             (256, map(1000)),
@@ -494,6 +564,7 @@ mod tests {
             live_in: vec![poem_ir::ClassSet::default(); 2],
             cover_scratch: Vec::new(),
             bytes: 2 * laid,
+            classes: None,
         };
         let refused = carve(
             0,

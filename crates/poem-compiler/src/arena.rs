@@ -403,6 +403,10 @@ pub struct ArenaMap {
     pub live_in: Vec<ClassSet>,
     pub cover_scratch: Vec<CoverScratchSlot>,
     pub bytes: u64,
+    /// The classes the carve kept (`carve_for_classes`: a value live only
+    /// in others is elided), `None` for a carve over every class. A fire of
+    /// a class outside it reads values it does not hold.
+    pub classes: Option<ClassSet>,
 }
 
 /// An arena slot: the value it holds, the nodes it is live over, and where.
@@ -730,6 +734,7 @@ fn carve_filtered(
         live_in,
         cover_scratch,
         bytes,
+        classes: active.cloned(),
     })
 }
 
