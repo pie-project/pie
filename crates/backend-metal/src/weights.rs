@@ -65,6 +65,9 @@ pub struct Weights {
     /// Of `filed`, the windows past the first of a weight read in place
     /// through more than one (`Weights::open_filed`).
     pieces: BTreeMap<usize, Vec<Buffer>>,
+    /// The bytes a window over a weight read in place spans at most, where
+    /// the plan states fewer than the device binds (`Plan::window_ceiling`).
+    window_ceiling: Option<u64>,
     places: Vec<Place>,
 }
 
@@ -173,7 +176,10 @@ impl Weights {
             &pairings,
             &apart,
         ) {
-            Ok(weights) => return Ok(weights),
+            Ok(mut weights) => {
+                weights.window_ceiling = plan.window_ceiling();
+                return Ok(weights);
+            }
             Err(None) => {}
             Err(Some(why)) => {
                 let held = std::fs::metadata(path).map(|it| it.len()).unwrap_or(0);
@@ -294,6 +300,7 @@ impl Weights {
             hosted,
             filed: BTreeMap::new(),
             pieces: BTreeMap::new(),
+            window_ceiling: None,
             places,
         })
     }
@@ -523,7 +530,9 @@ impl Weights {
             return Ok(None);
         };
         // A window spans whole pages around its bytes: a page either side.
-        let most = mapping::ceiling(device.max_buffer()).saturating_sub(2 * mapping::page() as u64);
+        let most = mapping::ceiling(device.max_buffer())
+            .min(self.window_ceiling.unwrap_or(u64::MAX))
+            .saturating_sub(2 * mapping::page() as u64);
         let span = window_span(bytes, grain, most)?;
         let mut opened = Vec::new();
         let mut pieces = Vec::new();
@@ -554,6 +563,25 @@ impl Weights {
             self.pieces.insert(param, pieces);
         }
         Ok(Some(opened))
+    }
+
+    /// Each weight read out of the serving file in place: its param, its
+    /// bytes and the windows it is read through (none until a miss opens
+    /// them).
+    #[cfg(feature = "test-limits")]
+    #[must_use]
+    pub fn read_in_place(&self) -> Vec<(usize, u64, usize)> {
+        self.filed
+            .iter()
+            .map(|(&param, &(_, _, bytes))| {
+                let opened = usize::from(self.hosted.contains_key(&param));
+                (
+                    param,
+                    bytes,
+                    opened + self.pieces.get(&param).map_or(0, Vec::len),
+                )
+            })
+            .collect()
     }
 
     /// Opens the window of every weight kept apart that `claimed` (the
@@ -1462,6 +1490,7 @@ fn warm(
         hosted,
         filed,
         pieces: BTreeMap::new(),
+        window_ceiling: None,
         places: Vec::new(),
     })
 }

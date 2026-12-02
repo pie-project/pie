@@ -164,6 +164,13 @@ pub enum Fault {
 
     Residency(String),
 
+    /// A ring-filled weight shape could not seat a commit's atoms: `Wait`
+    /// until a commit in flight lands, or `Never` (more than it holds).
+    RingShort {
+        shape: String,
+        short: crate::store::streamed::RingShort,
+    },
+
     /// A fire met a pipeline the load did not build before ready.
     Unprepared {
         file: &'static str,
@@ -451,6 +458,18 @@ impl fmt::Display for Fault {
                 "the plan names {what}, which this shell binds no seat for"
             ),
             Self::Residency(why) => write!(f, "{why}"),
+            Self::RingShort { shape, short } => match short {
+                crate::store::streamed::RingShort::Wait { until } => write!(
+                    f,
+                    "{shape}: every free slot of the ring is read by a commit in flight; \
+                     seat again once commit {until} has landed"
+                ),
+                crate::store::streamed::RingShort::Never { named, slots } => write!(
+                    f,
+                    "{shape}: a commit names {named} atoms and the ring holds {slots} slots, \
+                     so it never seats"
+                ),
+            },
             Self::Unprepared {
                 file,
                 entrypoint,

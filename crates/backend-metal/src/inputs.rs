@@ -443,6 +443,22 @@ impl Region {
         })
     }
 
+    /// As [`Region::write`], through a shared reference: for bytes no frame
+    /// in flight reads (a ring-filled cache's address table entries).
+    pub fn write_through(&self, at: u64, from: &[u8]) -> Result<()> {
+        self.walk(at, from.len() as u64, |to, done, take| {
+            // SAFETY: as `write`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    from.as_ptr()
+                        .add(usize::try_from(done).unwrap_or(usize::MAX)),
+                    to.as_ptr(),
+                    usize::try_from(take).unwrap_or(usize::MAX),
+                );
+            }
+        })
+    }
+
     pub fn read(&self, at: u64, into: &mut [u8]) -> Result<()> {
         let len = into.len() as u64;
         self.walk(at, len, |from, done, take| {

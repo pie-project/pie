@@ -644,6 +644,21 @@ pub struct Pools {
     weights_stale: Option<String>,
     /// The runtime holds the weight set for the load's life.
     weights_held: bool,
+    /// The last commit the engine numbered ([`Pools::next_commit_seq`]):
+    /// a ring-filled cache's fence counts in it.
+    commit_seq: std::sync::atomic::AtomicU64,
+}
+
+/// A routed bank a weight cache streams ([`Pools::routed_bank`]): its
+/// layer's atoms are `first_atom + expert * pieces + piece`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutedBank {
+    pub experts: u32,
+    pub first_atom: u32,
+    pub pieces: u32,
+    /// The engine seats its atoms itself ([`Pools::ring_seat`]) before a
+    /// commit reads them.
+    pub ring: bool,
 }
 
 /// The first byte of physical slot `slot` of `shape`.
@@ -790,6 +805,7 @@ impl Pools {
             weight_caches: Vec::new(),
             weights_stale: None,
             weights_held: false,
+            commit_seq: std::sync::atomic::AtomicU64::new(0),
             table_run: (
                 layout.chunk_bytes,
                 layout.chunk_bytes * u64::from(1 + layout.tables),
@@ -1013,9 +1029,12 @@ impl Pools {
             facts.windowed.clone_from(&ring.layers);
             facts.record_bytes = ring.layers.iter().map(|layer| layer.bytes).sum();
         }
+        // A ring-filled shape is the engine's own: the runtime names none of
+        // its atoms.
         facts.weights = self
             .weight_caches
             .iter()
+            .filter(|cache| !cache.ringed())
             .map(super::streamed::Cache::facts)
             .collect();
         facts.disk_chunks = self.disk_chunks();
@@ -2388,12 +2407,107 @@ impl Pools {
         device: &Context,
         handles: &Handles,
         mut caches: Vec<super::streamed::Cache>,
+        ringed: bool,
     ) -> Result<()> {
         for cache in &mut caches {
             cache.lay(handles, |bytes| self.run_table(device, bytes))?;
+            if ringed {
+                // The ring's slots and its zero slot, in the tables run.
+                let from = self.table_run.0;
+                let bytes = super::streamed::Cache::ring_bytes_for(&cache.shape);
+                let region = self.run_table(device, bytes)?;
+                cache.ring_lay(&region, from)?;
+            }
         }
         self.weight_caches = caches;
         Ok(())
+    }
+
+    /// The last commit the engine numbered.
+    #[must_use]
+    pub fn commit_seq(&self) -> u64 {
+        self.commit_seq.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Numbers the next commit: each fire (or part of one) a ring-filled
+    /// cache seats for takes the next.
+    pub fn next_commit_seq(&self) -> u64 {
+        self.commit_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    /// Whether any weight shape is ring-filled.
+    #[must_use]
+    pub fn rings(&self) -> bool {
+        self.weight_caches
+            .iter()
+            .any(super::streamed::Cache::ringed)
+    }
+
+    fn cache_of(&self, param: usize) -> Option<&super::streamed::Cache> {
+        self.weight_caches
+            .iter()
+            .find(|cache| cache.shape.planes.iter().any(|plane| plane.param == param))
+    }
+
+    /// The routed bank `param` (any of its planes) is, where a cache streams
+    /// it.
+    #[must_use]
+    pub fn routed_bank(&self, param: usize) -> Option<RoutedBank> {
+        let cache = self.cache_of(param)?;
+        if cache.shape.kind != engine::chunk::WeightKind::Expert {
+            return None;
+        }
+        let plane = cache
+            .shape
+            .planes
+            .iter()
+            .find(|plane| plane.param == param)?;
+        let pieces = plane.pieces.max(1);
+        Some(RoutedBank {
+            experts: plane.entries / pieces,
+            first_atom: plane.atom,
+            pieces,
+            ring: cache.ringed(),
+        })
+    }
+
+    /// Seats `atoms` of the shape `param` is streamed in for commit `seq`
+    /// (commits through `landed` have landed), filled from the serving file
+    /// on the host, their address entries rewritten: before the commit is
+    /// encoded. A shape the runtime names takes nothing here.
+    pub fn ring_seat(&self, param: usize, atoms: &[u32], seq: u64, landed: u64) -> Result<()> {
+        let Some(cache) = self.cache_of(param) else {
+            return Err(Fault::Unbound {
+                what: format!("param {param}, which no weight cache streams, seated by a commit"),
+            });
+        };
+        match cache.ring_seat(atoms, seq, landed)? {
+            Ok(fills) => {
+                let left = self.fill_hosted(&fills)?;
+                if left.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Fault::Residency(format!(
+                        "{}: {} of a ring's slot fills land in no hosted chunk",
+                        cache.shape.name,
+                        left.len()
+                    )))
+                }
+            }
+            Err(short) => Err(Fault::RingShort {
+                shape: cache.shape.name.clone(),
+                short,
+            }),
+        }
+    }
+
+    /// The first of `atoms` the ring-filled shape `param` is streamed in
+    /// holds in no slot.
+    #[must_use]
+    pub fn first_unseated(&self, param: usize, atoms: &[u32]) -> Option<u32> {
+        self.cache_of(param)?.first_unseated(atoms)
     }
 
     #[must_use]
@@ -2519,9 +2633,18 @@ impl Pools {
     /// are small (a row block of one table) and land in disjoint bytes.
     /// No frame in flight reads the pool.
     fn fill_from_files(&mut self, fills: &[super::streamed::FileFills]) -> Result<()> {
+        for (to, piece) in self.fill_hosted(fills)? {
+            self.pool.write(to, &piece)?;
+        }
+        Ok(())
+    }
+
+    /// As [`Pools::fill_from_files`], through each chunk's host address
+    /// alone: answers the entries no chunk host address takes.
+    fn fill_hosted(&self, fills: &[super::streamed::FileFills]) -> Result<Vec<Unhosted>> {
         const RUN: u64 = 64 << 20;
         if fills.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let chunk_bytes = self.layout.chunk_bytes;
         let chunk_len = usize::try_from(chunk_bytes).unwrap_or(0);
@@ -2622,12 +2745,11 @@ impl Pools {
                 .map(|worker| worker.join().expect("a fill thread does not panic"))
                 .collect()
         });
+        let mut unhosted = Vec::new();
         for part in left {
-            for (to, piece) in part? {
-                self.pool.write(to, &piece)?;
-            }
+            unhosted.extend(part?);
         }
-        Ok(())
+        Ok(unhosted)
     }
 
     /// The residency the load seats its weights by before the runtime names
@@ -2644,6 +2766,25 @@ impl Pools {
         [above, 1 + self.layout.tables]
             .into_iter()
             .find_map(|first| self.preseat_from(first))
+    }
+
+    /// Whether a pool laid as `layout` seats every atom of shapes of
+    /// `(atoms, slots a chunk)` beside the seats, as [`Pools::preseat_plan`]
+    /// lays them: else the load fills them from the serving file itself
+    /// ([`Pools::ring_seat`]).
+    #[must_use]
+    pub fn seats_every_atom(layout: &Layout, shapes: &[(u32, u32)]) -> bool {
+        let segment = layout.segment_chunks.max(1);
+        let above = layout.free_chunk().div_ceil(segment) * segment;
+        [above, 1 + layout.tables].into_iter().any(|mut first| {
+            for &(atoms, per_chunk) in shapes {
+                let Some(next) = first.checked_add(atoms.div_ceil(per_chunk.max(1))) else {
+                    return false;
+                };
+                first = next;
+            }
+            first <= layout.total_chunks
+        })
     }
 
     /// Every atom of every shape from chunk `first` on, each shape in chunks
@@ -2749,7 +2890,11 @@ impl Pools {
     /// See `WeightCache::uses`. No frame is in flight.
     pub fn weight_uses(&mut self) -> Result<engine::chunk::WeightUses> {
         let mut uses = Vec::new();
-        for cache in &mut self.weight_caches {
+        for cache in self
+            .weight_caches
+            .iter_mut()
+            .filter(|cache| !cache.ringed())
+        {
             cache.uses(&mut uses)?;
         }
         Ok(engine::chunk::WeightUses {
@@ -2757,6 +2902,7 @@ impl Pools {
             held: self
                 .weight_caches
                 .iter()
+                .filter(|cache| !cache.ringed())
                 .map(super::streamed::Cache::held)
                 .collect(),
         })

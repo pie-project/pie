@@ -19,7 +19,7 @@ pub struct Mapping {
     path: PathBuf,
 }
 
-// SAFETY: `MAP_PRIVATE` and `PROT_READ`, with no interior mutability — every
+// SAFETY: `MAP_SHARED` and `PROT_READ`, with no interior mutability — every
 // reference reads bytes nothing in the process can change, which is `Sync`
 // as well as `Send`.
 unsafe impl Send for Mapping {}
@@ -63,6 +63,11 @@ impl Mapping {
                 what: what(),
                 why: format!("{len} bytes does not fit this process's address space"),
             })?;
+        // Shared, not private: a no-copy buffer over a private mapping that
+        // a residency set holds is copied into anonymous memory, so every
+        // window the GPU reads costs its bytes twice (file-backed and
+        // anonymous) and the copy can only be compressed, never dropped.
+        // Read-only, the two are otherwise alike: nothing writes through it.
         // SAFETY: a fresh mapping of a file held open, at a page-rounded
         // span POSIX zero-fills past `len`.
         let at = unsafe {
@@ -70,7 +75,7 @@ impl Mapping {
                 std::ptr::null_mut(),
                 span,
                 libc::PROT_READ,
-                libc::MAP_PRIVATE,
+                libc::MAP_SHARED,
                 std::os::fd::AsRawFd::as_raw_fd(&file),
                 0,
             )

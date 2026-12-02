@@ -25,6 +25,11 @@ pub struct Plan {
     /// This rank of the load's tensor-parallel group, and the group's
     /// ranks: the share of each cut weight it lands. `(0, 1)`: whole.
     partition: Option<(u32, u32)>,
+    /// Tests only (`test-limits`): the bytes a window a weight is read in
+    /// place through spans at most, below what the device binds in one
+    /// buffer, so a miniature's weight is cut into several.
+    #[cfg(feature = "test-limits")]
+    window_ceiling: Option<u64>,
 }
 
 impl Plan {
@@ -89,5 +94,24 @@ impl Plan {
     #[must_use]
     pub fn chunk_bytes(&self) -> Option<u64> {
         self.chunk_bytes
+    }
+
+    /// This plan reading a weight in place through windows of at most
+    /// `bytes` (see `window_ceiling`).
+    #[cfg(feature = "test-limits")]
+    #[must_use]
+    pub fn with_window_ceiling(mut self, bytes: u64) -> Plan {
+        self.window_ceiling = Some(bytes);
+        self
+    }
+
+    /// The bytes a window a weight is read in place through spans at most,
+    /// where a test states fewer than the device binds.
+    #[must_use]
+    pub fn window_ceiling(&self) -> Option<u64> {
+        #[cfg(feature = "test-limits")]
+        return self.window_ceiling;
+        #[cfg(not(feature = "test-limits"))]
+        None
     }
 }
