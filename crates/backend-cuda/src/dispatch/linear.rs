@@ -118,7 +118,12 @@ impl Run<'_> {
         else {
             return Ok(false);
         };
-        let Operation::Gather(Gather::SplitCols { x, widths, outs: halves }) = &split.op else {
+        let Operation::Gather(Gather::SplitCols {
+            x,
+            widths,
+            outs: halves,
+        }) = &split.op
+        else {
             return Ok(false);
         };
         let ([top, _], [left, right]) = (widths.as_slice(), halves.as_slice()) else {
@@ -2046,9 +2051,7 @@ impl Run<'_> {
                         && !t.fp8a8_ws_narrow()
                     {
                         Some("fp8a8_tma")
-                    } else if !table.streams()
-                        && !(ws_from > 0 && per >= ws_from)
-                        && t.fp8a8_wgtma
+                    } else if !table.streams() && !(ws_from > 0 && per >= ws_from) && t.fp8a8_wgtma
                     {
                         Some("fp8a8_wgtma")
                     } else {

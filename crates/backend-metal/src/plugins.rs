@@ -569,7 +569,9 @@ fn eval_metal_arg(
                     3 => Ok(pool.page_indptr.arg()),
                     4 => Ok(ArgValue::Usize(pool.page_stride[0])),
                     5 => Ok(ArgValue::Usize(pool.page_stride[1])),
-                    6 | 7 => Ok(ArgValue::Usize(crate::kernels_metal::tensor::PLANE_AT_BINDING)),
+                    6 | 7 => Ok(ArgValue::Usize(
+                        crate::kernels_metal::tensor::PLANE_AT_BINDING,
+                    )),
                     _ => run.ctx().absent().map_err(crate::error::kernel),
                 };
             }
@@ -832,8 +834,7 @@ fn build_call_snapshot_from_run(
                 "kv_page_size".into(),
                 BoundAttr::U32(pool.page_size.unsigned_abs()),
             );
-            snap.tuning
-                .insert("kv_q8".into(), BoundAttr::Bool(pool.q8));
+            snap.tuning.insert("kv_q8".into(), BoundAttr::Bool(pool.q8));
             snap.tuning.insert(
                 "kv_page_stride".into(),
                 BoundAttr::U32(u32::try_from(pool.page_stride[0]).unwrap_or(u32::MAX)),
@@ -1124,12 +1125,7 @@ mod tests {
             .map(|spec| spec.symbol.as_str())
             .collect();
         declared.sort_unstable();
-        assert_eq!(
-            declared,
-            [
-                "fused.matmul_swiglu_matmul",
-            ]
-        );
+        assert_eq!(declared, ["fused.matmul_swiglu_matmul",]);
         // Each is one an arm fires.
         for symbol in declared {
             assert!(
@@ -1804,7 +1800,10 @@ mod tests {
         c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
         c.attrs.insert("rope_dim".into(), BoundAttr::U32(32));
         c.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
-        assert_eq!(first_pass(&eval("fused.index_rope", &c)).entry, "index_q_rope_bfloat16");
+        assert_eq!(
+            first_pass(&eval("fused.index_rope", &c)).entry,
+            "index_q_rope_bfloat16"
+        );
 
         c.symbol = "fused.index_layernorm_rope".into();
         set_slot(&mut c, "k", Dtype::Bf16, 8, 64);
@@ -1826,7 +1825,10 @@ mod tests {
         set_slot(&mut c, "x", Dtype::Bf16, 8, 128);
         set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
         c.attrs.insert("block".into(), BoundAttr::U32(64));
-        assert_eq!(first_pass(&eval("fused.hadamard", &c)).entry, "fwht_simd_bfloat16_n_64");
+        assert_eq!(
+            first_pass(&eval("fused.hadamard", &c)).entry,
+            "fwht_simd_bfloat16_n_64"
+        );
 
         // A5-A7. fused.hc_gates, fused.hc_collapse, fused.hc_fold
         let mut c = CallSnapshot {
@@ -1846,7 +1848,10 @@ mod tests {
         c.attrs.insert("gate_eps".into(), BoundAttr::F32(1e-6));
         c.attrs.insert("alpha".into(), BoundAttr::F32(0.01));
         c.attrs.insert("sinkhorn".into(), BoundAttr::U32(20));
-        assert_eq!(first_pass(&eval("fused.hc_gates", &c)).entry, "hc_gates_bfloat16");
+        assert_eq!(
+            first_pass(&eval("fused.hc_gates", &c)).entry,
+            "hc_gates_bfloat16"
+        );
 
         let mut c = CallSnapshot {
             symbol: "fused.hc_collapse".into(),
@@ -1860,7 +1865,10 @@ mod tests {
         set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
         c.attrs.insert("streams".into(), BoundAttr::U32(4));
         c.attrs.insert("hc_eps".into(), BoundAttr::F32(1e-6));
-        assert_eq!(first_pass(&eval("fused.hc_collapse", &c)).entry, "hc_collapse_bfloat16");
+        assert_eq!(
+            first_pass(&eval("fused.hc_collapse", &c)).entry,
+            "hc_collapse_bfloat16"
+        );
 
         let mut c = CallSnapshot {
             symbol: "fused.hc_fold".into(),
@@ -1872,7 +1880,10 @@ mod tests {
         set_slot(&mut c, "post_mix", Dtype::F32, 8, 4);
         set_slot(&mut c, "comb_mix", Dtype::F32, 8, 16);
         set_slot(&mut c, "y", Dtype::Bf16, 8, 512);
-        assert_eq!(first_pass(&eval("fused.hc_fold", &c)).entry, "hc_fold_bfloat16");
+        assert_eq!(
+            first_pass(&eval("fused.hc_fold", &c)).entry,
+            "hc_fold_bfloat16"
+        );
 
         // A8. fused.norm_gate
         let mut c = CallSnapshot {
@@ -1887,7 +1898,10 @@ mod tests {
         set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
         c.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
         c.attrs.insert("temperature".into(), BoundAttr::F32(1.0));
-        assert_eq!(first_pass(&eval("fused.norm_gate", &c)).entry, "norm_gate_bfloat16");
+        assert_eq!(
+            first_pass(&eval("fused.norm_gate", &c)).entry,
+            "norm_gate_bfloat16"
+        );
 
         // A9-A10. fused.moe_sigmoid_gate_add & fused.moe_bias_sum
         let mut c = CallSnapshot {
@@ -1948,7 +1962,11 @@ mod tests {
         c.attrs.insert("axis".into(), BoundAttr::U32(2));
         let pass = first_pass(&eval("conv.cells", &c));
         assert_eq!(pass.entry, "cells");
-        assert!(pass.args.iter().any(|a| matches!(a, LaunchArg::GridBase { index: 0 })));
+        assert!(
+            pass.args
+                .iter()
+                .any(|a| matches!(a, LaunchArg::GridBase { index: 0 }))
+        );
 
         let mut c = CallSnapshot {
             symbol: "conv.group_norm".into(),
@@ -1984,7 +2002,10 @@ mod tests {
         c.attrs.insert("st".into(), BoundAttr::U32(1));
         c.attrs.insert("sh".into(), BoundAttr::U32(1));
         c.attrs.insert("sw".into(), BoundAttr::U32(1));
-        assert_eq!(first_pass(&eval("conv.conv3d", &c)).entry, "conv3d_bfloat16");
+        assert_eq!(
+            first_pass(&eval("conv.conv3d", &c)).entry,
+            "conv3d_bfloat16"
+        );
 
         // --- C. Attention domain (kv_append BF16+Q8, paged BF16+Q8, pool_boundary) ---
         let mut c = CallSnapshot {
@@ -1998,11 +2019,14 @@ mod tests {
         set_slot(&mut c, "write_page", Dtype::U32, 4, 1);
         set_slot(&mut c, "write_offset", Dtype::U32, 4, 1);
         c.tuning.insert("kv_page_size".into(), BoundAttr::U32(16));
-        c.tuning.insert("kv_head_stride".into(), BoundAttr::U32(128));
+        c.tuning
+            .insert("kv_head_stride".into(), BoundAttr::U32(128));
         c.tuning.insert("kv_seq_stride".into(), BoundAttr::U32(256));
         c.tuning.insert("kv_q8".into(), BoundAttr::Bool(false));
-        c.tuning.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-        c.tuning.insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
+        c.tuning
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        c.tuning
+            .insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
         let pass = first_pass(&eval("attn.kv_append", &c));
         assert_eq!(pass.entry, "kv_append_paged_bfloat16");
         assert_eq!(pass.page_strides_slot.as_deref(), Some("cache"));
@@ -2024,17 +2048,23 @@ mod tests {
         c.attrs.insert("is_decode".into(), BoundAttr::Bool(true));
         c.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
         c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
-        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+        c.attrs
+            .insert("sm_scale".into(), BoundAttr::F32(0.08838835));
         c.attrs.insert("window".into(), BoundAttr::U32(0));
         c.attrs.insert("causal".into(), BoundAttr::Bool(true));
         c.attrs.insert("use_mma".into(), BoundAttr::Bool(false));
         c.tuning.insert("kv_q8".into(), BoundAttr::Bool(false));
         c.tuning.insert("kv_page_size".into(), BoundAttr::U32(16));
-        c.tuning.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-        c.tuning.insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
-        c.tuning.insert("kv_keys_width".into(), BoundAttr::U32(2 * 128));
-        c.tuning.insert("kv_values_width".into(), BoundAttr::U32(2 * 128));
-        c.tuning.insert("kv_head_stride".into(), BoundAttr::U32(128));
+        c.tuning
+            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        c.tuning
+            .insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
+        c.tuning
+            .insert("kv_keys_width".into(), BoundAttr::U32(2 * 128));
+        c.tuning
+            .insert("kv_values_width".into(), BoundAttr::U32(2 * 128));
+        c.tuning
+            .insert("kv_head_stride".into(), BoundAttr::U32(128));
         c.tuning.insert("kv_seq_stride".into(), BoundAttr::U32(256));
         let pass = first_pass(&eval("attn.paged", &c));
         assert_eq!(pass.entry, "sdpa_paged_decode_bfloat16_d_128");
@@ -2125,7 +2155,8 @@ mod tests {
         set_slot(&mut c, "logits", Dtype::Bf16, 4, 16);
         set_slot(&mut c, "routes", Dtype::I32, 4, 2);
         set_slot(&mut c, "weights", Dtype::F32, 4, 2);
-        c.attrs.insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+        c.attrs
+            .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
         c.attrs.insert("experts".into(), BoundAttr::U32(16));
         c.attrs.insert("top_k".into(), BoundAttr::U32(2));
         c.attrs.insert("renormalize".into(), BoundAttr::Bool(true));
@@ -2137,7 +2168,8 @@ mod tests {
             "router_topk_f32w_bfloat16"
         );
 
-        c.attrs.insert("score_kind".into(), BoundAttr::Str("sigmoid".into()));
+        c.attrs
+            .insert("score_kind".into(), BoundAttr::Str("sigmoid".into()));
         assert_eq!(
             first_pass(&eval("linear.moe_route", &c)).entry,
             "router_topk_sigmoid"
@@ -2184,18 +2216,23 @@ mod tests {
         c.tuning.insert("bank_group".into(), BoundAttr::U32(64));
         c.tuning.insert("bank_affine".into(), BoundAttr::Bool(true));
         c.tuning.insert("bank_ld".into(), BoundAttr::U32(256));
-        c.tuning.insert("bank_has_mpp".into(), BoundAttr::Bool(false));
-        c.tuning.insert("bank_scales_dtype".into(), BoundAttr::Str("bf16".into()));
+        c.tuning
+            .insert("bank_has_mpp".into(), BoundAttr::Bool(false));
+        c.tuning
+            .insert("bank_scales_dtype".into(), BoundAttr::Str("bf16".into()));
         assert_eq!(
             first_pass(&eval("linear.matmul", &c)).entry,
             "affine_qmv_fast_bfloat16_gs_64_b_4"
         );
 
-        c.tuning.insert("bank_codes_dtype".into(), BoundAttr::Str("ptq1_0".into()));
+        c.tuning
+            .insert("bank_codes_dtype".into(), BoundAttr::Str("ptq1_0".into()));
         c.tuning.insert("bank_bits".into(), BoundAttr::U32(1));
         c.tuning.insert("bank_group".into(), BoundAttr::U32(0));
-        c.tuning.insert("bank_affine".into(), BoundAttr::Bool(false));
-        c.tuning.insert("bank_scales_dtype".into(), BoundAttr::Str("f32".into()));
+        c.tuning
+            .insert("bank_affine".into(), BoundAttr::Bool(false));
+        c.tuning
+            .insert("bank_scales_dtype".into(), BoundAttr::Str("f32".into()));
         assert_eq!(
             first_pass(&eval("linear.matmul", &c)).entry,
             "ptq1_0_qmv_bfloat16"
@@ -2213,7 +2250,10 @@ mod tests {
         c.attrs.insert("mode".into(), BoundAttr::U32(0));
         c.attrs.insert("vocab".into(), BoundAttr::U32(128));
         c.attrs.insert("concat".into(), BoundAttr::Bool(false));
-        assert_eq!(first_pass(&eval("gather.embed", &c)).entry, "embed_bfloat16");
+        assert_eq!(
+            first_pass(&eval("gather.embed", &c)).entry,
+            "embed_bfloat16"
+        );
 
         c.attrs.insert("mode".into(), BoundAttr::U32(1));
         c.attrs.insert("band".into(), BoundAttr::U32(64));
@@ -2241,8 +2281,10 @@ mod tests {
         set_slot(&mut c, "y", Dtype::F32, 8, 31);
         c.attrs.insert("max_len".into(), BoundAttr::U32(16));
         c.attrs.insert("num_buckets".into(), BoundAttr::U32(32));
-        c.attrs.insert("bidirectional".into(), BoundAttr::Bool(true));
-        c.attrs.insert("log_ratio".into(), BoundAttr::F32(2.7725887));
+        c.attrs
+            .insert("bidirectional".into(), BoundAttr::Bool(true));
+        c.attrs
+            .insert("log_ratio".into(), BoundAttr::F32(2.7725887));
         assert_eq!(
             first_pass(&eval("elemwise.relative_bucket_bias", &c)).entry,
             "relative_bucket_bias_bfloat16"
@@ -2264,6 +2306,10 @@ mod tests {
         c.attrs.insert("lanes".into(), BoundAttr::U32(4));
         let pass = first_pass(&eval("sampling.selector_walk", &c));
         assert_eq!(pass.entry, "selector_walk_bfloat16");
-        assert!(pass.args.iter().any(|a| matches!(a, LaunchArg::RaggedIndptr { .. })));
+        assert!(
+            pass.args
+                .iter()
+                .any(|a| matches!(a, LaunchArg::RaggedIndptr { .. }))
+        );
     }
 }

@@ -132,7 +132,10 @@ impl Run<'_> {
             let len = t.rows.checked_mul(t.width).ok_or_else(|| {
                 crate::kernels_metal::Error::Backend {
                     op,
-                    detail: format!("constant operand {}x{} overflows u32 elements", t.rows, t.width),
+                    detail: format!(
+                        "constant operand {}x{} overflows u32 elements",
+                        t.rows, t.width
+                    ),
                 }
             })?;
             return Ok(elemwise::pointwise::Broadcast {
@@ -376,10 +379,7 @@ impl Run<'_> {
                         && (yb.rows == 1 || yb.rows == zt.rows)
                         && yb.tensor.dtype == poem_ir::Dtype::F32
                         && zt.dtype == poem_ir::Dtype::F32
-                        && matches!(
-                            xb.tensor.dtype,
-                            poem_ir::Dtype::Bf16 | poem_ir::Dtype::F32
-                        )
+                        && matches!(xb.tensor.dtype, poem_ir::Dtype::Bf16 | poem_ir::Dtype::F32)
                     {
                         return elemwise::pointwise::mul_scalar_row(
                             self.ctx(),
@@ -478,12 +478,7 @@ impl Run<'_> {
                 )
             }
             Elemwise::Iota { y, .. } => {
-                if self.try_elemwise_primitive(
-                    "elemwise.iota",
-                    vec![],
-                    vec![Some(*y)],
-                    vec![],
-                )? {
+                if self.try_elemwise_primitive("elemwise.iota", vec![], vec![Some(*y)], vec![])? {
                     return Ok(());
                 }
                 elemwise::pointwise::iota(self.ctx(), self.tensor(*y)?)

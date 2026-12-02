@@ -560,11 +560,7 @@ impl Scratch {
         if bytes == 0 || offset.saturating_add(bytes) > self.ephemeral_bytes {
             return None;
         }
-        Some(handles.bind(
-            &self.plane.buffer,
-            self.plane.base + offset,
-            bytes,
-        ))
+        Some(handles.bind(&self.plane.buffer, self.plane.base + offset, bytes))
     }
 
     pub fn routed(&self, handles: &Handles) -> Option<Result<RoutedScratch>> {

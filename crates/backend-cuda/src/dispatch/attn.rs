@@ -1514,8 +1514,8 @@ impl Run<'_> {
                 {
                     let q_rag = self.ragged_lanes(*q);
                     let sel_t = self.tensor(*selection);
-                    let aligned16 =
-                        q_rag.data.ptr.is_multiple_of(16) && self.pool(*keys).keys.ptr.is_multiple_of(16);
+                    let aligned16 = q_rag.data.ptr.is_multiple_of(16)
+                        && self.pool(*keys).keys.ptr.is_multiple_of(16);
                     if sel_t.rows > 0
                         && q_rag.indptr.dtype == dtype::Dtype::I32
                         && q_rag.indptr.rows > 1

@@ -1747,7 +1747,7 @@ mod windows_in_place {
         let bytes = 384_006_168 * 256;
         let most = 86_586_540_032 - 2 * 16384;
         let span = window_span(bytes, Some(256), most).expect("a row fits a buffer");
-        assert!(span <= most && span % 256 == 0 && span > most - 256);
+        assert!(span <= most && span.is_multiple_of(256) && span > most - 256);
         let spans = window_spans(bytes, span);
         assert_eq!(spans.len(), 2);
         assert_eq!(spans.iter().map(|(_, len)| len).sum::<u64>(), bytes);

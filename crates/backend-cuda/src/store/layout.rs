@@ -1369,8 +1369,8 @@ impl Layout {
                 continue;
             }
             let per_chunk = u32::try_from(chunk_bytes / slot.bytes.max(1)).unwrap_or(u32::MAX);
-            let blocks = u32::try_from(table_rows.div_ceil(u64::from(block_rows)))
-                .unwrap_or(u32::MAX);
+            let blocks =
+                u32::try_from(table_rows.div_ceil(u64::from(block_rows))).unwrap_or(u32::MAX);
             let name = params
                 .iter()
                 .map(|&p| trace.params[p].name.as_str())
@@ -1652,8 +1652,8 @@ mod tests {
             ..poem_compiler::DeviceProfile::default()
         };
         let view = crate::weights::laid_view(&trace);
-        let recipe = poem_compiler::chunk::plan(&view, &budgets, &profile)
-            .expect("the chunk recipe plans");
+        let recipe =
+            poem_compiler::chunk::plan(&view, &budgets, &profile).expect("the chunk recipe plans");
         let layout = Layout::of(&trace, &recipe, &streamed, &[]).expect("layout builds");
         for &p in &host {
             assert!(
@@ -1667,7 +1667,10 @@ mod tests {
             );
         }
         assert!(
-            layout.rows.iter().any(|shape| shape.name.contains(".engram.")),
+            layout
+                .rows
+                .iter()
+                .any(|shape| shape.name.contains(".engram.")),
             "no Engram table named in RowsShape: {:?}",
             layout.rows.iter().map(|r| &r.name).collect::<Vec<_>>()
         );

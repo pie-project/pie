@@ -37,7 +37,11 @@ fn the_sink_rescale_answers_its_host_chain() {
             b
         };
         let ob = upload(&bytes(&o));
-        let lb = upload(&lse.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+        let lb = upload(
+            &lse.iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
         let sb = upload(&bytes(&sinks));
         let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).unwrap();
         let tensor =

@@ -757,9 +757,18 @@ mod tests {
             Dtype::Bf16,
         );
 
-        super::embed_concat_mxfp8(dev.ctx(), ids_t, codes_t, exps_t, None, VOCAB as u32, &mut yc_t)
-            .expect("contiguous mxfp8 gather");
-        let rt_codes = RowTable::located(codes_tbl.ptr(), BLOCK_ROWS as u32).counting(hits_buf.ptr());
+        super::embed_concat_mxfp8(
+            dev.ctx(),
+            ids_t,
+            codes_t,
+            exps_t,
+            None,
+            VOCAB as u32,
+            &mut yc_t,
+        )
+        .expect("contiguous mxfp8 gather");
+        let rt_codes =
+            RowTable::located(codes_tbl.ptr(), BLOCK_ROWS as u32).counting(hits_buf.ptr());
         let rt_exps = RowTable::located(exps_tbl.ptr(), BLOCK_ROWS as u32);
         super::embed_concat_mxfp8(
             dev.ctx(),
@@ -777,7 +786,10 @@ mod tests {
         let mut out_t = vec![0u8; TOKENS * HEADS * WIDTH * 2];
         y_contig.read(0, &mut out_c).unwrap();
         y_tabled.read(0, &mut out_t).unwrap();
-        assert_eq!(out_c, out_t, "row-tabled mxfp8 gather must match contiguous bit-for-bit");
+        assert_eq!(
+            out_c, out_t,
+            "row-tabled mxfp8 gather must match contiguous bit-for-bit"
+        );
 
         let mut hits_bytes = [0u8; BLOCKS * 4];
         hits_buf.read(0, &mut hits_bytes).unwrap();

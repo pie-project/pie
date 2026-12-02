@@ -177,9 +177,7 @@ pub fn record_shapes(on: bool) -> Vec<(u32, u32, bool, u32)> {
 pub(crate) fn note_shape(rows: u32, columns: u32, contraction: u32, f32_out: bool) {
     RECORDED.with(|recorded| {
         if let Some(recorded) = recorded.borrow_mut().as_mut() {
-            let most = recorded
-                .entry((columns, contraction, f32_out))
-                .or_insert(0);
+            let most = recorded.entry((columns, contraction, f32_out)).or_insert(0);
             *most = (*most).max(rows);
         }
     });

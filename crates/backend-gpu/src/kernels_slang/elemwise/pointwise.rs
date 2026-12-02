@@ -547,10 +547,7 @@ pub fn peer_gather(ctx: &Ctx<'_>, x: Tensor, at: Tensor, out: Tensor) -> Result<
     if x.dtype != out.dtype || at.dtype != Dtype::F32 {
         return Err(refuse(
             OP,
-            format!(
-                "x {:?}, at {:?} into {:?}",
-                x.dtype, at.dtype, out.dtype
-            ),
+            format!("x {:?}, at {:?} into {:?}", x.dtype, at.dtype, out.dtype),
         ));
     }
     let entry = dtype_dispatch!(OP, out.dtype, {

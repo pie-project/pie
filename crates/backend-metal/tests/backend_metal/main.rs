@@ -55,6 +55,7 @@ mod an_operator_declared_adapter_is_refused;
 mod common;
 mod each_checked_in_profile_runs_its_familys_old_tuning;
 mod every_catalog_deployment_dispatches;
+mod every_streamed_bank_is_read_through_a_cache;
 mod every_unit_compiles;
 mod mma_attention_matches_fp64;
 mod mpp_attention_over_a_bf16_pool_matches_fp64;
@@ -87,7 +88,6 @@ mod the_sink_rescale_answers_its_host_chain;
 mod the_staged_rows_match_affine_dots;
 mod the_tower_reads_pixels_as_the_host_cut_them;
 mod the_voxel_axis_answers_its_host_reference;
-mod every_streamed_bank_is_read_through_a_cache;
 mod the_weight_cache_serves_the_dense_logits;
 mod two_models_exported_boot_a_clean_home_measuring_nothing;
 

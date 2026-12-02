@@ -917,7 +917,8 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
 
     if let (Some(stored), Some(k)) = (stored_w, act_k)
         && k.is_multiple_of(256)
-        && let Ok(scheme) = crate::kernels_slang::linear::kquant::scheme("linear.matmul", k, stored.width)
+        && let Ok(scheme) =
+            crate::kernels_slang::linear::kquant::scheme("linear.matmul", k, stored.width)
     {
         let tag = match scheme {
             crate::kernels_slang::linear::kquant::Scheme::Q2K => "q2k",
@@ -1845,93 +1846,97 @@ mod tests {
             c.cols.insert(name.into(), cols);
         };
 
-        let eval_spec =
-            |packs: &LoadedGpuPacks, dev: &DevSnapshot, symbol: &str, call: &CallSnapshot| -> ConcreteLaunchPlan {
-                let idx = packs
-                    .primitive_specs
-                    .get(symbol)
-                    .copied()
-                    .or_else(|| packs.specs.iter().position(|s| s.symbol == symbol))
-                    .unwrap_or_else(|| panic!("[{}] missing `{symbol}`", dev.target));
-                let KernelImpl::PoemConfigure(cfg) = &packs.specs[idx].impl_ else {
-                    panic!("[{}] `{symbol}` must be PoemConfigure", dev.target);
-                };
-                let plan = eval_configure_variants(cfg, call, dev)
-                    .unwrap_or_else(|e| panic!("[{}] `{symbol}` errored: {e}", dev.target))
-                    .unwrap_or_else(|| panic!("[{}] `{symbol}` declined", dev.target));
-                assert!(!plan.passes.is_empty());
-                for op in &plan.passes {
-                    if let PassOp::Launch(pass) = op {
-                        let has_pool = pass
-                            .args
-                            .iter()
-                            .any(|a| matches!(a, LaunchArg::PoolSegments { .. }));
-                        if dev.target == "wgpu" {
-                            let bufs_s1 = count_storage_buffers_for(pass, true);
-                            assert!(
-                                bufs_s1 <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS,
-                                "wgpu `{symbol}` entry `{}` exceeded 8 storage buffers in .s1 mode: {bufs_s1}",
-                                pass.entry
-                            );
-                            if has_pool {
-                                assert_eq!(
-                                    count_storage_buffers_for(pass, false),
-                                    bufs_s1 + 3,
-                                    "PoolSegments must account for 4 buffers vs 1 in .s1 mode"
-                                );
-                            }
-                            assert!(
-                                pass.shared_mem_bytes <= 16384,
-                                "wgpu `{symbol}` entry `{}` exceeded 16KB smem: {}",
-                                pass.entry,
-                                pass.shared_mem_bytes
+        let eval_spec = |packs: &LoadedGpuPacks,
+                         dev: &DevSnapshot,
+                         symbol: &str,
+                         call: &CallSnapshot|
+         -> ConcreteLaunchPlan {
+            let idx = packs
+                .primitive_specs
+                .get(symbol)
+                .copied()
+                .or_else(|| packs.specs.iter().position(|s| s.symbol == symbol))
+                .unwrap_or_else(|| panic!("[{}] missing `{symbol}`", dev.target));
+            let KernelImpl::PoemConfigure(cfg) = &packs.specs[idx].impl_ else {
+                panic!("[{}] `{symbol}` must be PoemConfigure", dev.target);
+            };
+            let plan = eval_configure_variants(cfg, call, dev)
+                .unwrap_or_else(|e| panic!("[{}] `{symbol}` errored: {e}", dev.target))
+                .unwrap_or_else(|| panic!("[{}] `{symbol}` declined", dev.target));
+            assert!(!plan.passes.is_empty());
+            for op in &plan.passes {
+                if let PassOp::Launch(pass) = op {
+                    let has_pool = pass
+                        .args
+                        .iter()
+                        .any(|a| matches!(a, LaunchArg::PoolSegments { .. }));
+                    if dev.target == "wgpu" {
+                        let bufs_s1 = count_storage_buffers_for(pass, true);
+                        assert!(
+                            bufs_s1 <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS,
+                            "wgpu `{symbol}` entry `{}` exceeded 8 storage buffers in .s1 mode: {bufs_s1}",
+                            pass.entry
+                        );
+                        if has_pool {
+                            assert_eq!(
+                                count_storage_buffers_for(pass, false),
+                                bufs_s1 + 3,
+                                "PoolSegments must account for 4 buffers vs 1 in .s1 mode"
                             );
                         }
-                        let fire = launch_pass_to_gpu_fire(pass);
-                        let _key = crate::kernels_slang::sources::key(fire.entrypoint, fire.tier)
+                        assert!(
+                            pass.shared_mem_bytes <= 16384,
+                            "wgpu `{symbol}` entry `{}` exceeded 16KB smem: {}",
+                            pass.entry,
+                            pass.shared_mem_bytes
+                        );
+                    }
+                    let fire = launch_pass_to_gpu_fire(pass);
+                    let _key = crate::kernels_slang::sources::key(fire.entrypoint, fire.tier)
                             .unwrap_or_else(|| {
                                 panic!(
                                     "[{}] `{symbol}` entrypoint `{}` (tier {:?}) missing from kernels_slang",
                                     dev.target, fire.entrypoint, fire.tier
                                 )
                             });
-                        #[cfg(feature = "spirv")]
-                        if dev.target == "vulkan" {
+                    #[cfg(feature = "spirv")]
+                    if dev.target == "vulkan" {
+                        assert!(
+                            crate::kernels_slang::sources::spirv(_key).is_some(),
+                            "vulkan `{symbol}` entry `{}` (tier {:?}) missing SPIR-V binary",
+                            fire.entrypoint,
+                            fire.tier
+                        );
+                    }
+                    #[cfg(feature = "wgsl")]
+                    if dev.target == "wgpu" {
+                        if has_pool {
                             assert!(
-                                crate::kernels_slang::sources::spirv(_key).is_some(),
-                                "vulkan `{symbol}` entry `{}` (tier {:?}) missing SPIR-V binary",
+                                crate::kernels_slang::sources::wgsl_one_segment(_key).is_some(),
+                                "wgpu `{symbol}` entry `{}` uses PoolSegments without `.s1` WGSL build",
+                                fire.entrypoint
+                            );
+                        } else {
+                            assert!(
+                                crate::kernels_slang::sources::wgsl(_key).is_some(),
+                                "wgpu `{symbol}` entry `{}` (tier {:?}) missing WGSL source",
                                 fire.entrypoint,
                                 fire.tier
                             );
                         }
-                        #[cfg(feature = "wgsl")]
-                        if dev.target == "wgpu" {
-                            if has_pool {
-                                assert!(
-                                    crate::kernels_slang::sources::wgsl_one_segment(_key).is_some(),
-                                    "wgpu `{symbol}` entry `{}` uses PoolSegments without `.s1` WGSL build",
-                                    fire.entrypoint
-                                );
-                            } else {
-                                assert!(
-                                    crate::kernels_slang::sources::wgsl(_key).is_some(),
-                                    "wgpu `{symbol}` entry `{}` (tier {:?}) missing WGSL source",
-                                    fire.entrypoint,
-                                    fire.tier
-                                );
-                            }
-                        }
                     }
                 }
-                plan
-            };
-
-        let eval_both = |symbol: &str, call: &CallSnapshot| -> (ConcreteLaunchPlan, ConcreteLaunchPlan) {
-            (
-                eval_spec(&vk, &vk_dev, symbol, call),
-                eval_spec(&wg, &wg_dev, symbol, call),
-            )
+            }
+            plan
         };
+
+        let eval_both =
+            |symbol: &str, call: &CallSnapshot| -> (ConcreteLaunchPlan, ConcreteLaunchPlan) {
+                (
+                    eval_spec(&vk, &vk_dev, symbol, call),
+                    eval_spec(&wg, &wg_dev, symbol, call),
+                )
+            };
 
         fn first_launch(plan: &ConcreteLaunchPlan) -> LaunchPass {
             let PassOp::Launch(p) = &plan.passes[0] else {
@@ -1942,8 +1947,23 @@ mod tests {
 
         // --- Priority 1: Full leaf elemwise floor on BOTH Vulkan & WGPU ---
         for op in [
-            "exp", "log", "recip", "sin", "cos", "sqrt", "rsqrt", "tanh", "erf", "floor", "neg",
-            "abs", "sign", "sigmoid", "silu", "gelu", "gelu_tanh",
+            "exp",
+            "log",
+            "recip",
+            "sin",
+            "cos",
+            "sqrt",
+            "rsqrt",
+            "tanh",
+            "erf",
+            "floor",
+            "neg",
+            "abs",
+            "sign",
+            "sigmoid",
+            "silu",
+            "gelu",
+            "gelu_tanh",
         ] {
             for dt in [Dtype::F32, Dtype::Bf16] {
                 let mut c = CallSnapshot {
@@ -1982,13 +2002,25 @@ mod tests {
                 c.attrs.insert("op".into(), BoundAttr::Str(op.into()));
                 c.attrs.insert("same".into(), BoundAttr::Bool(false));
                 let (vp, _) = eval_both("elemwise.binary", &c);
-                assert!(first_launch(&vp).entry.starts_with("elemwise_pointwise_binary_broadcast_"));
+                assert!(
+                    first_launch(&vp)
+                        .entry
+                        .starts_with("elemwise_pointwise_binary_broadcast_")
+                );
             }
         }
 
         for (src, dst, want) in [
-            (Dtype::F32, Dtype::Bf16, "elemwise_pointwise_cast_f32_to_bf16"),
-            (Dtype::Bf16, Dtype::F32, "elemwise_pointwise_cast_bf16_to_f32"),
+            (
+                Dtype::F32,
+                Dtype::Bf16,
+                "elemwise_pointwise_cast_f32_to_bf16",
+            ),
+            (
+                Dtype::Bf16,
+                Dtype::F32,
+                "elemwise_pointwise_cast_bf16_to_f32",
+            ),
             (Dtype::I32, Dtype::F32, "elemwise_pointwise_cast_i32_to_f32"),
             (Dtype::F32, Dtype::I32, "elemwise_pointwise_cast_f32_to_i32"),
         ] {
@@ -2235,8 +2267,14 @@ mod tests {
         c.tuning
             .insert("lora_subgroup".into(), BoundAttr::Bool(true));
         let (vp, wp) = eval_both("linear.lora_correct", &c);
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Subgroup);
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&wp)).tier, Tier::Baseline);
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&vp)).tier,
+            Tier::Subgroup
+        );
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&wp)).tier,
+            Tier::Baseline
+        );
 
         // linear.matmul: dense + coopmat tier on VK, pairs_gemv_subgroup on WGPU, affine qmv_row + qmm_quad, kquant
         let mut c = CallSnapshot {
@@ -2247,11 +2285,16 @@ mod tests {
         set_slot(&mut c, "act", Dtype::Bf16, 32, 256);
         set_slot(&mut c, "w", Dtype::Bf16, 128, 256);
         set_slot(&mut c, "y", Dtype::Bf16, 32, 128);
-        c.tuning
-            .insert("has_coopmat".into(), BoundAttr::Bool(true));
+        c.tuning.insert("has_coopmat".into(), BoundAttr::Bool(true));
         let (vp, wp) = eval_both("linear.matmul", &c);
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Coopmat);
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&wp)).tier, Tier::Baseline);
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&vp)).tier,
+            Tier::Coopmat
+        );
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&wp)).tier,
+            Tier::Baseline
+        );
 
         // Affine quantized linear.matmul (m=1 subgroup qmv_row on VK, qmv on WGPU; m=16 qmm_tiled / qmm_quad)
         let mut c = CallSnapshot {
@@ -2270,7 +2313,10 @@ mod tests {
             .insert("has_subgroup".into(), BoundAttr::Bool(true));
         let (vp, wp) = eval_both("linear.matmul", &c);
         assert_eq!(first_launch(&vp).entry, "linear_qmv_row_bf16_gs_64_b_4");
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Subgroup);
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&vp)).tier,
+            Tier::Subgroup
+        );
         assert_eq!(first_launch(&wp).entry, "linear_qmv_bf16_gs_64_b_4_v1");
 
         // K-quant linear.matmul
@@ -2289,8 +2335,14 @@ mod tests {
             .insert("kquant_subgroup".into(), BoundAttr::Bool(true));
         let (vp, wp) = eval_both("linear.matmul", &c);
         assert_eq!(first_launch(&vp).entry, "linear_kquant_q4k_bf16");
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Subgroup);
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&wp)).tier, Tier::Baseline);
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&vp)).tier,
+            Tier::Subgroup
+        );
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&wp)).tier,
+            Tier::Baseline
+        );
 
         // --- Priority 2: Attn (POOL_SEGMENTS + .s1 accounting + mla_paged on VK) ---
         let mut c = CallSnapshot {
@@ -2305,8 +2357,7 @@ mod tests {
         c.tuning.insert("kv_page_size".into(), BoundAttr::U32(16));
         c.tuning
             .insert("kv_head_stride".into(), BoundAttr::U32(128));
-        c.tuning
-            .insert("kv_seq_stride".into(), BoundAttr::U32(512));
+        c.tuning.insert("kv_seq_stride".into(), BoundAttr::U32(512));
         c.tuning.insert("pool_origin0".into(), BoundAttr::U32(128));
         c.tuning.insert("pool_origin1".into(), BoundAttr::U32(4224));
         c.tuning
@@ -2318,7 +2369,9 @@ mod tests {
         assert_eq!(count_storage_buffers_for(&first_launch(&wp), true), 5);
         // Verify shared-plane (k == v) form under `!binds_overlap` emits `attn_kv_append_shared_bf16`.
         let mut c_shared = c.clone();
-        c_shared.attrs.insert("shared".into(), BoundAttr::Bool(true));
+        c_shared
+            .attrs
+            .insert("shared".into(), BoundAttr::Bool(true));
         c_shared
             .tuning
             .insert("binds_overlap".into(), BoundAttr::Bool(false));
@@ -2424,8 +2477,14 @@ mod tests {
             .insert("recurrent_subgroup".into(), BoundAttr::Bool(true));
         let (vp, wp) = eval_both("ssm.gated_delta", &c);
         assert_eq!(first_launch(&vp).entry, "ssm_gdn_recurrent_r128_bf16");
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Subgroup);
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&wp)).tier, Tier::Baseline);
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&vp)).tier,
+            Tier::Subgroup
+        );
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&wp)).tier,
+            Tier::Baseline
+        );
 
         let mut c = CallSnapshot {
             symbol: "ssm.kda".into(),
@@ -2448,8 +2507,14 @@ mod tests {
         let (vp, wp) = eval_both("ssm.kda", &c);
         assert_eq!(count_storage_buffers_for(&first_launch(&vp), false), 11);
         assert_eq!(count_storage_buffers_for(&first_launch(&wp), true), 8);
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Subgroup);
-        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&wp)).tier, Tier::Baseline);
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&vp)).tier,
+            Tier::Subgroup
+        );
+        assert_eq!(
+            launch_pass_to_gpu_fire(&first_launch(&wp)).tier,
+            Tier::Baseline
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2538,8 +2603,8 @@ mod tests {
         use std::process::Command;
 
         let slangc = crate::kernels_slang::synth::slangc_path();
-        let slang_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../kernels/include/slang_common");
+        let slang_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/include/slang_common");
 
         fn pass_gpu_abi(pass: &LaunchPass) -> (usize, usize) {
             let mut storage = 0usize;
@@ -2753,8 +2818,10 @@ mod tests {
             c.attrs.insert("lo".into(), BoundAttr::F32(-5.0));
             c.attrs.insert("hi".into(), BoundAttr::F32(5.0));
             c.attrs.insert("intermediate".into(), BoundAttr::U32(128));
-            c.attrs.insert("act".into(), BoundAttr::Str("swiglu".into()));
-            c.attrs.insert("form".into(), BoundAttr::Str("scale_shift".into()));
+            c.attrs
+                .insert("act".into(), BoundAttr::Str("swiglu".into()));
+            c.attrs
+                .insert("form".into(), BoundAttr::Str("scale_shift".into()));
             c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
             c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
             match symbol {
@@ -2883,10 +2950,20 @@ mod tests {
                     set_slot(&mut c, "grid", Dtype::I32, 2, 4);
                     set_slot(&mut c, "y", Dtype::I32, 2, 4);
                     for (k, v) in [
-                        ("kind", 0u32), ("a0", 3), ("a1", 3), ("a2", 3),
-                        ("b0", 1), ("b1", 1), ("b2", 1),
-                        ("c0", 1), ("c1", 1), ("c2", 1),
-                        ("d0", 1), ("d1", 1), ("d2", 1), ("flag", 0),
+                        ("kind", 0u32),
+                        ("a0", 3),
+                        ("a1", 3),
+                        ("a2", 3),
+                        ("b0", 1),
+                        ("b1", 1),
+                        ("b2", 1),
+                        ("c0", 1),
+                        ("c1", 1),
+                        ("c2", 1),
+                        ("d0", 1),
+                        ("d1", 1),
+                        ("d2", 1),
+                        ("flag", 0),
                     ] {
                         c.attrs.insert(k.into(), BoundAttr::U32(v));
                     }
@@ -2897,8 +2974,12 @@ mod tests {
                     set_slot(&mut c, "y", Dtype::F32, 16, 6);
                     c.attrs.insert("axis".into(), BoundAttr::U32(0));
                 }
-                "conv.upsample" | "conv.pixel_shuffle" | "conv.unpatchify"
-                | "conv.pixel_unshuffle" | "conv.patchify" | "conv.avg_down" => {
+                "conv.upsample"
+                | "conv.pixel_shuffle"
+                | "conv.unpatchify"
+                | "conv.pixel_unshuffle"
+                | "conv.patchify"
+                | "conv.avg_down" => {
                     set_slot(&mut c, "x", Dtype::Bf16, 16, 64);
                     set_slot(&mut c, "grid", Dtype::I32, 2, 4);
                     set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
@@ -2911,13 +2992,22 @@ mod tests {
                     };
                     set_slot(&mut c, "y", Dtype::Bf16, 16, yw);
                     for (k, v) in [
-                        ("ft", 1u32), ("fh", 2), ("fw", 2),
-                        ("rt", 2), ("rh", 2), ("rw", 2), ("trim_t", 0),
-                        ("r1", 1), ("r2", 2), ("r3", 2), ("group", 2),
+                        ("ft", 1u32),
+                        ("fh", 2),
+                        ("fw", 2),
+                        ("rt", 2),
+                        ("rh", 2),
+                        ("rw", 2),
+                        ("trim_t", 0),
+                        ("r1", 1),
+                        ("r2", 2),
+                        ("r3", 2),
+                        ("group", 2),
                     ] {
                         c.attrs.insert(k.into(), BoundAttr::U32(v));
                     }
-                    c.attrs.insert("keep_first_frame".into(), BoundAttr::Bool(false));
+                    c.attrs
+                        .insert("keep_first_frame".into(), BoundAttr::Bool(false));
                 }
                 "conv.group_norm" => {
                     set_slot(&mut c, "x", Dtype::Bf16, 16, 64);
@@ -2936,10 +3026,18 @@ mod tests {
                     set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
                     set_slot(&mut c, "y", Dtype::Bf16, 16, 32);
                     for (k, v) in [
-                        ("kt", 1u32), ("kh", 1), ("kw", 1),
-                        ("st", 1), ("sh", 1), ("sw", 1),
-                        ("pt", 0), ("ph", 0), ("pw", 0),
-                        ("dt", 1), ("dh", 1), ("dw", 1),
+                        ("kt", 1u32),
+                        ("kh", 1),
+                        ("kw", 1),
+                        ("st", 1),
+                        ("sh", 1),
+                        ("sw", 1),
+                        ("pt", 0),
+                        ("ph", 0),
+                        ("pw", 0),
+                        ("dt", 1),
+                        ("dh", 1),
+                        ("dw", 1),
                     ] {
                         c.attrs.insert(k.into(), BoundAttr::U32(v));
                     }
@@ -3059,7 +3157,8 @@ mod tests {
                     set_slot(&mut c, "logits", Dtype::Bf16, 16, 64);
                     set_slot(&mut c, "routes", Dtype::I32, 16, 4);
                     set_slot(&mut c, "weights", Dtype::F32, 16, 4);
-                    c.attrs.insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+                    c.attrs
+                        .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
                     c.attrs.insert("experts".into(), BoundAttr::U32(64));
                     c.attrs.insert("top_k".into(), BoundAttr::U32(4));
                 }
@@ -3221,7 +3320,8 @@ mod tests {
                     let PassOp::Launch(pass) = op else { continue };
                     if target == "wgpu" {
                         assert!(
-                            count_storage_buffers_for(pass, true) <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS,
+                            count_storage_buffers_for(pass, true)
+                                <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS,
                             "[wgpu] `{}` entry `{}` exceeded 8 storage buffers in .s1 mode",
                             spec.symbol,
                             pass.entry
@@ -3240,7 +3340,12 @@ mod tests {
                         let rel = pass
                             .source
                             .trim_start_matches("../../include/slang_common/");
-                        let key = (target.to_owned(), rel.to_owned(), pass.entry.clone(), pass.tier);
+                        let key = (
+                            target.to_owned(),
+                            rel.to_owned(),
+                            pass.entry.clone(),
+                            pass.tier,
+                        );
                         let (exp_storage, exp_params, exp_threads) =
                             *refl_cache.entry(key).or_insert_with(|| {
                                 let slang_file = slang_root.join(rel);
