@@ -303,6 +303,14 @@ impl core::fmt::Display for Kind {
     }
 }
 
+/// Restricts a partial re-arm to one bucket, or to the single decode timing
+/// target at that bucket during `routes_by_body` candidate comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArmFilter {
+    Bucket(u32),
+    TimingTarget(u32),
+}
+
 impl Shell {
     /// Forgets the recorded bodies and arms the lattice again within the
     /// same load, allowed what its last arming took: the pool is backed by
@@ -326,7 +334,23 @@ impl Shell {
     /// buckets' kept: a re-arm allowed what the load's own arming took.
     pub(super) fn rearm_bucket(&mut self, bucket: u32) -> Result<()> {
         self.cache.forget_bodies_at(bucket);
-        self.arm_only = Some(bucket);
+        self.arm_only = Some(ArmFilter::Bucket(bucket));
+        self.rearming = true;
+        let armed = self.arm_bodies();
+        self.rearming = false;
+        self.arm_only = None;
+        armed
+    }
+
+    /// Re-arms only the single decode timing target at `bucket` during
+    /// `routes_by_body` candidate comparison so discarded candidates never
+    /// re-arm every `Tower`/`Prefill`/`Mixed`/`Wide`/`~rsx` body at `bucket`.
+    /// `routes_by_body` re-arms every timed bucket whole once under the
+    /// winning routes, and `routes_measured` then runs
+    /// [`Shell::resolve_stated_arms_only`].
+    pub(super) fn rearm_timing_bucket(&mut self, bucket: u32) -> Result<()> {
+        self.cache.forget_bodies_at(bucket);
+        self.arm_only = Some(ArmFilter::TimingTarget(bucket));
         self.rearming = true;
         let armed = self.arm_bodies();
         self.rearming = false;
@@ -818,8 +842,28 @@ impl Shell {
             top,
             unfireable,
         } = self.lattice_targets()?;
-        if let Some(bucket) = self.arm_only {
-            targets.retain(|(at, ..)| *at == bucket);
+        match self.arm_only {
+            Some(ArmFilter::Bucket(bucket)) => {
+                targets.retain(|(at, ..)| *at == bucket);
+            }
+            Some(ArmFilter::TimingTarget(bucket)) => {
+                let picked = timing::timing_target(
+                    targets
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (at, target, _))| (*at, target, idx)),
+                    bucket,
+                )
+                .map(|(_, idx)| idx);
+                if let Some(idx) = picked {
+                    let chosen = targets.swap_remove(idx);
+                    targets.clear();
+                    targets.push(chosen);
+                } else {
+                    targets.retain(|(at, ..)| *at == bucket);
+                }
+            }
+            None => {}
         }
         let ballot = Ballot::open(&self.device);
         // By rows, every kind's fewest first (`lattice_targets`): the
