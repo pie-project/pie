@@ -395,6 +395,7 @@ fn gather(
     scale: Tensor,
     vocab: u32,
     (heads, width, per): (u32, u32, u32),
+    row_tables: Option<Option<(RowTable, RowTable)>>,
     y: &mut Tensor,
 ) -> Result<(), Error> {
     let t = dtype_dispatch!(op, y.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
@@ -407,21 +408,54 @@ fn gather(
         )
     })?;
     let entry = entry.replace('T', t);
+    let mut args = vec![
+        ids.arg(),
+        codes.arg(),
+        scale.arg(),
+        y.arg(),
+        stated(op, rows)?.arg(),
+        stated(op, heads)?.arg(),
+        stated(op, width)?.arg(),
+        stated(op, vocab)?.arg(),
+        ctx.stage(),
+    ];
+    if let Some(tabled) = row_tables {
+        let (codes_at, exps_at, block_rows, hits) = match tabled {
+            Some((at_codes, at_exps)) => {
+                if at_codes.block_rows != at_exps.block_rows {
+                    return Err(refuse(
+                        op,
+                        format!(
+                            "its codes stream {} rows a block and its exponents {}; one block \
+                             holds both",
+                            at_codes.block_rows, at_exps.block_rows
+                        ),
+                    ));
+                }
+                let hits = if at_codes.hits != 0 {
+                    at_codes.hits
+                } else {
+                    at_exps.hits
+                };
+                (
+                    at_codes.table,
+                    at_exps.table,
+                    nonzero(op, "a row table's rows a block", at_codes.block_rows)?,
+                    hits,
+                )
+            }
+            None => (0, 0, 1, 0),
+        };
+        args.push(crate::kernels_cuda::jit::ArgValue::Ptr(codes_at));
+        args.push(crate::kernels_cuda::jit::ArgValue::Ptr(exps_at));
+        args.push(stated(op, block_rows)?.arg());
+        args.push(crate::kernels_cuda::jit::ArgValue::Ptr(hits));
+    }
     ctx.fire(
         op,
         Fire::at(kernel(FILE, &format!("::pie::gather::{entry}")))
             .apply(Launch::flat(lanes, BLOCK)),
-        &[
-            ids.arg(),
-            codes.arg(),
-            scale.arg(),
-            y.arg(),
-            stated(op, rows)?.arg(),
-            stated(op, heads)?.arg(),
-            stated(op, width)?.arg(),
-            stated(op, vocab)?.arg(),
-            ctx.stage(),
-        ],
+        &args,
     )
 }
 
@@ -450,10 +484,10 @@ pub fn embed_concat_e4m3(
     }
     // Sixteen codes a thread where every row is whole 16-byte runs of an
     // aligned table: the same widening in a sixteenth of the requests.
-    let (entry, per) = if width.is_multiple_of(16) && codes.ptr.is_multiple_of(16) {
-        ("embed_concat_e4m3_vec16<T, false>", width / 16)
+    let (entry, per, row_tables) = if width.is_multiple_of(16) && codes.ptr.is_multiple_of(16) {
+        ("embed_concat_e4m3_vec16<T, false>", width / 16, Some(None))
     } else {
-        ("embed_concat_e4m3<T>", width)
+        ("embed_concat_e4m3<T>", width, None)
     };
     gather(
         ctx,
@@ -464,24 +498,28 @@ pub fn embed_concat_e4m3(
         scale,
         vocab,
         (heads, width, per),
+        row_tables,
         y,
     )
 }
 
 /// `y[r, h * width ..]` is `codes[ids[r, h]]` under its row's exponents:
 /// `codes` the `[vocab, width]` MXFP8 table's e4m3 codes, `exps` its
-/// `[vocab, width / 32]` ue8m0 exponents.
+/// `[vocab, width / 32]` ue8m0 exponents. When `rows` names the weight
+/// cache's row tables for `codes` and `exps`, each block is read through
+/// them and hits are counted a block.
 pub fn embed_concat_mxfp8(
     ctx: &Ctx,
     ids: Tensor,
     codes: Tensor,
     exps: Tensor,
+    rows: Option<(RowTable, RowTable)>,
     vocab: u32,
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     let (heads, width) = head_width(OP, ids, y)?;
-    if !width.is_multiple_of(32) || !codes.ptr.is_multiple_of(16) {
+    if !width.is_multiple_of(32) || (rows.is_none() && !codes.ptr.is_multiple_of(16)) {
         return Err(refuse(
             OP,
             format!("an MXFP8 row is whole 32-wide blocks on 16-byte runs, not {width} wide"),
@@ -507,6 +545,7 @@ pub fn embed_concat_mxfp8(
         exps,
         vocab,
         (heads, width, width / 16),
+        Some(rows),
         y,
     )
 }
@@ -607,5 +646,148 @@ mod tests {
         assert_eq!(affine_band_group(262_144, 131_072, 5376, 84), Some(64));
         assert_eq!(affine_band_group(262_144, 100_000, 5376, 84), None);
         assert_eq!(affine_band_group(262_144, 131_072, 5376, 0), None);
+    }
+
+    /// `embed_concat_mxfp8` through scattered per-block row tables matches the
+    /// contiguous table bit-for-bit and counts one hit per `(row, head)` gather.
+    #[cfg(all(feature = "cuda", feature = "device"))]
+    #[test]
+    fn mxfp8_row_tabled_gather_matches_contiguous_and_counts_hits() {
+        use crate::device::{Buffer, Context};
+        use crate::kernels_cuda::linear::moe::RowTable;
+        use crate::kernels_cuda::tensor::Tensor;
+        use dtype::Dtype;
+
+        if !crate::device::present() {
+            return;
+        }
+        let dev = Context::bind(0, None).expect("cuda device 0");
+        const VOCAB: usize = 12;
+        const BLOCK_ROWS: usize = 4;
+        const BLOCKS: usize = VOCAB / BLOCK_ROWS;
+        const WIDTH: usize = 64;
+        const EXP_W: usize = WIDTH / 32;
+        const TOKENS: usize = 3;
+        const HEADS: usize = 4;
+
+        let mut codes_host = vec![0u8; VOCAB * WIDTH];
+        for (i, b) in codes_host.iter_mut().enumerate() {
+            // Avoid e4m3 NaN (0x7f / 0xff).
+            let v = ((i * 37 + 13) & 0x7e) as u8;
+            *b = if (i & 1) == 0 { v } else { v | 0x80 };
+        }
+        let mut exps_host = vec![0u8; VOCAB * EXP_W];
+        for (i, b) in exps_host.iter_mut().enumerate() {
+            *b = 120 + (i % 15) as u8;
+        }
+        // Include out-of-range ids (-1, VOCAB) to confirm zero-fill + no hit.
+        let ids_host: [i32; TOKENS * HEADS] = [0, 5, 11, -1, 4, 4, 7, 12, 1, 8, 9, 3];
+
+        let mut ids_buf = Buffer::zeroed(ids_host.len() * 4).unwrap();
+        let ids_bytes: Vec<u8> = ids_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ids_buf.write(0, &ids_bytes).unwrap();
+        let mut codes_buf = Buffer::zeroed(codes_host.len()).unwrap();
+        codes_buf.write(0, &codes_host).unwrap();
+        let mut exps_buf = Buffer::zeroed(exps_host.len()).unwrap();
+        exps_buf.write(0, &exps_host).unwrap();
+
+        // Scatter the 3 blocks into reversed order inside separate slots.
+        let slot_codes = BLOCK_ROWS * WIDTH;
+        let slot_exps = BLOCK_ROWS * EXP_W;
+        let slot_stride = (slot_codes + slot_exps).next_multiple_of(256);
+        let mut pool_buf = Buffer::zeroed(BLOCKS * slot_stride).unwrap();
+        let mut codes_ptrs = [0u64; BLOCKS];
+        let mut exps_ptrs = [0u64; BLOCKS];
+        for blk in 0..BLOCKS {
+            let slot = BLOCKS - 1 - blk;
+            let base = slot * slot_stride;
+            pool_buf
+                .write(
+                    base as u64,
+                    &codes_host[blk * slot_codes..(blk + 1) * slot_codes],
+                )
+                .unwrap();
+            pool_buf
+                .write(
+                    (base + slot_codes) as u64,
+                    &exps_host[blk * slot_exps..(blk + 1) * slot_exps],
+                )
+                .unwrap();
+            codes_ptrs[blk] = pool_buf.ptr() + base as u64;
+            exps_ptrs[blk] = pool_buf.ptr() + (base + slot_codes) as u64;
+        }
+        let mut codes_tbl = Buffer::zeroed(BLOCKS * 8).unwrap();
+        codes_tbl
+            .write(
+                0,
+                &codes_ptrs
+                    .iter()
+                    .flat_map(|p| p.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let mut exps_tbl = Buffer::zeroed(BLOCKS * 8).unwrap();
+        exps_tbl
+            .write(
+                0,
+                &exps_ptrs
+                    .iter()
+                    .flat_map(|p| p.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let hits_buf = Buffer::zeroed(BLOCKS * 4).unwrap();
+
+        let y_contig = Buffer::zeroed(TOKENS * HEADS * WIDTH * 2).unwrap();
+        let y_tabled = Buffer::zeroed(TOKENS * HEADS * WIDTH * 2).unwrap();
+
+        let ids_t = Tensor::new(ids_buf.ptr(), TOKENS as u32, HEADS as u32, Dtype::I32);
+        let codes_t = Tensor::new(codes_buf.ptr(), VOCAB as u32, WIDTH as u32, Dtype::E4m3);
+        let exps_t = Tensor::new(exps_buf.ptr(), VOCAB as u32, EXP_W as u32, Dtype::E8m0);
+        let mut yc_t = Tensor::new(
+            y_contig.ptr(),
+            TOKENS as u32,
+            (HEADS * WIDTH) as u32,
+            Dtype::Bf16,
+        );
+        let mut yt_t = Tensor::new(
+            y_tabled.ptr(),
+            TOKENS as u32,
+            (HEADS * WIDTH) as u32,
+            Dtype::Bf16,
+        );
+
+        super::embed_concat_mxfp8(dev.ctx(), ids_t, codes_t, exps_t, None, VOCAB as u32, &mut yc_t)
+            .expect("contiguous mxfp8 gather");
+        let rt_codes = RowTable::located(codes_tbl.ptr(), BLOCK_ROWS as u32).counting(hits_buf.ptr());
+        let rt_exps = RowTable::located(exps_tbl.ptr(), BLOCK_ROWS as u32);
+        super::embed_concat_mxfp8(
+            dev.ctx(),
+            ids_t,
+            codes_t,
+            exps_t,
+            Some((rt_codes, rt_exps)),
+            VOCAB as u32,
+            &mut yt_t,
+        )
+        .expect("tabled mxfp8 gather");
+        dev.synchronize().expect("sync");
+
+        let mut out_c = vec![0u8; TOKENS * HEADS * WIDTH * 2];
+        let mut out_t = vec![0u8; TOKENS * HEADS * WIDTH * 2];
+        y_contig.read(0, &mut out_c).unwrap();
+        y_tabled.read(0, &mut out_t).unwrap();
+        assert_eq!(out_c, out_t, "row-tabled mxfp8 gather must match contiguous bit-for-bit");
+
+        let mut hits_bytes = [0u8; BLOCKS * 4];
+        hits_buf.read(0, &mut hits_bytes).unwrap();
+        let hits: Vec<u32> = hits_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // Valid ids: block 0 has {0, 1, 3} -> 3; block 1 has {5, 4, 4, 7} -> 4; block 2 has {11, 8, 9} -> 3.
+        assert_eq!(hits, vec![3, 4, 3], "per-block hit counts");
     }
 }

@@ -275,6 +275,10 @@ __global__ void embed_concat_e4m3(
 // request, where the table sits in mapped host memory). Under `kMx` the
 // table is MXFP8 (DeepSeek-V4.1's Engram): `scale` is its `[vocab, width /
 // 32]` ue8m0 exponents, a value `code * 2^(e - 127)`; else one f32.
+// When `codes_table != nullptr` (and `kMx`), row `id` is read through
+// `codes_table[id / block_rows]` and `scale_table[id / block_rows]` (the
+// weight cache's row tables), and `hits[id / block_rows]` counts each row
+// read once (at `c == 0`).
 template <class T, bool kMx>
 __global__ void embed_concat_e4m3_vec16(
     const int* __restrict__ ids,
@@ -285,7 +289,11 @@ __global__ void embed_concat_e4m3_vec16(
     int heads,
     int width,
     int vocab,
-    const u32* __restrict__ win)
+    const u32* __restrict__ win,
+    const u64* __restrict__ codes_table,
+    const u64* __restrict__ scale_table,
+    int block_rows,
+    u32* __restrict__ hits)
 {
     const int runs = width / 16;
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -308,16 +316,29 @@ __global__ void embed_concat_e4m3_vec16(
         for (int k = 0; k < 16; ++k) out[k] = Elem<T>::from_f32(0.f);
         return;
     }
-    const uint4 run = *reinterpret_cast<const uint4*>(codes + (long long)id * width + c * 16);
-    const u8* b = reinterpret_cast<const u8*>(&run);
+    const u8* row_codes;
     float s;
     if constexpr (kMx) {
-        const unsigned e = static_cast<const u8*>(scale)[(long long)id * (width / 32) + c / 2];
+        const u8* row_exps;
+        if (codes_table != nullptr) {
+            const int block = id / block_rows;
+            const long long local_row = id % block_rows;
+            row_codes = reinterpret_cast<const u8*>(codes_table[block]) + local_row * width;
+            row_exps = reinterpret_cast<const u8*>(scale_table[block]) + local_row * (width / 32);
+            if (hits != nullptr && c == 0) atomicAdd(&hits[block], 1u);
+        } else {
+            row_codes = codes + (long long)id * width;
+            row_exps = static_cast<const u8*>(scale) + (long long)id * (width / 32);
+        }
+        const unsigned e = row_exps[c / 2];
         // 2^(e - 127) as a float's bits; e 0 (2^-127) is a subnormal's.
         s = e != 0u ? __uint_as_float(e << 23) : __uint_as_float(0x00400000u);
     } else {
+        row_codes = codes + (long long)id * width;
         s = static_cast<const float*>(scale)[0];
     }
+    const uint4 run = *reinterpret_cast<const uint4*>(row_codes + c * 16);
+    const u8* b = reinterpret_cast<const u8*>(&run);
 #pragma unroll
     for (int k = 0; k < 16; ++k) out[k] = Elem<T>::from_f32(e4m3_value(b[k]) * s);
 }

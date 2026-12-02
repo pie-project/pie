@@ -60,7 +60,7 @@ def _rocm_paged_attn(call, dev):
             source = "paged_k1.hip",
             entry = "pie_paged_mfma_decode_prepare",
             grid = [1, 1, 1],
-            block = [256, 1, 1],
+            block = [64, 1, 1],
             plan_bytes = plan_bytes,
             args = [SEQ_KV_META, STEP_PLAN, WINDOW, padded_batch, max_lanes, window_len, max_splits, chunk_floor],
         )

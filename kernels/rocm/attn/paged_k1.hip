@@ -603,6 +603,24 @@ __global__ __launch_bounds__(512) void pie_paged_prefill_wide_mfma(
 
 }  // namespace pie::attn
 
+__device__ __forceinline__ uint32_t paged_wave_max_u32(uint32_t v) {
+    for (int o = pie::kWave / 2; o > 0; o >>= 1) {
+        const uint32_t w = static_cast<uint32_t>(__shfl_xor(static_cast<int>(v), o));
+        v = (w > v) ? w : v;
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t paged_wave_sum_u32(uint32_t v) {
+    for (int o = pie::kWave / 2; o > 0; o >>= 1) {
+        v += static_cast<uint32_t>(__shfl_xor(static_cast<int>(v), o));
+    }
+    return v;
+}
+
+// One wavefront plans the step: its reductions are shuffles, so the chunk
+// search runs no block barrier (a 256-thread block's 24 rounds of them
+// cost ~13 us a call on MI300X). Lanes past the first wave leave.
 extern "C" __global__ void pie_paged_mfma_decode_prepare(
     const pie::PieSeqKvMeta* __restrict__ meta,
     void* __restrict__ step_plan_slab,
@@ -614,10 +632,9 @@ extern "C" __global__ void pie_paged_mfma_decode_prepare(
     uint32_t chunk_floor_tokens
 ) {
     (void)window_len;
-    __shared__ uint32_t s_max_pages;
-    __shared__ uint32_t s_reduce[256];
-
     const uint32_t tid = threadIdx.x;
+    const uint32_t wave = static_cast<uint32_t>(pie::kWave);
+    if (tid >= wave) return;
     const uint32_t lane_off = (win != nullptr) ? win->lane_offset : 0u;
     uint32_t num_seqs = (win != nullptr) ? win->lanes : meta->num_seqs;
     if (num_seqs > max_lanes) num_seqs = max_lanes;
@@ -635,7 +652,7 @@ extern "C" __global__ void pie_paged_mfma_decode_prepare(
     uint8_t* valid = reinterpret_cast<uint8_t*>(o_indptr + (max_lanes + 1u));
 
     if (num_seqs == 0u) {
-        for (uint32_t bx = tid; bx < padded_batch; bx += blockDim.x) {
+        for (uint32_t bx = tid; bx < padded_batch; bx += wave) {
             req_idx[bx] = static_cast<int32_t>(lane_off);
             kv_tile[bx] = 0;
             valid[bx] = 0u;
@@ -651,48 +668,32 @@ extern "C" __global__ void pie_paged_mfma_decode_prepare(
     }
 
     uint32_t local_max_p = 1u;
-    for (uint32_t s = tid; s < num_seqs; s += blockDim.x) {
+    for (uint32_t s = tid; s < num_seqs; s += wave) {
         const uint32_t lane = lane_off + s;
         const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
         const uint32_t eff = (p_cnt > 0u) ? p_cnt : 1u;
         if (eff > local_max_p) local_max_p = eff;
     }
-    s_reduce[tid] = local_max_p;
-    __syncthreads();
-    for (uint32_t stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
-        if (tid < stride && s_reduce[tid + stride] > s_reduce[tid]) {
-            s_reduce[tid] = s_reduce[tid + stride];
-        }
-        __syncthreads();
-    }
-    if (tid == 0u) s_max_pages = s_reduce[0];
-    __syncthreads();
+    const uint32_t max_pages = paged_wave_max_u32(local_max_p);
 
     const uint32_t cap = (max_splits_cap == 0u) ? 1u : max_splits_cap;
     const uint32_t eff_floor_toks = (chunk_floor_tokens > 0u) ? chunk_floor_tokens : 64u;
     const uint32_t floor_pages = (eff_floor_toks >= page_size) ? (eff_floor_toks / page_size) : 1u;
-    const uint32_t min_for_splits = (s_max_pages + cap - 1u) / cap;
+    const uint32_t min_for_splits = (max_pages + cap - 1u) / cap;
     uint32_t lo = (floor_pages > min_for_splits) ? floor_pages : min_for_splits;
-    if (num_seqs >= padded_batch) lo = s_max_pages;
-    uint32_t hi = (s_max_pages > lo) ? s_max_pages : lo;
+    if (num_seqs >= padded_batch) lo = max_pages;
+    uint32_t hi = (max_pages > lo) ? max_pages : lo;
     for (int iter = 0; iter < 24 && lo < hi; ++iter) {
         const uint32_t mid = lo + ((hi - lo) >> 1);
         uint32_t local_sum = 0u;
-        for (uint32_t s = tid; s < num_seqs; s += blockDim.x) {
+        for (uint32_t s = tid; s < num_seqs; s += wave) {
             const uint32_t lane = lane_off + s;
             const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
             const uint32_t eff = (p_cnt > 0u) ? p_cnt : 1u;
             local_sum += (eff + mid - 1u) / mid;
         }
-        s_reduce[tid] = local_sum;
-        __syncthreads();
-        for (uint32_t stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
-            if (tid < stride) s_reduce[tid] += s_reduce[tid + stride];
-            __syncthreads();
-        }
-        if (s_reduce[0] <= padded_batch) hi = mid;
+        if (paged_wave_sum_u32(local_sum) <= padded_batch) hi = mid;
         else lo = mid + 1u;
-        __syncthreads();
     }
 
     if (tid == 0u) {

@@ -548,120 +548,201 @@ impl Shell {
             }
         };
 
-        self.arm_rs = record::RsBody::Folds;
+        // Backend exact-row specialization horizon (`rows_skeleton` on CUDA,
+        // `skinny_bf16` / `skinnyt_bf16` on ROCm), clamped to the load's
+        // stated token ceiling.
+        #[cfg(feature = "rocm")]
+        let exact_m_cap = crate::kernels_cuda::linear::gemm::FEW_ROWS
+            .max(self.device.ctx().tuning().gemm_turn_until());
+        #[cfg(not(feature = "rocm"))]
+        let exact_m_cap = crate::kernels_cuda::linear::gemm::FEW_ROWS;
 
-        // 1. Primary (`.poem` enabled) unpadded/eager small-batch decode lane
-        //    counts (1..=min(max_lanes, 16)) and multi-lane mixed / short-to-top
-        //    eager prefill shapes derived from the stated step set.
-        let small_decode_cap = max_lanes.min(max_rows).min(16);
-        for &class in &decoders {
-            for lanes in 1..=small_decode_cap {
-                let spec = vec![(class, 1u32); lanes as usize];
-                dry_walk(self, &spec, true, false)?;
-            }
-        }
-        let mut eager_prefill_lens: Vec<u32> = [1u32, 2, 4, 8, 16, 64, max_rows]
-            .into_iter()
-            .filter(|&r| r >= 1 && r <= max_rows)
-            .collect();
-        eager_prefill_lens.sort_unstable();
-        eager_prefill_lens.dedup();
-        for &class in &prefillers {
-            for &rows in &eager_prefill_lens {
-                dry_walk(self, &[(class, rows)], true, false)?;
-            }
-        }
-        if max_lanes >= 2 && max_rows >= 2 {
-            let mixed_decode_cap = (max_lanes - 1).min(8);
-            let mut mixed_decodes: Vec<u32> = [1u32, 2, 4, 5, 8]
-                .into_iter()
-                .filter(|&d| d >= 1 && d <= mixed_decode_cap && d < max_rows)
-                .collect();
-            if mixed_decodes.is_empty() {
-                mixed_decodes.push(1);
-            }
-            for &decode in &decoders {
-                for &prefill in &prefillers {
-                    for &d_lanes in &mixed_decodes {
-                        let room = max_rows - d_lanes;
-                        let mut p_lens: Vec<u32> = [1u32, 2, 64.min(room)]
-                            .into_iter()
-                            .filter(|&r| r >= 1 && r <= room)
-                            .collect();
-                        p_lens.sort_unstable();
-                        p_lens.dedup();
-                        for &p_rows in &p_lens {
-                            let mut spec = vec![(decode, 1u32); d_lanes as usize];
-                            spec.push((prefill, p_rows));
-                            dry_walk(self, &spec, false, false)?;
-                            dry_walk(self, &spec, true, false)?;
-                        }
-                    }
-                }
-            }
-        }
+        let decode_small_cap = max_lanes.min(max_rows).min(exact_m_cap);
+        let prefill_small_cap = max_rows.min(exact_m_cap);
+        let mixed_decode_cap = max_lanes
+            .saturating_sub(1)
+            .min(max_rows.saturating_sub(1))
+            .min(exact_m_cap);
+        let mixed_prefill_cap = max_rows.saturating_sub(1).min(exact_m_cap);
 
-        // 2. Built-in fallback arm resolution (`size_bypass_packs = true`):
-        //    walk representative capturable (`enable_cuda_graph = true`, hitting
-        //    split-KV / merge / high-occupancy waves) and eager (`enable_cuda_graph
-        //    = false`, hitting low-occupancy waves and unpadded 1..=8 rows)
-        //    shapes directly through `Run::dispatch`.
-        let builtin_decode_cap = max_lanes.min(max_rows).min(8);
         let decode_top = self
             .bucket_for(ceiling)
             .unwrap_or(ceiling)
             .min(max_lanes)
             .min(max_rows);
-        let mut builtin_decode_lanes: Vec<u32> = (1..=builtin_decode_cap).collect();
-        if decode_top > builtin_decode_cap {
+        let mut builtin_decode_lanes: Vec<u32> = (1..=decode_small_cap).collect();
+        if decode_top > decode_small_cap {
             builtin_decode_lanes.push(decode_top);
         }
-        for &class in &decoders {
-            for &lanes in &builtin_decode_lanes {
-                let spec = vec![(class, 1u32); lanes as usize];
-                dry_walk(self, &spec, false, true)?;
-                dry_walk(self, &spec, true, true)?;
+
+        let mut prefill_lens: Vec<u32> = (1..=prefill_small_cap).collect();
+        for extra in [64u32, max_rows] {
+            if extra >= 1 && extra <= max_rows {
+                prefill_lens.push(extra);
             }
         }
-
-        let mut builtin_prefill_lens: Vec<u32> = [1u32, 4, 8, 64, max_rows]
-            .into_iter()
-            .filter(|&r| r >= 1 && r <= max_rows)
-            .collect();
         if let Some(&first) = self.budget.buckets.first()
             && first >= 1
             && first <= max_rows
         {
-            builtin_prefill_lens.push(first);
+            prefill_lens.push(first);
         }
-        builtin_prefill_lens.sort_unstable();
-        builtin_prefill_lens.dedup();
-        for &class in &prefillers {
-            for &rows in &builtin_prefill_lens {
-                dry_walk(self, &[(class, rows)], false, true)?;
-                dry_walk(self, &[(class, rows)], true, true)?;
-            }
-        }
-        if max_lanes >= 2 && max_rows >= 2 {
-            let p_rows = 64u32.min(max_rows - 1).max(1);
-            for &decode in &decoders {
-                for &prefill in &prefillers {
-                    let spec = vec![(decode, 1u32), (prefill, p_rows)];
-                    dry_walk(self, &spec, false, true)?;
-                    dry_walk(self, &spec, true, true)?;
+        prefill_lens.sort_unstable();
+        prefill_lens.dedup();
+
+        // Walk both primary (`.poem` enabled) and built-in fallback
+        // (`size_bypass_packs = true`) arms for every exact-row decode count,
+        // prefill count, and mixed per-side split (decode-side 1..=exact_m_cap
+        // beside 1 or 2 prefill lanes; prefill-side 1..=exact_m_cap beside a
+        // decode lane). In a mixed fire, non-whole single-class regions cut to
+        // their unpadded `window.rows` even in bodied/capturable fires, so
+        // walking every per-side small row count resolves every side-specific
+        // kernel (e.g. `skinny_bf16<m>`, `rows_skeleton<m>`, paged decode/attn,
+        // merge, ssm) deterministically at load with zero hardcoded lists.
+        let walk_pass = |shell: &mut Self, rs: record::RsBody, full: bool| -> Result<()> {
+            shell.arm_rs = rs;
+            // 1. Pure decode: unpadded eager primary + capturable & eager built-ins.
+            if full {
+                for &class in &decoders {
+                    for lanes in 1..=decode_small_cap {
+                        let spec = vec![(class, 1u32); lanes as usize];
+                        dry_walk(shell, &spec, true, false)?;
+                    }
+                    for &lanes in &builtin_decode_lanes {
+                        let spec = vec![(class, 1u32); lanes as usize];
+                        dry_walk(shell, &spec, false, true)?;
+                        dry_walk(shell, &spec, true, true)?;
+                    }
+                }
+            } else {
+                let mut short_decode: Vec<u32> = [1u32, 2.min(decode_small_cap)]
+                    .into_iter()
+                    .filter(|&l| l >= 1 && l <= decode_small_cap)
+                    .collect();
+                short_decode.sort_unstable();
+                short_decode.dedup();
+                for &class in &decoders {
+                    for &lanes in &short_decode {
+                        let spec = vec![(class, 1u32); lanes as usize];
+                        dry_walk(shell, &spec, true, false)?;
+                        dry_walk(shell, &spec, false, true)?;
+                        dry_walk(shell, &spec, true, true)?;
+                    }
                 }
             }
-        }
-        if self.buffers.is_some() {
-            self.arm_rs = record::RsBody::Buffers;
-            if let Some(&class) = decoders.first() {
-                dry_walk(self, &[(class, 1)], false, true)?;
-                dry_walk(self, &[(class, 1)], true, true)?;
+            // 2. Pure prefill: small exact-m rows + bucket rungs.
+            if full {
+                for &class in &prefillers {
+                    for &rows in &prefill_lens {
+                        dry_walk(shell, &[(class, rows)], true, false)?;
+                        dry_walk(shell, &[(class, rows)], false, true)?;
+                        dry_walk(shell, &[(class, rows)], true, true)?;
+                    }
+                }
+            } else {
+                let mut short_prefill: Vec<u32> = [1u32, 64.min(max_rows), max_rows]
+                    .into_iter()
+                    .filter(|&r| r >= 1 && r <= max_rows)
+                    .collect();
+                short_prefill.sort_unstable();
+                short_prefill.dedup();
+                for &class in &prefillers {
+                    for &rows in &short_prefill {
+                        dry_walk(shell, &[(class, rows)], false, true)?;
+                        dry_walk(shell, &[(class, rows)], true, true)?;
+                    }
+                }
             }
-            if let Some(&class) = prefillers.first() {
-                let rows = 64u32.min(max_rows).max(1);
-                dry_walk(self, &[(class, rows)], false, true)?;
-                dry_walk(self, &[(class, rows)], true, true)?;
+            // 3. Mixed fires: sweep EVERY decode-side row count (1..=mixed_decode_cap)
+            //    and EVERY prefill-side row count (1..=mixed_prefill_cap) across
+            //    each stated `(decode, prefill)` class pair, in both primary and
+            //    built-in modes and both capturable & eager modes.
+            if max_lanes >= 2 && max_rows >= 2 {
+                let d_list: Vec<u32> = if full {
+                    (1..=mixed_decode_cap).collect()
+                } else {
+                    let mut v = vec![1u32];
+                    let four = 4u32.min(mixed_decode_cap);
+                    if four > 1 {
+                        v.push(four);
+                    }
+                    v
+                };
+                for &decode in &decoders {
+                    for &prefill in &prefillers {
+                        // 3a. Decode-side sweep: d_lanes decode lanes beside prefill rung
+                        //     (medium 64-row rung + top-bucket rung for representative d_lanes).
+                        for &d_lanes in &d_list {
+                            let room = max_rows - d_lanes;
+                            let p_med = 64u32.min(room).max(1);
+                            let mut p_targets = vec![p_med];
+                            if full && matches!(d_lanes, 1 | 2 | 4 | 8) && room > p_med {
+                                p_targets.push(room);
+                            }
+                            for p_rows in p_targets {
+                                let mut spec = vec![(decode, 1u32); d_lanes as usize];
+                                spec.push((prefill, p_rows));
+                                dry_walk(shell, &spec, false, false)?;
+                                dry_walk(shell, &spec, true, false)?;
+                                dry_walk(shell, &spec, false, true)?;
+                                dry_walk(shell, &spec, true, true)?;
+                            }
+                        }
+                        if full {
+                            // 3b. Multi-lane prefill partners (`fresh >= 2`, e.g. 2 or 4
+                            //     prefill lanes beside 1 or 4 decode lanes) at both medium
+                            //     and top-bucket prefill lengths.
+                            for p_lanes in [2u32, 4] {
+                                for d_want in [1u32, 4] {
+                                    if d_want > mixed_decode_cap
+                                        || max_lanes < d_want + p_lanes
+                                        || max_rows < d_want + p_lanes
+                                    {
+                                        continue;
+                                    }
+                                    let room = max_rows - d_want;
+                                    let p_med = 32u32.min(room / p_lanes).max(1);
+                                    let p_top = (room / p_lanes).max(1);
+                                    let mut each_lens = vec![p_med];
+                                    if p_top > p_med {
+                                        each_lens.push(p_top);
+                                    }
+                                    for p_each in each_lens {
+                                        let mut multi = vec![(decode, 1u32); d_want as usize];
+                                        for _ in 0..p_lanes {
+                                            multi.push((prefill, p_each));
+                                        }
+                                        dry_walk(shell, &multi, false, false)?;
+                                        dry_walk(shell, &multi, true, false)?;
+                                        dry_walk(shell, &multi, false, true)?;
+                                        dry_walk(shell, &multi, true, true)?;
+                                    }
+                                }
+                            }
+                            // 3c. Prefill-side sweep: 1 decode lane beside p_rows prefill.
+                            for p_rows in 1..=mixed_prefill_cap {
+                                let spec = vec![(decode, 1u32), (prefill, p_rows)];
+                                dry_walk(shell, &spec, false, false)?;
+                                dry_walk(shell, &spec, true, false)?;
+                                dry_walk(shell, &spec, false, true)?;
+                                dry_walk(shell, &spec, true, true)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        walk_pass(self, record::RsBody::Folds, true)?;
+        if let Some(buffers) = self.buffers.as_ref() {
+            let splits = buffers.split_room() != 0;
+            walk_pass(self, record::RsBody::Buffers, false)?;
+            if splits {
+                walk_pass(self, record::RsBody::Splits, false)?;
+            }
+            if !prefillers.is_empty() {
+                walk_pass(self, record::RsBody::Replays, false)?;
             }
         }
 

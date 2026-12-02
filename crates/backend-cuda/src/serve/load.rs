@@ -167,17 +167,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             boot.budget.max_tokens = engine.fire_rows;
         }
     }
-    if engine.host_planes {
-        let freed = boot.residency.host_declared(&boot.trace)?;
-        if freed > 0 {
-            tracing::info!(
-                "{:.1} GiB of planes the package declares `host` serve from \
-                 pinned host memory (engine.host_planes)",
-                freed as f64 / f64::from(1u32 << 30)
-            );
-        }
-    }
-    // So do the routed banks it streams an expert at a time.
+    // The routed banks this engine streams an expert at a time.
     if !boot.knobs.dense_experts() {
         let banks = crate::store::layout::streamed_experts(&boot.trace);
         match host_copy(boot, &banks)? {
@@ -309,7 +299,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // product annotated as one `Binding::SynthAnchored` cover, before the
     // chains annotate, so a product's epilogue is its contraction skeleton's.
     #[cfg(not(feature = "rocm"))]
-    let anchored = if profile.synth_anchors && boot.world.size == 1 {
+    let anchored = if profile.synth_anchors {
         let skinny = !profile.synth_regions
             || crate::kernels_cuda::tuning::Tuning::of(&chip).gemm_skinny_rows() > 0;
         let (annotated, anchored) = crate::synth::annotate_anchors_with(boot.trace.clone(), skinny);
@@ -470,6 +460,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             HostCopy::Pinned => {
                 boot.residency.host_rows(&boot.trace, &streamed)?;
             }
+        }
+    }
+    if engine.host_planes {
+        let freed = boot.residency.host_declared(&boot.trace)?;
+        if freed > 0 {
+            tracing::info!(
+                "{:.1} GiB of planes the package declares `host` serve from \
+                 pinned host memory (engine.host_planes)",
+                freed as f64 / f64::from(1u32 << 30)
+            );
         }
     }
     if boot.knobs.diagnostics.trace_census {
@@ -1333,6 +1333,7 @@ impl Shell {
             .into_iter()
             .filter_map(|param| match weights.table().0.get(param as usize) {
                 Some(Some(crate::run::WeightRow::Dense(table))) => Some((param, table.ptr)),
+                Some(Some(crate::run::WeightRow::Planes { codes, .. })) => Some((param, codes.ptr)),
                 _ => None,
             })
             .collect();

@@ -40,6 +40,21 @@ use crate::kernels_cuda::linear::skeleton::{
 /// `None` where none does: the product runs on cuBLASLt.
 fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option<Skeleton> {
     let tuning = ctx.tuning();
+    // At 12..=16 rows a 16-row `mma.sync` tile (`Skeleton::Skinny`) is >=75%
+    // full; once the bank has enough 64-column tiles to occupy at least half
+    // the device's SMs (e.g. wide QKV projections and `lm_head`), tensor-core
+    // `skinny_skeleton` beats scalar-FMA `rows_skeleton` while narrow banks
+    // stay on K-split `rows_skeleton`.
+    if m >= 12
+        && m <= crate::kernels_cuda::linear::skeleton::ROWS_M as i32
+        && Skeleton::Skinny.covers(epi, m, n, k, &tuning)
+    {
+        let sms = ctx.multiprocessors().unwrap_or(1).max(1);
+        let tiles = u32::try_from(n).unwrap_or(0) / 64;
+        if tiles >= (sms / 2).max(1) {
+            return Some(Skeleton::Skinny);
+        }
+    }
     [Skeleton::Gemv, Skeleton::Rows]
         .into_iter()
         .find(|s| s.covers(epi, m, n, k, &tuning))
