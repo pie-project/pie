@@ -1151,6 +1151,13 @@ fn try_bind_builtin(
                     BoundAttr::U32(gm.intermediate),
                     quant_str(gu_q),
                     quant_str(dn_q),
+                    BoundAttr::Str(
+                        match gm.act {
+                            poem_ir::GluAct::GegluTanh => "geglu_tanh",
+                            _ => "swiglu",
+                        }
+                        .into(),
+                    ),
                 ],
             )
         }

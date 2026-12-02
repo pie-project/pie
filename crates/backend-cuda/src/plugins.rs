@@ -3560,9 +3560,7 @@ impl LoadedPacks {
                 let has_struct_arg = pass.args.iter().any(|a| {
                     matches!(
                         a,
-                        LaunchArg::StateRows { .. }
-                            | LaunchArg::TmaMap { .. }
-                            | LaunchArg::TmaNull
+                        LaunchArg::StateRows { .. } | LaunchArg::TmaMap { .. } | LaunchArg::TmaNull
                     )
                 });
                 let needs_patch = capturing
@@ -5759,6 +5757,84 @@ mod rocm_attn_manifest_tests {
     use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
     use poem_ir::{BoundAttr, Dtype, KernelImpl};
 
+    /// The norm-folded MLP's gate_up epilogue follows its gating: Qwen's
+    /// SwiGLU (EPI 1, the plan as it was), Gemma's GEGLU (EPI 2); any other
+    /// gating declines.
+    #[test]
+    fn rocm_norm_mlp_gate_up_epilogue_follows_the_gating() {
+        let specs = poem_compiler::kernels::builtin_specs("rocm");
+        let KernelImpl::PoemConfigure(cfg) = &specs
+            .iter()
+            .find(|s| s.symbol == "fused.residual_add_rmsnorm_matmul_swiglu_matmul")
+            .expect("rocm declares the norm MLP")
+            .impl_
+        else {
+            panic!("PoemConfigure");
+        };
+        let dev = DevSnapshot {
+            target: "rocm".to_owned(),
+            sm_major: 9,
+            sm_minor: 4,
+            sm_count: 304,
+            max_smem: 65536,
+            max_smem_optin: 65536,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
+            rows_vec: false,
+        };
+        let first = |k: u32, inter: u32, act: Option<&str>| {
+            let mut call = CallSnapshot {
+                symbol: "fused.residual_add_rmsnorm_matmul_swiglu_matmul".to_owned(),
+                bucket_rows: 1,
+                ..Default::default()
+            };
+            for (slot, cols) in [
+                ("x", k),
+                ("y", k),
+                ("weight", k),
+                ("gate_up", k),
+                ("down", inter),
+                ("y_out", k),
+                ("out", k),
+                ("z", k),
+            ] {
+                call.dtypes.insert(slot.into(), Dtype::Bf16);
+                call.cols.insert(slot.into(), cols);
+            }
+            call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+            call.attrs
+                .insert("intermediate".into(), BoundAttr::U32(inter));
+            if let Some(act) = act {
+                call.attrs.insert("act".into(), BoundAttr::Str(act.into()));
+            }
+            eval_configure_variants(cfg, &call, &dev)
+                .expect("configure evaluates")
+                .map(|plan| match &plan.passes[0] {
+                    poem_ir::PassOp::Launch(p) => p.entry.clone(),
+                    other => panic!("expected a launch, got {other:?}"),
+                })
+        };
+        let swiglu = first(1024, 3072, Some("swiglu")).expect("Qwen3's MLP is served");
+        assert_eq!(
+            first(1024, 3072, None).as_deref(),
+            Some(swiglu.as_str()),
+            "no act is SwiGLU"
+        );
+        assert!(swiglu.ends_with(", 1>"), "SwiGLU on EPI 1: {swiglu}");
+        let geglu = first(2560, 10_240, Some("geglu_tanh")).expect("Gemma's MLP is served");
+        assert!(
+            geglu.starts_with("::pie::linear::pie_skinny_norm_bf16<1,") && geglu.ends_with(", 2>"),
+            "GEGLU on EPI 2: {geglu}"
+        );
+        assert_eq!(
+            first(2560, 10_240, Some("situ")),
+            None,
+            "other gatings decline"
+        );
+    }
+
     /// gpt-oss-20b's decode on main's kernels: the residual norm on the
     /// packed row kernel, the attention sink on `sink_rescale`'s math, the
     /// experts' bias sum on `moe_bias_sum` over the placed bias bank.
@@ -7702,7 +7778,9 @@ mod rocm_primitive_manifest_tests {
 mod sm_tma_safeguards {
     use super::*;
     use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
-    use poem_ir::{BoundAttr, ConcreteLaunchPlan, Dtype, KernelImpl, LaunchArg, LaunchPass, PassOp};
+    use poem_ir::{
+        BoundAttr, ConcreteLaunchPlan, Dtype, KernelImpl, LaunchArg, LaunchPass, PassOp,
+    };
     use std::collections::BTreeMap;
 
     fn dev_for(sm_major: u32, sm_minor: u32) -> DevSnapshot {
@@ -7809,7 +7887,8 @@ mod sm_tma_safeguards {
             c.attrs.insert("sinkhorn".into(), BoundAttr::U32(20));
             c.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
             c.tuning.insert("hc_mega_from".into(), BoundAttr::U32(43));
-            c.tuning.insert("hc_mega_until".into(), BoundAttr::U32(1120));
+            c.tuning
+                .insert("hc_mega_until".into(), BoundAttr::U32(1120));
             c.tuning.insert("pdl".into(), BoundAttr::Bool(true));
             cases.push(TmaCase {
                 label: "fused.hc_fold_pre SM100 6-TMA",
@@ -7835,7 +7914,8 @@ mod sm_tma_safeguards {
             set_slot(&mut c, "positions", Dtype::I32, 512, 1);
             set_slot(&mut c, "request_of_token", Dtype::I32, 512, 1);
             set_slot(&mut c, "selection", Dtype::I32, 512, 2048);
-            c.attrs.insert("score_kind".into(), BoundAttr::Str("pooled".into()));
+            c.attrs
+                .insert("score_kind".into(), BoundAttr::Str("pooled".into()));
             c.attrs.insert("heads".into(), BoundAttr::U32(32));
             c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
             c.attrs.insert("top_k".into(), BoundAttr::U32(2048));
@@ -7843,13 +7923,17 @@ mod sm_tma_safeguards {
             c.attrs.insert("rows".into(), BoundAttr::U32(512));
             c.attrs.insert("num_requests".into(), BoundAttr::U32(4));
             c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-            c.attrs.insert("kv_max_pages_per_request".into(), BoundAttr::U32(256));
-            c.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+            c.attrs
+                .insert("kv_max_pages_per_request".into(), BoundAttr::U32(256));
+            c.attrs
+                .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
             c.attrs.insert("kv_packed".into(), BoundAttr::Bool(true));
             c.attrs.insert("kv_cells".into(), BoundAttr::U32(4096));
-            c.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+            c.attrs
+                .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
             c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(128));
-            c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+            c.attrs
+                .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
             c.tuning.insert("index_tc5".into(), BoundAttr::Bool(true));
             cases.push(TmaCase {
@@ -7864,9 +7948,15 @@ mod sm_tma_safeguards {
             });
 
             let mut c_fp4 = c;
-            c_fp4.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
-            c_fp4.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(68));
-            c_fp4.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 68));
+            c_fp4
+                .attrs
+                .insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+            c_fp4
+                .attrs
+                .insert("kv_seq_stride".into(), BoundAttr::U32(68));
+            c_fp4
+                .attrs
+                .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 68));
             c_fp4
                 .tuning
                 .insert("index_fp4_tc5".into(), BoundAttr::Bool(true));
@@ -7895,7 +7985,8 @@ mod sm_tma_safeguards {
             set_slot(&mut c, "o", Dtype::Bf16, 16, 64 * 512);
             c.attrs.insert("heads".into(), BoundAttr::U32(64));
             c.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
-            c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.044_194_17));
+            c.attrs
+                .insert("sm_scale".into(), BoundAttr::F32(0.044_194_17));
             c.attrs.insert("causal".into(), BoundAttr::Bool(true));
             c.attrs.insert("window".into(), BoundAttr::U32(0));
             c.attrs.insert("o_rows".into(), BoundAttr::U32(16));
@@ -7903,11 +7994,15 @@ mod sm_tma_safeguards {
             c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
             c.attrs.insert("kv_packed".into(), BoundAttr::Bool(true));
             c.attrs.insert("kv_cells".into(), BoundAttr::U32(4096));
-            c.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-            c.attrs.insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
+            c.attrs
+                .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+            c.attrs
+                .insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
             c.attrs.insert("kv_keys_width".into(), BoundAttr::U32(512));
-            c.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
-            c.attrs.insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
+            c.attrs
+                .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+            c.attrs
+                .insert("kv_page_stride_v_elems".into(), BoundAttr::U32(16 * 64));
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
             c.tuning.insert("mla_sparse".into(), BoundAttr::Bool(true));
             cases.push(TmaCase {
@@ -7922,8 +8017,12 @@ mod sm_tma_safeguards {
             });
 
             let mut c_fp8 = c;
-            c_fp8.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
-            c_fp8.attrs.insert("kv_keys_width".into(), BoundAttr::U32(576));
+            c_fp8
+                .attrs
+                .insert("kv_keys_dtype".into(), BoundAttr::Str("u8".into()));
+            c_fp8
+                .attrs
+                .insert("kv_keys_width".into(), BoundAttr::U32(576));
             cases.push(TmaCase {
                 label: "attn.mla_paged SM100 FP8 pie_mla_sparse_e4",
                 symbol: "attn.mla_paged",
@@ -7950,13 +8049,17 @@ mod sm_tma_safeguards {
             set_slot(&mut c, "o", Dtype::Bf16, 128, 64 * 512);
             c.attrs.insert("head_dim".into(), BoundAttr::U32(512));
             c.attrs.insert("window".into(), BoundAttr::U32(128));
-            c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.044_194_17));
+            c.attrs
+                .insert("sm_scale".into(), BoundAttr::F32(0.044_194_17));
             c.attrs.insert("o_rows".into(), BoundAttr::U32(128));
             c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-            c.attrs.insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+            c.attrs
+                .insert("kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
             c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(512));
-            c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-            c.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+            c.attrs
+                .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+            c.attrs
+                .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
             c.attrs.insert("kv_packed".into(), BoundAttr::Bool(true));
             c.attrs.insert("kv_cells".into(), BoundAttr::U32(4096));
             cases.push(TmaCase {
@@ -7985,15 +8088,18 @@ mod sm_tma_safeguards {
             c.attrs.insert("heads".into(), BoundAttr::U32(64));
             c.attrs.insert("kv_heads".into(), BoundAttr::U32(1));
             c.attrs.insert("ratio".into(), BoundAttr::U32(4));
-            c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.044_194_17));
+            c.attrs
+                .insert("sm_scale".into(), BoundAttr::F32(0.044_194_17));
             c.attrs.insert("window".into(), BoundAttr::U32(128));
             c.attrs.insert("top_k".into(), BoundAttr::U32(0));
             c.attrs.insert("rotated".into(), BoundAttr::Bool(false));
             c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
             c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(512));
-            c.attrs.insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+            c.attrs
+                .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
             c.attrs.insert("kv_packed".into(), BoundAttr::Bool(true));
-            c.attrs.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+            c.attrs
+                .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
             c.attrs.insert("kv_cells".into(), BoundAttr::U32(4096));
             cases.push(TmaCase {
                 label: "fused.pool_attention SM100 5-TMA BF16",
@@ -8020,7 +8126,8 @@ mod sm_tma_safeguards {
             set_slot(&mut c, "weights", Dtype::F32, 128, 8);
             c.attrs.insert("experts".into(), BoundAttr::U32(256));
             c.attrs.insert("top_k".into(), BoundAttr::U32(8));
-            c.attrs.insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+            c.attrs
+                .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
             c.attrs.insert("renormalize".into(), BoundAttr::Bool(true));
             c.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
             cases.push(TmaCase {
@@ -8038,7 +8145,11 @@ mod sm_tma_safeguards {
         // 7. fused.moe_mega SM100 4-TMA (BF16 & W4A8 16U4_ALIGN16B)
         for (label, bank_dt, w4) in [
             ("fused.moe_mega SM100 4-TMA BF16", Dtype::Bf16, false),
-            ("fused.moe_mega SM100 4-TMA W4A8 16U4_ALIGN16B", Dtype::Mxfp4, true),
+            (
+                "fused.moe_mega SM100 4-TMA W4A8 16U4_ALIGN16B",
+                Dtype::Mxfp4,
+                true,
+            ),
         ] {
             let mut c = CallSnapshot {
                 symbol: "fused.moe_mega".into(),
@@ -8097,7 +8208,8 @@ mod sm_tma_safeguards {
             set_slot(&mut c, "bank", Dtype::Fp8b128, 32, 1024 * 2048);
             set_slot(&mut c, "routes", Dtype::I32, 64, 4);
             set_slot(&mut c, "y", Dtype::Bf16, 256, 1024);
-            c.attrs.insert("mode".into(), BoundAttr::Str("fp8a8_tma".into()));
+            c.attrs
+                .insert("mode".into(), BoundAttr::Str("fp8a8_tma".into()));
             c.attrs.insert("gran".into(), BoundAttr::U32(128));
             c.attrs.insert("tabled".into(), BoundAttr::Bool(false));
             c.attrs.insert("windowed".into(), BoundAttr::Bool(false));
@@ -8168,7 +8280,14 @@ mod sm_tma_safeguards {
 
         // 9. linear.matmul SM100 tcgen05 (BF16 dense + TMA_NULL, MXFP4 16U4_ALIGN16B, FP8)
         for (label, w_dt, qmode, act_gran, w_gran, min_tma) in [
-            ("linear.matmul SM100 BF16 tc5", Dtype::Bf16, "", 0u32, 0u32, 2usize),
+            (
+                "linear.matmul SM100 BF16 tc5",
+                Dtype::Bf16,
+                "",
+                0u32,
+                0u32,
+                2usize,
+            ),
             (
                 "linear.matmul SM100 MXFP4 tc5 16U4_ALIGN16B",
                 Dtype::Mxfp4,
@@ -8196,7 +8315,8 @@ mod sm_tma_safeguards {
             set_slot(&mut c, "y", Dtype::Bf16, 128, 4096);
             c.attrs.insert("logits".into(), BoundAttr::Bool(false));
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-            c.attrs.insert("quant_mode".into(), BoundAttr::Str(qmode.into()));
+            c.attrs
+                .insert("quant_mode".into(), BoundAttr::Str(qmode.into()));
             c.attrs.insert("act_gran".into(), BoundAttr::U32(act_gran));
             c.attrs.insert("w_gran".into(), BoundAttr::U32(w_gran));
             cases.push(TmaCase {
@@ -8305,7 +8425,8 @@ mod sm_tma_safeguards {
                                 );
                                 // Exact match with `gemm_sm100::encode`: rank 2 iff `dims[2] == 0`
                                 // (unless `from_expert_window` derives `dims[2]` dynamically from `strides[1]`).
-                                let rank = if dims[2] > 0 || (*from_expert_window && strides[1] > 0) {
+                                let rank = if dims[2] > 0 || (*from_expert_window && strides[1] > 0)
+                                {
                                     3usize
                                 } else {
                                     2usize
@@ -8499,9 +8620,8 @@ mod sm_tma_safeguards {
             by_unit.len()
         );
         for ((stripped, arch), entries) in &by_unit {
-            let src = crate::kernels_cuda::source::text_of(stripped).unwrap_or_else(|| {
-                panic!("embedded CUDA kernel source missing: `{stripped}`")
-            });
+            let src = crate::kernels_cuda::source::text_of(stripped)
+                .unwrap_or_else(|| panic!("embedded CUDA kernel source missing: `{stripped}`"));
             let library = library_headers_for(src);
             let wanted: Vec<&str> = entries.iter().map(String::as_str).collect();
             let unit = crate::jit::compile_nvrtc(stripped, src, arch, &[], &library, &wanted)
