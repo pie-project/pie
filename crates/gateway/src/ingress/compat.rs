@@ -224,9 +224,36 @@ fn error_body(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// What the runtime says when a request's media spans or voxel clips exceed
+/// this engine's per-fire limits.
+const MEDIA_LIMIT: &[&str] = &[
+    "indivisible media span",
+    "images, exceeding engine limit",
+    "patch rows",
+    "voxel clip",
+    "voxel rows",
+];
+
+/// A turn that failed because its media spans or voxel clips exceed engine
+/// limits is the client's to shorten: a 400 with a media-specific code.
+fn media_limit(message: &str) -> Option<Response> {
+    MEDIA_LIMIT.iter().any(|m| message.contains(m)).then(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {
+                "message": format!("the request's media exceeds this engine's limits: {message}"),
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "media_limit_exceeded",
+            }})),
+        )
+            .into_response()
+    })
+}
+
 /// What the runtime says when one request can never fit: past the context one
-/// sequence holds, more KV pages than the pool has, or media/fire limits a
-/// single request cannot satisfy.
+/// sequence holds, more KV pages than the pool has, or fire limits a single
+/// request cannot satisfy.
 const OVERFLOW: &[&str] = &[
     "one sequence holds on this engine",
     "KV pool exhausted by this process alone",
@@ -559,7 +586,10 @@ fn error_response(value: &str) -> Response {
     {
         return (status, Json(body.clone())).into_response();
     }
-    if let Some(response) = coded(value).or_else(|| overflow(value)) {
+    if let Some(response) = coded(value)
+        .or_else(|| media_limit(value))
+        .or_else(|| overflow(value))
+    {
         return response;
     }
     error_body(StatusCode::INTERNAL_SERVER_ERROR, value)
@@ -806,29 +836,47 @@ mod tests {
         let _ = frame(&json!({"event": "a\nb", "data": "x\r\ny"}).to_string());
     }
 
-    #[test]
-    fn a_sequence_that_cannot_fit_is_the_clients_400() {
+    #[tokio::test]
+    async fn a_sequence_that_cannot_fit_is_the_clients_400() {
+        let read_json = |resp: Response| async move {
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body)
+        };
+
         let hog = "prefill submit @0: KV pool exhausted by this process alone: it holds 3 pages and asks 9000 more of a 4096-page pool";
-        assert_eq!(error_response(hog).status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            error_response("pipeline: this fire would grow its sequence to 9 KV page(s) (up to 144 tokens), past the 128 tokens (8 page(s)) one sequence holds on this engine").status(),
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            error_response("pipeline: indivisible media span of 1024 token rows exceeds the 512 tokens a fire holds — this request can never fit on this engine").status(),
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            error_response("pipeline: pass carries 17 images, exceeding engine limit 16 — this request can never fit on this engine").status(),
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            error_response(
-                "forward request of instance 7 carries 17 images, exceeding engine limit 16"
-            )
-            .status(),
-            StatusCode::BAD_REQUEST
-        );
+        let (st, body) = read_json(error_response(hog)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+
+        let (st, body) = read_json(error_response(
+            "pipeline: this fire would grow its sequence to 9 KV page(s) (up to 144 tokens), past the 128 tokens (8 page(s)) one sequence holds on this engine",
+        ))
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+
+        for msg in [
+            "pipeline: indivisible media span of 1024 token rows exceeds the 512 tokens a fire holds — this request can never fit on this engine",
+            "pipeline: pass carries 65 images, exceeding engine limit 64 — this request can never fit on this engine",
+            "forward request of instance 7 carries 17 images, exceeding engine limit 16",
+            "pipeline: indivisible voxel clip of 2048 rows exceeds the 1024 voxel rows a fire holds — this request can never fit on this engine",
+        ] {
+            let (st, body) = read_json(error_response(msg)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{msg}");
+            assert_eq!(body["error"]["code"], "media_limit_exceeded", "{msg}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("the request's media exceeds this engine's limits:"),
+                "{body}"
+            );
+        }
+
         assert_eq!(
             error_response("pipeline: a pass of 1143 rows would run 1143 in one fire, past the 512 a fire holds, and cannot be cut further: its rows read one another").status(),
             StatusCode::BAD_REQUEST
