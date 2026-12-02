@@ -371,6 +371,14 @@ impl ResidencyPlanner {
         // take is found unhostable at its quote.
         let kv_deficit = victims.deficit.pages.saturating_sub(victims.rs_pages);
         let kv_own = victims.own_pages.min(kv_deficit);
+        let retry_grow = || {
+            // A target rise may have landed after the first grow check.
+            if !self.wait_on_grow(no_grow, victims.grow) {
+                return false;
+            }
+            self.plan_ended(victims.head, "eviction: waits on a grow", false, &[]);
+            true
+        };
         if victims.deficit.pages > 0 {
             // No room below for kv: only kv the head itself lacks waits on
             // it. Chunks a head's runs need empty as their occupants' guest
@@ -379,6 +387,9 @@ impl ResidencyPlanner {
             // a restore head with a plan (an eviction, or the compaction
             // after it) issuing nothing on a disk full of parked kv.
             if kv_own > 0 && (!self.port.suspend_capable() || swap_free == 0) {
+                if retry_grow() {
+                    return true;
+                }
                 self.plan_ended(
                     victims.head,
                     "no room below for the head's own kv",
@@ -814,9 +825,7 @@ impl ResidencyPlanner {
             let held_back = self.port.held_back();
             if held_back > 0 {
                 self.stats.target_waits.fetch_add(1, Ordering::Relaxed);
-            } else if self.wait_on_grow(no_grow, victims.grow) {
-                // A target rise may have landed after the first grow check.
-                self.plan_ended(victims.head, "eviction: waits on a grow", false, &[]);
+            } else if retry_grow() {
                 return true;
             }
             self.plan_ended(

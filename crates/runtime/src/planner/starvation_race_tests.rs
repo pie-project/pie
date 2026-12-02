@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use futures::FutureExt;
 use tokio::sync::Notify;
 
 use crate::store::rs::RsUnits;
@@ -16,6 +17,9 @@ use super::wait::{EntryKey, WaitKind};
 use crate::planner::grant::Demand;
 use crate::store::kv::page_table::PhysicalKvPageId;
 use std::sync::atomic::AtomicU32;
+
+#[path = "growth_progress_tests.rs"]
+mod growth_progress_tests;
 
 fn allocation(demand: Demand) -> WaitKind {
     WaitKind::Allocation {
@@ -1956,9 +1960,15 @@ async fn a_target_rise_during_the_grow_check_prevents_starvation() {
     let mut request = Box::pin(planner.acquire(pid, pid, ONE_RECORD));
     assert!(futures::poll!(&mut request).is_pending());
     assert!(port.held_back() > 0);
+    let drain = planner.returns.drain.get().unwrap();
+    assert!(drain.notified().now_or_never().is_some());
 
+    let (model, engine) = port.locus();
+    super::global::set_test_planner(model, engine, Some(planner.clone()));
     *port.retarget_on_decline.lock() = Some(u64::from(u32::MAX));
     planner.plan();
+    super::global::set_test_planner(model, engine, None);
+    assert!(drain.notified().now_or_never().is_some(), "target raise");
     assert_eq!(port.held_back(), 0);
     assert!(
         futures::poll!(&mut request).is_pending(),
@@ -1983,19 +1993,15 @@ async fn the_drain_tick_waits_for_a_promised_record_grow() {
     planner.plan();
     assert!(grow.grow_promised());
 
-    super::plan::PROGRESS_STRICT.with(|strict| {
-        let previous = strict.replace(true);
-        let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| planner.tick()));
-        strict.set(previous);
-        if let Err(panic) = tick {
-            std::panic::resume_unwind(panic);
-        }
-    });
+    planner.tick();
     assert_eq!(planner.stats.stall_dumps.load(Ordering::Relaxed), 0);
+    let drain = planner.returns.drain.get().unwrap();
+    assert!(drain.notified().now_or_never().is_some());
     let (model, engine) = port.locus();
     super::global::set_test_planner(model, engine, Some(planner.clone()));
     grow.walk().await;
     super::global::set_test_planner(model, engine, None);
+    assert!(drain.notified().now_or_never().is_some(), "mapped record");
     planner.plan();
     assert!(matches!(
         futures::poll!(&mut request),
