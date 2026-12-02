@@ -269,6 +269,25 @@ __device__ __forceinline__ void skinny_bf16_body(const bf16* __restrict__ weight
     const int wave = threadIdx.y, l = lane();
     const int packs = K / 8;
     const b128* act_g = reinterpret_cast<const b128*>(act);
+    // A normed activation stages behind two barriers: put this wavefront's
+    // first weight round in flight ahead of them, so the stream is not held
+    // back by the norm.
+    const int n_first = (blockIdx.x * waves + wave) * YT;
+    skinny_v4 wpre[WR][UNRL];
+    if constexpr (NORM) {
+        if (wave < waves && n_first < N) {
+#pragma unroll
+            for (int u = 0; u < UNRL; ++u) {
+                const int p = min(u * kWave + l, packs - 1);
+#pragma unroll
+                for (int y = 0; y < WR; ++y) {
+                    const int row = min(n_first + y % YT, N - 1) + (y >= YT ? N : 0);
+                    wpre[y][u] = __builtin_nontemporal_load(
+                        reinterpret_cast<const skinny_v4*>(weight + static_cast<long long>(row) * K) + p);
+                }
+            }
+        }
+    }
     if constexpr (NORM) {
         __shared__ float sums[ROWS * kNormGroups];
         skinny_norm_stage<ROWS, WINDOWED>(nx, ny, nw, ny_out, nout, eps, plus_one, K, packs, wave * kWave + l,
@@ -305,11 +324,18 @@ __device__ __forceinline__ void skinny_bf16_body(const bf16* __restrict__ weight
         for (int p0 = 0; p0 < packs; p0 += STEP) {
             skinny_v4 wv[WR][UNRL];
             b128 xv[ROWS][UNRL];
+            if (NORM && n0 == n_first && p0 == 0) {
 #pragma unroll
-            for (int u = 0; u < UNRL; ++u) {
-                const int p = min(p0 + u * kWave + l, packs - 1);
+                for (int u = 0; u < UNRL; ++u)
 #pragma unroll
-                for (int y = 0; y < WR; ++y) wv[y][u] = __builtin_nontemporal_load(wr[y] + p);
+                    for (int y = 0; y < WR; ++y) wv[y][u] = wpre[y][u];
+            } else {
+#pragma unroll
+                for (int u = 0; u < UNRL; ++u) {
+                    const int p = min(p0 + u * kWave + l, packs - 1);
+#pragma unroll
+                    for (int y = 0; y < WR; ++y) wv[y][u] = __builtin_nontemporal_load(wr[y] + p);
+                }
             }
 #pragma unroll
             for (int u = 0; u < UNRL; ++u) {
