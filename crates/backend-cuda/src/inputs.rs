@@ -1074,6 +1074,9 @@ pub struct GroupMaskHandles {
     pub indptr: Tensor,
 }
 
+/// The threads that fault a staging slot's pages in before it is pinned.
+const STAGING_FAULTERS: usize = 16;
+
 impl Inputs {
     #[allow(clippy::too_many_arguments)]
     pub fn reserve(
@@ -1333,8 +1336,11 @@ impl Inputs {
         let depth = runahead.staging_depth();
         let slot_bytes = usize::try_from(stage_bytes).unwrap_or(usize::MAX);
         let mut staging = Vec::with_capacity(depth);
+        // A slot spans the widest fire's every staged table (a dense mask
+        // at every row by the context, gigabytes on a long one), a slot a
+        // fire in flight: faulted in before it is pinned.
         for _ in 0..depth {
-            staging.push(Pinned::mapped(slot_bytes)?);
+            staging.push(Pinned::mapped_faulted(slot_bytes, STAGING_FAULTERS)?);
         }
         let mut inputs = Inputs {
             staging,

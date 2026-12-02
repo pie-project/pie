@@ -934,6 +934,10 @@ impl Engine for Cuda {
                 // contexts hold.
                 replayed_rows: shell.fire_lanes().saturating_mul(paging.context()),
                 dispatch_depth: 0,
+                max_images: shell.patch_limits().0,
+                max_patch_rows: shell.patch_limits().1,
+                max_clips: shell.voxel_limits().0,
+                max_voxel_rows: shell.voxel_limits().1,
             },
             has_lora: true,
             pages_per_lane: false,

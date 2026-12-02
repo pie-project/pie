@@ -32,6 +32,18 @@ pub struct SchedulerLimits {
     /// summed ([`::engine::FireLimits::replayed_rows`]; 0: no bound past
     /// each fire's rung).
     pub max_replayed_rows: usize,
+    /// The most images one step's lanes carry across their media spans
+    /// ([`::engine::FireLimits::max_images`]; 0: no bound).
+    pub max_images: usize,
+    /// The most patch rows one step's lanes carry across their media spans
+    /// ([`::engine::FireLimits::max_patch_rows`]; 0: no bound).
+    pub max_patch_rows: usize,
+    /// The most voxel clips one step's lanes carry
+    /// ([`::engine::FireLimits::max_clips`]; 0: no bound).
+    pub max_clips: usize,
+    /// The most voxel rows one step's lanes carry
+    /// ([`::engine::FireLimits::max_voxel_rows`]; 0: no bound).
+    pub max_voxel_rows: usize,
     /// The step compositions the load stated (CONTRACT-BC 24): the step
     /// builder forms none outside them, a member whose joining would leave
     /// the set going in a later step and a lone member outside it refused at
@@ -474,6 +486,10 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
                 max_readouts: 0,
                 replayed_rows: 0,
                 dispatch_depth: 1,
+                max_images: 0,
+                max_patch_rows: 0,
+                max_clips: 0,
+                max_voxel_rows: 0,
             },
             ports: eta_ir::registry::PortMask::NONE,
             geometry: eta_ir::registry::GeometryClass::Host,
@@ -552,6 +568,10 @@ mod tests {
             max_readouts: 0,
             readout_store: 0,
             max_replayed_rows: 0,
+            max_images: 0,
+            max_patch_rows: 0,
+            max_clips: 0,
+            max_voxel_rows: 0,
             shapes: None,
         };
         assert_eq!(smallest_fire(std::iter::empty()), None, "no engine yet");

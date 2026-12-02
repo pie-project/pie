@@ -658,34 +658,66 @@ impl Shell {
             //    each stated `(decode, prefill)` class pair, in both primary and
             //    built-in modes and both capturable & eager modes.
             if max_lanes >= 2 && max_rows >= 2 {
-                let d_limit = if full {
-                    mixed_decode_cap
+                let d_list: Vec<u32> = if full {
+                    (1..=mixed_decode_cap).collect()
                 } else {
-                    mixed_decode_cap.min(1)
+                    let mut v = vec![1u32];
+                    let four = 4u32.min(mixed_decode_cap);
+                    if four > 1 {
+                        v.push(four);
+                    }
+                    v
                 };
                 for &decode in &decoders {
                     for &prefill in &prefillers {
-                        // 3a. Decode-side sweep: d_lanes decode lanes beside prefill rung.
-                        for d_lanes in 1..=d_limit {
+                        // 3a. Decode-side sweep: d_lanes decode lanes beside prefill rung
+                        //     (medium 64-row rung + top-bucket rung for representative d_lanes).
+                        for &d_lanes in &d_list {
                             let room = max_rows - d_lanes;
-                            let p_rows = 64u32.min(room).max(1);
-                            let mut spec = vec![(decode, 1u32); d_lanes as usize];
-                            spec.push((prefill, p_rows));
-                            dry_walk(shell, &spec, false, false)?;
-                            dry_walk(shell, &spec, true, false)?;
-                            dry_walk(shell, &spec, false, true)?;
-                            dry_walk(shell, &spec, true, true)?;
+                            let p_med = 64u32.min(room).max(1);
+                            let mut p_targets = vec![p_med];
+                            if full && matches!(d_lanes, 1 | 2 | 4 | 8) && room > p_med {
+                                p_targets.push(room);
+                            }
+                            for p_rows in p_targets {
+                                let mut spec = vec![(decode, 1u32); d_lanes as usize];
+                                spec.push((prefill, p_rows));
+                                dry_walk(shell, &spec, false, false)?;
+                                dry_walk(shell, &spec, true, false)?;
+                                dry_walk(shell, &spec, false, true)?;
+                                dry_walk(shell, &spec, true, true)?;
+                            }
                         }
                         if full {
-                            // 3b. Multi-lane prefill partner (`fresh >= 2` beside decode).
-                            if max_lanes >= 3 && max_rows >= 3 {
-                                let p_each = 32u32.min((max_rows - 1) / 2).max(1);
-                                let multi =
-                                    vec![(decode, 1u32), (prefill, p_each), (prefill, p_each)];
-                                dry_walk(shell, &multi, false, false)?;
-                                dry_walk(shell, &multi, true, false)?;
-                                dry_walk(shell, &multi, false, true)?;
-                                dry_walk(shell, &multi, true, true)?;
+                            // 3b. Multi-lane prefill partners (`fresh >= 2`, e.g. 2 or 4
+                            //     prefill lanes beside 1 or 4 decode lanes) at both medium
+                            //     and top-bucket prefill lengths.
+                            for p_lanes in [2u32, 4] {
+                                for d_want in [1u32, 4] {
+                                    if d_want > mixed_decode_cap
+                                        || max_lanes < d_want + p_lanes
+                                        || max_rows < d_want + p_lanes
+                                    {
+                                        continue;
+                                    }
+                                    let room = max_rows - d_want;
+                                    let p_med = 32u32.min(room / p_lanes).max(1);
+                                    let p_top = (room / p_lanes).max(1);
+                                    let mut each_lens = vec![p_med];
+                                    if p_top > p_med {
+                                        each_lens.push(p_top);
+                                    }
+                                    for p_each in each_lens {
+                                        let mut multi = vec![(decode, 1u32); d_want as usize];
+                                        for _ in 0..p_lanes {
+                                            multi.push((prefill, p_each));
+                                        }
+                                        dry_walk(shell, &multi, false, false)?;
+                                        dry_walk(shell, &multi, true, false)?;
+                                        dry_walk(shell, &multi, false, true)?;
+                                        dry_walk(shell, &multi, true, true)?;
+                                    }
+                                }
                             }
                             // 3c. Prefill-side sweep: 1 decode lane beside p_rows prefill.
                             for p_rows in 1..=mixed_prefill_cap {

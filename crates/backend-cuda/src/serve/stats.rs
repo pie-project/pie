@@ -148,8 +148,29 @@ impl Shell {
     }
 
     #[must_use]
+    pub fn patch_limits(&self) -> (u32, u32) {
+        self.patch_seat.map_or((0, 0), |seat| {
+            (
+                u32::try_from(seat.images).unwrap_or(u32::MAX),
+                u32::try_from(seat.rows).unwrap_or(u32::MAX),
+            )
+        })
+    }
+
+    #[must_use]
     pub fn voxel_element(&self) -> Option<poem_ir::Dtype> {
         self.voxels.as_ref().map(|store| store.seat().dtype)
+    }
+
+    #[must_use]
+    pub fn voxel_limits(&self) -> (u32, u32) {
+        self.voxels.as_ref().map_or((0, 0), |store| {
+            let seat = store.seat();
+            (
+                u32::try_from(seat.clips).unwrap_or(u32::MAX),
+                u32::try_from(seat.rows).unwrap_or(u32::MAX),
+            )
+        })
     }
 
     #[must_use]
