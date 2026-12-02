@@ -3562,10 +3562,20 @@ impl Shell {
                         *folded
                     }
                 };
+                let pages = self
+                    .pools
+                    .rs_pages(pages, (!seated.refs).then_some(lane.slot))?;
+                // Each page checked backed, as the kv pages are, except in
+                // the load's walk: its fires are dropped, and its lanes'
+                // pages lie past the tables run, which may be all the load
+                // backed (a load seating no weight there: "this fire wants
+                // 763 committed chunks of the state pool and the load
+                // reserved 762").
+                for &page in pages.iter().filter(|_| !self.warming) {
+                    self.pools.admit_rs_page(page)?;
+                }
                 engine::fire::RsVerb::Buffer {
-                    pages: self
-                        .pools
-                        .rs_pages(pages, (!seated.refs).then_some(lane.slot))?,
+                    pages,
                     base: *base,
                     folded,
                     fold: *fold,

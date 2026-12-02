@@ -40,6 +40,7 @@ mod a_parked_lane_serves_the_never_parked_logits;
 mod a_pipeline_stage_ahead_of_the_last_loads_and_walks;
 mod a_prompt_scan_lands_its_snapshots;
 mod a_q8_pool_takes_every_route_and_matches_fp64;
+mod a_recurrent_load_walks_on_the_segments_its_load_backs;
 mod a_refused_lane_is_refused_alone;
 mod a_scattered_pool_serves_the_same_logits;
 mod a_tensor_parallel_rank_lands_its_share;

@@ -996,6 +996,9 @@ impl Pools {
     /// A lane's rs-list pages as kernels address them, in token order from
     /// the verb's base: `refs` (rs-list slot refs) as page ids
     /// ([`super::pool::PageIds`]), or, seat-addressed, seat `seat`'s run.
+    /// Named, not checked backed: a fire that reads them checks each
+    /// ([`Pools::admit_rs_page`]), as it does its kv pages; the load's walk
+    /// names pages past what the load backs and reads none.
     pub fn rs_pages(&self, refs: &[u32], seat: Option<u32>) -> Result<Vec<u32>> {
         let rs = *self.shape(RS)?;
         refs.iter()
@@ -1008,9 +1011,9 @@ impl Pools {
                     }
                     None => r,
                 };
-                let physical = self.physical(RS, slot)?;
-                self.pool.admit(physical / rs.per_chunk.max(1))?;
-                Ok(self.pool.slot_page(physical, rs.per_chunk))
+                Ok(self
+                    .pool
+                    .slot_page(self.physical(RS, slot)?, rs.per_chunk))
             })
             .collect()
     }
@@ -2299,6 +2302,14 @@ impl Pools {
         let list = *self.shape(LIST)?;
         self.pool
             .admit(self.pool.page_slot(id, list.per_chunk) / list.per_chunk.max(1))
+    }
+
+    /// Checks the chunk rs-list page id `id` ([`Pools::rs_pages`]) names
+    /// backed.
+    pub fn admit_rs_page(&self, id: u32) -> Result<()> {
+        let rs = *self.shape(RS)?;
+        self.pool
+            .admit(self.pool.page_slot(id, rs.per_chunk) / rs.per_chunk.max(1))
     }
 
     /// Checks the chunk physical fixed slot `slot` lies in backed, where
