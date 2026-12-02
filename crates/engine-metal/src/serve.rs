@@ -1017,7 +1017,6 @@ struct PoolRoom<'r> {
     /// Each rung's tokens and its activation chunks.
     act: &'r [(u32, u32)],
     page_size: u32,
-    context: u32,
     slots: u32,
     /// The bytes the pool may fill: the stated kv budget, else what the
     /// accounting leaves. The row-streamed tables' blocks come out of this
@@ -1034,17 +1033,14 @@ struct PoolRoom<'r> {
 }
 
 impl PoolRoom<'_> {
-    fn paging(&self, pages: u64) -> Result<Paging> {
-        Ok(Paging::of(self.page_size, self.context, self.slots, pages)?)
-    }
-
     /// One chunk pool holds every kv page and every record (the rs buffer's
     /// rows inside it), in what the room holds of whole chunks, and the
     /// activation span above them: its paging, the state's bytes and its
     /// layout.
-    fn lay(&self) -> Result<(Paging, u64, Layout)> {
+    fn lay(&self, context: u32, fit_context: bool) -> Result<(Paging, u64, Layout)> {
         let (span, tables_chunks) = (self.span, self.tables_chunks);
-        let seated = self.paging(1)?;
+        let paging = |pages| Paging::of(self.page_size, context, self.slots, pages);
+        let seated = paging(1)?;
         let bytes = [self.rows.list_bytes, self.rows.fixed_bytes];
         let chunk = self.rows.chunk_bytes;
         // A seat's slots of each window list: its context in `T_w`-token
@@ -1098,8 +1094,18 @@ impl PoolRoom<'_> {
             .saturating_sub(chunk * u64::from(total));
         total =
             total.saturating_sub(u32::try_from(slack.div_ceil(chunk.max(1))).unwrap_or(u32::MAX));
-        let state = total.saturating_sub(span).saturating_sub(tables_chunks);
-        engine::chunk::fit(u64::from(state) * chunk, chunk, 0, least).map_err(Fault::FitShort)?;
+        if total < least.saturating_add(span).saturating_add(tables_chunks) {
+            if fit_context {
+                let room = u64::from(total.saturating_sub(span).saturating_sub(tables_chunks));
+                engine::chunk::fit(room * chunk, chunk, 0, least).map_err(Fault::FitShort)?;
+            }
+            return Err(Fault::Residency(format!(
+                "one working set takes {least} chunks of {chunk} bytes beside the \
+                 activation's {span} and the tables' {tables_chunks}, and the room holds \
+                 {total} once the buffers' whole tiles ({slack} bytes past the range) are \
+                 counted"
+            )));
+        }
         // The last buffer holds the span: a leftover too small for it
         // goes, at most one span and segment of state.
         let left = total % per;
@@ -1152,7 +1158,7 @@ impl PoolRoom<'_> {
         let tiles = crate::store::pool::mapped_bytes(chunk, total, per)
             .saturating_sub(chunk * u64::from(total));
         Ok((
-            self.paging(pages)?,
+            paging(pages)?,
             chunk * u64::from(total - span - tables_chunks) + tiles,
             layout,
         ))
@@ -1200,7 +1206,7 @@ impl PreparedLoad<'_> {
             outside,
             keepalive,
             mut budgets,
-            compiled,
+            mut compiled,
             profile,
             placed,
             ruled,
@@ -1700,7 +1706,6 @@ impl PreparedLoad<'_> {
             rows: &rows,
             act: &act,
             page_size,
-            context: boot.context,
             slots: boot.slots,
             room: boot.kv_budget.unwrap_or_else(|| accounting(0).pool),
             span,
@@ -1711,41 +1716,25 @@ impl PreparedLoad<'_> {
             addressing,
             adapter_plane: weights.widest_bank_plane(),
         };
-        let declared_pages = u64::from(seated_paging.pages_per_slot);
-        let layout = match narrower {
-            Some(_) => None,
-            None => match room.lay() {
-                Err(Fault::FitShort(_)) if context_declared && declared_pages > 1 => {
-                    let pages = engine::fit::pages_within(declared_pages, 0, |pages| {
-                        u64::from(
-                            (PoolRoom {
-                                context: (pages as u32).saturating_mul(page_size),
-                                ..room
-                            })
-                            .lay()
-                            .is_err(),
-                        )
-                    });
-                    // If this fire leaves no page, a smaller context can free its staging buffers.
-                    let pages = if pages == 0 {
-                        declared_pages / 2
-                    } else {
-                        pages
-                    };
-                    boot.context = (pages as u32).saturating_mul(page_size);
-                    None
-                }
-                layout => Some(layout?),
-            },
-        };
-        let Some((paging, pool_bytes, layout)) = layout else {
-            let (compiled, ruled) = if let Some(pick) = narrower {
+        let (paging, pool_bytes, layout) = 'layout: {
+            if let Some(pick) = narrower {
                 budgets.tokens = crate::top::bounded(&budgets.tokens, pick.tokens);
                 boot.budget = budgets.tokens.clone();
-                (compile_axes(&boot.trace, &budgets, &profile)?, Some(pick))
+                compiled = compile_axes(&boot.trace, &budgets, &profile)?;
             } else {
-                (compiled, None)
-            };
+                let asked = u64::from(seated_paging.pages_per_slot);
+                let context = |pages| page_size.saturating_mul(pages as u32);
+                let pages = match room.lay(boot.context, context_declared) {
+                    Err(Fault::FitShort(_)) if context_declared && asked > 1 => {
+                        engine::fit::pages_within(asked - 1, 0, |pages| {
+                            room.lay(context(pages), true).is_err().into()
+                        })
+                    }
+                    layout => break 'layout layout?,
+                };
+                // A shorter context can free staging memory even when no page fits now.
+                boot.context = context(if pages == 0 { asked / 2 } else { pages });
+            }
             drop(scratch);
             return PreparedLoad {
                 boot,
@@ -1764,7 +1753,7 @@ impl PreparedLoad<'_> {
                     recipe,
                     weight_caches,
                 }),
-                ruled,
+                ruled: narrower,
                 context_declared,
                 ane_cache,
                 addressing,
