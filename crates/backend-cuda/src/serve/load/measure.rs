@@ -90,7 +90,7 @@ impl Shell {
                 let pick = chosen
                     .as_ref()
                     .map_or(noted.candidates.first().copied().unwrap_or(0), |c| {
-                        c.pick(*s, 0, &noted.candidates)
+                        c.peek(*s, &noted.candidates)
                     });
                 let times: Vec<String> = noted
                     .candidates

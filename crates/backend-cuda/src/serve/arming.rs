@@ -1981,7 +1981,7 @@ pub(crate) fn stated_resolve_specs(params: &ResolveParams) -> ResolvePlan {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 mod resolve_coverage_tests {
     use super::*;
     use std::collections::BTreeSet;

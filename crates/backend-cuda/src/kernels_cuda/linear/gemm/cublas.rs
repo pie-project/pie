@@ -83,7 +83,10 @@ fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option
             let picked = routes.pick(shape, w, &codes);
             let chosen = listed.iter().find(|c| c.code == picked)?;
             match chosen.serves {
-                Serves::Skinny => Some(Skeleton::Skinny),
+                Serves::Skinny => {
+                    clear_lt_pick(rows, cols, depth);
+                    Some(Skeleton::Skinny)
+                }
                 Serves::Lt(heuristic) => {
                     lay_lt_pick(rows, cols, depth, heuristic);
                     None
@@ -1111,6 +1114,11 @@ struct Device {
     /// The cuBLASLt algorithm the routes picked for a plain product, by its
     /// shape (`streamed`): its plan runs it in place of the first.
     lt_picks: HashMap<(i32, i32, i32), lt::cublasLtMatmulHeuristicResult_t>,
+    /// The canonical first-heuristic tile of a dense bf16 product (`tile`),
+    /// independent of any route override in `lt_picks` so `skinny_rows` /
+    /// candidate ordering never flips mid-boot when `lay_lt_pick` selects a
+    /// non-first cuBLASLt algorithm.
+    tiles: HashMap<(i32, i32, i32), Option<Tile>>,
     /// The candidates of a decode product, by shape (`candidates`).
     listed: HashMap<(u32, u32, u32, bool), Arc<Vec<Candidate>>>,
 }
@@ -1136,6 +1144,7 @@ fn with_device<R>(f: impl FnOnce(&mut Device) -> R) -> R {
                 plans: HashMap::new(),
                 epilogues: HashMap::new(),
                 lt_picks: HashMap::new(),
+                tiles: HashMap::new(),
                 listed: HashMap::new(),
             }))
         }))
@@ -1153,6 +1162,8 @@ impl Device {
             self.lt.workspace_bytes = workspace_bytes;
             self.plans.clear();
             self.epilogues.clear();
+            self.tiles.clear();
+            self.listed.clear();
         }
     }
 
@@ -1212,19 +1223,36 @@ pub struct Tile {
 /// a tile this does not know.
 #[must_use]
 pub fn tile(tuning: &crate::kernels_cuda::tuning::Tuning, m: u32, n: u32, k: u32) -> Option<Tile> {
-    let call = Call {
-        act: 0,
-        w: 0,
-        y: 0,
-        m: i32::try_from(m).ok()?,
-        n: i32::try_from(n).ok()?,
-        k: i32::try_from(k).ok()?,
-    };
-    let plan = with_device(|device| {
-        device.configure((tuning.gemm_workspace_mb() as usize) << 20);
-        device.plan_for(call)
-    })?;
-    let first = plan.heuristics.first()?;
+    let (mi, ni, ki) = (
+        i32::try_from(m).ok()?,
+        i32::try_from(n).ok()?,
+        i32::try_from(k).ok()?,
+    );
+    let workspace_bytes = (tuning.gemm_workspace_mb() as usize) << 20;
+    with_device(|device| {
+        device.configure(workspace_bytes);
+        if let Some(&cached) = device.tiles.get(&(mi, ni, ki)) {
+            return cached;
+        }
+        // Query cuBLASLt's canonical first heuristic directly (bypassing
+        // `device.plan_for` / `device.lt_picks`) so installing a route-picked
+        // `Lt(1)` algorithm via `lay_lt_pick` never mutates `tile_rows` /
+        // `skinny_rows` / candidate ordering on subsequent calls.
+        let computed = if device.lt.ensure()
+            && let Some(plan) =
+                build_lt_plan(device.lt.handle, device.lt.workspace_bytes, mi, ni, ki)
+            && let Some(first) = plan.heuristics.first()
+        {
+            tile_of_heuristic(first)
+        } else {
+            None
+        };
+        device.tiles.insert((mi, ni, ki), computed);
+        computed
+    })
+}
+
+fn tile_of_heuristic(first: &lt::cublasLtMatmulHeuristicResult_t) -> Option<Tile> {
     let algo = &first.algo;
     let config = |attribute| -> Option<u32> {
         let mut value: u32 = 0;
@@ -1449,4 +1477,50 @@ fn lay_lt_pick(m: u32, n: u32, k: u32, heuristic: lt::cublasLtMatmulHeuristicRes
             device.plans.remove(&(m, n, k));
         }
     });
+}
+
+/// Drops any route-picked cuBLASLt override for `m x n x k` (e.g. when routes
+/// select the skinny skeleton after probing cuBLASLt candidates) so unrelated
+/// cuBLASLt callers never inherit a discarded probe heuristic.
+fn clear_lt_pick(m: u32, n: u32, k: u32) {
+    let (Ok(m), Ok(n), Ok(k)) = (i32::try_from(m), i32::try_from(n), i32::try_from(k)) else {
+        return;
+    };
+    with_device(|device| {
+        if device.lt_picks.remove(&(m, n, k)).is_some() {
+            device.plans.remove(&(m, n, k));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_and_skinny_rows_are_invariant_to_lt_pick() {
+        let tuning = crate::kernels_cuda::tuning::Tuning::DEFAULT;
+        let (m, n, k) = (32u32, 248_320u32, 1024u32);
+        let before_tile = tile(&tuning, m, n, k);
+        let before_skinny = skinny_rows(&tuning, m, n, k);
+        let listed = candidates(&tuning, m, n, k, before_skinny.is_some());
+        for cand in listed.iter() {
+            if let Serves::Lt(heuristic) = cand.serves {
+                lay_lt_pick(m, n, k, heuristic);
+                assert_eq!(
+                    tile(&tuning, m, n, k),
+                    before_tile,
+                    "lay_lt_pick must never mutate canonical first-heuristic tile"
+                );
+                assert_eq!(
+                    skinny_rows(&tuning, m, n, k),
+                    before_skinny,
+                    "lay_lt_pick must never flip skinny_rows / candidate ordering"
+                );
+            }
+        }
+        clear_lt_pick(m, n, k);
+        assert_eq!(tile(&tuning, m, n, k), before_tile);
+        assert_eq!(skinny_rows(&tuning, m, n, k), before_skinny);
+    }
 }

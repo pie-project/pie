@@ -45,7 +45,7 @@ impl Shell {
         };
         let mut shapes: Vec<_> = wanted.keys().copied().filter(|s| timable(s.m)).collect();
         shapes.sort_by_key(|s| (s.m, s.rows, s.k));
-        let mut decided = base;
+        let mut decided = std::sync::Arc::clone(&base);
         let mut measured = Vec::new();
         for shape in shapes {
             let mut times = Vec::new();
@@ -53,8 +53,9 @@ impl Shell {
                 self.device
                     .set_routes(std::sync::Arc::new(decided.forcing(shape, kernel)));
                 // Re-arm only the single decode body being timed for this
-                // candidate; every unique timed bucket is re-armed whole once
-                // under `decided` below.
+                // candidate; every unique timed bucket (or the whole lattice
+                // when any winning pick changed) is re-armed under `decided`
+                // below.
                 self.rearm_timing_bucket(shape.m)?;
                 let (ns, spread) = self.time_decode_body(shape.m)?;
                 times.push((kernel, ns, spread));
@@ -66,12 +67,26 @@ impl Shell {
             decided = std::sync::Arc::new(decided.with(&entries));
             measured.extend(entries);
         }
+        let pick_changed = routes_pick_changed(&base, &decided, wanted);
         self.device.set_routes(decided);
-        let mut buckets: Vec<u32> = wanted.keys().map(|s| s.m).filter(|&m| timable(m)).collect();
-        buckets.sort_unstable();
-        buckets.dedup();
-        for bucket in buckets {
-            self.rearm_bucket(bucket)?;
+        if pick_changed && !self.measuring {
+            // A winning decode/readout kernel changed (e.g. `lm_head` at `m=1`,
+            // which also runs inside higher prefill and mixed buckets): re-arm
+            // the whole lattice so cold boot #1 executes the exact same graphs
+            // as subsequent warm boots that load the saved profile.
+            self.cache.forget_bodies();
+            self.rearming = true;
+            let armed = self.arm_bodies();
+            self.rearming = false;
+            armed?;
+        } else {
+            let mut buckets: Vec<u32> =
+                wanted.keys().map(|s| s.m).filter(|&m| timable(m)).collect();
+            buckets.sort_unstable();
+            buckets.dedup();
+            for bucket in buckets {
+                self.rearm_bucket(bucket)?;
+            }
         }
         Ok(measured)
     }
@@ -165,3 +180,57 @@ pub(super) const BODY_ROUNDS: usize = if cfg!(feature = "rocm") {
 /// Fires a round of a decode body's timing: each replayed and waited on, as
 /// a serving step is.
 pub(super) const BODY_FIRES: usize = if cfg!(feature = "rocm") { 20 } else { 10 };
+
+/// Whether `decided` chooses a different winning kernel than `base` for any
+/// measured shape in `wanted`. Uses read-only [`Routes::peek`] so inspecting
+/// the picks never mutates `picked` or `wanted`.
+fn routes_pick_changed(
+    base: &crate::kernels_cuda::linear::routes::Routes,
+    decided: &crate::kernels_cuda::linear::routes::Routes,
+    wanted: &std::collections::BTreeMap<
+        crate::kernels_cuda::linear::routes::Shape,
+        crate::kernels_cuda::linear::routes::Wanted,
+    >,
+) -> bool {
+    wanted.iter().any(|(&shape, noted)| {
+        base.peek(shape, &noted.candidates) != decided.peek(shape, &noted.candidates)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::routes_pick_changed;
+    use crate::kernels_cuda::linear::routes::{Kind, Routes, Shape, Wanted};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn detects_when_measured_routes_change_any_winning_kernel() {
+        let shape = Shape {
+            kind: Kind::Plain,
+            rows: 248_320,
+            k: 1024,
+            m: 1,
+        };
+        let mut wanted = BTreeMap::new();
+        wanted.insert(
+            shape,
+            Wanted {
+                candidates: vec![11, 22],
+                weights: Vec::new(),
+            },
+        );
+        let base = Routes::default();
+        let fp_before = base.fingerprint();
+        let same = base.with(&[(shape, 11, 1000.0, 5.0), (shape, 22, 1200.0, 5.0)]);
+        assert!(!routes_pick_changed(&base, &same, &wanted));
+        assert_eq!(base.fingerprint(), fp_before);
+        assert_eq!(same.fingerprint(), fp_before);
+        assert!(base.wanted().is_empty());
+
+        let flipped = base.with(&[(shape, 11, 1200.0, 5.0), (shape, 22, 900.0, 5.0)]);
+        assert!(routes_pick_changed(&base, &flipped, &wanted));
+        assert_eq!(base.fingerprint(), fp_before);
+        assert_eq!(flipped.fingerprint(), fp_before);
+        assert!(base.wanted().is_empty());
+    }
+}
