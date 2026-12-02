@@ -1742,6 +1742,8 @@ impl Shell {
             arming: false,
             armed_body: None,
             arm_cold: false,
+            size_force_eager: false,
+            size_bypass_packs: false,
             arm_rs: crate::record::RsBody::Folds,
             arm_deferred: false,
             preseated_as: None,

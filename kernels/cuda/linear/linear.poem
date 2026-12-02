@@ -1782,7 +1782,8 @@ def _linear_moe_select(call, dev):
         )
         return plan(passes = [pass_q, pass_order, pass_gemm], scratch_bytes = total_scratch)
 
-    # SM120 / SM121 MXFP4 W4A8 2-TMA (`select_fp4_sm120.cu`), enabled by default on sm_major == 12.
+    # SM120 / SM121 MXFP4 W4A8 2-TMA (`select_fp4_sm120.cu`), enabled via sm_120/sm_121 profiles
+    # (`kernel.moe.mxfp4_w4a8_from` and `kernel.moe.mxfp4_w4a8_tma`).
     if mode == "mxfp4_w4a8_tma":
         if dev.sm_major != 12:
             return None

@@ -2445,6 +2445,7 @@ impl Shell {
             .present_in_order()
             .any(|class| self.eager_classes.contains(class as usize));
         let bodied = records_bodies
+            && !self.size_force_eager
             && !stated_eager
             && !tapped
             && snapshots_fit
