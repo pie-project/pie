@@ -31,6 +31,23 @@ fn load(fixture: &Fixture, whole: bool) -> Shell {
 /// `held`.
 fn load_as(fixture: &Fixture, whole: bool, held: bool, checkpoint: &std::path::Path) -> Shell {
     let residency = backend_metal::ResidencyPlan::default().with_weights_held(held);
+    load_planned(
+        fixture,
+        if whole {
+            residency.with_whole_weights()
+        } else {
+            residency
+        },
+        checkpoint,
+    )
+}
+
+/// The shell over `checkpoint` under `residency`.
+fn load_planned(
+    fixture: &Fixture,
+    residency: backend_metal::ResidencyPlan,
+    checkpoint: &std::path::Path,
+) -> Shell {
     Shell::load(Boot {
         trace: fixture.trace.clone(),
         contract: &fixture.contract,
@@ -45,11 +62,7 @@ fn load_as(fixture: &Fixture, whole: bool, held: bool, checkpoint: &std::path::P
         kv_budget: None,
         allowance: engine::Allowance::WHOLE,
         runahead: engine::runahead::Runahead::F1,
-        residency: if whole {
-            residency.with_whole_weights()
-        } else {
-            residency
-        },
+        residency,
         profiles: None,
         top: backend_metal::Top::EveryRung,
         measure: engine::rates::Measuring::Time,
@@ -550,4 +563,89 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_affine_u2() {
         "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16",
         WeightKind::Expert,
     );
+}
+
+/// A 150-token prefill and `STEPS` greedy decodes on seat 0 of `shell`,
+/// nothing named resident: every logit row.
+fn decoded(fixture: &Fixture, mut shell: Shell) -> Vec<Vec<f32>> {
+    let facts = shell.pool_chunk_facts();
+    let segment = facts.segment_chunks;
+    let first = shell.pool_layout().free_chunk().div_ceil(segment) * segment;
+    let (_, span) = lay(&shell, first, |_| true);
+    shell
+        .commit_segments((first + 2 * span).div_ceil(segment))
+        .expect("the segments commit");
+    let mut held = 0u32;
+    let mut fed: Vec<u32> = (0..150u32).map(|at| (at * 37 + 11) % 256).collect();
+    let mut rows = Vec::new();
+    for _ in 0..=STEPS {
+        let seated = Seated {
+            replay_stated: None,
+            held: Some(held),
+            ..Seated::of(Lane {
+                slot: 0,
+                word: word(&fixture.trace, fed.len() as u32),
+                tokens: &fed,
+            })
+        };
+        let got = shell.fire_seated(&[seated]).expect("the fire lands");
+        held += fed.len() as u32;
+        fed = vec![argmax(&got[0])];
+        rows.extend(got);
+    }
+    rows
+}
+
+/// A quantized weight the warm load keeps apart for the weight cache and no
+/// cache shape takes is read whole, in place, out of its own window: its
+/// codes and its scales and zero points alike (each bound through its own
+/// row's handle), landing the logits the cache-read load does, bit for bit.
+/// An affine u4/64 bank, an MXFP4 bank, and MXFP8 Engram rows.
+#[test]
+fn an_unclaimed_quantized_weight_is_read_whole_in_place() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    for (name, kind) in [
+        ("qwen3-30b-a3b-mini-u4g64-kv-bf16", WeightKind::Expert),
+        ("dsv41-flash-mini-bf16-mxfp4-kv-bf16", WeightKind::Expert),
+        ("dsv41-flash-mini-u4g64-mxfp4-kv-bf16", WeightKind::Rows),
+    ] {
+        let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
+        assert!(
+            is_serving(&fixture),
+            "{name}: the warm road keeps weights apart"
+        );
+        let claimed = load_planned(
+            &fixture,
+            backend_metal::ResidencyPlan::default(),
+            &fixture.container,
+        );
+        assert!(
+            claimed
+                .pool_chunk_facts()
+                .weights
+                .iter()
+                .any(|shape| shape.kind == kind),
+            "{name}: the cache takes a {kind:?} shape"
+        );
+        let claimed = decoded(&fixture, claimed);
+        let unclaimed = load_planned(
+            &fixture,
+            backend_metal::ResidencyPlan::default().with_unclaimed_weights(),
+            &fixture.container,
+        );
+        assert!(
+            unclaimed.pool_chunk_facts().weights.is_empty(),
+            "{name}: no cache shape takes a weight"
+        );
+        let unclaimed = decoded(&fixture, unclaimed);
+        same(
+            &format!("{name}: read whole in place against the cache"),
+            &unclaimed,
+            &claimed,
+        );
+    }
 }
