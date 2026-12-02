@@ -2454,6 +2454,82 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn a_constant_mul_or_silu_is_one_out_of_place_pass_with_the_scalar_stated() {
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        use poem_ir::{BoundAttr, Dtype, LaunchArg, PassOp};
+
+        for (target, bufs, smem) in [
+            ("vulkan", 16, 49152),
+            ("wgpu", WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS, 16384),
+        ] {
+            let packs = LoadedGpuPacks::builtin(target, bufs, smem);
+            let dev = DevSnapshot {
+                target: target.into(),
+                max_smem: smem,
+                max_smem_optin: smem,
+                max_storage_buffers: bufs,
+                ..Default::default()
+            };
+            for (symbol, stem) in [
+                ("fused.mul_scalar", "mul_scalar_stated"),
+                ("fused.silu_scaled", "silu_scaled_stated"),
+            ] {
+                for (dt, suf) in [(Dtype::Bf16, "bf16"), (Dtype::F32, "f32")] {
+                    let mut c = CallSnapshot {
+                        symbol: symbol.into(),
+                        bucket_rows: 8,
+                        ..Default::default()
+                    };
+                    for slot in ["x", "y"] {
+                        c.dtypes.insert(slot.into(), dt);
+                        c.rows.insert(slot.into(), 8);
+                        c.cols.insert(slot.into(), 1536);
+                        c.strides.insert(slot.into(), 1536);
+                    }
+                    c.attrs.insert("s".into(), BoundAttr::F32(39.191836));
+                    let idx = packs
+                        .specs
+                        .iter()
+                        .position(|s| s.symbol == symbol)
+                        .unwrap_or_else(|| panic!("[{target}] missing `{symbol}`"));
+                    let KernelImpl::PoemConfigure(cfg) = &packs.specs[idx].impl_ else {
+                        panic!("[{target}] `{symbol}` must be PoemConfigure");
+                    };
+                    let plan = eval_configure_variants(cfg, &c, &dev)
+                        .unwrap_or_else(|e| panic!("[{target}] `{symbol}` errored: {e}"))
+                        .unwrap_or_else(|| panic!("[{target}] `{symbol}` {suf} declined"));
+                    assert_eq!(plan.passes.len(), 1, "[{target}] `{symbol}` is one pass");
+                    let PassOp::Launch(pass) = &plan.passes[0] else {
+                        panic!("[{target}] `{symbol}` must launch");
+                    };
+                    assert_eq!(pass.entry, format!("elemwise_pointwise_{stem}_{suf}"));
+                    assert!(matches!(pass.args[0], LaunchArg::InPtr { .. }));
+                    assert!(matches!(pass.args[1], LaunchArg::OutPtr { .. }));
+                    assert!(
+                        matches!(pass.args[2], LaunchArg::ConstF32(s) if s == 39.191836),
+                        "[{target}] `{symbol}` states `s` unrounded: {:?}",
+                        pass.args[2]
+                    );
+                    assert!(matches!(pass.args[3], LaunchArg::ConstU32(n) if n == 8 * 1536));
+                    // A pair of elements a lane, 256 lanes a group.
+                    assert_eq!(pass.grid[0], (8u32 * 1536 / 2).div_ceil(256));
+                    let fire = launch_pass_to_gpu_fire(pass);
+                    assert!(
+                        crate::kernels_slang::sources::key(
+                            fire.entrypoint,
+                            crate::kernels_slang::encode::Tier::Baseline
+                        )
+                        .is_some(),
+                        "[{target}] `{}` missing from kernels_slang",
+                        fire.entrypoint
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn every_vulkan_and_wgpu_poem_spec_matches_and_verifies_slang_abi() {
         use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
         use poem_ir::{BoundAttr, Dtype, LaunchArg, LaunchPass, PassOp};

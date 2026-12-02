@@ -162,6 +162,42 @@ impl Buffer {
                 owned.bytes = cut.bytes();
                 return Ok(owned);
             }
+            Buffer::window_in_place(device, map, cut)
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (device, map, cut);
+            Err(Fault::Deviceless)
+        }
+    }
+
+    /// A window over `map`'s `cut` the GPU reads in place, never copied into
+    /// a buffer of the load's own whatever `copy-resident` says: for a
+    /// weight a fire reads a few rows of (a token-id table), whose pages
+    /// fault in as they are touched.
+    pub fn window_in_place(
+        device: &super::Context,
+        map: std::sync::Arc<crate::mapping::Mapping>,
+        cut: crate::mapping::Cut,
+    ) -> Result<Buffer> {
+        #[cfg(target_vendor = "apple")]
+        {
+            let end = cut.base().checked_add(cut.span());
+            if end.is_none_or(|end| end > map.span()) {
+                return Err(Fault::Mapped {
+                    step: "bind",
+                    what: map.path().display().to_string(),
+                    why: format!(
+                        "a window of [{}, {}) leaves a mapping of {} bytes",
+                        cut.base(),
+                        cut.base().saturating_add(cut.span()),
+                        map.span(),
+                    ),
+                });
+            }
+            // SAFETY: the window checked above lies inside the live mapping,
+            // so `cut.base()` stays within its `span()` bytes.
+            let at = unsafe { map.base().add(cut.base()) };
             // SAFETY: `cut` builds windows on page boundaries of a page-rounded
             // `mmap`, so `at` and `span` are page-aligned and inside it; the
             // buffer keeps the `Arc<Mapping>` in `keep`, so the pages outlive it.

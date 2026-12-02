@@ -399,19 +399,52 @@ impl Catalog {
             .iter()
     }
 
-    /// Each split the model admits whose trace builds and shards on
-    /// `platform` (on CUDA, each of [`Catalog::splits`]), with that trace:
-    /// for a sweep that traces every split, tracing each once where
-    /// `splits` traced it to list it and the sweep would trace it again.
-    pub fn traced_splits(
+    /// `f` over every listed deployment and each split the model admits,
+    /// with its trace on `platform`, where that builds (and shards): a
+    /// sweep that traces the whole catalog, tracing each once, on up to 32
+    /// threads (a trace of a large model is most of a second, and the
+    /// catalog lists hundreds, each at every count of [`RANKS`]). The
+    /// results come back in the order the deployments list.
+    pub fn sweep<T: Send>(
         &self,
         platform: Platform,
-    ) -> impl Iterator<Item = (Deployment, Trace)> + '_ {
-        self.split_candidates().filter_map(move |split| {
-            split.model.admits(&split.deploy).ok()?;
-            let trace = split.try_trace(platform).ok()?;
-            Some((split, trace))
-        })
+        f: impl Fn(&Deployment, Trace) -> T + Sync,
+    ) -> Vec<T> {
+        let items: Vec<Deployment> = self
+            .deployments
+            .iter()
+            .cloned()
+            .chain(
+                self.split_candidates()
+                    .filter(|split| split.model.admits(&split.deploy).is_ok()),
+            )
+            .collect();
+        let slots: Vec<std::sync::Mutex<Option<T>>> =
+            items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .clamp(1, 32)
+            .min(items.len().max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(idx) else {
+                            break;
+                        };
+                        if let Ok(trace) = item.try_trace(platform) {
+                            *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
+                        }
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .filter_map(|slot| slot.into_inner().expect("sweep slot"))
+            .collect()
     }
 
     /// Each listed deployment at every count of [`RANKS`], whether or not
@@ -924,8 +957,9 @@ pub fn splits() -> impl Iterator<Item = &'static Deployment> {
     repository().splits()
 }
 
-pub fn traced_splits(platform: Platform) -> impl Iterator<Item = (Deployment, Trace)> {
-    repository().traced_splits(platform)
+/// [`Catalog::sweep`] over the repository's catalog.
+pub fn sweep<T: Send>(platform: Platform, f: impl Fn(&Deployment, Trace) -> T + Sync) -> Vec<T> {
+    repository().sweep(platform, f)
 }
 
 #[must_use]

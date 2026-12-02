@@ -180,6 +180,47 @@ void main(uint3 gid : SV_DispatchThreadID) {
     pair_put(x, i, both, v / (1.0 + exp(-v)));
 }
 
+#elif defined(PIE_STATED_SCALAR)
+
+// `y = x * s` (`fused.mul_scalar`), or with `PIE_SILU` `y = silu(x * s)`
+// (`fused.silu_scaled`), out of place by a stated f32 `s`: what the
+// frontend's fill, broadcast multiply and [silu] compute, each in f32 and
+// rounded to the activation's element as that op's output is.
+
+[[vk::binding(0)]] StructuredBuffer<PIE_ACT> x;
+[[vk::binding(1)]] RWStructuredBuffer<PIE_ACT> y;
+
+struct Params {
+    float s;
+    uint n;
+};
+PIE_PARAMS_FIRED(2, Params, params);
+
+#ifdef PIE_SILU
+// `v * sigmoid(v)`, the sigmoid on `|v|` so no exponential overflows: the
+// unary kernel's silu.
+float silu1(float v) {
+    float e = 1.0 / (1.0 + exp(-abs(v)));
+    return v * (v < 0.0 ? 1.0 - e : e);
+}
+#endif
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint i = 2u * PIE_FLAT_LANE(gid);
+    uint n = PIE_FIRE(n);
+    if (i >= n) {
+        return;
+    }
+    bool both = i + 1u < n;
+    float2 v = pair_at(x, i, both) * params.s;
+#ifdef PIE_SILU
+    v = float2(silu1(act_round(v.x)), both ? silu1(act_round(v.y)) : 0.0);
+#endif
+    pair_put(y, i, both, v);
+}
+
 #elif defined(PIE_TANH)
 
 // `x = tanh(x)` in place over a whole tensor, a pair of elements a lane.
@@ -917,6 +958,10 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_pointwise_scale_read_bf16 PIE_SCALE=1 PIE_GROUP_X=256 PIE_READ=1
 // pie:instantiate elemwise_pointwise_silu_scaled_bf16 PIE_SILU_SCALED=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_silu_scaled_f32 PIE_SILU_SCALED=1 PIE_GROUP_X=256 PIE_ACT_F32=1
+// pie:instantiate elemwise_pointwise_mul_scalar_stated_bf16 PIE_STATED_SCALAR=1 PIE_GROUP_X=256
+// pie:instantiate elemwise_pointwise_mul_scalar_stated_f32 PIE_STATED_SCALAR=1 PIE_GROUP_X=256 PIE_ACT_F32=1
+// pie:instantiate elemwise_pointwise_silu_scaled_stated_bf16 PIE_STATED_SCALAR=1 PIE_SILU=1 PIE_GROUP_X=256
+// pie:instantiate elemwise_pointwise_silu_scaled_stated_f32 PIE_STATED_SCALAR=1 PIE_SILU=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_tanh_bf16 PIE_TANH=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_tanh_f32 PIE_TANH=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_sqrt_bf16 PIE_SQRT=1 PIE_GROUP_X=256

@@ -584,7 +584,9 @@ template <typename T>
     device T* y                      [[buffer(1)]],
     const constant float& s          [[buffer(2)]],
     uint gid                         [[thread_position_in_grid]]) {
-  const float v = static_cast<float>(x[gid]) * s;
+  // x * s rounds to x's dtype before the silu, as the unfused graph and
+  // every other backend's kernel round it.
+  const float v = static_cast<float>(static_cast<T>(static_cast<float>(x[gid]) * s));
   y[gid] = static_cast<T>(v / (1.0f + precise::exp(-v)));
 }
 

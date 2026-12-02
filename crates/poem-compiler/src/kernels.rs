@@ -2417,6 +2417,59 @@ mod tests {
             out
         }
 
+        /// The value of a preprocessed unsigned constant expression of
+        /// literals, `+ - * /` and parentheses (`(4 * 32)`), or `None`.
+        fn const_u32(expr: &str) -> Option<u32> {
+            fn sum(t: &[u8], i: &mut usize) -> Option<u32> {
+                let mut v = product(t, i)?;
+                while let Some(&op @ (b'+' | b'-')) = t.get(*i) {
+                    *i += 1;
+                    let r = product(t, i)?;
+                    v = if op == b'+' {
+                        v.checked_add(r)?
+                    } else {
+                        v.checked_sub(r)?
+                    };
+                }
+                Some(v)
+            }
+            fn product(t: &[u8], i: &mut usize) -> Option<u32> {
+                let mut v = atom(t, i)?;
+                while let Some(&op @ (b'*' | b'/')) = t.get(*i) {
+                    *i += 1;
+                    let r = atom(t, i)?;
+                    v = if op == b'*' {
+                        v.checked_mul(r)?
+                    } else {
+                        v.checked_div(r)?
+                    };
+                }
+                Some(v)
+            }
+            fn atom(t: &[u8], i: &mut usize) -> Option<u32> {
+                if t.get(*i) == Some(&b'(') {
+                    *i += 1;
+                    let v = sum(t, i)?;
+                    (t.get(*i) == Some(&b')')).then(|| *i += 1)?;
+                    return Some(v);
+                }
+                let start = *i;
+                while t.get(*i).is_some_and(u8::is_ascii_digit) {
+                    *i += 1;
+                }
+                let v: u32 = std::str::from_utf8(&t[start..*i]).ok()?.parse().ok()?;
+                // An unsigned literal's `u`/`U` suffix.
+                if matches!(t.get(*i), Some(b'u' | b'U')) {
+                    *i += 1;
+                }
+                Some(v)
+            }
+            let t: Vec<u8> = expr.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+            let mut i = 0;
+            let v = sum(&t, &mut i)?;
+            (i == t.len()).then_some(v)
+        }
+
         fn extract_paren_body(s: &str, open_paren: usize) -> Option<&str> {
             let bytes = s.as_bytes();
             if bytes.get(open_paren) != Some(&b'(') {
@@ -2946,10 +2999,7 @@ mod tests {
                     break;
                 };
                 let binding_spec = &rem[..close];
-                let binding_idx = binding_spec
-                    .split(',')
-                    .next()
-                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let binding_idx = binding_spec.split(',').next().and_then(const_u32);
                 let after = &rem[close + ")]]".len()..];
                 let decl = after.split(';').next().unwrap_or("");
                 if let Some(idx) = binding_idx
@@ -2991,18 +3041,19 @@ mod tests {
                 }
             }
 
-            // 3. `[numthreads(X, Y, Z)]`
+            // 3. `[numthreads(X, Y, Z)]`, each a constant expression once
+            // preprocessed (`PIE_STRIPS * PIE_LANES` reads `(4 * 32)`).
             let mut threads = [256u32, 1, 1];
             if let Some(npos) = pp.find("[numthreads(")
                 && let Some(body) = extract_paren_body(&pp, npos + "[numthreads".len())
             {
-                let dims: Vec<u32> = body
-                    .split(',')
-                    .filter_map(|d| d.trim().parse::<u32>().ok())
-                    .collect();
-                if dims.len() == 3 {
-                    threads = [dims[0], dims[1], dims[2]];
-                }
+                let dims: Vec<u32> = body.split(',').filter_map(const_u32).collect();
+                assert!(
+                    dims.len() == 3,
+                    "{}: `[numthreads({body})]` is not three constant expressions",
+                    slang_file.display()
+                );
+                threads = [dims[0], dims[1], dims[2]];
             }
 
             Some(SlangLayout {
