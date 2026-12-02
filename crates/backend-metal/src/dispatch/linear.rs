@@ -1699,13 +1699,20 @@ impl Run<'_> {
         let Some(experts) = fill.experts(param) else {
             return Ok(());
         };
-        if self.is_dry() {
-            return Ok(());
-        }
         let routes = self.tensor(routes)?;
         let count = routes.rows as usize * routes.width as usize;
         if count == 0 {
             return Ok(());
+        }
+        // A dry walk builds the readback's pipeline and reads nothing back.
+        if self.is_dry() {
+            let staged = crate::kernels_metal::Tensor::new(
+                self.host_staged((count * 4) as u64)?,
+                routes.rows,
+                routes.width,
+                routes.dtype,
+            );
+            return crate::kernels_metal::gather::concat_cols(self.ctx(), &[routes], staged);
         }
         let bytes = self.host_read(OP, routes, count * 4)?;
         let picked: Vec<i32> = bytes
