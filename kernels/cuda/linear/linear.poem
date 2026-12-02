@@ -114,6 +114,18 @@ kernel(
     ],
 )
 
+def _gate_recv(groups, bn, split):
+    return (split + 2) * ((bn + split - 1) // split) * groups * 128 * 4
+
+def _gate_smem(groups, bn, split, stages):
+    gate_head = 1024 + 512 * 4
+    gate_room = 224 * 1024
+    ring = stages * (groups * 128 * 128 + bn * 128)
+    recv = _gate_recv(groups, bn, split)
+    if 1024 + gate_head + ring + recv <= gate_room:
+        return 1024 + gate_head + ring + recv
+    return 1024 + gate_head + (ring if ring > recv else recv)
+
 def _matmul_moe_route_bf16(call, dev):
     if dev.sm_major < 10:
         return None
@@ -140,6 +152,95 @@ def _matmul_moe_route_bf16(call, dev):
     bias_f32 = 1 if (has_bias and call.dtype("bias") == dtype.f32) else 0
     has_scale = call.has("scale")
     scale_f32 = 1 if (has_scale and call.dtype("scale") == dtype.f32) else 0
+
+    # SM100 tcgen05 2-TMA cluster gate (`route_sm100.cu::pie_moe_gate_tc5`).
+    if (
+        dev.sm_major == 10
+        and dev.sm_minor == 0
+        and call.has("w")
+        and call.dtype("w") == dtype.bf16
+        and call.rows("w") == experts
+        and call.cols("w") == hidden
+        and experts <= 512
+        and top_k <= 32
+        and hidden % 8 == 0
+        and ((not call.has("routes")) or call.dtype("routes") == dtype.i32)
+        and ((not call.has("weights")) or call.dtype("weights") == dtype.f32)
+    ):
+        rows = call.bucket_rows
+        tc5_ok = rows > 0
+        tc5_bias = NULL_PTR
+        tc5_gain = NULL_PTR
+        tc5_renorm = 0
+        tc5_scaling = 1.0
+        if sk == 0:
+            tc5_ok = tc5_ok and top_k <= 16 and (not has_bias) and ((not has_scale) or call.dtype("scale") == dtype.bf16)
+            if has_scale:
+                tc5_gain = IN("scale", offset = False)
+        elif sk == 1:
+            tc5_ok = tc5_ok and (not has_scale) and ((not has_bias) or bias_f32 == 1)
+            if has_bias:
+                tc5_bias = IN("bias", offset = False)
+            tc5_renorm = renorm
+            tc5_scaling = scaling
+        else:
+            tc5_ok = tc5_ok and (not has_scale) and has_bias and bias_f32 == 1
+            if has_bias:
+                tc5_bias = IN("bias", offset = False)
+            tc5_renorm = renorm
+            tc5_scaling = scaling
+        if tc5_ok:
+            groups = (experts + 127) // 128
+            nb = (hidden + 63) // 64
+            split = 16 if nb >= 16 else nb
+            gate_ring = 200 * 1024
+            gate_blocks = 4
+            widest = 16
+            for cand in [16, 32, 64, 128]:
+                if _gate_recv(groups, cand, split) <= gate_ring:
+                    widest = cand
+            bn = widest
+            for cand in [16, 32, 64, 128]:
+                if _gate_recv(groups, cand, split) <= gate_ring and (rows + cand - 1) // cand <= gate_blocks:
+                    bn = cand
+                    break
+            blocks = (rows + bn - 1) // bn
+            stage_bytes = groups * 128 * 128 + bn * 128
+            nb_per_split = (nb + split - 1) // split
+            max_stages = gate_ring // stage_bytes
+            stages = nb_per_split if nb_per_split < max_stages else max_stages
+            if stages < 1:
+                stages = 1
+            smem = _gate_smem(groups, bn, split, stages)
+            return launch(
+                source = "cuda/linear/moe/route_sm100.cu",
+                entry = "::pie::linear::pie_moe_gate_tc5<{}, {}, {}, {}, {}, true>".format(
+                    groups, bn, split, stages, sk,
+                ),
+                grid = [blocks * split, 1, 1],
+                block = [256, 1, 1],
+                smem = smem,
+                max_dynamic_smem = smem,
+                cluster = split,
+                arch_accelerated = True,
+                programmatic = call.tuning("pdl", True),
+                args = [
+                    TMA_MAP("w", 0, [hidden, experts, 0], [64, 128, 1], [hidden * 2, 0], dtype.bf16, swizzle = 128),
+                    TMA_MAP("act", 0, [hidden, rows, 0], [64, bn, 1], [hidden * 2, 0], dtype.bf16, swizzle = 128),
+                    tc5_bias,
+                    tc5_gain,
+                    OUT("routes", offset = False),
+                    OUT("weights", offset = False),
+                    WINDOW,
+                    i32_val(rows),
+                    i32_val(hidden),
+                    i32_val(experts),
+                    i32_val(top_k),
+                    i32_val(tc5_renorm),
+                    f32_val(tc5_scaling),
+                ],
+            )
+
     block_x = 64 if experts <= 64 else (128 if experts <= 128 else 256)
     return launch(
         source = "moe_k3.cu",
@@ -176,6 +277,332 @@ kernel(
     ],
 )
 
+def _align256(n):
+    return ((n + 255) // 256) * 256
+
+def _atom_bytes(rows, k, gran):
+    return ((rows + 127) // 128) * ((((k + gran - 1) // gran) + 3) // 4) * 512
+
+def _mega_stage_bytes(bn):
+    return 2 * 128 * 128 + 2 * bn * 128 + 1024 + 512
+
+def _mega_tail_bytes(bn):
+    return 256 + 32 * bn + (3 * 513 * 4 + 2 * 2048 * 2 + 3 * 4 + 2 * 8)
+
+def _mega_smem_bytes(bn, stages):
+    return stages * _mega_stage_bytes(bn) + _mega_tail_bytes(bn) + 1024
+
+def _mega_stages(bn):
+    cap = 232448
+    for s in [8, 7, 6, 5, 4, 3, 2]:
+        if _mega_smem_bytes(bn, s) <= cap:
+            return s
+    return 2
+
+def _moe_mega_sm100(call, dev):
+    if dev.sm_major != 10 or dev.sm_minor != 0:
+        return None
+    # `bound.rs` binds `fused.moe_mega` inputs in order
+    # `[x, routes, weights, bank, down, bank_in_s, down_in_s, shared, gate]`,
+    # while `kernels/patterns/moe.poem` names slots
+    # `[x, bank, down, routes, weights, shared, gate]`. Detect which snapshot
+    # mapping we received via the i32 `routes` dtype and resolve LaunchArgs by
+    # numeric index when bound-remapped.
+    bound_remapped = call.has("bank") and call.dtype("bank") == dtype.i32
+    if bound_remapped:
+        x_meta, routes_meta, weights_meta, up_meta, down_meta, shared_meta, gate_meta = (
+            "x", "bank", "down", "routes", "weights", "7", "8",
+        )
+        x_slot, routes_slot, weights_slot, up_slot, down_slot, shared_slot, gate_slot = (
+            "0", "1", "2", "3", "4", "7", "8",
+        )
+    else:
+        x_meta, routes_meta, weights_meta, up_meta, down_meta, shared_meta, gate_meta = (
+            "x", "routes", "weights", "bank", "down", "shared", "gate",
+        )
+        x_slot, routes_slot, weights_slot, up_slot, down_slot, shared_slot, gate_slot = (
+            "x", "routes", "weights", "bank", "down", "shared", "gate",
+        )
+    if (
+        not call.has(x_meta)
+        or not call.has(routes_meta)
+        or not call.has(weights_meta)
+        or not call.has(up_meta)
+        or not call.has(down_meta)
+        or not call.has("y")
+    ):
+        return None
+    if (
+        call.dtype(x_meta) != dtype.bf16
+        or call.dtype("y") != dtype.bf16
+        or call.dtype(routes_meta) != dtype.i32
+        or call.dtype(weights_meta) != dtype.f32
+    ):
+        return None
+    tokens = call.rows(routes_meta)
+    if tokens <= 0:
+        tokens = call.bucket_rows
+    top = call.cols(routes_meta)
+    hidden = call.cols(x_meta)
+    count = tokens * top
+    mega_until = call.tuning("moe_mega_until", 65536)
+    if mega_until > 65536:
+        mega_until = 65536
+    if (
+        count <= 0
+        or count > mega_until
+        or call.rows(x_meta) != tokens
+        or call.rows("y") != tokens
+        or call.cols("y") != hidden
+        or call.rows(weights_meta) != tokens
+        or call.cols(weights_meta) != top
+        or top <= 0
+        or top > 32
+        or hidden <= 0
+        or hidden % 1024 != 0
+        or hidden // 128 > 64
+    ):
+        return None
+    bank_q = call.attr("0", False)
+    bank_qt = call.attr("1", "")
+    glu_name = call.attr("2", "swiglu")
+    limit_attr = call.attr("3", None)
+    inter = call.attr("4", 0)
+    weights_first = call.attr("5", False)
+    gated_shared = call.attr("6", False)
+    if glu_name != "swiglu":
+        return None
+    up_dt = call.dtype(up_meta)
+    down_dt = call.dtype(down_meta)
+    if bank_q:
+        if bank_qt != "mxfp4a8":
+            return None
+        w4 = True
+    elif up_dt == dtype.mxfp4 or up_dt == dtype.u8:
+        w4 = True
+    elif up_dt == dtype.bf16 and down_dt == dtype.bf16:
+        w4 = False
+    else:
+        return None
+    experts = call.rows(up_meta)
+    up_elems = call.cols(up_meta) * (2 if w4 else 1)
+    down_elems = call.cols(down_meta) * (2 if w4 else 1)
+    if inter <= 0 and hidden > 0:
+        inter = up_elems // (2 * hidden)
+    if (
+        experts <= 0
+        or experts > 512
+        or call.rows(down_meta) != experts
+        or inter <= 0
+        or inter % 256 != 0
+        or inter // 128 > 32
+        or up_elems != 2 * inter * hidden
+        or down_elems != hidden * inter
+    ):
+        return None
+    if limit_attr != None:
+        glu_code = 2
+        limit = limit_attr
+    elif not w4:
+        glu_code = 1
+        limit = 1.0e38
+    else:
+        return None
+    if w4 and (not weights_first):
+        return None
+    if (not w4) and count < call.tuning("moe_mega_bf16_from", 0):
+        return None
+    has_shared = call.has(shared_meta)
+    has_gate = gated_shared or call.has(gate_meta)
+    need_gate_pass = False
+    if weights_first:
+        if has_shared:
+            if call.dtype(shared_meta) != dtype.bf16 or call.cols(shared_meta) != hidden:
+                return None
+            shared_arg = IN(shared_slot, offset = False)
+        else:
+            shared_arg = NULL_PTR
+    else:
+        shared_arg = NULL_PTR
+        if has_gate:
+            if (
+                not has_shared
+                or not call.has(gate_meta)
+                or call.dtype(shared_meta) != dtype.bf16
+                or call.dtype(gate_meta) != dtype.bf16
+                or call.cols(shared_meta) != hidden
+            ):
+                return None
+            need_gate_pass = True
+    bn = 32
+    exp_min = experts if experts < count else count
+    blocks = (count + bn - 1) // bn + exp_min
+    if blocks > count:
+        blocks = count
+    if blocks > 2048:
+        return None
+    stages = _mega_stages(bn)
+    smem = _mega_smem_bytes(bn, stages)
+    pool = ((blocks * 64 + 127) // 128) * 128
+    eb = 1 if w4 else 2
+    xpool_off = 0
+    hpool_off = _align256(xpool_off + pool * hidden * eb)
+    routed_off = _align256(hpool_off + pool * inter * eb)
+    cur = _align256(routed_off + count * hidden * 2)
+    xpool_sf_off = 0
+    hpool_sf_off = 0
+    if w4:
+        xpool_sf_off = cur
+        cur = _align256(cur + _atom_bytes(pool, hidden, 128))
+        hpool_sf_off = cur
+        cur = _align256(cur + _atom_bytes(pool, inter, 128))
+    wide = count > 2048
+    order_off = 0
+    offsets_off = 0
+    work_off = 0
+    work_cap = 0
+    if wide:
+        order_off = cur
+        offsets_at = ((count + 63) // 64) * 64
+        work_cap = (count + bn - 1) // bn + exp_min
+        work_at = ((offsets_at + experts + 3 + 63) // 64) * 64
+        offsets_off = order_off + offsets_at * 4
+        work_off = order_off + work_at * 4
+        cur = _align256(order_off + (work_at + work_cap) * 4)
+    total_scratch = cur
+    sync_bytes = (2 * 2048 + 64 + 4) * 4
+
+    up_row = (hidden // 2) if w4 else (hidden * 2)
+    down_row = (inter // 2) if w4 else (inter * 2)
+    w_dt = dtype.u8 if w4 else dtype.bf16
+    w_fmt = "16u4_align16b" if w4 else 0
+    w_box_k = 128 if w4 else 64
+    w_box_bytes = 64 if w4 else 128
+    a_dt = dtype.u8 if w4 else dtype.bf16
+    a_box_k = 128 if w4 else 64
+    sms = dev.sm_count if dev.sm_count > 0 else 148
+    pdl = call.tuning("pdl", True)
+    kind = 1 if w4 else 0
+    first_i = 1 if weights_first else 0
+
+    passes = []
+    if wide:
+        passes.append(
+            launch(
+                source = "cuda/linear/moe/route.cu",
+                entry = "::pie::linear::moe_route_order_scan",
+                grid = [1, 1, 1],
+                block = [1024, 1, 1],
+                smem = 2 * (experts + 1) * 4,
+                programmatic = pdl,
+                args = [
+                    IN(routes_slot, offset = False),
+                    SCRATCH_AT(order_off),
+                    SCRATCH_AT(offsets_off),
+                    SCRATCH_AT(work_off),
+                    i32_val(work_cap),
+                    u32_val(bn),
+                    i32_val(top),
+                    i32_val(count),
+                    i32_val(experts),
+                    WINDOW,
+                ],
+            )
+        )
+    passes.append(
+        launch(
+            source = "cuda/linear/moe/mega_sm100.cu",
+            entry = "::pie::linear::pie_mega_moe<{}, {}, {}, {}, {}>".format(
+                kind, bn, glu_code, first_i, stages,
+            ),
+            grid = [sms, 1, 1],
+            block = [384, 1, 1],
+            smem = smem,
+            max_dynamic_smem = smem,
+            cooperative = True,
+            arch_accelerated = True,
+            programmatic = pdl,
+            args = [
+                TMA_MAP(
+                    up_slot, 0, [hidden, inter, 2 * experts], [w_box_k, 128, 2],
+                    [up_row, up_row * inter], w_dt, swizzle = 128, tma_fmt = w_fmt, expert_window = True,
+                ),
+                TMA_MAP(
+                    down_slot, 0, [w_box_k, experts * hidden, inter // w_box_k], [w_box_k, 128, 2],
+                    [down_row, w_box_bytes], w_dt, swizzle = 128, tma_fmt = w_fmt, expert_window = True,
+                ),
+                TMA_MAP(
+                    "SCRATCH", 0, [hidden, pool, 0], [a_box_k, bn, 1],
+                    [hidden * eb, 0], a_dt, swizzle = 128, byte_offset = xpool_off,
+                ),
+                TMA_MAP(
+                    "SCRATCH", 0, [a_box_k, pool, inter // a_box_k], [a_box_k, bn, 2],
+                    [inter * eb, 128], a_dt, swizzle = 128, byte_offset = hpool_off,
+                ),
+                IN(x_slot, offset = False),
+                IN(routes_slot, offset = False),
+                IN(weights_slot, offset = False),
+                shared_arg,
+                OUT("y", offset = False),
+                IN_AUX(up_slot, 0) if w4 else NULL_PTR,
+                IN_AUX(down_slot, 0) if w4 else NULL_PTR,
+                SCRATCH_AT(xpool_off),
+                SCRATCH_AT(xpool_sf_off) if w4 else NULL_PTR,
+                SCRATCH_AT(hpool_off),
+                SCRATCH_AT(hpool_sf_off) if w4 else NULL_PTR,
+                SCRATCH_AT(routed_off),
+                ZEROED_SCRATCH,
+                WINDOW,
+                SCRATCH_AT(order_off) if wide else NULL_PTR,
+                SCRATCH_AT(offsets_off) if wide else NULL_PTR,
+                SCRATCH_AT(work_off) if wide else NULL_PTR,
+                i32_val(tokens),
+                i32_val(top),
+                i32_val(experts),
+                i32_val(hidden),
+                i32_val(inter),
+                f32_val(limit),
+                EXPERT_TABLE(up_slot),
+                EXPERT_TABLE(down_slot),
+                EXPERT_WINDOW_BASE(up_slot),
+                EXPERT_WINDOW_BASE(down_slot),
+                u64_val(up_row),
+                u64_val(down_row),
+                i32_val(2 if w4 else 1),
+            ],
+        )
+    )
+    if need_gate_pass:
+        gate_stride = call.cols(gate_meta)
+        passes.append(
+            launch(
+                source = "cuda/elemwise/elemwise_k2.cu",
+                entry = "pie_moe_sigmoid_gate_add_bf16",
+                grid = [tokens, 1, 1],
+                block = [_block_for(hidden), 1, 1],
+                args = [
+                    OUT("y", offset = False),
+                    IN(shared_slot, offset = False),
+                    IN(gate_slot, offset = False),
+                    OUT("y", offset = False),
+                    WINDOW,
+                    LIVE_ROWS,
+                    u32_val(hidden),
+                    u32_val(gate_stride),
+                ],
+            )
+        )
+    return plan(passes = passes, scratch_bytes = total_scratch, zeroed_bytes = sync_bytes)
+
+kernel(
+    "fused.moe_mega",
+    target = "cuda",
+    stage = "post_anchor",
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _moe_mega_sm100),
+    ],
+)
+
 # ---------------------------------------------------------------------------
 # Primitive CUDA Linear & MoE Kernels (Step 8)
 # ---------------------------------------------------------------------------
@@ -199,11 +626,314 @@ def _next_pow2(n):
             p = p * 2
     return p
 
-# 1. linear.matmul (dense BF16 / F32-out / LmHead via blas_gemm; F32 via lane_gemm)
+def _tc5_atoms_k(kind_code, gran):
+    if kind_code == 0 or kind_code == 1:
+        return 0
+    stage_k = 256 if kind_code == 3 else 128
+    a = (stage_k // gran) // 4
+    return a if a > 0 else 1
+
+def _tc5_smem_bytes(kind_code, gran_p, gran_q, swap, pair, bn, stages):
+    ctas = 2 if pair else 1
+    boxes = 2 if (kind_code >= 2 and swap) else 1
+    p_tile = 128 * 128 * boxes
+    stage = (
+        p_tile
+        + (bn // ctas) * 128 * boxes
+        + _tc5_atoms_k(kind_code, gran_p) * boxes * 512
+        + _tc5_atoms_k(kind_code, gran_q) * boxes * ((bn + 127) // 128) * 512
+    )
+    out = ((stages * stage + 127) // 128) * 128
+    out = ((out + 1023) // 1024) * 1024
+    bar = out + (1024 if swap else 4 * 2 * 2048)
+    routing = 1028 * 8
+    return bar + (3 * stages + 16) * 8 + 8 + routing + 1024
+
+def _tc5_splits_for(tiles, steps, slots):
+    t = tiles if tiles > 0 else 1
+    fit = slots // t
+    if fit < 3:
+        return 1
+    s4 = steps // 4
+    if s4 < 1:
+        s4 = 1
+    return fit if fit < s4 else s4
+
+def _tc5_time(m, n, steps, rows, ctas, rate, sms):
+    tiles = ((m + rows - 1) // rows) * ((n + rows - 1) // rows)
+    slots = sms // ctas
+    if slots < 1:
+        slots = 1
+    splits = _tc5_splits_for(tiles, steps, slots)
+    waves = (tiles * splits + slots - 1) // slots
+    area = float(rows * rows) / float(128 * 128 * ctas)
+    penalty = 1.15 if splits > 1 else 1.0
+    per_split = (steps + splits - 1) // splits
+    return float(waves) * area * float(per_split) / rate * penalty
+
+def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
+    if dev.sm_major != 10 or dev.sm_minor != 0:
+        return None
+    if not call.attr("aligned16", True):
+        return None
+    if n % 8 != 0 or k <= 0:
+        return None
+    if quant_mode == "":
+        if k % 8 != 0:
+            return None
+        kind_code = 0
+        act_fmt = 1
+        w_fmt = 1
+        act_gran = 128
+        w_gran = 128
+        stage_k_base = 64
+    elif quant_mode == "mxfp4_e4m3":
+        act_gran = call.attr("act_gran", 128)
+        w_gran = call.attr("w_gran", 32)
+        if (act_gran != 32 and act_gran != 128) or w_gran != 32 or k % 128 != 0:
+            return None
+        kind_code = 2
+        act_fmt = 0
+        w_fmt = 5
+        stage_k_base = 128
+    elif quant_mode == "fp8_e4m3":
+        act_gran = call.attr("act_gran", 128)
+        w_gran = call.attr("w_gran", act_gran)
+        if (act_gran != 32 and act_gran != 128) or (w_gran != 32 and w_gran != 128):
+            return None
+        if k % act_gran != 0 or k % 16 != 0:
+            return None
+        kind_code = 2
+        act_fmt = 0
+        w_fmt = 0
+        stage_k_base = 128
+    else:
+        return None
+
+    sms = dev.sm_count if dev.sm_count > 0 else 148
+    if m <= 64:
+        swap = True
+        pair = False
+        bn = ((m + 31) // 32) * 32
+        if bn < 32:
+            bn = 32
+    else:
+        steps_choose = (k + 127) // 128
+        t_pair = _tc5_time(m, n, steps_choose, 256, 2, 1.8, sms)
+        t_lone = _tc5_time(m, n, steps_choose, 128, 1, 1.0, sms)
+        use_pair = t_pair <= t_lone
+        lone = use_pair and k <= 1024
+        swap = False
+        pair = use_pair and (not lone)
+        bn = 256 if use_pair else 128
+
+    ctas = 2 if pair else 1
+    gran_p = w_gran if swap else act_gran
+    gran_q = act_gran if swap else w_gran
+    fmt_p = w_fmt if swap else act_fmt
+    fmt_q = act_fmt if swap else w_fmt
+    rows_p = n if swap else m
+    rows_q = m if swap else n
+    tiles = ((rows_p + 128 * ctas - 1) // (128 * ctas)) * ((rows_q + bn - 1) // bn)
+
+    stages = 2
+    for s in [8, 7, 6, 5, 4, 3, 2]:
+        if _tc5_smem_bytes(kind_code, gran_p, gran_q, swap, pair, bn, s) <= 232448:
+            stages = s
+            break
+    smem = _tc5_smem_bytes(kind_code, gran_p, gran_q, swap, pair, bn, stages)
+
+    boxes = 2 if (kind_code >= 2 and swap) else 1
+    steps_k = (k + stage_k_base * boxes - 1) // (stage_k_base * boxes)
+    slots = sms // ctas
+    if slots < 1:
+        slots = 1
+    raw_splits = _tc5_splits_for(tiles, steps_k, slots)
+    per_split = (steps_k + raw_splits - 1) // raw_splits
+    splits = (steps_k + per_split - 1) // per_split
+    slab = m * n
+
+    pdl = call.tuning("pdl", True)
+    raster = call.tuning("gemm_tc5_raster", 8)
+    if raster < 1:
+        raster = 8
+
+    passes = []
+    if quant_mode == "":
+        xq_off = 0
+        part_off = 0
+        use_tickets = splits > 1 and m <= call.tuning("gemm_tc5_split_tickets", 0)
+        scratch_bytes = slab * 4 * splits if splits > 1 else 0
+        zeroed_bytes = ctas * tiles * 4 if use_tickets else 0
+        act_box_rows = (bn // ctas) if swap else 128
+        w_box_rows = 128 if swap else (bn // ctas)
+        map_act = TMA_MAP("act", 0, [k, m, 0], [64, act_box_rows, 1], [k * 2, 0], dtype.bf16, swizzle = 128)
+        map_w = TMA_MAP("w", 0, [k, n, 0], [64, w_box_rows, 1], [k * 2, 0], dtype.bf16, swizzle = 128)
+        map_sfp = TMA_NULL
+        map_sfq = TMA_NULL
+    else:
+        xq_off = 0
+        part_off = _align256(m * k)
+        use_tickets = False
+        scratch_bytes = part_off + (slab * 4 * splits if splits > 1 else 0)
+        zeroed_bytes = _atom_bytes(m, k, act_gran)
+        lanes = m * (k // act_gran) * (act_gran // 8)
+        threads_q = ((lanes + 31) // 32) * 32
+        passes.append(
+            launch(
+                source = "cuda/linear/act_quant.cu",
+                entry = "::pie::linear::act_quant_e4m3_v8<0, {}, false>".format(act_gran),
+                grid = [(threads_q + 255) // 256, 1, 1],
+                block = [256, 1, 1],
+                programmatic = pdl,
+                args = [
+                    IN("act", offset = False),
+                    NULL_PTR,
+                    i32_val(0),
+                    SCRATCH_AT(xq_off),
+                    ZEROED_SCRATCH,
+                    NULL_PTR,
+                    i32_val(m),
+                    i32_val(k),
+                    i32_val(1),
+                ],
+            )
+        )
+        act_box_rows = (bn // ctas) if swap else 128
+        w_box_rows = 128 if swap else (bn // ctas)
+        map_act = TMA_MAP(
+            "SCRATCH", 0, [k, m, 0], [128, act_box_rows, 1], [k, 0], dtype.u8,
+            swizzle = 128, byte_offset = xq_off,
+        )
+        if quant_mode == "mxfp4_e4m3":
+            map_w = TMA_MAP(
+                "w", 0, [k, n, 0], [128, w_box_rows, 1], [k // 2, 0], dtype.u8,
+                swizzle = 128, tma_fmt = "16u4_align16b",
+            )
+        else:
+            map_w = TMA_MAP(
+                "w", 0, [k, n, 0], [128, w_box_rows, 1], [k, 0], dtype.u8,
+                swizzle = 128,
+            )
+        a_along = (((k + act_gran - 1) // act_gran) + 3) // 4
+        a_atoms_k = _tc5_atoms_k(kind_code, act_gran)
+        a_row_blocks = ((bn + 127) // 128) if swap else 1
+        map_sf_act = TMA_MAP(
+            "ZEROED_SCRATCH", 0, [128, a_along, (m + 127) // 128],
+            [128, a_atoms_k * boxes, a_row_blocks], [512, a_along * 512], dtype.u32, swizzle = 0,
+        )
+        w_along = (((k + w_gran - 1) // w_gran) + 3) // 4
+        w_atoms_k = _tc5_atoms_k(kind_code, w_gran)
+        w_row_blocks = 1 if swap else ((bn + 127) // 128)
+        sf_w_slot = "scales" if call.has("scales") else "w"
+        sf_w_plane = 0 if call.has("scales") else 1
+        map_sf_w = TMA_MAP(
+            sf_w_slot, sf_w_plane, [128, w_along, (n + 127) // 128],
+            [128, w_atoms_k * boxes, w_row_blocks], [512, w_along * 512], dtype.u32, swizzle = 0,
+        )
+        map_sfp = map_sf_w if swap else map_sf_act
+        map_sfq = map_sf_act if swap else map_sf_w
+
+    map_p = map_w if swap else map_act
+    map_q = map_act if swap else map_w
+    map_y = TMA_NULL if swap else TMA_MAP("y", 0, [n, m, 0], [32, 32, 1], [n * 2, 0], dtype.bf16, swizzle = 64)
+
+    units = tiles * splits
+    grid_units = units if units < slots else slots
+    if grid_units < 1:
+        grid_units = 1
+    grid = ctas * grid_units
+    swap_i = 1 if swap else 0
+    passes.append(
+        launch(
+            source = "cuda/linear/gemm_sm100.cu",
+            entry = "::pie::linear::pie_tc5_gemm<{}, {}, {}, {}, {}, {}, {}, {}, {}, 0, 0, 0, 0>".format(
+                kind_code, fmt_p, fmt_q, gran_p, gran_q, bn, stages, swap_i, ctas,
+            ),
+            grid = [grid, 1, 1],
+            block = [224, 1, 1],
+            smem = smem,
+            max_dynamic_smem = smem,
+            cluster = ctas,
+            arch_accelerated = True,
+            programmatic = pdl,
+            args = [
+                map_p,
+                map_q,
+                map_y,
+                map_sfp,
+                map_sfq,
+                OUT("y", offset = False),
+                i32_val(rows_p),
+                i32_val(rows_q),
+                i32_val(k),
+                i32_val(n),
+                f32_val(1.0),
+                SCRATCH_AT(part_off) if splits > 1 else NULL_PTR,
+                i32_val(splits),
+                NULL_PTR,
+                i32_val(0),
+                i32_val(0),
+                i32_val(0),
+                NULL_PTR,
+                i32_val(n),
+                f32_val(0.0),
+                f32_val(1.0),
+                NULL_PTR,
+                NULL_PTR,
+                f32_val(1.0),
+                NULL_PTR,
+                i32_val(0),
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                NULL_PTR,
+                i32_val(raster),
+                u64_val(slab),
+                ZEROED_SCRATCH if use_tickets else NULL_PTR,
+                i32_val(0),
+                i32_val(0),
+                i32_val(1028),
+                NULL_PTR,
+                i32_val(0),
+                i32_val(0),
+                u64_val(0),
+                u64_val(0),
+                u64_val(0),
+                u64_val(0),
+                u64_val(0),
+                u64_val(0),
+            ],
+        )
+    )
+    if splits > 1 and (not use_tickets):
+        quads = (m * n) // 4
+        passes.append(
+            launch(
+                source = "cuda/linear/gemm_sm100.cu",
+                entry = "::pie::linear::tc5_finalize",
+                grid = [(quads + 255) // 256, 1, 1],
+                block = [256, 1, 1],
+                arch_accelerated = True,
+                programmatic = pdl,
+                args = [
+                    SCRATCH_AT(part_off),
+                    OUT("y", offset = False),
+                    i32_val(quads),
+                    i32_val(splits),
+                    u64_val(slab // 4),
+                ],
+            )
+        )
+    return plan(passes = passes, scratch_bytes = scratch_bytes, zeroed_bytes = zeroed_bytes)
+
+# 1. linear.matmul (SM100 tcgen05 dense BF16 & MXFP4/FP8; dense BF16 / F32-out / LmHead via blas_gemm; F32 via lane_gemm)
 def _linear_matmul_bf16(call, dev):
     if not call.has("act") or not call.has("w") or not call.has("y"):
         return None
-    if call.dtype("act") != dtype.bf16 or call.dtype("w") != dtype.bf16:
+    if call.dtype("act") != dtype.bf16:
         return None
     m = call.rows("y")
     n = call.cols("y")
@@ -212,6 +942,13 @@ def _linear_matmul_bf16(call, dev):
         return None
     logits = call.attr("logits", False)
     y_dt = call.dtype("y")
+    quant_mode = call.attr("quant_mode", "")
+    if quant_mode != "":
+        if logits or y_dt != dtype.bf16:
+            return None
+        return _tc5_gemm_plan(call, dev, m, n, k, quant_mode)
+    if call.dtype("w") != dtype.bf16:
+        return None
     if logits:
         if y_dt != dtype.bf16:
             return None
@@ -219,6 +956,9 @@ def _linear_matmul_bf16(call, dev):
     if y_dt == dtype.f32:
         return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "f32_out")])
     if y_dt == dtype.bf16:
+        tc5 = _tc5_gemm_plan(call, dev, m, n, k, "")
+        if tc5 != None:
+            return tc5
         return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "bf16")])
     return None
 
@@ -371,9 +1111,9 @@ kernel(
     "linear.matmul",
     target = "cuda",
     stage = "pre",
-    ins = ["act", "w"],
+    ins = ["act", "w", "scales"],
     outs = ["y"],
-    attrs = ["logits", "aligned16"],
+    attrs = ["logits", "aligned16", "quant_mode", "act_gran", "w_gran"],
     variants = [
         variant(when = {"act.dtype": dtype.bf16}, configure = _linear_matmul_bf16),
         variant(when = {"act.dtype": dtype.f32}, configure = _linear_matmul_f32),
@@ -852,21 +1592,21 @@ kernel(
     ],
 )
 
-# 7. linear.moe_select (dense BF16/F16 GEMV by_token / by_route with PDL)
+# 7. linear.moe_select (SM90 FP8 W8A8 TMA, SM120/121 MXFP4 W4A8 2-TMA, dense BF16/F16 GEMV)
 def _linear_moe_select(call, dev):
     if not call.has("x") or not call.has("bank") or not call.has("routes") or not call.has("y"):
         return None
     dt = call.dtype("x")
     t = _bf16_f16(dt)
-    if t == None or call.dtype("bank") != dt or call.dtype("y") != dt or call.dtype("routes") != dtype.i32:
+    if t == None or call.dtype("y") != dt or call.dtype("routes") != dtype.i32:
         return None
     top_k = call.cols("routes")
     r_rows = call.rows("routes")
     k = call.cols("x")
     n = call.cols("y")
-    if top_k <= 0 or r_rows <= 0 or k <= 0 or k % 8 != 0 or n <= 0:
+    if top_k <= 0 or r_rows <= 0 or k <= 0 or n <= 0:
         return None
-    if r_rows > 2147483647 // top_k or n > 2147483647 // k:
+    if r_rows > 2147483647 // top_k:
         return None
     route_count = r_rows * top_k
     if call.rows("y") != route_count:
@@ -874,9 +1614,301 @@ def _linear_moe_select(call, dev):
     x_rows = call.rows("x")
     if x_rows == route_count:
         form = "by_route"
+        act_div = 1
     elif x_rows == r_rows:
         form = "by_token"
+        act_div = top_k
     else:
+        return None
+
+    mode = call.attr("mode", "")
+
+    # SM90 Hopper FP8 W8A8 TMA (`select_sm90.cu::moe_select_fp8a8_{tma,wgtma}`).
+    if mode == "fp8a8_tma" or mode == "fp8a8_wgtma":
+        if dev.sm_major != 9 or dev.sm_minor != 0:
+            return None
+        if dt != dtype.bf16 or k % 128 != 0 or n % 128 != 0:
+            return None
+        experts = call.rows("bank")
+        if experts <= 0 or experts > 4096:
+            return None
+        tabled = call.attr("tabled", False)
+        windowed = call.attr("windowed", False)
+        if tabled and not windowed:
+            return None
+        per = (route_count + experts - 1) // experts
+        exp_min = experts if experts < route_count else route_count
+        pdl = call.tuning("pdl", False)
+        xq_off = 0
+        xe_off = _align256(x_rows * k)
+        order_off = _align256(xe_off + x_rows * (k // 128))
+        offsets_at = ((route_count + 63) // 64) * 64
+        lanes = x_rows * (k // 128) * 16
+        pass_q = launch(
+            source = "cuda/linear/act_quant.cu",
+            entry = "::pie::linear::quantize_rows_e4m3b128",
+            grid = [(lanes + 127) // 128, 1, 1],
+            block = [128, 1, 1],
+            args = [
+                IN("x", offset = False),
+                SCRATCH_AT(xq_off),
+                SCRATCH_AT(xe_off),
+                i32_val(x_rows),
+                i32_val(k),
+            ],
+        )
+        map_rows = 0 if windowed else (experts * n)
+        map_w = TMA_MAP(
+            "bank", 0, [k, map_rows, 0], [128, 128, 1], [k, 0], dtype.u8,
+            swizzle = 128, expert_window = True,
+        )
+        if mode == "fp8a8_tma":
+            if n % 256 != 0:
+                return None
+            slice_w = 128
+            stages = 4
+            work_cap = (route_count + slice_w - 1) // slice_w + exp_min
+            work_at = ((offsets_at + experts + 3 + 63) // 64) * 64
+            offsets_off = order_off + offsets_at * 4
+            work_off = order_off + work_at * 4
+            ticket_off = _align256(order_off + (work_at + work_cap) * 4)
+            total_scratch = _align256(ticket_off + 4)
+            pass_order = launch(
+                source = "cuda/linear/moe/route.cu",
+                entry = "::pie::linear::moe_route_order_scan",
+                grid = [1, 1, 1],
+                block = [1024, 1, 1],
+                smem = 2 * (experts + 1) * 4,
+                programmatic = pdl,
+                args = [
+                    IN("routes", offset = False),
+                    SCRATCH_AT(order_off),
+                    SCRATCH_AT(offsets_off),
+                    SCRATCH_AT(work_off),
+                    i32_val(work_cap),
+                    i32_val(slice_w),
+                    i32_val(top_k),
+                    i32_val(route_count),
+                    i32_val(experts),
+                    WINDOW,
+                ],
+            )
+            sms = dev.sm_count if dev.sm_count > 0 else 132
+            jobs = work_cap * (n // 256)
+            ctas = jobs if jobs < sms else sms
+            smem = stages * 49152 + 1024 + 192 + 32768
+            pass_gemm = launch(
+                source = "cuda/linear/moe/select_sm90.cu",
+                entry = "::pie::linear::moe_select_fp8a8_tma<{}>".format(stages),
+                grid = [ctas, 1, 1],
+                block = [384, 1, 1],
+                smem = smem,
+                max_dynamic_smem = smem,
+                arch_accelerated = True,
+                args = [
+                    map_w,
+                    SCRATCH_AT(xq_off),
+                    SCRATCH_AT(xe_off),
+                    SCRATCH_AT(order_off),
+                    SCRATCH_AT(offsets_off),
+                    SCRATCH_AT(work_off),
+                    IN_AUX("bank", 0),
+                    OUT("y", offset = False),
+                    i32_val(act_div),
+                    i32_val(n),
+                    i32_val(k),
+                    i32_val(experts),
+                    SCRATCH_AT(ticket_off),
+                    EXPERT_TABLE("bank"),
+                    EXPERT_WINDOW_BASE("bank"),
+                ],
+            )
+            return plan(
+                passes = [pass_q, pass_order, memset_zero(SCRATCH, 4, offset = ticket_off), pass_gemm],
+                scratch_bytes = total_scratch,
+            )
+        # mode == "fp8a8_wgtma"
+        slice_w = 16 if per <= 8 else (32 if per <= 32 else 64)
+        work_cap = (route_count + slice_w - 1) // slice_w + exp_min
+        work_at = ((offsets_at + experts + 3 + 63) // 64) * 64
+        offsets_off = order_off + offsets_at * 4
+        work_off = order_off + work_at * 4
+        total_scratch = _align256(order_off + (work_at + work_cap) * 4)
+        pass_order = launch(
+            source = "cuda/linear/moe/route.cu",
+            entry = "::pie::linear::moe_route_order_scan",
+            grid = [1, 1, 1],
+            block = [1024, 1, 1],
+            smem = 2 * (experts + 1) * 4,
+            programmatic = pdl,
+            args = [
+                IN("routes", offset = False),
+                SCRATCH_AT(order_off),
+                SCRATCH_AT(offsets_off),
+                SCRATCH_AT(work_off),
+                i32_val(work_cap),
+                i32_val(slice_w),
+                i32_val(top_k),
+                i32_val(route_count),
+                i32_val(experts),
+                WINDOW,
+            ],
+        )
+        smem = 3 * (128 + slice_w) * 128 + 1024 + 24
+        pass_gemm = launch(
+            source = "cuda/linear/moe/select_sm90.cu",
+            entry = "::pie::linear::moe_select_fp8a8_wgtma<{}>".format(slice_w),
+            grid = [n // 128, work_cap, 1],
+            block = [128, 1, 1],
+            smem = smem,
+            max_dynamic_smem = smem,
+            arch_accelerated = True,
+            args = [
+                map_w,
+                SCRATCH_AT(xq_off),
+                SCRATCH_AT(xe_off),
+                SCRATCH_AT(order_off),
+                SCRATCH_AT(offsets_off),
+                SCRATCH_AT(work_off),
+                IN_AUX("bank", 0),
+                OUT("y", offset = False),
+                i32_val(act_div),
+                i32_val(n),
+                i32_val(k),
+                i32_val(experts),
+                EXPERT_TABLE("bank"),
+                EXPERT_WINDOW_BASE("bank"),
+            ],
+        )
+        return plan(passes = [pass_q, pass_order, pass_gemm], scratch_bytes = total_scratch)
+
+    # SM120 / SM121 MXFP4 W4A8 2-TMA (`select_fp4_sm120.cu`), enabled by default on sm_major == 12.
+    if mode == "mxfp4_w4a8_tma":
+        if dev.sm_major != 12:
+            return None
+        gran = call.attr("gran", 0)
+        if dt != dtype.bf16 or (gran != 32 and gran != 128) or k % 128 != 0:
+            return None
+        experts = call.rows("bank")
+        if experts <= 0 or experts > 4096:
+            return None
+        w4a8_tma_smem = 3 * 32768 + 64 + 1024
+        if dev.max_smem_optin > 0 and dev.max_smem_optin < w4a8_tma_smem:
+            return None
+        tabled = call.attr("tabled", False)
+        windowed = call.attr("windowed", False)
+        ws = call.attr("ws", False) and (k % 256 == 0) and (n % 8 == 0)
+        exp_min = experts if experts < route_count else route_count
+        order_off = 0
+        offsets_at = ((route_count + 63) // 64) * 64
+        work_cap = (route_count + 127) // 128 + exp_min
+        work_at = ((offsets_at + experts + 3 + 63) // 64) * 64
+        offsets_off = order_off + offsets_at * 4
+        work_off = order_off + work_at * 4
+        xq_off = _align256(order_off + (work_at + work_cap) * 4)
+        xe_off = _align256(xq_off + route_count * k)
+        total_scratch = _align256(xe_off + route_count * (k // 32))
+        pdl = call.tuning("pdl", False)
+        pass1 = launch(
+            source = "cuda/linear/moe/route.cu",
+            entry = "::pie::linear::moe_route_order_scan",
+            grid = [1, 1, 1],
+            block = [1024, 1, 1],
+            smem = 2 * (experts + 1) * 4,
+            programmatic = pdl,
+            args = [
+                IN("routes", offset = False),
+                SCRATCH_AT(order_off),
+                SCRATCH_AT(offsets_off),
+                SCRATCH_AT(work_off),
+                i32_val(work_cap),
+                i32_val(128),
+                i32_val(top_k),
+                i32_val(route_count),
+                i32_val(experts),
+                WINDOW,
+            ],
+        )
+        lanes = (route_count * k) // 8
+        ws_str = "true" if ws else "false"
+        pass2 = launch(
+            source = "cuda/linear/moe/select_fp4_sm120.cu",
+            entry = "::pie::linear::quantize_rows_mxfp8_routed<{}, {}>".format(gran, ws_str),
+            grid = [(lanes + 127) // 128, 1, 1],
+            block = [128, 1, 1],
+            arch_accelerated = True,
+            args = [
+                IN("x", offset = False),
+                SCRATCH_AT(order_off),
+                SCRATCH_AT(offsets_off),
+                SCRATCH_AT(xq_off),
+                SCRATCH_AT(xe_off),
+                i32_val(route_count),
+                i32_val(k),
+                i32_val(act_div),
+                i32_val(experts),
+            ],
+        )
+        map_x = TMA_MAP(
+            "SCRATCH", 0, [k, route_count, 0], [128, 128, 1], [k, 0], dtype.u8,
+            swizzle = 128, byte_offset = xq_off,
+        )
+        if tabled:
+            map_w = map_x
+        else:
+            w_rows = 0 if windowed else (experts * n)
+            map_w = TMA_MAP(
+                "bank", 0, [k // 2, w_rows, 0], [64, 128, 1], [k // 2, 0], dtype.u8,
+                swizzle = 64, expert_window = True,
+            )
+        tiles = (n + 255) // 256
+        tabled_str = "true" if tabled else "false"
+        if ws:
+            sms = dev.sm_count if dev.sm_count > 0 else 1
+            jobs = tiles * work_cap
+            grid_x = sms if sms < jobs else jobs
+            entry3 = "::pie::linear::moe_select_mxfp4_w4a8_ws<3, {}>".format(tabled_str)
+            grid3 = [grid_x, 1, 1]
+            block3 = [384, 1, 1]
+        else:
+            entry3 = "::pie::linear::moe_select_mxfp4_w4a8_tma<0, 3, {}>".format(tabled_str)
+            grid3 = [tiles, work_cap, 1]
+            block3 = [512, 1, 1]
+        pass3 = launch(
+            source = "cuda/linear/moe/select_fp4_sm120.cu",
+            entry = entry3,
+            grid = grid3,
+            block = block3,
+            smem = w4a8_tma_smem,
+            max_dynamic_smem = w4a8_tma_smem,
+            arch_accelerated = True,
+            args = [
+                map_x,
+                map_w,
+                SCRATCH_AT(xe_off),
+                SCRATCH_AT(order_off),
+                SCRATCH_AT(offsets_off),
+                SCRATCH_AT(work_off),
+                IN_AUX("bank", 0),
+                NULL_PTR,
+                OUT("y", offset = False),
+                i32_val(act_div),
+                i32_val(n),
+                i32_val(k),
+                i32_val(experts),
+                i32_val(n),
+                f32_val(0.0),
+                f32_val(0.0),
+                EXPERT_TABLE("bank"),
+                EXPERT_WINDOW_BASE("bank"),
+                IN("bank", offset = False),
+            ],
+        )
+        return plan(passes = [pass1, pass2, pass3], scratch_bytes = total_scratch)
+
+    if mode != "":
+        return None
+    if call.dtype("bank") != dt or k % 8 != 0 or n > 2147483647 // k:
         return None
     max_grid_y = 65535
     grid_y = max_grid_y if route_count > max_grid_y else route_count
@@ -909,7 +1941,7 @@ kernel(
     stage = "pre",
     ins = ["x", "bank", "routes"],
     outs = ["y"],
-    attrs = [],
+    attrs = ["mode", "gran", "tabled", "windowed", "ws"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _linear_moe_select),
         variant(when = {"x.dtype": dtype.f16}, configure = _linear_moe_select),

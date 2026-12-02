@@ -234,9 +234,9 @@ __device__ __forceinline__ Row take_row(const Row* rows, u64* row_full, u64* row
 }
 
 template <int kRope, bool kE4 = false>
-__global__ __launch_bounds__(384, 1) void mla_sparse(
-    const __grid_constant__ tc5::TmaMap map_ckv, const __grid_constant__ tc5::TmaMap map_ckv_run,
-    const __grid_constant__ tc5::TmaMap map_kpe, const Params p) {
+__device__ __forceinline__ void mla_sparse_body(
+    const tc5::TmaMap& map_ckv, const tc5::TmaMap& map_ckv_run,
+    const tc5::TmaMap& map_kpe, const Params& p) {
     using namespace tc5;
     using L = Layout<kRope, kE4>;
     constexpr int kSlots = L::kSlots;
@@ -742,6 +742,55 @@ __global__ __launch_bounds__(384, 1) void mla_sparse(
     }
 }
 
+template <int kRope, bool kE4 = false>
+__global__ __launch_bounds__(384, 1) void mla_sparse(
+    const __grid_constant__ tc5::TmaMap map_ckv, const __grid_constant__ tc5::TmaMap map_ckv_run,
+    const __grid_constant__ tc5::TmaMap map_kpe, const Params p) {
+    mla_sparse_body<kRope, kE4>(map_ckv, map_ckv_run, map_kpe, p);
+}
+
+template <int kRope, bool kE4 = false>
+__global__ __launch_bounds__(384, 1) void pie_mla_sparse(
+    const __grid_constant__ tc5::TmaMap map_ckv, const __grid_constant__ tc5::TmaMap map_ckv_run,
+    const __grid_constant__ tc5::TmaMap map_kpe,
+    u16* __restrict__ o, float* __restrict__ lse, const u16* __restrict__ q,
+    const u16* __restrict__ q_pe, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ page_indptr, const u32* __restrict__ page_indices,
+    const u32* __restrict__ last_page_lens, const int* __restrict__ selection,
+    const u32* __restrict__ live, int requests, int causal, int runs, int page,
+    int top_k, int rows, int q_stride, int qpe_stride, int o_stride, float scale_log2,
+    u16* __restrict__ part_o, float* __restrict__ part_lse, int splits, int dense,
+    const unsigned char* __restrict__ kv, int kv_width) {
+    Params p{};
+    p.o = o;
+    p.lse = lse;
+    p.q = q;
+    p.q_pe = q_pe;
+    p.qo_indptr = qo_indptr;
+    p.page_indptr = page_indptr;
+    p.page_indices = page_indices;
+    p.last_page_lens = last_page_lens;
+    p.selection = selection;
+    p.live = live;
+    p.requests = requests;
+    p.causal = causal;
+    p.runs = runs;
+    p.page = page;
+    p.top_k = top_k;
+    p.rows = rows;
+    p.q_stride = q_stride;
+    p.qpe_stride = qpe_stride;
+    p.o_stride = o_stride;
+    p.scale_log2 = scale_log2;
+    p.part_o = part_o;
+    p.part_lse = part_lse;
+    p.splits = splits;
+    p.dense = dense;
+    p.kv = kv;
+    p.kv_width = kv_width;
+    mla_sparse_body<kRope, kE4>(map_ckv, map_ckv_run, map_kpe, p);
+}
+
 // The split units of each row folded: a block a (row, head), the units'
 // outputs weighted by 2^(lse - max) over their sum, the row's output (bf16)
 // and its base-2 log-sum-exp (where asked) landed.
@@ -870,7 +919,7 @@ __device__ __forceinline__ void tc_cp_q(u32 taddr, u64 sdesc) {
 }
 
 template <int kRope>
-__global__ __launch_bounds__(384, 1) void mla_sparse_e4(const Params p) {
+__device__ __forceinline__ void mla_sparse_e4_body(const Params& p) {
     using namespace tc5;
     using L = e4::Layout<kRope>;
     constexpr int kBK = e4::kBK;
@@ -1322,6 +1371,51 @@ __global__ __launch_bounds__(384, 1) void mla_sparse_e4(const Params p) {
         tc_fence_after();
         tmem_dealloc(tmem, kCols);
     }
+}
+
+template <int kRope>
+__global__ __launch_bounds__(384, 1) void mla_sparse_e4(const Params p) {
+    mla_sparse_e4_body<kRope>(p);
+}
+
+template <int kRope>
+__global__ __launch_bounds__(384, 1) void pie_mla_sparse_e4(
+    u16* __restrict__ o, float* __restrict__ lse, const u16* __restrict__ q,
+    const u16* __restrict__ q_pe, const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ page_indptr, const u32* __restrict__ page_indices,
+    const u32* __restrict__ last_page_lens, const int* __restrict__ selection,
+    const u32* __restrict__ live, int requests, int causal, int runs, int page,
+    int top_k, int rows, int q_stride, int qpe_stride, int o_stride, float scale_log2,
+    u16* __restrict__ part_o, float* __restrict__ part_lse, int splits, int dense,
+    const unsigned char* __restrict__ kv, int kv_width) {
+    Params p{};
+    p.o = o;
+    p.lse = lse;
+    p.q = q;
+    p.q_pe = q_pe;
+    p.qo_indptr = qo_indptr;
+    p.page_indptr = page_indptr;
+    p.page_indices = page_indices;
+    p.last_page_lens = last_page_lens;
+    p.selection = selection;
+    p.live = live;
+    p.requests = requests;
+    p.causal = causal;
+    p.runs = runs;
+    p.page = page;
+    p.top_k = top_k;
+    p.rows = rows;
+    p.q_stride = q_stride;
+    p.qpe_stride = qpe_stride;
+    p.o_stride = o_stride;
+    p.scale_log2 = scale_log2;
+    p.part_o = part_o;
+    p.part_lse = part_lse;
+    p.splits = splits;
+    p.dense = dense;
+    p.kv = kv;
+    p.kv_width = kv_width;
+    mla_sparse_e4_body<kRope>(p);
 }
 
 }  // namespace pie::attn::mla

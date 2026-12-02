@@ -130,9 +130,9 @@ __device__ __forceinline__ float reduce_scatter32(float (&v)[32], int lane) {
 
 // H heads a row: 128 / H rows a pass, a row's heads H lanes.
 template <int H>
-__global__ __launch_bounds__(384, 1) void index_logits_tc5(const __grid_constant__ tc5::TmaMap map,
-                                                           const __grid_constant__ tc5::TmaMap map8,
-                                                           const Params p) {
+__device__ __forceinline__ void index_logits_tc5_body(const tc5::TmaMap& map,
+                                                      const tc5::TmaMap& map8,
+                                                      const Params& p) {
     using namespace tc5;
     const int live = p.win != nullptr ? min(static_cast<int>(p.win[0]), p.rows) : p.rows;
     const int base_row = p.win != nullptr ? static_cast<int>(p.win[1]) : 0;
@@ -434,6 +434,67 @@ __global__ __launch_bounds__(384, 1) void index_logits_tc5(const __grid_constant
         tc_fence_after();
         tmem_dealloc(tmem, kCols);
     }
+}
+
+template <int H>
+__global__ __launch_bounds__(384, 1) void index_logits_tc5(const __grid_constant__ tc5::TmaMap map,
+                                                           const __grid_constant__ tc5::TmaMap map8,
+                                                           const Params p) {
+    index_logits_tc5_body<H>(map, map8, p);
+}
+
+template <int H>
+__global__ __launch_bounds__(384, 1) void pie_index_logits_tc5(
+    const __grid_constant__ tc5::TmaMap map,
+    const __grid_constant__ tc5::TmaMap map8,
+    const unsigned short* __restrict__ q,
+    const unsigned short* __restrict__ w,
+    const u32* __restrict__ qo_indptr,
+    const u32* __restrict__ page_indices,
+    const u32* __restrict__ page_indptr,
+    const u32* __restrict__ last_page_lens,
+    float* __restrict__ scores,
+    const i32* __restrict__ turn_pos,
+    const u32* __restrict__ win,
+    int requests,
+    int heads,
+    int page_size,
+    int score_stride,
+    int top_k,
+    int ratio,
+    int per,
+    int rows,
+    int turn_dim,
+    float turn_theta,
+    float turn_factor,
+    float turn_low,
+    float turn_high,
+    int sub) {
+    Params p{};
+    p.q = q;
+    p.w = w;
+    p.qo_indptr = qo_indptr;
+    p.page_indices = page_indices;
+    p.page_indptr = page_indptr;
+    p.last_page_lens = last_page_lens;
+    p.scores = scores;
+    p.turn_pos = turn_pos;
+    p.win = win;
+    p.requests = requests;
+    p.heads = heads;
+    p.page_size = page_size;
+    p.score_stride = score_stride;
+    p.top_k = top_k;
+    p.ratio = ratio;
+    p.per = per;
+    p.rows = rows;
+    p.turn_dim = turn_dim;
+    p.turn_theta = turn_theta;
+    p.turn_factor = turn_factor;
+    p.turn_low = turn_low;
+    p.turn_high = turn_high;
+    p.sub = sub;
+    index_logits_tc5_body<H>(map, map8, p);
 }
 
 // The ranking of rows `index_logits_tc5` scored, a block a row; rows that

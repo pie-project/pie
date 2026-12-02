@@ -331,14 +331,16 @@ def _vk_attn_kv_append(call, dev):
     if seq_stride != heads * head_dim:
         return None
     pool_words = call.tuning("pool_words", 65536)
-    k_origin = call.tuning("kv_origin_k", 0)
-    v_origin = call.tuning("kv_origin_v", 0)
-    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
-    v_stride = call.tuning("kv_page_stride_v", call.attr("kv_page_stride_v_elems", 0) // 2)
-    v_arg = IN("v") if call.has("v") else IN("k")
+    k_origin = call.tuning("pool_origin0", 0)
+    v_origin = call.tuning("pool_origin1", 0)
+    k_stride = call.tuning("pool_page_stride0", call.attr("kv_page_stride_k_elems", 0) // 2)
+    v_stride = call.tuning("pool_page_stride1", call.attr("kv_page_stride_v_elems", 0) // 2)
+    shared = (not call.has("v") or call.attr("shared", False)) and not call.tuning("binds_overlap", True)
+    entry = "attn_kv_append_shared_bf16" if shared else "attn_kv_append_bf16"
+    v_arg = NULL_PTR if shared else (IN("v") if call.has("v") else IN("k"))
     return launch(
         source = "../../include/slang_common/attn/kv_append.slang",
-        entry = "attn_kv_append_bf16",
+        entry = entry,
         grid = [((head_dim // 2) + 63) // 64, heads, rows],
         block = [64, 1, 1],
         args = [
@@ -356,7 +358,7 @@ kernel(
     stage = "pre",
     ins = ["k", "v", "kv", "write_page", "write_offset"],
     outs = [],
-    attrs = [],
+    attrs = ["shared"],
     variants = [variant(when = {"k.dtype": dtype.bf16}, configure = _vk_attn_kv_append)],
 )
 
@@ -373,11 +375,11 @@ def _vk_attn_mla_kv_append(call, dev):
         return None
     width = kv_c_w if kv_c_w >= k_pe_w else k_pe_w
     pool_words = call.tuning("pool_words", 65536)
-    k_origin = call.tuning("kv_origin_k", 0)
-    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+    k_origin = call.tuning("pool_origin0", 0)
+    k_stride = call.tuning("pool_page_stride0", call.attr("kv_page_stride_k_elems", 0) // 2)
     if k_pe_w > 0:
-        v_origin = call.tuning("kv_origin_v", 0)
-        v_stride = call.tuning("kv_page_stride_v", call.attr("kv_page_stride_v_elems", 0) // 2)
+        v_origin = call.tuning("pool_origin1", 0)
+        v_stride = call.tuning("pool_page_stride1", call.attr("kv_page_stride_v_elems", 0) // 2)
         k_pe_arg = IN("k_pe")
     else:
         v_origin = k_origin
@@ -419,8 +421,8 @@ def _vk_attn_index_block_mean(call, dev):
     if call.cols("entries") != head_dim:
         return None
     pool_words = call.tuning("pool_words", 65536)
-    k_origin = call.tuning("kv_origin_k", 0)
-    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+    k_origin = call.tuning("pool_origin0", 0)
+    k_stride = call.tuning("pool_page_stride0", call.attr("kv_page_stride_k_elems", 0) // 2)
     return launch(
         source = "../../include/slang_common/attn/pool.slang",
         entry = "attn_pool_block_mean_bf16",
@@ -466,16 +468,16 @@ def _vk_attn_mla_paged(call, dev):
         if kpe <= 0 or kpe % 64 != 0 or kpe > 128:
             return None
         q_pe_arg = IN("q_pe")
-        v_origin = call.tuning("kv_origin_v", 0)
-        v_stride = call.tuning("kv_page_stride_v", call.attr("kv_page_stride_v_elems", 0) // 2)
+        v_origin = call.tuning("pool_origin1", 0)
+        v_stride = call.tuning("pool_page_stride1", call.attr("kv_page_stride_v_elems", 0) // 2)
     else:
         kpe = 0
         q_pe_arg = IN("q")
-        v_origin = call.tuning("kv_origin_k", 0)
-        v_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+        v_origin = call.tuning("pool_origin0", 0)
+        v_stride = call.tuning("pool_page_stride0", call.attr("kv_page_stride_k_elems", 0) // 2)
     pool_words = call.tuning("pool_words", 65536)
-    k_origin = call.tuning("kv_origin_k", 0)
-    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+    k_origin = call.tuning("pool_origin0", 0)
+    k_stride = call.tuning("pool_page_stride0", call.attr("kv_page_stride_k_elems", 0) // 2)
     base_args = [
         IN("q"), q_pe_arg, OUT("o"),
         RAGGED_INDPTR("positions"), RAGGED_INDPTR("request_of_token"),

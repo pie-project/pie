@@ -1695,6 +1695,61 @@ mod tests {
                         call.attrs.insert("sinkhorn".into(), BoundAttr::U32(20));
                         call.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
                     }
+                    "fused.hc_fold_pre" => {
+                        call.bucket_rows = 128;
+                        set_slot(&mut call, "x", Dtype::Bf16, 128, 1024);
+                        set_slot(&mut call, "residual", Dtype::Bf16, 128, 4096);
+                        set_slot(&mut call, "post_in", Dtype::F32, 128, 4);
+                        set_slot(&mut call, "comb_in", Dtype::F32, 128, 16);
+                        set_slot(&mut call, "plane", Dtype::F32, 24, 4096);
+                        set_slot(&mut call, "scale", Dtype::F32, 1, 3);
+                        set_slot(&mut call, "base", Dtype::F32, 1, 24);
+                        set_slot(&mut call, "weight", Dtype::Bf16, 1, 1024);
+                        set_slot(&mut call, "folded", Dtype::Bf16, 128, 4096);
+                        set_slot(&mut call, "post", Dtype::F32, 128, 4);
+                        set_slot(&mut call, "comb", Dtype::F32, 128, 16);
+                        set_slot(&mut call, "y", Dtype::Bf16, 128, 1024);
+                        call.attrs.insert("mix_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("streams".into(), BoundAttr::U32(4));
+                        call.attrs.insert("gate_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("alpha".into(), BoundAttr::F32(2.0));
+                        call.attrs.insert("sinkhorn".into(), BoundAttr::U32(20));
+                        call.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
+                        call.tuning.insert("hc_mega_from".into(), BoundAttr::U32(43));
+                        call.tuning
+                            .insert("hc_mega_until".into(), BoundAttr::U32(1120));
+                    }
+                    "fused.pool_attention" => {
+                        call.bucket_rows = 16;
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 64 * 512);
+                        set_slot(&mut call, "positions", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "requests", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "sink", Dtype::F32, 1, 64);
+                        set_slot(&mut call, "o_out", Dtype::Bf16, 16, 64 * 512);
+                        for drop_slot in ["selection", "floor"] {
+                            call.dtypes.remove(drop_slot);
+                            call.rows.remove(drop_slot);
+                            call.cols.remove(drop_slot);
+                        }
+                        call.attrs.insert("d".into(), BoundAttr::U32(512));
+                        call.attrs.insert("heads".into(), BoundAttr::U32(64));
+                        call.attrs.insert("kv_heads".into(), BoundAttr::U32(1));
+                        call.attrs.insert("ratio".into(), BoundAttr::U32(4));
+                        call.attrs
+                            .insert("sm_scale".into(), BoundAttr::F32(0.044_194_17));
+                        call.attrs.insert("window".into(), BoundAttr::U32(128));
+                        call.attrs.insert("top_k".into(), BoundAttr::U32(0));
+                        call.attrs.insert("rotated".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(512));
+                        call.attrs
+                            .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("kv_packed".into(), BoundAttr::Bool(true));
+                        call.attrs
+                            .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+                        call.attrs.insert("kv_cells".into(), BoundAttr::U32(1024));
+                    }
                     "fused.norm_gate" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 512);
                         set_slot(&mut call, "scale", Dtype::Bf16, 1, 512);
@@ -2012,12 +2067,45 @@ mod tests {
                         call.tuning
                             .insert("mxfp4_mma_until".into(), BoundAttr::U32(65536));
                     }
+                    "fused.moe_mega" => {
+                        call.bucket_rows = 16;
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 1024);
+                        set_slot(&mut call, "routes", Dtype::I32, 16, 4);
+                        set_slot(&mut call, "weights", Dtype::F32, 16, 4);
+                        set_slot(&mut call, "bank", Dtype::Bf16, 8, 2 * 256 * 1024);
+                        set_slot(&mut call, "down", Dtype::Bf16, 8, 1024 * 256);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 1024);
+                        for drop_slot in ["bank_in_s", "down_in_s", "shared", "gate"] {
+                            call.dtypes.remove(drop_slot);
+                            call.rows.remove(drop_slot);
+                            call.cols.remove(drop_slot);
+                        }
+                        call.attrs
+                            .insert("bank_quantized".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("bank_quant".into(), BoundAttr::None);
+                        call.attrs
+                            .insert("down_quantized".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("down_quant".into(), BoundAttr::None);
+                        call.attrs
+                            .insert("act".into(), BoundAttr::Str("swiglu".into()));
+                        call.attrs.insert("act_param".into(), BoundAttr::None);
+                        call.attrs.insert("limit".into(), BoundAttr::None);
+                        call.attrs
+                            .insert("intermediate".into(), BoundAttr::U32(256));
+                        call.attrs
+                            .insert("weights_first".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("gated_shared".into(), BoundAttr::Bool(false));
+                    }
                     _ => {}
                 }
 
                 let dev_sm100 = DevSnapshot {
                     sm_major: 10,
                     sm_minor: 0,
+                    sm_count: 148,
+                    max_smem: 232_448,
+                    max_smem_optin: 232_448,
                     ..dev.clone()
                 };
                 let mut call_b1 = call.clone();
@@ -2483,7 +2571,9 @@ mod tests {
                     | LaunchArg::StepPlan
                     | LaunchArg::RaggedIndptr { .. }
                     | LaunchArg::ExpertTable { .. }
+                    | LaunchArg::ExpertWindowBase { .. }
                     | LaunchArg::TmaMap { .. }
+                    | LaunchArg::TmaNull
                     | LaunchArg::ScratchPtr
                     | LaunchArg::ScratchPtrOffset(_)
                     | LaunchArg::ExtraPtr

@@ -120,10 +120,10 @@ __device__ __forceinline__ u32 warp_max_u32(u32 v) {
 // kFirst: each route's weight scales its GLU row (DeepSeek's), the fold a
 // plain sum plus the shared row; else the fold weighs each route.
 template <int kKind, int kBN, int kGlu, int kFirst, int kStages>
-__global__ void __launch_bounds__(mega::kThreads, 1) mega_moe(
-    const __grid_constant__ tc5::TmaMap map_up, const __grid_constant__ tc5::TmaMap map_down,
-    const __grid_constant__ tc5::TmaMap map_x, const __grid_constant__ tc5::TmaMap map_h,
-    const __grid_constant__ mega::Params p) {
+__device__ __forceinline__ void mega_moe_body(
+    const tc5::TmaMap& map_up, const tc5::TmaMap& map_down,
+    const tc5::TmaMap& map_x, const tc5::TmaMap& map_h,
+    const mega::Params& p) {
     using namespace tc5;
     using namespace mega;
     static_assert(kBN == 32 || kBN == 64, "a block is 32 or 64 routes");
@@ -748,6 +748,59 @@ __global__ void __launch_bounds__(mega::kThreads, 1) mega_moe(
         tc_fence_after();
         tmem_dealloc(tmem, kCols);
     }
+}
+
+template <int kKind, int kBN, int kGlu, int kFirst, int kStages>
+__global__ void __launch_bounds__(mega::kThreads, 1) mega_moe(
+    const __grid_constant__ tc5::TmaMap map_up, const __grid_constant__ tc5::TmaMap map_down,
+    const __grid_constant__ tc5::TmaMap map_x, const __grid_constant__ tc5::TmaMap map_h,
+    const __grid_constant__ mega::Params p) {
+    mega_moe_body<kKind, kBN, kGlu, kFirst, kStages>(map_up, map_down, map_x, map_h, p);
+}
+
+template <int kKind, int kBN, int kGlu, int kFirst, int kStages>
+__global__ void __launch_bounds__(mega::kThreads, 1) pie_mega_moe(
+    const __grid_constant__ tc5::TmaMap map_up, const __grid_constant__ tc5::TmaMap map_down,
+    const __grid_constant__ tc5::TmaMap map_x, const __grid_constant__ tc5::TmaMap map_h,
+    const bf16* x, const i32* routes, const float* weights, const bf16* shared, bf16* y,
+    const u8* up_atoms, const u8* down_atoms,
+    u8* xpool, u8* xpool_sf, u8* hpool, u8* hpool_sf, bf16* routed, u32* sync,
+    const u32* win, const i32* order, const i32* offsets, const i32* work,
+    int tokens, int top, int experts, int hidden, int inter, float limit,
+    const u64* up_table, const u64* down_table, u64 up_base, u64 down_base,
+    long long up_row_bytes, long long down_row_bytes, int planes) {
+    mega::Params p;
+    p.x = x;
+    p.routes = routes;
+    p.weights = weights;
+    p.shared = shared;
+    p.y = y;
+    p.up_atoms = up_atoms;
+    p.down_atoms = down_atoms;
+    p.xpool = xpool;
+    p.xpool_sf = xpool_sf;
+    p.hpool = hpool;
+    p.hpool_sf = hpool_sf;
+    p.routed = routed;
+    p.sync = sync;
+    p.win = win;
+    p.order = order;
+    p.offsets = offsets;
+    p.work = work;
+    p.tokens = tokens;
+    p.top = top;
+    p.experts = experts;
+    p.hidden = hidden;
+    p.inter = inter;
+    p.limit = limit;
+    p.up_table = up_table;
+    p.down_table = down_table;
+    p.up_base = up_base;
+    p.down_base = down_base;
+    p.up_row_bytes = up_row_bytes;
+    p.down_row_bytes = down_row_bytes;
+    p.planes = planes;
+    mega_moe_body<kKind, kBN, kGlu, kFirst, kStages>(map_up, map_down, map_x, map_h, p);
 }
 
 }  // namespace pie::linear

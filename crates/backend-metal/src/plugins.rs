@@ -392,6 +392,7 @@ impl LoadedMetalPacks {
                     );
                     run.settled(r).map_err(crate::error::kernel)?;
                 }
+                PassOp::MemsetZero(_) => return Ok(false),
             }
         }
         Ok(true)
@@ -759,7 +760,9 @@ fn eval_metal_arg(
         | LaunchArg::NullPtr
         | LaunchArg::StateRows { .. }
         | LaunchArg::ExpertTable { .. }
-        | LaunchArg::TmaMap { .. } => run.ctx().absent().map_err(crate::error::kernel),
+        | LaunchArg::ExpertWindowBase { .. }
+        | LaunchArg::TmaMap { .. }
+        | LaunchArg::TmaNull => run.ctx().absent().map_err(crate::error::kernel),
     }
 }
 
