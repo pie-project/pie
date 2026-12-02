@@ -55,6 +55,7 @@ mod the_flux_2_vae_bakes;
 mod the_gpt_oss_mlx_checkpoint_is_identified;
 mod the_gpt_oss_rows_mask_and_score;
 mod the_hunyuan_image_3_rows_bake;
+mod a_pipeline_stage_reads_only_planes_the_whole_model_stores;
 mod the_inkling_2_import_reads_the_release;
 mod the_inkling_2_rows_bake;
 mod the_inkling_small_import_reads_the_nvfp4_release;
