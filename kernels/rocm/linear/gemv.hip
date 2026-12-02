@@ -481,10 +481,14 @@ __global__ __launch_bounds__(1024) void pie_skinny_bf16(
 // activation sits in LDS (rows padded a chunk for the banks) or L2 (ACT_G).
 // `live_rows` (at most ROWS) bounds the rows read and stored: the rest
 // stage as zeros and store nothing. The unwindowed kernel passes ROWS.
-template <int ROWS, int G, int UNRL, int EPI = kSkinnyStore, bool ACT_G = false, int KS = 1>
+// NORM stages the rows as `norm` says (residual add, then RMSNorm) in
+// place of `act`, as the diagonal kernel's normed path stages them; the
+// norm's sums sit past the staged rows (ROWS x kNormGroups floats).
+template <int ROWS, int G, int UNRL, int EPI = kSkinnyStore, bool ACT_G = false, int KS = 1, bool NORM = false>
 __device__ __forceinline__ void skinny4_bf16_body(const bf16* __restrict__ weight, const bf16* __restrict__ act,
                                                   bf16* __restrict__ out, int N, int K, int waves, float cap,
-                                                  int live_rows) {
+                                                  int live_rows, const SkinnyNorm norm = {}) {
+    static_assert(!(NORM && ACT_G), "a normed activation stages in LDS");
     constexpr bool SWIGLU = EPI == kSkinnySwiglu || EPI == kSkinnyGeglu;
     constexpr int WG = SWIGLU ? 2 * G : G;  // four-row weight groups a wavefront streams
     constexpr int RB = (ROWS + 3) / 4;      // four-row activation blocks
@@ -495,7 +499,11 @@ __device__ __forceinline__ void skinny4_bf16_body(const bf16* __restrict__ weigh
     const int packs = K / 8;
     const int stride = packs + 1;  // LDS row stride in packs
     const b128* act_g = reinterpret_cast<const b128*>(act);
-    if constexpr (!ACT_G) {
+    if constexpr (NORM) {
+        skinny_norm_stage<ROWS, true>(norm.x, norm.y, norm.w, norm.y_out, norm.out, norm.eps, norm.plus_one, K,
+                                      stride, wave * kWave + l, blockDim.y * kWave, act_s,
+                                      reinterpret_cast<float*>(act_s + ROWS * stride), live_rows);
+    } else if constexpr (!ACT_G) {
         for (int e = wave * kWave + l; e < live_rows * packs; e += blockDim.y * kWave) {
             const int r = e / packs;
             act_s[r * stride + (e - r * packs)] = act_g[e];
@@ -674,6 +682,39 @@ __global__ __launch_bounds__(1024) void pie_skinny4_bf16(
     const long long k_off = (act_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(K);
     const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
     skinny4_bf16_body<ROWS, G, UNRL, EPI, ACT_G, KS>(weight, act + k_off, out + n_off, N, K, waves, cap, live);
+}
+
+// The `.poem` wrapper with the residual add and RMSNorm ahead of the
+// product (`x + y` stored to `y_out`, the normed rows to `norm_out`, each
+// when given, by the first block): five to eight rows of a normed MLP's
+// gate_up, its gating in the store.
+template <int ROWS, int G, int UNRL, int EPI = kSkinnyStore, int KS = 1>
+__global__ __launch_bounds__(1024) void pie_skinny4_norm_bf16(
+    const bf16* __restrict__ weight,
+    const bf16* __restrict__ x,
+    const bf16* __restrict__ y,
+    const bf16* __restrict__ norm_w,
+    bf16* __restrict__ y_out,
+    bf16* __restrict__ norm_out,
+    bf16* __restrict__ out,
+    const u32* __restrict__ win,
+    u32 host_live_rows,
+    int N,
+    int K,
+    int waves,
+    float eps,
+    int plus_one,
+    int out_uses_win
+) {
+    int live = static_cast<int>(win != nullptr ? win[0] : host_live_rows);
+    if (live <= 0) return;
+    if (live > ROWS) live = ROWS;
+    const long long row_off = (win != nullptr) ? static_cast<long long>(win[1]) : 0LL;
+    const long long k_off = row_off * static_cast<long long>(K);
+    const long long n_off = (out_uses_win != 0 ? row_off : 0LL) * static_cast<long long>(N);
+    const SkinnyNorm norm{x + k_off, y + k_off, norm_w, (y_out != nullptr) ? (y_out + k_off) : nullptr,
+                          (norm_out != nullptr) ? (norm_out + k_off) : nullptr, eps, plus_one};
+    skinny4_bf16_body<ROWS, G, UNRL, EPI, false, KS, true>(weight, nullptr, out + n_off, N, K, waves, 0.f, live, norm);
 }
 
 // ------------------------------------------------------------ skinnyt --

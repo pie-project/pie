@@ -6760,6 +6760,57 @@ mod rocm_attn_manifest_tests {
                 && gemma.contains("::pie::linear::pie_skinny4_bf16<8, 1, 4, 3, false, 1>"),
             "Gemma 4 decode takes main's skinny_bf16<1,2,1,2> / <1,4,1,3> and skinny4_bf16<8,1,2,2> / <8,1,4,3> plans: {gemma:?}"
         );
+        // Gemma 4's normed GEGLU MLP past four rows (K 2560, past the
+        // turned kernel's 2048): the gate_up on the normed whole-product
+        // kernel, as main's quad route ran it.
+        for &m in &[5u32, 6, 7, 8] {
+            let (k, inter, n) = (2560u32, 10_240u32, 2560u32);
+            let mut call = CallSnapshot {
+                symbol: "fused.residual_add_rmsnorm_matmul_swiglu_matmul".to_owned(),
+                bucket_rows: m,
+                ..Default::default()
+            };
+            for (slot, cols) in [
+                ("x", k),
+                ("y", k),
+                ("weight", k),
+                ("gate_up", k),
+                ("down", inter),
+                ("y_out", k),
+                ("out", k),
+                ("z", n),
+            ] {
+                call.dtypes.insert(slot.into(), Dtype::Bf16);
+                call.cols.insert(slot.into(), cols);
+            }
+            call.attrs.insert("plus_one".into(), BoundAttr::Bool(false));
+            call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+            call.attrs
+                .insert("intermediate".into(), BoundAttr::U32(inter));
+            call.attrs
+                .insert("act".into(), BoundAttr::Str("geglu_tanh".into()));
+            let plan = eval_configure_variants(norm_mlp_cfg, &call, &mi300x)
+                .expect("gemma norm_mlp configure")
+                .unwrap_or_else(|| panic!("Gemma 4's normed GEGLU MLP serves {m} rows"));
+            let poem_ir::PassOp::Launch(first) = &plan.passes[0] else {
+                panic!("Gemma 4 GEGLU gate_up at {m} rows is a launch");
+            };
+            let first = first.entry.clone();
+            assert_eq!(
+                first,
+                format!("::pie::linear::pie_skinny4_norm_bf16<{m}, 1, 2, 2, 1>"),
+                "Gemma 4 GEGLU gate_up at {m} rows"
+            );
+            assert!(
+                matches!(plan.passes.get(1), Some(poem_ir::PassOp::BlasGemm(_))),
+                "Gemma 4 down at {m} rows on hipBLASLt"
+            );
+            for op in &plan.passes {
+                if let poem_ir::PassOp::Launch(p) = op {
+                    gemma.insert(p.entry.clone());
+                }
+            }
+        }
         entries.extend(gemma);
 
         // 2. Collect `skinny_bf16` instantiations selected by `kernels_rocm/linear/gemv.rs`,
@@ -6867,7 +6918,9 @@ mod rocm_attn_manifest_tests {
             ));
         }
         for sym in &entries {
-            if sym.starts_with("::pie::linear::pie_skinny_norm_bf16<") {
+            if sym.starts_with("::pie::linear::pie_skinny_norm_bf16<")
+                || sym.starts_with("::pie::linear::pie_skinny4_norm_bf16<")
+            {
                 src.push_str(&format!(
                     "template __global__ void {sym}(const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, const ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, ::pie::bf16* __restrict__, const ::pie::u32* __restrict__, ::pie::u32, int, int, int, float, int, int);\n"
                 ));

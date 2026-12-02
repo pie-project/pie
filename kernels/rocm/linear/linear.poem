@@ -394,14 +394,18 @@ def _rocm_turned_norm_mlp(call, dev, m, k, inter, n):
     pass1 = _rocm_turn_norm_launch(m, 2 * inter, inter, k, dev, _rocm_mlp_epi(call), "gate_up", SCRATCH, 0, eps, plus_one)
     if pass1 == None:
         return None
-    yt2, unrl2, waves2, bw2, grid2, act_g2 = _rocm_skinny_plan(m, n, inter, False, cus)
-    act_g2_str = "true" if act_g2 else "false"
-    pass2 = launch(
+    return plan(passes = [pass1, _rocm_mlp_down(m, n, inter, cus)], scratch_bytes = m * inter * 2)
+
+# The down pass of a normed MLP past four rows: the gated rows from scratch
+# on the skinny kernel, the output windowed.
+def _rocm_mlp_down(m, n, inter, cus):
+    yt, unrl, waves, bw, grid, act_g = _rocm_skinny_plan(m, n, inter, False, cus)
+    return launch(
         source = "gemv.hip",
-        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, 0, {}>".format(m, yt2, unrl2, act_g2_str),
-        grid = [grid2, 1, 1],
-        block = [64, bw2, 1],
-        shared_mem_bytes = 0 if act_g2 else (m * inter * 2),
+        entry = "::pie::linear::pie_skinny_bf16<{}, {}, {}, 0, {}>".format(m, yt, unrl, "true" if act_g else "false"),
+        grid = [grid, 1, 1],
+        block = [64, bw, 1],
+        shared_mem_bytes = 0 if act_g else (m * inter * 2),
         args = [
             IN("down", offset = False),
             SCRATCH,
@@ -410,13 +414,59 @@ def _rocm_turned_norm_mlp(call, dev, m, k, inter, n):
             LIVE_ROWS,
             n,
             inter,
-            min(waves2, bw2),
+            min(waves, bw),
             0.0,
             0,
             1,
         ],
     )
-    return plan(passes = [pass1, pass2], scratch_bytes = m * inter * 2)
+
+# Five to eight rows the turned kernel declines (a K past 2048): the gate_up
+# on the whole-product skinny, the residual add and RMSNorm staging its rows
+# and the gating in its store (main's gemv.rs quad route for Gemma 4's
+# GEGLU), into scratch; the down pass on hipBLASLt or the skinny kernel.
+def _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi):
+    if k <= 0 or k % 8 != 0 or k // 8 > 1024 or 2 * inter < _ROCM_QUAD_MIN_ROWS:
+        return None
+    cus = max(dev.sm_count, 1)
+    ks = 2 if k >= _ROCM_QUAD_SPLIT_K else 1
+    red = 12 * ((m + 3) // 4) * 2 * 64 if ks > 1 else 0
+    smem = m * (k // 8 + 1) * 16 + max(red, m * 16)
+    if smem > _ROCM_SKINNY_LDS:
+        return None
+    eps = call.attr("eps", 1e-5)
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    gate_up = launch(
+        source = "gemv.hip",
+        entry = "::pie::linear::pie_skinny4_norm_bf16<{}, 1, 2, {}, {}>".format(m, epi, ks),
+        grid = [cus, 1, 1],
+        block = [64, 12, 1],
+        shared_mem_bytes = smem,
+        args = [
+            IN("gate_up", offset = False),
+            IN("x"),
+            IN("y"),
+            IN("weight", offset = False),
+            OUT("y_out"),
+            OUT("out"),
+            SCRATCH,
+            WINDOW,
+            LIVE_ROWS,
+            inter,
+            k,
+            12,
+            eps,
+            plus_one,
+            0,
+        ],
+    )
+    # A short bank over a gated row past the LDS reads it from L2 on the
+    # skinny kernel, where hipBLASLt (main's route there) runs it faster.
+    if m * inter * 2 > _ROCM_SKINNY_LDS and n < _ROCM_QUAD_MIN_ROWS:
+        down = blas_gemm("SCRATCH", "down", "z", m, n, inter)
+    else:
+        down = _rocm_mlp_down(m, n, inter, cus)
+    return plan(passes = [gate_up, down], scratch_bytes = m * inter * 2)
 
 # The gate_up pass's epilogue for the MLP's gating (`act`, the patterns'
 # alts): SwiGLU 1, GEGLU (tanh) 2; any other gating declines.
@@ -450,7 +500,10 @@ def _rocm_residual_add_rmsnorm_mlp_bf16(call, dev):
     inter = call.attr("intermediate", 0)
     n = call.cols("z")
     if m > 4 and m <= 8 and inter > 0 and n > 0 and inter % 8 == 0 and 2 * inter < 65536:
-        return _rocm_turned_norm_mlp(call, dev, m, k, inter, n)
+        turned = _rocm_turned_norm_mlp(call, dev, m, k, inter, n)
+        if turned != None:
+            return turned
+        return _rocm_skinny4_norm_mlp(call, dev, m, k, inter, n, epi)
     if m <= 0 or m > 4 or k <= 0 or inter <= 0 or n <= 0 or k % 8 != 0 or inter % 8 != 0 or k > 8192:
         return None
     if m * k * 2 + m * 16 > 65536:
