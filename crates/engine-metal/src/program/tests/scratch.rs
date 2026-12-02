@@ -1,0 +1,265 @@
+use super::{
+    Attach, CHUNK, ChannelId, Context, Extents, Fired, GUEST_CHUNKS, GeometryClass, Plane, Pools,
+    PortMask, ProgramId, ProgramRegistration, session, slots_for,
+};
+
+use eta_compiler::codegen::metal::{StepKind, streamed_temporary_needs};
+use eta_compiler::codegen::program::{Backend, emit_program};
+use eta_compiler::plan::compile_bound_with;
+use eta_dsl::prelude::*;
+use eta_ir::registry::{Axis, EngineCaps, OutputDecl};
+use eta_ir::validate::{BoundTrace, bind};
+
+#[test]
+fn greedy_verifiers_bind_below_the_nine_chunk_limit() {
+    // The realistic case: a 248,320-token vocabulary's logits a row.
+    const VOCAB: u32 = 248_320;
+    // A Mac Studio's guest pool as Etude lays it: the bytes of a chunk,
+    // and the most chunks one segment holds, which a guest's run may
+    // not pass.
+    const STUDIO_CHUNK: u64 = 7_347_200;
+    const SEGMENT: u32 = 9;
+    let Ok(context) = Context::bind() else {
+        eprintln!("no device: skipping");
+        return;
+    };
+    let pools = Pools::guests_over(&context, STUDIO_CHUNK, 3 * SEGMENT, SEGMENT)
+        .expect("a Studio-sized pool");
+    let mut plane = Plane::new();
+    for read in [8, 24] {
+        plane.set_flight(1, 1, read);
+        let outputs = vec![vec![OutputDecl {
+            name: "logits".into(),
+            axis: Axis::Row,
+            width: VOCAB,
+            dtype: dtype::f32,
+            layers: 0,
+            readout: true,
+        }]];
+        let positions: Vec<_> = (0..read).collect();
+        let ports = [
+            (
+                Port::EmbedTokens,
+                Channel::seeded([read], dtype::i32),
+                vec![1; read as usize],
+            ),
+            (
+                Port::EmbedIndptr,
+                Channel::seeded([2], dtype::u32),
+                vec![0, read],
+            ),
+            (
+                Port::Slots,
+                Channel::seeded([read], dtype::u32),
+                positions.clone(),
+            ),
+            (
+                Port::Readout,
+                Channel::seeded([read], dtype::u32),
+                positions,
+            ),
+            (Port::Fold, Channel::seeded([1], dtype::u32), vec![0]),
+        ];
+        let out = Channel::new([read], dtype::i32);
+        let mut builder = Builder::new(VOCAB, 256);
+        builder.outputs(outputs.clone());
+        for (port, channel, _) in &ports {
+            builder.bind_port(*port, channel);
+        }
+        // Etude's temperature-zero verify epilogue.
+        builder.stage(Stage::Epilogue, || {
+            out.put(reshape(
+                reduce_argmax(intrinsics::output(0, "logits")),
+                [read],
+            ));
+        });
+        let trace = builder.build().expect("the verifier traces");
+        let seeds = ports
+            .iter()
+            .map(|(_, channel, seed)| {
+                let id = trace
+                    .channel_order()
+                    .iter()
+                    .position(|&gid| gid == channel.gid())
+                    .expect("the seed channel is in the trace");
+                (
+                    id as u32,
+                    seed.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let bound = bind(
+            trace.container().clone(),
+            outputs,
+            EngineCaps {
+                lora: true,
+                attn_page_mask: true,
+            },
+        )
+        .expect("the verifier validates");
+        let program = register(&mut plane, &context, &bound);
+        let extents = Extents {
+            sampled_rows: read,
+            ..Extents::default()
+        };
+        let state = plane
+            .guest_state(&pools, program, &extents)
+            .expect("the verifier fits nine chunks");
+        eprintln!(
+            "{read} readouts: {} chunks ({} scratch bytes)",
+            state.run, state.scratch
+        );
+        let facts = plane.facts(program, &pools).expect("the verifier's facts");
+        let ids: Vec<_> = (1..=bound.container.channels.len() as u64)
+            .map(ChannelId)
+            .collect();
+        let (instance, rings) = slots_for(&pools, &facts, 0);
+        let place = |first, bytes| {
+            if bytes == 0 {
+                engine::ScratchPlace::None
+            } else {
+                assert!(bytes <= u64::from(state.run) * STUDIO_CHUNK);
+                engine::ScratchPlace::Chunks {
+                    run: state.run,
+                    pieces: vec![first],
+                }
+            }
+        };
+        let instance = plane
+            .bind(
+                &context,
+                program,
+                &seeds,
+                extents,
+                GeometryClass::Host,
+                PortMask::NONE,
+                &ids,
+                session::Pooled {
+                    pools: &pools,
+                    instance: &instance,
+                    rings: &rings,
+                },
+                &place(SEGMENT, state.instance_bytes()),
+                &place(2 * SEGMENT, state.per_pair),
+                0,
+            )
+            .expect("the verifier binds");
+        plane
+            .close_instance(instance)
+            .expect("the slots can be reused");
+    }
+}
+
+fn register(plane: &mut Plane, context: &Context, bound: &BoundTrace) -> ProgramId {
+    let backend = Backend::Metal;
+    let stages = compile_bound_with(bound, backend.library_forms());
+    plane
+        .register(
+            context,
+            &ProgramRegistration {
+                program_hash: bound.hash,
+                emitted_kernels: emit_program(backend, &stages, bound),
+                emitter_version: backend.emitter_version(),
+                launch: eta_compiler::codegen::launch::build(bound, &stages),
+                ..Default::default()
+            },
+        )
+        .expect("the program registers")
+}
+
+#[test]
+fn streamed_argmax_after_reshape_fits_and_reads_every_row() {
+    check_reshaped_rows(8, StepKind::Argmax);
+}
+
+#[test]
+fn streamed_sum_after_reshape_fits_and_reads_every_row() {
+    check_reshaped_rows(1025, StepKind::Reduce);
+}
+
+fn check_reshaped_rows(width: u32, kind: StepKind) {
+    const ROWS: u32 = 128;
+    let Ok(context) = Context::bind() else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    let argmax = kind == StepKind::Argmax;
+    let input = Channel::seeded([ROWS * width], dtype::f32);
+    input.note_host_put();
+    let output = Channel::new([ROWS], if argmax { dtype::i32 } else { dtype::f32 });
+    let mut builder = Builder::new(width, 256);
+    builder.stage(Stage::Epilogue, || {
+        // Two leading dimensions keep the view and reduction in one region.
+        let rows = reshape(input.take(), [16, 8, width]);
+        let result = if argmax {
+            reduce_argmax(rows)
+        } else {
+            reduce_sum(rows)
+        };
+        output.put(reshape(result, [ROWS]));
+    });
+    let trace = builder.build().unwrap();
+    let bound = bind(trace.container().clone(), vec![vec![]], Default::default()).unwrap();
+    let mut plane = Plane::new();
+    let id = register(&mut plane, &context, &bound);
+    let compiled = &plane.program(id).unwrap().compiled;
+    let region = compiled.stages[0]
+        .regions
+        .iter()
+        .find(|region| region.steps.iter().any(|step| step.kind == kind))
+        .expect("the streamed step compiles");
+    let plan = &compiled.plans[0];
+    let extents = Extents::default();
+    let descs = eta_exec::describe_launched(plan, &extents, |_| true).unwrap();
+    let steps = region.steps.iter().map(|step| (step.kind, step.input));
+    let needs = streamed_temporary_needs(plan, region.region_index as usize, steps);
+    let reserved = eta_exec::stage_temporaries(&descs, &needs).unwrap();
+    let rows = u64::from(ROWS);
+    let pitch = u64::from(width.div_ceil(32));
+    // Argmax writes one candidate per row. Sum writes two words at the last row of plane two.
+    let needed = if argmax {
+        16 * rows
+    } else {
+        4 * ((2 * rows - 1) * pitch + 2)
+    };
+    assert!(reserved >= needed, "{kind:?}: {reserved} < {needed} bytes");
+
+    let pools = Pools::guests_over(&context, CHUNK, GUEST_CHUNKS, GUEST_CHUNKS).unwrap();
+    let (instance, rings) = slots_for(&pools, &plane.facts(id, &pools).unwrap(), 0);
+    let pooled = session::Pooled {
+        pools: &pools,
+        instance: &instance,
+        rings: &rings,
+    };
+    let mut values = vec![0.0_f32; (ROWS * width) as usize];
+    let mut expected = Vec::new();
+    for row in 0..ROWS {
+        let index = row % (width - 1);
+        let peak = (row + 2) as f32;
+        values[(row * width + index) as usize] = peak;
+        values[((row + 1) * width - 1) as usize] = 1.0;
+        let word = if argmax {
+            index
+        } else {
+            (peak + 1.0).to_bits()
+        };
+        expected.extend(word.to_le_bytes());
+    }
+    let seeds = [(0, values.into_iter().flat_map(f32::to_le_bytes).collect())];
+    let instance = plane
+        .bind_placed(
+            &context,
+            id,
+            &seeds,
+            extents,
+            GeometryClass::Host,
+            PortMask::NONE,
+            &[],
+            pooled,
+        )
+        .unwrap();
+    let fired = plane.fire(&context, instance, Attach::Epilogue).unwrap();
+    assert_eq!(fired, Fired::Committed);
+    let actual = plane.instance_mut(instance).unwrap().take(1).unwrap();
+    assert_eq!(actual.as_deref(), Some(expected.as_slice()));
+}
