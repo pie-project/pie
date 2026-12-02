@@ -91,9 +91,16 @@ struct LoadedModule {
     funcs: HashMap<String, crate::device::dr::CUfunction>,
 }
 
+/// A dynamic entry the size-only walk deferred: `(module key, source path,
+/// arch-accelerated, entry, dynamic smem)`.
+#[cfg(feature = "device")]
+type DeferredEntry = (String, String, bool, String, u32);
+
 #[cfg(feature = "device")]
 impl Drop for LoadedModule {
     fn drop(&mut self) {
+        // A batched source's module is held by its first entry's slot; the
+        // other entries' slots hold a null handle and unload nothing.
         if !self.module.is_null() {
             // SAFETY: module came from `cuModuleLoadData` and is unloaded once.
             unsafe {
@@ -300,6 +307,14 @@ pub struct LoadedPacks {
     /// keyed by `(mod_key, entry)`.
     #[cfg(feature = "device")]
     dynamic_modules: std::sync::Mutex<HashMap<(String, String), LoadedModule>>,
+    /// Whether the size-only walk defers dynamic entries to one compile a
+    /// source (`begin_deferring` / `flush_deferred`).
+    #[cfg(feature = "device")]
+    deferring: std::sync::atomic::AtomicBool,
+    /// The entries the size-only walk asked for and did not compile:
+    /// `(module key, source path, arch-accelerated, entry, dynamic smem)`.
+    #[cfg(feature = "device")]
+    deferred: std::sync::Mutex<Vec<DeferredEntry>>,
     /// Dynamic entries that failed compilation or ROCm scratch-spill checks,
     /// cached so later walks decline cleanly to non-scratch fallbacks instead
     /// of retrying or failing the model load.
@@ -384,6 +399,10 @@ impl Default for LoadedPacks {
             modules: HashMap::new(),
             #[cfg(feature = "device")]
             dynamic_modules: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            deferring: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "device")]
+            deferred: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
             failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "device")]
@@ -501,6 +520,10 @@ impl LoadedPacks {
             modules: HashMap::new(),
             #[cfg(feature = "device")]
             dynamic_modules: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            deferring: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "device")]
+            deferred: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
             failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "device")]
@@ -1999,10 +2022,24 @@ impl LoadedPacks {
         entry: &str,
         smem: u32,
     ) -> Result<()> {
+        self.compile_dynamic_entries(rel_path, arch_accelerated, &[(entry.to_owned(), smem)])
+    }
+
+    /// Compiles `entries` of one source into one module, each entry's
+    /// `dynamic_modules` slot holding its function (the first slot the
+    /// module, the rest a null handle that unloads nothing).
+    #[cfg(feature = "device")]
+    fn compile_dynamic_entries(
+        &self,
+        rel_path: &str,
+        arch_accelerated: bool,
+        entries: &[(String, u32)],
+    ) -> Result<()> {
         use crate::device::dr;
         let mod_key = poem_module_key(rel_path, arch_accelerated);
         let source_text = resolve_cuda_source_text(rel_path, self.allow_overlays)?;
-        let entry_names = [entry.to_owned()];
+        let entry_names: Vec<String> = entries.iter().map(|(e, _)| e.clone()).collect();
+        let smem = entries.iter().map(|&(_, b)| b).max().unwrap_or(0);
         #[cfg(not(feature = "rocm"))]
         let (code_bytes, lowered_names): (Vec<u8>, HashMap<String, String>) = {
             let wanted_refs: Vec<&str> = entry_names.iter().map(String::as_str).collect();
@@ -2042,54 +2079,135 @@ impl LoadedPacks {
                 code: code as i32,
             });
         }
-        let mangled = lowered_names.get(entry).map_or(entry, String::as_str);
-        let c_entry = CString::new(mangled).map_err(|_| {
-            // SAFETY: unloading newly loaded module on error.
-            unsafe {
-                let _ = dr::cuModuleUnload(module);
-            }
-            Fault::Unsupported(format!("invalid lowered entry `{mangled}` for `{entry}`"))
-        })?;
-        let mut func: dr::CUfunction = core::ptr::null_mut();
-        // SAFETY: `module` is live and `c_entry` is NUL-terminated.
-        let fcode = unsafe { dr::cuModuleGetFunction(&raw mut func, module, c_entry.as_ptr()) };
-        if fcode != dr::CUresult::CUDA_SUCCESS {
-            // SAFETY: unloading newly loaded module on error.
-            unsafe {
-                let _ = dr::cuModuleUnload(module);
-            }
-            return Err(Fault::Device {
-                call: "cuModuleGetFunction(poem_dyn)",
-                code: fcode as i32,
-            });
-        }
-        #[cfg(not(feature = "rocm"))]
-        if smem > 48 * 1024 {
-            // SAFETY: `func` is a live CUfunction handle.
-            let acode = unsafe {
-                dr::cuFuncSetAttribute(
-                    func,
-                    dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    smem as i32,
-                )
-            };
-            if acode != dr::CUresult::CUDA_SUCCESS {
+        let mut found: Vec<(String, dr::CUfunction)> = Vec::with_capacity(entry_names.len());
+        for entry in &entry_names {
+            let mangled = lowered_names
+                .get(entry)
+                .map_or(entry.as_str(), String::as_str);
+            let c_entry = CString::new(mangled).map_err(|_| {
+                // SAFETY: unloading newly loaded module on error.
+                unsafe {
+                    let _ = dr::cuModuleUnload(module);
+                }
+                Fault::Unsupported(format!("invalid lowered entry `{mangled}` for `{entry}`"))
+            })?;
+            let mut func: dr::CUfunction = core::ptr::null_mut();
+            // SAFETY: `module` is live and `c_entry` is NUL-terminated.
+            let fcode = unsafe { dr::cuModuleGetFunction(&raw mut func, module, c_entry.as_ptr()) };
+            if fcode != dr::CUresult::CUDA_SUCCESS {
                 // SAFETY: unloading newly loaded module on error.
                 unsafe {
                     let _ = dr::cuModuleUnload(module);
                 }
                 return Err(Fault::Device {
-                    call: "cuFuncSetAttribute(poem_dyn)",
-                    code: acode as i32,
+                    call: "cuModuleGetFunction(poem_dyn)",
+                    code: fcode as i32,
                 });
             }
+            #[cfg(not(feature = "rocm"))]
+            if smem > 48 * 1024 {
+                // SAFETY: `func` is a live CUfunction handle.
+                let acode = unsafe {
+                    dr::cuFuncSetAttribute(
+                        func,
+                        dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        smem as i32,
+                    )
+                };
+                if acode != dr::CUresult::CUDA_SUCCESS {
+                    // SAFETY: unloading newly loaded module on error.
+                    unsafe {
+                        let _ = dr::cuModuleUnload(module);
+                    }
+                    return Err(Fault::Device {
+                        call: "cuFuncSetAttribute(poem_dyn)",
+                        code: acode as i32,
+                    });
+                }
+            }
+            found.push((entry.clone(), func));
         }
-        let mut funcs = HashMap::with_capacity(1);
-        funcs.insert(entry.to_owned(), func);
         if let Ok(mut guard) = self.dynamic_modules.lock() {
-            guard.insert((mod_key, entry.to_owned()), LoadedModule { module, funcs });
+            let mut owner = Some(module);
+            for (entry, func) in found {
+                let mut funcs = HashMap::with_capacity(1);
+                funcs.insert(entry.clone(), func);
+                let module = owner.take().unwrap_or(core::ptr::null_mut());
+                guard.insert((mod_key.clone(), entry), LoadedModule { module, funcs });
+            }
         }
         Ok(())
+    }
+
+    /// Without a device there is nothing to compile: no walk defers.
+    #[cfg(not(feature = "device"))]
+    pub(crate) fn begin_deferring(&self) {}
+
+    #[cfg(not(feature = "device"))]
+    pub(crate) fn flush_deferred(&self) -> bool {
+        false
+    }
+
+    /// The size-only walk from here names the dynamic entries arming will
+    /// ask for instead of compiling each as it is met (`flush_deferred`).
+    #[cfg(feature = "device")]
+    pub(crate) fn begin_deferring(&self) {
+        self.deferring
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Compiles what the walk deferred, one module a source (a hiprtc or
+    /// NVRTC compile pays its source's headers once, not once an entry).
+    /// A source whose batch the compiler refuses compiles entry by entry, as
+    /// a walk would have; returns whether an entry was declined there (a
+    /// ROCm scratch spill), which leaves the walk's sizing to be redone
+    /// over its fallback.
+    #[cfg(feature = "device")]
+    pub(crate) fn flush_deferred(&self) -> bool {
+        self.deferring
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let deferred = self
+            .deferred
+            .lock()
+            .map(|mut d| std::mem::take(&mut *d))
+            .unwrap_or_default();
+        let mut by_unit: std::collections::BTreeMap<(String, String, bool), Vec<(String, u32)>> =
+            std::collections::BTreeMap::new();
+        for (mod_key, rel_path, arch_acc, entry, smem) in deferred {
+            let have = self
+                .dynamic_modules
+                .lock()
+                .ok()
+                .is_some_and(|m| m.contains_key(&(mod_key.clone(), entry.clone())));
+            let list = by_unit.entry((mod_key, rel_path, arch_acc)).or_default();
+            if !have && !list.iter().any(|(e, _)| *e == entry) {
+                list.push((entry, smem));
+            }
+        }
+        let mut declined = false;
+        for ((mod_key, rel_path, arch_acc), entries) in by_unit {
+            if entries.is_empty() {
+                continue;
+            }
+            if self
+                .compile_dynamic_entries(&rel_path, arch_acc, &entries)
+                .is_ok()
+            {
+                continue;
+            }
+            for (entry, smem) in entries {
+                if let Err(e) = self.compile_dynamic_entry(&rel_path, arch_acc, &entry, smem) {
+                    tracing::warn!(
+                        "declining Tier-1 entry `{entry}` in `{rel_path}` after the size-only walk: {e}"
+                    );
+                    if let Ok(mut failed) = self.failed_dynamic_entries.lock() {
+                        failed.insert((mod_key.clone(), entry));
+                    }
+                    declined = true;
+                }
+            }
+        }
+        declined
     }
 
     /// Ensures every entry referenced by `plan` (including specialized C++
@@ -2159,6 +2277,22 @@ impl LoadedPacks {
                 if !already_dyn {
                     if capturing || serving {
                         return Ok(None);
+                    }
+                    // The size-only walk names what arming will ask for; it is
+                    // compiled after the walk, one module a source.
+                    if crate::sizing::active()
+                        && self.deferring.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        if let Ok(mut deferred) = self.deferred.lock() {
+                            deferred.push((
+                                mod_key.clone(),
+                                rel_path.clone(),
+                                arch_acc,
+                                entry.to_owned(),
+                                smem,
+                            ));
+                        }
+                        continue;
                     }
                     if let Err(e) = self.compile_dynamic_entry(&rel_path, arch_acc, entry, smem) {
                         // On ROCm, hiprtc code objects that spill into scratch are refused by
@@ -3126,6 +3260,18 @@ impl LoadedPacks {
         #[cfg(not(feature = "rocm"))]
         use crate::device::graph::PatchableKernelNode;
 
+        // The size-only walk launches nothing, and an entry it deferred
+        // (`begin_deferring`) has no function yet: it returns first. The
+        // slabs a pass takes by name are sized here, as a built-in arm takes
+        // them under the walk: the tickets scratch.
+        if crate::sizing::active() {
+            for arg in &pass.args {
+                if let LaunchArg::Tickets { count } = arg {
+                    tickets(run, *count)?;
+                }
+            }
+            return Ok(());
+        }
         let rel_path = join_kernel_source(base_dir, &pass.source);
         let mod_key = poem_module_key(&rel_path, pass.arch_accelerated);
         let func = if let Some(loaded) = self.modules.get(&mod_key)
@@ -3146,16 +3292,6 @@ impl LoadedPacks {
                 ),
             });
         };
-        if crate::sizing::active() {
-            // The slabs a pass takes by name are sized by the walk here, as
-            // a built-in arm takes them under it: the tickets scratch.
-            for arg in &pass.args {
-                if let LaunchArg::Tickets { count } = arg {
-                    tickets(run, *count)?;
-                }
-            }
-            return Ok(());
-        }
 
         let slots = self.slots.get(&call.symbol);
         let stream = run.ctx().stream();
