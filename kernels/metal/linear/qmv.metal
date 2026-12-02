@@ -338,6 +338,7 @@ struct AffineQ {
 
   PIE_CONST int group_size = GROUP;
   PIE_CONST bool zero_point = true;
+  PIE_CONST bool row_gain = false;
   static METAL_FUNC float scale_of(scale_t s) { return float(s); }
   template <typename U, int VPT>
   static METAL_FUNC U prepare(const device T* x, thread U* x_thread) {
@@ -363,6 +364,7 @@ struct Mxfp4 {
   PIE_CONST int bits = 4;
   PIE_CONST int group_size = 32;
   PIE_CONST bool zero_point = false;
+  PIE_CONST bool row_gain = false;
   static METAL_FUNC float scale_of(scale_t s) { return mxfp4_block_scale(s); }
   template <typename U, int VPT>
   static METAL_FUNC U prepare(const device T* x, thread U* x_thread) {
@@ -380,6 +382,43 @@ struct Mxfp4 {
       accum += x_thread[2 * i] * mxfp4_lo(byte) + x_thread[2 * i + 1] * mxfp4_hi(byte);
     }
     return scale * accum;
+  }
+};
+
+// An NVFP4 code's e4m3 scale (one a 16), as `checkpoint::codec::fp8`
+// decodes it.
+inline float nvfp4_e4m3(uint8_t b) {
+  const uint e = (b >> 3) & 0xF;
+  const uint m = b & 0x7;
+  if (e == 0xF && m == 0x7) {
+    return NAN;
+  }
+  const float v = e == 0 ? float(m) * as_type<float>(uint(118) << 23)
+                         : (1.0f + float(m) * 0.125f) * as_type<float>((e + 120u) << 23);
+  return (b & 0x80) ? -v : v;
+}
+
+// NVFP4 (`dtype::Nvfp4`): e2m1 codes under an e4m3 scale a 16, each scale
+// under its row's f32 tensor scale (`.global_scales`, bound where an affine
+// bank binds its zero points). A group's gain is the e4m3 scale times the
+// row's tensor scale, in f32, before it meets a code, as the host codec
+// decodes it.
+template <typename T>
+struct Nvfp4 {
+  typedef uint8_t scale_t;
+  PIE_CONST int bits = 4;
+  PIE_CONST int group_size = 16;
+  PIE_CONST bool zero_point = false;
+  PIE_CONST bool row_gain = true;
+  static METAL_FUNC float scale_of(scale_t s) { return nvfp4_e4m3(s); }
+  template <typename U, int VPT>
+  static METAL_FUNC U prepare(const device T* x, thread U* x_thread) {
+    return Mxfp4<T>::template prepare<U, VPT>(x, x_thread);
+  }
+  template <typename U, int VPT>
+  static METAL_FUNC U dot(const device uint8_t* w, const thread U* x_thread, U scale,
+                          U b, U sum) {
+    return Mxfp4<T>::template dot<U, VPT>(w, x_thread, scale, b, sum);
   }
 };
 
@@ -430,6 +469,8 @@ METAL_FUNC void qmv_codec_impl(
   const int row = int(tid.x);
   const int slot = ROUTED ? int(tid.z) : 0;
   const int sel = row * slots_per_row + slot;
+  // A row-gained codec's tensor scales: one f32 an output row.
+  const device float* gains = (const device float*)biases;
   if (ROUTED) {
 
     if (expert_ids[sel] < 0) {
@@ -453,6 +494,15 @@ METAL_FUNC void qmv_codec_impl(
           (const device char*)biases, biases_at, pieces, piece_rows, rows * bias_row,
           bias_row, e, uint(out_row));
     }
+    if (Codec::row_gain) {
+      gains = (const device float*)expert_plane(
+          (const device char*)gains, biases_at, pieces, piece_rows, rows * sizeof(float),
+          sizeof(float), e, uint(out_row));
+    }
+  }
+  thread U gain[results_per_simdgroup];
+  for (int r = 0; r < results_per_simdgroup; r++) {
+    gain[r] = (Codec::row_gain && out_row + r < out_vec_size) ? U(gains[out_row + r]) : U(1);
   }
 
   const device uint8_t* ws_row = ws + int64_t(out_row) * in_vec_size_w;
@@ -472,6 +522,7 @@ METAL_FUNC void qmv_codec_impl(
       for (int row = 0; row < results_per_simdgroup; row++) {
         const device uint8_t* wr = wl + row * in_vec_size_w;
         U s = Codec::scale_of(sc_row[row * in_vec_size_g + g]);
+        if (Codec::row_gain) s *= gain[row];
         U b = Codec::zero_point ? U(bi_row[row * in_vec_size_g + g]) : U(0);
         result[row] += Codec::template dot<U, values_per_thread>(wr, x_thread, s, b, sum);
       }
@@ -560,6 +611,8 @@ instantiate_qmv_codec(affine_qmv_routed, qmv_routed, AffineU2_gs128, bfloat16, b
 
 instantiate_qmv_codec(mxfp4_qmv_routed_bias, qmv_routed_bias, Mxfp4, bfloat16, bfloat, 32, 4)
 instantiate_qmv_codec(mxfp4_qmv_routed, qmv_routed, Mxfp4, bfloat16, bfloat, 32, 4)
+instantiate_qmv_codec(nvfp4_qmv_routed_bias, qmv_routed_bias, Nvfp4, bfloat16, bfloat, 16, 4)
+instantiate_qmv_codec(nvfp4_qmv_routed, qmv_routed, Nvfp4, bfloat16, bfloat, 16, 4)
 
 instantiate_qmv_codec(affine_qmv_tail_bias, qmv_tail_bias, AffineU8, bfloat16, bfloat, 64, 8)
 

@@ -1,11 +1,13 @@
-//! Inkling-Small's 4-bit deployment reads the NVFP4 release
+//! Inkling-Small's 4-bit deployments read the NVFP4 release
 //! (thinkingmachines/Inkling-Small-NVFP4) as it is laid out, against a
 //! synthetic partition of its text tower (every tensor at its released
 //! name, shape and encoding, no bytes): the routed experts of layers 3-41
 //! NVFP4 (e2m1 codes, an e4m3 scale a 16, an f32 scale an expert), layer 2's
 //! bf16, the dense, shared and attention projections bf16. The whole model
 //! and its miniature each type and lower to a load plan, and the whole
-//! model's published bytes are its MLPs at u4g64 and the rest at bf16.
+//! model's published bytes are its MLPs at u4g64 and the rest at bf16, or,
+//! keeping the release's NVFP4 (its shared experts and layer 2's encoded),
+//! its experts at NVFP4 and the rest at bf16.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +20,8 @@ use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
 const FULL: &str = "inkling-small-bf16-u4g64-kv-bf16";
 const MINI: &str = "inkling-small-mini-l7-e8-bf16-u4g64-kv-bf16";
+const NATIVE: &str = "inkling-small-bf16-nvfp4-kv-bf16";
+const NATIVE_MINI: &str = "inkling-small-mini-l7-e8-bf16-nvfp4-kv-bf16";
 
 const LAYERS: u64 = 42;
 const HIDDEN: u64 = 4096;
@@ -184,6 +188,30 @@ fn type_checks(
             "{deployment}: `{}`'s encoding",
             tensor.name
         );
+        // An NVFP4 encode lands its e4m3 scales and f32 tensor scales beside
+        // it, under its name, as the plan builder publishes them.
+        if let checkpoint::types::Encoding::Quant(spec) = &ty.encoding
+            && spec.scheme == checkpoint::types::QuantScheme::Nvfp4E2M1E4M3
+            && let Some((cols, lead)) = ty.shape.split_last()
+        {
+            let raw = |dtype| checkpoint::types::Encoding::Raw(dtype);
+            let mut scales = lead.to_vec();
+            scales.push(cols / 16);
+            resolver.publish(
+                &format!("{}.scales", tensor.name),
+                TensorType {
+                    shape: scales,
+                    encoding: raw(checkpoint::types::DType::E4m3),
+                },
+            );
+            resolver.publish(
+                &format!("{}.global_scales", tensor.name),
+                TensorType {
+                    shape: lead.to_vec(),
+                    encoding: raw(checkpoint::types::DType::F32),
+                },
+            );
+        }
         resolver.publish(&tensor.name, ty);
     }
     let metadata = checkpoint::file::zt::describe(src)
@@ -207,20 +235,41 @@ fn type_checks(
 fn the_inkling_small_import_reads_the_nvfp4_release() {
     let dir = scratch();
     let src = synthetic(&dir, &release());
-    for deployment in [FULL, MINI] {
+    for deployment in [FULL, MINI, NATIVE, NATIVE_MINI] {
         let row = poem_compiler::catalog::deployment(deployment)
             .unwrap_or_else(|| panic!("the catalog ships `{deployment}`"));
         let contract = row
             .contract(&src, Platform::Metal)
             .unwrap_or_else(|why| panic!("`{deployment}` does not read the release: {why}"));
         let plan = type_checks(deployment, &contract, &src);
-        assert!(
+        let native = deployment == NATIVE || deployment == NATIVE_MINI;
+        assert_eq!(
             contract
                 .tensors
                 .iter()
                 .any(|t| t.name.ends_with(".w13_weight.bf16")),
-            "`{deployment}` widens the NVFP4 experts"
+            !native,
+            "`{deployment}` widens the NVFP4 experts unless it keeps them"
         );
+        if deployment == NATIVE {
+            // NVFP4 experts: half a byte a weight, an e4m3 scale a 16, an f32
+            // tensor scale a row and an input scale an expert; the dense
+            // MLPs, attention and tables bf16.
+            let banks = (LAYERS - DENSE) * 3 * (EXPERTS + SHARED) * INTER * HIDDEN;
+            let rows = (LAYERS - DENSE) * (EXPERTS + SHARED) * (2 * INTER + HIDDEN);
+            let nvfp4 =
+                banks / 2 + banks / 16 + rows * 4 + (LAYERS - DENSE) * 2 * (EXPERTS + SHARED) * 4;
+            let dense = DENSE * 3 * DENSE_INTER * HIDDEN * 2;
+            let attention = LAYERS * (2 * HIDDEN * HIDDEN + 2 * 1024 * HIDDEN + 512 * HIDDEN) * 2;
+            let tables = (VOCAB + 200_058) * HIDDEN * 2;
+            let want = nvfp4 + dense + attention + tables;
+            let published = plan.published_bytes();
+            assert!(
+                published >= want && published < want + (1 << 30),
+                "{deployment} publishes {published} bytes; its experts at NVFP4, the rest at \
+                 bf16 come to {want}"
+            );
+        }
         if deployment == FULL {
             // u4g64: half a byte a weight, a bf16 scale and bias a 64.
             let u4g64 = |elements: u64| elements / 2 + elements / 64 * 4;

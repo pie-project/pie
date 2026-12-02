@@ -116,6 +116,9 @@ SPECS = [
             # the MLPs (dense, routed and shared) as 4-bit affine codes, from
             # the bf16 or NVFP4 release alike.
             schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
+            # The routed and shared experts NVFP4: the release's routed ones
+            # as stored, the rest encoded; the dense MLPs bf16.
+            schema(weights = [dtype.bf16, dtype.nvfp4], kv = dtype.bf16),
         ],
     ),
     spec(
@@ -152,6 +155,7 @@ SPECS = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.e4m3),
             schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4], kv = dtype.bf16),
         ],
     ),
 ]
@@ -240,7 +244,8 @@ def decoder_layer(l, c, w, mlp_dt, kv_dt):
         # A layer's keys and values, two planes of its kv heads a token.
         kv = state([tokens, 2, kv_heads, hd], kv_dt),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = dense_mlp(c, mlp_dt) if l < c.dense_layers else moe_mlp(c, w, mlp_dt),
+        # NVFP4 holds the experts; the dense MLPs stay at the attention's dtype.
+        mlp = dense_mlp(c, w if mlp_dt == dtype.nvfp4 else mlp_dt) if l < c.dense_layers else moe_mlp(c, w, mlp_dt),
         lora_a = lora_a,
         lora_b = lora_b,
     )
@@ -353,6 +358,38 @@ def nvfp4_widened(reads, name, count, rows = None):
     ])
     return out(at + ".bf16")
 
+# An NVFP4 bank `w` kept NVFP4: the release's first `count` experts of
+# `name` as stored (with `rows`, those rows of each in that order), their
+# codes, e4m3 scales and expert scale (landed once a row), then the shared
+# experts `shared` (bf16), encoded; no weight reads the input scales.
+def nvfp4_kept(reads, w, name, count, shared, rows = None):
+    dims = shape(name)
+    bank, out_rows, cols = w.shape[0], w.shape[1], w.shape[2]
+    sinks = bank - count
+    kept = lambda expr: expr if count == dims[0] else expr.slice(0, 0, count)
+    cut = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
+    E4M3 = raw(dtype.e4m3)
+    F32 = raw(dtype.f32)
+    at = w.name
+    nvfp4 = grouped(w)
+    reads.extend([
+        tensor(at + ".codes", cut(src(name)), raw(dtype.u8), internal = True),
+        tensor(at + ".shared", shared.cast(nvfp4), nvfp4, shape = [sinks, out_rows, cols], internal = True),
+    ])
+    codes = out(at + ".codes").transmute([count, out_rows, cols], nvfp4)
+    gains = kept(src(name + ".scale2")).transmute([count, 1], F32).gather(1, [0] * out_rows)
+    reads.extend([
+        tensor(w.name, concat(0, [codes, out(at + ".shared")]), nvfp4),
+        tensor(scales_name(w.name), concat(0, [cut(src(name + ".scale")), out(scales_name(at + ".shared"))]), E4M3, shape = scales_shape(w), scaling = w),
+        tensor(global_scales_name(w.name), concat(0, [gains, out(global_scales_name(at + ".shared"))]), F32, shape = [bank, out_rows], tensor_scaling = w),
+        unread_input_scales(w),
+    ])
+
+# An NVFP4 bank's input scales, which a weight-only product never reads: one.
+def unread_input_scales(w):
+    count = w.shape[0]
+    return tensor(input_scales_name(w.name), constant(w.name + ".input_scales", [1.0] * count, [count], dtype.f32), raw(dtype.f32), shape = [count])
+
 def checkpoints(m):
     c = m.spec
     trunk = "model.llm."
@@ -406,6 +443,13 @@ def checkpoints(m):
             w13, w2 = n("mlp.experts.w13_weight"), n("mlp.experts.w2_weight")
             # A w13's gate rows (its even ones), then its up rows.
             apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
+            shared_gate_up = shared_w13.gather(1, apart)
+            if f.gate_up.dtype == dtype.nvfp4 and has(w13 + ".scale"):
+                # NVFP4 kept: the release's routed experts as stored, the
+                # shared ones encoded.
+                nvfp4_kept(reads, f.gate_up, w13, c.experts, shared_gate_up, apart)
+                nvfp4_kept(reads, f.down, w2, c.experts, shared_w2)
+                continue
             if has(w13 + ".scale"):
                 # NVFP4 (the release's routed experts past layer 2): the rows
                 # gathered from the stored codes and scales, widened.
@@ -415,7 +459,12 @@ def checkpoints(m):
                 gate_up = first(src(w13)).gather(1, apart)
                 down = first(src(w2))
             # The routed experts, then the shared ones.
-            reads.read_expr(f.gate_up, concat(0, [gate_up, shared_w13.gather(1, apart)]))
+            reads.read_expr(f.gate_up, concat(0, [gate_up, shared_gate_up]))
+            if f.gate_up.dtype == dtype.nvfp4:
+                # An encode lands the codes, scales and tensor scales; no
+                # weight reads the input scales a bank states.
+                for bank in [f.gate_up, f.down]:
+                    reads.push(unread_input_scales(bank))
             reads.read_expr(f.down, concat(0, [down, shared_w2]))
 
     return [checkpoint("hf", extra = huggingface)]

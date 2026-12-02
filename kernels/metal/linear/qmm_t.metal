@@ -31,6 +31,19 @@ constant float kMxfp4Lut[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f, 
 inline float mxfp4_lo(uint8_t byte) { return kMxfp4Lut[byte & 0xf]; }
 inline float mxfp4_hi(uint8_t byte) { return kMxfp4Lut[byte >> 4]; }
 
+// An NVFP4 code's e4m3 scale (one a 16), as `checkpoint::codec::fp8`
+// decodes it.
+inline float nvfp4_e4m3(uint8_t b) {
+  const uint e = (b >> 3) & 0xF;
+  const uint m = b & 0x7;
+  if (e == 0xF && m == 0x7) {
+    return NAN;
+  }
+  const float v = e == 0 ? float(m) * as_type<float>(uint(118) << 23)
+                         : (1.0f + float(m) * 0.125f) * as_type<float>((e + 120u) << 23);
+  return (b & 0x80) ? -v : v;
+}
+
 inline float mxfp4_block_scale(uint8_t code) {
   return code == 0xff ? NAN : metal::ldexp(1.0f, int(code) - 127);
 }
@@ -810,6 +823,174 @@ template <typename T, int BM, int BK, int BN>
       w, exponents, x, y, K, N, (const device T*)nullptr, tile_expert, codes_at,
       scales_at, bias_at, pieces, piece_rows, Xs, Ws, tid, simd_gid, simd_lid);
 }
+
+// An NVFP4 bank's tile loader: e2m1 pairs under an e4m3 scale a 16, each
+// scale under its row's f32 tensor scale, the gain formed in f32 (as the
+// host codec forms it) before it meets a code. A tile row is two groups.
+template <
+    typename T,
+    short BROWS,
+    short BCOLS,
+    short dst_ld,
+    short reduction_dim,
+    short tgp_size,
+    typename D = T>
+struct Nvfp4VecLoader {
+  static_assert(BCOLS == 32, "a tile row is two 16-code groups");
+  static_assert(reduction_dim == 1, "the loader steps along the contraction");
+  PIE_CONST short pack_factor = 2;
+  PIE_CONST short BCOLS_PACKED = BCOLS / pack_factor;
+  PIE_CONST short n_reads =
+      (BCOLS_PACKED * BROWS < tgp_size) ? 1 : (BCOLS_PACKED * BROWS) / tgp_size;
+
+  PIE_CONST short VEC = (n_reads % 4 == 0) ? 4 : n_reads;
+  static_assert(VEC == 2 || VEC == 4, "a thread reads two or four bytes");
+
+  const short thread_idx;
+  const short bi;
+  const short bj;
+  const float gain;
+  threadgroup D* dst;
+  const device uint8_t* src;
+  const device uint8_t* scales;
+
+  Nvfp4VecLoader(
+      const device uint8_t* src_,
+      const device uint8_t* scales_,
+      const device float* gains_,
+      const int src_ld_,
+      threadgroup D* dst_,
+      ushort simd_group_id [[simdgroup_index_in_threadgroup]],
+      ushort simd_lane_id [[thread_index_in_simdgroup]])
+      : thread_idx(simd_group_id * 32 + simd_lane_id),
+        bi(n_reads * thread_idx / BCOLS_PACKED),
+        bj((n_reads * thread_idx) % BCOLS_PACKED),
+        gain(gains_[bi]),
+        dst(dst_ + bi * dst_ld + bj * pack_factor),
+        src(src_ + bi * src_ld_ / pack_factor + bj),
+        scales(scales_ + bi * src_ld_ / 16) {}
+
+  void load_unsafe() const {
+    PIE_PRAGMA_UNROLL
+    for (short i = 0; i < n_reads; i += VEC) {
+      const vec<uint8_t, VEC> run =
+          *((const device vec<uint8_t, VEC>*)(src + i));
+      PIE_PRAGMA_UNROLL
+      for (short j = 0; j < VEC; j += 2) {
+        // Bytes `bj + i + j` and the next hold codes `2 (bj + i + j)` .. +4,
+        // inside one 16-code group (eight bytes).
+        const float scale = nvfp4_e4m3(scales[(bj + i + j) >> 3]) * gain;
+        const uint8_t lo = run[j];
+        const uint8_t hi = run[j + 1];
+        *((threadgroup vec<D, 4>*)(dst + 2 * (i + j))) = vec<D, 4>(
+            D(scale * mxfp4_lo(lo)), D(scale * mxfp4_hi(lo)),
+            D(scale * mxfp4_lo(hi)), D(scale * mxfp4_hi(hi)));
+      }
+    }
+  }
+
+  void next() {
+    src += BCOLS_PACKED;
+    scales += BCOLS / 16;
+  }
+};
+
+template <typename T, int BM, int BK, int BN, bool WITH_BIAS>
+METAL_FUNC void nvfp4_qmm_t_routed_impl(
+    const device uint32_t* w,
+    const device uint8_t* scales,
+    const device float* gains,
+    const device T* x,
+    device T* y,
+    const constant int& K,
+    const constant int& N,
+    const device T* bias,
+    const device int* tile_expert,
+    const device ExpertPlaneAt* codes_at,
+    const device ExpertPlaneAt* scales_at,
+    const device ExpertPlaneAt* gains_at,
+    const device ExpertPlaneAt* bias_at,
+    int pieces,
+    int piece_rows,
+    threadgroup half* Xs,
+    threadgroup half* Ws,
+    uint3 tid,
+    uint simd_gid,
+    uint simd_lid) {
+  const int e = tile_expert[tid.y];
+  if (e < 0) return;
+
+  constexpr int BK_padded = BK + 16 / sizeof(half);
+  constexpr int tgp_size = routed_tgp<BM>();
+  const int y_col = int(tid.x) * BN;
+  const ulong w_row = ulong(K) / 2, s_row = ulong(K / 16);
+  const device uint8_t* wb = (const device uint8_t*)expert_plane(
+      (const device char*)w, codes_at, pieces, piece_rows, ulong(N) * w_row, w_row,
+      uint(e), uint(y_col)) + int64_t(y_col) * K / 2;
+  const device uint8_t* sb = (const device uint8_t*)expert_plane(
+      (const device char*)scales, scales_at, pieces, piece_rows, ulong(N) * s_row, s_row,
+      uint(e), uint(y_col)) + int64_t(y_col) * (K / 16);
+  const device float* gb = (const device float*)expert_plane(
+      (const device char*)gains, gains_at, pieces, piece_rows, ulong(N) * sizeof(float),
+      sizeof(float), uint(e), uint(y_col)) + y_col;
+
+  using loader_w_t = Nvfp4VecLoader<T, BN, BK, BK_padded, 1, tgp_size, half>;
+  loader_w_t loader_w(wb, sb, gb, K, Ws, simd_gid, simd_lid);
+  qmm_t_cast_loaded_impl<T, loader_w_t, BM, BK, BN, WITH_BIAS, false,
+                         routed_wm<BM>()>(
+      x, y,
+      WITH_BIAS ? (const device T*)expert_plane((const device char*)bias, bias_at, pieces,
+                                                piece_rows, ulong(N) * sizeof(T), sizeof(T),
+                                                uint(e), uint(y_col)) + y_col
+                : (const device T*)nullptr,
+      Xs, Ws, K, N, tid, simd_gid, simd_lid, loader_w);
+}
+
+template <typename T, int BM, int BK, int BN, bool WITH_BIAS>
+[[kernel]] void nvfp4_qmm_t_routed(
+    const device uint32_t* w [[buffer(0)]],
+    const device uint8_t* scales [[buffer(1)]],
+    const device float* gains [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    const device T* bias [[buffer(7)]],
+    const device int* tile_expert [[buffer(12)]],
+    PIE_EXPERT_TABLE_ARGS,
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int BK_padded = BK + 16 / sizeof(half);
+  threadgroup half Xs[BM * BK_padded];
+  threadgroup half Ws[BN * BK_padded];
+  nvfp4_qmm_t_routed_impl<T, BM, BK, BN, WITH_BIAS>(
+      w, scales, gains, x, y, K, N, bias, tile_expert, codes_at, scales_at, biases_at,
+      bias_at, pieces, piece_rows, Xs, Ws, tid, simd_gid, simd_lid);
+}
+
+#define instantiate_nvfp4_qmm_t_routed(form, biased, bm, bn)                 \
+  template [[host_name("nvfp4_qmm_t_routed" form "_bfloat16_bm_" #bm         \
+                       "_bn_" #bn)]]                                         \
+  [[kernel]] void nvfp4_qmm_t_routed<bfloat, bm, 32, bn, biased>(           \
+      const device uint32_t*, const device uint8_t*, const device float*,    \
+      const device bfloat*, device bfloat*, const constant int&,             \
+      const constant int&, const device bfloat*, const device int*,          \
+      PIE_EXPERT_TABLE_TYPES, uint3, uint, uint);
+
+#define instantiate_nvfp4_qmm_t_routed_both(bm, bn)                          \
+  instantiate_nvfp4_qmm_t_routed("_bias", true, bm, bn)                      \
+  instantiate_nvfp4_qmm_t_routed("", false, bm, bn)
+
+instantiate_nvfp4_qmm_t_routed_both(16, 16)
+instantiate_nvfp4_qmm_t_routed_both(16, 32)
+instantiate_nvfp4_qmm_t_routed_both(16, 64)
+instantiate_nvfp4_qmm_t_routed_both(32, 16)
+instantiate_nvfp4_qmm_t_routed_both(32, 32)
+instantiate_nvfp4_qmm_t_routed_both(32, 64)
+instantiate_nvfp4_qmm_t_routed_both(64, 16)
+instantiate_nvfp4_qmm_t_routed_both(64, 32)
+instantiate_nvfp4_qmm_t_routed_both(64, 64)
 
 #define PIE_STAMP_qmm_t_routed(entry, gs, b, bm, bk, bn)                       \
   template [[host_name(entry)]]                                                \

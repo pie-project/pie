@@ -70,6 +70,8 @@ mod the_kv_write_round_trips;
 mod the_mpp_prefill_matches_affine_dots;
 mod the_mpp_routed_matmul_matches_affine_dots;
 mod the_mpp_routed_mxfp4_matmul_matches_its_dots;
+mod every_streamed_bank_is_read_through_a_cache;
+mod the_routed_nvfp4_matmul_answers_the_codec;
 mod the_packed_kv_page_migrates;
 mod the_packed_kv_reads;
 mod the_partial_rope_turns_only_the_rotary_pairs;

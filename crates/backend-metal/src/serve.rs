@@ -638,7 +638,19 @@ impl Shell {
                 "scales",
             )?
             .ok_or_else(|| missing("scales"))?;
-            let biases = at(named(format!("{name}{}", poem_ir::BIASES)), "zero points")?;
+            // An NVFP4 bank's tensor scales ride where an affine one's zero
+            // points do.
+            let biases = if trace.params[codes].dtype == poem_ir::Dtype::Nvfp4 {
+                at(
+                    Some(
+                        named(format!("{name}{}", poem_ir::GLOBAL_SCALES))
+                            .ok_or_else(|| missing("tensor scales"))?,
+                    ),
+                    "tensor scales",
+                )?
+            } else {
+                at(named(format!("{name}{}", poem_ir::BIASES)), "zero points")?
+            };
             let bias = trace.nodes.iter().find_map(|node| match &node.op {
                 Operation::Linear(poem_ir::Linear::MoeSelect {
                     bank,

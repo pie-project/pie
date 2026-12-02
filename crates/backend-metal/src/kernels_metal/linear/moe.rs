@@ -735,6 +735,13 @@ pub fn count_routes(ctx: &Ctx<'_>, routes: Tensor, hits: Tensor) -> Result<(), E
 }
 
 fn routed_point(op: &'static str, bank: Bank, biased: bool) -> Result<&'static str, Error> {
+    if bank.nvfp4() {
+        return Ok(if biased {
+            "nvfp4_qmv_routed_bias_bfloat16_gs_16_b_4"
+        } else {
+            "nvfp4_qmv_routed_bfloat16_gs_16_b_4"
+        });
+    }
     match (bank.affine(), bank.group, bank.bits) {
         (true, 64, 8) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_8"),
         (true, 64, 8) => Ok("affine_qmv_routed_bfloat16_gs_64_b_8"),
@@ -753,7 +760,7 @@ fn routed_point(op: &'static str, bank: Bank, biased: bool) -> Result<&'static s
             format!(
                 "the bank is {} at {bits} bits in groups of {group}, and `qmv.metal` \
                  instantiates the routed shapes at affine/{{32,64,128}}/2, affine/64/{{4,8}} \
-                 and mxfp4/32/4 only",
+                 mxfp4/32/4 and nvfp4/16/4 only",
                 if affine { "affine" } else { "symmetric" }
             ),
         )),
@@ -764,7 +771,12 @@ fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {
     // A routed kernel steps an expert's rows at the contraction (its `ld`
     // may name the whole expert as one row).
     crate::kernels_metal::linear::qmm::addressable(op, x.width)?;
-    if bank.affine() {
+    if bank.nvfp4() {
+        debug_assert!(
+            bank.biases.is_some_and(|gains| gains.dtype == Dtype::F32),
+            "an nvfp4 bank's tensor scales are f32, one a row"
+        );
+    } else if bank.affine() {
         debug_assert_eq!(
             bank.scales.dtype, x.dtype,
             "an affine bank's factors ride the activation's dtype"
@@ -943,6 +955,17 @@ fn batched_point(
     fp16: bool,
 ) -> Result<Option<crate::kernels_metal::linear::qmm::Point>, Error> {
     let (bm, bn) = (stated(op, bm)?, stated(op, bn)?);
+    if bank.nvfp4() {
+        return Ok(Some(crate::kernels_metal::linear::qmm::Point {
+            entry: crate::kernels_metal::linear::qmm::tiled::nvfp4_routed_point(
+                op,
+                if biased { "_bias" } else { "" },
+                bm,
+                bn,
+            )?,
+            stamp: "",
+        }));
+    }
     match (bank.affine(), bank.group, bank.bits, biased) {
         (true, 64, 4, false) if fp16 => Ok(Some(crate::kernels_metal::linear::qmm::Point {
             entry: crate::kernels_metal::linear::qmm::tiled::routed_fp16_point(op, bm, bn)?,

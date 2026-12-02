@@ -157,12 +157,18 @@ pub fn streamed_rows(trace: &Trace) -> Vec<usize> {
 
 /// Whether a routed bank stored as `dtype` is one every routed arm reads
 /// through an expert table: affine codes at 64/{2,4,8}, 32/2, 128/2 and
-/// MXFP4 (`crate::kernels_metal::linear::moe::BankTable`).
+/// MXFP4 and NVFP4 (`crate::kernels_metal::linear::moe::BankTable`).
 fn tabled_codes(dtype: poem_ir::Dtype) -> bool {
     use poem_ir::Dtype;
     matches!(
         dtype,
-        Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 | Dtype::U2g32 | Dtype::U2g128 | Dtype::Mxfp4
+        Dtype::U4g64
+            | Dtype::U8g64
+            | Dtype::U2g64
+            | Dtype::U2g32
+            | Dtype::U2g128
+            | Dtype::Mxfp4
+            | Dtype::Nvfp4
     )
 }
 
@@ -476,9 +482,15 @@ impl Shape {
                 .params
                 .iter()
                 .any(|&p| poem_compiler::chunk::weights::packed(trace.params[p as usize].dtype));
-            for (k, &param) in bank.params.iter().enumerate() {
+            let mut counted = false;
+            for &param in &bank.params {
                 let param = param as usize;
                 let held = &trace.params[param];
+                // A scalar an expert no routed arm reads (an NVFP4 bank's
+                // input scales) is not streamed: it stays a dense weight.
+                if held.shape.len() < 2 && !streamed.contains(&param) {
+                    continue;
+                }
                 if !streamed.contains(&param) || held.shape.first().copied() != Some(experts) {
                     return None;
                 }
@@ -521,8 +533,9 @@ impl Shape {
                     piece_rows: u32::try_from(piece_rows).ok()?,
                     at: used,
                     bytes: experts * rows * row,
-                    counts: k == 0,
+                    counts: !counted,
                 });
+                counted = true;
                 used += piece;
             }
             if used > slot.bytes {

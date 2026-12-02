@@ -226,6 +226,19 @@ pub fn mxfp4_routed_point(
     )))
 }
 
+pub fn nvfp4_routed_point(
+    op: &'static str,
+    form: &str,
+    bm: i32,
+    bn: i32,
+) -> Result<&'static str, Error> {
+    check(op, &TILES, bm, "row tile")?;
+    check(op, &TILES, bn, "column tile")?;
+    Ok(symbol(&format!(
+        "nvfp4_qmm_t_routed{form}_bfloat16_bm_{bm}_bn_{bn}"
+    )))
+}
+
 pub const PRECAST_STAGE: &str = "cast_qmm_input_bfloat16_to_float16";
 
 pub fn precast_stage(op: &'static str, rows: i32, contraction: i32) -> Result<Grid, Error> {

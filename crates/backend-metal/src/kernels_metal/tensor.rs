@@ -256,8 +256,19 @@ pub struct Bank {
 }
 
 impl Bank {
+    /// Whether the bank is affine: its `biases` its zero points.
     #[must_use]
-    pub const fn affine(&self) -> bool {
-        self.biases.is_some()
+    pub fn affine(&self) -> bool {
+        self.biases.is_some() && !self.nvfp4()
+    }
+
+    /// Whether the bank is NVFP4 (`dtype::Nvfp4`): e2m1 codes under an e4m3
+    /// scale a 16, its `biases` each row's f32 tensor scale.
+    #[must_use]
+    pub fn nvfp4(&self) -> bool {
+        self.bits == 4
+            && self.group == 16
+            && matches!(self.scales.dtype, Dtype::E4m3 | Dtype::U8)
+            && self.biases.is_some_and(|gains| gains.dtype == Dtype::F32)
     }
 }

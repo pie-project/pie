@@ -880,13 +880,10 @@ fn pairings<'a>(
                           point this shell stamps reads them in the width they are stored",
                 });
             }
-            ScaleForm::E4m3TensorScaled => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an NVFP4 bank (e4m3 scales under per-row tensor scales), and \
-                          no point this shell stamps reads one; it serves on cuda",
-                });
-            }
+            // NVFP4: e2m1 codes under an e4m3 scale a 16, each row's scales
+            // under its f32 tensor scale (the codes' second companion, bound
+            // where an affine bank binds its zero points).
+            ScaleForm::E4m3TensorScaled => 4,
             ScaleForm::F32Tensor => {
                 return Err(Fault::Param {
                     name: (*name).to_string(),
@@ -984,7 +981,7 @@ pub(crate) fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
             let (rows, width) = rectangle(&param.shape);
             Ok(match param.dtype {
                 Dtype::Mxfp4 => rows.saturating_mul(width),
-                Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => {
+                Dtype::Nvfp4 | Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => {
                     rows.saturating_mul(width).div_ceil(2)
                 }
                 Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
