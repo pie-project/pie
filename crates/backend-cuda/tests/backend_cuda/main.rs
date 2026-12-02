@@ -105,6 +105,8 @@ mod an_adapted_lane_beside_a_plain_one_answers_as_alone;
 mod an_adapter_is_not_a_lanes_scratch;
 mod an_epilogue_agrees_with_the_host_interpreter;
 mod an_exported_kv_stays_mapped;
+#[cfg(feature = "cuda")]
+mod an_mxfp4_w4a8_tma_select_matches_its_reference;
 mod an_output_of_ids_reads_as_stored;
 #[cfg(feature = "rocm")]
 mod blocks_that_meet_run_on_a_few_units;

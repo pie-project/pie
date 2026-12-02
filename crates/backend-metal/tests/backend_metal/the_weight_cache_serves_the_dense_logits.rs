@@ -709,3 +709,62 @@ fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
         );
     }
 }
+
+/// A held load whose pool cannot seat every atom beside the seats fills a
+/// ring of its own slots instead of reading weights in place, and says so;
+/// until a commit seats the atoms it reads, such a load is refused by the
+/// shape's name rather than read the zero slot.
+#[test]
+fn a_held_load_its_pool_cannot_seat_is_ring_filled_or_refused_by_name() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let name = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
+    let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
+    let boot = |kv_budget: Option<u64>| Boot {
+        trace: fixture.trace.clone(),
+        contract: &fixture.contract,
+        checkpoint: &fixture.container,
+        budget: Budget::new(SEATS, 256),
+        patches: None,
+        voxels: None,
+        profile: None,
+        page_size: PAGE,
+        context: CONTEXT,
+        slots: SEATS,
+        kv_budget,
+        allowance: engine::Allowance::WHOLE,
+        runahead: engine::runahead::Runahead::F1,
+        residency: backend_metal::ResidencyPlan::default().with_weights_held(true),
+        profiles: None,
+        top: backend_metal::Top::EveryRung,
+        measure: engine::rates::Measuring::Time,
+    };
+    // Room for every atom: seated by the load, no ring.
+    let seated = Shell::load(boot(None)).unwrap_or_else(|why| panic!("{name} loads: {why}"));
+    let facts = seated.pool_chunk_facts();
+    let layout = seated.pool_layout();
+    let atoms: u32 = facts
+        .weights
+        .iter()
+        .map(|shape| shape.count.div_ceil(shape.slots_per_chunk.max(1)))
+        .sum();
+    assert!(atoms > 2, "{name}: its weight shapes take chunks: {atoms}");
+    drop(seated);
+    // Room for the seats and half the atoms' chunks: the pool cannot seat
+    // them all.
+    let room = layout.chunk_bytes * u64::from(layout.free_chunk() + atoms / 2);
+    match Shell::load(boot(Some(room))) {
+        Ok(_) => panic!("{name}: a ring-filled load no commit seats is refused"),
+        Err(why) => {
+            let why = why.to_string();
+            assert!(
+                why.contains("no commit of this engine seats")
+                    && (why.contains("Rows shape") || why.contains("Expert shape")),
+                "{name}: refused by the shape's name: {why}"
+            );
+        }
+    }
+}
