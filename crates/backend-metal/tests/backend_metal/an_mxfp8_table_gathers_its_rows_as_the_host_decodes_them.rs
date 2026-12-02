@@ -69,6 +69,7 @@ fn an_mxfp8_table_gathers_its_rows_as_the_host_decodes_them() {
             t(&ib, tokens, heads, Dtype::I32),
             t(&cb, rows, width, Dtype::E4m3),
             t(&eb, rows, blocks, Dtype::E8m0),
+            None,
             rows,
             t(&yb, tokens, heads * width, Dtype::Bf16),
         )

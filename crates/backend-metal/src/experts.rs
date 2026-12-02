@@ -11,6 +11,10 @@ pub struct Plan {
     /// The weight cache states no weight shape: every table and bank is
     /// read whole, as before the cache (a diagnostic, for comparing).
     whole_weights: bool,
+    /// The weights the cache would stream are kept apart as for it, and no
+    /// cache shape takes them: each is read whole, in place, out of its own
+    /// window (a diagnostic: the fallback a refused shape takes).
+    unclaimed: bool,
     /// The chunk the pool's recipe aims near, where not the on-device
     /// Metal profile's (a diagnostic: records cut into pieces).
     chunk_bytes: Option<u64>,
@@ -50,6 +54,19 @@ impl Plan {
         self.whole_weights
     }
 
+    /// This plan keeping the cache's weights apart with no cache shape
+    /// taking any of them (see `unclaimed`).
+    #[must_use]
+    pub fn with_unclaimed_weights(mut self) -> Plan {
+        self.unclaimed = true;
+        self
+    }
+
+    #[must_use]
+    pub fn unclaimed_weights(&self) -> bool {
+        self.unclaimed
+    }
+
     /// This plan told the runtime holds the weights (see `weights_held`).
     #[must_use]
     pub fn with_weights_held(mut self, held: bool) -> Plan {
@@ -60,18 +77,6 @@ impl Plan {
     #[must_use]
     pub fn weights_held(&self) -> bool {
         self.weights_held
-    }
-
-    /// Whether the token-id tables (PLE rows) go through the weight cache:
-    /// only where the runtime may stream them. A held table is read in
-    /// place: memory is unified, so the table's own pages (the mapped
-    /// serving file, or its allocation on a cold load) are device memory
-    /// already, and a pool copy of it would cost its bytes twice and its
-    /// seating at load. The table is then a dense weight, counted with
-    /// the weights, outside the pool (see [`rows_streamed`]).
-    #[must_use]
-    pub fn rows_streamed(&self) -> bool {
-        rows_streamed(self.weights_held)
     }
 
     /// This plan's pool aiming its chunk near `bytes` (see `chunk_bytes`).
@@ -85,11 +90,4 @@ impl Plan {
     pub fn chunk_bytes(&self) -> Option<u64> {
         self.chunk_bytes
     }
-}
-
-/// Whether a load whose runtime holds the weights (`held`) states its
-/// token-id tables as weight shapes ([`Plan::rows_streamed`]).
-#[must_use]
-pub fn rows_streamed(held: bool) -> bool {
-    !held
 }

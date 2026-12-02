@@ -108,13 +108,79 @@ fn read_only_by(trace: &Trace, at: usize, reads: impl Fn(&Operation) -> bool) ->
     read
 }
 
-/// The tables of `trace` this engine streams by their rows: read only by the
-/// plain embedding gather, out of the checkpoint (as `backend-cuda`'s
+/// The tables of `trace` this engine streams by their rows, in every load
+/// (the runtime then holds or streams them as it does routed banks): read
+/// only by the embedding gather, out of the checkpoint (as `backend-cuda`'s
 /// `layout::streamed_rows`): a bf16 plane of its own with no companion, or
 /// affine 4/8-bit codes (the gather `embed_gather.metal` reads through a
-/// table) with their scales and zero points.
+/// table) with their scales and zero points; or MXFP8 rows read side by
+/// side ([`mxfp8_rows`]).
 #[must_use]
 pub fn streamed_rows(trace: &Trace) -> Vec<usize> {
+    let mut tables = token_rows(trace);
+    tables.extend(mxfp8_rows(trace));
+    tables.sort_unstable();
+    tables.dedup();
+    tables
+}
+
+/// The MXFP8 tables of `trace` (e4m3 codes beside their e8m0 exponents, one
+/// a 1x32 block of a row: an Engram table) read only by the side-by-side
+/// gather (`embed_concat_mxfp8`), out of the checkpoint; with their
+/// exponents.
+#[must_use]
+pub fn mxfp8_rows(trace: &Trace) -> Vec<usize> {
+    use poem_ir::Dtype;
+    use poem_ir::Gather;
+    use poem_ir::residency::{Residency, leads, residency};
+    let classes = residency(trace);
+    let weight = |id: &poem_ir::ValueId, at: usize| {
+        matches!(trace.values.get(id.0 as usize).map(|d| &d.def),
+            Some(Def::Weight(w)) if *w as usize == at)
+    };
+    let lead = leads(trace);
+    let mut tables = Vec::new();
+    for at in 0..trace.params.len() {
+        let param = &trace.params[at];
+        if !matches!(classes[at], Residency::Rows(_))
+            || param.dtype != Dtype::E4m3
+            || param.shape.len() != 2
+            || param.source != poem_ir::ParamSource::Checkpoint
+        {
+            continue;
+        }
+        let Some(exps) = (0..trace.params.len()).find(|&q| {
+            q != at
+                && lead[q] == at
+                && trace.params[q].dtype == Dtype::E8m0
+                && trace.params[q].source == poem_ir::ParamSource::Checkpoint
+                && trace.params[q].shape.first() == param.shape.first()
+        }) else {
+            continue;
+        };
+        let gathered = |q: usize| {
+            read_only_by(trace, q, |op| {
+                matches!(op, Operation::Gather(Gather::Embed {
+                    table,
+                    scales: Some(scales),
+                    weights: None,
+                    concat: true,
+                    vocab,
+                    ..
+                }) if weight(table, at)
+                    && weight(scales, exps)
+                    && u64::from(*vocab) == param.shape[0])
+            })
+        };
+        if gathered(at) && gathered(exps) {
+            tables.extend([at, exps]);
+        }
+    }
+    tables
+}
+
+/// [`streamed_rows`]' tables of bf16 or affine rows.
+fn token_rows(trace: &Trace) -> Vec<usize> {
     use poem_ir::Dtype;
     use poem_ir::Gather;
     use poem_ir::residency::{Residency, leads, residency};
@@ -240,12 +306,8 @@ pub fn streamed_experts(trace: &Trace) -> Vec<usize> {
 /// Every param [`streamed_rows`] or [`streamed_experts`] names: the ones a
 /// cold load lands in allocations of their own.
 #[must_use]
-pub fn streamed(trace: &Trace, rows: bool) -> Vec<usize> {
-    let mut all = if rows {
-        streamed_rows(trace)
-    } else {
-        Vec::new()
-    };
+pub fn streamed(trace: &Trace) -> Vec<usize> {
+    let mut all = streamed_rows(trace);
     all.extend(streamed_experts(trace));
     all.sort_unstable();
     all.dedup();
@@ -259,13 +321,8 @@ pub fn streamed(trace: &Trace, rows: bool) -> Vec<usize> {
 /// whole bytes, which a held set seats in pool slots and a streaming one
 /// reads a few atoms of at a time.
 #[must_use]
-pub fn resident_demand(
-    trace: &Trace,
-    recipe: &ChunkRecipe,
-    plane_bytes: &[u64],
-    rows: bool,
-) -> (u64, u64) {
-    let shapes = Shape::of(trace, recipe, rows);
+pub fn resident_demand(trace: &Trace, recipe: &ChunkRecipe, plane_bytes: &[u64]) -> (u64, u64) {
+    let shapes = Shape::of(trace, recipe);
     let streamed: std::collections::BTreeSet<usize> = shapes
         .iter()
         .flat_map(|shape| shape.planes.iter().map(|plane| plane.param))
@@ -348,13 +405,9 @@ impl Shape {
     /// A slot that holds a weight this engine does not stream is not
     /// stated, its weights read whole.
     #[must_use]
-    pub fn of(trace: &Trace, recipe: &ChunkRecipe, rows: bool) -> Vec<Shape> {
+    pub fn of(trace: &Trace, recipe: &ChunkRecipe) -> Vec<Shape> {
         let mut out = Vec::new();
-        let rows = if rows {
-            streamed_rows(trace)
-        } else {
-            Vec::new()
-        };
+        let rows = streamed_rows(trace);
         for slot in &recipe.weights {
             if slot.kind != poem_compiler::chunk::WeightKind::Rows || slot.pieces != 1 {
                 continue;
@@ -476,9 +529,15 @@ impl Shape {
                 .params
                 .iter()
                 .any(|&p| poem_compiler::chunk::weights::packed(trace.params[p as usize].dtype));
-            for (k, &param) in bank.params.iter().enumerate() {
+            let mut counted = false;
+            for &param in &bank.params {
                 let param = param as usize;
                 let held = &trace.params[param];
+                // A scalar an expert no routed arm reads (an NVFP4 bank's
+                // input scales) is not streamed: it stays a dense weight.
+                if held.shape.len() < 2 && !streamed.contains(&param) {
+                    continue;
+                }
                 if !streamed.contains(&param) || held.shape.first().copied() != Some(experts) {
                     return None;
                 }
@@ -521,8 +580,9 @@ impl Shape {
                     piece_rows: u32::try_from(piece_rows).ok()?,
                     at: used,
                     bytes: experts * rows * row,
-                    counts: k == 0,
+                    counts: !counted,
                 });
+                counted = true;
                 used += piece;
             }
             if used > slot.bytes {

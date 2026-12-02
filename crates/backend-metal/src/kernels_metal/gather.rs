@@ -195,12 +195,16 @@ pub fn embed_concat(
 /// An MXFP8 table's rows side by side: `codes` e4m3 `[rows, width]`, `exps`
 /// e8m0 `[rows, width / 32]`, each element decoded on the gather to `y`'s
 /// bf16; an id at or past `vocab` lands zeros. The table is read where it is
-/// bound (a mapped checkpoint's pages), not copied.
+/// bound (a mapped checkpoint's pages), not copied; or, where `rows` names
+/// the weight cache's row tables of its codes and its exponents, through
+/// them (a block of rows in a pool slot, or in the table's own copy), the
+/// planes then unbound.
 pub fn embed_concat_mxfp8(
     ctx: &Ctx<'_>,
     ids: Tensor,
     codes: Tensor,
     exps: Tensor,
+    rows: Option<(RowTable, RowTable)>,
     vocab: u32,
     y: Tensor,
 ) -> Result<(), Error> {
@@ -228,16 +232,48 @@ pub fn embed_concat_mxfp8(
             ),
         ));
     }
+    if let Some((at_codes, at_exps)) = rows
+        && at_codes.block_rows != at_exps.block_rows
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "its codes stream {} rows a block and its exponents {}; one block holds both",
+                at_codes.block_rows, at_exps.block_rows
+            ),
+        ));
+    }
+    let [codes_at, block_rows, hits, counting] = row_args(
+        ctx,
+        OP,
+        rows.map(|(at_codes, at_exps)| RowTable {
+            hits: at_codes.hits.or(at_exps.hits),
+            ..at_codes
+        }),
+    )?;
+    let exps_at = match rows {
+        Some((_, at_exps)) => at_exps.at.arg(),
+        None => ctx.absent()?,
+    };
+    let (codes, exps) = match rows {
+        Some((at_codes, at_exps)) => (at_codes.at.arg(), at_exps.at.arg()),
+        None => (codes.arg(), exps.arg()),
+    };
     ctx.fire(
         Fire::at("gather/embed.metal", entry)
             .apply(Grid::of(elementwise_rows(OP, width, slices)?, [256, 1, 1])),
         &[
             ids.arg(),
-            codes.arg(),
-            exps.arg(),
+            codes,
+            exps,
             y.arg_mut(),
             stated(OP, width)?.arg(),
             stated(OP, vocab)?.arg(),
+            codes_at,
+            exps_at,
+            block_rows,
+            hits,
+            counting,
         ],
     )
 }

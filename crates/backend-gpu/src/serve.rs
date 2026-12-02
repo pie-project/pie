@@ -10703,6 +10703,14 @@ impl RsWalk {
     }
 }
 
+impl<B: Serve> NamingLane<B> {
+    /// Whether the lane carries an image or a clip: its class runs the patch
+    /// tower or the voxel plane.
+    fn carries_media(&self) -> bool {
+        self.media.is_some() || !self.boxes.is_empty()
+    }
+}
+
 struct NamingMedia {
     rows: Vec<u32>,
     patches: Vec<u8>,
@@ -10897,7 +10905,17 @@ impl<B: Serve> Shell<B> {
             // rows and lanes is the kernels a fire takes. Kernels of one
             // layout share a group, so a variant the walk's rows don't pick
             // binds what its sibling's fire built.
-            for &lanes in &counts {
+            // A class whose lanes each carry an image (or a clip) assembles
+            // at most the images the artifact was baked for: its counts stop
+            // there, the cap among them.
+            let most = self.media_lanes(class).unwrap_or(lanes_cap);
+            let class_counts: Vec<u32> = counts
+                .iter()
+                .copied()
+                .filter(|&lanes| lanes < most)
+                .chain(std::iter::once(most.min(lanes_cap)))
+                .collect();
+            for &lanes in &class_counts {
                 let lanes = u64::from(lanes);
                 let mut rows = lanes.next_power_of_two();
                 while rows <= u64::from(top) {
@@ -11086,18 +11104,22 @@ impl<B: Serve> Shell<B> {
         let table = &self.compiled.classes;
         let mut decoding = vec![false; table.classes.len()];
         let mut prefilling = vec![false; table.classes.len()];
-        // The walk arms classes without a score capture, an adapter or a
-        // guest input. A class whose lanes carry one binds commands of its
-        // own per attachment, which multiplies the bodies past what a device
-        // holds; it is stated eager at load, by name, until its commands read
-        // the attachment as data. (A mask is armed: every class of a load
-        // that masks carries one.)
+        // The walk arms classes without a score capture, an adapter, a
+        // guest input or media. A class whose lanes carry one binds commands
+        // of its own per attachment, which multiplies the bodies past what a
+        // device holds; it is stated eager at load, by name, until its
+        // commands read the attachment as data. A class running the patch
+        // tower or the voxel plane reads its fire's images or clips, which
+        // the walk's fires carry none of (`lane_views` lays them beside the
+        // lanes, and an arm's fire takes the lanes alone). (A mask is armed:
+        // every class of a load that masks carries one.)
         let attached: Vec<bool> = (0..table.classes.len())
             .map(|class| {
                 let lane = self.naming_lane(class, 1).ok();
                 self.captures(class)
                     || lane.as_ref().is_some_and(|lane| lane.adapter.is_some())
                     || lane.as_ref().is_some_and(|lane| !lane.inputs.is_empty())
+                    || lane.as_ref().is_some_and(NamingLane::carries_media)
             })
             .collect();
         for request in facts.requests() {
@@ -11134,6 +11156,9 @@ impl<B: Serve> Shell<B> {
                 }
                 if lane.as_ref().is_some_and(|lane| !lane.inputs.is_empty()) {
                     what.push("inputs");
+                }
+                if lane.as_ref().is_some_and(NamingLane::carries_media) {
+                    what.push("media");
                 }
                 format!("class {class} ({})", what.join("+"))
             })
@@ -11823,6 +11848,25 @@ impl<B: Serve> Shell<B> {
             lineage: engine::fire::Lineage::Set,
         };
         Ok(())
+    }
+
+    /// The most lanes of `class` a fire assembles, where each carries an
+    /// image or a clip: the images (or clips) the artifact was baked for.
+    /// `None` for a class whose lanes carry no media.
+    fn media_lanes(&self, class: usize) -> Option<u32> {
+        let images = self
+            .patch_seat
+            .filter(|_| self.class_runs(class, poem_ir::RowAxis::Patches))
+            .map(|seat| seat.images);
+        let clips = self
+            .voxel_seat
+            .filter(|_| self.class_runs(class, poem_ir::RowAxis::Voxels))
+            .map(|seat| seat.clips);
+        let most = match (images, clips) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b)?,
+        };
+        Some(u32::try_from(most).unwrap_or(u32::MAX).max(1))
     }
 
     /// Whether a lane of `class` runs a region of `axis`.

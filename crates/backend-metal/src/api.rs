@@ -363,7 +363,6 @@ pub(crate) fn weight_demand(
     trace: &Trace,
     budgets: &LoadBudgets,
     caches: bool,
-    held: bool,
 ) -> crate::error::Result<(u64, u64)> {
     let planes = crate::weights::plane_bytes(trace)?;
     if !caches {
@@ -378,10 +377,7 @@ pub(crate) fn weight_demand(
         &poem_compiler::Budgets::of(bake_budgets(budgets, trace)),
     )?;
     Ok(crate::store::streamed::resident_demand(
-        trace,
-        &recipe,
-        &planes,
-        crate::experts::rows_streamed(held),
+        trace, &recipe, &planes,
     ))
 }
 
@@ -866,8 +862,7 @@ impl Engine for Metal {
         // (routed experts, token-id tables) only the floor the cache keeps
         // must: the rest leaves the device under streaming, and a held set
         // seats it in the pool.
-        let (weights, streamable) =
-            weight_demand(&trace, &budgets, caches, residency.weights_held).map_err(fault)?;
+        let (weights, streamable) = weight_demand(&trace, &budgets, caches).map_err(fault)?;
         let slots = poem_compiler::state_slots(budgets.slots, &trace, DEFAULT_STATE_SLOTS);
         // The pool the weights must leave room for: the stated budget,
         // or one sequence when the pool fills what is left.
@@ -2341,5 +2336,68 @@ mod placement {
         assert_eq!(out[2].width, 2);
         assert_eq!(out[2].output, "logits");
         assert_eq!(out[2].values, vec![10.0, 11.0, 20.0, 21.0, 30.0, 31.0]);
+    }
+}
+
+#[cfg(test)]
+mod held_tables {
+    use super::{bake_budgets, ceiling_budgets, weight_demand};
+    use crate::store::streamed::{Shape, mxfp8_rows};
+    use engine::chunk::WeightKind;
+
+    /// A held load (the server's) states a token-id table (here an Engram
+    /// table's MXFP8 codes and exponents) as a rows shape and charges it at
+    /// the floor the weight cache keeps of it, as it does routed banks:
+    /// never whole beside the dense planes.
+    #[test]
+    fn a_held_load_charges_a_token_id_table_at_its_floor() {
+        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
+        let trace = poem_compiler::catalog::deployment(NAME)
+            .cloned()
+            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
+            .unwrap_or_else(|| panic!("no package spells `{NAME}`"))
+            .trace(poem_ir::Platform::Metal);
+        let host = mxfp8_rows(&trace);
+        assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
+        let budgets = ceiling_budgets();
+        let (whole, _) = weight_demand(&trace, &budgets, false).expect("whole demand");
+        let (held, streamable) = weight_demand(&trace, &budgets, true).expect("held demand");
+        let recipe = crate::chunks::recipe(
+            &trace,
+            &poem_compiler::Budgets::of(bake_budgets(&budgets, &trace)),
+        )
+        .expect("the recipe");
+        let shapes = Shape::of(&trace, &recipe);
+        for &p in &host {
+            assert!(
+                shapes.iter().any(|shape| shape.kind == WeightKind::Rows
+                    && shape.planes.iter().any(|plane| plane.param == p)),
+                "held, `{}` is stated as no rows shape",
+                trace.params[p].name
+            );
+        }
+        let planes = crate::weights::plane_bytes(&trace).expect("plane bytes");
+        let aligned = |p: usize| planes[p].next_multiple_of(crate::weights::ALIGN);
+        let streamed: u64 = shapes
+            .iter()
+            .flat_map(|shape| shape.planes.iter().map(|plane| aligned(plane.param)))
+            .sum();
+        let floor: u64 = shapes
+            .iter()
+            .map(|shape| u64::from(shape.floor) * shape.slot_bytes)
+            .sum();
+        assert_eq!(streamable, streamed);
+        assert_eq!(held, whole - streamed + floor);
+        let table: u64 = host.iter().map(|&p| aligned(p)).sum();
+        let table_floor: u64 = shapes
+            .iter()
+            .filter(|shape| shape.planes.iter().any(|plane| host.contains(&plane.param)))
+            .map(|shape| u64::from(shape.floor) * shape.slot_bytes)
+            .sum();
+        assert!(
+            held + table <= whole + table_floor,
+            "held {held} charges the {table}-byte table past its {table_floor}-byte floor \
+             (whole {whole})"
+        );
     }
 }

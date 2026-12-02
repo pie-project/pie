@@ -150,7 +150,7 @@ impl Weights {
         // that only a miss opens: a held set seats it in the pool, a
         // streaming one reads a few atoms of it at a time.
         let apart: std::collections::BTreeSet<usize> = if !plan.whole_weights() {
-            crate::store::streamed::streamed(trace, plan.rows_streamed())
+            crate::store::streamed::streamed(trace)
                 .into_iter()
                 .collect()
         } else {
@@ -186,10 +186,9 @@ impl Weights {
 
         // The row-streamed tables land in allocations of their own, out of
         // the store, which packs the other planes as before.
-        let own: std::collections::BTreeSet<usize> =
-            crate::store::streamed::streamed(trace, plan.rows_streamed())
-                .into_iter()
-                .collect();
+        let own: std::collections::BTreeSet<usize> = crate::store::streamed::streamed(trace)
+            .into_iter()
+            .collect();
         let places = {
             let mut packed = places;
             let mut at = 0u64;
@@ -522,11 +521,14 @@ impl Weights {
 
     /// Opens the window of every weight kept apart that `claimed` (the
     /// weight cache's params) does not take: such a weight is read whole,
-    /// in place.
+    /// in place, and the load says which. A weight kept apart that neither
+    /// a cache takes nor a window opens would be read from no memory at
+    /// all: the load is refused, naming it.
     pub fn open_unclaimed(
         &mut self,
         device: &Context,
         handles: &Handles,
+        trace: &Trace,
         claimed: &std::collections::BTreeSet<usize>,
     ) -> Result<()> {
         let unclaimed: Vec<usize> = self
@@ -535,14 +537,45 @@ impl Weights {
             .copied()
             .filter(|param| !claimed.contains(param))
             .collect();
+        let named = |param: usize| {
+            trace
+                .params
+                .get(param)
+                .map_or_else(|| format!("param {param}"), |p| p.name.clone())
+        };
+        let mut whole = Vec::new();
         for param in unclaimed {
             let handle = match self.table.0.get(param).copied().flatten() {
                 Some(WeightRow::Dense(plane)) => plane.buf,
                 Some(WeightRow::Planes(bank)) => bank.codes.buf,
-                None => continue,
+                None => {
+                    return Err(Fault::Param {
+                        name: named(param),
+                        why: "is kept apart from the mapped weights for the weight cache, \
+                              no cache shape takes it, and it has no row of the weight \
+                              table to be read whole through: it would be read from no \
+                              memory",
+                    });
+                }
             };
-            self.open_filed(device, handles, param, handle)?;
+            if self.open_filed(device, handles, param, handle)?.is_none() {
+                return Err(Fault::Param {
+                    name: named(param),
+                    why: "is kept apart from the mapped weights for the weight cache, no \
+                          cache shape takes it, and its window in the serving file does \
+                          not open: it would be read from no memory",
+                });
+            }
             self.filed.remove(&param);
+            whole.push(named(param));
+        }
+        if !whole.is_empty() {
+            tracing::info!(
+                planes = whole.len(),
+                "backend-metal: these weights were kept apart for the weight cache and no \
+                 cache shape takes them, so they are read whole, in place: {}",
+                whole.join(", ")
+            );
         }
         Ok(())
     }
@@ -1332,6 +1365,13 @@ fn warm(
         })?;
         Ok(Tensor::new(handle, place.rows, place.width, place.dtype))
     };
+    // One handle a param: a bank reads its scales and zero points through
+    // their own rows' handles, so a plane kept apart and opened later
+    // (`Weights::open_unclaimed`) is opened for the bank too.
+    let rows: Vec<Tensor> = (0..trace.params.len())
+        .map(row)
+        .collect::<std::result::Result<_, _>>()?;
+    let row = |index: usize| -> std::result::Result<Tensor, Option<String>> { Ok(rows[index]) };
     let mut table = Vec::with_capacity(places.len());
     for (index, param) in trace.params.iter().enumerate() {
         let entry = match pairings.get(param.name.as_str()) {
