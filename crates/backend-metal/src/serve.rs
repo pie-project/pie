@@ -991,7 +991,7 @@ fn place_weights(
         .iter()
         .flat_map(|cache| cache.shape.planes.iter().map(|plane| plane.param))
         .collect();
-    weights.open_unclaimed(device, &handles, &boot.trace, &claimed)?;
+    weights.open_unclaimed(device, &handles, &boot.trace, &claimed, false)?;
     handles.seal();
     Ok(Placed {
         handles,
@@ -1053,6 +1053,18 @@ fn own_row_chunks(
         }
         _ => 0,
     }
+}
+
+/// Whether a held load reads its token-id tables in place rather than
+/// seating them in its pool: where the pool, `seated` chunks with them, spans
+/// more than one buffer of `per_buffer` chunks and, `in_place` chunks
+/// without them, spans one. A pool whose kv alone spans several buffers is
+/// multi-part either way, and seats them; so does one that cannot be laid
+/// without them (`None`).
+#[must_use]
+pub(crate) fn tables_in_place(seated: u32, in_place: Option<u32>, per_buffer: u32) -> bool {
+    let parts = |chunks: u32| chunks.div_ceil(per_buffer.max(1));
+    parts(seated) > 1 && in_place.is_some_and(|chunks| parts(chunks) <= 1)
 }
 
 /// What sizes a load's chunk pool: the room it fills, the activation span
@@ -1624,6 +1636,112 @@ impl PreparedLoad<'_> {
         );
         for (_, chunks) in &mut act {
             *chunks = chunks.saturating_add(own_chunks);
+        }
+        // The per-load budget counts the buffers: a held load whose pool,
+        // seating its token-id tables, would span more than one buffer
+        // where its kv alone spans one reads them in place instead, so its
+        // paged kernels build single-part; one whose tables seat within a
+        // buffer, or whose kv alone spans several, seats them as before.
+        // Read in place, a table is an unclaimed weight read through a window
+        // of the serving file that is not copied (a fire reads a few of its
+        // rows), and the load is laid again over the same placed weights.
+        if boot.residency.weights_held() && !boot.residency.tables_in_place() {
+            let tables: Vec<&crate::store::streamed::Cache> = weight_caches
+                .iter()
+                .filter(|cache| cache.shape.kind == engine::chunk::WeightKind::Rows)
+                .collect();
+            if !tables.is_empty() {
+                let span = act.last().map_or(0, |&(_, chunks)| chunks);
+                let laid = |room: u64| {
+                    PoolRoom {
+                        rows: &rows,
+                        act: &act,
+                        page_size,
+                        context: boot.context,
+                        slots: boot.slots,
+                        room,
+                        span,
+                        tables_chunks,
+                        part_chunks,
+                        part_cap,
+                        parts_bound,
+                        addressing,
+                        adapter_plane: weights.widest_bank_plane(),
+                    }
+                    .lay()
+                    .ok()
+                    .map(|(_, _, layout)| layout.total_chunks)
+                };
+                // Read in place, a table's atoms past the floor the weights
+                // count leave the pool's room for its window.
+                let room = boot.kv_budget.unwrap_or_else(|| accounting(0).pool);
+                let atoms: u64 = tables
+                    .iter()
+                    .map(|cache| {
+                        u64::from(cache.shape.count.saturating_sub(cache.shape.floor))
+                            * cache.shape.slot_bytes
+                    })
+                    .sum();
+                let seated = laid(room);
+                let in_place = match boot.kv_budget {
+                    Some(_) => seated,
+                    None => laid(room.saturating_sub(atoms)),
+                };
+                let planes: usize = tables.iter().map(|cache| cache.shape.planes.len()).sum();
+                match seated {
+                    Some(seated) if tables_in_place(seated, in_place, part_chunks) => {
+                        tracing::info!(
+                            "{planes} token-id table planes read in place: seated, their \
+                             {atoms} bytes take the pool to {seated} chunks, past the \
+                             {part_chunks} one buffer binds, where read in place it takes {} \
+                             (one buffer)",
+                            in_place.unwrap_or(0)
+                        );
+                        boot.residency = boot.residency.clone().with_tables_in_place();
+                        drop(scratch);
+                        let (dropped, weight_caches): (Vec<_>, Vec<_>) = weight_caches
+                            .into_iter()
+                            .partition(|cache| cache.shape.kind == engine::chunk::WeightKind::Rows);
+                        for plane in dropped.iter().flat_map(|cache| cache.shape.planes.iter()) {
+                            weights.read_whole(plane.param);
+                        }
+                        drop(dropped);
+                        let claimed: std::collections::BTreeSet<usize> = weight_caches
+                            .iter()
+                            .flat_map(|cache| cache.shape.planes.iter().map(|plane| plane.param))
+                            .collect();
+                        weights.open_unclaimed(&device, &handles, &boot.trace, &claimed, true)?;
+                        return PreparedLoad {
+                            boot,
+                            device,
+                            chip,
+                            tuning,
+                            outside,
+                            keepalive,
+                            budgets,
+                            compiled,
+                            profile,
+                            placed: Some(Placed {
+                                handles,
+                                weights,
+                                ane,
+                                recipe,
+                                weight_caches,
+                            }),
+                            ruled,
+                            ane_cache,
+                            addressing,
+                        }
+                        .load();
+                    }
+                    _ => tracing::info!(
+                        "{planes} token-id table planes seated in the pool: {} chunks \
+                         seated, {} read in place, {part_chunks} a buffer",
+                        seated.unwrap_or(0),
+                        in_place.unwrap_or(0)
+                    ),
+                }
+            }
         }
         // The top rung (`crate::top`): of the rungs the requested fire size
         // offers, the one the ruling picks by the estimate from the device's
@@ -2430,7 +2548,7 @@ impl Shell {
                 // window of its own now that a miss reads it in place.
                 cache.open_files(|param, handle, grain| {
                     opened = true;
-                    weights.open_filed(device, handles, param, handle, Some(grain))
+                    weights.open_filed(device, handles, param, handle, Some(grain), false)
                 })?;
                 device.hold_resident(cache.host_slabs(), true)?;
                 cache.set_hosts_resident(true);
@@ -3876,4 +3994,28 @@ thread_local! {
 #[cfg(feature = "fault-injection")]
 pub fn fail_next_repoint() {
     FAIL_NEXT_REPOINT.with(|next| next.set(true));
+}
+
+#[cfg(test)]
+mod tables {
+    use super::tables_in_place;
+
+    /// The per-load decision for a held load's token-id tables, a buffer
+    /// of 100 chunks: read in place only where seating them is what takes
+    /// the pool past one buffer.
+    #[test]
+    fn a_table_is_read_in_place_only_where_seating_it_makes_the_pool_multi_part() {
+        // Seated within one buffer: seated.
+        assert!(!tables_in_place(100, Some(80), 100));
+        assert!(!tables_in_place(60, Some(40), 100));
+        // Seating takes the pool to two buffers, kv alone to one: in place
+        // (gemma-4-E2B on an M1 Max: 9,914 chunks seated, part 0 9,180).
+        assert!(tables_in_place(101, Some(100), 100));
+        assert!(tables_in_place(9_914, Some(7_800), 9_180));
+        // Kv alone already spans several: multi-part either way, seated.
+        assert!(!tables_in_place(250, Some(180), 100));
+        assert!(!tables_in_place(250, Some(101), 100));
+        // A pool that cannot be laid without them: seated.
+        assert!(!tables_in_place(150, None, 100));
+    }
 }

@@ -259,7 +259,18 @@ pub(crate) fn select_instantiation_key(
         };
     }
     let f32_out = matches!(kind, Kind::PlainF32);
-    format!("hipblasLt::Plan(m={m} n={rows} k={k} bias=false groups=1 f32_out={f32_out})")
+    let key = lt::plan_shape(lt::Shape {
+        m,
+        n: rows,
+        k,
+        bias: false,
+        groups: 1,
+        f32_out,
+    });
+    format!(
+        "hipblasLt::Plan(m={} n={} k={} bias={} groups={} f32_out={})",
+        key.m, key.n, key.k, key.bias, key.groups, key.f32_out
+    )
 }
 
 /// Returns whether the bias was folded into the store (only the gemv folds

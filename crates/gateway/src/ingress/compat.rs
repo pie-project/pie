@@ -224,12 +224,15 @@ fn error_body(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
-/// What the runtime says when one request's sequence can never fit: past
-/// the context one sequence holds, or more KV pages than the pool has.
+/// What the runtime says when one request can never fit: past the context one
+/// sequence holds, more KV pages than the pool has, or media/fire limits a
+/// single request cannot satisfy.
 const OVERFLOW: &[&str] = &[
     "one sequence holds on this engine",
     "KV pool exhausted by this process alone",
     "can never fit",
+    "exceeding engine limit",
+    "and cannot be cut further",
 ];
 
 /// A turn that failed because its prompt and budget do not fit is the
@@ -809,6 +812,25 @@ mod tests {
         assert_eq!(error_response(hog).status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             error_response("pipeline: this fire would grow its sequence to 9 KV page(s) (up to 144 tokens), past the 128 tokens (8 page(s)) one sequence holds on this engine").status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            error_response("pipeline: indivisible media span of 1024 token rows exceeds the 512 tokens a fire holds — this request can never fit on this engine").status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            error_response("pipeline: pass carries 17 images, exceeding engine limit 16 — this request can never fit on this engine").status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            error_response(
+                "forward request of instance 7 carries 17 images, exceeding engine limit 16"
+            )
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            error_response("pipeline: a pass of 1143 rows would run 1143 in one fire, past the 512 a fire holds, and cannot be cut further: its rows read one another").status(),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
