@@ -1479,7 +1479,7 @@ impl Pools {
             return Ok(None);
         }
         match refs {
-            Some(refs) => Ok(refs.first().copied().filter(|&slot| slot != 0)),
+            Some(refs) => Ok(refs.first().copied()),
             None => Ok(Some(
                 self.shape(FIXED)?.seat_ref(seat * self.layout.pieces)?,
             )),
