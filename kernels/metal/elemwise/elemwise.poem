@@ -10,6 +10,11 @@ def _rows(call):
 def _tg(width):
     return 128 if width <= 512 else 256
 
+# An rms row's threadgroup: a thread per four of the normed axis's
+# elements (the kernel reads them four at a time), at most 1024.
+def _rms_tg(axis):
+    return min((axis + 3) // 4, 1024)
+
 # A per-element kernel's launch: `_flat` runs `n` threads in one dimension,
 # `_cols` a thread per column (x) of each of `rows` rows (y). A kernel that
 # bounds no index gets exactly that many (its threadgroup divides the
@@ -46,6 +51,7 @@ def _metal_rmsnorm_bf16(call, dev):
     plus_one = 1 if call.attr("plus_one", False) else 0
     eps = call.attr("eps", 1e-5)
     tg = _tg(axis_size)
+    rms_tg = _rms_tg(axis_size)
     if not call.has("weight"):
         return launch(
             source = "norm.metal",
@@ -68,7 +74,7 @@ def _metal_rmsnorm_bf16(call, dev):
         source = "norm.metal",
         entry = "rms_single_row_bfloat16",
         grid = [_rows(call) * heads, 1, 1],
-        block = [tg, 1, 1],
+        block = [rms_tg, 1, 1],
         args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0],
     )
 
@@ -129,7 +135,7 @@ def _metal_residual_add_rmsnorm_bf16(call, dev):
         return None
     plus_one = 1 if call.attr("plus_one", False) else 0
     eps = call.attr("eps", 1e-5)
-    tg = _tg(w)
+    tg = _rms_tg(w)
     return launch(
         source = "norm.metal",
         entry = "residual_add_rms_single_row_bfloat16",
