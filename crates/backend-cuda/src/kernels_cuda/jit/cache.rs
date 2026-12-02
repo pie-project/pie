@@ -115,7 +115,7 @@ pub(crate) fn load(root: &Root, instantiation: &str) -> Result<Resolved, Fault> 
             "resolved a device instantiation"
         );
     }
-    resolve_function(module, function)
+    resolve_function(module, function, root.name, instantiation)
 }
 
 /// CPU-prepared cubin image plus every `(caller_index, instantiation, mangled)`
@@ -303,20 +303,33 @@ pub(crate) fn load_prepared(batch: &PreparedBatch) -> Result<Vec<(usize, Resolve
                 return Err(err);
             }
         };
-        let resolved = resolve_function_shared(module, function, out.is_empty())?;
+        let resolved = resolve_function_shared(
+            module,
+            function,
+            out.is_empty(),
+            batch.root_name,
+            instantiation,
+        )?;
         out.push((idx, resolved));
     }
     Ok(out)
 }
 
-fn resolve_function(module: dr::CUmodule, function: dr::CUfunction) -> Result<Resolved, Fault> {
-    resolve_function_shared(module, function, true)
+fn resolve_function(
+    module: dr::CUmodule,
+    function: dr::CUfunction,
+    root_name: &'static str,
+    instantiation: &str,
+) -> Result<Resolved, Fault> {
+    resolve_function_shared(module, function, true, root_name, instantiation)
 }
 
 fn resolve_function_shared(
     module: dr::CUmodule,
     function: dr::CUfunction,
     unload_on_err: bool,
+    root_name: &'static str,
+    instantiation: &str,
 ) -> Result<Resolved, Fault> {
     // Loaded now, not at its first launch (lazy loading's), which may come
     // inside a capture.
@@ -338,7 +351,7 @@ fn resolve_function_shared(
             unsafe { dr::cuModuleUnload(module) };
         }
     })?;
-    crate::kernels_cuda::tally::built();
+    crate::kernels_cuda::tally::built_named(&format!("{root_name}::{instantiation}"));
     Ok(Resolved {
         module,
         function,

@@ -159,6 +159,12 @@ impl Sparse {
         self.residency.commit();
     }
 
+    /// Asks Metal to make every allocation in the residency set resident
+    /// now, ahead of the first frame that reads it.
+    pub(crate) fn request_residency(&self) {
+        self.residency.requestResidency();
+    }
+
     pub(crate) fn event(&self) -> &Retained<ProtocolObject<dyn MTLSharedEvent>> {
         &self.event
     }

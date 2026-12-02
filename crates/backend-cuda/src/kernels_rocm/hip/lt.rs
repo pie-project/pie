@@ -334,7 +334,10 @@ pub fn waves(s: Shape) -> Result<Option<f64>, String> {
             Some(plan) => plan,
             None => {
                 let plan = Plan::build(lt, handle, s).map_err(|e| e.to_string())?;
-                crate::kernels_cuda::tally::built();
+                crate::kernels_cuda::tally::built_named(&format!(
+                    "hipblasLt::Plan(m={} n={} k={} bias={} groups={} f32_out={})",
+                    s.m, s.n, s.k, s.bias, s.groups, s.f32_out
+                ));
                 dev.plans.entry(s).or_insert(plan)
             }
         };
@@ -388,7 +391,10 @@ pub unsafe fn matmul(
         Some(plan) => plan,
         None => {
             let plan = Plan::build(lt, handle, s)?;
-            crate::kernels_cuda::tally::built();
+            crate::kernels_cuda::tally::built_named(&format!(
+                "hipblasLt::Plan(m={} n={} k={} bias={} groups={} f32_out={})",
+                s.m, s.n, s.k, s.bias, s.groups, s.f32_out
+            ));
             dev.plans.entry(s).or_insert(plan)
         }
     };

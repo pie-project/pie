@@ -173,6 +173,13 @@ impl Shell {
     /// where one does not build, so a pipeline a fire can name is built
     /// before ready or the load fails: no fire builds one after ready, and
     /// none meets one the load lacks.
+    /// Wires the pool, spans and held weights resident before ready
+    /// ([`crate::device::Context::warm_residency`]), so the first request pays no
+    /// first-submit wiring.
+    pub fn warm_residency(&self) -> Result<std::time::Duration> {
+        self.device.warm_residency()
+    }
+
     pub fn seal_pipelines(&self) -> Result<()> {
         for fire in crate::kernels_metal::runtime::fixed_pipelines(self.rs_layout.is_some()) {
             self.pipelines.warm(&self.device, fire).map_err(|fault| Fault::Device {

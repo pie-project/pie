@@ -497,11 +497,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_catalog_loads_all_65_symbols_and_all_backends_with_zero_star_files() {
+    fn builtin_catalog_loads_all_67_symbols_and_all_backends_with_zero_star_files() {
         let pats = builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 65, "expected 65 unique symbols");
+        assert_eq!(unique_syms.len(), 67, "expected 67 unique symbols");
         assert!(builtin_specs("cuda").len() >= 25);
         assert!(builtin_specs("rocm").len() >= 4);
         assert!(builtin_specs("metal").len() >= 5);

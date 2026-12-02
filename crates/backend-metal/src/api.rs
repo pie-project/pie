@@ -1180,6 +1180,11 @@ impl Engine for Metal {
             }
         };
         shell.seal_pipelines().map_err(fault)?;
+        let wired = shell.warm_residency().map_err(fault)?;
+        tracing::info!(
+            ms = wired.as_millis() as u64,
+            "metal: the residency set is wired before ready"
+        );
         tracing::info!(
             fires,
             built,

@@ -44,6 +44,8 @@ pub fn is_unconditional_pack_rule(symbol: &str) -> bool {
             | "fused.moe_sigmoid_gate_add"
             | "fused.relu2"
             | "fused.softcap"
+            | "fused.mul_scalar"
+            | "fused.silu_scaled"
             | "fused.clamp"
             | "fused.standardize"
             | "fused.snake"

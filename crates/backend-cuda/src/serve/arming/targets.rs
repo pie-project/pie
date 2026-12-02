@@ -499,7 +499,9 @@ impl Shell {
             media: self
                 .media
                 .iter()
-                .filter(|class| self.tiers.plain.contains(*class))
+                .filter(|class| {
+                    !self.decoding.contains(*class) && self.tiers.plain.contains(*class)
+                })
                 .collect(),
             wide: self
                 .decoding
@@ -529,16 +531,42 @@ impl Shell {
             patch_fold: self.patch_fold,
             idle: self.ep.is_some(),
         };
-        let mut walked = std::collections::HashSet::new();
+        let mut walked_folds = std::collections::HashSet::new();
+        let mut walked_buffered = std::collections::HashSet::new();
         let mut targets: Vec<(u32, BodySynth, Treatment)> = Vec::new();
         let mut unfireable = Vec::new();
         for (at, shape) in self.steps.shapes.iter().enumerate() {
             for bucket in self.buckets_of(shape) {
-                if !walked.insert((shape.treatment, bucket)) {
-                    continue;
-                }
+                // Folded steps cross every composition kind at each bucket
+                // (their keys name present classes, not `StepKind`). Buffered
+                // prompt/mixed steps compose ONLY at `buffered_rungs`
+                // (`Shell::stamped_bucket`), never at finer decode buckets:
+                // arming `prefill_keys`/`mixed_keys`/`wide_keys` on every
+                // `(Buffers, Decode)` bucket multiplies unreachable `~rs`/`~rss`/
+                // `~rsx` (`rs_ext`) bodies across every decode rung.
+                let arms: &[fn(&Deployment, u32, &mut Targets)] =
+                    if shape.treatment == engine::Treatment::Folds {
+                        if !walked_folds.insert(bucket) {
+                            continue;
+                        }
+                        &ARMS
+                    } else {
+                        let decode_only = shape.kind == engine::StepKind::Decode;
+                        if !walked_buffered.insert((decode_only, bucket)) {
+                            continue;
+                        }
+                        if decode_only {
+                            if deployment.prefilling.is_empty() {
+                                &[decode_keys, wide_keys]
+                            } else {
+                                &[decode_keys]
+                            }
+                        } else {
+                            &[prefill_keys, mixed_keys, wide_keys]
+                        }
+                    };
                 let mut found = Targets::default();
-                for enumerate in ARMS {
+                for enumerate in arms {
                     enumerate(&deployment, bucket, &mut found);
                 }
                 unfireable.extend(found.unfireable);
@@ -892,5 +920,67 @@ mod tests {
         };
         assert!(trace_supports_score_capture(&mk(poem_ir::Dtype::Bf16)));
         assert!(!trace_supports_score_capture(&mk(poem_ir::Dtype::E4m3)));
+    }
+
+    #[test]
+    fn buffered_decode_buckets_never_arm_prompt_or_replay_bodies_off_buffered_rungs() {
+        let deployment = Deployment {
+            ceiling: 64,
+            decode_top: 64,
+            decode_top_scored: 64,
+            patch_points: Vec::new(),
+            decoders: vec![0],
+            prefilling: vec![1],
+            drafting: Vec::new(),
+            scored: poem_ir::ClassSet::default(),
+            scored_decode_buckets: Vec::new(),
+            scored_prefill_buckets: Vec::new(),
+            switched: Vec::new(),
+            media: Vec::new(),
+            wide: vec![0, 1],
+            decoding: poem_ir::ClassSet::of([0usize]),
+            seats: 64,
+            context: 4096,
+            max_lanes: 64,
+            prefill_lanes: 0,
+            patch_fold: 1,
+            idle: false,
+        };
+        let decode_arms: &[fn(&Deployment, u32, &mut Targets)] = &[decode_keys];
+        let mut found = Targets::default();
+        for bucket in [1u32, 2, 4, 8, 16, 32] {
+            for enumerate in decode_arms {
+                enumerate(&deployment, bucket, &mut found);
+            }
+        }
+        assert!(
+            found
+                .targets
+                .iter()
+                .all(|(_, t)| matches!(t, BodySynth::Decode { .. })),
+            "non-buffered-rung decode buckets must only arm Decode bodies under Treatment::Buffers"
+        );
+        let prompt_arms: &[fn(&Deployment, u32, &mut Targets)] =
+            &[prefill_keys, mixed_keys, wide_keys];
+        let mut buffered_rung_found = Targets::default();
+        for bucket in [64u32, 512, 4096] {
+            for enumerate in prompt_arms {
+                enumerate(&deployment, bucket, &mut buffered_rung_found);
+            }
+        }
+        assert!(
+            buffered_rung_found
+                .targets
+                .iter()
+                .any(|(b, t)| *b == 64 && matches!(t, BodySynth::Prefill { .. })),
+            "buffered_rungs must still arm Prefill/Mixed/Wide bodies"
+        );
+        assert!(
+            buffered_rung_found
+                .targets
+                .iter()
+                .any(|(b, t)| *b == 4096 && matches!(t, BodySynth::Mixed { .. })),
+            "buffered_rungs must still arm Mixed bodies at top rung"
+        );
     }
 }
