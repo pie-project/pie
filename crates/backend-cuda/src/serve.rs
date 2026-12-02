@@ -213,10 +213,6 @@ pub struct Shell {
     rearming: bool,
     /// An arming narrowed to one bucket's targets (`Shell::rearm_bucket`).
     arm_only: Option<u32>,
-    /// When `arm_only` is set for `routes_by_body` candidate timing, arm only
-    /// the single `timing_target` composition at that bucket instead of every
-    /// prefill/mixed/wide/`~rsx` body in the bucket.
-    arm_timing_only: bool,
     /// The kernels each composition launches, as the size-only walk passed
     /// over them (`Shell::size_arming`), by its bucket and composition: the
     /// order arming takes within one row count (`lattice_targets`).
