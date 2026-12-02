@@ -1514,6 +1514,8 @@ pub fn emit_streamed_region(
             "    ptir_m1_execute_part({}u, status, descriptors, lane_params + {node}, {}, {}, {}, {}, {}, temporary, m4_gtid, m4_gthreads);\n",
             op.tag, slots.a0, slots.a1, slots.a2, slots.o0, slots.o1
         );
+        // Reductions dispatch and size scratch from the descriptor the shader reads.
+        let input = op.args.first().copied().unwrap_or(base);
         let plan = match kind {
             StepKind::Single if is_streamed_select(op.tag, op.pred_tag) => Plan::Select {
                 node: node_u32,
@@ -1602,9 +1604,8 @@ pub fn emit_streamed_region(
                 Plan::Single(body)
             }
             StepKind::Reduce => {
-                let input = reads.first().copied().unwrap_or(base);
                 let dtype = wire_dtype(value_types, input).unwrap_or(3);
-                let len = key_of(op.args.first().copied().unwrap_or(input));
+                let len = key_of(input);
                 let two_level = format!(
                     "    m4_reduce_two_levels({}u, {}, {}, temporary, descriptors[lane_params[{node}].a0], step.level, m4_group.x, m3_tid, m3_threads, m3_tgbuf, m4_simd_lane, m4_simd_id);\n",
                     op.tag, slots.a0, slots.o0
@@ -1625,14 +1626,14 @@ pub fn emit_streamed_region(
                     "    if (step.level == 0u) m4_gumbel_partial({}, {}, {}, {}, temporary, descriptors[lane_params[{node}].a0], descriptors[lane_params[{node}].a1], descriptors[lane_params[{node}].a2], descriptors[lane_params[{node}].imm], m4_group.x, m4_groups.x, m3_tid, m3_threads, m3_tgbuf);\n    else {{ if (m4_group.x != 0) return; m4_argmax_final(temporary, {}, descriptors[lane_params[{node}].a0], step.groups, m3_tid, m3_threads, m3_tgbuf); }}\n",
                     slots.a0, slots.a1, slots.a2, slots.o1, slots.o0
                 ),
-                input: reads.first().copied().unwrap_or(base),
+                input,
             },
             StepKind::Argmax => Plan::Argmax {
                 text: format!(
                     "    if (step.level == 0u) m4_argmax_partial({}, temporary, descriptors[lane_params[{node}].a0], m4_group.x, m4_groups.x, m3_tid, m3_threads, m3_tgbuf);\n    else {{ if (m4_group.x != 0) return; m4_argmax_final(temporary, {}, descriptors[lane_params[{node}].a0], step.groups, m3_tid, m3_threads, m3_tgbuf); }}\n",
                     slots.a0, slots.o0
                 ),
-                input: reads.first().copied().unwrap_or(base),
+                input,
             },
             StepKind::Partial => unreachable!("op_step_kind never answers Partial"),
         };
@@ -1887,12 +1888,13 @@ pub fn emit_streamed_region(
                 two_level,
             } => {
                 if *split && planes_used < split_count {
-                    if sched.open.is_none() && sched.reads_pending(&[*input]) {
+                    let source = sched.alias.resolve(*input);
+                    if sched.open.is_none() && sched.reads_pending(&[source]) {
                         sched.flush_pending();
                     }
                     sched.ensure_open(*input, StepKind::Partial, len, |o| {
                         o.len.as_ref().is_none_or(|l| l == len)
-                            && !o.prologue_writes.contains(input)
+                            && !o.prologue_writes.contains(&source)
                     });
                     sched.close_loop();
                     let plane = planes_used;
