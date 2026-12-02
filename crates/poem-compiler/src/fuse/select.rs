@@ -308,7 +308,7 @@ pub fn annotate_specs_where(
     for c in &trace.covers {
         if c.candidates
             .iter()
-            .any(|cand| matches!(cand.guard, RealizeGuard::Unconditional))
+            .any(|cand| matches!(cand.guard, RealizeGuard::Unconditional) && !cand.may_decline)
         {
             for idx in c.span.start..c.span.end {
                 if let Some(slot) = unconditionally_covered.get_mut(idx as usize) {

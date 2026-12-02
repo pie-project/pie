@@ -924,16 +924,38 @@ impl Escapes {
                 readers[v.0 as usize].push(at);
             }
         }
-        for decl in &trace.values {
-            if let Def::Merge(arms) = &decl.def {
-                for (arm, _) in arms {
-                    held[arm.0 as usize] = true;
-                }
-            }
-        }
         for output in &trace.outputs {
             for v in output.values() {
                 held[v.0 as usize] = true;
+            }
+        }
+        // Match `search::Uses::of`: a `Def::Merge` holds its arms only where
+        // something reads the merge (a node, a trace output, or another live
+        // merge), so dead desugared merges do not shatter elementwise chains.
+        let mut live: Vec<bool> = (0..trace.values.len())
+            .map(|v| !readers[v].is_empty() || held[v])
+            .collect();
+        loop {
+            let mut grew = false;
+            for (v, decl) in trace.values.iter().enumerate() {
+                if let Def::Merge(arms) = &decl.def
+                    && live[v]
+                {
+                    for (arm, _) in arms {
+                        let a = arm.0 as usize;
+                        if !held[a] {
+                            held[a] = true;
+                            grew = true;
+                        }
+                        if !live[a] {
+                            live[a] = true;
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
             }
         }
         Escapes { readers, held }

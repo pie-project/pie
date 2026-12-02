@@ -432,12 +432,26 @@ pub fn annotate_chains(
     let mut cur_pos: Vec<u32> = (0..trace.nodes.len() as u32).collect();
     for ch in formed {
         let mapped: Vec<u32> = ch.nodes.iter().map(|&n| cur_pos[n as usize]).collect();
-        // Skip chains touching nodes already claimed by an earlier Cover.
-        let touches_cover = trace
-            .covers
-            .iter()
-            .any(|c| mapped.iter().any(|&n| n >= c.span.start && n < c.span.end));
-        if touches_cover {
+        // Skip chains that cross or touch an unconditional (non-declining) cover,
+        // or partially overlap any existing cover. A chain strictly inside a
+        // `may_decline`-only cover (e.g., the elementwise tail of `fused.lse_sink`)
+        // is allowed as a laminar child so its intermediates stay elided on the
+        // fallback path and the arena does not inflate for non-elided values.
+        let blocked_by_cover = trace.covers.iter().any(|c| {
+            let inside_count = mapped
+                .iter()
+                .filter(|&&n| n >= c.span.start && n < c.span.end)
+                .count();
+            if inside_count == 0 {
+                return false;
+            }
+            let strictly_contained =
+                inside_count == mapped.len() && mapped.len() < (c.span.end - c.span.start) as usize;
+            let all_may_decline =
+                !c.candidates.is_empty() && c.candidates.iter().all(|r| r.may_decline);
+            !(strictly_contained && all_may_decline)
+        });
+        if blocked_by_cover {
             continue;
         }
         let matched: BTreeSet<usize> = mapped.iter().map(|&n| n as usize).collect();
