@@ -1938,6 +1938,14 @@ mod tests {
                             call.attrs.insert(name.into(), BoundAttr::U32(v));
                         }
                     }
+                    "fused.moe_bias_sum" => {
+                        // gpt-oss-20b: 2880 wide, four routes a row.
+                        set_slot(&mut call, "x", Dtype::Bf16, 1, 2880);
+                        set_slot(&mut call, "bias", Dtype::Bf16, 32, 2880);
+                        set_slot(&mut call, "routes", Dtype::I32, 1, 4);
+                        set_slot(&mut call, "weights", Dtype::F32, 1, 4);
+                        set_slot(&mut call, "y", Dtype::Bf16, 1, 2880);
+                    }
                     "fused.sink" | "fused.sink_rows" => {
                         set_slot(&mut call, "o", Dtype::Bf16, 16, 512);
                         set_slot(&mut call, "lse", Dtype::F32, 16, 4);

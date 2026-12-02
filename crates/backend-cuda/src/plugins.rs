@@ -5508,6 +5508,99 @@ mod rocm_attn_manifest_tests {
     use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
     use poem_ir::{BoundAttr, Dtype, KernelImpl};
 
+    /// gpt-oss-20b's decode on main's kernels: the residual norm on the
+    /// packed row kernel, the attention sink on `sink_rescale`'s math, the
+    /// experts' bias sum on `moe_bias_sum` over the placed bias bank.
+    #[test]
+    fn rocm_gpt_oss_norm_sink_and_bias_sum_take_mains_kernels() {
+        let specs = poem_compiler::kernels::builtin_specs("rocm");
+        let cfg = |sym: &str| match &specs
+            .iter()
+            .find(|s| s.symbol == sym)
+            .unwrap_or_else(|| panic!("rocm catalog missing `{sym}`"))
+            .impl_
+        {
+            KernelImpl::PoemConfigure(cfg) => cfg.clone(),
+            _ => panic!("`{sym}` must be PoemConfigure"),
+        };
+        let dev = DevSnapshot {
+            target: "rocm".to_owned(),
+            sm_major: 9,
+            sm_minor: 4,
+            sm_count: 304,
+            max_smem: 65536,
+            max_smem_optin: 65536,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
+            rows_vec: false,
+        };
+        let entry = |sym: &str, slots: &[(&str, Dtype, u32)], attrs: &[(&str, BoundAttr)]| {
+            let mut call = CallSnapshot {
+                symbol: sym.to_owned(),
+                bucket_rows: 1,
+                ..Default::default()
+            };
+            for (slot, dt, cols) in slots {
+                call.dtypes.insert((*slot).into(), *dt);
+                call.cols.insert((*slot).into(), *cols);
+            }
+            for (name, v) in attrs {
+                call.attrs.insert((*name).into(), v.clone());
+            }
+            let plan = eval_configure_variants(&cfg(sym), &call, &dev)
+                .expect("configure evaluates")
+                .unwrap_or_else(|| panic!("`{sym}` declined gpt-oss's shape"));
+            match &plan.passes[0] {
+                poem_ir::PassOp::Launch(p) => p.entry.clone(),
+                other => panic!("expected a launch, got {other:?}"),
+            }
+        };
+        let b = Dtype::Bf16;
+        assert_eq!(
+            entry(
+                "fused.residual_add_rmsnorm",
+                &[
+                    ("x", b, 2880),
+                    ("y", b, 2880),
+                    ("weight", b, 2880),
+                    ("y_out", b, 2880),
+                    ("out", b, 2880)
+                ],
+                &[("eps", BoundAttr::F32(1e-5))],
+            ),
+            "::pie::elemwise::residual_add_rmsnorm<::pie::bf16, 256, false>"
+        );
+        assert_eq!(
+            entry(
+                "fused.sink",
+                &[
+                    ("o", b, 64 * 64),
+                    ("lse", Dtype::F32, 64),
+                    ("sink", b, 64),
+                    ("y", b, 64 * 64)
+                ],
+                &[("head_dim", BoundAttr::U32(64))],
+            ),
+            "::pie::attn::pie_sink_rescale<::pie::bf16, ::pie::bf16, 8>"
+        );
+        assert_eq!(
+            entry(
+                "fused.moe_bias_sum",
+                &[
+                    ("x", b, 2880),
+                    ("bias", b, 2880),
+                    ("routes", Dtype::I32, 4),
+                    ("weights", Dtype::F32, 4),
+                    ("y", b, 2880)
+                ],
+                &[],
+            ),
+            "::pie::linear::moe_bias_sum<::pie::bf16>"
+        );
+    }
+
     #[test]
     fn rocm_attn_paged_decode_selects_mfma_and_prefill_selects_mfma_with_k1_fallback() {
         let specs = poem_compiler::kernels::builtin_specs("rocm");

@@ -1379,3 +1379,43 @@ kernel(
         variant(when = {"q.dtype": dtype.bf16}, configure = _rocm_selected_attn),
     ],
 )
+
+# ---------------------------------------------------------------------------
+# An attention's rows rescaled by its sinks after its log-sum-exp landed
+# (`fused.sink`, gpt-oss's): main's `sink_rescale` (`attention.hip`), read
+# from `o` and landed in `y` (`pie_sink_rescale`), V elements a thread over
+# blocks of 256 as `kernels_rocm::attn::per_head_elementwise` launched it.
+# Unfused, the sink ran as nine kernels a layer (fills, row chains, a select).
+# ---------------------------------------------------------------------------
+def _rocm_sink(call, dev):
+    hd = call.attr("head_dim", 0)
+    w = call.cols("o")
+    if hd <= 0 or w <= 0 or w % hd != 0 or call.dtype("lse") != dtype.f32:
+        return None
+    if call.dtype("sink") == dtype.f32:
+        s = "float"
+    elif call.dtype("sink") == dtype.bf16:
+        s = "::pie::bf16"
+    else:
+        return None
+    heads = w // hd
+    vec = 8 if hd % 8 == 0 else 1
+    threads = heads * hd // vec
+    rows = max(call.bucket_rows, 1)
+    return launch(
+        source = "attention.hip",
+        entry = "::pie::attn::pie_sink_rescale<::pie::bf16, {}, {}>".format(s, vec),
+        grid = [rows, (threads + 255) // 256, 1],
+        block = [256, 1, 1],
+        args = [IN("o"), IN("lse"), IN("sink", offset = False), OUT("y"), i32_val(rows), i32_val(heads), i32_val(hd), WINDOW],
+    )
+
+# Annotated with the other pre covers: as a post-chain leaf the row chains
+# claimed the sink's nodes first.
+kernel(
+    "fused.sink",
+    target = "rocm",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"o.dtype": dtype.bf16}, configure = _rocm_sink)],
+)
