@@ -2968,12 +2968,6 @@ impl Shell {
                         .to_string(),
                 ));
             } else if let Some(fold) = seated.window {
-                // `own_row_chunks` reserves own-row pages for one snapshotting
-                // lane: the runtime fires a snapshotting lane alone.
-                debug_assert!(
-                    seated.rs_snapshots.is_empty() || lanes.len() == 1,
-                    "a snapshotting fire seats one lane"
-                );
                 let port_fold = ports.as_ref().and_then(engine::ports::LanePorts::fold);
                 self.windowed_pages(k, seated, fold, port_fold, have, row.rows)?
             } else if seated.ring.is_some() {

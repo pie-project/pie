@@ -986,9 +986,10 @@ fn rs_rooms(
 /// past what its ring keeps for its queries lie in window-slot pages at the
 /// range's very top, whole chunks every rung's carve holds, so the page grid
 /// runs from each chunk's start. As many as the widest rung's rows take, two
-/// boundary pages per lane that takes any (a snapshotting lane, or one of
-/// more than `R - W + 1` rows), an arm each; and a chunk past them for the
-/// scratch page a fold-less lane names. None on a load without a ring.
+/// boundary pages per lane that takes any, an arm each; and a chunk past
+/// them for the scratch page a fold-less lane names. On a load that can
+/// snapshot, even a fire of short lanes can stage pages for every lane.
+/// None on a load without a ring.
 fn own_row_chunks(
     rows: &crate::store::Rows,
     rungs: &[(u32, poem_compiler::ArenaMap)],
@@ -1002,9 +1003,12 @@ fn own_row_chunks(
             let per_chunk = (rows.chunk_bytes / window.bytes).max(1);
             let widest = u64::from(rungs.last().map_or(0, |(tokens, _)| *tokens));
             let ring = crate::chunks::MetalRing::rows(window.rows, page);
-            let past = u64::from(ring.saturating_sub(window.rows)) + 2;
+            let past = if snapshots {
+                1
+            } else {
+                u64::from(ring.saturating_sub(window.rows)) + 2
+            };
             let lanes = (widest / past).min(u64::from(max_lanes));
-            let lanes = if snapshots { lanes.max(1) } else { lanes };
             let pages = (widest.div_ceil(u64::from(page)) + 2 * lanes) * arms;
             u32::try_from(pages.div_ceil(per_chunk) + 1).unwrap_or(u32::MAX)
         }
