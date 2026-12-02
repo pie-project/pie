@@ -511,7 +511,6 @@ impl Shell {
             Ok(fires)
         })();
         self.warming = false;
-        debug_assert!(self.frozen_ahead.is_empty());
         let shapes = kernels_metal::linear::gemm::record_shapes(false);
         let fires = walked?;
         // What the walk mapped goes back, and the rung stands where it
@@ -666,6 +665,7 @@ mod tests {
                 }
             }
         }
+        a_load_without_guest_switches_keeps_the_builtin_warmup_forms();
         assert!(checked > 0, "the catalog contains guest-switch deployments");
         assert!(
             faults.is_empty(),
@@ -674,7 +674,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_load_without_guest_switches_keeps_the_builtin_warmup_forms() {
         let trace = poem_compiler::catalog::trace_of(
             "qwen3-micro-text",

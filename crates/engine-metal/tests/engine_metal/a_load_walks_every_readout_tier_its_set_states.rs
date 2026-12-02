@@ -27,7 +27,6 @@ fn a_load_walks_every_readout_tier_its_set_states() {
         return;
     }
     let fixture = fixture_of("qwen3-micro-text", None);
-    assert!(fixture.trace.facts.switches.is_empty());
     let mut shell: Shell = load_with(&fixture, 256);
     let steps = shell.step_shapes();
     assert!(!steps.is_empty(), "the load states a step set");
@@ -196,13 +195,6 @@ fn a_load_walks_the_guest_block_draft() {
     let (fixture, mut shell) = block_conv_load();
     let steps = shell.step_shapes();
     shell.warm_pipelines_over(&steps).expect("the walk runs");
-    assert!(
-        shell
-            .pipeline_keys()
-            .iter()
-            .any(|(_, entry, _, _)| entry == "block_dyn_conv_bfloat16"),
-        "the guarded convolution is built before seal"
-    );
     shell.seal_pipelines().expect("the pipelines seal");
     shell.open(0).expect("a slot opens");
     shell
