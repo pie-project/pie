@@ -1864,15 +1864,8 @@ impl PreparedLoad<'_> {
                     cache.shape.name, cache.shape.count, cache.shape.kind
                 )));
             }
-            let ring_bytes: u64 = weight_caches
-                .iter()
-                .zip(&ring)
-                .filter(|(_, ringed)| **ringed)
-                .map(|(cache, _)| crate::store::streamed::Cache::ring_bytes_for(&cache.shape))
-                .sum();
-            let ring_chunks =
-                u32::try_from(ring_bytes.div_ceil(rows.chunk_bytes.max(1))).unwrap_or(u32::MAX);
-            model_bytes.set(model_bytes.get() + u64::from(ring_chunks) * rows.chunk_bytes);
+            // The rings lie in the pool's tables run, which the pool's bytes
+            // count already: they are not the model's bytes too.
             for (cache, _) in weight_caches.iter().zip(&ring).filter(|(_, r)| **r) {
                 tracing::info!(
                     "{}: ring-filled, a ring of {} slots of {} bytes: the pool cannot seat its {} \
