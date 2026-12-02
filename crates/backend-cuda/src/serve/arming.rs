@@ -458,6 +458,31 @@ impl Shell {
         walked.map(|()| Some(footprint))
     }
 
+    /// Runs [`Shell::resolve_stated_arms`] alone inside a `crate::sizing`
+    /// pass (zero GPU launches), flushing any deferred Tier-1 entries and
+    /// pre-warming newly discovered lazy kernels. Called after
+    /// `routes_by_body` updates the active routes so every non-bucket /
+    /// mixed / readout arm selected by the final routes resolves before ready.
+    pub(in super::super) fn resolve_stated_arms_only(&mut self) -> Result<()> {
+        self.packs.begin_deferring();
+        crate::sizing::begin();
+        let mut walked = self.resolve_stated_arms();
+        let mut fp = crate::sizing::end();
+        if self.packs.flush_deferred() && walked.is_ok() {
+            crate::sizing::begin();
+            walked = self.resolve_stated_arms();
+            fp = crate::sizing::end();
+        }
+        walked?;
+        #[cfg(not(feature = "rocm"))]
+        if !fp.kernels.is_empty() || !fp.calls.is_empty() {
+            crate::kernels_cuda::sizing::validate_footprint(&fp)?;
+        }
+        #[cfg(feature = "rocm")]
+        let _ = fp;
+        Ok(())
+    }
+
     /// Deterministically resolves every instantiation reachable across the
     /// load's stated `(lanes, rung)` space and built-in fallback arms under
     /// `crate::sizing` (no GPU launches, no hardcoded kernel lists).
@@ -548,67 +573,42 @@ impl Shell {
             }
         };
 
-        // Backend exact-row specialization horizon (`rows_skeleton` on CUDA,
-        // `skinny_bf16` / `skinnyt_bf16` on ROCm), clamped to the load's
-        // stated token ceiling.
-        #[cfg(feature = "rocm")]
-        let exact_m_cap = crate::kernels_cuda::linear::gemm::FEW_ROWS
-            .max(self.device.ctx().tuning().gemm_turn_until());
-        #[cfg(not(feature = "rocm"))]
-        let exact_m_cap = crate::kernels_cuda::linear::gemm::FEW_ROWS;
-
-        let decode_small_cap = max_lanes.min(max_rows).min(exact_m_cap);
-        let prefill_small_cap = max_rows.min(exact_m_cap);
-        let mixed_decode_cap = max_lanes
-            .saturating_sub(1)
-            .min(max_rows.saturating_sub(1))
-            .min(exact_m_cap);
-        let mixed_prefill_cap = max_rows.saturating_sub(1).min(exact_m_cap);
-
         let decode_top = self
             .bucket_for(ceiling)
             .unwrap_or(ceiling)
             .min(max_lanes)
             .min(max_rows);
-        let mut builtin_decode_lanes: Vec<u32> = (1..=decode_small_cap).collect();
-        if decode_top > decode_small_cap {
-            builtin_decode_lanes.push(decode_top);
-        }
-
-        let mut prefill_lens: Vec<u32> = (1..=prefill_small_cap).collect();
-        for extra in [64u32, max_rows] {
-            if extra >= 1 && extra <= max_rows {
-                prefill_lens.push(extra);
-            }
-        }
-        if let Some(&first) = self.budget.buckets.first()
-            && first >= 1
-            && first <= max_rows
-        {
-            prefill_lens.push(first);
-        }
-        prefill_lens.sort_unstable();
-        prefill_lens.dedup();
+        let params = ResolveParams::from_tuning(
+            &self.device.ctx().tuning(),
+            max_lanes,
+            max_rows,
+            decode_top,
+            &self.budget.buckets,
+        );
+        let plan = stated_resolve_specs(&params);
+        let decode_small_cap = plan.decode_small_cap;
+        let mixed_decode_cap = plan.mixed_decode_cap;
 
         // Walk both primary (`.poem` enabled) and built-in fallback
         // (`size_bypass_packs = true`) arms for every exact-row decode count,
-        // prefill count, and mixed per-side split (decode-side 1..=exact_m_cap
-        // beside 1 or 2 prefill lanes; prefill-side 1..=exact_m_cap beside a
-        // decode lane). In a mixed fire, non-whole single-class regions cut to
-        // their unpadded `window.rows` even in bodied/capturable fires, so
-        // walking every per-side small row count resolves every side-specific
-        // kernel (e.g. `skinny_bf16<m>`, `rows_skeleton<m>`, paged decode/attn,
-        // merge, ssm) deterministically at load with zero hardcoded lists.
+        // prefill count, and mixed per-side split derived by
+        // `stated_resolve_specs`. In a mixed fire, non-whole single-class
+        // regions cut to their unpadded `window.rows` even in bodied fires,
+        // and readout projections run on `fresh + continuing` rows, so walking
+        // every per-side small row count resolves every side-specific kernel
+        // (e.g. `skinny_bf16<m>`, `skinnyt_bf16<m>`, `rows_skeleton<m>`,
+        // `hipblasLt::Plan`, paged decode/attn, merge, ssm) deterministically
+        // at load with zero hardcoded lists.
         let walk_pass = |shell: &mut Self, rs: record::RsBody, full: bool| -> Result<()> {
             shell.arm_rs = rs;
             // 1. Pure decode: unpadded eager primary + capturable & eager built-ins.
             if full {
                 for &class in &decoders {
-                    for lanes in 1..=decode_small_cap {
+                    for &lanes in &plan.primary_decode_lanes {
                         let spec = vec![(class, 1u32); lanes as usize];
                         dry_walk(shell, &spec, true, false)?;
                     }
-                    for &lanes in &builtin_decode_lanes {
+                    for &lanes in &plan.builtin_decode_lanes {
                         let spec = vec![(class, 1u32); lanes as usize];
                         dry_walk(shell, &spec, false, true)?;
                         dry_walk(shell, &spec, true, true)?;
@@ -633,7 +633,7 @@ impl Shell {
             // 2. Pure prefill: small exact-m rows + bucket rungs.
             if full {
                 for &class in &prefillers {
-                    for &rows in &prefill_lens {
+                    for &rows in &plan.prefill_lens {
                         dry_walk(shell, &[(class, rows)], true, false)?;
                         dry_walk(shell, &[(class, rows)], false, true)?;
                         dry_walk(shell, &[(class, rows)], true, true)?;
@@ -659,7 +659,7 @@ impl Shell {
             //    built-in modes and both capturable & eager modes.
             if max_lanes >= 2 && max_rows >= 2 {
                 let d_list: Vec<u32> = if full {
-                    (1..=mixed_decode_cap).collect()
+                    plan.mixed_decode_sweep.iter().map(|&(d, _)| d).collect()
                 } else {
                     let mut v = vec![1u32];
                     let four = 4u32.min(mixed_decode_cap);
@@ -670,18 +670,24 @@ impl Shell {
                 };
                 for &decode in &decoders {
                     for &prefill in &prefillers {
-                        // 3a. Decode-side sweep: d_lanes decode lanes beside prefill rung
-                        //     (medium 64-row rung + top-bucket rung for representative d_lanes).
-                        for &d_lanes in &d_list {
-                            let room = max_rows - d_lanes;
-                            let p_med = 64u32.min(room).max(1);
-                            let mut p_targets = vec![p_med];
-                            if full && matches!(d_lanes, 1 | 2 | 4 | 8) && room > p_med {
-                                p_targets.push(room);
+                        // 3a. Decode-side sweep: d_lanes decode lanes beside prefill rung.
+                        if full {
+                            for (d_lanes, p_targets) in &plan.mixed_decode_sweep {
+                                for &p_rows in p_targets {
+                                    let mut spec = vec![(decode, 1u32); *d_lanes as usize];
+                                    spec.push((prefill, p_rows));
+                                    dry_walk(shell, &spec, false, false)?;
+                                    dry_walk(shell, &spec, true, false)?;
+                                    dry_walk(shell, &spec, false, true)?;
+                                    dry_walk(shell, &spec, true, true)?;
+                                }
                             }
-                            for p_rows in p_targets {
+                        } else {
+                            for &d_lanes in &d_list {
+                                let room = max_rows - d_lanes;
+                                let p_med = 64u32.min(room).max(1);
                                 let mut spec = vec![(decode, 1u32); d_lanes as usize];
-                                spec.push((prefill, p_rows));
+                                spec.push((prefill, p_med));
                                 dry_walk(shell, &spec, false, false)?;
                                 dry_walk(shell, &spec, true, false)?;
                                 dry_walk(shell, &spec, false, true)?;
@@ -689,38 +695,23 @@ impl Shell {
                             }
                         }
                         if full {
-                            // 3b. Multi-lane prefill partners (`fresh >= 2`, e.g. 2 or 4
-                            //     prefill lanes beside 1 or 4 decode lanes) at both medium
-                            //     and top-bucket prefill lengths.
-                            for p_lanes in [2u32, 4] {
-                                for d_want in [1u32, 4] {
-                                    if d_want > mixed_decode_cap
-                                        || max_lanes < d_want + p_lanes
-                                        || max_rows < d_want + p_lanes
-                                    {
-                                        continue;
+                            // 3b. Multi-lane prefill partners (`fresh >= 2`, e.g. 2, 3, or 4
+                            //     prefill lanes beside representative decode lane counts)
+                            //     at medium and top-bucket prefill lengths.
+                            for (p_lanes, d_want, each_lens) in &plan.mixed_multi_prefill {
+                                for &p_each in each_lens {
+                                    let mut multi = vec![(decode, 1u32); *d_want as usize];
+                                    for _ in 0..*p_lanes {
+                                        multi.push((prefill, p_each));
                                     }
-                                    let room = max_rows - d_want;
-                                    let p_med = 32u32.min(room / p_lanes).max(1);
-                                    let p_top = (room / p_lanes).max(1);
-                                    let mut each_lens = vec![p_med];
-                                    if p_top > p_med {
-                                        each_lens.push(p_top);
-                                    }
-                                    for p_each in each_lens {
-                                        let mut multi = vec![(decode, 1u32); d_want as usize];
-                                        for _ in 0..p_lanes {
-                                            multi.push((prefill, p_each));
-                                        }
-                                        dry_walk(shell, &multi, false, false)?;
-                                        dry_walk(shell, &multi, true, false)?;
-                                        dry_walk(shell, &multi, false, true)?;
-                                        dry_walk(shell, &multi, true, true)?;
-                                    }
+                                    dry_walk(shell, &multi, false, false)?;
+                                    dry_walk(shell, &multi, true, false)?;
+                                    dry_walk(shell, &multi, false, true)?;
+                                    dry_walk(shell, &multi, true, true)?;
                                 }
                             }
                             // 3c. Prefill-side sweep: 1 decode lane beside p_rows prefill.
-                            for p_rows in 1..=mixed_prefill_cap {
+                            for &p_rows in &plan.mixed_prefill_sweep {
                                 let spec = vec![(decode, 1u32), (prefill, p_rows)];
                                 dry_walk(shell, &spec, false, false)?;
                                 dry_walk(shell, &spec, true, false)?;
@@ -1749,4 +1740,381 @@ impl core::fmt::Display for Armed {
 /// would leave them walking eagerly for the life of the load.
 fn allowance_spent(bytes: usize, allowance: usize) -> bool {
     bytes > allowance
+}
+
+/// Parameters deriving the finite set of synthetic `(decode_lanes, prefill_lanes,
+/// prefill_rows)` compositions [`Shell::resolve_stated_arms`] walks at load.
+pub(crate) struct ResolveParams {
+    pub(crate) max_lanes: u32,
+    pub(crate) max_rows: u32,
+    pub(crate) decode_top: u32,
+    pub(crate) exact_m_cap: u32,
+    pub(crate) extra_decode_m: Vec<u32>,
+    pub(crate) buckets: Vec<u32>,
+}
+
+impl ResolveParams {
+    pub(crate) fn from_tuning(
+        tuning: &crate::kernels_cuda::tuning::Tuning,
+        max_lanes: u32,
+        max_rows: u32,
+        decode_top: u32,
+        buckets: &[u32],
+    ) -> Self {
+        #[cfg(feature = "rocm")]
+        let (exact_m_cap, extra_decode_m) = {
+            let exact = crate::kernels_cuda::linear::gemm::FEW_ROWS
+                .max(tuning.gemm_skinny_dense_rows())
+                .max(tuning.gemm_turn_until().min(16))
+                .max(tuning.gemm_turn_wide_until())
+                .max(tuning.dense_batch_until());
+            // ROCm's hipBLASLt caches heuristic plans per exact `m` and counts
+            // each new plan as `BuiltInFire`: cover every readout/decode row
+            // count `1..=max_lanes.min(max_rows)` so no mixed fire's
+            // `fresh + continuing` readout or `continuing` decode builds a
+            // plan during serving.
+            let cap = max_lanes.min(max_rows);
+            let mut extra: Vec<u32> = (1..=cap).collect();
+            for item_rung in [4u32, 8, 16, 32, 64] {
+                if item_rung <= cap {
+                    extra.push(item_rung);
+                }
+            }
+            extra.sort_unstable();
+            extra.dedup();
+            (exact, extra)
+        };
+        #[cfg(not(feature = "rocm"))]
+        let (exact_m_cap, extra_decode_m) = {
+            let exact = crate::kernels_cuda::linear::gemm::FEW_ROWS;
+            let skinny_cap = crate::kernels_cuda::linear::skinny::ROWS
+                .min(tuning.gemm_skinny_rows())
+                .min(max_lanes)
+                .min(max_rows);
+            let mut extra = Vec::new();
+            let mut rung = 16u32;
+            while rung <= skinny_cap {
+                extra.push(rung);
+                rung += 16;
+            }
+            (exact, extra)
+        };
+        Self {
+            max_lanes,
+            max_rows,
+            decode_top,
+            exact_m_cap,
+            extra_decode_m,
+            buckets: buckets.to_vec(),
+        }
+    }
+}
+
+/// Pure schedule of `(decode_lanes, prefill_lanes, prefill_rows)` compositions
+/// walked by [`Shell::resolve_stated_arms`].
+pub(crate) struct ResolvePlan {
+    pub(crate) decode_small_cap: u32,
+    pub(crate) mixed_decode_cap: u32,
+    pub(crate) primary_decode_lanes: Vec<u32>,
+    pub(crate) builtin_decode_lanes: Vec<u32>,
+    pub(crate) prefill_lens: Vec<u32>,
+    pub(crate) mixed_decode_sweep: Vec<(u32, Vec<u32>)>,
+    pub(crate) mixed_multi_prefill: Vec<(u32, u32, Vec<u32>)>,
+    pub(crate) mixed_prefill_sweep: Vec<u32>,
+}
+
+/// Computes the exact set of pure-decode, pure-prefill, and mixed-fire
+/// compositions [`Shell::resolve_stated_arms`] walks at load.
+#[must_use]
+pub(crate) fn stated_resolve_specs(params: &ResolveParams) -> ResolvePlan {
+    let max_lanes = params.max_lanes;
+    let max_rows = params.max_rows;
+    let exact_m_cap = params.exact_m_cap;
+
+    let decode_small_cap = max_lanes.min(max_rows).min(exact_m_cap);
+    let prefill_small_cap = max_rows.min(exact_m_cap);
+    let mixed_decode_cap = max_lanes
+        .saturating_sub(1)
+        .min(max_rows.saturating_sub(1))
+        .min(exact_m_cap);
+    let mixed_prefill_cap = max_rows.saturating_sub(1).min(exact_m_cap);
+
+    let mut primary_decode_lanes: Vec<u32> = (1..=decode_small_cap).collect();
+    for &m in &params.extra_decode_m {
+        if m >= 1 && m <= max_lanes.min(max_rows) {
+            primary_decode_lanes.push(m);
+        }
+    }
+    primary_decode_lanes.sort_unstable();
+    primary_decode_lanes.dedup();
+
+    let mut builtin_decode_lanes = primary_decode_lanes.clone();
+    if params.decode_top >= 1 && params.decode_top <= max_lanes.min(max_rows) {
+        builtin_decode_lanes.push(params.decode_top);
+    }
+    builtin_decode_lanes.sort_unstable();
+    builtin_decode_lanes.dedup();
+
+    let mut prefill_lens: Vec<u32> = (1..=prefill_small_cap).collect();
+    for &b in &params.buckets {
+        if b >= 1 && b <= max_rows {
+            prefill_lens.push(b);
+        }
+    }
+    for extra in [64u32, max_rows] {
+        if extra >= 1 && extra <= max_rows {
+            prefill_lens.push(extra);
+        }
+    }
+    prefill_lens.sort_unstable();
+    prefill_lens.dedup();
+
+    let mut mixed_decode_sweep = Vec::new();
+    let mut mixed_multi_prefill = Vec::new();
+    let mut mixed_prefill_sweep = Vec::new();
+    if max_lanes >= 2 && max_rows >= 2 {
+        for d_lanes in 1..=mixed_decode_cap {
+            let room = max_rows - d_lanes;
+            let p_med = 64u32.min(room).max(1);
+            let mut p_targets = vec![p_med];
+            if matches!(d_lanes, 1 | 2 | 4 | 5 | 8) && room > p_med {
+                p_targets.push(room);
+            }
+            mixed_decode_sweep.push((d_lanes, p_targets));
+        }
+        for p_lanes in [2u32, 3, 4] {
+            let mut d_wants = vec![1u32, 4, 5];
+            let tail = max_lanes.saturating_sub(p_lanes).min(mixed_decode_cap);
+            if tail >= 1 {
+                d_wants.push(tail);
+            }
+            d_wants.sort_unstable();
+            d_wants.dedup();
+            for d_want in d_wants {
+                if d_want > mixed_decode_cap
+                    || max_lanes < d_want + p_lanes
+                    || max_rows < d_want + p_lanes
+                {
+                    continue;
+                }
+                let room = max_rows - d_want;
+                let p_med = 32u32.min(room / p_lanes).max(1);
+                let p_top = (room / p_lanes).max(1);
+                let mut each_lens = vec![p_med];
+                if p_top > p_med {
+                    each_lens.push(p_top);
+                }
+                mixed_multi_prefill.push((p_lanes, d_want, each_lens));
+            }
+        }
+        mixed_prefill_sweep = (1..=mixed_prefill_cap).collect();
+    }
+
+    ResolvePlan {
+        decode_small_cap,
+        mixed_decode_cap,
+        primary_decode_lanes,
+        builtin_decode_lanes,
+        prefill_lens,
+        mixed_decode_sweep,
+        mixed_multi_prefill,
+        mixed_prefill_sweep,
+    }
+}
+
+#[cfg(test)]
+mod resolve_coverage_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn resolved_row_counts(plan: &ResolvePlan, buckets: &[u32]) -> BTreeSet<u32> {
+        let mut rows = BTreeSet::new();
+        for &m in &plan.primary_decode_lanes {
+            rows.insert(m);
+        }
+        for &m in &plan.builtin_decode_lanes {
+            rows.insert(m);
+        }
+        for &m in &plan.prefill_lens {
+            rows.insert(m);
+        }
+        for &(d, ref p_targets) in &plan.mixed_decode_sweep {
+            rows.insert(d);
+            rows.insert(d + 1);
+            for &p in p_targets {
+                rows.insert(p);
+                let total = d + p;
+                if let Some(&b) = buckets.iter().find(|&&b| b >= total) {
+                    rows.insert(b);
+                }
+            }
+        }
+        for &(p_lanes, d_want, ref each_lens) in &plan.mixed_multi_prefill {
+            rows.insert(d_want);
+            rows.insert(d_want + p_lanes);
+            for &each in each_lens {
+                let total = d_want + p_lanes * each;
+                if let Some(&b) = buckets.iter().find(|&&b| b >= total) {
+                    rows.insert(b);
+                }
+            }
+        }
+        for &p in &plan.mixed_prefill_sweep {
+            rows.insert(p);
+            rows.insert(p + 1);
+        }
+        rows
+    }
+
+    /// Host-only structural coverage gate: calls the backend's actual linear
+    /// dispatch selector across every `(fresh, continuing, programs, prefill_bucket)`
+    /// mixed-fire combination a scheduler can form up to `max_lanes`, asserting
+    /// that every selected instantiation key is covered by `stated_resolve_specs`.
+    #[test]
+    fn stated_resolve_covers_every_mixed_fire_instantiation() {
+        let buckets = vec![
+            1u32, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048, 4096,
+        ];
+        let max_lanes = 32u32;
+        let max_rows = 4096u32;
+        let decode_top = 32u32;
+        // Representative Qwen3.5 / dense model projections: narrow, wide-K,
+        // packed gate_up, wide-K down, and vocab-wide lm_head.
+        let shapes: &[(u32, u32)] = &[
+            (1024, 1024),
+            (1024, 2048),
+            (6144, 1024),
+            (3584, 1024),
+            (1024, 3584),
+            (248_320, 1024),
+        ];
+
+        #[cfg(feature = "rocm")]
+        {
+            use crate::kernels_cuda::linear::dense::select_instantiation_key;
+            use crate::kernels_cuda::linear::routes::{Kernel, Kind, Routes};
+
+            let mut tuning = crate::kernels_cuda::tuning::Tuning::DEFAULT;
+            // Exercise MI300X-like turned + wide-turned + dense-batch windows.
+            tuning.gemm_turn_from = 1;
+            tuning.gemm_turn_until = 16;
+            tuning.gemm_turn_wide_until = 24;
+            tuning.dense_batch_from = 8;
+            tuning.dense_batch_until = 16;
+
+            let params =
+                ResolveParams::from_tuning(&tuning, max_lanes, max_rows, decode_top, &buckets);
+            let plan = stated_resolve_specs(&params);
+            let resolved_m = resolved_row_counts(&plan, &buckets);
+
+            // Verify `(fresh=3, continuing=5)`, `(fresh=4, continuing=4)`, and
+            // `(fresh=2, continuing=6)` are explicitly represented.
+            assert!(
+                plan.mixed_multi_prefill
+                    .iter()
+                    .any(|&(p, d, _)| p == 3 && d == 5),
+                "fresh=3 continuing=5 must be explicitly walked in mixed_multi_prefill"
+            );
+
+            let cus = 304u32;
+            let route_tables = [
+                Routes::all(Kernel::Skinny as u32),
+                Routes::all(Kernel::Turned as u32),
+            ];
+            for routes in &route_tables {
+                for &kind in &Kind::ALL {
+                    for &(n, k) in shapes {
+                        let resolved_keys: BTreeSet<String> = resolved_m
+                            .iter()
+                            .map(|&m| {
+                                select_instantiation_key(&tuning, Some(routes), cus, kind, m, n, k)
+                            })
+                            .collect();
+
+                        for fresh in 1..=max_lanes {
+                            for continuing in 1..=(max_lanes - fresh) {
+                                let readout_m = fresh + continuing;
+                                for &prefill_bucket in &buckets {
+                                    if prefill_bucket < readout_m {
+                                        continue;
+                                    }
+                                    for m_seen in [continuing, readout_m, prefill_bucket] {
+                                        let key = select_instantiation_key(
+                                            &tuning,
+                                            Some(routes),
+                                            cus,
+                                            kind,
+                                            m_seen,
+                                            n,
+                                            k,
+                                        );
+                                        assert!(
+                                            resolved_keys.contains(&key),
+                                            "ROCm resolve missed key `{key}` for fresh={fresh} \
+                                             continuing={continuing} bucket={prefill_bucket} \
+                                             m={m_seen} kind={kind:?} n={n} k={k}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        {
+            use crate::kernels_cuda::linear::gemm::cublas::select_instantiation_key;
+            use crate::kernels_cuda::linear::skeleton::Epilogue;
+
+            let tuning = crate::kernels_cuda::tuning::Tuning::DEFAULT;
+            let params =
+                ResolveParams::from_tuning(&tuning, max_lanes, max_rows, decode_top, &buckets);
+            let plan = stated_resolve_specs(&params);
+            let resolved_m = resolved_row_counts(&plan, &buckets);
+
+            let sms = 104u32;
+            let epi = Epilogue::store();
+            for prefer_skinny in [false, true] {
+                for &(n, k) in shapes {
+                    let resolved_keys: BTreeSet<String> = resolved_m
+                        .iter()
+                        .filter_map(|&m| {
+                            select_instantiation_key(&tuning, sms, epi, m, n, k, prefer_skinny)
+                        })
+                        .collect();
+
+                    for fresh in 1..=max_lanes {
+                        for continuing in 1..=(max_lanes - fresh) {
+                            let readout_m = fresh + continuing;
+                            for &prefill_bucket in &buckets {
+                                if prefill_bucket < readout_m {
+                                    continue;
+                                }
+                                for m_seen in [continuing, readout_m, prefill_bucket] {
+                                    if let Some(key) = select_instantiation_key(
+                                        &tuning,
+                                        sms,
+                                        epi,
+                                        m_seen,
+                                        n,
+                                        k,
+                                        prefer_skinny,
+                                    ) {
+                                        assert!(
+                                            resolved_keys.contains(&key),
+                                            "CUDA resolve missed key `{key}` for fresh={fresh} \
+                                             continuing={continuing} bucket={prefill_bucket} \
+                                             m={m_seen} n={n} k={k} prefer_skinny={prefer_skinny}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -58,6 +58,11 @@ impl Shell {
             );
             return Ok(());
         }
+        // `routes_by_body` only re-armed bucketed decode bodies under the new
+        // winning routes; re-run stated-arm resolution under `sizing` so every
+        // non-bucket, mixed, readout, and epilogue arm chosen by the final
+        // routes resolves before ready.
+        self.resolve_stated_arms_only()?;
         self.measured.push(format!(
             "product_ns ({} decode product times)",
             measured.len()

@@ -312,7 +312,7 @@ pub(crate) enum SkinnyEpilogue {
 }
 
 impl SkinnyEpilogue {
-    const fn code(self) -> u32 {
+    pub(crate) const fn code(self) -> u32 {
         match self {
             Self::Store => 0,
             Self::Swiglu => 1,
@@ -618,15 +618,15 @@ fn skinny_launch(
     }
 }
 
-/// The skinny kernel `plan` walks `m` rows of K `k` on with `epilogue`, its
-/// block's wavefronts and its dynamic LDS bytes.
-fn skinny_kernel(
+/// The skinny kernel symbol, block wavefronts, and dynamic LDS bytes for `plan`
+/// walking `m` rows of K `k` with `epilogue`.
+pub(crate) fn skinny_kernel_symbol(
     m: i32,
     k: i32,
     epilogue: SkinnyEpilogue,
     plan: SkinnyPlan,
     normed: bool,
-) -> Result<(&'static crate::kernels_cuda::jit::Kernel, u32, u32), Error> {
+) -> Result<(String, u32, u32), Error> {
     const OP: &str = "linear.skinny";
     let (mu, ku) = (m.unsigned_abs(), k.unsigned_abs());
     let SkinnyPlan {
@@ -674,6 +674,19 @@ fn skinny_kernel(
         )
     };
     let smem = if act_global { red } else { staged + red };
+    Ok((symbol, block_waves, smem))
+}
+
+/// The skinny kernel `plan` walks `m` rows of K `k` on with `epilogue`, its
+/// block's wavefronts and its dynamic LDS bytes.
+fn skinny_kernel(
+    m: i32,
+    k: i32,
+    epilogue: SkinnyEpilogue,
+    plan: SkinnyPlan,
+    normed: bool,
+) -> Result<(&'static crate::kernels_cuda::jit::Kernel, u32, u32), Error> {
+    let (symbol, block_waves, smem) = skinny_kernel_symbol(m, k, epilogue, plan, normed)?;
     Ok((kernel("linear/gemv.hip", &symbol), block_waves, smem))
 }
 

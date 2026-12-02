@@ -112,13 +112,34 @@ fn vector_operands(w: u64, act: u64, y: u64) -> bool {
 /// it too, the device's measured times choose (`super::routes`); against
 /// hipBLASLt or the batch engine the turned kernel takes them.
 fn route(ctx: &Ctx, kind: Kind, m: i32, rows: i32, k: i32, w: u64, vectors: bool) -> Route {
-    let t = ctx.tuning();
+    route_with(
+        &ctx.tuning(),
+        ctx.routes().map(AsRef::as_ref),
+        kind,
+        m,
+        rows,
+        k,
+        w,
+        vectors,
+    )
+}
+
+fn route_with(
+    t: &crate::kernels_cuda::tuning::Tuning,
+    routes: Option<&super::routes::Routes>,
+    kind: Kind,
+    m: i32,
+    rows: i32,
+    k: i32,
+    w: u64,
+    vectors: bool,
+) -> Route {
     let until = if rows.unsigned_abs() >= t.gemm_skinny_batch_min_n() {
         t.gemm_turn_wide_until()
     } else {
         t.gemm_turn_until().min(16)
     };
-    let apart = route_apart(ctx, m, rows, k, vectors);
+    let apart = route_apart_with(t, m, rows, k, vectors);
     let turns = t.gemm_turn_from() > 0
         && (t.gemm_turn_from() as i32..=until as i32).contains(&m)
         && vectors
@@ -135,18 +156,20 @@ fn route(ctx: &Ctx, kind: Kind, m: i32, rows: i32, k: i32, w: u64, vectors: bool
         k: k.unsigned_abs(),
         m: m.unsigned_abs(),
     };
-    match ctx
-        .routes()
-        .map(|routes| super::routes::pick(routes, shape, w))
-    {
+    match routes.map(|routes| super::routes::pick(routes, shape, w)) {
         Some(Kernel::Turned) => Route::Turn,
         Some(Kernel::Skinny) | None => Route::Skinny,
     }
 }
 
 /// [`route`] where the turned kernel takes nothing.
-fn route_apart(ctx: &Ctx, m: i32, rows: i32, k: i32, vectors: bool) -> Route {
-    let t = ctx.tuning();
+fn route_apart_with(
+    t: &crate::kernels_cuda::tuning::Tuning,
+    m: i32,
+    rows: i32,
+    k: i32,
+    vectors: bool,
+) -> Route {
     let skinny = vectors && skinny::fits(m, rows, k);
     if skinny && m <= SKINNY_SMALL && i64::from(rows) * i64::from(k) <= SKINNY_SMALL_WEIGHT {
         return Route::Skinny;
@@ -161,13 +184,82 @@ fn route_apart(ctx: &Ctx, m: i32, rows: i32, k: i32, vectors: bool) -> Route {
     // Past the skinny rows an lm_head-wide bank streams best on the batch
     // engine; others take
     // hipBLASLt unless the batch window holds them.
-    if batch_on(ctx, m, rows, k)
+    if batch_on_with(t, m, rows, k)
         || (m <= SKINNY_SMALL && rows.unsigned_abs() >= t.gemm_skinny_batch_min_n())
     {
         Route::Batch
     } else {
         Route::Other
     }
+}
+
+/// Pure host-side dispatch selector returning the exact instantiation or
+/// hipBLASLt plan key chosen by [`act_x_wt`] / [`act_x_wt_f32`] /
+/// [`act_x_wt_swiglu`] / [`act_x_wt_normed`] / [`act_x_wt_swiglu_normed`].
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_instantiation_key(
+    t: &crate::kernels_cuda::tuning::Tuning,
+    routes: Option<&super::routes::Routes>,
+    cus: u32,
+    kind: Kind,
+    m: u32,
+    n: u32,
+    k: u32,
+) -> String {
+    let gated = matches!(kind, Kind::Gated | Kind::NormedGated);
+    let normed = matches!(kind, Kind::Normed | Kind::NormedGated);
+    let epilogue = match kind {
+        Kind::Plain | Kind::Normed => SkinnyEpilogue::Store,
+        Kind::Gated | Kind::NormedGated => SkinnyEpilogue::Swiglu,
+        Kind::PlainF32 => SkinnyEpilogue::F32,
+    };
+    let rows = if gated { 2 * n } else { n };
+    let way = route_with(
+        t,
+        routes,
+        kind,
+        m as i32,
+        rows as i32,
+        k as i32,
+        0x1000,
+        true,
+    );
+    match way {
+        Route::Turn => {
+            if let Some((ks, r, _)) = super::gemv::turn_plan(m, rows, k, cus) {
+                return format!(
+                    "::pie::linear::skinnyt_bf16<{m}, {r}, {ks}, {}, {normed}>",
+                    epilogue.code()
+                );
+            }
+        }
+        Route::Skinny => {
+            let plan = super::gemv::skinny_plan(m, rows, k, gated, t.gemm_skinny_quad_from(), cus);
+            if let Ok((sym, _, _)) =
+                super::gemv::skinny_kernel_symbol(m as i32, k as i32, epilogue, plan, normed)
+            {
+                return sym;
+            }
+        }
+        Route::Batch => {
+            if let Some(sym) =
+                super::dense_batch::select_symbol(m as i32, n as i32, k as i32, gated, cus)
+            {
+                return sym;
+            }
+        }
+        Route::Other => {}
+    }
+    if !gated && !normed && m == 1 && k.is_multiple_of(8) {
+        return if n <= 4 * cus {
+            "::pie::linear::gemv_bf16<4, true>".to_owned()
+        } else {
+            "::pie::linear::gemv_bf16<4, false>".to_owned()
+        };
+    }
+    let f32_out = matches!(kind, Kind::PlainF32);
+    format!("hipblasLt::Plan(m={m} n={rows} k={k} bias=false groups=1 f32_out={f32_out})")
 }
 
 /// Returns whether the bias was folded into the store (only the gemv folds
@@ -393,8 +485,7 @@ pub(crate) fn act_x_wt_swiglu(
 
 /// Whether the batch engine takes `m` rows over an n x k weight
 /// (`kernel.dense.batch_*`).
-fn batch_on(ctx: &Ctx, m: i32, n: i32, k: i32) -> bool {
-    let t = ctx.tuning();
+fn batch_on_with(t: &crate::kernels_cuda::tuning::Tuning, m: i32, n: i32, k: i32) -> bool {
     let weight = i64::from(n) * i64::from(k);
     (t.dense_batch_from() as i32..=t.dense_batch_until() as i32).contains(&m)
         && (i64::from(t.dense_batch_weight_mi()) << 20

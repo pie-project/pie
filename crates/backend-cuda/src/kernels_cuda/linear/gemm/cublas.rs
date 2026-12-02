@@ -92,6 +92,45 @@ fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option
         })
 }
 
+/// Pure host-side dispatch selector returning the exact instantiation key
+/// chosen by [`streamed`] / [`Skeleton::kernel`] for a dense bf16 product of
+/// `m x n x k` (using the same 12..=16 wide-bank skinny rule, `Skeleton::covers`,
+/// and `skinny_rows` threshold as production dispatch; cuBLASLt fallback
+/// builds no JIT instantiation).
+#[cfg(test)]
+pub(crate) fn select_instantiation_key(
+    tuning: &crate::kernels_cuda::tuning::Tuning,
+    sms: u32,
+    epi: &Epilogue,
+    m: u32,
+    n: u32,
+    k: u32,
+    prefer_skinny_past_rows: bool,
+) -> Option<String> {
+    let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+    let chosen = if mi >= 12
+        && mi <= crate::kernels_cuda::linear::skeleton::ROWS_M as i32
+        && Skeleton::Skinny.covers(epi, mi, ni, ki, tuning)
+        && (n / 64) >= (sms.max(1) / 2).max(1)
+    {
+        Some(Skeleton::Skinny)
+    } else if let Some(s) = [Skeleton::Gemv, Skeleton::Rows]
+        .into_iter()
+        .find(|s| s.covers(epi, mi, ni, ki, tuning))
+    {
+        Some(s)
+    } else if Skeleton::Skinny.covers(epi, mi, ni, ki, tuning) && prefer_skinny_past_rows {
+        Some(Skeleton::Skinny)
+    } else {
+        None
+    };
+    chosen.and_then(|s| {
+        s.kernel(epi, m, n, k, tuning)
+            .ok()
+            .map(|k| k.name.to_owned())
+    })
+}
+
 /// The rows the skinny skeleton pads `m` to, where it runs a dense product
 /// of `m x n x k` in place of cuBLASLt: past the rows skeleton's 16-row tile
 /// both stream the weight once over whole mma tiles of rows, so the one

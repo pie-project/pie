@@ -131,7 +131,10 @@ impl Kernel {
             Err(fault) if !matches!(fault, Fault::Compile { .. }) => Err(fault),
             outcome => {
                 match &outcome {
-                    Ok(_) => crate::kernels_cuda::tally::built(),
+                    Ok(_) => crate::kernels_cuda::tally::built_named(&format!(
+                        "{}::{}",
+                        self.file, self.name
+                    )),
                     Err(_) => crate::kernels_cuda::tally::refused(),
                 }
                 // Two threads may load at once; the first kept is every
