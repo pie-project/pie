@@ -128,7 +128,7 @@ pub struct Need {
     /// weights, the pool and the floor have between them.
     pub ceiling: u64,
     /// The weights that stay in device memory, as a runtime's load holds them
-    /// (`engine::load::Residency::weights_held`): the token-id tables whole,
+    /// (`engine::load::Residency::weights_held`): the token-id tables and
     /// routed experts at the floor the weight cache keeps of them.
     pub weights: u64,
     /// One sequence at the context.
@@ -150,7 +150,7 @@ impl Need {
         caches: bool,
     ) -> Result<Need> {
         let (weights, _) =
-            crate::api::weight_demand(trace, &crate::api::ceiling_budgets(), caches, true)?;
+            crate::api::weight_demand(trace, &crate::api::ceiling_budgets(), caches)?;
         let pool = crate::api::sequence_demand(
             trace,
             crate::api::PAGE_SIZE,

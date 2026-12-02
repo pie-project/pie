@@ -231,11 +231,17 @@ impl Run<'_> {
                 weights: None,
                 concat: true,
             } => {
-                if self.row_table(*table).is_some() {
-                    return Err(crate::kernels_metal::Error::Unsupported {
-                        op: "gather.embed(mxfp8, row-streamed)",
-                    });
-                }
+                // Streamed by its rows: its codes and its exponents each
+                // through their row table, or neither.
+                let rows = match (self.row_table(*table), self.row_table(*scales)) {
+                    (Some(codes), Some(exps)) => Some((codes, exps)),
+                    (None, None) => None,
+                    _ => {
+                        return Err(crate::kernels_metal::Error::Unsupported {
+                            op: "gather.embed(mxfp8, codes and exponents streamed apart)",
+                        });
+                    }
+                };
                 let codes = self.tensor(*table)?;
                 let guard = codes.rows.min(*vocab);
                 gather::embed_concat_mxfp8(
@@ -243,6 +249,7 @@ impl Run<'_> {
                     self.tensor(*ids)?,
                     codes,
                     self.tensor(*scales)?,
+                    rows,
                     guard,
                     self.tensor(*y)?,
                 )

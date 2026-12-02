@@ -252,6 +252,10 @@ fn serve(fixture: &Fixture, mode: Mode) -> (Vec<Vec<f32>>, u64) {
         rows.extend(got);
     }
     if mode != Mode::Whole {
+        let hashed: Vec<&str> = backend_metal::store::streamed::mxfp8_rows(&fixture.trace)
+            .into_iter()
+            .map(|p| fixture.trace.params[p].name.as_str())
+            .collect();
         let uses = shell.weight_uses().expect("the use record reads");
         for shape in &facts.weights {
             let reads: u64 = uses
@@ -261,6 +265,14 @@ fn serve(fixture: &Fixture, mode: Mode) -> (Vec<Vec<f32>>, u64) {
                 .map(|(_, n)| u64::from(*n))
                 .sum();
             match shape.kind {
+                // An Engram table reads a row of each of its hashed ids a
+                // token.
+                WeightKind::Rows if hashed.iter().any(|name| shape.name.contains(name)) => {
+                    assert!(
+                        reads > tokens && reads.is_multiple_of(tokens),
+                        "{mode:?}: {reads} hashed row reads over {tokens} tokens"
+                    );
+                }
                 // One read a token, at the shape's first table.
                 WeightKind::Rows => assert_eq!(reads, tokens, "{mode:?}: the row reads counted"),
                 // Each route a token takes reads an expert of each layer.
@@ -492,12 +504,34 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4() {
 }
 
 /// MXFP4 experts as released beside u4g64 projections (widened from the
-/// release's fp8), the Engram tables MXFP8 rows.
+/// release's fp8), the Engram tables MXFP8 rows: stated as rows shapes held
+/// or not, they land the logits the contiguous table does.
 #[test]
 fn a_mixtures_released_experts_and_mxfp8_tables_serve_the_whole_logits() {
     let _device = crate::device_alone();
-    quantized("dsv41-flash-mini-u4g64-mxfp4-kv-bf16", WeightKind::Expert);
-    quantized("dsv41-flash-mini-u4g64-mxfp4-kv-bf16", WeightKind::Rows);
+    const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
+    if backend_metal::device::present() {
+        let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(NAME);
+        for held in [false, true] {
+            let shell = load_as(&fixture, false, held, &fixture.container);
+            let facts = shell.pool_chunk_facts();
+            drop(shell);
+            assert!(
+                facts
+                    .weights
+                    .iter()
+                    .any(|shape| shape.kind == WeightKind::Rows && shape.name.contains(".engram.")),
+                "held {held}: no Engram table streams by its rows: {:?}",
+                facts
+                    .weights
+                    .iter()
+                    .map(|shape| (shape.kind, &shape.name))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    quantized(NAME, WeightKind::Expert);
+    quantized(NAME, WeightKind::Rows);
 }
 
 /// Affine 4-bit per-layer tables, their rows a block at a time.
