@@ -256,6 +256,10 @@ impl ForwardHybrid for GridOnlySwitch {
 #[test]
 fn a_load_skips_grid_only_switches_during_warmup() {
     let _device = crate::device_alone();
+    if !engine_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
     let trace = poem::trace_hybrid("grid-only-switch", &GridOnlySwitch, Platform::Metal);
     let fixture = fixture_from(trace, "grid-only-switch");
     let mut shell = Shell::load(engine_metal::Boot {

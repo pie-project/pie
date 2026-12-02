@@ -664,9 +664,11 @@ mod tests {
                     .inputs
                     .iter()
                     .any(|(_, readers)| readers.contains(default));
-                if kept_default == requires_channel {
+                let needs_input =
+                    requires_channel || grid.contains(default) || token_grid.contains(default);
+                if kept_default == needs_input {
                     faults.push(format!(
-                        "{name}, {rows} row(s): default class {default} kept={kept_default}, requires a guest channel={requires_channel}"
+                        "{name}, {rows} row(s): default class {default} kept={kept_default}, needs a guest input or clip={needs_input}"
                     ));
                 }
             }
