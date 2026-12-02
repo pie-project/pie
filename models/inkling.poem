@@ -117,7 +117,12 @@ SPECS = [
             # the bf16 or NVFP4 release alike.
             schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
             # The routed and shared experts NVFP4: the release's routed ones
-            # as stored, the rest encoded; the dense MLPs bf16.
+            # as stored, the rest encoded; the dense MLPs bf16. NOT FOR
+            # SERVING YET: encoding the shared experts (every token) and
+            # layer 2 costs its accuracy. Real-weight Gate A on the
+            # miniature: mean |dlogprob| 0.105 (bf16 0.016, u4g64 0.100),
+            # all of it from the encoded experts. The fix keeps them bf16
+            # off the NVFP4 bank (a routed select plus a shared path).
             schema(weights = [dtype.bf16, dtype.nvfp4], kv = dtype.bf16),
         ],
     ),
