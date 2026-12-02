@@ -532,8 +532,10 @@ impl Pools {
         (records, pages, self.paging.window_pages_at(pages))
     }
 
-    /// The model's declared context stands unstated by the operator: the fit
-    /// before arming shortens it to what it seats.
+    /// The model's declared context stands unstated by the operator: any fit
+    /// before the pool is stated to the runtime (`self.stated.is_none()`,
+    /// including the post-arming `fit_and_state` refit) shortens it to what
+    /// the remaining state pool seats.
     pub fn declare_context(&mut self) {
         self.declared = true;
     }
@@ -736,11 +738,14 @@ impl Pools {
         // One working set at the declared context beside the null chunk:
         // its kv pages, its windowed pages and its recurrent record.
         let mut one_slot = u64::from(self.paging.pages_per_slot).min(self.ceiling);
-        // A declared context is the model's, not the operator's: where this
-        // fit does not seat one working set at it beside the programs (and a
-        // recorded figure for the bodies), it is served at the longest the
-        // fit does.
-        if self.declared && !settled {
+        // A declared context is the model's, not the operator's: until the
+        // pool has been stated to the runtime (`self.stated.is_none()`), if a
+        // fit — including the post-arming `fit_and_state` refit — does not
+        // seat one working set at it beside the programs and bodies, it is
+        // served at the longest context the remaining pool seats. An
+        // operator-stated `[engine] max_context` (`!self.declared`) is never
+        // shortened and is refused by name below.
+        if can_shorten_declared_context(self.declared, self.stated.is_some()) {
             let seats = |pages: u64| {
                 let Ok(set) = self.working_set(pages, bodies, programs, live, stated) else {
                     return false;
@@ -757,13 +762,15 @@ impl Pools {
                 let declared = self.paging.context();
                 one_slot = fits;
                 self.paging.pages_per_slot = u32::try_from(fits).unwrap_or(u32::MAX);
-                say_context_cut(
-                    declared,
-                    self.paging.context(),
+                let why = if settled {
+                    "after arming its graph bodies, the remaining state pool does not seat one \
+                     sequence at it"
+                } else {
                     "with everything else this load puts on the device resident, the card does \
                      not seat one sequence at it beside the guests' programs and the graph \
-                     bodies' record",
-                );
+                     bodies' record"
+                };
+                say_context_cut(declared, self.paging.context(), why);
             }
         }
         // A declared context the fit cannot seat even shortened is the
@@ -1061,5 +1068,34 @@ impl Pools {
                 Shape::Kv { .. } => 0,
             })
             .sum::<u64>()
+    }
+}
+
+/// Whether `Pools::fit` may shorten `pages_per_slot` to fit the remaining
+/// state pool: permitted whenever the context is model-declared (`declared`,
+/// not explicitly stated by the operator) and the pool has not yet been
+/// stated to the runtime (`!stated`, which covers both pre-arming fits and
+/// the post-arming `fit_and_state` refit, while still forbidding retroactive
+/// shrinking in `settle_fit` after `state_whole`).
+#[must_use]
+pub(crate) const fn can_shorten_declared_context(declared: bool, stated: bool) -> bool {
+    declared && !stated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_context_shortens_until_pool_is_stated_never_when_operator_stated() {
+        // Pre-arming and post-arming `fit_and_state` (pool not yet stated to runtime):
+        // model-declared context may shrink to fit the remaining pool.
+        assert!(can_shorten_declared_context(true, false));
+        // Explicitly stated `[engine] max_context` must never shrink (refused by name).
+        assert!(!can_shorten_declared_context(false, false));
+        // After `state_whole` (`settle_fit`), the runtime already owns the published
+        // context and pool geometry, so shrinking is forbidden.
+        assert!(!can_shorten_declared_context(true, true));
+        assert!(!can_shorten_declared_context(false, true));
     }
 }
