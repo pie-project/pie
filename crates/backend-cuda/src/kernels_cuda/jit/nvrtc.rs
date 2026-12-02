@@ -374,12 +374,22 @@ mod tests {
             .expect("a prefill shape");
         let merge =
             crate::kernels_cuda::attn::merge::merge_varlen_inst(128).expect("a merge shape");
+        let decode_sym =
+            decode_symbol(OP, &decode, DecodeArm::Full, KvWidth::BF16).expect("a decode");
+        let prefill_sym =
+            prefill_symbol(OP, &prefill, PrefillArm::CausalFull, KvWidth::BF16).expect("a prefill");
         let fa2 = vec![
-            decode_symbol(OP, &decode, DecodeArm::Full, KvWidth::BF16).expect("a decode"),
-            prefill_symbol(OP, &prefill, PrefillArm::CausalFull, KvWidth::BF16).expect("a prefill"),
+            decode_sym.clone(),
+            decode_sym.replace("BatchDecodeWithPagedKVCacheKernel", "pie_fa2_decode_paged"),
+            prefill_sym.clone(),
+            prefill_sym.replace("BatchPrefillWithPagedKVCacheKernel", "pie_fa2_prefill_paged"),
             prefill_ragged_symbol(OP, &prefill, RaggedArm::Full).expect("a ragged prefill"),
         ];
         let listed: &[(&str, &[&str])] = &[
+            (
+                "attn/compressed/decode.cu",
+                &["::pie::attn::compressed::decode_flat<512, ::pie::bf16, 1, 0, 0>"],
+            ),
             (
                 "attn/compressed/kv_fp8.cu",
                 &[
@@ -389,18 +399,68 @@ mod tests {
             ),
             (
                 "attn/compressed/pool.cu",
-                &["::pie::attn::compressed::pool_gather<::pie::bf16>"],
+                &[
+                    "::pie::attn::compressed::pool_gather<::pie::bf16>",
+                    "::pie::attn::compressed::pool_lse_paged<false>",
+                ],
+            ),
+            (
+                "attn/compressed/pool_lse_sm80.cu",
+                &["::pie::attn::compressed::pool_lse_mma<512, false, ::pie::bf16>"],
+            ),
+            (
+                "attn/compressed/prefill_sm100.cu",
+                &["::pie::attn::compressed::sm100::pie_compressed_sparse<false, 0, 0>"],
+            ),
+            (
+                "attn/decode_gqa_sm80.cu",
+                &[
+                    "::pie::attn::pie_decode_gqa_paged<128, 1, 4, 2, float>",
+                    "::pie::attn::pie_decode_gqa_deep_paged<64, 1, 4, 3, 4, float>",
+                ],
+            ),
+            (
+                "attn/dense.cu",
+                &[
+                    "::pie::attn::dense_bidirectional<64, 4>",
+                    "::pie::attn::voxel::attention<64, 8>",
+                ],
+            ),
+            (
+                "attn/index/logits_fp4_sm100.cu",
+                &["::pie::attn::index::pie_index_logits_fp4<32>"],
+            ),
+            (
+                "attn/index/logits_sm100.cu",
+                &["::pie::attn::index::pie_index_logits_tc5<64>"],
+            ),
+            (
+                "attn/index/select.cu",
+                &["::pie::attn::index::pie_index_select_rows<false>"],
             ),
             ("attn/kv_envelope.cu", &["::pie::attn::dot<256>"]),
             (
                 "attn/merge.cu",
-                &["::pie::attn::merge_partials_warp<128, float>"],
+                &[
+                    "::pie::attn::merge_partials_warp<128, float>",
+                    "::pie::attn::pie_fa2_merge_warp<128, float, 128, false>",
+                    "::pie::attn::pie_fa2_merge_persistent<8, 16, 8, 4, false>",
+                ],
+            ),
+            (
+                "attn/mla/sparse_sm100.cu",
+                &[
+                    "::pie::attn::mla::pie_mla_sparse<64, false>",
+                    "::pie::attn::mla::pie_mla_sparse_e4<64>",
+                ],
             ),
             (
                 "attn/prefill_sm100.cu",
                 &[
                     "::pie::attn::fmha::tc5_fmha_prefill<128, 128, 3, 128>",
                     "::pie::attn::fmha::tc5_fmha_prefill_wide<512, 128, 0, 2, 3>",
+                    "::pie::attn::fmha::pie_tc5_fmha_prefill<128, 128, 3, 128, false, false>",
+                    "::pie::attn::fmha::pie_tc5_fmha_prefill_wide<512, 128, 0, 2, 3>",
                 ],
             ),
             (
@@ -412,7 +472,10 @@ mod tests {
             ),
             (
                 "elemwise/hc_sm100.cu",
-                &["::pie::elemwise::hc_fold_pre_tc5<4096, false>"],
+                &[
+                    "::pie::elemwise::hc_fold_pre_tc5<4096, false>",
+                    "::pie::elemwise::pie_hc_fold_pre_tc5<4096, false>",
+                ],
             ),
             (
                 "elemwise/norm.cu",
@@ -460,11 +523,21 @@ mod tests {
             ),
             (
                 "linear/gemm_sm100.cu",
-                &["::pie::linear::tc5_gemm<0, 1, 1, 0, 0, 128, 4, 0, 1, 0, 0, 0, 0>"],
+                &[
+                    "::pie::linear::tc5_gemm<0, 1, 1, 0, 0, 128, 4, 0, 1, 0, 0, 0, 0>",
+                    "::pie::linear::pie_tc5_gemm<0, 1, 1, 0, 0, 128, 4, 0, 1, 0, 0, 0, 0>",
+                ],
+            ),
+            (
+                "linear/moe/mega_sm100.cu",
+                &["::pie::linear::pie_mega_moe<0, 32, 0, 0, 2>"],
             ),
             (
                 "linear/moe/route_sm100.cu",
-                &["::pie::linear::moe_gate_tc5<1, 64, 2, 2, 0, true>"],
+                &[
+                    "::pie::linear::moe_gate_tc5<1, 64, 2, 2, 0, true>",
+                    "::pie::linear::pie_moe_gate_tc5<1, 64, 2, 2, 0, true>",
+                ],
             ),
             (
                 "linear/moe/select_fp4_sm100.cu",
