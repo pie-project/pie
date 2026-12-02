@@ -210,9 +210,8 @@ impl std::str::FromStr for Diagnostics {
                 }
                 "streamed-groups" => {
                     let groups: u32 = number(word, value)?;
-                    let cap = eta_compiler::codegen::metal::streamed::STREAMED_MAX_GROUPS;
-                    if groups == 0 || groups > cap {
-                        return Err(format!("`streamed-groups` must be in 1..={cap}"));
+                    if groups == 0 {
+                        return Err("`streamed-groups` must be > 0".to_string());
                     }
                     diag.streamed_groups = Some(groups);
                 }
