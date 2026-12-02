@@ -289,6 +289,22 @@ def _rocm_rmsnorm_gated_bf16(call, dev):
     has_w = 1 if call.has("weight") else 0
     w_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
     w_width = call.cols("weight") if has_w else hd
+    # Main's kernel where it holds: an f32 accumulator gated by bf16 into
+    # bf16, an f32 weight or none, a head of whole eights over a
+    # power-of-two lane group of at most a wave (LPH lanes a head row, 8
+    # elements a lane).
+    lph = hd // 8
+    if (x_f32 == 1 and call.dtype("y") == dtype.bf16 and (not has_w or (w_f32 == 1 and w_width == hd))
+            and hd % 8 == 0 and lph > 0 and lph <= 64 and (lph & (lph - 1)) == 0):
+        total = call.bucket_rows * heads
+        per_block = 256 // lph
+        return launch(
+            source = "norm.hip",
+            entry = "::pie::elemwise::rmsnorm_gated_f32_lanes<::pie::bf16, {}>".format(lph),
+            grid = [(total + per_block - 1) // per_block, 1, 1],
+            block = [256, 1, 1],
+            args = [IN("x"), IN("gate"), IN("weight", offset = False) if has_w else NULL_PTR, OUT("y"), u64_val(total), eps, i32_val(sigmoid_gate), i32_val(heads), WINDOW],
+        )
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_rmsnorm_gated_bf16",
@@ -427,6 +443,17 @@ def _rocm_glu_bf16(call, dev):
     # Columns split across y blocks until the grid fills the CUs four deep:
     # one block a row left a decode row of a 10K-wide MLP on a single CU.
     rows = max(call.bucket_rows * call.fan, 1)
+    # Main's packed SwiGLU, eight elements a thread, where it holds: a
+    # packed bf16 [gate | up] of whole eights, no routing weights, no clamp.
+    if (act == "swiglu" and is_packed and not has_weights and has_limit == 0 and up_cap_attr == None
+            and inter % 8 == 0 and call.dtype("packed") == dtype.bf16 and call.dtype("y") == dtype.bf16):
+        return launch(
+            source = "../linear/glu.hip",
+            entry = "::pie::linear::mlp_swiglu_vec8<::pie::bf16>",
+            grid = [rows, (inter // 8 + 255) // 256, 1],
+            block = [256, 1, 1],
+            args = [IN("packed"), OUT("y"), i32_val(inter), i32_val(call.fan), WINDOW],
+        )
     block = _hip_block(inter)
     want = (max(dev.sm_count, 1) * 4 + rows - 1) // rows
     col_blocks = max(1, min((inter + block - 1) // block, want))

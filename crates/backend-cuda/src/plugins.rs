@@ -5771,6 +5771,101 @@ mod rocm_attn_manifest_tests {
     use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
     use poem_ir::{BoundAttr, Dtype, KernelImpl};
 
+    /// Qwen3.5's gated head norm and packed SwiGLU take main's kernels
+    /// (rmsnorm_gated_f32_lanes, mlp_swiglu_vec8) where their shapes hold,
+    /// the general kernels elsewhere.
+    #[test]
+    fn rocm_gated_norm_and_swiglu_take_mains_kernels() {
+        let specs = poem_compiler::kernels::builtin_specs("rocm");
+        let cfg = |sym: &str| {
+            let KernelImpl::PoemConfigure(cfg) = &specs
+                .iter()
+                .find(|s| s.symbol == sym)
+                .unwrap_or_else(|| panic!("rocm declares {sym}"))
+                .impl_
+            else {
+                panic!("PoemConfigure");
+            };
+            cfg.clone()
+        };
+        let dev = DevSnapshot {
+            target: "rocm".to_owned(),
+            sm_major: 9,
+            sm_minor: 4,
+            sm_count: 304,
+            max_smem: 65536,
+            max_smem_optin: 65536,
+            ipc_p2p: false,
+            max_storage_buffers: 16,
+            launch_ns: None,
+            cached_gbps: None,
+            rows_vec: false,
+        };
+        let first = |sym: &str, slots: &[(&str, u32, Dtype)], attrs: &[(&str, BoundAttr)]| {
+            let mut call = CallSnapshot {
+                symbol: sym.to_owned(),
+                bucket_rows: 600,
+                fan: 1,
+                ..Default::default()
+            };
+            for &(slot, cols, dt) in slots {
+                call.dtypes.insert(slot.into(), dt);
+                call.cols.insert(slot.into(), cols);
+            }
+            for (k, v) in attrs {
+                call.attrs.insert((*k).into(), v.clone());
+            }
+            eval_configure_variants(&cfg(sym), &call, &dev)
+                .expect("configure evaluates")
+                .map(|plan| match &plan.passes[0] {
+                    poem_ir::PassOp::Launch(p) => p.entry.clone(),
+                    other => panic!("expected a launch, got {other:?}"),
+                })
+        };
+        let norm = |x: Dtype, w: Dtype| {
+            first(
+                "fused.rmsnorm_gated",
+                &[
+                    ("x", 2048, x),
+                    ("gate", 2048, Dtype::Bf16),
+                    ("weight", 128, w),
+                    ("y", 2048, Dtype::Bf16),
+                ],
+                &[
+                    ("head_dim", BoundAttr::U32(128)),
+                    ("eps", BoundAttr::F32(1e-6)),
+                ],
+            )
+        };
+        assert_eq!(
+            norm(Dtype::F32, Dtype::F32).as_deref(),
+            Some("::pie::elemwise::rmsnorm_gated_f32_lanes<::pie::bf16, 16>")
+        );
+        assert_eq!(
+            norm(Dtype::Bf16, Dtype::Bf16).as_deref(),
+            Some("pie_rmsnorm_gated_bf16")
+        );
+        let glu = |inter: u32, act: &str| {
+            first(
+                "fused.glu",
+                &[
+                    ("packed", 2 * inter, Dtype::Bf16),
+                    ("y", inter, Dtype::Bf16),
+                ],
+                &[
+                    ("act", BoundAttr::Str(act.into())),
+                    ("inter", BoundAttr::U32(inter)),
+                ],
+            )
+        };
+        assert_eq!(
+            glu(3584, "swiglu").as_deref(),
+            Some("::pie::linear::mlp_swiglu_vec8<::pie::bf16>")
+        );
+        assert_eq!(glu(3584, "geglu_tanh").as_deref(), Some("pie_glu_bf16"));
+        assert_eq!(glu(3580, "swiglu").as_deref(), Some("pie_glu_bf16"));
+    }
+
     /// The norm-folded MLP's gate_up epilogue follows its gating: Qwen's
     /// SwiGLU (EPI 1, the plan as it was), Gemma's GEGLU (EPI 2); any other
     /// gating declines.

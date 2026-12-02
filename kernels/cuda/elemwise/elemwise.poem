@@ -2399,7 +2399,7 @@ kernel(
     "fused.norm_rope",
     form = "last",
     target = "cuda",
-    stage = "pre",
+    stage = "post_chain",
     ins = ["x", "positions", "weight"],
     outs = ["q_out"],
     variants = [

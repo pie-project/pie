@@ -23,14 +23,6 @@ __global__ void cast_f32_to(const float* __restrict__ src, T* __restrict__ dst, 
 }
 
 template <class T>
-__global__ void scale(
-    const T* __restrict__ src, T* __restrict__ dst, usize n, float factor) {
-    const usize i = static_cast<usize>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    dst[i] = Cast<T>::from_f32(Cast<T>::to_f32(src[i]) * factor);
-}
-
-template <class T>
 __global__ void scale_rows(T* buf, const T* l, int width) {
     const int row = blockIdx.x;
     T* row_buf = buf + static_cast<usize>(row) * width;
