@@ -509,8 +509,109 @@ impl Windows {
         self.windows.iter().map(Window::span)
     }
 
+    /// Every window's vectors at the words its slot is carved at, the gaps
+    /// zero. A first pass finds the table's length, a second writes it in
+    /// place into one zeroed buffer of exactly that length, not grown a
+    /// resize at a time: a fresh prompt's table spans megabytes of carve,
+    /// and each growth moved and faulted it again. (The carve's own bound,
+    /// `Slots::words`, is far past what a table reaches, and zeroing it
+    /// cost more than the growth.)
     #[must_use]
     pub fn packed(&self) -> Vec<i32> {
+        struct Out {
+            words: Vec<i32>,
+            len: usize,
+            write: bool,
+        }
+        impl Out {
+            fn open(&mut self, at: u64) {
+                let at = at as usize;
+                assert!(
+                    self.len <= at,
+                    "a window's vectors overran the stride they were carved at"
+                );
+                if self.len < at {
+                    if self.write && self.words.len() < at {
+                        self.words.resize(at, 0);
+                    }
+                    self.len = at;
+                }
+            }
+            fn put(&mut self, src: &[i32]) {
+                let end = self.len + src.len();
+                if !self.write {
+                    self.len = end;
+                    return;
+                }
+                if self.words.len() < end {
+                    self.words.resize(end, 0);
+                }
+                self.words[self.len..end].copy_from_slice(src);
+                self.len = end;
+            }
+        }
+        let lay = |out: &mut Out| {
+            for (slot, window) in self.windows.iter().enumerate() {
+                out.open(self.slots.at(slot));
+                out.put(&window.indptr_host);
+                out.put(&window.segments_host);
+            }
+            assert!(
+                self.windows.iter().enumerate().all(|(slot, window)| {
+                    let words = (window.indptr_host.len() + window.segments_host.len()) as u64;
+                    self.slots.fits(words) && self.slots.at(slot) < self.slots.tail()
+                }),
+                "the packed window layout does not fit the carve it was reserved in",
+            );
+            out.open(self.slots.tail());
+            for (which, gathered) in self
+                .windows
+                .iter()
+                .filter_map(|window| window.gathered.as_ref())
+                .enumerate()
+            {
+                out.open(self.slots.gathered_at(which as u64));
+                out.put(&gathered.rows_host);
+                for table in &gathered.page_tables {
+                    out.put(&table.page_indptr_host);
+                    out.put(&table.page_indices_host);
+                    out.put(&table.last_page_lens_host);
+                    out.put(&table.kv_len_host);
+                }
+                if let Some(mask) = &gathered.mask {
+                    // The offsets 8-byte aligned, two words each.
+                    let even = out.len.next_multiple_of(2);
+                    out.open(even as u64);
+                    for &offset in &mask.indptr_host {
+                        out.put(&[offset as i32, (offset >> 32) as i32]);
+                    }
+                    for &word in &mask.origin_host {
+                        out.put(&[word as i32]);
+                    }
+                }
+            }
+        };
+        let mut sizing = Out {
+            words: Vec::new(),
+            len: 0,
+            write: false,
+        };
+        lay(&mut sizing);
+        let mut out = Out {
+            words: vec![0; sizing.len],
+            len: 0,
+            write: true,
+        };
+        lay(&mut out);
+        let Out { mut words, len, .. } = out;
+        words.truncate(len);
+        words
+    }
+
+    /// `packed` as it was first written, grown a resize at a time: the
+    /// oracle the in-place writer is held to.
+    #[cfg(test)]
+    fn packed_reference(&self) -> Vec<i32> {
         let mut out: Vec<i32> = Vec::new();
         let open = |out: &mut Vec<i32>, at: u64| {
             let at = at as usize;
@@ -1394,6 +1495,89 @@ mod tests {
             collective: false,
             ep_collective: false,
             eager_only: false,
+        }
+    }
+
+    /// The in-place writer lays every word where the resize-grown one did,
+    /// the same length: plain windows, segmented ones, gathered ones with
+    /// page tables, and a mask whose offsets need the even word.
+    #[test]
+    fn packed_in_place_matches_the_resize_grown_table() {
+        let t = || Tensor::new(0, 0, 1, Dtype::I32);
+        let table = |n: i32| GatheredTable {
+            page_indptr_host: (0..=n).collect(),
+            page_indices_host: (100..100 + 2 * n).collect(),
+            last_page_lens_host: vec![7; n as usize],
+            kv_len_host: vec![33; n as usize],
+            page_indptr: t(),
+            page_indices: t(),
+            last_page_lens: t(),
+            kv_len: t(),
+        };
+        let gathered = |rows: i32, tables: usize, mask: bool| Gathered {
+            runs: Vec::new(),
+            rows_host: (0..rows).map(|r| 1000 + r).collect(),
+            rows: t(),
+            page_tables: (0..tables).map(|k| table(2 + k as i32)).collect(),
+            mask: mask.then(|| GatheredMask {
+                indptr_host: vec![0, (1_i64 << 33) + 5, 9],
+                origin_host: vec![3, 0xdead_beef],
+                indptr: t(),
+                origin: t(),
+            }),
+        };
+        let cases: Vec<(Slots, Vec<Window>)> = vec![
+            (Slots::new(1, 4, 1, 0, 0, 0, 0, false), vec![plain(0, 3)]),
+            (
+                Slots::new(2, 4, 2, 0, 0, 0, 0, false),
+                vec![
+                    plain(0, 3),
+                    Window {
+                        segments_host: vec![0, 2, 5, 1],
+                        ..plain(3, 6)
+                    },
+                    plain(9, 1),
+                ],
+            ),
+            (
+                Slots::new(2, 4, 1, 2, 16, 2, 8, true),
+                vec![
+                    plain(0, 2),
+                    Window {
+                        gathered: Some(gathered(5, 2, true)),
+                        ..plain(2, 5)
+                    },
+                    Window {
+                        gathered: Some(gathered(3, 1, false)),
+                        ..plain(7, 3)
+                    },
+                ],
+            ),
+            (
+                Slots::new(1, 2, 1, 1, 4, 1, 3, true),
+                vec![Window {
+                    gathered: Some(gathered(1, 1, true)),
+                    ..plain(0, 1)
+                }],
+            ),
+        ];
+        for (n, (slots, windows)) in cases.into_iter().enumerate() {
+            let table = Windows {
+                runs: (0..windows.len() as u32).collect(),
+                of_region: vec![(0, windows.len() as u32)],
+                axes: vec![poem_ir::RowAxis::Tokens],
+                eager_only: vec![false],
+                step_regime: vec![None],
+                windows,
+                slots,
+                live_words: Vec::new(),
+                seat: Seat::default(),
+                live_base: 0,
+                qo_absolute_host: Vec::new(),
+                qo_absolute_base: 0,
+                qo_absolute_lanes: 0,
+            };
+            assert_eq!(table.packed(), table.packed_reference(), "case {n}");
         }
     }
 
