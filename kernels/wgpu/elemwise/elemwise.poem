@@ -131,6 +131,59 @@ kernel(
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_softcap_bf16)],
 )
 
+# fused.mul_scalar / fused.silu_scaled: one out-of-place pass, the constant
+# stated (`elemwise_pointwise_*_stated`), for the frontend's fill, broadcast
+# multiply and [silu].
+def _wgpu_stated_scalar(call, dev, entry):
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or call.dtype("y") != call.dtype("x"):
+        return None
+    n = rows * w
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = entry,
+        grid = _wgpu_flat_groups(n, True),
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y"), call.attr("s", 1.0), n],
+    )
+
+def _wgpu_mul_scalar_bf16(call, dev):
+    return _wgpu_stated_scalar(call, dev, "elemwise_pointwise_mul_scalar_stated_bf16")
+
+def _wgpu_mul_scalar_f32(call, dev):
+    return _wgpu_stated_scalar(call, dev, "elemwise_pointwise_mul_scalar_stated_f32")
+
+def _wgpu_silu_scaled_bf16(call, dev):
+    return _wgpu_stated_scalar(call, dev, "elemwise_pointwise_silu_scaled_stated_bf16")
+
+def _wgpu_silu_scaled_f32(call, dev):
+    return _wgpu_stated_scalar(call, dev, "elemwise_pointwise_silu_scaled_stated_f32")
+
+kernel(
+    "fused.mul_scalar",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_mul_scalar_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_mul_scalar_f32),
+    ],
+)
+
+kernel(
+    "fused.silu_scaled",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_silu_scaled_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_silu_scaled_f32),
+    ],
+)
+
 def _wgpu_clamp_bf16(call, dev):
     w = call.cols("x")
     rows = call.bucket_rows
