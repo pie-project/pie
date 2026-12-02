@@ -2035,7 +2035,6 @@ pub(crate) fn create_gpu_pp_shard_group(
         .map(|s| u32::try_from(s.len()).context("stage TP fits u32"))
         .collect::<Result<_>>()?;
     let max_tp = tp_per_stage.iter().copied().max().unwrap_or(1);
-    let all_tp1 = max_tp == 1;
     let flat_endpoints: Vec<String> = stage_endpoints
         .iter()
         .flat_map(|stage| stage.iter().cloned())
@@ -2311,27 +2310,19 @@ pub(crate) fn create_gpu_pp_shard_group(
         if let std::collections::hash_map::Entry::Vacant(entry) =
             projected_by_platform.entry(platform)
         {
-            let base_req = if all_tp1 {
-                load_request(
-                    snapshot_dir,
-                    cache_dir,
-                    flat_budgets[first_sid as usize].clone(),
-                    stage_res.clone(),
-                    platform,
-                    frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
-                    overrides,
-                )?
-            } else {
-                load_request_unlowered(
-                    snapshot_dir,
-                    cache_dir,
-                    flat_budgets[first_sid as usize].clone(),
-                    stage_res.clone(),
-                    platform,
-                    frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
-                    overrides,
-                )?
-            };
+            // `project_all_stages` lowers (joins, shards, tiles) the whole
+            // trace itself: hand it the unlowered one, else its legs join twice
+            // (Inkling's `qkv` joined again with `r_proj`, a plane no import
+            // stores).
+            let base_req = load_request_unlowered(
+                snapshot_dir,
+                cache_dir,
+                flat_budgets[first_sid as usize].clone(),
+                stage_res.clone(),
+                platform,
+                frames_in_flight.max(u8::try_from(pp).unwrap_or(u8::MAX)),
+                overrides,
+            )?;
             let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_req.trace).ok();
             let mut stage_mesh_plan = mesh_plan.clone();
             if let Some(n) =
