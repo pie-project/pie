@@ -882,27 +882,8 @@ impl ProcessCtx {
             };
             attached.push(encoded);
         }
-        // A span's tokens ride one fire.
-        let max_rows = crate::engine::get_spec(0)?.limits.max_forward_tokens;
-        if let Some(span) = attached.iter().find(|s| s.token_count as usize > max_rows) {
-            return Ok(Err(format!(
-                "lane {lane}'s media span is {} tokens and one fire carries at most {max_rows}; \
-                 a span rides one fire, so encode it smaller",
-                span.token_count
-            )));
-        }
         let pass = self.ctx().table.get_mut(&this)?;
-        if pass.is_bound() {
-            return Ok(Err("forward pass program is already attached".to_string()));
-        }
-        let media = &mut pass.bindings.lane_mut(lane).media;
-        if !media.is_empty() {
-            return Ok(Err(format!(
-                "lane {lane}'s media spans are already attached"
-            )));
-        }
-        *media = attached;
-        Ok(Ok(()))
+        Ok(attach_lane_media(pass, lane, attached))
     }
 
     async fn core_program(
@@ -1878,6 +1859,25 @@ impl pie::inferlet::forward::HostForwardPass for ProcessCtx {
     }
 }
 
+/// Attaches encoded media spans to `lane` of `pass` without performing a
+/// pre-admission fire-row check; [`crate::pipeline::fire::admit_pass_media`]
+/// is the single admission refusal path at submission time.
+fn attach_lane_media(
+    pass: &mut ForwardPass,
+    lane: usize,
+    attached: Vec<Arc<media::front::EncodedSpan>>,
+) -> Result<(), String> {
+    if pass.is_bound() {
+        return Err("forward pass program is already attached".to_string());
+    }
+    let media = &mut pass.bindings.lane_mut(lane).media;
+    if !media.is_empty() {
+        return Err(format!("lane {lane}'s media spans are already attached"));
+    }
+    *media = attached;
+    Ok(())
+}
+
 fn lane_index(lane: u32) -> Result<usize, String> {
     let max = crate::engine::get_spec(0)
         .map_err(|error| error.to_string())?
@@ -2254,6 +2254,73 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// `core_media` (`attach_lane_media`) attaches spans without an early
+    /// fire-row rejection so `admit_pass_media` at submission is the sole
+    /// admission refusal path (ensuring oversized indivisible spans return
+    /// a named `"can never fit"` error that maps to HTTP 400).
+    #[test]
+    fn core_media_defers_size_refusal_to_submission_admission() {
+        use super::{Arc, ForwardPass, attach_lane_media};
+
+        let mut pass = ForwardPass::default();
+        let huge = Arc::new(media::front::EncodedSpan {
+            token_count: 1024,
+            position_span: 32,
+            grid: media::front::Grid::still(32, 32),
+            patch_grid: media::front::Grid::still(64, 64),
+            uses_mrope: true,
+            payload: vec![0u8; 4096],
+            rows: 4096,
+            positions: Vec::new(),
+            prefix: vec![1],
+            placeholder: 151_655,
+            suffix: vec![2],
+        });
+        assert_eq!(
+            attach_lane_media(&mut pass, 0, vec![Arc::clone(&huge)]),
+            Ok(()),
+            "core_media must attach the span so admit_pass_media owns refusal"
+        );
+        assert_eq!(pass.bindings.lanes[0].media.len(), 1);
+
+        let limits = crate::engine::SchedulerLimits {
+            max_forward_requests: 8,
+            max_forward_tokens: 512,
+            max_page_refs: 64,
+            max_context: 4096,
+            prefill_rows: 512,
+            prefill_lanes: 4,
+            max_readouts: 8,
+            readout_store: 8,
+            max_replayed_rows: 0,
+            max_images: 16,
+            max_patch_rows: 4096,
+            max_clips: 0,
+            max_voxel_rows: 0,
+            shapes: None,
+        };
+        let req = crate::engine::FireRequest::one(crate::engine::fire::lane_of(
+            0,
+            vec![1; 1040],
+            0,
+            vec![0],
+        ));
+        let matched = vec![crate::pipeline::media::MatchedRun {
+            lane: 0,
+            anchor: 4,
+            rows: 1024,
+            span: huge,
+        }];
+        let err = crate::pipeline::fire::admit_pass_media(&req, &matched, &limits).unwrap_err();
+        assert!(
+            err.contains("indivisible media span")
+                && err.contains("1024")
+                && err.contains("512")
+                && err.contains("can never fit"),
+            "{err}"
+        );
     }
 
     fn a_rebind_changes_working_sets_not_geometry() {

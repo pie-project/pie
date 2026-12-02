@@ -571,7 +571,7 @@ pub(super) fn scan_lane_media(
 ///
 /// Checked ahead of cutting and firing so impossible requests fail by name
 /// (client 400) rather than tripping mid-serve fire-size errors.
-pub(super) fn admit_pass_media(
+pub(crate) fn admit_pass_media(
     req: &crate::engine::FireRequest,
     matched: &[crate::pipeline::media::MatchedRun],
     limits: &crate::engine::SchedulerLimits,
