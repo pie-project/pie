@@ -2206,6 +2206,18 @@ impl Shell {
         &self.measured_at_load
     }
 
+    /// Tests only (`test-limits`): each weight read out of the serving file
+    /// in place, by name, with its bytes and the windows it is read through.
+    #[cfg(feature = "test-limits")]
+    #[must_use]
+    pub fn read_in_place(&self) -> Vec<(String, u64, usize)> {
+        self.weights
+            .read_in_place()
+            .into_iter()
+            .map(|(param, bytes, windows)| (self.trace.params[param].name.clone(), bytes, windows))
+            .collect()
+    }
+
     /// The chunk pool as the runtime counts it.
     #[must_use]
     pub fn pool_chunk_facts(&self) -> engine::chunk::ChunkFacts {
