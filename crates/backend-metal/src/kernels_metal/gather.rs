@@ -361,6 +361,7 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
     let entry = dtype_dispatch!(OP, y.dtype, {
         Bf16 => "place_cols_bfloat16",
         F32 => "place_cols_float32",
+        I32 => "place_cols_int32",
     });
     let total: u32 = xs.iter().map(|x| x.width).sum();
     if total != y.width || xs.iter().any(|x| x.dtype != y.dtype || x.rows < y.rows) {
