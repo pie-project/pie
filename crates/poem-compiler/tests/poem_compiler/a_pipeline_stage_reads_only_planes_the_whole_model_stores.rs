@@ -83,6 +83,22 @@ fn a_pipeline_stage_holds_its_affine_weights_planes() {
             "stage {} holds weights without their planes: {missing:?}",
             stage.stage.pp_stage
         );
+        // Each plane lies right behind its weight, where a loader pairs it.
+        let lead = poem_ir::residency::leads(&stage.trace);
+        let strays: Vec<&str> = (stage.trace.params.iter().enumerate())
+            .filter(|(at, p)| {
+                [poem_ir::SCALES, poem_ir::BIASES]
+                    .iter()
+                    .any(|s| p.name.ends_with(s))
+                    && lead[*at] == *at
+            })
+            .map(|(_, p)| p.name.as_str())
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "stage {} holds planes apart from their weights: {strays:?}",
+            stage.stage.pp_stage
+        );
     }
     let boundary = &stages[1].trace.params;
     for plane in ["layers.4.attn.q_down.scales", "layers.4.attn.q_down.biases"] {
