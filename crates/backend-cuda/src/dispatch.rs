@@ -1,4 +1,4 @@
-mod attn;
+pub(crate) mod attn;
 mod collective;
 mod conv;
 pub(crate) mod copy;

@@ -1269,6 +1269,20 @@ impl LoadedPacks {
                     },
                 );
             }
+            if let Ok(mut ring) = self.seq_kv_meta_eager.lock() {
+                const RING_SLOTS: usize = 16;
+                while ring.len() < RING_SLOTS {
+                    let (Ok(host), Ok(device)) = (Pinned::mapped(bytes), Buffer::zeroed(bytes))
+                    else {
+                        break;
+                    };
+                    ring.push(SeqKvMetaSlot {
+                        host,
+                        device,
+                        last_meta: None,
+                    });
+                }
+            }
             return Ok(Some(0));
         }
         // Resolve `SEQ_KV_META` device pointer:

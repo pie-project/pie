@@ -348,6 +348,18 @@ impl Shell {
                     .map_err(|error| Fault::from(crate::error::kernel(error)))?;
             }
         }
+        // Built-in ROCm paged attention decode/prefill/merge instantiations
+        // whose template parameters depend on runtime grid size (`waves` 4 vs
+        // 8, `split_kv` -> `merge_partials`) or paths shadowed by `.poem`
+        // during arming: resolve every reachable instantiation for `self.trace`
+        // deterministically ahead of arming so no serving fire ever compiles
+        // one late regardless of arming order or batch interleaving.
+        #[cfg(feature = "rocm")]
+        for attn_kernel in crate::dispatch::attn::paged_attn_kernels(&self.trace) {
+            attn_kernel
+                .load()
+                .map_err(|error| Fault::from(crate::error::kernel(error)))?;
+        }
         let armed = self.arm_lattice(false);
         self.pools.forget_weight_uses(self.device.stream())?;
         armed
