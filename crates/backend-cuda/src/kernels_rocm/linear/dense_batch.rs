@@ -34,6 +34,42 @@ const fn item_rows(m: u32) -> u32 {
 const MAX_SPLITS: u32 = 8;
 const MIN_STAGES: u32 = 4;
 
+/// Pure host-side instantiation selector matching [`dense_batch_bf16`].
+#[cfg(test)]
+pub(crate) fn select_symbol(
+    m: i32,
+    n: i32,
+    k: i32,
+    swiglu: bool,
+    want_blocks: u32,
+) -> Option<String> {
+    if m <= 0 || n <= 0 || k <= 0 || k % 8 != 0 {
+        return None;
+    }
+    let rows = i64::from(n) * if swiglu { 2 } else { 1 };
+    if rows * i64::from(k) * 2 >= 0xffff_f000 {
+        return None;
+    }
+    let (mu, nu, ku) = (m.unsigned_abs(), n.unsigned_abs(), k.unsigned_abs());
+    let mt = item_rows(mu);
+    let items = mu.div_ceil(mt);
+    let stages = ku.div_ceil(if mt >= 32 { 64 } else { 128 });
+    let bank_tiles = (rows as u32).div_ceil(TILE);
+    let mut splits = 1;
+    while splits < MAX_SPLITS
+        && bank_tiles * items * splits < want_blocks
+        && stages / (2 * splits) >= MIN_STAGES
+        && nu.is_multiple_of(4)
+    {
+        splits *= 2;
+    }
+    Some(format!(
+        "::pie::linear::dense_batch_bf16<{mt}, {swiglu}, {}, {}>",
+        splits > 1,
+        items == 1
+    ))
+}
+
 /// `y = act · wᵀ` (`swiglu`: `y = silu(act · gateᵀ) · (act · upᵀ)` over a
 /// packed `[gate | up]` bank of 2n rows, y n wide). `Ok(false)` for a shape
 /// it does not cover. Too few 64-row tiles to fill the card slice K, each

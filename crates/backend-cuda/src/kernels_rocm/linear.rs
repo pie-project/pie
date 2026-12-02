@@ -1,5 +1,5 @@
 #[cfg(feature = "rocm")]
-mod dense;
+pub(crate) mod dense;
 #[cfg(feature = "rocm")]
 mod dense_batch;
 

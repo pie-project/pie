@@ -52,9 +52,10 @@ impl Shell {
             for &kernel in &wanted[&shape].candidates {
                 self.device
                     .set_routes(std::sync::Arc::new(decided.forcing(shape, kernel)));
-                // A product's rows in a body are its bucket's: only that
-                // bucket's bodies change with its kernel.
-                self.rearm_bucket(shape.m)?;
+                // Re-arm only the single decode body being timed for this
+                // candidate; every unique timed bucket is re-armed whole once
+                // under `decided` below.
+                self.rearm_timing_bucket(shape.m)?;
                 let (ns, spread) = self.time_decode_body(shape.m)?;
                 times.push((kernel, ns, spread));
             }

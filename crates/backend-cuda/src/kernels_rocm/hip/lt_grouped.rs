@@ -136,7 +136,9 @@ pub fn library(dtype: Dtype) -> Result<&'static Library, String> {
     let slot = *map.entry((device, dtype)).or_insert_with(|| {
         let opened = Library::open(device, dtype);
         if opened.is_ok() {
-            crate::kernels_cuda::tally::built();
+            crate::kernels_cuda::tally::built_named(&format!(
+                "hipblasLt::GroupedLibrary({dtype:?})"
+            ));
         }
         match &opened {
             Ok(lib) => tracing::info!(

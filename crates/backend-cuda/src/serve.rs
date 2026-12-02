@@ -212,7 +212,7 @@ pub struct Shell {
     /// arming took ([`Shell::rearm_bodies`]).
     rearming: bool,
     /// An arming narrowed to one bucket's targets (`Shell::rearm_bucket`).
-    arm_only: Option<u32>,
+    arm_only: Option<arming::ArmFilter>,
     /// The kernels each composition launches, as the size-only walk passed
     /// over them (`Shell::size_arming`), by its bucket and composition: the
     /// order arming takes within one row count (`lattice_targets`).

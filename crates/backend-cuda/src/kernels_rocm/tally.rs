@@ -50,6 +50,19 @@ pub(crate) fn built() {
     bump(|c| &mut c.built);
 }
 
+/// A code object or hipBLASLt plan built or loaded on this thread, named for
+/// diagnostics whenever it happens during serving (`Tally::BuiltInFire`).
+#[cfg(feature = "rocm")]
+pub(crate) fn built_named(what: &str) {
+    built();
+    if crate::device::alloc::is_serving() {
+        tracing::warn!(
+            instantiation = what,
+            "serving fire resolved a device instantiation or plan (Tally::BuiltInFire)"
+        );
+    }
+}
+
 /// A code object refused on this thread.
 /// Only the HIP backend builds code objects.
 #[cfg(feature = "rocm")]

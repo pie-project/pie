@@ -37,3 +37,16 @@ pub(crate) fn built() {
         counts.set(now);
     });
 }
+
+/// An instantiation or plan resolved on this thread, named for diagnostics
+/// whenever it happens during serving (`Tally::BuiltInFire`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn built_named(what: &str) {
+    built();
+    if crate::device::alloc::is_serving() {
+        tracing::warn!(
+            instantiation = what,
+            "serving fire resolved a device instantiation or plan (Tally::BuiltInFire)"
+        );
+    }
+}
