@@ -33,6 +33,7 @@ mod a_copied_window_is_one_encode_over_the_same_rows;
 mod a_fenced_frame_lands_both_sides;
 mod a_gate_and_an_up_apart_land_what_they_land_packed;
 mod a_guest_over_two_lanes_reads_each_lanes_own_row;
+mod a_hybrid_record_snapshots_in_one_fire;
 mod a_lagged_window_fold_serves_the_folded_logits;
 mod a_load_measuring_nothing_admits_its_own_pool;
 mod a_load_walks_every_readout_tier_its_set_states;

@@ -111,7 +111,7 @@ fn lanes_of(
 fn valid(lane: &::engine::Lane, facts: &ChunkFacts) {
     let serves = Serves {
         windowed_state: true,
-        chunks: true,
+        chunks: Some(facts),
         ..Serves::NONE
     };
     lane.validate_for(serves).unwrap();

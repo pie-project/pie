@@ -1,4 +1,4 @@
-use engine::fire::{InputFeed, Masking, RsReset, RsSnapshot, RsVerb};
+use engine::fire::{InputFeed, Masking, RsReset, RsVerb};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Lane<'a> {
@@ -42,7 +42,9 @@ pub struct Seated<'a> {
     /// working set): the record as it stood before the fire, while the
     /// lane's rows land in `rs_slot`'s. `None`: `rs_slot`'s.
     pub rs_read: Option<u32>,
-    pub rs_snapshots: &'a [RsSnapshot],
+    /// Interior row and the record key its state lands in. A direct caller
+    /// names its seat here.
+    pub rs_snapshots: &'a [(u32, u32)],
     /// The lane's replay as the runtime stated it (`Lane::replay_stated`):
     /// what the submit check's cross-check compares this engine's count
     /// with (`engine::fire::replay_agrees`).

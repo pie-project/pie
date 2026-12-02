@@ -126,7 +126,6 @@ impl WindowedLane<'_> {
         } else {
             (u64::from(self.own_page) + self.own.len() as u64) * u64::from(page)
         };
-        let mut out = Vec::new();
         // Rows below the buffer's base lie in the ring already, unless the
         // fire's own pages hold them.
         let first = if self.own.is_empty() {
@@ -134,17 +133,39 @@ impl WindowedLane<'_> {
         } else {
             from.max(self.base.min(self.own_page.saturating_mul(page)))
         };
-        let mut row = u64::from(first);
-        let end = u64::from(to).min(held);
+        self.ring_copies(u64::from(first), u64::from(to).min(held), self.ring)
+    }
+
+    /// Copies the ring as it stands after the first `end` logical rows.
+    /// The table still reads the old ring and the forward's staged rows.
+    pub(crate) fn snapshot_copies(
+        &self,
+        end: u32,
+        ring: &[u32],
+    ) -> Result<Vec<(u32, u32, u32, u32)>> {
+        self.ring_copies(
+            u64::from(end.saturating_sub(self.ring_rows())),
+            u64::from(end),
+            ring,
+        )
+    }
+
+    fn ring_copies(
+        &self,
+        mut row: u64,
+        end: u64,
+        ring: &[u32],
+    ) -> Result<Vec<(u32, u32, u32, u32)>> {
+        let page = u64::from(self.page.max(1));
+        let mut out = Vec::new();
         while row < end {
-            let n = u32::try_from(row / u64::from(page)).unwrap_or(u32::MAX);
-            let in_page = u32::try_from(row % u64::from(page)).unwrap_or(0);
-            let page_end = (u64::from(n) + 1) * u64::from(page);
-            let rows = u32::try_from(page_end.min(end) - row).unwrap_or(0);
+            let n = (row / page) as u32;
+            let in_page = (row % page) as u32;
+            let rows = (end.min((u64::from(n) + 1) * page) - row) as u32;
             let source = self.page_of(n)?;
-            let ring = self.ring[n as usize % self.ring.len()];
-            if source != ring {
-                out.push((source, ring, in_page, rows));
+            let destination = ring[n as usize % ring.len()];
+            if source != destination {
+                out.push((source, destination, in_page, rows));
             }
             row += u64::from(rows);
         }
@@ -178,6 +199,23 @@ mod tests {
     use super::*;
 
     const P: u32 = 16;
+
+    #[test]
+    fn a_snapshot_wraps_and_keeps_partial_pages_from_each_source() {
+        let lane = WindowedLane {
+            page: P,
+            ring: &[1, 2, 3],
+            base: 3 * P,
+            buffer: &[4],
+            own: &[5],
+            own_page: 4,
+        };
+        let copies = lane.snapshot_copies(4 * P + 3, &[6, 7, 8]).unwrap();
+        assert_eq!(
+            copies,
+            [(2, 7, 3, P - 3), (3, 8, 0, P), (4, 6, 0, P), (5, 7, 0, 3)]
+        );
+    }
 
     #[test]
     fn a_base_off_the_page_grid_is_refused() {
