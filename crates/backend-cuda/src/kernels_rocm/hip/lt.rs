@@ -59,6 +59,41 @@ fn answered(call: &'static str, status: LtStatus) -> Result<(), Refused> {
 /// so a 32 MiB cap refused every gemma-4 and Qwen3.6 prefill on the MI350X.
 pub const WORKSPACE: usize = 128 << 20;
 
+/// Row counts `1..=EXACT_M_CAP` (decode and small mixed-fire readouts) keep
+/// exact-`m` plans so hipBLASLt selects exact small-`m` heuristics with zero
+/// runtime layout creation. Larger `m` (arbitrary prefill token counts) key
+/// their plan by the next power-of-two bucket upper bound and pass actual `m`
+/// in runtime matrix layouts while reusing the bucket's pre-selected algorithm.
+pub(crate) const EXACT_M_CAP: u32 = 32;
+
+/// Ranked heuristic algorithms retained per bucketed plan (`m > EXACT_M_CAP`)
+/// so a mid-bucket runtime `m` can try the next pre-selected algorithm before
+/// falling back to rocBLAS if the top bucket heuristic rejects that `m`.
+const BUCKET_ALGOS: usize = 4;
+
+/// Normalises `m` to its plan-cache key: exact for `m <= EXACT_M_CAP`, and
+/// the next power-of-two prefill rung above it.
+#[must_use]
+pub(crate) const fn plan_m(m: u32) -> u32 {
+    if m <= EXACT_M_CAP {
+        m
+    } else {
+        match m.checked_next_power_of_two() {
+            Some(rung) => rung,
+            None => m,
+        }
+    }
+}
+
+/// The cache key a [`Plan`] is built and looked up under for `s`.
+#[must_use]
+pub(crate) const fn plan_shape(s: Shape) -> Shape {
+    Shape {
+        m: plan_m(s.m),
+        ..s
+    }
+}
+
 /// Row-major `y[m, n] = x[m, k] · w[n, k]ᵀ (+ bias[n])`; with `groups` > 1,
 /// that for each group g of a row: `y[m, g·n..][n] = x[m, g·k..][k] ·
 /// w[g][n, k]ᵀ`, x a [m, groups·k] and y a [m, groups·n] plane, w the
@@ -79,7 +114,97 @@ struct Plan {
     a: LtLayout,
     b: LtLayout,
     d: LtLayout,
-    algo: LtHeuristic,
+    /// Ranked heuristic algorithms chosen at `plan_shape(s)`. `algos[0]` is
+    /// hipBLASLt's #1 choice (used directly when `s.m == key.m` and tried
+    /// first when `s.m < key.m`).
+    algos: Vec<LtHeuristic>,
+}
+
+/// RAII guard for temporary host-side `b`/`d` matrix layouts created when a
+/// bucketed plan runs at an unpadded runtime `s.m != plan_m(s.m)`.
+struct RuntimeLayouts<'a> {
+    lt: &'a sys::Hipblaslt,
+    b: LtLayout,
+    d: LtLayout,
+}
+
+impl<'a> RuntimeLayouts<'a> {
+    unsafe fn create(lt: &'a sys::Hipblaslt, s: Shape) -> Result<Self, Refused> {
+        let mut layouts = Self {
+            lt,
+            b: core::ptr::null_mut(),
+            d: core::ptr::null_mut(),
+        };
+        let (m, n, k) = (u64::from(s.m), u64::from(s.n), u64::from(s.k));
+        let g = u64::from(s.groups.max(1));
+        // SAFETY: caller upholds `lt` is live; each call writes its local
+        // out-pointer and any earlier layout is destroyed by `Drop` on error.
+        unsafe {
+            answered(
+                "hipblasLtMatrixLayoutCreate",
+                (lt.hipblasLtMatrixLayoutCreate)(
+                    &raw mut layouts.b,
+                    sys::LT_R_16BF,
+                    k,
+                    m,
+                    (g * k) as i64,
+                ),
+            )?;
+            answered(
+                "hipblasLtMatrixLayoutCreate",
+                (lt.hipblasLtMatrixLayoutCreate)(
+                    &raw mut layouts.d,
+                    if s.f32_out {
+                        sys::LT_R_32F
+                    } else {
+                        sys::LT_R_16BF
+                    },
+                    n,
+                    m,
+                    (g * n) as i64,
+                ),
+            )?;
+            if g > 1 {
+                let count = g as i32;
+                for (layout, stride) in [(layouts.b, k), (layouts.d, n)] {
+                    let stride = stride as i64;
+                    answered(
+                        "hipblasLtMatrixLayoutSetAttribute",
+                        (lt.hipblasLtMatrixLayoutSetAttribute)(
+                            layout,
+                            sys::LT_LAYOUT_BATCH_COUNT,
+                            core::ptr::from_ref(&count).cast(),
+                            4,
+                        ),
+                    )?;
+                    answered(
+                        "hipblasLtMatrixLayoutSetAttribute",
+                        (lt.hipblasLtMatrixLayoutSetAttribute)(
+                            layout,
+                            sys::LT_LAYOUT_STRIDED_BATCH_OFFSET,
+                            core::ptr::from_ref(&stride).cast(),
+                            8,
+                        ),
+                    )?;
+                }
+            }
+        }
+        Ok(layouts)
+    }
+}
+
+impl Drop for RuntimeLayouts<'_> {
+    fn drop(&mut self) {
+        for layout in [self.d, self.b] {
+            if !layout.is_null() {
+                // SAFETY: each non-null layout was created by
+                // `RuntimeLayouts::create` for this guard alone.
+                unsafe {
+                    (self.lt.hipblasLtMatrixLayoutDestroy)(layout);
+                }
+            }
+        }
+    }
 }
 
 // SAFETY: a plan's descriptors are host objects hipBLASLt never mutates once
@@ -271,7 +396,8 @@ impl Plan {
                     8,
                 ),
             )?;
-            let mut algo = LtHeuristic::default();
+            let want = if s.m > EXACT_M_CAP { BUCKET_ALGOS } else { 1 };
+            let mut buf = [LtHeuristic::default(); BUCKET_ALGOS];
             let mut returned: c_int = 0;
             let status = (lt.hipblasLtMatmulAlgoGetHeuristic)(
                 handle,
@@ -281,12 +407,21 @@ impl Plan {
                 d,
                 d,
                 pref,
-                1,
-                &raw mut algo,
+                want as c_int,
+                buf.as_mut_ptr(),
                 &raw mut returned,
             );
             (lt.hipblasLtMatmulPreferenceDestroy)(pref);
-            if status != sys::LT_SUCCESS || returned < 1 || algo.state != sys::LT_SUCCESS {
+            let algos: Vec<LtHeuristic> = if status == sys::LT_SUCCESS && returned > 0 {
+                buf[..usize::try_from(returned).unwrap_or(0).min(want)]
+                    .iter()
+                    .copied()
+                    .filter(|h| h.state == sys::LT_SUCCESS && h.workspace <= WORKSPACE)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if algos.is_empty() {
                 (lt.hipblasLtMatmulDescDestroy)(desc);
                 for layout in [a, b, d] {
                     (lt.hipblasLtMatrixLayoutDestroy)(layout);
@@ -301,7 +436,7 @@ impl Plan {
                 a,
                 b,
                 d,
-                algo,
+                algos,
             }))
         }
     }
@@ -326,23 +461,24 @@ pub fn waves(s: Shape) -> Result<Option<f64>, String> {
     const CALL: &str = "hipblasLtMatmulAlgoGetHeuristic";
     let lt = library(CALL).map_err(|e| e.to_string())?;
     let ordinal = current_device();
+    let key = plan_shape(s);
     let mut algo = {
         let mut devices = registry().lock().expect("lock poisoned");
         let dev = device_of(lt, &mut devices).map_err(|e| e.to_string())?;
         let handle = dev.handle;
-        let plan = match dev.plans.get(&s) {
+        let plan = match dev.plans.get(&key) {
             Some(plan) => plan,
             None => {
-                let plan = Plan::build(lt, handle, s).map_err(|e| e.to_string())?;
+                let plan = Plan::build(lt, handle, key).map_err(|e| e.to_string())?;
                 crate::kernels_cuda::tally::built_named(&format!(
                     "hipblasLt::Plan(m={} n={} k={} bias={} groups={} f32_out={})",
-                    s.m, s.n, s.k, s.bias, s.groups, s.f32_out
+                    key.m, key.n, key.k, key.bias, key.groups, key.f32_out
                 ));
-                dev.plans.entry(s).or_insert(plan)
+                dev.plans.entry(key).or_insert(plan)
             }
         };
         match plan {
-            Some(plan) => plan.algo.algo,
+            Some(plan) => plan.algos[0].algo,
             None => return Ok(None),
         }
     };
@@ -364,10 +500,11 @@ pub fn waves(s: Shape) -> Result<Option<f64>, String> {
 /// Enqueues `y = x · wᵀ (+ bias)` on `stream`. `Ok(false)` when hipBLASLt
 /// offers no algorithm for the shape: the shape's route is then the
 /// caller's other one (rocBLAS, the routed select), every fire of it alike.
-/// The plan, and with it the route, is the shape's, made where the load's
-/// size-only walk first reaches it (every rung of the lattice, those later
-/// stated eager too), so no serving fire chooses one. A hipBLASLt that did
-/// not load is refused.
+/// Plans are keyed by [`plan_shape`] (exact `m` up to [`EXACT_M_CAP`],
+/// power-of-two bucket upper bound above it) so every arbitrary prefill `m`
+/// reuses a stated load-time plan and passes actual `m` in its runtime matrix
+/// layouts without building a new plan mid-serve. A hipBLASLt that did not
+/// load is refused.
 ///
 /// # Safety
 /// `x`, `w`, `y` (and `bias` when the shape has one) must be live device
@@ -387,15 +524,16 @@ pub unsafe fn matmul(
     let mut devices = registry().lock().expect("lock poisoned");
     let dev = device_of(lt, &mut devices)?;
     let handle = dev.handle;
-    let plan = match dev.plans.get(&s) {
+    let key = plan_shape(s);
+    let plan = match dev.plans.get(&key) {
         Some(plan) => plan,
         None => {
-            let plan = Plan::build(lt, handle, s)?;
+            let plan = Plan::build(lt, handle, key)?;
             crate::kernels_cuda::tally::built_named(&format!(
                 "hipblasLt::Plan(m={} n={} k={} bias={} groups={} f32_out={})",
-                s.m, s.n, s.k, s.bias, s.groups, s.f32_out
+                key.m, key.n, key.k, key.bias, key.groups, key.f32_out
             ));
-            dev.plans.entry(s).or_insert(plan)
+            dev.plans.entry(key).or_insert(plan)
         }
     };
     let Some(plan) = plan else {
@@ -420,27 +558,111 @@ pub unsafe fn matmul(
         return Ok(true);
     }
     let (alpha, beta) = (1f32, 0f32);
-    // SAFETY: the caller's ranges match the plan's shape; alpha and beta are
-    // host f32 as the f32 scale type reads them.
-    answered(CALL, unsafe {
-        (lt.hipblasLtMatmul)(
-            handle,
-            plan.desc,
-            core::ptr::from_ref(&alpha).cast(),
-            w as usize as *const c_void,
-            plan.a,
-            x as usize as *const c_void,
-            plan.b,
-            core::ptr::from_ref(&beta).cast(),
-            y as usize as *const c_void,
-            plan.d,
-            y as usize as *mut c_void,
-            plan.d,
-            plan.algo.algo.as_ptr().cast(),
-            workspace as usize as *mut c_void,
-            WORKSPACE,
-            stream,
-        )
-    })?;
-    Ok(true)
+    if s.m == key.m {
+        // Exact match (`s.m <= EXACT_M_CAP` or exact power-of-two bucket):
+        // reuse the cached layouts and top heuristic directly.
+        // SAFETY: the caller's ranges match the plan's shape; alpha and beta
+        // are host f32 as the f32 scale type reads them.
+        answered(CALL, unsafe {
+            (lt.hipblasLtMatmul)(
+                handle,
+                plan.desc,
+                core::ptr::from_ref(&alpha).cast(),
+                w as usize as *const c_void,
+                plan.a,
+                x as usize as *const c_void,
+                plan.b,
+                core::ptr::from_ref(&beta).cast(),
+                y as usize as *const c_void,
+                plan.d,
+                y as usize as *mut c_void,
+                plan.d,
+                plan.algos[0].algo.as_ptr().cast(),
+                workspace as usize as *mut c_void,
+                WORKSPACE,
+                stream,
+            )
+        })?;
+        return Ok(true);
+    }
+    // Mid-bucket prefill (`s.m < key.m`): construct lightweight host-side
+    // `b`/`d` layouts for the actual runtime `s.m` and reuse the bucket's
+    // pre-selected heuristic algorithm(s). If a bucketed algorithm declines
+    // `s.m` (e.g. a tile/alignment predicate), try the remaining pre-selected
+    // candidates and fall back cleanly to rocBLAS (`Ok(false)`) rather than
+    // building a new plan mid-serve.
+    // SAFETY: `lt` is live and `s` describes the caller's device ranges.
+    let rt_layouts = unsafe { RuntimeLayouts::create(lt, s) }?;
+    let mut last_status = sys::LT_SUCCESS;
+    for candidate in &plan.algos {
+        // SAFETY: `rt_layouts` matches `s.m`, `plan.a` depends only on `(n, k,
+        // groups)`, `plan.desc` is held under the registry lock, and
+        // `candidate.workspace <= WORKSPACE`.
+        let status = unsafe {
+            (lt.hipblasLtMatmul)(
+                handle,
+                plan.desc,
+                core::ptr::from_ref(&alpha).cast(),
+                w as usize as *const c_void,
+                plan.a,
+                x as usize as *const c_void,
+                rt_layouts.b,
+                core::ptr::from_ref(&beta).cast(),
+                y as usize as *const c_void,
+                rt_layouts.d,
+                y as usize as *mut c_void,
+                rt_layouts.d,
+                candidate.algo.as_ptr().cast(),
+                workspace as usize as *mut c_void,
+                WORKSPACE,
+                stream,
+            )
+        };
+        if status == sys::LT_SUCCESS {
+            return Ok(true);
+        }
+        last_status = status;
+    }
+    tracing::debug!(
+        m = s.m,
+        bucket_m = key.m,
+        n = s.n,
+        k = s.k,
+        groups = s.groups,
+        status = last_status,
+        "bucketed hipblasLt algorithm declined runtime m; falling back to rocBLAS"
+    );
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_m_keeps_small_m_exact_and_buckets_prefill_to_powers_of_two() {
+        for m in 0..=EXACT_M_CAP {
+            assert_eq!(plan_m(m), m, "small m={m} must stay exact");
+        }
+        assert_eq!(plan_m(EXACT_M_CAP + 1), 64);
+        assert_eq!(plan_m(48), 64);
+        assert_eq!(plan_m(64), 64);
+        assert_eq!(plan_m(65), 128);
+        assert_eq!(plan_m(2945), 4096);
+        assert_eq!(plan_m(4096), 4096);
+        assert_eq!(plan_m(4097), 8192);
+        assert_eq!(plan_m(6860), 8192);
+        assert_eq!(plan_m(8192), 8192);
+        assert_eq!(plan_m(u32::MAX), u32::MAX);
+
+        let gdn = Shape {
+            m: 6860,
+            n: 32,
+            k: 1024,
+            bias: false,
+            groups: 1,
+            f32_out: false,
+        };
+        assert_eq!(plan_shape(gdn), Shape { m: 8192, ..gdn });
+    }
 }

@@ -1808,21 +1808,28 @@ impl ResolveParams {
         #[cfg(feature = "rocm")]
         let (exact_m_cap, extra_decode_m) = {
             let exact = crate::kernels_cuda::linear::gemm::FEW_ROWS
+                .max(crate::kernels_cuda::hip::lt::EXACT_M_CAP)
                 .max(tuning.gemm_skinny_dense_rows())
                 .max(tuning.gemm_turn_until().min(16))
                 .max(tuning.gemm_turn_wide_until())
                 .max(tuning.dense_batch_until());
-            // ROCm's hipBLASLt caches heuristic plans per exact `m` and counts
-            // each new plan as `BuiltInFire`: cover every readout/decode row
-            // count `1..=max_lanes.min(max_rows)` so no mixed fire's
-            // `fresh + continuing` readout or `continuing` decode builds a
-            // plan during serving.
+            // ROCm's hipBLASLt keeps exact-`m` plans up to `EXACT_M_CAP`
+            // (already covered by `1..=exact`) and keys larger `m` by
+            // power-of-two prefill rungs. Walk every power-of-two rung up to
+            // `max_lanes.min(max_rows)` plus the cap itself (which resolves
+            // its ceiling rung when `cap` is not a power of two).
             let cap = max_lanes.min(max_rows);
-            let mut extra: Vec<u32> = (1..=cap).collect();
-            for item_rung in [4u32, 8, 16, 32, 64] {
-                if item_rung <= cap {
-                    extra.push(item_rung);
+            let mut extra = Vec::new();
+            let mut rung = 1u32;
+            while rung <= cap {
+                extra.push(rung);
+                match rung.checked_mul(2) {
+                    Some(next) => rung = next,
+                    None => break,
                 }
+            }
+            if cap >= 1 {
+                extra.push(cap);
             }
             extra.sort_unstable();
             extra.dedup();
@@ -1903,6 +1910,14 @@ pub(crate) fn stated_resolve_specs(params: &ResolveParams) -> ResolvePlan {
     for &b in &params.buckets {
         if b >= 1 && b <= max_rows {
             prefill_lens.push(b);
+        }
+    }
+    let mut pow2 = 1u32;
+    while pow2 <= max_rows {
+        prefill_lens.push(pow2);
+        match pow2.checked_mul(2) {
+            Some(next) => pow2 = next,
+            None => break,
         }
     }
     for extra in [64u32, max_rows] {
@@ -2018,19 +2033,29 @@ mod resolve_coverage_tests {
     fn stated_resolve_covers_every_mixed_fire_instantiation() {
         let buckets = vec![
             1u32, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048, 4096,
+            8192,
         ];
         let max_lanes = 32u32;
-        let max_rows = 4096u32;
+        let max_rows = 8192u32;
         let decode_top = 32u32;
-        // Representative Qwen3.5 / dense model projections: narrow, wide-K,
-        // packed gate_up, wide-K down, and vocab-wide lm_head.
+        // Representative Qwen3.5 / dense model projections: narrow GDN a/b
+        // (n=32, k=1024), square, wide-K, packed gate_up, wide-K down, and
+        // vocab-wide lm_head.
         let shapes: &[(u32, u32)] = &[
+            (32, 1024),
             (1024, 1024),
             (1024, 2048),
             (6144, 1024),
             (3584, 1024),
             (1024, 3584),
             (248_320, 1024),
+        ];
+        // Arbitrary unpadded prefill token counts across `1..=max_rows`
+        // (including non-buckets, odd counts, and `m=6860` observed on
+        // Qwen3.5 GDN mixed prefill).
+        let arbitrary_prefill_m: &[u32] = &[
+            1, 2, 3, 5, 7, 17, 31, 32, 33, 37, 48, 63, 65, 96, 127, 137, 192, 255, 257, 513, 1023,
+            1966, 2945, 4095, 4097, 6859, 6860, 8191, 8192,
         ];
 
         #[cfg(feature = "rocm")]
@@ -2075,6 +2100,23 @@ mod resolve_coverage_tests {
                             })
                             .collect();
 
+                        for &m_seen in arbitrary_prefill_m {
+                            let key = select_instantiation_key(
+                                &tuning,
+                                Some(routes),
+                                cus,
+                                kind,
+                                m_seen,
+                                n,
+                                k,
+                            );
+                            assert!(
+                                resolved_keys.contains(&key),
+                                "ROCm resolve missed key `{key}` for arbitrary prefill \
+                                 m={m_seen} kind={kind:?} n={n} k={k}"
+                            );
+                        }
+
                         for fresh in 1..=max_lanes {
                             for continuing in 1..=(max_lanes - fresh) {
                                 let readout_m = fresh + continuing;
@@ -2105,6 +2147,50 @@ mod resolve_coverage_tests {
                     }
                 }
             }
+
+            // Non-power-of-two `max_rows` (e.g. 6860) with sparse buckets:
+            // walking `prefill_lens` must still cover every arbitrary `m` in
+            // `1..=max_rows` (including the top ceiling rung `8192`).
+            let sparse_buckets = vec![1u32, 4, 16, 64, 512, 4096];
+            let np2_max_rows = 6860u32;
+            let np2_params = ResolveParams::from_tuning(
+                &tuning,
+                max_lanes,
+                np2_max_rows,
+                decode_top,
+                &sparse_buckets,
+            );
+            let np2_plan = stated_resolve_specs(&np2_params);
+            let np2_resolved_m = resolved_row_counts(&np2_plan, &sparse_buckets);
+            let np2_keys: BTreeSet<String> = np2_resolved_m
+                .iter()
+                .map(|&m| {
+                    select_instantiation_key(
+                        &tuning,
+                        Some(&route_tables[0]),
+                        cus,
+                        Kind::Plain,
+                        m,
+                        32,
+                        1024,
+                    )
+                })
+                .collect();
+            for &m_seen in arbitrary_prefill_m.iter().filter(|&&m| m <= np2_max_rows) {
+                let key = select_instantiation_key(
+                    &tuning,
+                    Some(&route_tables[0]),
+                    cus,
+                    Kind::Plain,
+                    m_seen,
+                    32,
+                    1024,
+                );
+                assert!(
+                    np2_keys.contains(&key),
+                    "ROCm non-pow2 max_rows={np2_max_rows} missed `{key}` for m={m_seen}"
+                );
+            }
         }
 
         #[cfg(all(feature = "cuda", not(feature = "rocm")))]
@@ -2128,6 +2214,18 @@ mod resolve_coverage_tests {
                             select_instantiation_key(&tuning, sms, epi, m, n, k, prefer_skinny)
                         })
                         .collect();
+
+                    for &m_seen in arbitrary_prefill_m {
+                        if let Some(key) =
+                            select_instantiation_key(&tuning, sms, epi, m_seen, n, k, prefer_skinny)
+                        {
+                            assert!(
+                                resolved_keys.contains(&key),
+                                "CUDA resolve missed key `{key}` for arbitrary prefill \
+                                 m={m_seen} n={n} k={k} prefer_skinny={prefer_skinny}"
+                            );
+                        }
+                    }
 
                     for fresh in 1..=max_lanes {
                         for continuing in 1..=(max_lanes - fresh) {
