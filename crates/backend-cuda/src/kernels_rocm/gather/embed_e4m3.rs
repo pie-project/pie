@@ -4,6 +4,7 @@ use dtype::Dtype;
 use crate::kernels_cuda::jit::{
     Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
 };
+use crate::kernels_cuda::linear::moe::RowTable;
 use crate::kernels_cuda::tensor::Tensor;
 
 const FILE: &str = "gather/embed_concat.hip";
@@ -12,11 +13,13 @@ const BLOCK: u32 = 256;
 
 /// The rows of an MXFP8 table (`codes` e4m3 `[vocab, width]` beside
 /// `scales`, one e8m0 exponent a 1x32 block) the ids name, side by side.
+#[allow(clippy::too_many_arguments)]
 pub fn embed_concat_mxfp8(
     ctx: &Ctx,
     ids: Tensor,
     codes: Tensor,
     scales: Tensor,
+    rows_at: Option<(RowTable, RowTable)>,
     vocab: u32,
     y: &mut Tensor,
 ) -> Result<(), Error> {
@@ -52,6 +55,32 @@ pub fn embed_concat_mxfp8(
             format!("{total} elements do not fit a 32-bit launch extent"),
         )
     })?;
+    let (codes_table, scale_table, block_rows, hits) = match rows_at {
+        Some((at_codes, at_scales)) => {
+            if at_codes.block_rows != at_scales.block_rows {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "its codes stream {} rows a block and its exponents {}; one block holds \
+                         both",
+                        at_codes.block_rows, at_scales.block_rows
+                    ),
+                ));
+            }
+            let hits = if at_codes.hits != 0 {
+                at_codes.hits
+            } else {
+                at_scales.hits
+            };
+            (
+                at_codes.table,
+                at_scales.table,
+                nonzero(OP, "a row table's rows a block", at_codes.block_rows)?,
+                hits,
+            )
+        }
+        None => (0, 0, 1, 0),
+    };
     ctx.fire(
         OP,
         Fire::at(kernel(
@@ -69,6 +98,10 @@ pub fn embed_concat_mxfp8(
             stated(OP, width)?.arg(),
             stated(OP, vocab)?.arg(),
             ctx.stage(),
+            crate::kernels_cuda::jit::ArgValue::Ptr(codes_table),
+            crate::kernels_cuda::jit::ArgValue::Ptr(scale_table),
+            stated(OP, block_rows)?.arg(),
+            crate::kernels_cuda::jit::ArgValue::Ptr(hits),
         ],
     )
 }

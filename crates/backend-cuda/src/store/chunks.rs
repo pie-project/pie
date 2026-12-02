@@ -1144,7 +1144,7 @@ impl Chunks {
                     slots_per_chunk: rows.per_chunk,
                     count: rows.blocks,
                     floor_slots: rows.floor.min(rows.blocks),
-                    name: format!("param {}", rows.param),
+                    name: rows.name.clone(),
                     seated: None,
                 })
                 .chain(

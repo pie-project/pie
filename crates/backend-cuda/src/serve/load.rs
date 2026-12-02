@@ -167,17 +167,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             boot.budget.max_tokens = engine.fire_rows;
         }
     }
-    if engine.host_planes {
-        let freed = boot.residency.host_declared(&boot.trace)?;
-        if freed > 0 {
-            tracing::info!(
-                "{:.1} GiB of planes the package declares `host` serve from \
-                 pinned host memory (engine.host_planes)",
-                freed as f64 / f64::from(1u32 << 30)
-            );
-        }
-    }
-    // So do the routed banks it streams an expert at a time.
+    // The routed banks this engine streams an expert at a time.
     if !boot.knobs.dense_experts() {
         let banks = crate::store::layout::streamed_experts(&boot.trace);
         match host_copy(boot, &banks)? {
@@ -470,6 +460,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             HostCopy::Pinned => {
                 boot.residency.host_rows(&boot.trace, &streamed)?;
             }
+        }
+    }
+    if engine.host_planes {
+        let freed = boot.residency.host_declared(&boot.trace)?;
+        if freed > 0 {
+            tracing::info!(
+                "{:.1} GiB of planes the package declares `host` serve from \
+                 pinned host memory (engine.host_planes)",
+                freed as f64 / f64::from(1u32 << 30)
+            );
         }
     }
     if boot.knobs.diagnostics.trace_census {
@@ -1333,6 +1333,7 @@ impl Shell {
             .into_iter()
             .filter_map(|param| match weights.table().0.get(param as usize) {
                 Some(Some(crate::run::WeightRow::Dense(table))) => Some((param, table.ptr)),
+                Some(Some(crate::run::WeightRow::Planes { codes, .. })) => Some((param, codes.ptr)),
                 _ => None,
             })
             .collect();
