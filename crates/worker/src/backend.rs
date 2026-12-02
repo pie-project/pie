@@ -292,7 +292,10 @@ fn default_disk_kv_dir(
     Ok(())
 }
 
-#[cfg(feature = "engine-cuda")]
+#[cfg(any(
+    feature = "engine-cuda",
+    all(feature = "metal", target_vendor = "apple")
+))]
 /// The context the model at `snapshot_dir` declares, stretched by the yarn
 /// factor a deployment turns at past the config.
 fn declared_context(
@@ -541,7 +544,13 @@ pub(crate) fn create_engine_backend(
                 || runtime::engine::backend::open::metal(boot_doc.as_bytes()),
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            let mut budgets = ceiling_budgets(backend.as_ref(), max_context)?;
+            if max_context.filter(|&n| n > 0).is_none()
+                && let Some(context) = declared_context(snapshot_dir, overrides)
+            {
+                budgets.max_context = context.max(budgets.page_size);
+                budgets.context_declared = true;
+            }
             (backend, budgets, poem_ir::Platform::Metal)
         }
         #[cfg(feature = "vulkan")]

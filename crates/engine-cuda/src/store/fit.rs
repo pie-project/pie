@@ -179,15 +179,6 @@ pub(super) fn longest(mut fits: u64, mut over: u64, seats: impl FnMut(u64) -> bo
     fits
 }
 
-/// The line a load states when it serves a model's declared context cut
-/// to `serving` tokens, `why` the room that cut it.
-pub(crate) fn say_context_cut(declared: u32, serving: u32, why: &str) {
-    tracing::info!(
-        "the model declares a {declared}-token context and {why}; serving \
-         {serving} tokens. State `[engine] max_context` to choose."
-    );
-}
-
 /// The staging ring for a host tier of this rank, known before the load
 /// measures the device: a piece for each stage a move's piece passes for
 /// each of the `frames` the engine keeps in flight ([`host::staging_ring`]),
@@ -752,7 +743,7 @@ impl Pools {
                 let declared = self.paging.context();
                 one_slot = fits;
                 self.paging.pages_per_slot = u32::try_from(fits).unwrap_or(u32::MAX);
-                say_context_cut(
+                engine::fit::say_context_cut(
                     declared,
                     self.paging.context(),
                     "with everything else this load puts on the device resident, the card does \

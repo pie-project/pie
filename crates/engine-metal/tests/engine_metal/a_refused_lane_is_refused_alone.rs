@@ -88,6 +88,84 @@ fn contract_for(trace: &Trace, path: &Path) -> Result<ModelContract, String> {
         .map_err(|why| why.to_string())
 }
 
+#[test]
+fn a_declared_context_shrinks_to_fit() {
+    let _device = crate::device_alone();
+    if !engine_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    for declared in [65_536, 4_194_304] {
+        let served = load_context(declared, true, None).unwrap();
+        assert!((1..declared).contains(&served) && served.is_multiple_of(64));
+    }
+    let refusal = load_context(65_536, true, Some(8 << 20)).unwrap_err();
+    assert!(
+        refusal.to_string().contains("8 MiB for the state pool"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn an_unaligned_model_context_caps_the_served_length() {
+    let _device = crate::device_alone();
+    if !engine_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    assert_eq!(load_context(65, true, None).unwrap(), 65);
+}
+
+#[test]
+fn a_stated_context_fits_whole_or_is_refused() {
+    let _device = crate::device_alone();
+    if !engine_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    assert_eq!(load_context(64, false, Some(8 << 20)).unwrap(), 64);
+    let refusal = load_context(64, false, Some(0)).unwrap_err();
+    assert!(refusal.to_string().contains("one working set"), "{refusal}");
+}
+
+fn load_context(
+    max_context: u32,
+    context_declared: bool,
+    device_kv_budget: Option<u64>,
+) -> Result<u32, engine::Error> {
+    let mini = super::a_scattered_pool_serves_the_same_logits::fixture_of("qwen3-micro-text", None);
+    engine_metal::Metal::new(
+        engine_metal::DeviceBoot {
+            measure: engine::rates::Measuring::Skip,
+            top: Some(engine_metal::Top::EveryRung),
+            ..Default::default()
+        },
+        contract_for,
+    )
+    .load(LoadRequest {
+        trace: mini.trace.clone(),
+        checkpoint: Checkpoint::Path(mini.container.clone()),
+        budgets: Budgets {
+            max_context,
+            context_declared,
+            max_tokens: 16,
+            max_lanes: LANES,
+            ..Budgets::default()
+        },
+        residency: Residency {
+            device: engine::Allowance {
+                budget: Some(11 << 20),
+            },
+            device_kv_budget,
+            ..Residency::default()
+        },
+        ordinal: 0,
+        frames_in_flight: 1,
+        steps: Default::default(),
+    })
+    .map(|load| load.caps.limits.max_context)
+}
+
 /// A step of kv-less lanes, one a token, `routed` the ones naming an
 /// adapter.
 fn step_of(trace: &Trace, tokens: &[(u32, bool)]) -> Step {

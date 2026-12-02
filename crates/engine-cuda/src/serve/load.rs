@@ -366,7 +366,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             after_weights,
         )?;
         if fits < boot.context {
-            crate::store::say_context_cut(
+            engine::fit::say_context_cut(
                 boot.context,
                 fits,
                 "one sequence at it takes more than half of the room the load has past the \

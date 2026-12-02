@@ -121,6 +121,15 @@ pub fn pages_within(asked: u64, room: u64, declared_at: impl Fn(u64) -> u64) -> 
     fits
 }
 
+/// The line a load states when it serves a model's declared context cut
+/// to `serving` tokens, `why` the room that cut it.
+pub fn say_context_cut(declared: u32, serving: u32, why: &str) {
+    tracing::info!(
+        "the model declares a {declared}-token context and {why}; serving \
+         {serving} tokens. State `[engine] max_context` to choose."
+    );
+}
+
 /// The state slots a hybrid's pool holds when `room` does not seat one
 /// sequence beside the `asked` count's slabs: the most whole seats of two
 /// slots (one a posted frame, as the runtime admits lanes) whose slabs take

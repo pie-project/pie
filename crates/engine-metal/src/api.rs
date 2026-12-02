@@ -640,8 +640,10 @@ impl Engine for Metal {
         let slots = poem_compiler::state_slots(budgets.slots, &trace, DEFAULT_STATE_SLOTS);
         // The pool the weights must leave room for: the stated budget,
         // or one sequence when the pool fills what is left.
+        let declared = budgets.context_declared;
         let kv_pool = match residency.device_kv_budget {
             Some(budget) => budget,
+            None if declared => 0,
             None => {
                 sequence_demand(&trace, budgets.page_size, budgets.max_context).map_err(fault)?
             }
@@ -743,6 +745,7 @@ impl Engine for Metal {
             prepared
                 .set_residency(experts::Plan::default().with_weights_held(residency.weights_held));
             prepared.set_ane_cache(self.boot.cache.clone());
+            prepared.set_context_declared(declared && residency.device_kv_budget.is_none());
             match prepared.load_for_runtime() {
                 Ok(shell) => break shell,
                 Err(Fault::FitShort(short)) => {
@@ -765,6 +768,15 @@ impl Engine for Metal {
             );
         }
 
+        let paging = shell.paging();
+        if declared && paging.context() < budgets.max_context {
+            engine::fit::say_context_cut(
+                budgets.max_context,
+                paging.context(),
+                "one working set at it exceeds the available device memory",
+            );
+            budgets.max_context = paging.context();
+        }
         told_within(&mut budgets, shell.budget());
         shell
             .seat_disk_kv(
@@ -790,7 +802,6 @@ impl Engine for Metal {
         let (pool_committed_bytes, pool_high_water_bytes) = shell.pool_residency();
         let weights_warm = shell.weights_warm();
 
-        let paging = shell.paging();
         let pools = shell.pool_facts();
         let chunks = shell.chunk_facts().map_err(fault)?;
         shell.log_chunk_recipe(&chunks);
@@ -817,7 +828,11 @@ impl Engine for Metal {
                 max_lanes: budgets.max_lanes,
                 max_tokens: budgets.max_tokens,
                 max_page_refs: paging.pages_per_slot.saturating_mul(budgets.max_lanes),
-                max_context: paging.context(),
+                max_context: if declared {
+                    budgets.max_context
+                } else {
+                    paging.context()
+                },
                 prefill_rows: shell
                     .neural_engine()
                     .map_or(0, crate::ane::Ane::prefill_rows),
