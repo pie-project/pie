@@ -567,15 +567,43 @@ impl Run<'_> {
                 max_distance,
                 bidirectional,
                 y,
-            } => elemwise::pointwise::relative_bucket_bias(
-                self.ctx(),
-                self.tensor(*embedding)?,
-                *max_len,
-                *num_buckets,
-                *max_distance,
-                *bidirectional,
-                self.tensor(*y)?,
-            ),
+            } => {
+                let directional = if *bidirectional {
+                    num_buckets / 2
+                } else {
+                    *num_buckets
+                };
+                let max_exact = directional / 2;
+                if max_exact > 0 {
+                    let ratio = f64::from(*max_distance) / f64::from(max_exact);
+                    if !ratio.is_nan() && ratio > 1.0 && ratio.is_finite() {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let log_ratio = ratio.ln() as f32;
+                        if self.try_elemwise_primitive(
+                            "elemwise.relative_bucket_bias",
+                            vec![Some(*embedding)],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*max_len),
+                                poem_ir::BoundAttr::U32(*num_buckets),
+                                poem_ir::BoundAttr::Bool(*bidirectional),
+                                poem_ir::BoundAttr::F32(log_ratio),
+                            ],
+                        )? {
+                            return Ok(());
+                        }
+                    }
+                }
+                elemwise::pointwise::relative_bucket_bias(
+                    self.ctx(),
+                    self.tensor(*embedding)?,
+                    *max_len,
+                    *num_buckets,
+                    *max_distance,
+                    *bidirectional,
+                    self.tensor(*y)?,
+                )
+            }
 
             Elemwise::Rope {
                 q,

@@ -22,32 +22,45 @@ pub enum ShaderFormat {
 }
 
 /// Counts the number of storage buffer bindings required by one Layer-1 compute
-/// shader pass (`InPtr`, `OutPtr`, `NullPtr`, `ScratchPtr`, `ZeroedScratchPtr`).
+/// shader pass, accounting for WebGPU one-segment (`.s1`) pool builds where
+/// `LaunchArg::PoolSegments` binds 1 segment instead of 4.
 #[must_use]
-pub fn count_storage_buffers(pass: &LaunchPass) -> u32 {
+pub fn count_storage_buffers_for(pass: &LaunchPass, one_segment: bool) -> u32 {
     pass.args
         .iter()
-        .filter(|a| {
-            matches!(
-                a,
-                LaunchArg::InPtr { .. }
-                    | LaunchArg::InWidePtr { .. }
-                    | LaunchArg::InAuxPtr { .. }
-                    | LaunchArg::OutPtr { .. }
-                    | LaunchArg::OutWidePtr { .. }
-                    | LaunchArg::KvPages { .. }
-                    | LaunchArg::SeqKvMeta
-                    | LaunchArg::StateRows { .. }
-                    | LaunchArg::RaggedIndptr { .. }
-                    | LaunchArg::ExpertTable { .. }
-                    | LaunchArg::NullPtr
-                    | LaunchArg::ScratchPtr
-                    | LaunchArg::ScratchPtrOffset(_)
-                    | LaunchArg::ZeroedScratchPtr
-                    | LaunchArg::ExtraPtr
-            )
+        .map(|a| match a {
+            LaunchArg::PoolSegments { .. } => {
+                if one_segment {
+                    1
+                } else {
+                    4
+                }
+            }
+            LaunchArg::InPtr { .. }
+            | LaunchArg::InWidePtr { .. }
+            | LaunchArg::InAuxPtr { .. }
+            | LaunchArg::OutPtr { .. }
+            | LaunchArg::OutWidePtr { .. }
+            | LaunchArg::KvPages { .. }
+            | LaunchArg::SeqKvMeta
+            | LaunchArg::StateRows { .. }
+            | LaunchArg::RaggedIndptr { .. }
+            | LaunchArg::ExpertTable { .. }
+            | LaunchArg::NullPtr
+            | LaunchArg::ScratchPtr
+            | LaunchArg::ScratchPtrOffset(_)
+            | LaunchArg::ZeroedScratchPtr
+            | LaunchArg::ExtraPtr => 1,
+            _ => 0,
         })
-        .count() as u32
+        .sum()
+}
+
+/// Counts the number of storage buffer bindings required by one Layer-1 compute
+/// shader pass in default 4-segment mode (`PoolSegments` counts as 4).
+#[must_use]
+pub fn count_storage_buffers(pass: &LaunchPass) -> u32 {
+    count_storage_buffers_for(pass, false)
 }
 
 /// Detects whether `spec`'s payload is SPIR-V bytecode or UTF-8 WGSL source.
@@ -161,10 +174,16 @@ pub fn launch_pass_to_gpu_fire(pass: &LaunchPass) -> crate::kernels_slang::encod
         .source
         .split_once("slang_common/")
         .map_or(pass.source.as_str(), |(_, rest)| rest);
+    let tier = match pass.tier {
+        1 => crate::kernels_slang::encode::Tier::Subgroup,
+        2 => crate::kernels_slang::encode::Tier::Fp16,
+        3 => crate::kernels_slang::encode::Tier::Coopmat,
+        _ => crate::kernels_slang::encode::Tier::Baseline,
+    };
     crate::kernels_slang::encode::Fire {
         file: intern_static(rel),
         entrypoint: intern_static(&pass.entry),
-        tier: crate::kernels_slang::encode::Tier::Baseline,
+        tier,
         groups: [
             pass.grid[0].max(1),
             pass.grid[1].max(1),
@@ -350,7 +369,15 @@ impl LoadedGpuPacks {
             .iter()
             .chain(call.ins.iter())
             .flatten()
-            .next()
+            .find(|&&vid| {
+                !matches!(
+                    run.values().get(vid.0 as usize).map(|d| &d.def),
+                    Some(poem_ir::Def::Cache(_))
+                ) && (!matches!(
+                    run.values().get(vid.0 as usize).map(|d| &d.def),
+                    Some(poem_ir::Def::Weight(_))
+                ) || run.banked(vid).is_none())
+            })
             .map(|&vid| run.tensor(vid).rows);
         if tensor_rows == Some(0) {
             return Ok(false);
@@ -382,7 +409,10 @@ impl LoadedGpuPacks {
             }
         }
 
-        let call_snap = build_gpu_call_snapshot(run, call, slots, bucket_rows);
+        let one_segment = self.target == "wgpu"
+            && self.max_storage_buffers
+                < crate::kernels_slang::POOL_OWN_MAX + crate::kernels_slang::SEGMENTS as u32;
+        let call_snap = build_gpu_call_snapshot(run, call, slots, bucket_rows, one_segment);
         let snap_key = fingerprint_call_snapshot(&call_snap);
         let cache_key = (spec_idx, bucket_rows, snap_key);
         let cached = self
@@ -416,23 +446,110 @@ impl LoadedGpuPacks {
             return Ok(false);
         };
 
-        // Enforce storage buffer and workgroup memory caps on every pass before firing.
+        // Enforce storage buffer (accounting for WGPU `.s1` one-segment pool builds)
+        // and workgroup memory caps on every pass before firing.
         for op in &plan.passes {
             if let poem_ir::PassOp::Launch(pass) = op
-                && (count_storage_buffers(pass) > self.max_storage_buffers
+                && (count_storage_buffers_for(pass, one_segment) > self.max_storage_buffers
                     || pass.shared_mem_bytes > self.max_workgroup_mem)
             {
                 return Ok(false);
             }
         }
 
+        // Resolve per-dispatch spatial scratch planes if the plan requests scratch.
+        let scratch_planes: Option<(crate::kernels_slang::Tensor, crate::kernels_slang::Tensor)> =
+            if plan.scratch_bytes > 0 {
+                if call.symbol == "conv.group_norm" {
+                    let Some(grid_vid) = find_in("grid") else {
+                        return Ok(false);
+                    };
+                    let groups = call_snap
+                        .attrs
+                        .get("groups")
+                        .and_then(|a| match a {
+                            poem_ir::BoundAttr::U32(g) => Some(*g),
+                            poem_ir::BoundAttr::I32(g) => u32::try_from(*g).ok(),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let clips = run.tensor(grid_vid).rows;
+                    let Some(pair) = run.spatial_moments(clips, groups) else {
+                        return Ok(false);
+                    };
+                    Some(pair)
+                } else {
+                    return Ok(false);
+                }
+            } else {
+                None
+            };
+
         for op in &plan.passes {
             match op {
                 poem_ir::PassOp::Launch(pass) => {
                     let fire = launch_pass_to_gpu_fire(pass);
-                    let mut args = Vec::with_capacity(pass.args.len());
+                    let has_out = pass.args.iter().any(|a| {
+                        matches!(a, LaunchArg::OutPtr { .. } | LaunchArg::OutWidePtr { .. })
+                    });
+                    let has_scratch_offset = pass
+                        .args
+                        .iter()
+                        .any(|a| matches!(a, LaunchArg::ScratchPtrOffset(_)));
+                    let pass_window = if pass
+                        .args
+                        .iter()
+                        .any(|a| matches!(a, LaunchArg::DeviceWindowPtr))
+                    {
+                        let mut first_row0: Option<u32> = None;
+                        let mut uniform = true;
+                        for a in &pass.args {
+                            let vid = match a {
+                                LaunchArg::InPtr {
+                                    slot,
+                                    offset_by_window: true,
+                                } => find_in(slot).filter(|&v| {
+                                    !matches!(
+                                        run.values().get(v.0 as usize).map(|d| &d.def),
+                                        Some(poem_ir::Def::Weight(_) | poem_ir::Def::Cache(_))
+                                    )
+                                }),
+                                LaunchArg::OutPtr {
+                                    slot,
+                                    offset_by_window: true,
+                                } => find_out(slot),
+                                _ => None,
+                            };
+                            if let Some(v) = vid {
+                                let (_, r0, _) = run.rowed(v);
+                                match first_row0 {
+                                    None => first_row0 = Some(r0),
+                                    Some(prev) if prev == r0 => {}
+                                    Some(_) => {
+                                        uniform = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if uniform { first_row0 } else { None }
+                    } else {
+                        None
+                    };
+                    let mut args = Vec::with_capacity(pass.args.len() + 4);
                     for arg in &pass.args {
-                        args.push(eval_gpu_arg(arg, run, call, slots, bucket_rows)?);
+                        push_gpu_arg(
+                            arg,
+                            run,
+                            call,
+                            slots,
+                            bucket_rows,
+                            scratch_planes,
+                            has_out,
+                            has_scratch_offset,
+                            pass_window,
+                            &mut args,
+                        )?;
                     }
                     run.ctx.fire(fire, &args).map_err(crate::error::kernel)?;
                 }
@@ -487,24 +604,173 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
     call: &poem_ir::BoundCall,
     slots: Option<&SlotNames>,
     bucket_rows: u32,
+    one_segment: bool,
 ) -> poem::star::pattern::CallSnapshot {
+    use crate::backend::Tactics as _;
+    use crate::kernels_slang::Tier;
+    use poem_ir::BoundAttr;
+
     let mut snap = poem::star::pattern::CallSnapshot {
         symbol: call.symbol.clone(),
         bucket_rows: bucket_rows.max(1),
         fan: gpu_call_fan(run, call),
         ..Default::default()
     };
+
+    let dev_tier = run.tier();
+    let tier_str = match dev_tier {
+        Tier::Baseline => "baseline",
+        Tier::Subgroup => "subgroup",
+        Tier::Fp16 => "fp16",
+        Tier::Coopmat => "coopmat",
+    };
+    snap.tuning
+        .insert("device_tier".into(), BoundAttr::Str(tier_str.into()));
+    snap.tuning.insert(
+        "has_subgroup".into(),
+        BoundAttr::Bool(!matches!(dev_tier, Tier::Baseline)),
+    );
+    snap.tuning.insert(
+        "has_coopmat".into(),
+        BoundAttr::Bool(matches!(dev_tier, Tier::Coopmat)),
+    );
+    snap.tuning
+        .insert("one_segment".into(), BoundAttr::Bool(one_segment));
+    snap.tuning.insert(
+        "binds_overlap".into(),
+        BoundAttr::Bool(run.ctx.binds_overlap()),
+    );
+    snap.tuning
+        .insert("fixed_rows".into(), BoundAttr::Bool(run.ctx.fixed_rows()));
+    snap.tuning.insert(
+        "is_step_window".into(),
+        BoundAttr::Bool(run.is_step_window()),
+    );
+    let kq = run.tuning().kquant();
+    snap.tuning
+        .insert("kquant_slices".into(), BoundAttr::U32(kq.slices));
+    snap.tuning.insert(
+        "kquant_subgroup".into(),
+        BoundAttr::Bool(matches!(kq.tier, Tier::Subgroup)),
+    );
+    snap.tuning.insert(
+        "lora_subgroup".into(),
+        BoundAttr::Bool(matches!(run.tuning().lora_tier(), Tier::Subgroup)),
+    );
+    let rec = run.tuning().recurrent();
+    snap.tuning.insert(
+        "recurrent_subgroup".into(),
+        BoundAttr::Bool(matches!(rec.tier, Tier::Subgroup)),
+    );
+    snap.tuning.insert(
+        "recurrent_register_min_rows".into(),
+        BoundAttr::U32(rec.register_min_rows),
+    );
+
+    let mut act_k: Option<u32> = None;
+    let mut stored_w: Option<crate::kernels_slang::Tensor> = None;
+
     for (idx, opt_vid) in call.ins.iter().enumerate() {
         let Some(vid) = opt_vid else { continue };
         let name = slots
             .and_then(|s| s.0.get(idx))
             .cloned()
             .unwrap_or_else(|| idx.to_string());
+        let def = run.values().get(vid.0 as usize).map(|d| &d.def);
+        if matches!(def, Some(poem_ir::Def::Cache(_))) {
+            if run.is_kv_cache(*vid) {
+                let pool = run.pool(*vid);
+                snap.dtypes.insert(name.clone(), pool.keys.dtype);
+                snap.rows.insert(name.clone(), pool.keys.rows);
+                snap.cols.insert(name.clone(), pool.keys.width);
+                snap.strides.insert(name, pool.keys.width);
+                snap.tuning
+                    .insert("pool_words".into(), BoundAttr::U32(pool.pool.words));
+                snap.tuning
+                    .insert("pool_origin0".into(), BoundAttr::U32(pool.origin[0]));
+                snap.tuning
+                    .insert("pool_origin1".into(), BoundAttr::U32(pool.origin[1]));
+                snap.tuning.insert(
+                    "pool_page_stride0".into(),
+                    BoundAttr::U32(pool.page_stride[0]),
+                );
+                snap.tuning.insert(
+                    "pool_page_stride1".into(),
+                    BoundAttr::U32(pool.page_stride[1]),
+                );
+                snap.tuning.insert(
+                    "kv_page_size".into(),
+                    BoundAttr::U32(u32::try_from(pool.page_size).unwrap_or(0)),
+                );
+                snap.tuning.insert(
+                    "kv_head_stride".into(),
+                    BoundAttr::U32(u32::try_from(pool.head_stride).unwrap_or(0)),
+                );
+                snap.tuning.insert(
+                    "kv_seq_stride".into(),
+                    BoundAttr::U32(u32::try_from(pool.seq_stride).unwrap_or(0)),
+                );
+            } else {
+                let pool = run.recurrent(*vid);
+                snap.dtypes.insert(name.clone(), pool.state.dtype);
+                snap.rows.insert(name.clone(), pool.state.rows);
+                snap.cols.insert(name.clone(), pool.state.width);
+                snap.strides.insert(name, pool.state.width);
+                snap.tuning
+                    .insert("pool_words".into(), BoundAttr::U32(pool.pool.words));
+                snap.tuning
+                    .insert("state_origin".into(), BoundAttr::U32(pool.origin));
+                snap.tuning
+                    .insert("state_slot_stride".into(), BoundAttr::U32(pool.slot_stride));
+                snap.tuning
+                    .insert("state_pieces".into(), BoundAttr::U32(pool.pieces));
+                snap.tuning
+                    .insert("state_piece_first".into(), BoundAttr::U32(pool.piece_first));
+                snap.tuning
+                    .insert("state_piece_atoms".into(), BoundAttr::U32(pool.piece_atoms));
+                snap.tuning.insert(
+                    "state_has_snapshots".into(),
+                    BoundAttr::Bool(run.rs_snapshots().is_some()),
+                );
+            }
+            continue;
+        }
+        let is_weight = matches!(def, Some(poem_ir::Def::Weight(_)));
+        if is_weight {
+            if let Some(bank) = run.banked(*vid) {
+                snap.dtypes.insert(name.clone(), poem_ir::Dtype::U8);
+                snap.rows.insert(name.clone(), bank.codes.rows);
+                snap.cols.insert(name.clone(), bank.codes.width);
+                snap.strides.insert(name, bank.codes.width);
+                snap.tuning
+                    .insert("bank_bits".into(), BoundAttr::U32(bank.bits));
+                snap.tuning
+                    .insert("bank_group".into(), BoundAttr::U32(bank.group));
+                snap.tuning.insert(
+                    "bank_has_biases".into(),
+                    BoundAttr::Bool(bank.biases.is_some()),
+                );
+                snap.tuning.insert(
+                    "bank_pieces_empty".into(),
+                    BoundAttr::Bool(run.bank_pieces(*vid).is_empty()),
+                );
+                continue;
+            }
+            if let Some(stored) = run.maybe_stored(*vid) {
+                snap.dtypes.insert(name.clone(), poem_ir::Dtype::U8);
+                snap.rows.insert(name.clone(), stored.rows);
+                snap.cols.insert(name.clone(), stored.width);
+                snap.strides.insert(name, stored.width);
+                snap.tuning
+                    .insert("stored_row_bytes".into(), BoundAttr::U32(stored.width));
+                stored_w = Some(stored);
+                continue;
+            }
+        }
         let t = run.tensor(*vid);
-        let is_weight = matches!(
-            run.values().get(vid.0 as usize).map(|d| &d.def),
-            Some(poem_ir::Def::Weight(_))
-        );
+        if name == "act" {
+            act_k = Some(t.width);
+        }
         let (rows, cols) = if is_weight && t.width == 1 && t.rows > 1 {
             (1, t.rows)
         } else {
@@ -515,6 +781,22 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
         snap.cols.insert(name.clone(), cols);
         snap.strides.insert(name, cols);
     }
+
+    if let (Some(stored), Some(k)) = (stored_w, act_k)
+        && k.is_multiple_of(256)
+        && let Ok(scheme) = crate::kernels_slang::linear::kquant::scheme("linear.matmul", k, stored.width)
+    {
+        let tag = match scheme {
+            crate::kernels_slang::linear::kquant::Scheme::Q2K => "q2k",
+            crate::kernels_slang::linear::kquant::Scheme::Q3K => "q3k",
+            crate::kernels_slang::linear::kquant::Scheme::Q4K => "q4k",
+            crate::kernels_slang::linear::kquant::Scheme::Q5K => "q5k",
+            crate::kernels_slang::linear::kquant::Scheme::Q6K => "q6k",
+        };
+        snap.tuning
+            .insert("stored_scheme".into(), BoundAttr::Str(tag.into()));
+    }
+
     for (idx, opt_vid) in call.outs.iter().enumerate() {
         let Some(vid) = opt_vid else { continue };
         let name = slots
@@ -538,61 +820,87 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn hash_bound_attr(v: &poem_ir::BoundAttr, h: &mut std::collections::hash_map::DefaultHasher) {
+    use std::hash::Hash;
+    match v {
+        poem_ir::BoundAttr::None => 0u8.hash(h),
+        poem_ir::BoundAttr::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        poem_ir::BoundAttr::U32(u) => {
+            2u8.hash(h);
+            u.hash(h);
+        }
+        poem_ir::BoundAttr::I32(i) => {
+            3u8.hash(h);
+            i.hash(h);
+        }
+        poem_ir::BoundAttr::F32(f) => {
+            4u8.hash(h);
+            f.to_bits().hash(h);
+        }
+        poem_ir::BoundAttr::Str(s) => {
+            5u8.hash(h);
+            s.hash(h);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn fingerprint_call_snapshot(snap: &poem::star::pattern::CallSnapshot) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     snap.symbol.hash(&mut h);
     snap.bucket_rows.hash(&mut h);
     snap.fan.hash(&mut h);
-    for (k, v) in &snap.dtypes {
+    let mut dtypes: Vec<_> = snap.dtypes.iter().collect();
+    dtypes.sort_unstable_by_key(|(k, _)| *k);
+    for (k, v) in dtypes {
         k.hash(&mut h);
         core::mem::discriminant(v).hash(&mut h);
     }
-    for (k, v) in &snap.rows {
+    let mut rows: Vec<_> = snap.rows.iter().collect();
+    rows.sort_unstable_by_key(|(k, _)| *k);
+    for (k, v) in rows {
         k.hash(&mut h);
         v.hash(&mut h);
     }
-    for (k, v) in &snap.cols {
+    let mut cols: Vec<_> = snap.cols.iter().collect();
+    cols.sort_unstable_by_key(|(k, _)| *k);
+    for (k, v) in cols {
         k.hash(&mut h);
         v.hash(&mut h);
     }
-    for (k, v) in &snap.attrs {
+    let mut attrs: Vec<_> = snap.attrs.iter().collect();
+    attrs.sort_unstable_by_key(|(k, _)| *k);
+    for (k, v) in attrs {
         k.hash(&mut h);
-        match v {
-            poem_ir::BoundAttr::None => 0u8.hash(&mut h),
-            poem_ir::BoundAttr::Bool(b) => {
-                1u8.hash(&mut h);
-                b.hash(&mut h);
-            }
-            poem_ir::BoundAttr::U32(u) => {
-                2u8.hash(&mut h);
-                u.hash(&mut h);
-            }
-            poem_ir::BoundAttr::I32(i) => {
-                3u8.hash(&mut h);
-                i.hash(&mut h);
-            }
-            poem_ir::BoundAttr::F32(f) => {
-                4u8.hash(&mut h);
-                f.to_bits().hash(&mut h);
-            }
-            poem_ir::BoundAttr::Str(s) => {
-                5u8.hash(&mut h);
-                s.hash(&mut h);
-            }
-        }
+        hash_bound_attr(v, &mut h);
+    }
+    let mut tuning: Vec<_> = snap.tuning.iter().collect();
+    tuning.sort_unstable_by_key(|(k, _)| *k);
+    for (k, v) in tuning {
+        k.hash(&mut h);
+        hash_bound_attr(v, &mut h);
     }
     h.finish()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn eval_gpu_arg<B: crate::backend::GpuApi>(
+#[allow(clippy::too_many_arguments)]
+fn push_gpu_arg<B: crate::backend::GpuApi>(
     arg: &LaunchArg,
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
     slots: Option<&SlotNames>,
     live_rows: u32,
-) -> Result<crate::kernels_slang::encode::ArgValue, poem_exec::KernelError> {
+    scratch_planes: Option<(crate::kernels_slang::Tensor, crate::kernels_slang::Tensor)>,
+    has_out: bool,
+    has_scratch_offset: bool,
+    pass_window: Option<u32>,
+    out: &mut Vec<crate::kernels_slang::encode::ArgValue>,
+) -> Result<(), poem_exec::KernelError> {
     use crate::kernels_slang::encode::ArgValue;
     let find_in = |name: &str| {
         let idx = slots
@@ -613,103 +921,289 @@ fn eval_gpu_arg<B: crate::backend::GpuApi>(
         call.attrs.get(idx)
     };
     match arg {
+        LaunchArg::RsWrite { .. } => Err(poem_exec::KernelError::Backend {
+            op: "poem_launch",
+            detail: "RS_WRITE is not served on the GPU (Vulkan/WGPU) engine".to_owned(),
+        }),
+        LaunchArg::Tickets { .. } => Err(poem_exec::KernelError::Backend {
+            op: "poem_launch",
+            detail: "TICKETS is not served on the GPU (Vulkan/WGPU) engine".to_owned(),
+        }),
+        LaunchArg::PoolSegments { slot, mutable } => {
+            if let Some(vid) = find_in(slot)
+                && matches!(
+                    run.values().get(vid.0 as usize).map(|d| &d.def),
+                    Some(poem_ir::Def::Cache(_))
+                )
+            {
+                let segs = if run.is_kv_cache(vid) {
+                    run.pool(vid).pool.args(*mutable)
+                } else {
+                    run.recurrent(vid).pool.args(*mutable)
+                };
+                out.extend(segs);
+                return Ok(());
+            }
+            for _ in 0..crate::kernels_slang::SEGMENTS {
+                out.push(run.ctx.absent().map_err(crate::error::kernel)?);
+            }
+            Ok(())
+        }
         LaunchArg::InPtr {
             slot,
             offset_by_window,
-        } => match find_in(slot) {
-            Some(vid) if *offset_by_window => Ok(run.tensor(vid).arg()),
-            Some(vid) => Ok(run.uncut(vid).arg()),
-            None => run.ctx.absent().map_err(crate::error::kernel),
-        },
-        LaunchArg::InAuxPtr { slot, index } => match find_in(slot) {
-            Some(vid) => {
-                if let Some(bank) = run.banked(vid) {
-                    return match index {
-                        0 => Ok(bank.scales.arg()),
-                        1 => match bank.biases {
-                            Some(b) => Ok(b.arg()),
-                            None => run.ctx.absent().map_err(crate::error::kernel),
-                        },
-                        _ => run.ctx.absent().map_err(crate::error::kernel),
-                    };
+        } => {
+            let v = match find_in(slot) {
+                Some(vid) => {
+                    let is_weight = matches!(
+                        run.values().get(vid.0 as usize).map(|d| &d.def),
+                        Some(poem_ir::Def::Weight(_))
+                    );
+                    if is_weight {
+                        if let Some(bank) = run.banked(vid) {
+                            bank.codes.arg()
+                        } else if let Some(stored) = run.maybe_stored(vid) {
+                            stored.arg()
+                        } else if *offset_by_window {
+                            run.tensor(vid).arg()
+                        } else {
+                            run.uncut(vid).arg()
+                        }
+                    } else if *offset_by_window {
+                        if pass_window.is_some() {
+                            run.rowed(vid).0.arg()
+                        } else {
+                            run.tensor(vid).arg()
+                        }
+                    } else {
+                        run.uncut(vid).arg()
+                    }
                 }
-                if run.is_kv_cache(vid) {
+                None => run.ctx.absent().map_err(crate::error::kernel)?,
+            };
+            out.push(v);
+            Ok(())
+        }
+        LaunchArg::InAuxPtr { slot, index } => {
+            let v = match find_in(slot) {
+                Some(vid) => {
+                    let def = run.values().get(vid.0 as usize).map(|d| &d.def);
+                    if matches!(def, Some(poem_ir::Def::Weight(_)))
+                        && let Some(bank) = run.banked(vid)
+                    {
+                        match index {
+                            0 => bank.scales.arg(),
+                            1 => match bank.biases {
+                                Some(b) => b.arg(),
+                                None => run.ctx.absent().map_err(crate::error::kernel)?,
+                            },
+                            _ => run.ctx.absent().map_err(crate::error::kernel)?,
+                        }
+                    } else if run.is_kv_cache(vid) {
+                        let pool = run.pool(vid);
+                        match index {
+                            0 => pool.keys.arg(),
+                            1 => pool.values.arg(),
+                            2 => pool.page_indices.arg(),
+                            3 => pool.page_indptr.arg(),
+                            _ => run.ctx.absent().map_err(crate::error::kernel)?,
+                        }
+                    } else if matches!(def, Some(poem_ir::Def::Cache(_))) {
+                        let pool = run.recurrent(vid);
+                        match index {
+                            0 => pool.slots.arg(),
+                            _ => run.ctx.absent().map_err(crate::error::kernel)?,
+                        }
+                    } else {
+                        run.ctx.absent().map_err(crate::error::kernel)?
+                    }
+                }
+                None => run.ctx.absent().map_err(crate::error::kernel)?,
+            };
+            out.push(v);
+            Ok(())
+        }
+        LaunchArg::InWidePtr { slot } => {
+            let v = match find_in(slot) {
+                Some(vid) => run.uncut(vid).arg(),
+                None => run.ctx.absent().map_err(crate::error::kernel)?,
+            };
+            out.push(v);
+            Ok(())
+        }
+        LaunchArg::OutPtr {
+            slot,
+            offset_by_window,
+        } => {
+            let v = match find_out(slot) {
+                Some(vid) => {
+                    if !*offset_by_window {
+                        run.uncut(vid).arg_mut()
+                    } else if pass_window.is_some() {
+                        run.rowed(vid).0.arg_mut()
+                    } else {
+                        run.tensor(vid).arg_mut()
+                    }
+                }
+                None => run.ctx.absent().map_err(crate::error::kernel)?,
+            };
+            out.push(v);
+            Ok(())
+        }
+        LaunchArg::OutWidePtr { slot } => {
+            let v = match find_out(slot) {
+                Some(vid) => run.uncut(vid).arg_mut(),
+                None => run.ctx.absent().map_err(crate::error::kernel)?,
+            };
+            out.push(v);
+            Ok(())
+        }
+        LaunchArg::KvPages { slot, plane, .. } => {
+            let v = match find_in(slot) {
+                Some(vid) if run.is_kv_cache(vid) => {
                     let pool = run.pool(vid);
-                    return match index {
-                        0 => Ok(pool.keys.arg()),
-                        1 => Ok(pool.values.arg()),
-                        2 => Ok(pool.page_indices.arg()),
-                        3 => Ok(pool.page_indptr.arg()),
-                        _ => run.ctx.absent().map_err(crate::error::kernel),
-                    };
+                    match plane {
+                        0 => pool.keys.arg(),
+                        1 => pool.values.arg(),
+                        2 => pool.page_indices.arg(),
+                        3 => pool.page_indptr.arg(),
+                        _ => run.ctx.absent().map_err(crate::error::kernel)?,
+                    }
                 }
-                run.ctx.absent().map_err(crate::error::kernel)
-            }
-            None => run.ctx.absent().map_err(crate::error::kernel),
-        },
-        LaunchArg::InWidePtr { slot } => match find_in(slot) {
-            Some(vid) => Ok(run.uncut(vid).arg()),
-            None => run.ctx.absent().map_err(crate::error::kernel),
-        },
-        LaunchArg::OutPtr { slot, .. } => match find_out(slot) {
-            Some(vid) => Ok(run.tensor(vid).arg_mut()),
-            None => run.ctx.absent().map_err(crate::error::kernel),
-        },
-        LaunchArg::OutWidePtr { slot } => match find_out(slot) {
-            Some(vid) => Ok(run.uncut(vid).arg_mut()),
-            None => run.ctx.absent().map_err(crate::error::kernel),
-        },
-        LaunchArg::KvPages { slot, plane } => match find_in(slot) {
-            Some(vid) if run.is_kv_cache(vid) => {
-                let pool = run.pool(vid);
-                match plane {
-                    0 => Ok(pool.keys.arg()),
-                    1 => Ok(pool.values.arg()),
-                    2 => Ok(pool.page_indices.arg()),
-                    3 => Ok(pool.page_indptr.arg()),
-                    _ => run.ctx.absent().map_err(crate::error::kernel),
-                }
-            }
-            _ => run.ctx.absent().map_err(crate::error::kernel),
-        },
+                _ => run.ctx.absent().map_err(crate::error::kernel)?,
+            };
+            out.push(v);
+            Ok(())
+        }
         LaunchArg::SeqKvMeta => {
             for vid in call.ins.iter().flatten() {
                 if run.is_kv_cache(*vid) {
-                    return Ok(run.pool(*vid).page_indptr.arg());
+                    out.push(run.pool(*vid).page_indptr.arg());
+                    return Ok(());
                 }
             }
-            run.ctx.absent().map_err(crate::error::kernel)
+            out.push(run.ctx.absent().map_err(crate::error::kernel)?);
+            Ok(())
         }
-        LaunchArg::DeviceWindowPtr => Ok(ArgValue::U32(0)),
-        LaunchArg::LiveRows | LaunchArg::BucketRows => Ok(ArgValue::U32(live_rows)),
+        LaunchArg::RaggedIndptr { slot } => {
+            let v = if slot == "csr" {
+                run.csr().table.arg()
+            } else if slot == "request_of_token" {
+                run.cut_rows(run.bindings().tables.request_of_token).arg()
+            } else if slot == "positions" {
+                run.cut_rows(run.bindings().positions).arg()
+            } else if slot == "qo_indptr" {
+                run.qo_indptr().arg()
+            } else if let Some(vid) = find_in(slot) {
+                run.ragged(vid).indptr.arg()
+            } else {
+                run.ctx.absent().map_err(crate::error::kernel)?
+            };
+            out.push(v);
+            Ok(())
+        }
+        LaunchArg::DeviceWindowPtr => {
+            out.push(ArgValue::U32(pass_window.unwrap_or(0)));
+            Ok(())
+        }
+        LaunchArg::GridBase { index } => {
+            let base = match index {
+                0 => find_in("grid")
+                    .or_else(|| find_in("tgrid"))
+                    .and_then(|g| {
+                        find_in("x")
+                            .or_else(|| find_in("q"))
+                            .or_else(|| find_out("y"))
+                            .map(|d| run.grid_base(g, d))
+                    })
+                    .unwrap_or(0),
+                1 => find_in("y_grid")
+                    .or_else(|| find_out("y_grid"))
+                    .or_else(|| find_in("tgrid"))
+                    .and_then(|g| find_out("y").map(|d| run.grid_base(g, d)))
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            out.push(ArgValue::U32(base));
+            Ok(())
+        }
+        LaunchArg::ScratchPtr => {
+            let v = match scratch_planes {
+                Some((partials, _)) => {
+                    if !has_out && !has_scratch_offset {
+                        partials.arg_mut()
+                    } else {
+                        partials.arg()
+                    }
+                }
+                None => run.ctx.absent().map_err(crate::error::kernel)?,
+            };
+            out.push(v);
+            Ok(())
+        }
+        LaunchArg::ScratchPtrOffset(off) => {
+            let v = match scratch_planes {
+                Some((partials, stats)) => {
+                    let plane = if *off == 0 { partials } else { stats };
+                    if !has_out {
+                        plane.arg_mut()
+                    } else {
+                        plane.arg()
+                    }
+                }
+                None => run.ctx.absent().map_err(crate::error::kernel)?,
+            };
+            out.push(v);
+            Ok(())
+        }
+        LaunchArg::LiveRows | LaunchArg::BucketRows => {
+            out.push(ArgValue::U32(live_rows));
+            Ok(())
+        }
         LaunchArg::Cols { slot } | LaunchArg::Stride { slot } => {
             let w = find_in(slot)
                 .or_else(|| find_out(slot))
                 .map_or(0, |vid| run.tensor(vid).width);
-            Ok(ArgValue::U32(w))
+            out.push(ArgValue::U32(w));
+            Ok(())
         }
-        LaunchArg::ConstU32(v) => Ok(ArgValue::U32(*v)),
-        LaunchArg::ConstI32(v) => Ok(ArgValue::I32(*v)),
-        LaunchArg::ConstF32(v) => Ok(ArgValue::F32(*v)),
-        LaunchArg::ConstU64(v) => Ok(ArgValue::U32(*v as u32)),
-        LaunchArg::Attr { name } => match find_attr(name) {
-            Some(poem_ir::BoundAttr::U32(v)) => Ok(ArgValue::U32(*v)),
-            Some(poem_ir::BoundAttr::I32(v)) => Ok(ArgValue::I32(*v)),
-            Some(poem_ir::BoundAttr::F32(v)) => Ok(ArgValue::F32(*v)),
-            Some(poem_ir::BoundAttr::Bool(b)) => Ok(ArgValue::U32(u32::from(*b))),
-            _ => Ok(ArgValue::U32(0)),
-        },
-        LaunchArg::GridBase { .. } => Ok(ArgValue::U32(0)),
+        LaunchArg::ConstU32(v) => {
+            out.push(ArgValue::U32(*v));
+            Ok(())
+        }
+        LaunchArg::ConstI32(v) => {
+            out.push(ArgValue::I32(*v));
+            Ok(())
+        }
+        LaunchArg::ConstF32(v) => {
+            out.push(ArgValue::F32(*v));
+            Ok(())
+        }
+        LaunchArg::ConstU64(v) => {
+            out.push(ArgValue::U32(*v as u32));
+            Ok(())
+        }
+        LaunchArg::Attr { name } => {
+            let v = match find_attr(name) {
+                Some(poem_ir::BoundAttr::U32(v)) => ArgValue::U32(*v),
+                Some(poem_ir::BoundAttr::I32(v)) => ArgValue::I32(*v),
+                Some(poem_ir::BoundAttr::F32(v)) => ArgValue::F32(*v),
+                Some(poem_ir::BoundAttr::Bool(b)) => ArgValue::U32(u32::from(*b)),
+                _ => ArgValue::U32(0),
+            };
+            out.push(v);
+            Ok(())
+        }
         LaunchArg::StepPlan
-        | LaunchArg::ScratchPtr
-        | LaunchArg::ScratchPtrOffset(_)
         | LaunchArg::ZeroedScratchPtr
         | LaunchArg::ExtraPtr
         | LaunchArg::NullPtr
         | LaunchArg::StateRows { .. }
-        | LaunchArg::RaggedIndptr { .. }
         | LaunchArg::ExpertTable { .. }
-        | LaunchArg::TmaMap { .. } => run.ctx.absent().map_err(crate::error::kernel),
+        | LaunchArg::TmaMap { .. } => {
+            out.push(run.ctx.absent().map_err(crate::error::kernel)?);
+            Ok(())
+        }
     }
 }
 
@@ -745,6 +1239,8 @@ mod tests {
                 programmatic: false,
                 constants: Vec::new(),
                 threadgroup_mem: Vec::new(),
+                tier: 0,
+                page_strides_slot: None,
                 args,
             }],
             scratch: ScratchSpec::default(),
@@ -918,7 +1414,7 @@ mod tests {
         assert_eq!(first_pass(&wp).entry, "sampling_argmax_bf16");
         assert_eq!(count_storage_buffers(&first_pass(&wp)), 2);
 
-        // 2. elemwise.unary
+        // 2. elemwise.unary (out-of-place generic + in-place silu fast path)
         let mut c = CallSnapshot {
             symbol: "elemwise.unary".into(),
             bucket_rows: 8,
@@ -928,7 +1424,13 @@ mod tests {
         set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
         c.attrs.insert("op".into(), BoundAttr::Str("silu".into()));
         let (vp, _) = eval_both("elemwise.unary", &c);
-        assert_eq!(first_pass(&vp).entry, "elemwise_pointwise_silu_scaled_bf16");
+        assert_eq!(first_pass(&vp).entry, "elemwise_pointwise_unary_op_bf16");
+        c.attrs.insert("in_place".into(), BoundAttr::Bool(true));
+        let (vp_ip, _) = eval_both("elemwise.unary", &c);
+        assert_eq!(
+            first_pass(&vp_ip).entry,
+            "elemwise_pointwise_silu_scaled_bf16"
+        );
 
         // 3. elemwise.binary (distinct + same=true WebGPU no-aliasing via NullPtr)
         let mut c = CallSnapshot {
@@ -1176,5 +1678,1412 @@ mod tests {
                 .is_none(),
             "wgpu must decline 3-buffer gather.embed when max_storage_buffers == 2"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn track_b2_vulkan_and_wgpu_manifests_cover_all_leaf_conv_gather_linear_attn_ssm_and_tiers() {
+        use crate::kernels_slang::encode::Tier;
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        use poem_ir::{BoundAttr, ConcreteLaunchPlan, Dtype, LaunchArg, LaunchPass, PassOp};
+
+        let vk = LoadedGpuPacks::builtin("vulkan", u32::MAX, 49152);
+        let wg = LoadedGpuPacks::builtin("wgpu", WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS, 16384);
+        let vk_dev = DevSnapshot {
+            target: "vulkan".into(),
+            max_smem: 49152,
+            max_smem_optin: 49152,
+            max_storage_buffers: u32::MAX,
+            ..Default::default()
+        };
+        let wg_dev = DevSnapshot {
+            target: "wgpu".into(),
+            max_smem: 16384,
+            max_smem_optin: 16384,
+            max_storage_buffers: WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS,
+            ..Default::default()
+        };
+
+        let set_slot = |c: &mut CallSnapshot, name: &str, dt: Dtype, rows: u32, cols: u32| {
+            c.dtypes.insert(name.into(), dt);
+            c.rows.insert(name.into(), rows);
+            c.cols.insert(name.into(), cols);
+        };
+
+        let eval_spec =
+            |packs: &LoadedGpuPacks, dev: &DevSnapshot, symbol: &str, call: &CallSnapshot| -> ConcreteLaunchPlan {
+                let idx = packs
+                    .primitive_specs
+                    .get(symbol)
+                    .copied()
+                    .or_else(|| packs.specs.iter().position(|s| s.symbol == symbol))
+                    .unwrap_or_else(|| panic!("[{}] missing `{symbol}`", dev.target));
+                let KernelImpl::PoemConfigure(cfg) = &packs.specs[idx].impl_ else {
+                    panic!("[{}] `{symbol}` must be PoemConfigure", dev.target);
+                };
+                let plan = eval_configure_variants(cfg, call, dev)
+                    .unwrap_or_else(|e| panic!("[{}] `{symbol}` errored: {e}", dev.target))
+                    .unwrap_or_else(|| panic!("[{}] `{symbol}` declined", dev.target));
+                assert!(!plan.passes.is_empty());
+                for op in &plan.passes {
+                    if let PassOp::Launch(pass) = op {
+                        let has_pool = pass
+                            .args
+                            .iter()
+                            .any(|a| matches!(a, LaunchArg::PoolSegments { .. }));
+                        if dev.target == "wgpu" {
+                            let bufs_s1 = count_storage_buffers_for(pass, true);
+                            assert!(
+                                bufs_s1 <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS,
+                                "wgpu `{symbol}` entry `{}` exceeded 8 storage buffers in .s1 mode: {bufs_s1}",
+                                pass.entry
+                            );
+                            if has_pool {
+                                assert_eq!(
+                                    count_storage_buffers_for(pass, false),
+                                    bufs_s1 + 3,
+                                    "PoolSegments must account for 4 buffers vs 1 in .s1 mode"
+                                );
+                            }
+                            assert!(
+                                pass.shared_mem_bytes <= 16384,
+                                "wgpu `{symbol}` entry `{}` exceeded 16KB smem: {}",
+                                pass.entry,
+                                pass.shared_mem_bytes
+                            );
+                        }
+                        let fire = launch_pass_to_gpu_fire(pass);
+                        let _key = crate::kernels_slang::sources::key(fire.entrypoint, fire.tier)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "[{}] `{symbol}` entrypoint `{}` (tier {:?}) missing from kernels_slang",
+                                    dev.target, fire.entrypoint, fire.tier
+                                )
+                            });
+                        #[cfg(feature = "spirv")]
+                        if dev.target == "vulkan" {
+                            assert!(
+                                crate::kernels_slang::sources::spirv(_key).is_some(),
+                                "vulkan `{symbol}` entry `{}` (tier {:?}) missing SPIR-V binary",
+                                fire.entrypoint,
+                                fire.tier
+                            );
+                        }
+                        #[cfg(feature = "wgsl")]
+                        if dev.target == "wgpu" {
+                            if has_pool {
+                                assert!(
+                                    crate::kernels_slang::sources::wgsl_one_segment(_key).is_some(),
+                                    "wgpu `{symbol}` entry `{}` uses PoolSegments without `.s1` WGSL build",
+                                    fire.entrypoint
+                                );
+                            } else {
+                                assert!(
+                                    crate::kernels_slang::sources::wgsl(_key).is_some(),
+                                    "wgpu `{symbol}` entry `{}` (tier {:?}) missing WGSL source",
+                                    fire.entrypoint,
+                                    fire.tier
+                                );
+                            }
+                        }
+                    }
+                }
+                plan
+            };
+
+        let eval_both = |symbol: &str, call: &CallSnapshot| -> (ConcreteLaunchPlan, ConcreteLaunchPlan) {
+            (
+                eval_spec(&vk, &vk_dev, symbol, call),
+                eval_spec(&wg, &wg_dev, symbol, call),
+            )
+        };
+
+        fn first_launch(plan: &ConcreteLaunchPlan) -> LaunchPass {
+            let PassOp::Launch(p) = &plan.passes[0] else {
+                panic!("expected launch pass");
+            };
+            p.clone()
+        }
+
+        // --- Priority 1: Full leaf elemwise floor on BOTH Vulkan & WGPU ---
+        for op in [
+            "exp", "log", "recip", "sin", "cos", "sqrt", "rsqrt", "tanh", "erf", "floor", "neg",
+            "abs", "sign", "sigmoid", "silu", "gelu", "gelu_tanh",
+        ] {
+            for dt in [Dtype::F32, Dtype::Bf16] {
+                let mut c = CallSnapshot {
+                    symbol: "elemwise.unary".into(),
+                    bucket_rows: 8,
+                    ..Default::default()
+                };
+                set_slot(&mut c, "x", dt, 8, 64);
+                set_slot(&mut c, "y", dt, 8, 64);
+                c.attrs.insert("op".into(), BoundAttr::Str(op.into()));
+                c.attrs.insert("in_place".into(), BoundAttr::Bool(false));
+                eval_both("elemwise.unary", &c);
+            }
+        }
+
+        for op in [
+            "add", "sub", "mul", "div", "mod", "max", "min", "pow", "gt", "ge", "eq", "ne", "lt",
+            "le",
+        ] {
+            for (xd, yd, zd) in [
+                (Dtype::F32, Dtype::F32, Dtype::F32),
+                (Dtype::Bf16, Dtype::Bf16, Dtype::Bf16),
+                (Dtype::F32, Dtype::Bf16, Dtype::F32),
+                (Dtype::Bf16, Dtype::F32, Dtype::F32),
+                (Dtype::Bf16, Dtype::Bf16, Dtype::F32),
+                (Dtype::F32, Dtype::F32, Dtype::Bf16),
+            ] {
+                let mut c = CallSnapshot {
+                    symbol: "elemwise.binary".into(),
+                    bucket_rows: 8,
+                    ..Default::default()
+                };
+                set_slot(&mut c, "x", xd, 8, 64);
+                set_slot(&mut c, "y", yd, 1, 1); // broadcast!
+                set_slot(&mut c, "z", zd, 8, 64);
+                c.attrs.insert("op".into(), BoundAttr::Str(op.into()));
+                c.attrs.insert("same".into(), BoundAttr::Bool(false));
+                let (vp, _) = eval_both("elemwise.binary", &c);
+                assert!(first_launch(&vp).entry.starts_with("elemwise_pointwise_binary_broadcast_"));
+            }
+        }
+
+        for (src, dst, want) in [
+            (Dtype::F32, Dtype::Bf16, "elemwise_pointwise_cast_f32_to_bf16"),
+            (Dtype::Bf16, Dtype::F32, "elemwise_pointwise_cast_bf16_to_f32"),
+            (Dtype::I32, Dtype::F32, "elemwise_pointwise_cast_i32_to_f32"),
+            (Dtype::F32, Dtype::I32, "elemwise_pointwise_cast_f32_to_i32"),
+        ] {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.cast".into(),
+                bucket_rows: 8,
+                ..Default::default()
+            };
+            set_slot(&mut c, "x", src, 8, 64);
+            set_slot(&mut c, "y", dst, 8, 64);
+            let (vp, _) = eval_both("elemwise.cast", &c);
+            assert_eq!(first_launch(&vp).entry, want);
+        }
+
+        for (cd, vd) in [
+            (Dtype::F32, Dtype::F32),
+            (Dtype::Bf16, Dtype::Bf16),
+            (Dtype::F32, Dtype::Bf16),
+            (Dtype::Bf16, Dtype::F32),
+        ] {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.select".into(),
+                bucket_rows: 8,
+                ..Default::default()
+            };
+            set_slot(&mut c, "cond", cd, 8, 1);
+            set_slot(&mut c, "a", vd, 8, 64);
+            set_slot(&mut c, "b", vd, 1, 64);
+            set_slot(&mut c, "y", vd, 8, 64);
+            eval_both("elemwise.select", &c);
+        }
+
+        for dt in [Dtype::F32, Dtype::Bf16] {
+            for (op, axis, span) in [("sum", 0u32, 0u32), ("max", 1, 16), ("min", 2, 8)] {
+                let mut c = CallSnapshot {
+                    symbol: "elemwise.reduce".into(),
+                    bucket_rows: 8,
+                    ..Default::default()
+                };
+                set_slot(&mut c, "x", dt, 8, 64);
+                let out_w = if axis == 0 {
+                    1
+                } else if axis == 1 {
+                    64 / span
+                } else {
+                    span
+                };
+                set_slot(&mut c, "y", Dtype::F32, 8, out_w);
+                c.attrs.insert("op".into(), BoundAttr::Str(op.into()));
+                c.attrs.insert("axis".into(), BoundAttr::U32(axis));
+                c.attrs.insert("span".into(), BoundAttr::U32(span));
+                eval_both("elemwise.reduce", &c);
+            }
+        }
+
+        for dt in [Dtype::F32, Dtype::Bf16] {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.fill".into(),
+                bucket_rows: 8,
+                ..Default::default()
+            };
+            set_slot(&mut c, "y", dt, 8, 64);
+            c.attrs.insert("value".into(), BoundAttr::F32(1.5));
+            eval_both("elemwise.fill", &c);
+        }
+
+        let mut c = CallSnapshot {
+            symbol: "elemwise.iota".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "y", Dtype::F32, 8, 64);
+        eval_both("elemwise.iota", &c);
+
+        for dt in [Dtype::F32, Dtype::Bf16] {
+            let mut c = CallSnapshot {
+                symbol: "elemwise.peer".into(),
+                bucket_rows: 8,
+                ..Default::default()
+            };
+            set_slot(&mut c, "x", dt, 8, 64);
+            set_slot(&mut c, "at", Dtype::F32, 8, 32);
+            set_slot(&mut c, "y", dt, 8, 32);
+            eval_both("elemwise.peer", &c);
+        }
+
+        // --- Priority 1b: Newly-closed WGPU fused covers + shared Vulkan/WGPU fused covers ---
+        let mut c = CallSnapshot {
+            symbol: "fused.standardize".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
+        c.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
+        eval_both("fused.standardize", &c);
+
+        let mut c = CallSnapshot {
+            symbol: "fused.snake".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "alpha", Dtype::F32, 1, 128);
+        set_slot(&mut c, "beta", Dtype::F32, 1, 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
+        eval_both("fused.snake", &c);
+
+        let mut c = CallSnapshot {
+            symbol: "fused.modulate".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "m", Dtype::Bf16, 8, 256);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
+        c.attrs
+            .insert("form".into(), BoundAttr::Str("scale_shift".into()));
+        eval_both("fused.modulate", &c);
+
+        let mut c = CallSnapshot {
+            symbol: "fused.hc_gates".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "mixes", Dtype::F32, 8, 24);
+        set_slot(&mut c, "scale", Dtype::F32, 1, 24);
+        set_slot(&mut c, "base", Dtype::F32, 1, 24);
+        set_slot(&mut c, "streams", Dtype::Bf16, 8, 512);
+        set_slot(&mut c, "post", Dtype::F32, 8, 4);
+        set_slot(&mut c, "comb", Dtype::F32, 8, 16);
+        set_slot(&mut c, "x", Dtype::Bf16, 8, 128);
+        c.attrs.insert("streams".into(), BoundAttr::U32(4));
+        c.attrs.insert("hidden".into(), BoundAttr::U32(128));
+        eval_both("fused.hc_gates", &c);
+
+        let mut c = CallSnapshot {
+            symbol: "fused.mla_latents_rope".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "kv_a", Dtype::Bf16, 8, 576);
+        set_slot(&mut c, "positions", Dtype::I32, 8, 1);
+        set_slot(&mut c, "weight", Dtype::Bf16, 1, 512);
+        set_slot(&mut c, "kv_c", Dtype::Bf16, 8, 512);
+        set_slot(&mut c, "k_pe", Dtype::Bf16, 8, 64);
+        c.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+        c.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+        c.attrs.insert("rope_dim".into(), BoundAttr::U32(64));
+        c.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+        let (vp, wp) = eval_both("fused.mla_latents_rope", &c);
+        assert_eq!(vp.passes.len(), 2);
+        assert_eq!(wp.passes.len(), 2);
+
+        // --- Priority 2: All 10 conv.* ops (including 3-pass conv.group_norm with scratch) ---
+        let mut c = CallSnapshot {
+            symbol: "conv.grid".into(),
+            bucket_rows: 2,
+            ..Default::default()
+        };
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "y", Dtype::I32, 2, 4);
+        for (k, v) in [
+            ("kind", 0u32),
+            ("a0", 3),
+            ("a1", 3),
+            ("a2", 3),
+            ("b0", 1),
+            ("b1", 1),
+            ("b2", 1),
+            ("c0", 1),
+            ("c1", 1),
+            ("c2", 1),
+            ("d0", 1),
+            ("d1", 1),
+            ("d2", 1),
+            ("flag", 0),
+        ] {
+            c.attrs.insert(k.into(), BoundAttr::U32(v));
+        }
+        eval_both("conv.grid", &c);
+
+        let mut c = CallSnapshot {
+            symbol: "conv.group_norm".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "weight", Dtype::F32, 1, 64);
+        set_slot(&mut c, "bias", Dtype::F32, 1, 64);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
+        c.attrs.insert("groups".into(), BoundAttr::U32(8));
+        c.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
+        c.attrs.insert("silu".into(), BoundAttr::Bool(true));
+        let (vp, wp) = eval_both("conv.group_norm", &c);
+        assert_eq!(vp.passes.len(), 3);
+        assert_eq!(wp.passes.len(), 3);
+        assert!(vp.scratch_bytes > 0 && wp.scratch_bytes > 0);
+
+        let mut c = CallSnapshot {
+            symbol: "conv.conv3d".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 16);
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "w", Dtype::Bf16, 32, 16);
+        set_slot(&mut c, "bias", Dtype::F32, 1, 32);
+        set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 32);
+        for (k, v) in [
+            ("kt", 1u32),
+            ("kh", 1),
+            ("kw", 1),
+            ("st", 1),
+            ("sh", 1),
+            ("sw", 1),
+            ("pt", 0),
+            ("ph", 0),
+            ("pw", 0),
+            ("dt", 1),
+            ("dh", 1),
+            ("dw", 1),
+        ] {
+            c.attrs.insert(k.into(), BoundAttr::U32(v));
+        }
+        c.attrs.insert("causal".into(), BoundAttr::Bool(false));
+        c.attrs.insert("replicate".into(), BoundAttr::Bool(false));
+        c.attrs.insert("depthwise".into(), BoundAttr::Bool(false));
+        eval_both("conv.conv3d", &c);
+
+        // --- Priority 2: Linear (dense, affine, kquant, moe_route, lora_correct + Tier) ---
+        let mut c = CallSnapshot {
+            symbol: "linear.lora_correct".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 8, 256);
+        set_slot(&mut c, "bank_a", Dtype::Bf16, 4, 16 * 256);
+        set_slot(&mut c, "bank_b", Dtype::Bf16, 4, 128 * 16);
+        set_slot(&mut c, "routes", Dtype::I32, 8, 1);
+        set_slot(&mut c, "y_out", Dtype::Bf16, 8, 128);
+        c.tuning
+            .insert("lora_subgroup".into(), BoundAttr::Bool(true));
+        let (vp, wp) = eval_both("linear.lora_correct", &c);
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Subgroup);
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&wp)).tier, Tier::Baseline);
+
+        // linear.matmul: dense + coopmat tier on VK, pairs_gemv_subgroup on WGPU, affine qmv_row + qmm_quad, kquant
+        let mut c = CallSnapshot {
+            symbol: "linear.matmul".into(),
+            bucket_rows: 32,
+            ..Default::default()
+        };
+        set_slot(&mut c, "act", Dtype::Bf16, 32, 256);
+        set_slot(&mut c, "w", Dtype::Bf16, 128, 256);
+        set_slot(&mut c, "y", Dtype::Bf16, 32, 128);
+        c.tuning
+            .insert("has_coopmat".into(), BoundAttr::Bool(true));
+        let (vp, wp) = eval_both("linear.matmul", &c);
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Coopmat);
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&wp)).tier, Tier::Baseline);
+
+        // Affine quantized linear.matmul (m=1 subgroup qmv_row on VK, qmv on WGPU; m=16 qmm_tiled / qmm_quad)
+        let mut c = CallSnapshot {
+            symbol: "linear.matmul".into(),
+            bucket_rows: 1,
+            ..Default::default()
+        };
+        set_slot(&mut c, "act", Dtype::Bf16, 1, 256);
+        set_slot(&mut c, "w", Dtype::U8, 128, 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 1, 128);
+        c.tuning.insert("bank_bits".into(), BoundAttr::U32(4));
+        c.tuning.insert("bank_group".into(), BoundAttr::U32(64));
+        c.tuning
+            .insert("bank_has_biases".into(), BoundAttr::Bool(true));
+        c.tuning
+            .insert("has_subgroup".into(), BoundAttr::Bool(true));
+        let (vp, wp) = eval_both("linear.matmul", &c);
+        assert_eq!(first_launch(&vp).entry, "linear_qmv_row_bf16_gs_64_b_4");
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Subgroup);
+        assert_eq!(first_launch(&wp).entry, "linear_qmv_bf16_gs_64_b_4_v1");
+
+        // K-quant linear.matmul
+        let mut c = CallSnapshot {
+            symbol: "linear.matmul".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut c, "act", Dtype::Bf16, 4, 256);
+        set_slot(&mut c, "w", Dtype::U8, 128, 144);
+        set_slot(&mut c, "y", Dtype::Bf16, 4, 128);
+        c.tuning
+            .insert("stored_scheme".into(), BoundAttr::Str("q4k".into()));
+        c.tuning.insert("kquant_slices".into(), BoundAttr::U32(2));
+        c.tuning
+            .insert("kquant_subgroup".into(), BoundAttr::Bool(true));
+        let (vp, wp) = eval_both("linear.matmul", &c);
+        assert_eq!(first_launch(&vp).entry, "linear_kquant_q4k_bf16");
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Subgroup);
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&wp)).tier, Tier::Baseline);
+
+        // --- Priority 2: Attn (POOL_SEGMENTS + .s1 accounting + mla_paged on VK) ---
+        let mut c = CallSnapshot {
+            symbol: "attn.kv_append".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "k", Dtype::Bf16, 8, 512);
+        set_slot(&mut c, "v", Dtype::Bf16, 8, 512);
+        set_slot(&mut c, "write_page", Dtype::U32, 8, 1);
+        set_slot(&mut c, "write_offset", Dtype::U32, 8, 1);
+        c.tuning.insert("kv_page_size".into(), BoundAttr::U32(16));
+        c.tuning
+            .insert("kv_head_stride".into(), BoundAttr::U32(128));
+        c.tuning
+            .insert("kv_seq_stride".into(), BoundAttr::U32(512));
+        c.tuning
+            .insert("kv_page_stride_k".into(), BoundAttr::U32(4096));
+        c.tuning
+            .insert("kv_page_stride_v".into(), BoundAttr::U32(4096));
+        let (vp, wp) = eval_both("attn.kv_append", &c);
+        assert_eq!(count_storage_buffers_for(&first_launch(&vp), false), 8);
+        assert_eq!(count_storage_buffers_for(&first_launch(&wp), true), 5);
+
+        let mut c = CallSnapshot {
+            symbol: "attn.mla_absorb_q".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "q_nope", Dtype::Bf16, 8, 16 * 128);
+        set_slot(&mut c, "kv_b", Dtype::Bf16, 16 * 256, 512);
+        set_slot(&mut c, "q_latent", Dtype::Bf16, 8, 16 * 512);
+        c.attrs.insert("heads".into(), BoundAttr::U32(16));
+        c.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+        c.attrs.insert("nope_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("v_head_dim".into(), BoundAttr::U32(128));
+        eval_both("attn.mla_absorb_q", &c);
+
+        let mut c = CallSnapshot {
+            symbol: "attn.mla_absorb_out".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "latent", Dtype::Bf16, 8, 16 * 512);
+        set_slot(&mut c, "kv_b", Dtype::Bf16, 16 * 256, 512);
+        set_slot(&mut c, "o", Dtype::Bf16, 8, 16 * 128);
+        c.attrs.insert("heads".into(), BoundAttr::U32(16));
+        c.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+        c.attrs.insert("v_head_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("nope_dim".into(), BoundAttr::U32(128));
+        eval_both("attn.mla_absorb_out", &c);
+
+        let mut c = CallSnapshot {
+            symbol: "attn.ragged".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "q", Dtype::Bf16, 8, 256);
+        set_slot(&mut c, "k", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "v", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "q_indptr", Dtype::I32, 3, 1);
+        set_slot(&mut c, "kv_indptr", Dtype::I32, 3, 1);
+        set_slot(&mut c, "o", Dtype::Bf16, 8, 256);
+        c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+        c.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
+        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
+        c.attrs.insert("self_kv".into(), BoundAttr::Bool(true));
+        c.attrs.insert("has_mask".into(), BoundAttr::Bool(false));
+        eval_both("attn.ragged", &c);
+
+        let mut c = CallSnapshot {
+            symbol: "attn.mla_paged".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "q", Dtype::Bf16, 8, 16 * 512);
+        set_slot(&mut c, "q_pe", Dtype::Bf16, 8, 16 * 64);
+        set_slot(&mut c, "o", Dtype::Bf16, 8, 16 * 512);
+        c.attrs.insert("heads".into(), BoundAttr::U32(16));
+        c.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
+        c.attrs.insert("window".into(), BoundAttr::U32(0));
+        c.tuning.insert("kv_page_size".into(), BoundAttr::U32(16));
+        let vp = eval_spec(&vk, &vk_dev, "attn.mla_paged", &c);
+        assert_eq!(first_launch(&vp).entry, "attn_mla_paged_bf16");
+
+        // --- Priority 2: SSM (POOL_SEGMENTS + .s1 accounting + subgroup tier on VK) ---
+        let mut c = CallSnapshot {
+            symbol: "ssm.causal_conv1d".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "weight", Dtype::Bf16, 128, 4);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
+        c.attrs.insert("conv_width".into(), BoundAttr::U32(4));
+        c.attrs.insert("dilation".into(), BoundAttr::U32(1));
+        c.attrs.insert("residual".into(), BoundAttr::Bool(false));
+        c.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+        eval_both("ssm.causal_conv1d", &c);
+        c.attrs.insert("chunked".into(), BoundAttr::Bool(true));
+        c.attrs.insert("lanes".into(), BoundAttr::U32(2));
+        c.attrs.insert("csr_at".into(), BoundAttr::U32(0));
+        eval_both("ssm.causal_conv1d", &c);
+
+        let mut c = CallSnapshot {
+            symbol: "ssm.gated_delta".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "qkv", Dtype::Bf16, 8, 512);
+        set_slot(&mut c, "gates", Dtype::F32, 8, 4);
+        set_slot(&mut c, "y", Dtype::F32, 8, 256);
+        c.attrs.insert("k_heads".into(), BoundAttr::U32(1));
+        c.attrs.insert("v_heads".into(), BoundAttr::U32(2));
+        c.attrs.insert("k_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("v_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+        c.tuning
+            .insert("recurrent_subgroup".into(), BoundAttr::Bool(true));
+        let (vp, wp) = eval_both("ssm.gated_delta", &c);
+        assert_eq!(first_launch(&vp).entry, "ssm_gdn_recurrent_r128_bf16");
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Subgroup);
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&wp)).tier, Tier::Baseline);
+
+        let mut c = CallSnapshot {
+            symbol: "ssm.kda".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "mixed", Dtype::Bf16, 8, 768);
+        set_slot(&mut c, "f", Dtype::Bf16, 8, 256);
+        set_slot(&mut c, "b", Dtype::Bf16, 8, 2);
+        set_slot(&mut c, "dt_bias", Dtype::F32, 1, 256);
+        set_slot(&mut c, "a_log", Dtype::F32, 1, 2);
+        set_slot(&mut c, "y", Dtype::F32, 8, 256);
+        c.attrs.insert("heads".into(), BoundAttr::U32(2));
+        c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
+        c.attrs.insert("gate_floor".into(), BoundAttr::F32(0.0));
+        c.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+        c.tuning
+            .insert("recurrent_subgroup".into(), BoundAttr::Bool(true));
+        let (vp, wp) = eval_both("ssm.kda", &c);
+        assert_eq!(count_storage_buffers_for(&first_launch(&vp), false), 11);
+        assert_eq!(count_storage_buffers_for(&first_launch(&wp), true), 8);
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&vp)).tier, Tier::Subgroup);
+        assert_eq!(launch_pass_to_gpu_fire(&first_launch(&wp)).tier, Tier::Baseline);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_vulkan_and_wgpu_poem_spec_matches_and_verifies_slang_abi() {
+        use poem::star::pattern::{CallSnapshot, DevSnapshot, eval_configure_variants};
+        use poem_ir::{BoundAttr, Dtype, LaunchArg, LaunchPass, PassOp};
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+
+        let slangc = std::env::var_os("PIE_SLANGC").map(PathBuf::from);
+        let slang_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../kernels/include/slang_common");
+
+        fn pass_gpu_abi(pass: &LaunchPass) -> (usize, usize) {
+            let mut storage = 0usize;
+            let mut scalar_bytes = 0usize;
+            for arg in &pass.args {
+                match arg {
+                    LaunchArg::PoolSegments { .. } => storage += 4,
+                    LaunchArg::RsWrite { .. } | LaunchArg::Tickets { .. } => storage += 1,
+                    LaunchArg::InPtr { .. }
+                    | LaunchArg::InWidePtr { .. }
+                    | LaunchArg::InAuxPtr { .. }
+                    | LaunchArg::OutPtr { .. }
+                    | LaunchArg::OutWidePtr { .. }
+                    | LaunchArg::KvPages { .. }
+                    | LaunchArg::SeqKvMeta
+                    | LaunchArg::StepPlan
+                    | LaunchArg::RaggedIndptr { .. }
+                    | LaunchArg::ExpertTable { .. }
+                    | LaunchArg::TmaMap { .. }
+                    | LaunchArg::ScratchPtr
+                    | LaunchArg::ScratchPtrOffset(_)
+                    | LaunchArg::ExtraPtr
+                    | LaunchArg::ZeroedScratchPtr
+                    | LaunchArg::NullPtr => storage += 1,
+                    LaunchArg::StateRows { .. } => scalar_bytes += 56,
+                    LaunchArg::DeviceWindowPtr
+                    | LaunchArg::GridBase { .. }
+                    | LaunchArg::LiveRows
+                    | LaunchArg::BucketRows
+                    | LaunchArg::Cols { .. }
+                    | LaunchArg::Stride { .. }
+                    | LaunchArg::ConstU32(_)
+                    | LaunchArg::ConstI32(_)
+                    | LaunchArg::ConstF32(_)
+                    | LaunchArg::ConstU64(_)
+                    | LaunchArg::Attr { .. } => scalar_bytes += 4,
+                }
+            }
+            (storage, scalar_bytes)
+        }
+
+        fn slang_defines_for_entry(
+            slang_src: &str,
+            entry: &str,
+            target: &str,
+            tier: u8,
+        ) -> Option<Vec<(String, String)>> {
+            let want_tier: Option<&str> = match tier {
+                0 => None,
+                1 => Some("subgroup"),
+                2 => Some("fp16"),
+                3 => Some("coopmat"),
+                _ => return None,
+            };
+            let want_target = if target == "wgpu" { "wgsl" } else { "spirv" };
+            for line in slang_src.lines() {
+                let Some(rest) = line.trim().strip_prefix("// pie:instantiate ") else {
+                    continue;
+                };
+                let mut words = rest.split_whitespace();
+                let name = words.next()?;
+                if name != entry {
+                    continue;
+                }
+                let mut defines = Vec::new();
+                let mut line_tier: Option<String> = None;
+                let mut line_target: Option<String> = None;
+                for w in words {
+                    let (k, v) = w.split_once('=')?;
+                    if k == "PIE_TIER" {
+                        line_tier = Some(v.to_owned());
+                    } else if k == "PIE_TARGET" {
+                        line_target = Some(v.to_owned());
+                    } else {
+                        defines.push((k.to_owned(), v.to_owned()));
+                    }
+                }
+                if line_tier.as_deref() != want_tier {
+                    continue;
+                }
+                if let Some(ref lt) = line_target
+                    && lt != want_target
+                {
+                    continue;
+                }
+                match want_tier {
+                    Some("subgroup") => defines.push(("PIE_SUBGROUP".to_owned(), "1".to_owned())),
+                    Some("fp16") => defines.push(("PIE_FP16".to_owned(), "1".to_owned())),
+                    Some("coopmat") => defines.push(("PIE_COOPMAT".to_owned(), "1".to_owned())),
+                    _ => {}
+                }
+                return Some(defines);
+            }
+            None
+        }
+
+        fn parse_refl(json: &str) -> (usize, usize, [u32; 3]) {
+            let mut storage = 0usize;
+            let mut params_bytes = 0usize;
+            let mut threads = [1u32, 1, 1];
+            let mut in_top_params = false;
+            let mut in_fields = false;
+            let mut done_fields = false;
+            let mut field_depth = 0i32;
+            for line in json.lines() {
+                if line == "    \"parameters\": [" {
+                    in_top_params = true;
+                    continue;
+                }
+                if in_top_params && line == "    ]," {
+                    in_top_params = false;
+                }
+                let t = line.trim();
+                if in_top_params {
+                    if t.contains("\"baseShape\": \"structuredBuffer\"") {
+                        storage += 1;
+                    }
+                    if !done_fields && !in_fields && t.starts_with("\"fields\": [") {
+                        in_fields = true;
+                        field_depth = 1;
+                    } else if in_fields {
+                        for ch in t.chars() {
+                            match ch {
+                                '[' => field_depth += 1,
+                                ']' => field_depth -= 1,
+                                _ => {}
+                            }
+                        }
+                        if t.contains("\"kind\": \"uniform\"")
+                            && let Some(off_i) = t.find("\"offset\": ")
+                            && let Some(sz_i) = t.find("\"size\": ")
+                        {
+                            let off_s = &t[off_i + 10..];
+                            let sz_s = &t[sz_i + 8..];
+                            let off = off_s
+                                .split(|c: char| !c.is_ascii_digit())
+                                .next()
+                                .and_then(|s| s.parse::<usize>().ok());
+                            let sz = sz_s
+                                .split(|c: char| !c.is_ascii_digit())
+                                .next()
+                                .and_then(|s| s.parse::<usize>().ok());
+                            if let (Some(o), Some(s)) = (off, sz) {
+                                params_bytes = params_bytes.max(o + s);
+                            }
+                        }
+                        if field_depth <= 0 {
+                            in_fields = false;
+                            done_fields = true;
+                        }
+                    }
+                }
+                if let Some(rest) = t.strip_prefix("\"threadGroupSize\": [")
+                    && let Some(inner) = rest.split(']').next()
+                {
+                    let nums: Vec<u32> = inner
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<u32>().ok())
+                        .collect();
+                    if nums.len() == 3 {
+                        threads = [nums[0], nums[1], nums[2]];
+                    }
+                }
+            }
+            (storage, params_bytes, threads)
+        }
+
+        let set_slot = |c: &mut CallSnapshot, name: &str, dt: Dtype, rows: u32, cols: u32| {
+            c.dtypes.insert(name.into(), dt);
+            c.rows.insert(name.into(), rows);
+            c.cols.insert(name.into(), cols);
+        };
+
+        let make_snapshot = |symbol: &str| -> CallSnapshot {
+            let mut c = CallSnapshot {
+                symbol: symbol.into(),
+                bucket_rows: 16,
+                ..Default::default()
+            };
+            for slot in [
+                "x", "y", "y_out", "out", "weight", "bias", "scale", "alpha", "beta", "gate",
+                "packed", "up", "routed", "shared", "act", "w", "q", "kv", "o1", "o2", "o", "lse",
+                "streams", "normed", "gates", "hyper", "key", "query", "value", "m", "ba",
+                "dt_bias", "a_log", "kv_a", "kv_c", "k_pe", "q_nope", "q_pe", "base_y", "lora_y",
+                "weights", "peer0", "peer1", "peer2", "qg", "k", "v", "q_norm", "k_norm", "q_out",
+                "z", "gate_up", "down",
+            ] {
+                set_slot(&mut c, slot, Dtype::Bf16, 16, 128);
+            }
+            set_slot(&mut c, "lse1", Dtype::F32, 16, 4);
+            set_slot(&mut c, "lse2", Dtype::F32, 16, 4);
+            set_slot(&mut c, "alpha", Dtype::F32, 1, 128);
+            set_slot(&mut c, "beta", Dtype::F32, 1, 128);
+            set_slot(&mut c, "a_log", Dtype::F32, 1, 128);
+            set_slot(&mut c, "gates", Dtype::F32, 16, 128);
+            c.cols.insert("packed".into(), 768);
+            c.cols.insert("kv_a".into(), 576);
+            c.cols.insert("k_pe".into(), 64);
+            c.cols.insert("normed".into(), 512);
+            c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+            c.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
+            c.attrs.insert("heads".into(), BoundAttr::U32(2));
+            c.attrs.insert("streams".into(), BoundAttr::U32(4));
+            c.attrs.insert("hidden".into(), BoundAttr::U32(128));
+            c.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+            c.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+            c.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
+            c.attrs.insert("cap".into(), BoundAttr::F32(30.0));
+            c.attrs.insert("lo".into(), BoundAttr::F32(-5.0));
+            c.attrs.insert("hi".into(), BoundAttr::F32(5.0));
+            c.attrs.insert("intermediate".into(), BoundAttr::U32(128));
+            c.attrs.insert("act".into(), BoundAttr::Str("swiglu".into()));
+            c.attrs.insert("form".into(), BoundAttr::Str("scale_shift".into()));
+            c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
+            c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+            match symbol {
+                "fused.rmsnorm_gated" => {
+                    set_slot(&mut c, "x", Dtype::F32, 16, 128);
+                    set_slot(&mut c, "weight", Dtype::F32, 1, 128);
+                }
+                "fused.moe_sigmoid_gate_add" => {
+                    c.cols.insert("gate".into(), 1);
+                }
+                "fused.glu" => {
+                    c.dtypes.remove("weights");
+                    c.cols.remove("weights");
+                    c.rows.remove("weights");
+                }
+                "fused.gate_sigmoid_mul" => {
+                    c.attrs.insert("per_head".into(), BoundAttr::Bool(false));
+                }
+                "fused.hc_collapse" => {
+                    set_slot(&mut c, "mixes", Dtype::F32, 16, 4);
+                    set_slot(&mut c, "scale", Dtype::F32, 1, 4);
+                    set_slot(&mut c, "base", Dtype::F32, 1, 4);
+                    set_slot(&mut c, "streams", Dtype::Bf16, 16, 512);
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+                }
+                "fused.hc_fold" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "streams", Dtype::Bf16, 16, 512);
+                    set_slot(&mut c, "post_mix", Dtype::F32, 16, 4);
+                    set_slot(&mut c, "comb_mix", Dtype::F32, 16, 16);
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 512);
+                }
+                "fused.hc_gates" => {
+                    set_slot(&mut c, "mixes", Dtype::F32, 16, 24);
+                    set_slot(&mut c, "scale", Dtype::F32, 1, 24);
+                    set_slot(&mut c, "base", Dtype::F32, 1, 24);
+                    set_slot(&mut c, "streams", Dtype::Bf16, 16, 512);
+                    set_slot(&mut c, "post", Dtype::F32, 16, 4);
+                    set_slot(&mut c, "comb", Dtype::F32, 16, 16);
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+                }
+                "fused.res_blend" => {
+                    for s in ["prefix", "norm", "proj", "b0"] {
+                        set_slot(&mut c, s, Dtype::Bf16, 16, 128);
+                    }
+                }
+                "fused.index_rope" => {
+                    set_slot(&mut c, "q", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "q_out", Dtype::Bf16, 16, 256);
+                    c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                    c.attrs.insert("rope_dim".into(), BoundAttr::U32(64));
+                }
+                "fused.index_layernorm_rope" => {
+                    set_slot(&mut c, "k", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "weight", Dtype::Bf16, 1, 128);
+                    set_slot(&mut c, "bias", Dtype::Bf16, 1, 128);
+                    set_slot(&mut c, "k_out", Dtype::Bf16, 16, 128);
+                    c.attrs.insert("rope_dim".into(), BoundAttr::U32(64));
+                }
+                "fused.mla_latents_rope" => {
+                    set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+                    c.attrs.insert("rope_dim".into(), BoundAttr::U32(64));
+                }
+                "elemwise.unary" => {
+                    c.attrs.insert("op".into(), BoundAttr::Str("gelu".into()));
+                }
+                "elemwise.binary" => {
+                    c.attrs.insert("op".into(), BoundAttr::Str("add".into()));
+                }
+                "elemwise.select" => {
+                    set_slot(&mut c, "cond", Dtype::F32, 16, 1);
+                    set_slot(&mut c, "a", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "b", Dtype::Bf16, 1, 128);
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+                }
+                "elemwise.reduce" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "y", Dtype::F32, 16, 1);
+                    c.attrs.insert("op".into(), BoundAttr::Str("sum".into()));
+                    c.attrs.insert("axis".into(), BoundAttr::U32(0));
+                    c.attrs.insert("span".into(), BoundAttr::U32(0));
+                }
+                "elemwise.fill" => {
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+                    c.attrs.insert("value".into(), BoundAttr::F32(1.0));
+                }
+                "elemwise.iota" => {
+                    set_slot(&mut c, "y", Dtype::F32, 16, 128);
+                }
+                "elemwise.peer" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "at", Dtype::F32, 16, 64);
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
+                }
+                "elemwise.rope" => {
+                    set_slot(&mut c, "q", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "k", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "q_out", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "k_out", Dtype::Bf16, 16, 128);
+                    c.attrs.insert("mode".into(), BoundAttr::Str("full".into()));
+                    c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                    c.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+                    c.attrs.insert("span".into(), BoundAttr::U32(32));
+                }
+                "elemwise.rope_axes" => {
+                    set_slot(&mut c, "positions", Dtype::F32, 16, 2);
+                    c.attrs.insert("d0".into(), BoundAttr::U32(32));
+                    c.attrs.insert("d1".into(), BoundAttr::U32(32));
+                    c.attrs.insert("d2".into(), BoundAttr::U32(0));
+                    c.attrs.insert("d3".into(), BoundAttr::U32(0));
+                    for k in ["t0", "t1", "t2", "t3"] {
+                        c.attrs.insert(k.into(), BoundAttr::F32(10000.0));
+                    }
+                    c.attrs.insert("form".into(), BoundAttr::U32(0));
+                    c.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+                    c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                }
+                "sampling.argmax" => {
+                    set_slot(&mut c, "y", Dtype::I32, 16, 4);
+                    c.attrs.insert("column".into(), BoundAttr::U32(0));
+                }
+                "conv.grid" => {
+                    set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+                    set_slot(&mut c, "y", Dtype::I32, 2, 4);
+                    for (k, v) in [
+                        ("kind", 0u32), ("a0", 3), ("a1", 3), ("a2", 3),
+                        ("b0", 1), ("b1", 1), ("b2", 1),
+                        ("c0", 1), ("c1", 1), ("c2", 1),
+                        ("d0", 1), ("d1", 1), ("d2", 1), ("flag", 0),
+                    ] {
+                        c.attrs.insert(k.into(), BoundAttr::U32(v));
+                    }
+                }
+                "conv.cells" => {
+                    set_slot(&mut c, "tgrid", Dtype::I32, 2, 4);
+                    set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "y", Dtype::F32, 16, 6);
+                    c.attrs.insert("axis".into(), BoundAttr::U32(0));
+                }
+                "conv.upsample" | "conv.pixel_shuffle" | "conv.unpatchify"
+                | "conv.pixel_unshuffle" | "conv.patchify" | "conv.avg_down" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 64);
+                    set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+                    set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
+                    set_slot(&mut c, "tgrid", Dtype::I32, 2, 4);
+                    let yw = match symbol {
+                        "conv.pixel_shuffle" | "conv.unpatchify" => 16,
+                        "conv.pixel_unshuffle" | "conv.patchify" => 256,
+                        "conv.avg_down" => 128,
+                        _ => 64,
+                    };
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, yw);
+                    for (k, v) in [
+                        ("ft", 1u32), ("fh", 2), ("fw", 2),
+                        ("rt", 2), ("rh", 2), ("rw", 2), ("trim_t", 0),
+                        ("r1", 1), ("r2", 2), ("r3", 2), ("group", 2),
+                    ] {
+                        c.attrs.insert(k.into(), BoundAttr::U32(v));
+                    }
+                    c.attrs.insert("keep_first_frame".into(), BoundAttr::Bool(false));
+                }
+                "conv.group_norm" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 64);
+                    set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+                    set_slot(&mut c, "weight", Dtype::F32, 1, 64);
+                    set_slot(&mut c, "bias", Dtype::F32, 1, 64);
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
+                    c.attrs.insert("groups".into(), BoundAttr::U32(8));
+                    c.attrs.insert("silu".into(), BoundAttr::Bool(true));
+                }
+                "conv.conv3d" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 16);
+                    set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+                    set_slot(&mut c, "w", Dtype::Bf16, 32, 16);
+                    set_slot(&mut c, "bias", Dtype::F32, 1, 32);
+                    set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 32);
+                    for (k, v) in [
+                        ("kt", 1u32), ("kh", 1), ("kw", 1),
+                        ("st", 1), ("sh", 1), ("sw", 1),
+                        ("pt", 0), ("ph", 0), ("pw", 0),
+                        ("dt", 1), ("dh", 1), ("dw", 1),
+                    ] {
+                        c.attrs.insert(k.into(), BoundAttr::U32(v));
+                    }
+                    c.attrs.insert("causal".into(), BoundAttr::Bool(false));
+                    c.attrs.insert("replicate".into(), BoundAttr::Bool(false));
+                    c.attrs.insert("depthwise".into(), BoundAttr::Bool(false));
+                }
+                "gather.rows" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 32, 128);
+                    set_slot(&mut c, "rows", Dtype::I32, 16, 1);
+                }
+                "gather.slice" => {
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
+                    c.attrs.insert("offset".into(), BoundAttr::U32(0));
+                    c.attrs.insert("width".into(), BoundAttr::U32(64));
+                }
+                "gather.split_heads" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "left", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "right", Dtype::Bf16, 16, 128);
+                    c.attrs.insert("heads".into(), BoundAttr::U32(2));
+                    c.attrs.insert("left_dim".into(), BoundAttr::U32(64));
+                    c.attrs.insert("right_dim".into(), BoundAttr::U32(64));
+                }
+                "gather.split_cols" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 384);
+                    set_slot(&mut c, "o0", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "o1", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "o2", Dtype::Bf16, 16, 128);
+                    c.attrs.insert("n".into(), BoundAttr::U32(3));
+                    c.attrs.insert("w0".into(), BoundAttr::U32(128));
+                    c.attrs.insert("w1".into(), BoundAttr::U32(128));
+                    c.attrs.insert("w2".into(), BoundAttr::U32(128));
+                }
+                "gather.pool_rows" => {
+                    set_slot(&mut c, "y", Dtype::Bf16, 4, 128);
+                    c.attrs.insert("side".into(), BoundAttr::U32(2));
+                }
+                "gather.merge_rows" => {
+                    set_slot(&mut c, "y", Dtype::Bf16, 4, 512);
+                    c.attrs.insert("side".into(), BoundAttr::U32(2));
+                }
+                "gather.scatter_live_rows" => {
+                    set_slot(&mut c, "src", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "routes", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "y", Dtype::Bf16, 32, 128);
+                }
+                "gather.pixels" => {
+                    set_slot(&mut c, "x", Dtype::U8, 16, 12);
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 24);
+                    c.attrs.insert("patch".into(), BoundAttr::U32(2));
+                    c.attrs.insert("order".into(), BoundAttr::U32(0));
+                    c.attrs.insert("temporal".into(), BoundAttr::U32(2));
+                    for k in ["mean0", "mean1", "mean2", "std0", "std1", "std2"] {
+                        c.attrs.insert(k.into(), BoundAttr::F32(0.5));
+                    }
+                }
+                "gather.embed" => {
+                    set_slot(&mut c, "ids", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "table", Dtype::Bf16, 128, 128);
+                    c.dtypes.remove("weights");
+                    c.rows.remove("weights");
+                    c.cols.remove("weights");
+                    c.attrs.insert("mode".into(), BoundAttr::U32(0));
+                    c.attrs.insert("vocab".into(), BoundAttr::U32(128));
+                    c.attrs.insert("concat".into(), BoundAttr::Bool(false));
+                }
+                "gather.grid_taps" => {
+                    set_slot(&mut c, "positions", Dtype::I32, 16, 3);
+                    set_slot(&mut c, "grids", Dtype::I32, 2, 3);
+                    set_slot(&mut c, "segments", Dtype::I32, 3, 1);
+                    set_slot(&mut c, "ids", Dtype::I32, 16, 4);
+                    set_slot(&mut c, "weights", Dtype::F32, 16, 4);
+                    c.attrs.insert("bilinear".into(), BoundAttr::Bool(true));
+                    c.attrs.insert("side".into(), BoundAttr::U32(16));
+                }
+                "gather.pack_rows" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 32, 128);
+                    set_slot(&mut c, "perm", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+                }
+                "gather.unpack_rows" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "perm", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "y", Dtype::Bf16, 32, 128);
+                }
+                "gather.group_first" => {
+                    set_slot(&mut c, "x", Dtype::F32, 8, 4);
+                    set_slot(&mut c, "csr", Dtype::I32, 5, 1);
+                    set_slot(&mut c, "groups", Dtype::I32, 4, 1);
+                    set_slot(&mut c, "lanes", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "y", Dtype::F32, 16, 4);
+                }
+                "gather.group_rows" => {
+                    set_slot(&mut c, "csr", Dtype::I32, 5, 1);
+                    set_slot(&mut c, "groups", Dtype::I32, 4, 1);
+                    set_slot(&mut c, "lanes", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "y", Dtype::F32, 16, 1);
+                }
+                "linear.moe_combine" => {
+                    c.dtypes.remove("shared");
+                    c.rows.remove("shared");
+                    c.cols.remove("shared");
+                    set_slot(&mut c, "routed", Dtype::Bf16, 64, 128);
+                    set_slot(&mut c, "weights", Dtype::F32, 16, 4);
+                }
+                "linear.group_routes" => {
+                    set_slot(&mut c, "routes", Dtype::I32, 16, 4);
+                    c.attrs.insert("groups".into(), BoundAttr::U32(4));
+                }
+                "linear.moe_route" => {
+                    for k in ["bias", "scale", "ids", "table"] {
+                        c.dtypes.remove(k);
+                        c.rows.remove(k);
+                        c.cols.remove(k);
+                    }
+                    set_slot(&mut c, "logits", Dtype::Bf16, 16, 64);
+                    set_slot(&mut c, "routes", Dtype::I32, 16, 4);
+                    set_slot(&mut c, "weights", Dtype::F32, 16, 4);
+                    c.attrs.insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+                    c.attrs.insert("experts".into(), BoundAttr::U32(64));
+                    c.attrs.insert("top_k".into(), BoundAttr::U32(4));
+                }
+                "linear.lora_correct" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 8, 256);
+                    set_slot(&mut c, "bank_a", Dtype::Bf16, 4, 16 * 256);
+                    set_slot(&mut c, "bank_b", Dtype::Bf16, 4, 128 * 16);
+                    set_slot(&mut c, "routes", Dtype::I32, 8, 1);
+                    set_slot(&mut c, "y_out", Dtype::Bf16, 8, 128);
+                }
+                "attn.mla_absorb_q" => {
+                    set_slot(&mut c, "q_nope", Dtype::Bf16, 16, 16 * 128);
+                    set_slot(&mut c, "kv_b", Dtype::Bf16, 16 * 256, 512);
+                    set_slot(&mut c, "q_latent", Dtype::Bf16, 16, 16 * 512);
+                    c.attrs.insert("heads".into(), BoundAttr::U32(16));
+                    c.attrs.insert("nope_dim".into(), BoundAttr::U32(128));
+                    c.attrs.insert("v_head_dim".into(), BoundAttr::U32(128));
+                }
+                "attn.mla_absorb_out" => {
+                    set_slot(&mut c, "latent", Dtype::Bf16, 16, 16 * 512);
+                    set_slot(&mut c, "kv_b", Dtype::Bf16, 16 * 256, 512);
+                    set_slot(&mut c, "o", Dtype::Bf16, 16, 16 * 128);
+                    c.attrs.insert("heads".into(), BoundAttr::U32(16));
+                    c.attrs.insert("v_head_dim".into(), BoundAttr::U32(128));
+                    c.attrs.insert("nope_dim".into(), BoundAttr::U32(128));
+                }
+                "attn.dense" => {
+                    set_slot(&mut c, "q", Dtype::Bf16, 16, 512);
+                    set_slot(&mut c, "k", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "v", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "segments", Dtype::I32, 3, 1);
+                    set_slot(&mut c, "o", Dtype::Bf16, 16, 512);
+                    c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                }
+                "attn.ragged" => {
+                    set_slot(&mut c, "q", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "k", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "v", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "q_indptr", Dtype::I32, 3, 1);
+                    set_slot(&mut c, "kv_indptr", Dtype::I32, 3, 1);
+                    set_slot(&mut c, "o", Dtype::Bf16, 16, 256);
+                    c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                    c.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
+                    c.attrs.insert("self_kv".into(), BoundAttr::Bool(true));
+                    c.attrs.insert("has_mask".into(), BoundAttr::Bool(false));
+                }
+                "attn.voxel" => {
+                    set_slot(&mut c, "q", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "k", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "v", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+                    set_slot(&mut c, "o", Dtype::Bf16, 16, 256);
+                    c.attrs.insert("seg_frames".into(), BoundAttr::I32(0));
+                }
+                "attn.pool_boundary" => {
+                    set_slot(&mut c, "positions", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "row_valid", Dtype::U8, 16, 1);
+                    set_slot(&mut c, "boundary_pos", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "boundary_req", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "boundary_rope", Dtype::I32, 16, 1);
+                    c.attrs.insert("ratio".into(), BoundAttr::U32(4));
+                }
+                "attn.kv_append" => {
+                    set_slot(&mut c, "k", Dtype::Bf16, 16, 512);
+                    set_slot(&mut c, "v", Dtype::Bf16, 16, 512);
+                    set_slot(&mut c, "write_page", Dtype::U32, 16, 1);
+                    set_slot(&mut c, "write_offset", Dtype::U32, 16, 1);
+                    c.attrs.insert("kv_head_stride".into(), BoundAttr::U32(128));
+                    c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(512));
+                }
+                "attn.mla_kv_append" => {
+                    set_slot(&mut c, "kv_c", Dtype::Bf16, 16, 512);
+                    set_slot(&mut c, "k_pe", Dtype::Bf16, 16, 64);
+                }
+                "attn.index_block_mean" => {
+                    set_slot(&mut c, "boundary_pos", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "boundary_req", Dtype::I32, 16, 1);
+                    set_slot(&mut c, "entries", Dtype::Bf16, 16, 128);
+                    c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+                    c.attrs.insert("ratio".into(), BoundAttr::U32(4));
+                }
+                "attn.mla_paged" => {
+                    set_slot(&mut c, "q", Dtype::Bf16, 16, 16 * 512);
+                    set_slot(&mut c, "q_pe", Dtype::Bf16, 16, 16 * 64);
+                    set_slot(&mut c, "o", Dtype::Bf16, 16, 16 * 512);
+                    c.attrs.insert("heads".into(), BoundAttr::U32(16));
+                    c.attrs.insert("window".into(), BoundAttr::U32(0));
+                }
+                "ssm.causal_conv1d" => {
+                    set_slot(&mut c, "x", Dtype::Bf16, 16, 128);
+                    set_slot(&mut c, "weight", Dtype::Bf16, 128, 4);
+                    set_slot(&mut c, "y", Dtype::Bf16, 16, 128);
+                    c.attrs.insert("conv_width".into(), BoundAttr::U32(4));
+                    c.attrs.insert("dilation".into(), BoundAttr::U32(1));
+                    c.attrs.insert("residual".into(), BoundAttr::Bool(false));
+                    c.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+                }
+                "ssm.gated_delta" => {
+                    set_slot(&mut c, "qkv", Dtype::Bf16, 16, 512);
+                    set_slot(&mut c, "gates", Dtype::F32, 16, 4);
+                    set_slot(&mut c, "y", Dtype::F32, 16, 256);
+                    c.attrs.insert("k_heads".into(), BoundAttr::U32(1));
+                    c.attrs.insert("v_heads".into(), BoundAttr::U32(2));
+                    c.attrs.insert("k_dim".into(), BoundAttr::U32(128));
+                    c.attrs.insert("v_dim".into(), BoundAttr::U32(128));
+                    c.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+                }
+                "ssm.kda" => {
+                    set_slot(&mut c, "mixed", Dtype::Bf16, 16, 768);
+                    set_slot(&mut c, "f", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "b", Dtype::Bf16, 16, 2);
+                    set_slot(&mut c, "dt_bias", Dtype::F32, 1, 256);
+                    set_slot(&mut c, "a_log", Dtype::F32, 1, 2);
+                    set_slot(&mut c, "y", Dtype::F32, 16, 256);
+                    c.attrs.insert("heads".into(), BoundAttr::U32(2));
+                    c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+                    c.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
+                    c.attrs.insert("gate_floor".into(), BoundAttr::F32(0.0));
+                    c.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+                }
+                _ => {}
+            }
+            c
+        };
+
+        type ReflKey = (String, String, String, u8);
+        type ReflVal = (usize, usize, [u32; 3]);
+        let mut refl_cache: HashMap<ReflKey, ReflVal> = HashMap::new();
+        let tmp_dir = std::env::temp_dir().join(format!("pie-gpu-abi-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        for (target, max_bufs, max_smem) in [
+            ("vulkan", u32::MAX, 49152u32),
+            ("wgpu", WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS, 16384u32),
+        ] {
+            let packs = LoadedGpuPacks::builtin(target, max_bufs, max_smem);
+            let dev = DevSnapshot {
+                target: target.into(),
+                max_smem,
+                max_smem_optin: max_smem,
+                max_storage_buffers: max_bufs,
+                ..Default::default()
+            };
+            assert!(
+                packs.specs.len() >= 79,
+                "[{target}] expected >= 79 specs, got {}",
+                packs.specs.len()
+            );
+            for spec in &packs.specs {
+                let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+                    continue;
+                };
+                let call = make_snapshot(&spec.symbol);
+                let plan = eval_configure_variants(cfg, &call, &dev)
+                    .unwrap_or_else(|e| panic!("[{target}] `{}` errored: {e}", spec.symbol))
+                    .unwrap_or_else(|| panic!("[{target}] `{}` declined", spec.symbol));
+                assert!(!plan.passes.is_empty());
+                for op in &plan.passes {
+                    let PassOp::Launch(pass) = op else { continue };
+                    if target == "wgpu" {
+                        assert!(
+                            count_storage_buffers_for(pass, true) <= WEBGPU_DEFAULT_MAX_STORAGE_BUFFERS,
+                            "[wgpu] `{}` entry `{}` exceeded 8 storage buffers in .s1 mode",
+                            spec.symbol,
+                            pass.entry
+                        );
+                        assert!(pass.shared_mem_bytes <= 16384);
+                    }
+                    let fire = launch_pass_to_gpu_fire(pass);
+                    assert!(
+                        crate::kernels_slang::sources::key(fire.entrypoint, fire.tier).is_some(),
+                        "[{target}] `{}` missing compiled key `{}` ({:?})",
+                        spec.symbol,
+                        fire.entrypoint,
+                        fire.tier
+                    );
+                    if let Some(ref sc) = slangc {
+                        let rel = pass
+                            .source
+                            .trim_start_matches("../../include/slang_common/");
+                        let key = (target.to_owned(), rel.to_owned(), pass.entry.clone(), pass.tier);
+                        let (exp_storage, exp_params, exp_threads) =
+                            *refl_cache.entry(key).or_insert_with(|| {
+                                let slang_file = slang_root.join(rel);
+                                let src = std::fs::read_to_string(&slang_file)
+                                    .unwrap_or_else(|e| panic!("read {}: {e}", slang_file.display()));
+                                let defines = slang_defines_for_entry(&src, &pass.entry, target, pass.tier)
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "[{target}] `{}` no // pie:instantiate for `{}` tier={} in {}",
+                                            spec.symbol, pass.entry, pass.tier, rel
+                                        )
+                                    });
+                                let out_bin = tmp_dir.join(format!("{}.out", pass.entry));
+                                let refl_json = tmp_dir.join(format!("{}.json", pass.entry));
+                                let mut cmd = Command::new(sc);
+                                cmd.arg("-target")
+                                    .arg(if target == "wgpu" { "wgsl" } else { "spirv" })
+                                    .arg("-stage")
+                                    .arg("compute")
+                                    .arg("-entry")
+                                    .arg("main")
+                                    .arg("-I")
+                                    .arg(&slang_root)
+                                    .arg("-o")
+                                    .arg(&out_bin)
+                                    .arg("-reflection-json")
+                                    .arg(&refl_json);
+                                if target == "wgpu" {
+                                    cmd.arg("-DPIE_WGSL=1");
+                                } else {
+                                    cmd.arg("-emit-spirv-directly").arg("-allow-glsl");
+                                }
+                                for (k, v) in &defines {
+                                    cmd.arg(format!("-D{k}={v}"));
+                                }
+                                cmd.arg(&slang_file);
+                                let out = cmd.output().expect("spawn slangc");
+                                assert!(
+                                    out.status.success(),
+                                    "[{target}] slangc failed for `{}` ({}): {}",
+                                    spec.symbol,
+                                    pass.entry,
+                                    String::from_utf8_lossy(&out.stderr)
+                                );
+                                let json = std::fs::read_to_string(&refl_json).expect("read refl");
+                                parse_refl(&json)
+                            });
+                        let (got_storage, got_params) = pass_gpu_abi(pass);
+                        assert_eq!(
+                            got_storage, exp_storage,
+                            "[{target}] `{}` entry `{}` storage_bindings mismatch (poem={got_storage}, slang={exp_storage})",
+                            spec.symbol, pass.entry
+                        );
+                        assert_eq!(
+                            got_params, exp_params,
+                            "[{target}] `{}` entry `{}` params_bytes mismatch (poem={got_params}, slang={exp_params})",
+                            spec.symbol, pass.entry
+                        );
+                        assert_eq!(
+                            pass.block, exp_threads,
+                            "[{target}] `{}` entry `{}` threads mismatch (poem={:?}, slang={:?})",
+                            spec.symbol, pass.entry, pass.block, exp_threads
+                        );
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

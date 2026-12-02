@@ -505,44 +505,114 @@ impl<B: GpuApi> poem_exec::DispatchConv for Run<'_, B> {
 }
 
 impl<B: GpuApi> Run<'_, B> {
+    fn try_conv_primitive(
+        &mut self,
+        op: &'static str,
+        ins: Vec<Option<poem_ir::ValueId>>,
+        outs: Vec<Option<poem_ir::ValueId>>,
+        attrs: Vec<poem_ir::BoundAttr>,
+    ) -> Result<bool, crate::kernels_slang::Error> {
+        let is_vulkan = matches!(
+            self.ctx.target(),
+            crate::kernels_slang::encode::Target::Spirv
+        );
+        let packs = crate::plugins::builtin_packs(is_vulkan);
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        let call = poem_ir::BoundCall {
+            symbol: op.to_owned(),
+            alt: 0,
+            ins: ins.into(),
+            outs: outs.into(),
+            attrs: attrs.into(),
+        };
+        packs.try_dispatch_primitive(self, &call, 0).map_err(|e| {
+            crate::kernels_slang::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            }
+        })
+    }
+
     fn conv(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_slang::Error> {
         use crate::kernels_slang::conv::{conv3d, group_norm, resample, rule};
         use poem_ir::Conv;
         let ctx = self.ctx;
-        let t = |id: poem_ir::ValueId| self.tensor(id);
         match op {
-            Conv::Grid { grid, rule, y } => rule::derive_grid(
-                ctx,
-                t(*grid),
-                match *rule {
+            Conv::Grid { grid, rule, y } => {
+                let (kind, a, b, c, d, flag) = match *rule {
                     poem_ir::GridRule::Conv {
                         k,
                         stride,
                         pad,
                         pad_back,
                         causal_t,
-                    } => rule::GridRule::Conv {
-                        k,
-                        stride,
-                        pad,
-                        pad_back,
-                        causal_t,
-                    },
+                    } => (0u32, k, stride, pad, pad_back, u32::from(causal_t)),
                     poem_ir::GridRule::Upsample {
                         factor,
                         keep_first_frame,
-                    } => rule::GridRule::Upsample {
-                        factor,
-                        keep_first_frame,
+                    } => (1, factor, [0; 3], [0; 3], [0; 3], u32::from(keep_first_frame)),
+                    poem_ir::GridRule::Shuffle { r, trim_t } => (2, r, [0; 3], [0; 3], [0; 3], trim_t),
+                    poem_ir::GridRule::Unshuffle { r } => (3, r, [0; 3], [0; 3], [0; 3], 0),
+                    poem_ir::GridRule::AvgDown { factor } => (4, factor, [0; 3], [0; 3], [0; 3], 0),
+                };
+                if self.try_conv_primitive(
+                    "conv.grid",
+                    vec![Some(*grid)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(kind),
+                        poem_ir::BoundAttr::U32(a[0]),
+                        poem_ir::BoundAttr::U32(a[1]),
+                        poem_ir::BoundAttr::U32(a[2]),
+                        poem_ir::BoundAttr::U32(b[0]),
+                        poem_ir::BoundAttr::U32(b[1]),
+                        poem_ir::BoundAttr::U32(b[2]),
+                        poem_ir::BoundAttr::U32(c[0]),
+                        poem_ir::BoundAttr::U32(c[1]),
+                        poem_ir::BoundAttr::U32(c[2]),
+                        poem_ir::BoundAttr::U32(d[0]),
+                        poem_ir::BoundAttr::U32(d[1]),
+                        poem_ir::BoundAttr::U32(d[2]),
+                        poem_ir::BoundAttr::U32(flag),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                rule::derive_grid(
+                    ctx,
+                    self.tensor(*grid),
+                    match *rule {
+                        poem_ir::GridRule::Conv {
+                            k,
+                            stride,
+                            pad,
+                            pad_back,
+                            causal_t,
+                        } => rule::GridRule::Conv {
+                            k,
+                            stride,
+                            pad,
+                            pad_back,
+                            causal_t,
+                        },
+                        poem_ir::GridRule::Upsample {
+                            factor,
+                            keep_first_frame,
+                        } => rule::GridRule::Upsample {
+                            factor,
+                            keep_first_frame,
+                        },
+                        poem_ir::GridRule::Shuffle { r, trim_t } => {
+                            rule::GridRule::Shuffle { r, trim_t }
+                        }
+                        poem_ir::GridRule::Unshuffle { r } => rule::GridRule::Unshuffle { r },
+                        poem_ir::GridRule::AvgDown { factor } => rule::GridRule::AvgDown { factor },
                     },
-                    poem_ir::GridRule::Shuffle { r, trim_t } => {
-                        rule::GridRule::Shuffle { r, trim_t }
-                    }
-                    poem_ir::GridRule::Unshuffle { r } => rule::GridRule::Unshuffle { r },
-                    poem_ir::GridRule::AvgDown { factor } => rule::GridRule::AvgDown { factor },
-                },
-                t(*y),
-            ),
+                    self.tensor(*y),
+                )
+            }
             Conv::Conv3d {
                 x,
                 grid,
@@ -565,12 +635,37 @@ impl<B: GpuApi> Run<'_, B> {
                         op: "conv.conv3d (with a frame cache)",
                     });
                 }
+                if self.try_conv_primitive(
+                    "conv.conv3d",
+                    vec![Some(*x), Some(*grid), Some(*w), *bias, Some(*y_grid)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(k[0]),
+                        poem_ir::BoundAttr::U32(k[1]),
+                        poem_ir::BoundAttr::U32(k[2]),
+                        poem_ir::BoundAttr::U32(stride[0]),
+                        poem_ir::BoundAttr::U32(stride[1]),
+                        poem_ir::BoundAttr::U32(stride[2]),
+                        poem_ir::BoundAttr::U32(pad[0]),
+                        poem_ir::BoundAttr::U32(pad[1]),
+                        poem_ir::BoundAttr::U32(pad[2]),
+                        poem_ir::BoundAttr::Bool(*causal_t),
+                        poem_ir::BoundAttr::Bool(matches!(time_pad, poem_ir::TimePad::Replicate)),
+                        poem_ir::BoundAttr::U32(dilation[0]),
+                        poem_ir::BoundAttr::U32(dilation[1]),
+                        poem_ir::BoundAttr::U32(dilation[2]),
+                        poem_ir::BoundAttr::Bool(*depthwise),
+                        poem_ir::BoundAttr::Bool(true),
+                    ],
+                )? {
+                    return Ok(());
+                }
                 conv3d::conv3d(
                     ctx,
-                    t(*x),
-                    t(*grid),
-                    t(*w),
-                    bias.map(t),
+                    self.tensor(*x),
+                    self.tensor(*grid),
+                    self.tensor(*w),
+                    bias.map(|id| self.tensor(id)),
                     conv3d::Conv3d {
                         k: *k,
                         stride: *stride,
@@ -584,8 +679,8 @@ impl<B: GpuApi> Run<'_, B> {
                         dilation: *dilation,
                         depthwise: *depthwise,
                     },
-                    t(*y_grid),
-                    t(*y),
+                    self.tensor(*y_grid),
+                    self.tensor(*y),
                     [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
                 )
             }
@@ -599,6 +694,18 @@ impl<B: GpuApi> Run<'_, B> {
                 silu,
                 y,
             } => {
+                if self.try_conv_primitive(
+                    "conv.group_norm",
+                    vec![Some(*x), Some(*grid), Some(*weight), Some(*bias)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*groups),
+                        poem_ir::BoundAttr::F32(*eps),
+                        poem_ir::BoundAttr::Bool(*silu),
+                    ],
+                )? {
+                    return Ok(());
+                }
                 let clips = self.tensor(*grid).rows;
                 let (partials, stats) = self.spatial_moments(clips, *groups).ok_or_else(|| {
                     crate::kernels_slang::Error::Backend {
@@ -611,16 +718,16 @@ impl<B: GpuApi> Run<'_, B> {
                 })?;
                 group_norm::group_norm(
                     ctx,
-                    t(*x),
-                    t(*grid),
+                    self.tensor(*x),
+                    self.tensor(*grid),
                     *groups,
-                    t(*weight),
-                    t(*bias),
+                    self.tensor(*weight),
+                    self.tensor(*bias),
                     *eps,
                     *silu,
                     partials,
                     stats,
-                    t(*y),
+                    self.tensor(*y),
                     self.grid_base(*grid, *x),
                 )
             }
@@ -631,16 +738,31 @@ impl<B: GpuApi> Run<'_, B> {
                 keep_first_frame,
                 y_grid,
                 y,
-            } => resample::upsample_nearest(
-                ctx,
-                t(*x),
-                t(*grid),
-                *factor,
-                *keep_first_frame,
-                t(*y_grid),
-                t(*y),
-                [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
-            ),
+            } => {
+                if self.try_conv_primitive(
+                    "conv.upsample",
+                    vec![Some(*x), Some(*grid), Some(*y_grid)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(factor[0]),
+                        poem_ir::BoundAttr::U32(factor[1]),
+                        poem_ir::BoundAttr::U32(factor[2]),
+                        poem_ir::BoundAttr::Bool(*keep_first_frame),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                resample::upsample_nearest(
+                    ctx,
+                    self.tensor(*x),
+                    self.tensor(*grid),
+                    *factor,
+                    *keep_first_frame,
+                    self.tensor(*y_grid),
+                    self.tensor(*y),
+                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                )
+            }
             Conv::PixelShuffle {
                 x,
                 grid,
@@ -648,31 +770,60 @@ impl<B: GpuApi> Run<'_, B> {
                 trim_t,
                 y_grid,
                 y,
-            } => resample::pixel_shuffle(
-                ctx,
-                t(*x),
-                t(*grid),
-                *r,
-                *trim_t,
-                t(*y_grid),
-                t(*y),
-                [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
-            ),
+            } => {
+                if self.try_conv_primitive(
+                    "conv.pixel_shuffle",
+                    vec![Some(*x), Some(*grid), Some(*y_grid)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(r[0]),
+                        poem_ir::BoundAttr::U32(r[1]),
+                        poem_ir::BoundAttr::U32(r[2]),
+                        poem_ir::BoundAttr::U32(*trim_t),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                resample::pixel_shuffle(
+                    ctx,
+                    self.tensor(*x),
+                    self.tensor(*grid),
+                    *r,
+                    *trim_t,
+                    self.tensor(*y_grid),
+                    self.tensor(*y),
+                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                )
+            }
             Conv::PixelUnshuffle {
                 x,
                 grid,
                 r,
                 y_grid,
                 y,
-            } => resample::pixel_unshuffle(
-                ctx,
-                t(*x),
-                t(*grid),
-                *r,
-                t(*y_grid),
-                t(*y),
-                [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
-            ),
+            } => {
+                if self.try_conv_primitive(
+                    "conv.pixel_unshuffle",
+                    vec![Some(*x), Some(*grid), Some(*y_grid)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(r[0]),
+                        poem_ir::BoundAttr::U32(r[1]),
+                        poem_ir::BoundAttr::U32(r[2]),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                resample::pixel_unshuffle(
+                    ctx,
+                    self.tensor(*x),
+                    self.tensor(*grid),
+                    *r,
+                    self.tensor(*y_grid),
+                    self.tensor(*y),
+                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                )
+            }
             Conv::AvgDown {
                 x,
                 grid,
@@ -680,60 +831,114 @@ impl<B: GpuApi> Run<'_, B> {
                 group,
                 y_grid,
                 y,
-            } => resample::avg_down(
-                ctx,
-                t(*x),
-                t(*grid),
-                *factor,
-                *group,
-                t(*y_grid),
-                t(*y),
-                [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
-            ),
+            } => {
+                if self.try_conv_primitive(
+                    "conv.avg_down",
+                    vec![Some(*x), Some(*grid), Some(*y_grid)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(factor[0]),
+                        poem_ir::BoundAttr::U32(factor[1]),
+                        poem_ir::BoundAttr::U32(factor[2]),
+                        poem_ir::BoundAttr::U32(*group),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                resample::avg_down(
+                    ctx,
+                    self.tensor(*x),
+                    self.tensor(*grid),
+                    *factor,
+                    *group,
+                    self.tensor(*y_grid),
+                    self.tensor(*y),
+                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                )
+            }
             Conv::Patchify {
                 x,
                 grid,
                 p,
                 tgrid,
                 y,
-            } => resample::pixel_unshuffle(
-                ctx,
-                t(*x),
-                t(*grid),
-                *p,
-                t(*tgrid),
-                t(*y),
-                [self.grid_base(*grid, *x), self.grid_base(*tgrid, *y)],
-            ),
+            } => {
+                if self.try_conv_primitive(
+                    "conv.patchify",
+                    vec![Some(*x), Some(*grid), Some(*tgrid)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(p[0]),
+                        poem_ir::BoundAttr::U32(p[1]),
+                        poem_ir::BoundAttr::U32(p[2]),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                resample::pixel_unshuffle(
+                    ctx,
+                    self.tensor(*x),
+                    self.tensor(*grid),
+                    *p,
+                    self.tensor(*tgrid),
+                    self.tensor(*y),
+                    [self.grid_base(*grid, *x), self.grid_base(*tgrid, *y)],
+                )
+            }
             Conv::Unpatchify {
                 x,
                 tgrid,
                 p,
                 grid,
                 y,
-            } => resample::pixel_shuffle(
-                ctx,
-                t(*x),
-                t(*tgrid),
-                *p,
-                0,
-                t(*grid),
-                t(*y),
-                [self.grid_base(*tgrid, *x), self.grid_base(*grid, *y)],
-            ),
+            } => {
+                if self.try_conv_primitive(
+                    "conv.unpatchify",
+                    vec![Some(*x), Some(*tgrid), Some(*grid)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(p[0]),
+                        poem_ir::BoundAttr::U32(p[1]),
+                        poem_ir::BoundAttr::U32(p[2]),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                resample::pixel_shuffle(
+                    ctx,
+                    self.tensor(*x),
+                    self.tensor(*tgrid),
+                    *p,
+                    0,
+                    self.tensor(*grid),
+                    self.tensor(*y),
+                    [self.grid_base(*tgrid, *x), self.grid_base(*grid, *y)],
+                )
+            }
             Conv::Cells {
                 tgrid,
                 positions,
                 axis,
                 y,
-            } => rule::cells(
-                ctx,
-                t(*tgrid),
-                t(*positions),
-                *axis,
-                t(*y),
-                self.grid_base(*tgrid, *y),
-            ),
+            } => {
+                if self.try_conv_primitive(
+                    "conv.cells",
+                    vec![Some(*tgrid), Some(*positions)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::U32(*axis)],
+                )? {
+                    return Ok(());
+                }
+                rule::cells(
+                    ctx,
+                    self.tensor(*tgrid),
+                    self.tensor(*positions),
+                    *axis,
+                    self.tensor(*y),
+                    self.grid_base(*tgrid, *y),
+                )
+            }
             Conv::CacheStore { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }

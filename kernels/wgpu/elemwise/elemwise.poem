@@ -58,11 +58,29 @@ kernel(
 )
 
 def _wgpu_residual_add_bf16(call, dev):
-    if not _wgpu_ok(dev, 2, 0) or call.attr("gated", False):
-        return None
     w = call.cols("x")
     rows = call.bucket_rows
     if w <= 0 or rows <= 0:
+        return None
+    if call.attr("gated", False):
+        if not _wgpu_ok(dev, 4, 0) or w % 2 != 0 or call.dtype("g") != dtype.bf16:
+            return None
+        has_lanes = call.has("lane_of_row")
+        return launch(
+            source = "../../include/slang_common/elemwise/modulate.slang",
+            entry = "elemwise_modulate_gated_residual_add_bf16",
+            grid = [((w // 2) + 255) // 256, rows, 1],
+            block = [256, 1, 1],
+            args = [
+                OUT("y_out"),
+                IN("g", offset = not has_lanes),
+                IN("x"),
+                IN("lane_of_row") if has_lanes else NULL_PTR,
+                w,
+                1 if has_lanes else 0,
+            ],
+        )
+    if not _wgpu_ok(dev, 2, 0):
         return None
     n = rows * w
     lanes = (n + 1) // 2
@@ -273,19 +291,43 @@ kernel(
 )
 
 def _wgpu_glu_bf16(call, dev):
-    if not _wgpu_ok(dev, 2, 0) or call.has("weights") or call.attr("limit") != None:
+    if call.has("weights") or call.attr("limit") != None:
         return None
     inter = call.attr("inter", call.cols("y"))
     rows = call.bucket_rows * call.fan
     if inter <= 0 or inter % 2 != 0 or rows <= 0:
         return None
-    if call.has("packed") and call.attr("act", "swiglu") == "swiglu":
+    act = call.attr("act", "swiglu")
+    if call.has("packed") and act == "swiglu":
+        if not _wgpu_ok(dev, 2, 0):
+            return None
         return launch(
             source = "../../include/slang_common/linear/glu.slang",
             entry = "linear_glu_swiglu_bf16",
             grid = [((inter // 2) + 255) // 256, rows, 1],
             block = [256, 1, 1],
             args = [IN("packed"), OUT("y"), inter],
+        )
+    if call.has("packed") and act == "situ":
+        if not _wgpu_ok(dev, 2, 0):
+            return None
+        return launch(
+            source = "../../include/slang_common/linear/glu.slang",
+            entry = "linear_glu_situ_bf16",
+            grid = [((inter // 2) + 255) // 256, rows, 1],
+            block = [256, 1, 1],
+            args = [IN("packed"), OUT("y"), inter, call.attr("param", 2.0), call.attr("up_cap", 0.0)],
+        )
+    if not call.has("packed") and call.has("gate") and call.has("up") and act == "geglu_tanh":
+        if not _wgpu_ok(dev, 3, 0):
+            return None
+        n = rows * inter
+        return launch(
+            source = "../../include/slang_common/linear/glu.slang",
+            entry = "linear_glu_geglu_tanh_bf16",
+            grid = [(((n + 1) // 2) + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [IN("gate"), IN("up"), OUT("y"), n],
         )
     return None
 
@@ -297,8 +339,463 @@ kernel(
     variants = [variant(when = {"y.dtype": dtype.bf16}, configure = _wgpu_glu_bf16)],
 )
 
+def _wgpu_standardize_bf16(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or w % 2 != 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/norm.slang",
+        entry = "elemwise_norm_standardize_bf16",
+        grid = [((w // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [OUT("y"), IN("bias", offset = False), IN("scale", offset = False), w, rows],
+    )
+
+kernel(
+    "fused.standardize",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y": "x"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_standardize_bf16)],
+)
+
+def _wgpu_snake_bf16(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or call.dtype("alpha") != dtype.f32 or call.dtype("beta") != dtype.f32:
+        return None
+    n = rows * w
+    lanes = (n + 1) // 2
+    if lanes > 65535 * 256:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_snake_bf16",
+        grid = [(lanes + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [OUT("y"), IN("alpha", offset = False), IN("beta", offset = False), n, w],
+    )
+
+kernel(
+    "fused.snake",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    inplace = {"y": "x"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_snake_bf16)],
+)
+
+def _wgpu_moe_sigmoid_gate_add_bf16(call, dev):
+    if not _wgpu_ok(dev, 4, 0):
+        return None
+    w = call.cols("routed")
+    rows = call.bucket_rows
+    if w <= 0 or rows <= 0 or call.cols("gate") != 1:
+        return None
+    words = (w * rows + 1) // 2
+    return launch(
+        source = "../../include/slang_common/linear/moe/combine.slang",
+        entry = "linear_moe_combine_sigmoid_gate_add_bf16",
+        grid = [(words + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [IN("routed"), IN("shared"), IN("gate"), OUT("y"), w, rows],
+    )
+
+kernel(
+    "fused.moe_sigmoid_gate_add",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"routed.dtype": dtype.bf16}, configure = _wgpu_moe_sigmoid_gate_add_bf16)],
+)
+
+def _wgpu_merge_lse_bf16(call, dev):
+    if not _wgpu_ok(dev, 6, 0):
+        return None
+    heads = call.attr("heads", 1)
+    hd = call.attr("head_dim", 64)
+    if heads <= 0 or hd <= 0 or hd % 2 != 0 or not call.has("lse"):
+        return None
+    return launch(
+        source = "../../include/slang_common/attn/merge.slang",
+        entry = "attn_merge_lse_bf16",
+        grid = [((hd // 2) + 255) // 256, heads, call.bucket_rows],
+        block = [256, 1, 1],
+        args = [IN("o1"), IN("lse1"), IN("o2"), IN("lse2"), OUT("o"), OUT("lse"), hd, heads],
+    )
+
+kernel(
+    "fused.merge_lse",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = False,
+    variants = [variant(when = {"o1.dtype": dtype.bf16}, configure = _wgpu_merge_lse_bf16)],
+)
+
+def _wgpu_hc_rmsnorm_f32(call, dev):
+    if not _wgpu_ok(dev, 2, 1024):
+        return None
+    w = call.cols("streams")
+    if w <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_rmsnorm_f32_bf16",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 1024,
+        args = [IN("streams"), OUT("y"), w, call.attr("eps", 1e-6)],
+    )
+
+kernel(
+    "fused.hc_rmsnorm_f32",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _wgpu_hc_rmsnorm_f32)],
+)
+
+def _wgpu_hc_mix_bf16(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    streams = call.attr("streams", 4)
+    total = call.cols("normed")
+    rows = call.bucket_rows
+    if streams <= 0 or total <= 0 or total % streams != 0 or rows <= 0:
+        return None
+    h = total // streams
+    if h % 2 != 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_mix_bf16",
+        grid = [((h // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [IN("gates"), IN("normed"), OUT("y"), rows, streams, h],
+    )
+
+kernel(
+    "fused.hc_mix",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"normed.dtype": dtype.bf16}, configure = _wgpu_hc_mix_bf16)],
+)
+
+def _wgpu_hc_inject_bf16(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    streams = call.attr("streams", 4)
+    hidden = call.cols("o")
+    rows = call.bucket_rows
+    if streams <= 0 or hidden <= 0 or hidden % 2 != 0 or rows <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_inject_bf16",
+        grid = [((hidden // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [IN("o"), IN("gates"), OUT("y"), rows, streams, hidden],
+    )
+
+kernel(
+    "fused.hc_inject",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    inplace = {"y": "hyper"},
+    variants = [variant(when = {"o.dtype": dtype.bf16}, configure = _wgpu_hc_inject_bf16)],
+)
+
+def _wgpu_ple_gate_bf16(call, dev):
+    if not _wgpu_ok(dev, 4, 1024):
+        return None
+    streams = call.attr("streams", 4)
+    hidden = call.attr("hidden", call.cols("value"))
+    if streams <= 0 or hidden <= 0 or hidden % 2 != 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_ple_gate_bf16",
+        grid = [call.bucket_rows * streams, 1, 1],
+        block = [256, 1, 1],
+        smem = 1024,
+        args = [IN("key"), IN("query"), IN("value"), OUT("y"), streams, hidden],
+    )
+
+kernel(
+    "fused.ple_gate",
+    target = "wgpu",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"value.dtype": dtype.bf16}, configure = _wgpu_ple_gate_bf16)],
+)
+
+def _wgpu_modulate_bf16(call, dev):
+    if not _wgpu_ok(dev, 4, 0):
+        return None
+    w = call.cols("x")
+    rows = call.bucket_rows
+    if w <= 0 or w % 2 != 0 or rows <= 0 or call.dtype("m") != dtype.bf16:
+        return None
+    has_lanes = call.has("lane_of_row")
+    form_str = call.attr("form", "scale_shift")
+    form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
+    m_width = (2 if form == 0 else 1) * w
+    return launch(
+        source = "../../include/slang_common/elemwise/modulate.slang",
+        entry = "elemwise_modulate_bf16",
+        grid = [((w // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            IN("m", offset = not has_lanes),
+            IN("lane_of_row") if has_lanes else NULL_PTR,
+            OUT("y"),
+            w,
+            m_width,
+            form,
+            1 if has_lanes else 0,
+        ],
+    )
+
+kernel(
+    "fused.modulate",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_modulate_bf16)],
+)
+
+def _wgpu_hc_collapse_bf16(call, dev):
+    if not _wgpu_ok(dev, 5, 1024):
+        return None
+    streams = call.attr("streams", 4)
+    total = call.cols("streams")
+    hidden = call.cols("y")
+    rows = call.bucket_rows
+    if streams <= 0 or streams > 8 or hidden <= 0 or hidden % 2 != 0 or rows <= 0 or total != streams * hidden:
+        return None
+    if call.dtype("mixes") != dtype.f32 or call.dtype("scale") != dtype.f32 or call.dtype("base") != dtype.f32:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_collapse_bf16",
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 1024,
+        args = [
+            IN("mixes"),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("streams"),
+            OUT("y"),
+            i32_val(streams),
+            i32_val(hidden),
+            call.attr("hc_eps", 1e-6),
+        ],
+    )
+
+kernel(
+    "fused.hc_collapse",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _wgpu_hc_collapse_bf16)],
+)
+
+def _wgpu_hc_fold_bf16(call, dev):
+    if not _wgpu_ok(dev, 5, 0):
+        return None
+    hidden = call.cols("x")
+    total = call.cols("streams")
+    rows = call.bucket_rows
+    if hidden <= 0 or hidden % 2 != 0 or total <= 0 or total % hidden != 0 or rows <= 0:
+        return None
+    streams = total // hidden
+    if streams <= 0 or streams > 8:
+        return None
+    if call.dtype("post_mix") != dtype.f32 or call.dtype("comb_mix") != dtype.f32:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_fold_bf16",
+        grid = [((hidden // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            IN("streams"),
+            IN("post_mix"),
+            IN("comb_mix"),
+            OUT("y"),
+            i32_val(rows),
+            i32_val(streams),
+            i32_val(hidden),
+        ],
+    )
+
+kernel(
+    "fused.hc_fold",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_hc_fold_bf16)],
+)
+
+def _wgpu_hc_gates_bf16(call, dev):
+    if not _wgpu_ok(dev, 7, 1024) or call.attr("independent", False):
+        return None
+    streams = call.attr("streams", 4)
+    total = call.cols("streams")
+    hidden = call.cols("x")
+    rows = call.bucket_rows
+    if streams <= 0 or streams > 8 or hidden <= 0 or hidden % 2 != 0 or rows <= 0 or total != streams * hidden:
+        return None
+    if call.dtype("mixes") != dtype.f32 or call.dtype("scale") != dtype.f32 or call.dtype("base") != dtype.f32:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/hc.slang",
+        entry = "elemwise_hc_gates_bf16",
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 1024,
+        args = [
+            IN("mixes"),
+            IN("scale", offset = False),
+            IN("base", offset = False),
+            IN("streams"),
+            OUT("post"),
+            OUT("comb"),
+            OUT("x"),
+            i32_val(streams),
+            i32_val(hidden),
+            call.attr("gate_eps", 1e-6),
+            call.attr("alpha", 2.0),
+            i32_val(call.attr("sinkhorn", 20)),
+        ],
+    )
+
+kernel(
+    "fused.hc_gates",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"streams.dtype": dtype.bf16}, configure = _wgpu_hc_gates_bf16)],
+)
+
+def _wgpu_res_blend_bf16(call, dev):
+    if not _wgpu_ok(dev, 5, 1024):
+        return None
+    n_blocks = call.attr("blocks", 1 if call.has("b0") else 0)
+    if n_blocks > 1 or (n_blocks == 1 and not call.has("b0")):
+        return None
+    hidden = call.cols("prefix")
+    rows = call.bucket_rows
+    if hidden <= 0 or hidden % 2 != 0 or rows <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/norm.slang",
+        entry = "elemwise_norm_res_blend_bf16",
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 1024,
+        args = [
+            IN("prefix"),
+            IN("b0") if n_blocks == 1 else NULL_PTR,
+            IN("norm", offset = False),
+            IN("proj", offset = False),
+            OUT("y"),
+            i32_val(n_blocks),
+            i32_val(hidden),
+            i32_val(rows),
+            call.attr("eps", 1e-5),
+        ],
+    )
+
+kernel(
+    "fused.res_blend",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"prefix.dtype": dtype.bf16}, configure = _wgpu_res_blend_bf16)],
+)
+
+def _wgpu_index_rope_bf16(call, dev):
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    heads = call.attr("heads", 0)
+    head_dim = call.attr("head_dim", 0)
+    rope_dim = call.attr("rope_dim", 0)
+    rows = call.bucket_rows
+    if heads <= 0 or head_dim <= 0 or rope_dim <= 0 or rope_dim % 2 != 0 or rope_dim > head_dim or rope_dim > 256 or rows <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/attn/index.slang",
+        entry = "attn_index_q_rope_bf16",
+        grid = [(heads + 31) // 32, rows, 1],
+        block = [32, 1, 1],
+        args = [
+            OUT("q_out"),
+            IN("positions"),
+            i32_val(heads),
+            i32_val(head_dim),
+            i32_val(rope_dim),
+            call.attr("theta", 10000.0),
+        ],
+    )
+
+kernel(
+    "fused.index_rope",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    inplace = {"q_out": "q"},
+    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _wgpu_index_rope_bf16)],
+)
+
+def _wgpu_index_layernorm_rope_bf16(call, dev):
+    if not _wgpu_ok(dev, 4, 1024):
+        return None
+    head_dim = call.cols("k")
+    rope_dim = call.attr("rope_dim", 0)
+    rows = call.bucket_rows
+    if head_dim <= 0 or head_dim % 2 != 0 or rope_dim <= 0 or rope_dim % 2 != 0 or rope_dim > head_dim or rope_dim > 256 or rows <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/attn/index.slang",
+        entry = "attn_index_knorm_rope_bf16",
+        grid = [rows, 1, 1],
+        block = [256, 1, 1],
+        smem = 1024,
+        args = [
+            OUT("k_out"),
+            IN("weight", offset = False),
+            IN("bias", offset = False),
+            IN("positions"),
+            i32_val(head_dim),
+            i32_val(rope_dim),
+            call.attr("theta", 10000.0),
+            call.attr("eps", 1e-6),
+        ],
+    )
+
+kernel(
+    "fused.index_layernorm_rope",
+    target = "wgpu",
+    stage = "pre",
+    unconditional = True,
+    inplace = {"k_out": "k"},
+    variants = [variant(when = {"k.dtype": dtype.bf16}, configure = _wgpu_index_layernorm_rope_bf16)],
+)
+
 # ---------------------------------------------------------------------------
-# Direct Primitive Ops (Step 7): elemwise.{unary,binary,cast,rope,rope_axes}
+# Direct Primitive Ops: elemwise.{unary,binary,cast,select,reduce,fill,iota,peer,rope,rope_axes}
 # ---------------------------------------------------------------------------
 
 def _wgpu_log2(x):
@@ -327,27 +824,42 @@ def _wgpu_flat_groups(n, allow_2d):
     span = 32768 * 256
     return [32768, (lanes + span - 1) // span, 1]
 
-# P1. elemwise.unary (in-place on y)
-def _wgpu_elemwise_unary(call, dev):
-    if not _wgpu_ok(dev, 1, 0):
-        return None
-    dt = call.dtype("x")
+_WGPU_UNARY_OPS = {
+    "exp": 0, "log": 1, "recip": 2, "sin": 3, "cos": 4, "sqrt": 5, "rsqrt": 6,
+    "tanh": 7, "erf": 8, "floor": 9, "neg": 10, "abs": 11, "sign": 12,
+    "sigmoid": 13, "silu": 14, "gelu": 15, "gelu_tanh": 16,
+}
+
+_WGPU_BINARY_OPS = {
+    "add": 0, "sub": 1, "mul": 2, "div": 3, "mod": 4, "max": 5, "min": 6,
+    "pow": 7, "gt": 8, "ge": 9, "eq": 10, "ne": 11, "lt": 12, "le": 13,
+}
+
+def _wgpu_dt_tag(dt):
+    if dt == dtype.f32:
+        return "f32"
     if dt == dtype.bf16:
-        suf = "bf16"
-    elif dt == dtype.f32:
-        suf = "f32"
-    else:
-        return None
-    if call.dtype("y") != dt:
+        return "bf16"
+    return None
+
+# P1. elemwise.unary (all 17 ops, out-of-place or in-place)
+def _wgpu_elemwise_unary(call, dev):
+    suf = _wgpu_dt_tag(call.dtype("x"))
+    if suf == None or call.dtype("y") != call.dtype("x"):
         return None
     rows = call.rows("y")
     width = call.cols("y")
     if rows <= 0 or width <= 0 or call.rows("x") != rows or call.cols("x") != width:
         return None
-    n = rows * width
     op = call.attr("op", "")
-    if op == "silu":
-        g = _wgpu_flat_groups(n, True)
+    if op not in _WGPU_UNARY_OPS:
+        return None
+    n = rows * width
+    g = _wgpu_flat_groups(n, True)
+    in_place = call.attr("in_place", False)
+    if in_place and op == "silu":
+        if not _wgpu_ok(dev, 1, 0):
+            return None
         return launch(
             source = "../../include/slang_common/elemwise/pointwise.slang",
             entry = "elemwise_pointwise_silu_scaled_{}".format(suf),
@@ -355,27 +867,15 @@ def _wgpu_elemwise_unary(call, dev):
             block = [256, 1, 1],
             args = [OUT("y"), 1.0, n],
         )
-    if op in ("tanh", "sqrt"):
-        g = _wgpu_flat_groups(n, True)
-        return launch(
-            source = "../../include/slang_common/elemwise/pointwise.slang",
-            entry = "elemwise_pointwise_{}_{}".format(op, suf),
-            grid = g,
-            block = [256, 1, 1],
-            args = [OUT("y"), n],
-        )
-    if op in ("gelu", "gelu_tanh"):
-        g = _wgpu_flat_groups(n, False)
-        if g == None:
-            return None
-        return launch(
-            source = "../../include/slang_common/elemwise/pointwise.slang",
-            entry = "elemwise_pointwise_{}_{}".format(op, suf),
-            grid = g,
-            block = [256, 1, 1],
-            args = [OUT("y"), n],
-        )
-    return None
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_unary_op_{}".format(suf),
+        grid = g,
+        block = [256, 1, 1],
+        args = [NULL_PTR if in_place else IN("x"), OUT("y"), n, _WGPU_UNARY_OPS[op], 1 if in_place else 0],
+    )
 
 kernel(
     "elemwise.unary",
@@ -383,45 +883,67 @@ kernel(
     stage = "pre",
     ins = ["x"],
     outs = ["y"],
-    attrs = ["op", "fan"],
-    inplace = {"y": "x"},
+    attrs = ["op", "fan", "in_place"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_elemwise_unary),
         variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_elemwise_unary),
     ],
 )
 
-# P2. elemwise.binary (handles x == y via NULL_PTR for WebGPU no-aliasing)
+# P2. elemwise.binary (all 14 ops, 2D broadcast + mixed f32/bf16, handles x == y via NULL_PTR)
 def _wgpu_elemwise_binary(call, dev):
     if not _wgpu_ok(dev, 3, 0):
         return None
     op = call.attr("op", "")
-    if op not in ("add", "mul", "div", "mod"):
+    if op not in _WGPU_BINARY_OPS:
         return None
-    dt = call.dtype("z")
-    if dt == dtype.bf16:
-        suf = "bf16"
-    elif dt == dtype.f32:
-        suf = "f32"
-    else:
-        return None
-    if call.dtype("x") != dt or call.dtype("y") != dt:
+    xt = _wgpu_dt_tag(call.dtype("x"))
+    yt = _wgpu_dt_tag(call.dtype("y"))
+    zt = _wgpu_dt_tag(call.dtype("z"))
+    if xt == None or yt == None or zt == None:
         return None
     rows = call.rows("z")
     width = call.cols("z")
     if rows <= 0 or width <= 0:
         return None
-    if call.rows("x") != rows or call.cols("x") != width or call.rows("y") != rows or call.cols("y") != width:
+    xr = call.attr("x_rows", call.rows("x"))
+    xw = call.attr("x_w", call.cols("x"))
+    yr = call.attr("y_rows", call.rows("y"))
+    yw = call.attr("y_w", call.cols("y"))
+    if xr <= 0 or xw <= 0 or yr <= 0 or yw <= 0:
         return None
     n = rows * width
     g = _wgpu_flat_groups(n, True)
     same = call.attr("same", False)
+    if xt == zt and yt == zt and xr == rows and xw == width and yr == rows and yw == width and op in ("add", "mul", "div", "mod"):
+        return launch(
+            source = "../../include/slang_common/elemwise/pointwise.slang",
+            entry = "elemwise_pointwise_{}_{}".format(op, zt),
+            grid = g,
+            block = [256, 1, 1],
+            args = [IN("x"), NULL_PTR if same else IN("y"), OUT("z"), n, 1 if same else 0],
+        )
+    x_is_w = 1 if call.attr("x_is_weight", False) else 0
+    y_is_w = 1 if call.attr("y_is_weight", False) else 0
+    flags = x_is_w | (y_is_w << 1) | ((1 if same else 0) << 2)
     return launch(
         source = "../../include/slang_common/elemwise/pointwise.slang",
-        entry = "elemwise_pointwise_{}_{}".format(op, suf),
+        entry = "elemwise_pointwise_binary_broadcast_{}_{}_{}".format(xt, yt, zt),
         grid = g,
         block = [256, 1, 1],
-        args = [IN("x"), NULL_PTR if same else IN("y"), OUT("z"), n, 1 if same else 0],
+        args = [
+            IN("x"),
+            NULL_PTR if same else IN("y"),
+            OUT("z"),
+            n,
+            width,
+            xr,
+            xw,
+            yr,
+            yw,
+            _WGPU_BINARY_OPS[op],
+            flags,
+        ],
     )
 
 kernel(
@@ -430,14 +952,14 @@ kernel(
     stage = "pre",
     ins = ["x", "y"],
     outs = ["z"],
-    attrs = ["op", "same"],
+    attrs = ["op", "same", "x_is_weight", "y_is_weight", "x_rows", "x_w", "y_rows", "y_w"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_elemwise_binary),
         variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_elemwise_binary),
     ],
 )
 
-# P3. elemwise.cast
+# P3. elemwise.cast (same-dtype + f32<->bf16 + i32<->f32)
 def _wgpu_elemwise_cast(call, dev):
     if not _wgpu_ok(dev, 2, 0):
         return None
@@ -463,17 +985,25 @@ def _wgpu_elemwise_cast(call, dev):
             block = [256, 1, 1],
             args = [IN("x"), OUT("y"), words, 0, words],
         )
+    n = rows * width
+    g = _wgpu_flat_groups(n, True)
     if x_dt == dtype.f32 and y_dt == dtype.bf16:
-        n = rows * width
-        g = _wgpu_flat_groups(n, True)
-        return launch(
-            source = "../../include/slang_common/elemwise/pointwise.slang",
-            entry = "elemwise_pointwise_cast_f32_to_bf16",
-            grid = g,
-            block = [256, 1, 1],
-            args = [IN("x"), OUT("y"), n],
-        )
-    return None
+        entry = "elemwise_pointwise_cast_f32_to_bf16"
+    elif x_dt == dtype.bf16 and y_dt == dtype.f32:
+        entry = "elemwise_pointwise_cast_bf16_to_f32"
+    elif x_dt == dtype.i32 and y_dt == dtype.f32:
+        entry = "elemwise_pointwise_cast_i32_to_f32"
+    elif x_dt == dtype.f32 and y_dt == dtype.i32:
+        entry = "elemwise_pointwise_cast_f32_to_i32"
+    else:
+        return None
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = entry,
+        grid = g,
+        block = [256, 1, 1],
+        args = [IN("x"), OUT("y"), n],
+    )
 
 kernel(
     "elemwise.cast",
@@ -485,6 +1015,211 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_elemwise_cast),
         variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_elemwise_cast),
+        variant(when = {"x.dtype": dtype.i32}, configure = _wgpu_elemwise_cast),
+    ],
+)
+
+# P3b. elemwise.select
+def _wgpu_elemwise_select(call, dev):
+    if not _wgpu_ok(dev, 4, 0):
+        return None
+    ct = _wgpu_dt_tag(call.dtype("cond"))
+    ot = _wgpu_dt_tag(call.dtype("y"))
+    if ct == None or ot == None or call.dtype("a") != call.dtype("y") or call.dtype("b") != call.dtype("y"):
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0:
+        return None
+    n = rows * width
+    a_eq_c = call.attr("a_eq_cond", False)
+    b_eq_c = call.attr("b_eq_cond", False)
+    b_eq_a = call.attr("b_eq_a", False)
+    flags = (1 if a_eq_c else 0) | ((1 if b_eq_c else 0) << 1) | ((1 if b_eq_a else 0) << 2)
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_select_{}_{}".format(ct, ot),
+        grid = _wgpu_flat_groups(n, True),
+        block = [256, 1, 1],
+        args = [
+            IN("cond"),
+            NULL_PTR if a_eq_c else IN("a"),
+            NULL_PTR if (b_eq_c or b_eq_a) else IN("b"),
+            OUT("y"),
+            n,
+            width,
+            call.rows("cond"),
+            call.cols("cond"),
+            call.rows("a"),
+            call.cols("a"),
+            call.rows("b"),
+            call.cols("b"),
+            flags,
+        ],
+    )
+
+kernel(
+    "elemwise.select",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["cond", "a", "b"],
+    outs = ["y"],
+    attrs = ["a_eq_cond", "b_eq_cond", "b_eq_a"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _wgpu_elemwise_select),
+        variant(when = {"y.dtype": dtype.bf16}, configure = _wgpu_elemwise_select),
+    ],
+)
+
+# P3c. elemwise.reduce
+_WGPU_REDUCE_OPS = {"sum": 0, "max": 1, "min": 2}
+
+def _wgpu_elemwise_reduce(call, dev):
+    if not _wgpu_ok(dev, 2, 1024):
+        return None
+    xt = _wgpu_dt_tag(call.dtype("x"))
+    if xt == None or call.dtype("y") != dtype.f32:
+        return None
+    op = call.attr("op", "sum")
+    if op not in _WGPU_REDUCE_OPS:
+        return None
+    out_rows = call.rows("y")
+    out_w = call.cols("y")
+    in_w = call.cols("x")
+    if out_rows <= 0 or out_w <= 0 or in_w <= 0:
+        return None
+    axis_kind = call.attr("axis_kind", 0)
+    axis_param = call.attr("axis_param", 0)
+    if axis_kind in (1, 2) and axis_param <= 0:
+        return None
+    out_n = out_rows * out_w
+    grid_x = out_n if out_n < 65535 else 65535
+    grid_y = (out_n + grid_x - 1) // grid_x
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_reduce_{}".format(xt),
+        grid = [grid_x, grid_y, 1],
+        block = [256, 1, 1],
+        smem = 1024,
+        args = [
+            IN("x"),
+            OUT("y"),
+            out_n,
+            out_w,
+            in_w,
+            _WGPU_REDUCE_OPS[op],
+            axis_kind,
+            axis_param,
+            grid_x,
+        ],
+    )
+
+kernel(
+    "elemwise.reduce",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["op", "axis_kind", "axis_param"],
+    variants = [
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_elemwise_reduce),
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_elemwise_reduce),
+    ],
+)
+
+# P3d. elemwise.fill
+def _wgpu_elemwise_fill(call, dev):
+    if not _wgpu_ok(dev, 1, 0):
+        return None
+    yt = _wgpu_dt_tag(call.dtype("y"))
+    if yt == None:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0:
+        return None
+    n = rows * width
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_fill_{}".format(yt),
+        grid = _wgpu_flat_groups(n, True),
+        block = [256, 1, 1],
+        args = [OUT("y"), call.attr("value", 0.0), n],
+    )
+
+kernel(
+    "elemwise.fill",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["like"],
+    outs = ["y"],
+    attrs = ["width", "value"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _wgpu_elemwise_fill),
+        variant(when = {"y.dtype": dtype.bf16}, configure = _wgpu_elemwise_fill),
+    ],
+)
+
+# P3e. elemwise.iota
+def _wgpu_elemwise_iota(call, dev):
+    if not _wgpu_ok(dev, 1, 0) or call.dtype("y") != dtype.f32:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    if rows <= 0 or width <= 0:
+        return None
+    n = rows * width
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_iota_f32",
+        grid = _wgpu_flat_groups(n, True),
+        block = [256, 1, 1],
+        args = [OUT("y"), n, width],
+    )
+
+kernel(
+    "elemwise.iota",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["like"],
+    outs = ["y"],
+    attrs = ["width"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _wgpu_elemwise_iota),
+    ],
+)
+
+# P3f. elemwise.peer
+def _wgpu_elemwise_peer(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    xt = _wgpu_dt_tag(call.dtype("x"))
+    if xt == None or call.dtype("y") != call.dtype("x") or call.dtype("at") != dtype.f32:
+        return None
+    rows = call.rows("y")
+    out_w = call.cols("y")
+    x_w = call.cols("x")
+    if rows <= 0 or out_w <= 0 or x_w <= 0:
+        return None
+    n = rows * out_w
+    return launch(
+        source = "../../include/slang_common/elemwise/pointwise.slang",
+        entry = "elemwise_pointwise_peer_{}".format(xt),
+        grid = _wgpu_flat_groups(n, True),
+        block = [256, 1, 1],
+        args = [IN("x"), IN("at"), OUT("y"), n, x_w, out_w],
+    )
+
+kernel(
+    "elemwise.peer",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "at"],
+    outs = ["y"],
+    attrs = [],
+    variants = [
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_elemwise_peer),
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_elemwise_peer),
     ],
 )
 

@@ -36,6 +36,16 @@ mod fixture;
 
 use poem_ir::{Operation, Trace};
 
+/// `op` with every value renumbered by `f` (the op's fields walked as a
+/// tree, so every input, output and part is reached).
+#[must_use]
+pub fn remap_op(
+    op: &poem_ir::Operation,
+    f: &impl Fn(poem_ir::ValueId) -> poem_ir::ValueId,
+) -> poem_ir::Operation {
+    tree::remap(op, f)
+}
+
 pub use arena::{
     ArenaMap, Concurrency, CoverScratchSlot, Extent, FireRows, Placement, RowExpr, Span,
 };

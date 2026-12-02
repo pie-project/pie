@@ -199,6 +199,14 @@ pub enum LaunchArg {
     KvPages {
         slot: String,
         plane: u8,
+        #[serde(default)]
+        mutable: bool,
+    },
+    /// Chunked state/KV/expert pool segment buffers (`POOL_SEGMENTS(slot)` — 4 segments on Vulkan / 1 on WGPU `.s1`).
+    PoolSegments {
+        slot: String,
+        #[serde(default)]
+        mutable: bool,
     },
     /// Unified per-step sequence KV metadata buffer (`SEQ_KV_META`).
     SeqKvMeta,
@@ -209,6 +217,23 @@ pub enum LaunchArg {
         slot: String,
         conv: bool,
         atoms_attr: String,
+    },
+    /// A recurrent pool's write flag and per-lane write mask for `slot`
+    /// (`RS_WRITE(slot, conv)`): the pool's `write_state` as a `bool`
+    /// parameter, then its `write_state_mask` pointer (null where absent),
+    /// resolved over the same lanes as `STATE_ROWS` of the slot. A fire
+    /// whose recurrent rows such a launch cannot take (buffered or extended
+    /// rows, a window that is not a step) declines its plan, as `configure`
+    /// returning None would, so the cover falls through to its children for
+    /// that fire. Backends without recurrent pools refuse it by name.
+    RsWrite {
+        slot: String,
+        conv: bool,
+    },
+    /// The context's device tickets scratch of `count` 4-byte counters, laid
+    /// zeroed and put back to zero by the launch (`TICKETS(count)`).
+    Tickets {
+        count: u32,
     },
     /// Device pointer to ragged sequence `qo_indptr` for `slot` (`RAGGED_INDPTR(slot)`).
     RaggedIndptr {
@@ -334,6 +359,12 @@ pub struct LaunchPass {
     /// Metal multi-slot `[[threadgroup(i)]]` memory byte sizes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub threadgroup_mem: Vec<u32>,
+    /// Compute execution tier for Slang/GPU backends: `0` = baseline, `1` = subgroup, `2` = fp16, `3` = coopmat.
+    #[serde(default)]
+    pub tier: u8,
+    /// Optional KV pool slot name whose page strides / metadata should be bound (Metal `Fire::page_strides`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_strides_slot: Option<String>,
     /// Ordered kernel parameter bindings.
     #[serde(default)]
     pub args: Vec<LaunchArg>,

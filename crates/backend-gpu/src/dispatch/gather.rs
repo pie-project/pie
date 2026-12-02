@@ -180,13 +180,34 @@ impl<B: GpuApi> Run<'_, B> {
                     }
                     Ok(())
                 }
-                Some(bank) => crate::kernels_slang::gather::embed::embed_banked(
-                    self.ctx,
-                    self.tensor(*ids),
-                    bank,
-                    *vocab,
-                    self.tensor(*y),
-                ),
+                Some(bank) => {
+                    if self.try_gather_primitive(
+                        "gather.embed",
+                        vec![Some(*ids), Some(*table), None],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(2),
+                            poem_ir::BoundAttr::U32(*vocab),
+                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(bank.group),
+                            poem_ir::BoundAttr::U32(bank.bits),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
+                    crate::kernels_slang::gather::embed::embed_banked(
+                        self.ctx,
+                        self.tensor(*ids),
+                        bank,
+                        *vocab,
+                        self.tensor(*y),
+                    )
+                }
                 // A table the weight cache streams by its rows.
                 None if let Some(rows) = self.row_table(*table, *ids)? => {
                     crate::kernels_slang::gather::embed::embed_tabled(
@@ -200,7 +221,7 @@ impl<B: GpuApi> Run<'_, B> {
                 None => {
                     if self.try_gather_primitive(
                         "gather.embed",
-                        vec![Some(*ids), Some(*table)],
+                        vec![Some(*ids), Some(*table), None],
                         vec![Some(*y)],
                         vec![
                             poem_ir::BoundAttr::U32(0),
@@ -263,7 +284,7 @@ impl<B: GpuApi> Run<'_, B> {
                     let guard = plane.rows.min(*vocab);
                     if self.try_gather_primitive(
                         "gather.embed",
-                        vec![Some(*ids), Some(*table)],
+                        vec![Some(*ids), Some(*table), None],
                         vec![Some(*y)],
                         vec![
                             poem_ir::BoundAttr::U32(0),
@@ -333,16 +354,34 @@ impl<B: GpuApi> Run<'_, B> {
             Gather::SplitCols { x, widths, outs } => {
                 let src = self.tensor(*x);
                 match (widths.as_slice(), outs.as_slice()) {
-                    ([w0, _], [left, right]) => crate::kernels_slang::gather::rows::split_rows(
-                        self.ctx,
-                        src,
-                        *w0,
-                        self.tensor(*left),
-                        self.tensor(*right),
-                    ),
+                    ([w0, _], [left, right]) => {
+                        if self.try_gather_primitive(
+                            "gather.split_cols",
+                            vec![Some(*x)],
+                            vec![Some(*left), Some(*right), None],
+                            vec![poem_ir::BoundAttr::Bool(true)],
+                        )? {
+                            return Ok(());
+                        }
+                        crate::kernels_slang::gather::rows::split_rows(
+                            self.ctx,
+                            src,
+                            *w0,
+                            self.tensor(*left),
+                            self.tensor(*right),
+                        )
+                    }
                     ([q_width, kv_width, kv_width2], [q, k, v])
                         if kv_width == kv_width2 && src.dtype == poem_ir::Dtype::Bf16 =>
                     {
+                        if self.try_gather_primitive(
+                            "gather.split_cols",
+                            vec![Some(*x)],
+                            vec![Some(*q), Some(*k), Some(*v)],
+                            vec![poem_ir::BoundAttr::Bool(true)],
+                        )? {
+                            return Ok(());
+                        }
                         crate::kernels_slang::gather::rows::split_qkv(
                             self.ctx,
                             src,
@@ -450,26 +489,46 @@ impl<B: GpuApi> Run<'_, B> {
                 groups,
                 lanes,
                 y,
-            } => crate::kernels_slang::conv::rule::group_first(
-                self.ctx,
-                self.tensor(*x),
-                self.tensor(*csr),
-                self.tensor(*groups),
-                self.tensor(*lanes),
-                self.tensor(*y),
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.group_first",
+                    vec![Some(*x), Some(*csr), Some(*groups), Some(*lanes)],
+                    vec![Some(*y)],
+                    vec![],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::conv::rule::group_first(
+                    self.ctx,
+                    self.tensor(*x),
+                    self.tensor(*csr),
+                    self.tensor(*groups),
+                    self.tensor(*lanes),
+                    self.tensor(*y),
+                )
+            }
             Gather::GroupRows {
                 csr,
                 groups,
                 lanes,
                 y,
-            } => crate::kernels_slang::conv::rule::group_rows(
-                self.ctx,
-                self.tensor(*csr),
-                self.tensor(*groups),
-                self.tensor(*lanes),
-                self.tensor(*y),
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.group_rows",
+                    vec![Some(*csr), Some(*groups), Some(*lanes)],
+                    vec![Some(*y)],
+                    vec![],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::conv::rule::group_rows(
+                    self.ctx,
+                    self.tensor(*csr),
+                    self.tensor(*groups),
+                    self.tensor(*lanes),
+                    self.tensor(*y),
+                )
+            }
             Gather::ConcatCols { xs, y } => {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x0 = self.tensor(xs[0]);
@@ -496,16 +555,29 @@ impl<B: GpuApi> Run<'_, B> {
                 side,
                 ids,
                 weights,
-            } => crate::kernels_slang::gather::pixels::grid_taps(
-                self.ctx,
-                self.tensor(*positions),
-                self.tensor(*grids),
-                self.tensor(*segments),
-                *kind == poem_ir::TapKind::Bilinear,
-                *side,
-                self.tensor(*ids),
-                self.tensor(*weights),
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.grid_taps",
+                    vec![Some(*positions), Some(*grids), Some(*segments)],
+                    vec![Some(*ids), Some(*weights)],
+                    vec![
+                        poem_ir::BoundAttr::Bool(*kind == poem_ir::TapKind::Bilinear),
+                        poem_ir::BoundAttr::U32(*side),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::gather::pixels::grid_taps(
+                    self.ctx,
+                    self.tensor(*positions),
+                    self.tensor(*grids),
+                    self.tensor(*segments),
+                    *kind == poem_ir::TapKind::Bilinear,
+                    *side,
+                    self.tensor(*ids),
+                    self.tensor(*weights),
+                )
+            }
 
             Gather::ScatterLiveRows {
                 src,
@@ -538,30 +610,77 @@ impl<B: GpuApi> Run<'_, B> {
                 scales: None,
                 concat: false,
                 ..
-            } => crate::kernels_slang::gather::embed::embed_weighted(
-                self.ctx,
-                self.tensor(*ids),
-                self.tensor(*weights),
-                self.tensor(*table),
-                *vocab,
-                self.tensor(*y),
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.embed",
+                    vec![Some(*ids), Some(*table), Some(*weights)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(1),
+                        poem_ir::BoundAttr::U32(*vocab),
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::Bool(true),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::gather::embed::embed_weighted(
+                    self.ctx,
+                    self.tensor(*ids),
+                    self.tensor(*weights),
+                    self.tensor(*table),
+                    *vocab,
+                    self.tensor(*y),
+                )
+            }
 
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
 
-            Gather::PackRows { x, perm, y } => crate::kernels_slang::gather::rows::pack_rows(
-                self.ctx,
-                self.uncut(*x),
-                self.tensor(*perm),
-                self.tensor(*y),
-            ),
-            Gather::UnpackRows { x, perm, y } => crate::kernels_slang::gather::rows::unpack_rows(
-                self.ctx,
-                self.tensor(*x),
-                self.tensor(*perm),
-                self.uncut(*y),
-            ),
+            Gather::PackRows { x, perm, y } => {
+                if self.try_gather_primitive(
+                    "gather.pack_rows",
+                    vec![Some(*x), Some(*perm)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Bool(true),
+                        poem_ir::BoundAttr::Bool(true),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::gather::rows::pack_rows(
+                    self.ctx,
+                    self.uncut(*x),
+                    self.tensor(*perm),
+                    self.tensor(*y),
+                )
+            }
+            Gather::UnpackRows { x, perm, y } => {
+                if self.try_gather_primitive(
+                    "gather.unpack_rows",
+                    vec![Some(*x), Some(*perm)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Bool(true),
+                        poem_ir::BoundAttr::Bool(true),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::gather::rows::unpack_rows(
+                    self.ctx,
+                    self.tensor(*x),
+                    self.tensor(*perm),
+                    self.uncut(*y),
+                )
+            }
             Gather::Rows { x, rows, y } => {
                 if self.try_gather_primitive(
                     "gather.rows",

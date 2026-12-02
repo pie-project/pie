@@ -1026,6 +1026,12 @@ impl Run<'_> {
             new
         };
         for node in self.nodes() {
+            // A regime split's twins name the same state; the fold reads the
+            // twin this fire runs (the one whose values hold arena slots),
+            // not the first one laid.
+            if !self.runs_node(node) {
+                continue;
+            }
             match &node.op {
                 Operation::Ssm(Ssm::CausalConv1d {
                     x,

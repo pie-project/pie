@@ -62,5 +62,6 @@ pattern_def(
     patterns = [_pat_gdn_step],
     ins = ["qkvz", "conv_weight", "conv_state", "ba", "dt_bias", "a_log", "state"],
     outs = ["qkv", "z", "y"],
+    attrs = ["width", "conv_width", "dilation", "k_heads", "v_heads", "k_dim", "v_dim"],
     priority = 340,
 )

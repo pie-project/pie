@@ -1257,6 +1257,58 @@ mod tests {
                         set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
                         call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
                     }
+                    "elemwise.select" => {
+                        set_slot(&mut call, "cond", Dtype::F32, 16, 1);
+                        set_slot(&mut call, "a", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "b", Dtype::Bf16, 1, 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
+                    }
+                    "elemwise.reduce" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "y", Dtype::F32, 16, 1);
+                        call.attrs.insert("op".into(), BoundAttr::Str("sum".into()));
+                        call.attrs.insert("axis".into(), BoundAttr::U32(0));
+                        call.attrs.insert("span".into(), BoundAttr::U32(0));
+                    }
+                    "elemwise.iota" => {
+                        set_slot(&mut call, "y", Dtype::F32, 16, 128);
+                    }
+                    "elemwise.peer" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "at", Dtype::F32, 16, 64);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 64);
+                    }
+                    "attn.mla_absorb_q" => {
+                        set_slot(&mut call, "q_nope", Dtype::Bf16, 16, 16 * 128);
+                        set_slot(&mut call, "kv_b", Dtype::Bf16, 16 * 256, 512);
+                        set_slot(&mut call, "q_latent", Dtype::Bf16, 16, 16 * 512);
+                        call.attrs.insert("heads".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+                        call.attrs.insert("nope_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("v_head_dim".into(), BoundAttr::U32(128));
+                    }
+                    "attn.mla_absorb_out" => {
+                        set_slot(&mut call, "latent", Dtype::Bf16, 16, 16 * 512);
+                        set_slot(&mut call, "kv_b", Dtype::Bf16, 16 * 256, 512);
+                        set_slot(&mut call, "o", Dtype::Bf16, 16, 16 * 128);
+                        call.attrs.insert("heads".into(), BoundAttr::U32(16));
+                        call.attrs.insert("kv_lora_rank".into(), BoundAttr::U32(512));
+                        call.attrs.insert("v_head_dim".into(), BoundAttr::U32(128));
+                        call.attrs.insert("nope_dim".into(), BoundAttr::U32(128));
+                    }
+                    "attn.ragged" => {
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "k", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "v", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "q_indptr", Dtype::I32, 3, 1);
+                        set_slot(&mut call, "kv_indptr", Dtype::I32, 3, 1);
+                        set_slot(&mut call, "o", Dtype::Bf16, 16, 256);
+                        call.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
+                        call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
+                        call.attrs.insert("self_kv".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("has_mask".into(), BoundAttr::Bool(false));
+                    }
                     "attn.kv_append" => {
                         set_slot(&mut call, "k", Dtype::Bf16, 16, 1024);
                         set_slot(&mut call, "v", Dtype::Bf16, 16, 1024);
@@ -1864,6 +1916,28 @@ mod tests {
                             set_slot(&mut call, slot, Dtype::Bf16, 16, 128);
                         }
                     }
+                    "fused.gdn_step" => {
+                        // Qwen3.5-0.8B's block: 16 key and 16 value heads of 128.
+                        set_slot(&mut call, "qkvz", Dtype::Bf16, 1, 8192);
+                        set_slot(&mut call, "conv_weight", Dtype::Bf16, 6144, 4);
+                        set_slot(&mut call, "ba", Dtype::Bf16, 1, 32);
+                        set_slot(&mut call, "dt_bias", Dtype::Bf16, 1, 16);
+                        set_slot(&mut call, "a_log", Dtype::F32, 1, 16);
+                        set_slot(&mut call, "qkv", Dtype::Bf16, 1, 6144);
+                        set_slot(&mut call, "z", Dtype::Bf16, 1, 2048);
+                        set_slot(&mut call, "y", Dtype::F32, 1, 2048);
+                        for (name, v) in [
+                            ("width", 6144),
+                            ("conv_width", 4),
+                            ("dilation", 1),
+                            ("k_heads", 16),
+                            ("v_heads", 16),
+                            ("k_dim", 128),
+                            ("v_dim", 128),
+                        ] {
+                            call.attrs.insert(name.into(), BoundAttr::U32(v));
+                        }
+                    }
                     "fused.sink" | "fused.sink_rows" => {
                         set_slot(&mut call, "o", Dtype::Bf16, 16, 512);
                         set_slot(&mut call, "lse", Dtype::F32, 16, 4);
@@ -1950,8 +2024,21 @@ mod tests {
                             if let Some(param_cnt) =
                                 abi_check::cuda_or_hip_param_count(src, base_entry)
                             {
+                                // `RS_WRITE` lands as two parameters (the flag, then
+                                // the mask); every other argument as one.
+                                let params: usize = pass
+                                    .args
+                                    .iter()
+                                    .map(|a| {
+                                        if matches!(a, poem_ir::LaunchArg::RsWrite { .. }) {
+                                            2
+                                        } else {
+                                            1
+                                        }
+                                    })
+                                    .sum();
                                 assert_eq!(
-                                    pass.args.len(),
+                                    params,
                                     param_cnt,
                                     "[{target}] `{}` entry `{}` in `{full}`: manifest passes {} args, shader takes {param_cnt} params",
                                     spec.symbol,
@@ -1967,14 +2054,27 @@ mod tests {
                             pass.entry
                         ),
                         "metal" => {
-                            let stem = pass.entry.split("_bfloat16").next().unwrap_or(&pass.entry);
+                            let stem = pass
+                                .entry
+                                .split("_bfloat16")
+                                .next()
+                                .unwrap_or(&pass.entry)
+                                .split("_float32")
+                                .next()
+                                .unwrap_or(&pass.entry)
+                                .split("_float16")
+                                .next()
+                                .unwrap_or(&pass.entry);
                             // A macro instantiation: `host_name("P_" #name)`
                             // with `name` the rest of the entry
                             // (`instantiate_x(f32_bfloat16, ...)`).
                             let pasted = pass.entry.match_indices('_').any(|(at, _)| {
                                 let (prefix, suffix) = (&pass.entry[..=at], &pass.entry[at + 1..]);
                                 src.contains(&format!("\"{prefix}\" #"))
-                                    && src.contains(&format!("({suffix},"))
+                                    && (src.contains(&format!("({suffix},"))
+                                        || src.contains(&format!("({suffix})"))
+                                        || src.contains(&format!(", {suffix},"))
+                                        || src.contains(&format!(", {suffix})")))
                             });
                             assert!(
                                 src.contains(&pass.entry)
@@ -2290,8 +2390,8 @@ mod tests {
                             slots.insert(idx);
                         }
                     }
-                    if !slots.is_empty() {
-                        return Some(slots.len());
+                    if let Some(&max_slot) = slots.last() {
+                        return Some(max_slot as usize + 1);
                     }
                 }
             }
@@ -2303,6 +2403,7 @@ mod tests {
             let mut scalar_bytes = 0usize;
             for arg in &pass.args {
                 match arg {
+                    LaunchArg::PoolSegments { .. } => storage += 4,
                     LaunchArg::InPtr { .. }
                     | LaunchArg::InWidePtr { .. }
                     | LaunchArg::InAuxPtr { .. }
@@ -2320,6 +2421,11 @@ mod tests {
                     | LaunchArg::ZeroedScratchPtr
                     | LaunchArg::NullPtr => storage += 1,
                     LaunchArg::StateRows { .. } => scalar_bytes += 56,
+                    LaunchArg::RsWrite { .. } => {
+                        scalar_bytes += 4;
+                        storage += 1;
+                    }
+                    LaunchArg::Tickets { .. } => storage += 1,
                     LaunchArg::DeviceWindowPtr
                     | LaunchArg::GridBase { .. }
                     | LaunchArg::LiveRows
@@ -2343,7 +2449,20 @@ mod tests {
             pub threads: [u32; 3],
         }
 
-        fn slang_defines_for_entry(slang_src: &str, entry: &str) -> Option<Vec<(String, String)>> {
+        fn slang_defines_for_entry(
+            slang_src: &str,
+            entry: &str,
+            target: &str,
+            tier: u8,
+        ) -> Option<Vec<(String, String)>> {
+            let want_tier: Option<&str> = match tier {
+                0 => None,
+                1 => Some("subgroup"),
+                2 => Some("fp16"),
+                3 => Some("coopmat"),
+                _ => return None,
+            };
+            let want_target = if target == "wgpu" { "wgsl" } else { "spirv" };
             for line in slang_src.lines() {
                 let Some(rest) = line.trim().strip_prefix("// pie:instantiate ") else {
                     continue;
@@ -2354,18 +2473,33 @@ mod tests {
                     continue;
                 }
                 let mut defines = Vec::new();
-                let mut is_baseline = true;
+                let mut line_tier: Option<String> = None;
+                let mut line_target: Option<String> = None;
                 for w in words {
                     let (k, v) = w.split_once('=')?;
                     if k == "PIE_TIER" {
-                        is_baseline = false;
-                    } else if k != "PIE_TARGET" {
+                        line_tier = Some(v.to_owned());
+                    } else if k == "PIE_TARGET" {
+                        line_target = Some(v.to_owned());
+                    } else {
                         defines.push((k.to_owned(), v.to_owned()));
                     }
                 }
-                if is_baseline {
-                    return Some(defines);
+                if line_tier.as_deref() != want_tier {
+                    continue;
                 }
+                if let Some(ref lt) = line_target
+                    && lt != want_target
+                {
+                    continue;
+                }
+                match want_tier {
+                    Some("subgroup") => defines.push(("PIE_SUBGROUP".to_owned(), "1".to_owned())),
+                    Some("fp16") => defines.push(("PIE_FP16".to_owned(), "1".to_owned())),
+                    Some("coopmat") => defines.push(("PIE_COOPMAT".to_owned(), "1".to_owned())),
+                    _ => {}
+                }
+                return Some(defines);
             }
             None
         }
@@ -2723,12 +2857,13 @@ mod tests {
                     slang_file.display()
                 )
             });
-            let defines = slang_defines_for_entry(&slang_src, &pass.entry).unwrap_or_else(|| {
-                panic!(
-                    "[{target}] `{symbol}` entry `{}` has no baseline `// pie:instantiate` in `{full_rel}`",
-                    pass.entry
-                )
-            });
+            let defines = slang_defines_for_entry(&slang_src, &pass.entry, target, pass.tier)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "[{target}] `{symbol}` entry `{}` (tier={}) has no matching `// pie:instantiate` in `{full_rel}`",
+                        pass.entry, pass.tier
+                    )
+                });
 
             let layout = try_slangc_reflection(&slang_root, &slang_file, target, &defines)
                 .or_else(|| try_cpp_slang_layout(&slang_root, &slang_file, target, &defines))

@@ -2,6 +2,24 @@
 # Aligned 1:1 with compiled Slang entrypoints, storage bindings, and `Params` uniform layouts
 # in `kernels/include/slang_common/` (`crates/backend-gpu/src/kernels_slang/`).
 
+def _vk_attn_log2(x):
+    e = 0.0
+    v = x * 1.0
+    for _ in range(64):
+        if v >= 2.0:
+            v = v * 0.5
+            e = e + 1.0
+        elif v < 1.0:
+            v = v * 2.0
+            e = e - 1.0
+        else:
+            break
+    y = (v - 1.0) / (v + 1.0)
+    y2 = y * y
+    ln_v = 2.0 * y * (1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0)))))
+    return e + ln_v / 0.6931471805599453
+
+# 1. fused.mla_latents
 def _vk_mla_latents(call, dev):
     total = call.cols("kv_a")
     rank = call.attr("kv_lora_rank", 512)
@@ -14,7 +32,7 @@ def _vk_mla_latents(call, dev):
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
         smem = 4096,
-        args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), rank, rope, total, call.attr("eps", 1e-6)],
+        args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), i32_val(rank), i32_val(rope), i32_val(total), call.attr("eps", 1e-6)],
     )
 
 kernel(
@@ -22,4 +40,475 @@ kernel(
     target = "vulkan",
     stage = "pre",
     variants = [variant(when = {"kv_a.dtype": dtype.bf16}, configure = _vk_mla_latents)],
+)
+
+# 2. fused.mla_latents_rope (2 passes: mla_latents + partial rope_neox on k_pe)
+def _vk_mla_latents_rope(call, dev):
+    if call.dtype("kv_a") != dtype.bf16 or (call.has("positions") and call.dtype("positions") != dtype.i32):
+        return None
+    total = call.cols("kv_a")
+    rank = call.attr("kv_lora_rank", 512)
+    rope = call.attr("rope_dim", call.cols("k_pe"))
+    if rope <= 0:
+        rope = call.cols("k_pe")
+    rows = call.rows("kv_a")
+    if rows <= 0:
+        rows = call.bucket_rows
+    if rank <= 0 or rank % 2 != 0 or total % 2 != 0 or rope <= 0 or rope % 4 != 0 or total < rank + rope:
+        return None
+    theta = call.attr("theta", 10000.0)
+    if theta <= 0.0:
+        return None
+    pairs = rope // 2
+    lanes_x = pairs // 2
+    gx = (lanes_x + 63) // 64
+    return plan(passes = [
+        launch(
+            source = "../../include/slang_common/attn/mla.slang",
+            entry = "attn_mla_latents_bf16",
+            grid = [rows, 1, 1],
+            block = [256, 1, 1],
+            smem = 1024,
+            args = [IN("kv_a"), IN("weight", offset = False), OUT("kv_c"), OUT("k_pe"), i32_val(rank), i32_val(rope), i32_val(total), call.attr("eps", 1e-6)],
+        ),
+        launch(
+            source = "../../include/slang_common/elemwise/rope.slang",
+            entry = "elemwise_rope_neox_bf16",
+            grid = [gx, 1, rows],
+            block = [64, 1, 1],
+            args = [OUT("k_pe"), IN("positions"), _vk_attn_log2(theta), i32_val(rope), i32_val(pairs), i32_val(pairs), i32_val(1), 0, 0],
+        ),
+    ])
+
+kernel(
+    "fused.mla_latents_rope",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["kv_a", "positions", "weight"],
+    outs = ["kv_c", "k_pe"],
+    attrs = ["kv_lora_rank", "eps", "rope_dim", "span", "theta"],
+    variants = [variant(when = {"kv_a.dtype": dtype.bf16}, configure = _vk_mla_latents_rope)],
+)
+
+# 3. attn.mla_absorb_q
+def _vk_mla_absorb_q(call, dev):
+    if call.dtype("q_nope") != dtype.bf16 or call.dtype("kv_b") != dtype.bf16 or call.dtype("q_latent") != dtype.bf16:
+        return None
+    heads = call.attr("heads", 0)
+    rank = call.attr("kv_lora_rank", 0)
+    nope = call.attr("nope_dim", 0)
+    v_dim = call.attr("v_head_dim", 0)
+    rows = call.rows("q_nope")
+    if rows <= 0 or heads <= 0 or rank <= 0 or rank % 2 != 0 or nope % 2 != 0:
+        return None
+    pairs = rank // 2
+    return launch(
+        source = "../../include/slang_common/attn/mla.slang",
+        entry = "attn_mla_absorb_q_bf16",
+        grid = [(pairs + 63) // 64, heads, rows],
+        block = [64, 1, 1],
+        args = [IN("q_nope"), IN("kv_b", offset = False), OUT("q_latent"), i32_val(heads), i32_val(rank), i32_val(nope), i32_val(v_dim)],
+    )
+
+kernel(
+    "attn.mla_absorb_q",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["q_nope", "kv_b"],
+    outs = ["q_latent"],
+    attrs = ["heads", "kv_lora_rank", "nope_dim", "v_head_dim"],
+    variants = [variant(when = {"q_nope.dtype": dtype.bf16}, configure = _vk_mla_absorb_q)],
+)
+
+# 4. attn.mla_absorb_out
+def _vk_mla_absorb_out(call, dev):
+    if call.dtype("latent") != dtype.bf16 or call.dtype("kv_b") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+        return None
+    heads = call.attr("heads", 0)
+    rank = call.attr("kv_lora_rank", 0)
+    v_dim = call.attr("v_head_dim", 0)
+    nope = call.attr("nope_dim", 0)
+    rows = call.rows("latent")
+    if rows <= 0 or heads <= 0 or rank <= 0 or v_dim <= 0 or rank % 2 != 0 or v_dim % 2 != 0:
+        return None
+    pairs = v_dim // 2
+    return launch(
+        source = "../../include/slang_common/attn/mla.slang",
+        entry = "attn_mla_absorb_out_bf16",
+        grid = [(pairs + 63) // 64, heads, rows],
+        block = [64, 1, 1],
+        args = [IN("latent"), IN("kv_b", offset = False), OUT("o"), i32_val(heads), i32_val(rank), i32_val(v_dim), i32_val(nope)],
+    )
+
+kernel(
+    "attn.mla_absorb_out",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["latent", "kv_b"],
+    outs = ["o"],
+    attrs = ["heads", "kv_lora_rank", "v_head_dim", "nope_dim"],
+    variants = [variant(when = {"latent.dtype": dtype.bf16}, configure = _vk_mla_absorb_out)],
+)
+
+# 5. attn.dense (bidirectional segmented attention)
+def _vk_attn_dense(call, dev):
+    if call.dtype("q") != dtype.bf16 or call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16 or call.dtype("o") != dtype.bf16 or call.dtype("segments") != dtype.i32:
+        return None
+    head_dim = call.attr("head_dim", 0)
+    sm_scale = call.attr("sm_scale", 1.0)
+    rows = call.rows("q")
+    qw = call.cols("q")
+    kw = call.cols("k")
+    images = call.rows("segments") - 1
+    if rows <= 0 or head_dim <= 0 or head_dim % 2 != 0 or head_dim > 256 or images <= 0:
+        return None
+    if qw <= 0 or kw <= 0 or qw % head_dim != 0 or kw % head_dim != 0:
+        return None
+    q_heads = qw // head_dim
+    kv_heads = kw // head_dim
+    if q_heads % kv_heads != 0:
+        return None
+    stamp = 64 if head_dim <= 64 else (128 if head_dim <= 128 else 256)
+    return launch(
+        source = "../../include/slang_common/attn/dense.slang",
+        entry = "attn_dense_bf16_d_{}".format(stamp),
+        grid = [q_heads, rows, 1],
+        block = [128, 1, 1],
+        smem = (5 * stamp + 160) * 4,
+        args = [IN("q"), IN("k"), IN("v"), OUT("o"), IN("segments"), i32_val(images), i32_val(q_heads), i32_val(kv_heads), i32_val(head_dim), sm_scale, 0],
+    )
+
+kernel(
+    "attn.dense",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["q", "k", "v", "segments"],
+    outs = ["o"],
+    attrs = ["head_dim", "sm_scale"],
+    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _vk_attn_dense)],
+)
+
+# 6. attn.ragged (uncut ragged self/cross attention without custom mask)
+def _vk_attn_ragged(call, dev):
+    dt = call.dtype("q")
+    if dt != dtype.bf16 and dt != dtype.f32:
+        return None
+    if call.dtype("k") != dt or call.dtype("v") != dt or call.dtype("o") != dt:
+        return None
+    if call.dtype("q_indptr") != dtype.i32 or call.dtype("kv_indptr") != dtype.i32:
+        return None
+    if call.attr("has_mask", False):
+        return None
+    head_dim = call.attr("head_dim", 0)
+    kv_heads = call.attr("kv_heads", 0)
+    sm_scale = call.attr("sm_scale", 1.0)
+    self_kv = call.attr("self_kv", False)
+    rows = call.rows("q")
+    qw = call.cols("q")
+    kw = call.cols("k")
+    vw = call.cols("v")
+    if rows <= 0 or head_dim <= 0 or head_dim % 2 != 0 or head_dim > 256 or kv_heads <= 0:
+        return None
+    if qw <= 0 or qw % head_dim != 0 or kw != kv_heads * head_dim or vw != kw:
+        return None
+    q_heads = qw // head_dim
+    if q_heads % kv_heads != 0:
+        return None
+    q_entries = call.rows("q_indptr") * call.cols("q_indptr")
+    kv_entries = call.rows("kv_indptr") * call.cols("kv_indptr")
+    entries = q_entries if q_entries < kv_entries else kv_entries
+    segments = entries - 1
+    if segments <= 0:
+        return None
+    kv_arg = NULL_PTR if self_kv else IN("kv_indptr", offset = False)
+    args = [IN("q", offset = False), IN("k", offset = False), IN("v", offset = False), OUT("o", offset = False), IN("q_indptr", offset = False), kv_arg, i32_val(segments), i32_val(q_heads), i32_val(kv_heads), i32_val(head_dim), sm_scale, 1 if self_kv else 0]
+    if dt == dtype.bf16 and (head_dim == 64 or head_dim == 128):
+        return launch(
+            source = "../../include/slang_common/attn/dense_tiled.slang",
+            entry = "attn_dense_tiled_ragged_bf16_d_{}".format(head_dim),
+            grid = [q_heads, (rows + 31) // 32, 1],
+            block = [128, 1, 1],
+            smem = 12288,
+            args = args,
+        )
+    stamp = 64 if head_dim <= 64 else (128 if head_dim <= 128 else 256)
+    dt_tag = "bf16" if dt == dtype.bf16 else "f32"
+    return launch(
+        source = "../../include/slang_common/attn/dense.slang",
+        entry = "attn_dense_ragged_{}_d_{}".format(dt_tag, stamp),
+        grid = [q_heads, rows, 1],
+        block = [128, 1, 1],
+        smem = (5 * stamp + 160) * 4,
+        args = args,
+    )
+
+kernel(
+    "attn.ragged",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["q", "k", "v", "q_indptr", "kv_indptr"],
+    outs = ["o"],
+    attrs = ["head_dim", "kv_heads", "sm_scale", "self_kv", "has_mask"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _vk_attn_ragged),
+        variant(when = {"q.dtype": dtype.f32}, configure = _vk_attn_ragged),
+    ],
+)
+
+# 7. attn.voxel (c_256, c_512, c_1024 on Vulkan)
+def _vk_attn_voxel(call, dev):
+    if call.dtype("q") != dtype.bf16 or call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16 or call.dtype("o") != dtype.bf16 or call.dtype("grid") != dtype.i32:
+        return None
+    channels = call.cols("q")
+    rows = call.rows("q")
+    clips = call.rows("grid")
+    if rows <= 0 or clips <= 0 or channels <= 0 or channels % 2 != 0 or channels > 1024:
+        return None
+    if call.cols("k") != channels or call.cols("v") != channels or call.cols("o") != channels or call.rows("o") != rows:
+        return None
+    c_max = 256 if channels <= 256 else (512 if channels <= 512 else 1024)
+    seg_frames = call.attr("seg_frames", 0)
+    sm_scale = call.attr("sm_scale", 1.0)
+    span = rows if rows <= 65535 else 32768
+    gy = (rows + span - 1) // span
+    return launch(
+        source = "../../include/slang_common/attn/voxel.slang",
+        entry = "attn_voxel_bf16_c_{}".format(c_max),
+        grid = [span, gy, 1],
+        block = [128, 1, 1],
+        smem = (5 * c_max + 160) * 4,
+        args = [IN("q"), IN("k"), IN("v"), OUT("o"), IN("grid"), channels, clips, i32_val(seg_frames), sm_scale, rows, span, GRID_BASE(0)],
+    )
+
+kernel(
+    "attn.voxel",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["q", "k", "v", "grid"],
+    outs = ["o"],
+    attrs = ["seg_frames", "sm_scale", "self_qkv"],
+    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _vk_attn_voxel)],
+)
+
+# 8. attn.pool_boundary
+def _vk_attn_pool_boundary(call, dev):
+    if call.dtype("positions") != dtype.i32 or call.dtype("boundary_pos") != dtype.i32 or call.dtype("boundary_req") != dtype.i32 or call.dtype("boundary_rope") != dtype.i32:
+        return None
+    rows = call.rows("boundary_pos")
+    ratio = call.attr("ratio", 0)
+    if rows <= 0 or ratio <= 0:
+        return None
+    return launch(
+        source = "../../include/slang_common/attn/pool.slang",
+        entry = "attn_pool_boundary",
+        grid = [(rows + 127) // 128, 1, 1],
+        block = [128, 1, 1],
+        args = [IN("positions"), OUT("boundary_pos"), OUT("boundary_req"), OUT("boundary_rope"), IN("row_valid"), RAGGED_INDPTR("request_of_token"), i32_val(rows), i32_val(ratio)],
+    )
+
+kernel(
+    "attn.pool_boundary",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["positions", "row_valid"],
+    outs = ["boundary_pos", "boundary_req", "boundary_rope"],
+    attrs = ["ratio"],
+    variants = [variant(when = {"positions.dtype": dtype.i32}, configure = _vk_attn_pool_boundary)],
+)
+
+# 9. attn.kv_append (POOL_SEGMENTS, 8 storage buffers on Vulkan)
+def _vk_attn_kv_append(call, dev):
+    if call.dtype("k") != dtype.bf16 or call.dtype("write_page") != dtype.u32 or call.dtype("write_offset") != dtype.u32:
+        return None
+    rows = call.rows("k")
+    kw = call.cols("k")
+    page_size = call.tuning("kv_page_size", call.attr("kv_page_size", 0))
+    head_dim = call.tuning("kv_head_stride", call.attr("kv_head_stride", 0))
+    seq_stride = call.tuning("kv_seq_stride", call.attr("kv_seq_stride", 0))
+    if rows <= 0 or kw <= 0 or page_size <= 0 or head_dim <= 0 or head_dim % 2 != 0 or kw % head_dim != 0:
+        return None
+    heads = kw // head_dim
+    if seq_stride != heads * head_dim:
+        return None
+    pool_words = call.tuning("pool_words", 65536)
+    k_origin = call.tuning("kv_origin_k", 0)
+    v_origin = call.tuning("kv_origin_v", 0)
+    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+    v_stride = call.tuning("kv_page_stride_v", call.attr("kv_page_stride_v_elems", 0) // 2)
+    v_arg = IN("v") if call.has("v") else IN("k")
+    return launch(
+        source = "../../include/slang_common/attn/kv_append.slang",
+        entry = "attn_kv_append_bf16",
+        grid = [((head_dim // 2) + 63) // 64, heads, rows],
+        block = [64, 1, 1],
+        args = [
+            IN("k"), v_arg, IN("write_page"), IN("write_offset"),
+            POOL_SEGMENTS("kv", mutable = True),
+            i32_val(head_dim), i32_val(page_size), i32_val(heads), i32_val(0),
+            pool_words, k_origin, v_origin, k_stride, v_stride,
+            WINDOW, WINDOW,
+        ],
+    )
+
+kernel(
+    "attn.kv_append",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["k", "v", "kv", "write_page", "write_offset"],
+    outs = [],
+    attrs = [],
+    variants = [variant(when = {"k.dtype": dtype.bf16}, configure = _vk_attn_kv_append)],
+)
+
+# 10. attn.mla_kv_append (POOL_SEGMENTS, 8 storage buffers on Vulkan)
+def _vk_attn_mla_kv_append(call, dev):
+    if call.dtype("kv_c") != dtype.bf16:
+        return None
+    rows = call.rows("kv_c")
+    kv_c_w = call.cols("kv_c")
+    has_k_pe = call.has("k_pe")
+    k_pe_w = call.cols("k_pe") if has_k_pe else 0
+    page_size = call.tuning("kv_page_size", call.attr("kv_page_size", 0))
+    if rows <= 0 or kv_c_w <= 0 or kv_c_w % 2 != 0 or k_pe_w % 2 != 0 or page_size <= 0:
+        return None
+    width = kv_c_w if kv_c_w >= k_pe_w else k_pe_w
+    pool_words = call.tuning("pool_words", 65536)
+    k_origin = call.tuning("kv_origin_k", 0)
+    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+    if k_pe_w > 0:
+        v_origin = call.tuning("kv_origin_v", 0)
+        v_stride = call.tuning("kv_page_stride_v", call.attr("kv_page_stride_v_elems", 0) // 2)
+        k_pe_arg = IN("k_pe")
+    else:
+        v_origin = k_origin
+        v_stride = k_stride
+        k_pe_arg = NULL_PTR
+    return launch(
+        source = "../../include/slang_common/attn/mla.slang",
+        entry = "attn_mla_kv_append_bf16",
+        grid = [((width // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("kv_c"), k_pe_arg, IN("write_page"), IN("write_offset"),
+            POOL_SEGMENTS("kv", mutable = True),
+            pool_words, k_origin, v_origin, k_stride, v_stride,
+            i32_val(page_size), i32_val(kv_c_w), i32_val(k_pe_w), i32_val(rows),
+        ],
+    )
+
+kernel(
+    "attn.mla_kv_append",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["kv_c", "k_pe", "kv", "write_page", "write_offset"],
+    outs = [],
+    attrs = [],
+    variants = [variant(when = {"kv_c.dtype": dtype.bf16}, configure = _vk_attn_mla_kv_append)],
+)
+
+# 11. attn.index_block_mean (POOL_SEGMENTS, 9 storage buffers on Vulkan)
+def _vk_attn_index_block_mean(call, dev):
+    if call.dtype("entries") != dtype.bf16 or call.dtype("boundary_pos") != dtype.i32 or call.dtype("boundary_req") != dtype.i32:
+        return None
+    head_dim = call.attr("head_dim", 0)
+    ratio = call.attr("ratio", 0)
+    rows = call.rows("boundary_pos")
+    page_size = call.tuning("kv_page_size", call.attr("kv_page_size", 0))
+    if rows <= 0 or head_dim <= 0 or head_dim % 2 != 0 or ratio <= 0 or page_size <= 0:
+        return None
+    if call.cols("entries") != head_dim:
+        return None
+    pool_words = call.tuning("pool_words", 65536)
+    k_origin = call.tuning("kv_origin_k", 0)
+    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+    return launch(
+        source = "../../include/slang_common/attn/pool.slang",
+        entry = "attn_pool_block_mean_bf16",
+        grid = [((head_dim // 2) + 255) // 256, rows, 1],
+        block = [256, 1, 1],
+        args = [
+            OUT("entries"), IN("boundary_pos"), IN("boundary_req"),
+            IN_AUX("keys", 2), IN_AUX("keys", 3),
+            POOL_SEGMENTS("keys", mutable = False),
+            pool_words, k_origin, k_stride,
+            i32_val(head_dim), i32_val(ratio), i32_val(page_size), i32_val(rows),
+        ],
+    )
+
+kernel(
+    "attn.index_block_mean",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["boundary_pos", "boundary_req", "keys"],
+    outs = ["entries"],
+    attrs = ["head_dim", "ratio"],
+    variants = [variant(when = {"entries.dtype": dtype.bf16}, configure = _vk_attn_index_block_mean)],
+)
+
+# 12. attn.mla_paged (causal & selected MLA paged attention on Vulkan, 11/12 storage buffers)
+def _vk_attn_mla_paged(call, dev):
+    if call.dtype("q") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+        return None
+    if call.attr("window", 0) != 0:
+        return None
+    heads = call.attr("heads", 0)
+    rank = call.attr("kv_lora_rank", 0)
+    sm_scale = call.attr("sm_scale", 1.0)
+    rows = call.rows("q")
+    page_size = call.tuning("kv_page_size", call.attr("kv_page_size", 0))
+    if rows <= 0 or heads <= 0 or rank <= 0 or rank % 64 != 0 or rank > 512 or page_size <= 0:
+        return None
+    q_pe_w = call.cols("q_pe") if call.has("q_pe") else 0
+    if q_pe_w > 0:
+        if q_pe_w % heads != 0:
+            return None
+        kpe = q_pe_w // heads
+        if kpe <= 0 or kpe % 64 != 0 or kpe > 128:
+            return None
+        q_pe_arg = IN("q_pe")
+        v_origin = call.tuning("kv_origin_v", 0)
+        v_stride = call.tuning("kv_page_stride_v", call.attr("kv_page_stride_v_elems", 0) // 2)
+    else:
+        kpe = 0
+        q_pe_arg = IN("q")
+        v_origin = call.tuning("kv_origin_k", 0)
+        v_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+    pool_words = call.tuning("pool_words", 65536)
+    k_origin = call.tuning("kv_origin_k", 0)
+    k_stride = call.tuning("kv_page_stride_k", call.attr("kv_page_stride_k_elems", 0) // 2)
+    base_args = [
+        IN("q"), q_pe_arg, OUT("o"),
+        RAGGED_INDPTR("positions"), RAGGED_INDPTR("request_of_token"),
+        IN_AUX("kv", 2), IN_AUX("kv", 3),
+        pool_words, k_origin, v_origin, k_stride, v_stride,
+        i32_val(page_size), i32_val(heads), i32_val(rank), i32_val(kpe), sm_scale,
+    ]
+    if call.has("selection"):
+        if call.dtype("selection") != dtype.i32 or call.rows("selection") != rows or call.cols("selection") <= 0:
+            return None
+        return launch(
+            source = "../../include/slang_common/attn/mla.slang",
+            entry = "attn_mla_paged_selected_bf16",
+            grid = [heads, rows, 1],
+            block = [32, 1, 1],
+            smem = 256,
+            args = base_args + [IN("selection"), i32_val(call.cols("selection")), POOL_SEGMENTS("kv", mutable = False)],
+        )
+    return launch(
+        source = "../../include/slang_common/attn/mla.slang",
+        entry = "attn_mla_paged_bf16",
+        grid = [heads, rows, 1],
+        block = [32, 1, 1],
+        smem = 256,
+        args = base_args + [POOL_SEGMENTS("kv", mutable = False)],
+    )
+
+kernel(
+    "attn.mla_paged",
+    target = "vulkan",
+    stage = "pre",
+    ins = ["q", "q_pe", "selection", "kv"],
+    outs = ["o"],
+    attrs = ["heads", "kv_lora_rank", "sm_scale", "window"],
+    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _vk_attn_mla_paged)],
 )

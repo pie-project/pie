@@ -33,3 +33,486 @@ kernel(
         variant(when = {"ba.dtype": dtype.bf16}, configure = _metal_gdn_gates),
     ],
 )
+
+def _div_tg(n):
+    for t in [256, 128, 64, 32, 16, 8, 4, 2]:
+        if n % t == 0:
+            return t
+    return 1
+
+# ---------------------------------------------------------------------------
+# Direct Primitive Ops:
+#   ssm.causal_conv1d (Silu & Residual/short_conv, step & chunked),
+#   ssm.gated_delta (standard step & chunked),
+#   ssm.kda (step & chunked),
+#   ssm.mamba2 (step & chunked),
+#   ssm.dyn_conv (non-producer-table path)
+# ---------------------------------------------------------------------------
+
+# P1. ssm.causal_conv1d
+def _metal_causal_conv1d(call, dev):
+    if call.dtype("x") != dtype.bf16 or call.dtype("weight") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    channels = call.cols("x")
+    rows = call.rows("x")
+    conv_width = call.attr("conv_width", 0)
+    dilation = call.attr("dilation", 1)
+    residual = call.attr("residual", False)
+    chunked = call.attr("chunked", False)
+    lanes = call.attr("lanes", 0)
+    if channels <= 0 or rows <= 0 or conv_width <= 0 or dilation <= 0:
+        return None
+    if call.rows("y") != rows or call.cols("y") != channels:
+        return None
+    if residual:
+        if dilation != 1 or call.has("bias"):
+            return None
+        has_coeff = call.has("coeff")
+        coeff_groups = 0
+        is_f32_coeff = False
+        if has_coeff:
+            c_dt = call.dtype("coeff")
+            if c_dt == dtype.f32:
+                is_f32_coeff = True
+            elif c_dt != dtype.bf16:
+                return None
+            c_w = call.cols("coeff")
+            if c_w <= 0 or c_w % conv_width != 0:
+                return None
+            coeff_groups = c_w // conv_width
+            if coeff_groups <= 0 or channels % coeff_groups != 0:
+                return None
+        tg = _div_tg(channels)
+        if not chunked:
+            entry = "short_conv_bfloat16_f32" if is_f32_coeff else "short_conv_bfloat16"
+            return launch(
+                source = "short_conv.metal",
+                entry = entry,
+                grid = [channels // tg, rows, 1],
+                block = [tg, 1, 1],
+                args = [
+                    IN("x"),
+                    IN("weight", offset = False),
+                    IN_AUX("state", 0),
+                    IN_AUX("state", 1),
+                    IN_AUX("state", 2),
+                    OUT("y"),
+                    i32_val(channels),
+                    i32_val(conv_width),
+                    IN("coeff") if has_coeff else NULL_PTR,
+                    i32_val(coeff_groups),
+                    IN_AUX("state", 3),
+                ],
+            )
+        if lanes <= 0:
+            return None
+        runs = (rows + 15) // 16
+        entry = "short_conv_chunked_bfloat16_f32" if is_f32_coeff else "short_conv_chunked_bfloat16"
+        return launch(
+            source = "short_conv.metal",
+            entry = entry,
+            grid = [channels // tg, lanes, runs],
+            block = [tg, 1, 1],
+            args = [
+                IN("x"),
+                RAGGED_INDPTR("x"),
+                IN("weight", offset = False),
+                IN_AUX("state", 0),
+                IN_AUX("state", 1),
+                IN_AUX("state", 2),
+                OUT("y"),
+                i32_val(channels),
+                i32_val(conv_width),
+                i32_val(16),
+                NULL_PTR,
+                i32_val(-1),
+                IN("coeff") if has_coeff else NULL_PTR,
+                i32_val(coeff_groups),
+                IN_AUX("state", 3),
+            ],
+        )
+    # Silu causal conv1d (`conv1d.metal`)
+    has_bias = call.has("bias")
+    if has_bias and call.dtype("bias") != dtype.bf16:
+        return None
+    if not chunked:
+        tg = _div_tg(channels)
+        return launch(
+            source = "conv1d.metal",
+            entry = "causal_conv1d_bfloat16",
+            grid = [channels // tg, rows, 1],
+            block = [tg, 1, 1],
+            args = [
+                IN("x"),
+                IN("weight", offset = False),
+                IN_AUX("state", 0),
+                IN_AUX("state", 1),
+                IN_AUX("state", 2),
+                OUT("y"),
+                i32_val(channels),
+                i32_val(conv_width),
+                i32_val(dilation),
+                IN("bias", offset = False) if has_bias else NULL_PTR,
+                i32_val(1 if has_bias else 0),
+                IN_AUX("state", 3),
+            ],
+        )
+    if lanes <= 0:
+        return None
+    runs = (rows + 15) // 16
+    if channels % 4 == 0 and conv_width <= 8:
+        entry = "causal_conv1d_chunked_x4_bfloat16"
+        threads = channels // 4
+    else:
+        entry = "causal_conv1d_chunked_bfloat16"
+        threads = channels
+    tg = _div_tg(threads)
+    return launch(
+        source = "conv1d.metal",
+        entry = entry,
+        grid = [threads // tg, lanes, runs],
+        block = [tg, 1, 1],
+        args = [
+            IN("x"),
+            RAGGED_INDPTR("x"),
+            IN("weight", offset = False),
+            IN_AUX("state", 0),
+            IN_AUX("state", 1),
+            IN_AUX("state", 2),
+            OUT("y"),
+            i32_val(channels),
+            i32_val(conv_width),
+            i32_val(dilation),
+            i32_val(16),
+            NULL_PTR,
+            i32_val(-1),
+            IN("bias", offset = False) if has_bias else NULL_PTR,
+            i32_val(1 if has_bias else 0),
+            IN_AUX("state", 3),
+        ],
+    )
+
+kernel(
+    "ssm.causal_conv1d",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "weight", "bias", "coeff", "state"],
+    outs = ["y"],
+    attrs = ["conv_width", "dilation", "residual", "chunked", "lanes", "atoms", "write_state", "vec8_ok"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_causal_conv1d),
+    ],
+)
+
+# P2. ssm.gated_delta (standard step & chunked paths in `gated_delta.metal`)
+def _metal_gated_delta(call, dev):
+    if call.dtype("qkv") != dtype.bf16 or call.dtype("gates") != dtype.f32 or call.dtype("y") != dtype.f32:
+        return None
+    k_heads = call.attr("k_heads", 0)
+    v_heads = call.attr("v_heads", 0)
+    k_dim = call.attr("k_dim", 0)
+    v_dim = call.attr("v_dim", 0)
+    chunked = call.attr("chunked", False)
+    lanes = call.attr("lanes", 0)
+    rows = call.rows("qkv")
+    if rows <= 0 or k_heads <= 0 or v_heads <= 0 or k_dim <= 0 or v_dim <= 0:
+        return None
+    if v_heads % k_heads != 0 or k_dim > 256:
+        return None
+    if call.cols("qkv") != 2 * k_heads * k_dim + v_heads * v_dim:
+        return None
+    if call.rows("gates") != rows or call.cols("gates") != 2 * v_heads:
+        return None
+    if call.rows("y") != rows or call.cols("y") != v_heads * v_dim:
+        return None
+    if not chunked:
+        splits = max(1, v_dim // 32)
+        return launch(
+            source = "gated_delta.metal",
+            entry = "gated_delta_bfloat16",
+            grid = [1, v_heads, rows * splits],
+            block = [128, 1, 1],
+            args = [
+                IN("qkv"),
+                IN("gates"),
+                IN_AUX("state", 4),
+                IN_AUX("state", 2),
+                OUT("y"),
+                i32_val(k_heads),
+                i32_val(v_heads),
+                i32_val(k_dim),
+                i32_val(v_dim),
+                i32_val(splits),
+                IN_AUX("state", 3),
+            ],
+        )
+    if lanes <= 0:
+        return None
+    return launch(
+        source = "gated_delta.metal",
+        entry = "gated_delta_chunked_bfloat16",
+        grid = [1, v_heads, lanes],
+        block = [128, 1, 1],
+        args = [
+            IN("qkv"),
+            RAGGED_INDPTR("qkv"),
+            IN("gates"),
+            IN_AUX("state", 4),
+            IN_AUX("state", 2),
+            OUT("y"),
+            i32_val(k_heads),
+            i32_val(v_heads),
+            i32_val(k_dim),
+            i32_val(v_dim),
+            NULL_PTR,
+            i32_val(-1),
+            IN_AUX("state", 3),
+        ],
+    )
+
+kernel(
+    "ssm.gated_delta",
+    target = "metal",
+    stage = "pre",
+    ins = ["qkv", "gates", "state"],
+    outs = ["y"],
+    attrs = [
+        "k_heads", "v_heads", "k_dim", "v_dim", "q_scale",
+        "chunked", "lanes", "write_state", "fused_decay", "fused_ok", "fla_aligned",
+    ],
+    variants = [
+        variant(when = {"qkv.dtype": dtype.bf16}, configure = _metal_gated_delta),
+    ],
+)
+
+# P3. ssm.kda (step & chunked)
+def _metal_kda(call, dev):
+    if call.dtype("mixed") != dtype.bf16 or call.dtype("f") != dtype.bf16 or call.dtype("b") != dtype.bf16:
+        return None
+    if call.dtype("dt_bias") != dtype.f32 or call.dtype("a_log") != dtype.f32 or call.dtype("y") != dtype.f32:
+        return None
+    heads = call.attr("heads", 0)
+    head_dim = call.attr("head_dim", 0)
+    norm_eps = call.attr("norm_eps", 1e-5)
+    gate_floor = call.attr("gate_floor", 0.0)
+    chunked = call.attr("chunked", False)
+    lanes = call.attr("lanes", 0)
+    rows = call.rows("mixed")
+    if rows <= 0 or heads <= 0 or head_dim <= 0 or head_dim > 256:
+        return None
+    plane = heads * head_dim
+    if call.cols("mixed") != 3 * plane or call.cols("f") != plane or call.cols("b") != heads or call.cols("y") != plane:
+        return None
+    if call.rows("f") != rows or call.rows("b") != rows or call.rows("y") != rows:
+        return None
+    if not chunked:
+        return launch(
+            source = "kda.metal",
+            entry = "kda_step_bfloat16",
+            grid = [1, heads, rows],
+            block = [128, 1, 1],
+            args = [
+                IN("mixed"),
+                IN("f"),
+                IN("b"),
+                IN("dt_bias", offset = False),
+                IN("a_log", offset = False),
+                IN_AUX("state", 4),
+                IN_AUX("state", 2),
+                OUT("y"),
+                i32_val(heads),
+                i32_val(head_dim),
+                norm_eps,
+                gate_floor,
+                IN_AUX("state", 3),
+            ],
+        )
+    if lanes <= 0:
+        return None
+    return launch(
+        source = "kda.metal",
+        entry = "kda_chunked_bfloat16",
+        grid = [1, heads, lanes],
+        block = [128, 1, 1],
+        args = [
+            IN("mixed"),
+            RAGGED_INDPTR("mixed"),
+            IN("f"),
+            IN("b"),
+            IN("dt_bias", offset = False),
+            IN("a_log", offset = False),
+            IN_AUX("state", 4),
+            IN_AUX("state", 2),
+            OUT("y"),
+            i32_val(heads),
+            i32_val(head_dim),
+            norm_eps,
+            gate_floor,
+            IN_AUX("state", 3),
+        ],
+    )
+
+kernel(
+    "ssm.kda",
+    target = "metal",
+    stage = "pre",
+    ins = ["mixed", "f", "b", "dt_bias", "a_log", "state"],
+    outs = ["y"],
+    attrs = ["heads", "head_dim", "norm_eps", "gate_floor", "chunked", "lanes", "write_state"],
+    variants = [
+        variant(when = {"mixed.dtype": dtype.bf16}, configure = _metal_kda),
+    ],
+)
+
+# P4. ssm.mamba2 (2-pass: mamba2_{step,chunked}_bfloat16 + grouped RMSNorm in-place)
+def _metal_mamba2(call, dev):
+    if call.dtype("xbc") != dtype.bf16 or call.dtype("dt") != dtype.bf16 or call.dtype("z") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    if call.dtype("norm") != dtype.bf16:
+        return None
+    heads = call.attr("heads", 0)
+    groups = call.attr("groups", 0)
+    state_dim = call.attr("state_dim", 0)
+    eps = call.attr("eps", 1e-5)
+    chunked = call.attr("chunked", False)
+    lanes = call.attr("lanes", 0)
+    rows = call.rows("xbc")
+    if rows <= 0 or heads <= 0 or groups <= 0 or state_dim != 128 or heads % groups != 0:
+        return None
+    inner = heads * 64
+    if call.cols("xbc") != inner + 2 * groups * state_dim or call.cols("dt") != heads or call.cols("z") != inner or call.cols("y") != inner:
+        return None
+    if call.rows("y") != rows or call.rows("norm") * call.cols("norm") != inner:
+        return None
+    axis = inner // groups
+    rms_t = min(1024, (axis + 3) // 4)
+    norm_pass = launch(
+        source = "../elemwise/norm.metal",
+        entry = "rms_grouped_row_bfloat16",
+        grid = [groups * rows, 1, 1],
+        block = [rms_t, 1, 1],
+        args = [
+            OUT("y"),
+            IN("norm", offset = False),
+            OUT("y"),
+            eps,
+            i32_val(axis),
+            1,
+            0,
+            1.0,
+            i32_val(groups),
+        ],
+    )
+    if not chunked:
+        scan_pass = launch(
+            source = "mamba2.metal",
+            entry = "mamba2_step_bfloat16",
+            grid = [1, heads, rows],
+            block = [256, 1, 1],
+            args = [
+                IN("xbc"),
+                IN("dt"),
+                IN("z"),
+                IN("a_log", offset = False),
+                IN("dt_bias", offset = False),
+                IN("d", offset = False),
+                IN_AUX("state", 4),
+                IN_AUX("state", 2),
+                OUT("y"),
+                i32_val(heads),
+                i32_val(groups),
+                IN_AUX("state", 3),
+            ],
+        )
+        return plan(passes = [scan_pass, norm_pass])
+    if lanes <= 0:
+        return None
+    scan_pass = launch(
+        source = "mamba2.metal",
+        entry = "mamba2_chunked_bfloat16",
+        grid = [1, heads, lanes],
+        block = [256, 1, 1],
+        args = [
+            IN("xbc"),
+            RAGGED_INDPTR("xbc"),
+            IN("dt"),
+            IN("z"),
+            IN("a_log", offset = False),
+            IN("dt_bias", offset = False),
+            IN("d", offset = False),
+            IN_AUX("state", 4),
+            IN_AUX("state", 2),
+            OUT("y"),
+            i32_val(heads),
+            i32_val(groups),
+            NULL_PTR,
+            i32_val(-1),
+            IN_AUX("state", 3),
+        ],
+    )
+    return plan(passes = [scan_pass, norm_pass])
+
+kernel(
+    "ssm.mamba2",
+    target = "metal",
+    stage = "pre",
+    ins = ["xbc", "dt", "z", "a_log", "dt_bias", "d", "norm", "state"],
+    outs = ["y"],
+    attrs = ["heads", "groups", "state_dim", "eps", "chunked", "lanes", "write_state"],
+    variants = [
+        variant(when = {"xbc.dtype": dtype.bf16}, configure = _metal_mamba2),
+    ],
+)
+
+# P5. ssm.dyn_conv (non-producer-table path)
+def _metal_dyn_conv(call, dev):
+    if call.dtype("x") != dtype.bf16 or call.dtype("coeff") != dtype.bf16 or call.dtype("base") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    rows = call.rows("x")
+    channels = call.cols("x")
+    side = call.attr("side", 0)
+    taps = call.attr("taps", 0)
+    group = call.attr("group", 0)
+    lanes = call.attr("lanes", 0)
+    if rows <= 0 or channels <= 0 or side > 1 or taps <= 0 or group <= 0 or lanes <= 0:
+        return None
+    if channels % group != 0:
+        return None
+    groups = channels // group
+    if call.rows("coeff") != rows or call.cols("coeff") != 2 * taps * groups:
+        return None
+    if call.rows("base") != 2 * taps or call.cols("base") != channels:
+        return None
+    if call.rows("y") != rows or call.cols("y") != channels:
+        return None
+    tg = min(256, channels)
+    return launch(
+        source = "dyn_conv.metal",
+        entry = "block_dyn_conv_bfloat16",
+        grid = [(channels + tg - 1) // tg, rows, 1],
+        block = [tg, 1, 1],
+        args = [
+            IN("x"),
+            RAGGED_INDPTR("x"),
+            IN("coeff"),
+            IN("base", offset = False),
+            OUT("y"),
+            i32_val(channels),
+            i32_val(side),
+            i32_val(taps),
+            i32_val(group),
+            i32_val(lanes),
+        ],
+    )
+
+kernel(
+    "ssm.dyn_conv",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "coeff", "base"],
+    outs = ["y"],
+    attrs = ["side", "taps", "group", "lanes"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_dyn_conv),
+    ],
+)

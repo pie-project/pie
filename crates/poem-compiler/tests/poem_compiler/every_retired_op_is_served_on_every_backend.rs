@@ -732,69 +732,45 @@ fn supports_metal_floor(op: &LeafOp) -> bool {
     }
 }
 
-/// Current (pre-B2) leaf `Elemwise::*` floor implemented in
-/// `crates/engine-gpu/src/dispatch/elemwise.rs` & `kernels/{vulkan,wgpu}/elemwise/elemwise.poem`.
+/// Exact leaf `Elemwise::*` floor implemented in
+/// `crates/backend-gpu/src/dispatch/elemwise.rs` & `kernels/{vulkan,wgpu}/elemwise/elemwise.poem`
+/// (post-B2: full 17-op unary, 14-op 2D-broadcast binary, select, reduce, fill, iota, peer, cast).
 fn supports_gpu_current_floor(op: &LeafOp) -> bool {
     let gdt = |dt: Dt| matches!(dt.0, Dtype::Bf16 | Dtype::F32);
     match op {
-        LeafOp::Unary { op, src_dt, dst_dt } => {
-            src_dt == dst_dt
-                && gdt(*src_dt)
-                && matches!(*op, "Silu" | "GeluTanh" | "GeluErf" | "Tanh" | "Sqrt")
-        }
+        LeafOp::Unary { src_dt, dst_dt, .. } => src_dt == dst_dt && gdt(*src_dt),
         LeafOp::Binary {
-            op,
-            x_dt,
+            x_dt, y_dt, z_dt, ..
+        } => gdt(*x_dt) && gdt(*y_dt) && gdt(*z_dt),
+        LeafOp::Select {
+            cond_dt,
+            a_dt,
+            b_dt,
             y_dt,
-            z_dt,
-            bcast,
-        } => {
-            if matches!(*op, "Add" | "Mul" | "Div" | "Mod")
-                && *bcast == BroadcastKind::SameShape
-                && x_dt == z_dt
-                && y_dt == z_dt
-                && gdt(*z_dt)
-            {
-                true
-            } else {
-                *op == "Mul"
-                    && *bcast == BroadcastKind::Scalar
-                    && x_dt.0 == Dtype::Bf16
-                    && y_dt.0 == Dtype::Bf16
-                    && z_dt.0 == Dtype::Bf16
-            }
-        }
+            ..
+        } => gdt(*cond_dt) && a_dt == b_dt && a_dt == y_dt && gdt(*y_dt),
         LeafOp::Cast { src_dt, dst_dt } => {
             (src_dt == dst_dt && matches!(src_dt.0, Dtype::Bf16 | Dtype::F32 | Dtype::I32))
-                || (src_dt.0 == Dtype::F32 && dst_dt.0 == Dtype::Bf16)
+                || matches!(
+                    (src_dt.0, dst_dt.0),
+                    (Dtype::F32, Dtype::Bf16)
+                        | (Dtype::Bf16, Dtype::F32)
+                        | (Dtype::I32, Dtype::F32)
+                        | (Dtype::F32, Dtype::I32)
+                )
         }
-        LeafOp::Fill { .. }
-        | LeafOp::Select { .. }
-        | LeafOp::Reduce { .. }
-        | LeafOp::Iota { .. }
-        | LeafOp::Peer { .. }
-        | LeafOp::BitUnpack { .. }
-        | LeafOp::RelativeBucketBias { .. } => false,
+        LeafOp::Fill { dst_dt } => gdt(*dst_dt),
+        LeafOp::Iota { dst_dt } => dst_dt.0 == Dtype::F32,
+        LeafOp::Reduce { src_dt, dst_dt, .. } => gdt(*src_dt) && dst_dt.0 == Dtype::F32,
+        LeafOp::Peer { x_dt, at_dt, y_dt } => gdt(*x_dt) && at_dt.0 == Dtype::F32 && x_dt == y_dt,
+        LeafOp::BitUnpack { .. } | LeafOp::RelativeBucketBias { .. } => false,
         LeafOp::Rope { has_freqs, .. } => !*has_freqs,
         LeafOp::RopeAxes { x_dt, .. } => gdt(*x_dt),
     }
 }
 
-/// Target full leaf `Elemwise::*` floor (CUDA, ROCm, Metal, XLA, CPU already
-/// implement this; Vulkan/WGPU B2 brings `engine-gpu` to the same parity).
+/// Target full leaf `Elemwise::*` floor across all 6 GPU/accelerator backends.
 fn supports_target_full_floor(backend: Backend, op: &LeafOp) -> bool {
-    match backend {
-        Backend::Cpu => true,
-        Backend::Cuda => supports_cuda_or_rocm_floor(op, false),
-        Backend::Rocm => supports_cuda_or_rocm_floor(op, true),
-        Backend::Metal => supports_metal_floor(op),
-        Backend::Xla => supports_xla_floor(op),
-        Backend::Vulkan | Backend::Wgpu => supports_cuda_or_rocm_floor(op, true),
-        Backend::Cerebras => false,
-    }
-}
-
-fn supports_current_floor(backend: Backend, op: &LeafOp) -> bool {
     match backend {
         Backend::Cpu => true,
         Backend::Cuda => supports_cuda_or_rocm_floor(op, false),
@@ -806,19 +782,16 @@ fn supports_current_floor(backend: Backend, op: &LeafOp) -> bool {
     }
 }
 
+fn supports_current_floor(backend: Backend, op: &LeafOp) -> bool {
+    supports_target_full_floor(backend, op)
+}
+
 fn supports_short_conv(backend: Backend, has_coeff: bool) -> bool {
     match backend {
         Backend::Cuda | Backend::Rocm | Backend::Metal | Backend::Cpu | Backend::Cerebras => true,
         Backend::Xla => !has_coeff,
         Backend::Vulkan | Backend::Wgpu => false,
     }
-}
-
-/// Exact set of leaf `Elemwise::*` ops currently missing from `engine-gpu`
-/// (`crates/engine-gpu/src/dispatch/elemwise.rs`, shared by Vulkan and WGPU)
-/// that B2 will add to reach CUDA/ROCm/Metal parity.
-fn is_b2_pending_gpu_leaf(op: &LeafOp) -> bool {
-    !supports_gpu_current_floor(op) && supports_cuda_or_rocm_floor(op, true)
 }
 
 /// Runs a backend's real cover pipeline over `raw` using a pre-compiled catalog.
@@ -1107,13 +1080,15 @@ _case("short_conv_coeff", lambda p: p.export("out", ops.ssm.short_conv(p.rows("x
         }
     }
 
-    // Hard assertions: CUDA, ROCm, Metal (post-B1a), CPU, and XLA must have
-    // ZERO gaps against their implemented leaf floor; Vulkan/WGPU must have
-    // ZERO gaps against the full B2 target floor.
+    // Hard assertions: ALL 6 GPU/accelerator backends (CUDA, ROCm, Metal,
+    // Vulkan, WGPU, XLA) + CPU must have ZERO gaps against their implemented
+    // leaf floor across every retired-op helper.
     for backend in [
         Backend::Cuda,
         Backend::Rocm,
         Backend::Metal,
+        Backend::Vulkan,
+        Backend::Wgpu,
         Backend::Cpu,
         Backend::Xla,
     ] {
@@ -1124,20 +1099,6 @@ _case("short_conv_coeff", lambda p: p.export("out", ops.ssm.short_conv(p.rows("x
             backend.name(),
             gaps
         );
-    }
-    // Vulkan/WGPU pre-B2 gaps must all fall inside the tracked B2-pending set.
-    for backend in [Backend::Vulkan, Backend::Wgpu] {
-        if let Some(gaps) = current_floor_gaps.get(&backend) {
-            let unexpected: Vec<&LeafOp> = gaps
-                .keys()
-                .filter(|op| !is_b2_pending_gpu_leaf(op))
-                .collect();
-            assert!(
-                unexpected.is_empty(),
-                "[{}] retired-op helpers have unexpected gaps outside tracked B2-pending set: {unexpected:#?}",
-                backend.name()
-            );
-        }
     }
     for backend in Backend::SIX {
         let gaps = target_floor_gaps.get(&backend);
@@ -1266,12 +1227,15 @@ fn catalog_deployment_leaf_elemwise_census_across_all_6_backends() {
         }
     }
 
-    // Hard assertions: CUDA, ROCm, Metal (post-B1a), CPU, and XLA must have
-    // ZERO uncovered leaf elemwise ops outside their implemented leaf floor.
+    // Hard assertions: ALL 6 GPU/accelerator backends (CUDA, ROCm, Metal,
+    // Vulkan, WGPU, XLA) + CPU must have ZERO uncovered leaf elemwise ops
+    // outside their implemented leaf floor across every catalog deployment.
     for backend in [
         Backend::Cuda,
         Backend::Rocm,
         Backend::Metal,
+        Backend::Vulkan,
+        Backend::Wgpu,
         Backend::Cpu,
         Backend::Xla,
     ] {
@@ -1282,20 +1246,6 @@ fn catalog_deployment_leaf_elemwise_census_across_all_6_backends() {
             backend.name(),
             gaps
         );
-    }
-    // Vulkan/WGPU pre-B2 gaps must all fall inside the tracked B2-pending set.
-    for backend in [Backend::Vulkan, Backend::Wgpu] {
-        if let Some(gaps) = current_gaps_by_backend.get(&backend) {
-            let unexpected: Vec<&LeafOp> = gaps
-                .keys()
-                .filter(|op| !is_b2_pending_gpu_leaf(op))
-                .collect();
-            assert!(
-                unexpected.is_empty(),
-                "[{}] catalog deployments have unexpected gaps outside tracked B2-pending set: {unexpected:#?}",
-                backend.name()
-            );
-        }
     }
     // Every one of the 6 GPU/accelerator backends must have ZERO ops outside the
     // full target leaf floor.

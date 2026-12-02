@@ -17,16 +17,6 @@ def _metal_arm(call, dev):
 
 for sym in [
     "fused.matmul_swiglu_matmul",
-    "fused.hadamard",
-    "fused.hc_collapse",
-    "fused.hc_fold",
-    "fused.hc_gates",
-    "fused.index_layernorm_rope",
-    "fused.index_rope",
-    "fused.mla_latents_rope",
-    "fused.moe_bias_sum",
-    "fused.moe_sigmoid_gate_add",
-    "fused.norm_gate",
 ]:
     kernel(
         sym,

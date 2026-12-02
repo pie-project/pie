@@ -19,7 +19,33 @@ use poem_ir::{
 };
 
 use crate::kernels_metal::encode::{ArgValue, Fire};
-use crate::run::Run;
+use crate::run::{Run, StructSlot};
+
+/// Per-call metadata passed by primitive dispatchers when runtime context
+/// beyond `BoundCall` slots/attrs is needed (e.g. window clip grid bases,
+/// runtime-table buffers like `request_of_token`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PrimitiveMeta {
+    pub grid_bases: [u32; 2],
+    pub extra_buf: Option<ArgValue>,
+}
+
+fn dtype_tag(dt: poem_ir::Dtype) -> &'static str {
+    match dt {
+        poem_ir::Dtype::Bf16 => "bf16",
+        poem_ir::Dtype::F16 => "f16",
+        poem_ir::Dtype::F32 => "f32",
+        poem_ir::Dtype::I32 => "i32",
+        poem_ir::Dtype::U32 => "u32",
+        poem_ir::Dtype::U8 => "u8",
+        poem_ir::Dtype::U16 => "u16",
+        poem_ir::Dtype::U64 => "u64",
+        poem_ir::Dtype::I8 => "i8",
+        poem_ir::Dtype::KvU4 => "kv_u4",
+        poem_ir::Dtype::Ptq1_0 => "ptq1_0",
+        _ => "other",
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct SlotNames {
@@ -104,13 +130,16 @@ impl LoadedMetalPacks {
         let mut primitive_specs = HashMap::new();
         for (idx, spec) in specs.iter().enumerate() {
             if !spec.ins.is_empty() || !spec.outs.is_empty() || !spec.attrs.is_empty() {
-                slots
-                    .entry(spec.symbol.clone())
-                    .or_insert_with(|| SlotNames {
-                        ins: spec.ins.clone(),
-                        outs: spec.outs.clone(),
-                        attrs: spec.attrs.clone(),
-                    });
+                let entry = slots.entry(spec.symbol.clone()).or_default();
+                if !spec.ins.is_empty() {
+                    entry.ins = spec.ins.clone();
+                }
+                if !spec.outs.is_empty() {
+                    entry.outs = spec.outs.clone();
+                }
+                if !spec.attrs.is_empty() {
+                    entry.attrs = spec.attrs.clone();
+                }
             }
             if !spec.symbol.starts_with("fused.")
                 && matches!(spec.impl_, KernelImpl::PoemConfigure(_))
@@ -142,6 +171,18 @@ impl LoadedMetalPacks {
         call: &BoundCall,
         rows: u32,
     ) -> Result<bool, KernelError> {
+        self.try_dispatch_primitive_meta(run, call, rows, PrimitiveMeta::default())
+    }
+
+    /// Dispatches a direct primitive op with per-call runtime metadata (such as
+    /// per-window clip grid bases for `conv.*` and `attn.voxel`).
+    pub(crate) fn try_dispatch_primitive_meta(
+        &self,
+        run: &mut Run<'_>,
+        call: &BoundCall,
+        rows: u32,
+        meta: PrimitiveMeta,
+    ) -> Result<bool, KernelError> {
         let Some(&spec_idx) = self.primitive_specs.get(call.symbol.as_str()) else {
             return Ok(false);
         };
@@ -151,7 +192,7 @@ impl LoadedMetalPacks {
         let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
             return Ok(false);
         };
-        self.dispatch_spec(run, spec_idx, spec, cfg, call, rows)
+        self.dispatch_spec(run, spec_idx, spec, cfg, call, rows, meta)
     }
 
     /// Deterministic 32-byte BLAKE3 consensus digest of this Metal kernel catalog.
@@ -190,9 +231,25 @@ impl LoadedMetalPacks {
         if spec.symbol == "fused.gdn_gates" && run.rs_seat().is_some() {
             return Ok(false);
         }
-        self.dispatch_spec(run, spec_idx, spec, cfg, call, rows)
+        // When a routed MLP's shared expert rides along on the register tiles,
+        // `DispatchFused`'s arm lands the combined sum from the tile rooms.
+        if spec.symbol == "fused.moe_sigmoid_gate_add"
+            && call.opt_out(0).is_some_and(|y| run.tiles_is_gated(y))
+        {
+            return Ok(false);
+        }
+        self.dispatch_spec(
+            run,
+            spec_idx,
+            spec,
+            cfg,
+            call,
+            rows,
+            PrimitiveMeta::default(),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_spec(
         &self,
         run: &mut Run<'_>,
@@ -201,6 +258,7 @@ impl LoadedMetalPacks {
         cfg: &PoemConfigureSpec,
         call: &BoundCall,
         rows: u32,
+        meta: PrimitiveMeta,
     ) -> Result<bool, KernelError> {
         let fan = call_fan(run, call);
         let tensor_rows = call
@@ -242,6 +300,17 @@ impl LoadedMetalPacks {
         let Some(plan) = plan_opt else {
             return Ok(false);
         };
+        // Decline cleanly before mutating any in-place output if ephemeral scratch
+        // was requested by the plan but is not reserved/large enough for this load.
+        if plan.scratch_bytes > 0 {
+            match run
+                .ephemeral_scratch(0, plan.scratch_bytes)
+                .map_err(crate::error::kernel)?
+            {
+                Some(_) => {}
+                None => return Ok(false),
+            }
+        }
         // A kernel that updates its output in place reads it as the input it
         // declares it may share: where the plan did not admit that alias (the
         // input is held, or read past the match), the output is its own
@@ -264,7 +333,7 @@ impl LoadedMetalPacks {
                 run.settled(copied).map_err(crate::error::kernel)?;
             }
         }
-        self.execute_plan(run, call, cfg, &plan, bucket_rows)
+        self.execute_plan(run, call, cfg, &plan, bucket_rows, meta)
     }
 
     fn execute_plan(
@@ -274,15 +343,34 @@ impl LoadedMetalPacks {
         cfg: &PoemConfigureSpec,
         plan: &ConcreteLaunchPlan,
         live_rows: u32,
+        meta: PrimitiveMeta,
     ) -> Result<bool, KernelError> {
         let slots = self.slots.get(&call.symbol);
         if let Some(prep) = &plan.step_prepare {
-            self.fire_pass(run, call, cfg, slots, &prep.pass, live_rows)?;
+            self.fire_pass(
+                run,
+                call,
+                cfg,
+                slots,
+                &prep.pass,
+                live_rows,
+                meta,
+                plan.scratch_bytes,
+            )?;
         }
         for op in &plan.passes {
             match op {
                 PassOp::Launch(pass) => {
-                    self.fire_pass(run, call, cfg, slots, pass, live_rows)?;
+                    self.fire_pass(
+                        run,
+                        call,
+                        cfg,
+                        slots,
+                        pass,
+                        live_rows,
+                        meta,
+                        plan.scratch_bytes,
+                    )?;
                 }
                 PassOp::BlasGemm(bg) => {
                     let (Some(a_id), Some(b_id), Some(out_id)) = (
@@ -309,6 +397,7 @@ impl LoadedMetalPacks {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fire_pass(
         &self,
         run: &mut Run<'_>,
@@ -317,12 +406,28 @@ impl LoadedMetalPacks {
         slots: Option<&SlotNames>,
         pass: &LaunchPass,
         live_rows: u32,
+        meta: PrimitiveMeta,
+        scratch_bytes: u64,
     ) -> Result<(), KernelError> {
         let mut fire = launch_pass_to_metal_fire(pass);
         fire.file = intern_static(&metal_source_key(cfg, &pass.source));
+        if let Some(slot) = &pass.page_strides_slot
+            && let Some(vid) = find_in_slot(call, slots, slot)
+            && let Ok(pool) = run.pool(vid)
+        {
+            fire.page_strides = Some(pool.page_stride);
+        }
         let mut args = Vec::with_capacity(pass.args.len());
         for arg in &pass.args {
-            args.push(eval_metal_arg(arg, run, call, slots, live_rows)?);
+            args.push(eval_metal_arg(
+                arg,
+                run,
+                call,
+                slots,
+                live_rows,
+                meta,
+                scratch_bytes,
+            )?);
         }
         let r = run.ctx().fire(fire, &args);
         run.settled(r).map_err(crate::error::kernel)
@@ -416,13 +521,34 @@ fn eval_metal_arg(
     call: &BoundCall,
     slots: Option<&SlotNames>,
     live_rows: u32,
+    meta: PrimitiveMeta,
+    scratch_bytes: u64,
 ) -> Result<ArgValue, KernelError> {
     match arg {
+        LaunchArg::RsWrite { .. } => Err(KernelError::Backend {
+            op: "poem_launch",
+            detail: "RS_WRITE is not served on Metal".to_owned(),
+        }),
+        LaunchArg::Tickets { .. } => Err(KernelError::Backend {
+            op: "poem_launch",
+            detail: "TICKETS is not served on Metal".to_owned(),
+        }),
         LaunchArg::InPtr { slot, .. } => {
             let Some(vid) = find_in_slot(call, slots, slot) else {
                 return run.ctx().absent().map_err(crate::error::kernel);
             };
-            Ok(run.tensor(vid).map_err(crate::error::kernel)?.arg())
+            if let Ok(t) = run.tensor(vid) {
+                return Ok(t.arg());
+            }
+            if let Ok(Some(bank)) = run.banked(vid) {
+                return Ok(bank.codes.arg());
+            }
+            if let Ok(pool) = run.recurrent(vid) {
+                return Ok(pool.state.arg());
+            }
+            Err(crate::error::kernel(
+                run.tensor(vid).expect_err("tensor failed"),
+            ))
         }
         LaunchArg::InWidePtr { slot } => {
             let Some(vid) = find_in_slot(call, slots, slot) else {
@@ -440,6 +566,9 @@ fn eval_metal_arg(
                     1 => Ok(pool.values.arg()),
                     2 => Ok(pool.page_indices.arg()),
                     3 => Ok(pool.page_indptr.arg()),
+                    4 => Ok(ArgValue::Usize(pool.page_stride[0])),
+                    5 => Ok(ArgValue::Usize(pool.page_stride[1])),
+                    6 | 7 => Ok(ArgValue::Usize(crate::kernels_metal::tensor::PLANE_AT_BINDING)),
                     _ => run.ctx().absent().map_err(crate::error::kernel),
                 };
             }
@@ -450,6 +579,36 @@ fn eval_metal_arg(
                         Some(b) => Ok(b.arg()),
                         None => run.ctx().absent().map_err(crate::error::kernel),
                     },
+                    2 => match bank.mpp_codes {
+                        Some(m) => Ok(m.arg()),
+                        None => run.ctx().absent().map_err(crate::error::kernel),
+                    },
+                    _ => run.ctx().absent().map_err(crate::error::kernel),
+                };
+            }
+            if let Ok(pool) = run.recurrent(vid) {
+                return match index {
+                    0 => Ok(pool.conv_state.arg()),
+                    1 => Ok(pool.new_conv_state.arg_mut()),
+                    2 => Ok(pool.slots.arg()),
+                    3 => Ok(pool.segments.arg()),
+                    4 => Ok(pool.state.arg_mut()),
+                    _ => run.ctx().absent().map_err(crate::error::kernel),
+                };
+            }
+            if let Some(slot_val) = run.slot(vid) {
+                return match (slot_val, index) {
+                    (StructSlot::Decode(d), 0) => Ok(d.positions.arg()),
+                    (StructSlot::Decode(d), 1) => Ok(d.request_of_token.arg()),
+                    (StructSlot::Decode(d), 2) => Ok(d.mask.arg()),
+                    (StructSlot::Decode(d), 3) => Ok(d.mask_enabled.arg()),
+                    (StructSlot::Decode(d), 4) => Ok(ArgValue::U32(d.mask_stride)),
+                    (StructSlot::Prefill(p), 0) => Ok(p.positions.arg()),
+                    (StructSlot::Prefill(p), 1) => Ok(p.request_of_token.arg()),
+                    (StructSlot::Prefill(p), 2) => Ok(p.mask.arg()),
+                    (StructSlot::Prefill(p), 3) => Ok(p.mask_enabled.arg()),
+                    (StructSlot::Prefill(p), 4) => Ok(ArgValue::U32(p.mask_stride)),
+                    (StructSlot::Prefill(p), 5) => Ok(p.last_page_len.arg()),
                     _ => run.ctx().absent().map_err(crate::error::kernel),
                 };
             }
@@ -459,7 +618,15 @@ fn eval_metal_arg(
             let Some(vid) = find_out_slot(call, slots, slot) else {
                 return run.ctx().absent().map_err(crate::error::kernel);
             };
-            Ok(run.tensor(vid).map_err(crate::error::kernel)?.arg_mut())
+            if let Ok(t) = run.tensor(vid) {
+                return Ok(t.arg_mut());
+            }
+            if let Ok(pool) = run.recurrent(vid) {
+                return Ok(pool.state.arg_mut());
+            }
+            Err(crate::error::kernel(
+                run.tensor(vid).expect_err("tensor failed"),
+            ))
         }
         LaunchArg::OutWidePtr { slot } => {
             let Some(vid) = find_out_slot(call, slots, slot) else {
@@ -467,18 +634,48 @@ fn eval_metal_arg(
             };
             Ok(run.uncut(vid).map_err(crate::error::kernel)?.arg_mut())
         }
-        LaunchArg::KvPages { slot, plane } => {
+        LaunchArg::KvPages {
+            slot,
+            plane,
+            mutable,
+        } => {
             let Some(vid) = find_in_slot(call, slots, slot) else {
                 return run.ctx().absent().map_err(crate::error::kernel);
             };
             let pool = run.pool(vid).map_err(crate::error::kernel)?;
             match plane {
-                0 => Ok(pool.keys.arg()),
-                1 => Ok(pool.values.arg()),
+                0 => Ok(if *mutable {
+                    pool.keys.arg_mut()
+                } else {
+                    pool.keys.arg()
+                }),
+                1 => Ok(if *mutable {
+                    pool.values.arg_mut()
+                } else {
+                    pool.values.arg()
+                }),
                 2 => Ok(pool.page_indices.arg()),
                 3 => Ok(pool.page_indptr.arg()),
+                4 => Ok(ArgValue::Usize(pool.page_stride[0])),
+                5 => Ok(ArgValue::Usize(pool.page_stride[1])),
+                6 | 7 => Ok(ArgValue::Usize(
+                    crate::kernels_metal::tensor::PLANE_AT_BINDING,
+                )),
                 _ => run.ctx().absent().map_err(crate::error::kernel),
             }
+        }
+        LaunchArg::PoolSegments { slot, mutable } => {
+            let Some(vid) = find_in_slot(call, slots, slot) else {
+                return run.ctx().absent().map_err(crate::error::kernel);
+            };
+            if let Ok(pool) = run.recurrent(vid) {
+                return Ok(if *mutable {
+                    pool.segments.arg_mut()
+                } else {
+                    pool.segments.arg()
+                });
+            }
+            run.ctx().absent().map_err(crate::error::kernel)
         }
         LaunchArg::SeqKvMeta => {
             for vid in call.ins.iter().flatten() {
@@ -511,15 +708,56 @@ fn eval_metal_arg(
             Some(BoundAttr::Bool(b)) => Ok(ArgValue::U32(u32::from(*b))),
             _ => Ok(ArgValue::U32(0)),
         },
-        LaunchArg::GridBase { .. } => Ok(ArgValue::U32(0)),
+        LaunchArg::GridBase { index } => Ok(ArgValue::U32(
+            meta.grid_bases.get(*index as usize).copied().unwrap_or(0),
+        )),
+        LaunchArg::RaggedIndptr { slot } => {
+            if let Some(vid) = find_in_slot(call, slots, slot)
+                && let Ok(r) = run.ragged(vid)
+            {
+                return Ok(r.indptr.arg());
+            }
+            Ok(run.qo_indptr().map_err(crate::error::kernel)?.arg())
+        }
+        LaunchArg::ScratchPtr => {
+            let Some(buf) = run
+                .ephemeral_scratch(0, scratch_bytes)
+                .map_err(crate::error::kernel)?
+            else {
+                return Err(KernelError::Backend {
+                    op: "metal_poem_scratch",
+                    detail: format!(
+                        "ephemeral scratch of {scratch_bytes} bytes is unavailable for `{}`",
+                        call.symbol
+                    ),
+                });
+            };
+            Ok(ArgValue::BufferMut(buf))
+        }
+        LaunchArg::ScratchPtrOffset(off) => {
+            let len = scratch_bytes.saturating_sub(*off);
+            let Some(buf) = run
+                .ephemeral_scratch(*off, len)
+                .map_err(crate::error::kernel)?
+            else {
+                return Err(KernelError::Backend {
+                    op: "metal_poem_scratch",
+                    detail: format!(
+                        "ephemeral scratch at +{off} ({len} bytes) is unavailable for `{}`",
+                        call.symbol
+                    ),
+                });
+            };
+            Ok(ArgValue::BufferMut(buf))
+        }
+        LaunchArg::ExtraPtr => match meta.extra_buf {
+            Some(buf) => Ok(buf),
+            None => run.ctx().absent().map_err(crate::error::kernel),
+        },
         LaunchArg::StepPlan
-        | LaunchArg::ScratchPtr
-        | LaunchArg::ScratchPtrOffset(_)
         | LaunchArg::ZeroedScratchPtr
-        | LaunchArg::ExtraPtr
         | LaunchArg::NullPtr
         | LaunchArg::StateRows { .. }
-        | LaunchArg::RaggedIndptr { .. }
         | LaunchArg::ExpertTable { .. }
         | LaunchArg::TmaMap { .. } => run.ctx().absent().map_err(crate::error::kernel),
     }
@@ -557,6 +795,111 @@ fn build_call_snapshot_from_run(
             snap.rows.insert(name.clone(), rows);
             snap.cols.insert(name.clone(), cols);
             snap.strides.insert(name, cols);
+        } else if let Ok(Some(bank)) = run.banked(*vid) {
+            snap.dtypes.insert(name.clone(), bank.codes.dtype);
+            snap.rows.insert(name.clone(), bank.codes.rows);
+            snap.cols.insert(name.clone(), bank.codes.width);
+            snap.strides.insert(name, bank.ld);
+            snap.tuning
+                .insert("bank_bits".into(), BoundAttr::U32(bank.bits));
+            snap.tuning
+                .insert("bank_group".into(), BoundAttr::U32(bank.group));
+            snap.tuning
+                .insert("bank_affine".into(), BoundAttr::Bool(bank.affine()));
+            snap.tuning
+                .insert("bank_ld".into(), BoundAttr::U32(bank.ld));
+            snap.tuning.insert(
+                "bank_has_mpp".into(),
+                BoundAttr::Bool(bank.mpp_codes.is_some()),
+            );
+            snap.tuning.insert(
+                "bank_scales_dtype".into(),
+                BoundAttr::Str(dtype_tag(bank.scales.dtype).to_owned()),
+            );
+            snap.tuning.insert(
+                "bank_codes_dtype".into(),
+                BoundAttr::Str(dtype_tag(bank.codes.dtype).to_owned()),
+            );
+        } else if let Ok(pool) = run.pool(*vid) {
+            snap.dtypes.insert(name.clone(), pool.keys.dtype);
+            snap.rows.insert(name.clone(), pool.keys.rows);
+            snap.cols.insert(name.clone(), pool.keys.width);
+            snap.strides.insert(name, pool.keys.width);
+            snap.tuning.insert(
+                "kv_page_size".into(),
+                BoundAttr::U32(pool.page_size.unsigned_abs()),
+            );
+            snap.tuning
+                .insert("kv_q8".into(), BoundAttr::Bool(pool.q8));
+            snap.tuning.insert(
+                "kv_page_stride".into(),
+                BoundAttr::U32(u32::try_from(pool.page_stride[0]).unwrap_or(u32::MAX)),
+            );
+            snap.tuning.insert(
+                "kv_page_stride_v".into(),
+                BoundAttr::U32(u32::try_from(pool.page_stride[1]).unwrap_or(u32::MAX)),
+            );
+            snap.tuning.insert(
+                "kv_seq_stride".into(),
+                BoundAttr::U32(u32::try_from(pool.seq_stride).unwrap_or(u32::MAX)),
+            );
+            snap.tuning.insert(
+                "kv_head_stride".into(),
+                BoundAttr::U32(u32::try_from(pool.head_stride).unwrap_or(u32::MAX)),
+            );
+            snap.tuning.insert(
+                "kv_keys_dtype".into(),
+                BoundAttr::Str(dtype_tag(pool.keys.dtype).to_owned()),
+            );
+            snap.tuning.insert(
+                "kv_values_dtype".into(),
+                BoundAttr::Str(dtype_tag(pool.values.dtype).to_owned()),
+            );
+            snap.tuning
+                .insert("kv_keys_width".into(), BoundAttr::U32(pool.keys.width));
+            snap.tuning
+                .insert("kv_values_width".into(), BoundAttr::U32(pool.values.width));
+        } else if let Ok(pool) = run.recurrent(*vid) {
+            snap.dtypes.insert(name.clone(), pool.state.dtype);
+            snap.rows.insert(name.clone(), pool.state.rows);
+            snap.cols.insert(name.clone(), pool.state.width);
+            snap.strides.insert(name, pool.state.width);
+            snap.tuning.insert(
+                "ssm_state_dtype".into(),
+                BoundAttr::Str(dtype_tag(pool.state.dtype).to_owned()),
+            );
+            snap.tuning.insert(
+                "ssm_conv_dtype".into(),
+                BoundAttr::Str(dtype_tag(pool.conv_state.dtype).to_owned()),
+            );
+            snap.tuning
+                .insert("ssm_slots_rows".into(), BoundAttr::U32(pool.slots.rows));
+            snap.tuning
+                .insert("ssm_slots_cols".into(), BoundAttr::U32(pool.slots.width));
+        } else if let Some(slot_val) = run.slot(*vid) {
+            match slot_val {
+                StructSlot::Decode(d) => {
+                    snap.tuning
+                        .insert("plan_is_decode".into(), BoundAttr::Bool(true));
+                    snap.tuning
+                        .insert("plan_mask_stride".into(), BoundAttr::U32(d.mask_stride));
+                    snap.tuning.insert(
+                        "plan_positions_rows".into(),
+                        BoundAttr::U32(d.positions.rows),
+                    );
+                }
+                StructSlot::Prefill(p) => {
+                    snap.tuning
+                        .insert("plan_is_decode".into(), BoundAttr::Bool(false));
+                    snap.tuning
+                        .insert("plan_mask_stride".into(), BoundAttr::U32(p.mask_stride));
+                    snap.tuning.insert(
+                        "plan_positions_rows".into(),
+                        BoundAttr::U32(p.positions.rows),
+                    );
+                }
+                StructSlot::Mla(_) => {}
+            }
         }
     }
     for (idx, opt_vid) in call.outs.iter().enumerate() {
@@ -611,10 +954,56 @@ fn plan_key(run: &Run<'_>, call: &BoundCall, spec_idx: usize, bucket_rows: u32) 
     call.symbol.hash(&mut h);
     for vid in call.ins.iter().chain(call.outs.iter()) {
         vid.hash(&mut h);
-        if let Some(t) = vid.and_then(|vid| run.tensor(vid).ok()) {
-            t.rows.hash(&mut h);
-            t.width.hash(&mut h);
-            t.dtype.hash(&mut h);
+        if let Some(vid) = *vid {
+            if let Ok(t) = run.tensor(vid) {
+                (1u8, t.rows, t.width, t.dtype).hash(&mut h);
+            } else if let Ok(Some(bank)) = run.banked(vid) {
+                (
+                    2u8,
+                    bank.codes.rows,
+                    bank.codes.width,
+                    bank.codes.dtype,
+                    bank.scales.dtype,
+                    bank.bits,
+                    bank.group,
+                    bank.affine(),
+                    bank.ld,
+                    bank.mpp_codes.is_some(),
+                )
+                    .hash(&mut h);
+            } else if let Ok(pool) = run.pool(vid) {
+                (
+                    3u8,
+                    pool.keys.rows,
+                    pool.keys.width,
+                    pool.keys.dtype,
+                    pool.values.width,
+                    pool.values.dtype,
+                    pool.page_size,
+                    pool.q8,
+                    pool.page_stride,
+                    pool.seq_stride,
+                    pool.head_stride,
+                )
+                    .hash(&mut h);
+            } else if let Ok(pool) = run.recurrent(vid) {
+                (
+                    4u8,
+                    pool.state.rows,
+                    pool.state.width,
+                    pool.state.dtype,
+                    pool.conv_state.dtype,
+                    pool.slots.rows,
+                    pool.slots.width,
+                )
+                    .hash(&mut h);
+            } else if let Some(slot_val) = run.slot(vid) {
+                match slot_val {
+                    StructSlot::Decode(d) => (5u8, d.mask_stride, d.positions.rows).hash(&mut h),
+                    StructSlot::Prefill(p) => (6u8, p.mask_stride, p.positions.rows).hash(&mut h),
+                    StructSlot::Mla(_) => 7u8.hash(&mut h),
+                }
+            }
         }
     }
     for attr in &call.attrs {
@@ -735,17 +1124,7 @@ mod tests {
         assert_eq!(
             declared,
             [
-                "fused.hadamard",
-                "fused.hc_collapse",
-                "fused.hc_fold",
-                "fused.hc_gates",
-                "fused.index_layernorm_rope",
-                "fused.index_rope",
                 "fused.matmul_swiglu_matmul",
-                "fused.mla_latents_rope",
-                "fused.moe_bias_sum",
-                "fused.moe_sigmoid_gate_add",
-                "fused.norm_gate",
             ]
         );
         // Each is one an arm fires.
@@ -1355,5 +1734,533 @@ mod tests {
         let pass = first_pass(&eval("elemwise.peer", &c));
         assert_eq!(pass.entry, "peer_gather_bf16_f32_bf16");
         assert_eq!(pass.args.len(), 6);
+    }
+
+    #[test]
+    fn b1b_expanded_metal_manifests_evaluate_across_all_domains() {
+        let packs = LoadedMetalPacks::builtin();
+        let dev = metal_dev_snapshot();
+
+        let set_slot = |c: &mut CallSnapshot, name: &str, dt: Dtype, rows: u32, cols: u32| {
+            c.dtypes.insert(name.into(), dt);
+            c.rows.insert(name.into(), rows);
+            c.cols.insert(name.into(), cols);
+            c.strides.insert(name.into(), cols);
+        };
+        let eval = |sym: &str, call: &CallSnapshot| {
+            let spec = packs
+                .specs
+                .iter()
+                .find(|s| s.symbol == sym)
+                .unwrap_or_else(|| panic!("missing metal manifest for {sym}"));
+            let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+                panic!("expected PoemConfigure for {sym}");
+            };
+            eval_configure_variants(cfg, call, &dev)
+                .unwrap_or_else(|e| panic!("configure({sym}) errored: {e}"))
+                .unwrap_or_else(|| panic!("configure({sym}) returned None"))
+        };
+        let first_pass = |plan: &ConcreteLaunchPlan| -> LaunchPass {
+            match plan.passes.first() {
+                Some(PassOp::Launch(p)) => p.clone(),
+                other => panic!("expected Launch pass, got {other:?}"),
+            }
+        };
+
+        // --- A. 10 migrated arms.poem fused covers ---
+        // A1. fused.mla_latents_rope (2-pass: mla.metal + rope_neox.metal)
+        let mut c = CallSnapshot {
+            symbol: "fused.mla_latents_rope".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "kv_a", Dtype::Bf16, 8, 576);
+        set_slot(&mut c, "positions", Dtype::I32, 8, 1);
+        set_slot(&mut c, "weight", Dtype::Bf16, 1, 512);
+        set_slot(&mut c, "kv_c", Dtype::Bf16, 8, 512);
+        set_slot(&mut c, "k_pe", Dtype::Bf16, 8, 64);
+        c.attrs.insert("rank".into(), BoundAttr::U32(512));
+        c.attrs.insert("rope_dim".into(), BoundAttr::U32(64));
+        c.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+        c.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+        c.attrs.insert("interleaved".into(), BoundAttr::Bool(false));
+        let plan = eval("fused.mla_latents_rope", &c);
+        assert_eq!(plan.passes.len(), 2);
+        assert_eq!(first_pass(&plan).entry, "mla_latents_bfloat16");
+
+        // A2. fused.index_rope & A3. fused.index_layernorm_rope
+        let mut c = CallSnapshot {
+            symbol: "fused.index_rope".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "q", Dtype::Bf16, 8, 4 * 64);
+        set_slot(&mut c, "positions", Dtype::I32, 8, 1);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 4 * 64);
+        c.attrs.insert("heads".into(), BoundAttr::U32(4));
+        c.attrs.insert("head_dim".into(), BoundAttr::U32(64));
+        c.attrs.insert("rope_dim".into(), BoundAttr::U32(32));
+        c.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
+        assert_eq!(first_pass(&eval("fused.index_rope", &c)).entry, "index_q_rope_bfloat16");
+
+        c.symbol = "fused.index_layernorm_rope".into();
+        set_slot(&mut c, "k", Dtype::Bf16, 8, 64);
+        set_slot(&mut c, "weight", Dtype::F32, 1, 64);
+        set_slot(&mut c, "bias", Dtype::F32, 1, 64);
+        set_slot(&mut c, "k_out", Dtype::Bf16, 8, 64);
+        c.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+        assert_eq!(
+            first_pass(&eval("fused.index_layernorm_rope", &c)).entry,
+            "index_knorm_rope_bfloat16"
+        );
+
+        // A4. fused.hadamard
+        let mut c = CallSnapshot {
+            symbol: "fused.hadamard".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
+        c.attrs.insert("block".into(), BoundAttr::U32(64));
+        assert_eq!(first_pass(&eval("fused.hadamard", &c)).entry, "fwht_simd_bfloat16_n_64");
+
+        // A5-A7. fused.hc_gates, fused.hc_collapse, fused.hc_fold
+        let mut c = CallSnapshot {
+            symbol: "fused.hc_gates".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "mixes", Dtype::F32, 8, 24);
+        set_slot(&mut c, "streams", Dtype::Bf16, 8, 512);
+        set_slot(&mut c, "scale", Dtype::F32, 1, 3);
+        set_slot(&mut c, "base", Dtype::F32, 1, 24);
+        set_slot(&mut c, "x", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "post", Dtype::F32, 8, 4);
+        set_slot(&mut c, "comb", Dtype::F32, 8, 16);
+        c.attrs.insert("independent".into(), BoundAttr::Bool(false));
+        c.attrs.insert("streams".into(), BoundAttr::U32(4));
+        c.attrs.insert("gate_eps".into(), BoundAttr::F32(1e-6));
+        c.attrs.insert("alpha".into(), BoundAttr::F32(0.01));
+        c.attrs.insert("sinkhorn".into(), BoundAttr::U32(20));
+        assert_eq!(first_pass(&eval("fused.hc_gates", &c)).entry, "hc_gates_bfloat16");
+
+        let mut c = CallSnapshot {
+            symbol: "fused.hc_collapse".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "mixes", Dtype::F32, 8, 4);
+        set_slot(&mut c, "streams", Dtype::Bf16, 8, 512);
+        set_slot(&mut c, "scale", Dtype::F32, 1, 1);
+        set_slot(&mut c, "base", Dtype::F32, 1, 4);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
+        c.attrs.insert("streams".into(), BoundAttr::U32(4));
+        c.attrs.insert("hc_eps".into(), BoundAttr::F32(1e-6));
+        assert_eq!(first_pass(&eval("fused.hc_collapse", &c)).entry, "hc_collapse_bfloat16");
+
+        let mut c = CallSnapshot {
+            symbol: "fused.hc_fold".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "streams", Dtype::Bf16, 8, 512);
+        set_slot(&mut c, "post_mix", Dtype::F32, 8, 4);
+        set_slot(&mut c, "comb_mix", Dtype::F32, 8, 16);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 512);
+        assert_eq!(first_pass(&eval("fused.hc_fold", &c)).entry, "hc_fold_bfloat16");
+
+        // A8. fused.norm_gate
+        let mut c = CallSnapshot {
+            symbol: "fused.norm_gate".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "scale", Dtype::Bf16, 1, 128);
+        set_slot(&mut c, "res", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "gate", Dtype::F32, 8, 1);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
+        c.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
+        c.attrs.insert("temperature".into(), BoundAttr::F32(1.0));
+        assert_eq!(first_pass(&eval("fused.norm_gate", &c)).entry, "norm_gate_bfloat16");
+
+        // A9-A10. fused.moe_sigmoid_gate_add & fused.moe_bias_sum
+        let mut c = CallSnapshot {
+            symbol: "fused.moe_sigmoid_gate_add".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "routed", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "shared", Dtype::Bf16, 8, 128);
+        set_slot(&mut c, "gate", Dtype::Bf16, 8, 1);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
+        c.attrs.insert("scalar_gate".into(), BoundAttr::Bool(true));
+        assert_eq!(
+            first_pass(&eval("fused.moe_sigmoid_gate_add", &c)).entry,
+            "shared_expert_combine"
+        );
+
+        let mut c = CallSnapshot {
+            symbol: "fused.moe_bias_sum".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 32, 128);
+        set_slot(&mut c, "bias", Dtype::Bf16, 16, 128);
+        set_slot(&mut c, "routes", Dtype::I32, 8, 4);
+        set_slot(&mut c, "weights", Dtype::F32, 8, 4);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
+        assert_eq!(
+            first_pass(&eval("fused.moe_bias_sum", &c)).entry,
+            "expert_bias_combine"
+        );
+
+        // --- B. Conv domain (conv.grid, conv.cells, conv.group_norm 3-pass, conv.conv3d) ---
+        let mut c = CallSnapshot {
+            symbol: "conv.grid".into(),
+            bucket_rows: 2,
+            ..Default::default()
+        };
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "y", Dtype::I32, 2, 4);
+        c.attrs.insert("kind".into(), BoundAttr::U32(0));
+        c.attrs.insert("a0".into(), BoundAttr::U32(3));
+        c.attrs.insert("a1".into(), BoundAttr::U32(3));
+        c.attrs.insert("a2".into(), BoundAttr::U32(3));
+        c.attrs.insert("b0".into(), BoundAttr::U32(1));
+        c.attrs.insert("b1".into(), BoundAttr::U32(1));
+        c.attrs.insert("b2".into(), BoundAttr::U32(1));
+        assert_eq!(first_pass(&eval("conv.grid", &c)).entry, "grid_rule");
+
+        let mut c = CallSnapshot {
+            symbol: "conv.cells".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "tgrid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "positions", Dtype::I32, 8, 1);
+        set_slot(&mut c, "y", Dtype::F32, 8, 6);
+        c.attrs.insert("axis".into(), BoundAttr::U32(2));
+        let pass = first_pass(&eval("conv.cells", &c));
+        assert_eq!(pass.entry, "cells");
+        assert!(pass.args.iter().any(|a| matches!(a, LaunchArg::GridBase { index: 0 })));
+
+        let mut c = CallSnapshot {
+            symbol: "conv.group_norm".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "weight", Dtype::F32, 1, 64);
+        set_slot(&mut c, "bias", Dtype::F32, 1, 64);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 64);
+        c.attrs.insert("groups".into(), BoundAttr::U32(4));
+        c.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
+        c.attrs.insert("silu".into(), BoundAttr::Bool(false));
+        let plan = eval("conv.group_norm", &c);
+        assert_eq!(plan.passes.len(), 3);
+        assert!(plan.scratch_bytes > 0);
+        assert_eq!(first_pass(&plan).entry, "group_norm_stats_bfloat16");
+
+        let mut c = CallSnapshot {
+            symbol: "conv.conv3d".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 16, 32);
+        set_slot(&mut c, "grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "w", Dtype::Bf16, 32, 27 * 32);
+        set_slot(&mut c, "y_grid", Dtype::I32, 2, 4);
+        set_slot(&mut c, "y", Dtype::Bf16, 16, 32);
+        c.attrs.insert("kt".into(), BoundAttr::U32(3));
+        c.attrs.insert("kh".into(), BoundAttr::U32(3));
+        c.attrs.insert("kw".into(), BoundAttr::U32(3));
+        c.attrs.insert("st".into(), BoundAttr::U32(1));
+        c.attrs.insert("sh".into(), BoundAttr::U32(1));
+        c.attrs.insert("sw".into(), BoundAttr::U32(1));
+        assert_eq!(first_pass(&eval("conv.conv3d", &c)).entry, "conv3d_bfloat16");
+
+        // --- C. Attention domain (kv_append BF16+Q8, paged BF16+Q8, pool_boundary) ---
+        let mut c = CallSnapshot {
+            symbol: "attn.kv_append".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut c, "k", Dtype::Bf16, 4, 256);
+        set_slot(&mut c, "v", Dtype::Bf16, 4, 256);
+        set_slot(&mut c, "cache", Dtype::Bf16, 16, 256);
+        set_slot(&mut c, "write_page", Dtype::U32, 4, 1);
+        set_slot(&mut c, "write_offset", Dtype::U32, 4, 1);
+        c.tuning.insert("kv_page_size".into(), BoundAttr::U32(16));
+        c.tuning.insert("kv_head_stride".into(), BoundAttr::U32(128));
+        c.tuning.insert("kv_seq_stride".into(), BoundAttr::U32(256));
+        c.tuning.insert("kv_q8".into(), BoundAttr::Bool(false));
+        c.tuning.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        c.tuning.insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
+        let pass = first_pass(&eval("attn.kv_append", &c));
+        assert_eq!(pass.entry, "kv_append_paged_bfloat16");
+        assert_eq!(pass.page_strides_slot.as_deref(), Some("cache"));
+
+        c.tuning.insert("kv_q8".into(), BoundAttr::Bool(true));
+        let pass = first_pass(&eval("attn.kv_append", &c));
+        assert_eq!(pass.entry, "kv_append_paged_q8");
+        assert_eq!(pass.page_strides_slot.as_deref(), Some("cache"));
+
+        let mut c = CallSnapshot {
+            symbol: "attn.paged".into(),
+            bucket_rows: 2,
+            ..Default::default()
+        };
+        set_slot(&mut c, "q", Dtype::Bf16, 2, 8 * 128);
+        set_slot(&mut c, "cache", Dtype::Bf16, 16, 2 * 128);
+        set_slot(&mut c, "plan", Dtype::I32, 2, 1);
+        set_slot(&mut c, "o", Dtype::Bf16, 2, 8 * 128);
+        c.attrs.insert("is_decode".into(), BoundAttr::Bool(true));
+        c.attrs.insert("kv_heads".into(), BoundAttr::U32(2));
+        c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("sm_scale".into(), BoundAttr::F32(0.08838835));
+        c.attrs.insert("window".into(), BoundAttr::U32(0));
+        c.attrs.insert("causal".into(), BoundAttr::Bool(true));
+        c.attrs.insert("use_mma".into(), BoundAttr::Bool(false));
+        c.tuning.insert("kv_q8".into(), BoundAttr::Bool(false));
+        c.tuning.insert("kv_page_size".into(), BoundAttr::U32(16));
+        c.tuning.insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+        c.tuning.insert("kv_values_dtype".into(), BoundAttr::Str("bf16".into()));
+        c.tuning.insert("kv_keys_width".into(), BoundAttr::U32(2 * 128));
+        c.tuning.insert("kv_values_width".into(), BoundAttr::U32(2 * 128));
+        c.tuning.insert("kv_head_stride".into(), BoundAttr::U32(128));
+        c.tuning.insert("kv_seq_stride".into(), BoundAttr::U32(256));
+        let pass = first_pass(&eval("attn.paged", &c));
+        assert_eq!(pass.entry, "sdpa_paged_decode_bfloat16_d_128");
+        assert_eq!(pass.page_strides_slot.as_deref(), Some("cache"));
+
+        c.tuning.insert("kv_q8".into(), BoundAttr::Bool(true));
+        let pass = first_pass(&eval("attn.paged", &c));
+        assert_eq!(pass.entry, "q8_decode_bfloat16_d_128");
+
+        let mut c = CallSnapshot {
+            symbol: "attn.pool_boundary".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut c, "positions", Dtype::I32, 4, 1);
+        set_slot(&mut c, "row_valid", Dtype::U8, 4, 1);
+        set_slot(&mut c, "boundary_pos", Dtype::I32, 4, 1);
+        set_slot(&mut c, "boundary_req", Dtype::I32, 4, 1);
+        set_slot(&mut c, "boundary_rope", Dtype::I32, 4, 1);
+        c.attrs.insert("ratio".into(), BoundAttr::U32(2));
+        c.attrs.insert("rows".into(), BoundAttr::U32(4));
+        c.attrs.insert("is_step".into(), BoundAttr::Bool(true));
+        c.attrs.insert("num_requests".into(), BoundAttr::U32(4));
+        let pass = first_pass(&eval("attn.pool_boundary", &c));
+        assert_eq!(pass.entry, "pool_boundary_decode");
+        assert!(pass.args.iter().any(|a| matches!(a, LaunchArg::ExtraPtr)));
+
+        // --- D. SSM domain (causal_conv1d step + chunked, 2-pass mamba2) ---
+        let mut c = CallSnapshot {
+            symbol: "ssm.causal_conv1d".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 4, 128);
+        set_slot(&mut c, "weight", Dtype::Bf16, 128, 4);
+        set_slot(&mut c, "state", Dtype::F32, 4, 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 4, 128);
+        c.attrs.insert("conv_width".into(), BoundAttr::U32(4));
+        c.attrs.insert("dilation".into(), BoundAttr::U32(1));
+        c.attrs.insert("residual".into(), BoundAttr::Bool(false));
+        c.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+        c.attrs.insert("lanes".into(), BoundAttr::U32(0));
+        c.attrs.insert("atoms".into(), BoundAttr::U32(1));
+        c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+        c.attrs.insert("vec8_ok".into(), BoundAttr::Bool(true));
+        assert_eq!(
+            first_pass(&eval("ssm.causal_conv1d", &c)).entry,
+            "causal_conv1d_bfloat16"
+        );
+        c.attrs.insert("chunked".into(), BoundAttr::Bool(true));
+        c.attrs.insert("lanes".into(), BoundAttr::U32(2));
+        assert_eq!(
+            first_pass(&eval("ssm.causal_conv1d", &c)).entry,
+            "causal_conv1d_chunked_x4_bfloat16"
+        );
+
+        let mut c = CallSnapshot {
+            symbol: "ssm.mamba2".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut c, "xbc", Dtype::Bf16, 4, 256 + 2 * 128);
+        set_slot(&mut c, "dt", Dtype::Bf16, 4, 4);
+        set_slot(&mut c, "z", Dtype::Bf16, 4, 256);
+        set_slot(&mut c, "a_log", Dtype::F32, 1, 4);
+        set_slot(&mut c, "dt_bias", Dtype::F32, 1, 4);
+        set_slot(&mut c, "d", Dtype::F32, 1, 4);
+        set_slot(&mut c, "norm", Dtype::Bf16, 1, 256);
+        set_slot(&mut c, "state", Dtype::F32, 4, 256 * 128);
+        set_slot(&mut c, "y", Dtype::Bf16, 4, 256);
+        c.attrs.insert("heads".into(), BoundAttr::U32(4));
+        c.attrs.insert("groups".into(), BoundAttr::U32(1));
+        c.attrs.insert("state_dim".into(), BoundAttr::U32(128));
+        c.attrs.insert("eps".into(), BoundAttr::F32(1e-5));
+        c.attrs.insert("chunked".into(), BoundAttr::Bool(false));
+        c.attrs.insert("lanes".into(), BoundAttr::U32(0));
+        c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
+        let plan = eval("ssm.mamba2", &c);
+        assert_eq!(plan.passes.len(), 2);
+        assert_eq!(first_pass(&plan).entry, "mamba2_step_bfloat16");
+
+        // --- E. Linear / Quantized / MoE domain ---
+        let mut c = CallSnapshot {
+            symbol: "linear.moe_route".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut c, "logits", Dtype::Bf16, 4, 16);
+        set_slot(&mut c, "routes", Dtype::I32, 4, 2);
+        set_slot(&mut c, "weights", Dtype::F32, 4, 2);
+        c.attrs.insert("score_kind".into(), BoundAttr::Str("softmax".into()));
+        c.attrs.insert("experts".into(), BoundAttr::U32(16));
+        c.attrs.insert("top_k".into(), BoundAttr::U32(2));
+        c.attrs.insert("renormalize".into(), BoundAttr::Bool(true));
+        c.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
+        c.attrs.insert("sink".into(), BoundAttr::F32(0.0));
+        c.attrs.insert("vocab".into(), BoundAttr::U32(0));
+        assert_eq!(
+            first_pass(&eval("linear.moe_route", &c)).entry,
+            "router_topk_f32w_bfloat16"
+        );
+
+        c.attrs.insert("score_kind".into(), BoundAttr::Str("sigmoid".into()));
+        assert_eq!(
+            first_pass(&eval("linear.moe_route", &c)).entry,
+            "router_topk_sigmoid"
+        );
+
+        let mut c = CallSnapshot {
+            symbol: "linear.lora_correct".into(),
+            bucket_rows: 4,
+            ..Default::default()
+        };
+        set_slot(&mut c, "x", Dtype::Bf16, 4, 64);
+        set_slot(&mut c, "bank_a", Dtype::I64, 4, 1);
+        set_slot(&mut c, "bank_b", Dtype::I64, 4, 1);
+        set_slot(&mut c, "routes", Dtype::I32, 4, 1);
+        set_slot(&mut c, "y_out", Dtype::Bf16, 4, 128);
+        c.attrs.insert("rank".into(), BoundAttr::U32(8));
+        c.attrs.insert("seg_count".into(), BoundAttr::U32(1));
+        c.attrs.insert("seg_cap".into(), BoundAttr::U32(1));
+        c.attrs.insert("seg_max_rows".into(), BoundAttr::U32(4));
+        assert_eq!(
+            first_pass(&eval("linear.lora_correct", &c)).entry,
+            "lora_correct"
+        );
+
+        // linear.matmul: dense gemv + quantized affine QMV + PTQ1_0
+        let mut c = CallSnapshot {
+            symbol: "linear.matmul".into(),
+            bucket_rows: 1,
+            ..Default::default()
+        };
+        set_slot(&mut c, "act", Dtype::Bf16, 1, 256);
+        set_slot(&mut c, "w", Dtype::Bf16, 512, 256);
+        set_slot(&mut c, "y", Dtype::Bf16, 1, 512);
+        c.attrs.insert("logits".into(), BoundAttr::Bool(false));
+        c.attrs.insert("few_rows".into(), BoundAttr::Bool(false));
+        c.attrs.insert("use_mpp".into(), BoundAttr::Bool(false));
+        c.attrs.insert("use_qmv_fast".into(), BoundAttr::Bool(true));
+        assert_eq!(
+            first_pass(&eval("linear.matmul", &c)).entry,
+            "dense_gemv_t_ksplit_bfloat16"
+        );
+
+        c.tuning.insert("bank_bits".into(), BoundAttr::U32(4));
+        c.tuning.insert("bank_group".into(), BoundAttr::U32(64));
+        c.tuning.insert("bank_affine".into(), BoundAttr::Bool(true));
+        c.tuning.insert("bank_ld".into(), BoundAttr::U32(256));
+        c.tuning.insert("bank_has_mpp".into(), BoundAttr::Bool(false));
+        c.tuning.insert("bank_scales_dtype".into(), BoundAttr::Str("bf16".into()));
+        assert_eq!(
+            first_pass(&eval("linear.matmul", &c)).entry,
+            "affine_qmv_fast_bfloat16_gs_64_b_4"
+        );
+
+        c.tuning.insert("bank_codes_dtype".into(), BoundAttr::Str("ptq1_0".into()));
+        c.tuning.insert("bank_bits".into(), BoundAttr::U32(1));
+        c.tuning.insert("bank_group".into(), BoundAttr::U32(0));
+        c.tuning.insert("bank_affine".into(), BoundAttr::Bool(false));
+        c.tuning.insert("bank_scales_dtype".into(), BoundAttr::Str("f32".into()));
+        assert_eq!(
+            first_pass(&eval("linear.matmul", &c)).entry,
+            "ptq1_0_qmv_bfloat16"
+        );
+
+        // --- F. Gather, Elemwise, Sampling additions ---
+        let mut c = CallSnapshot {
+            symbol: "gather.embed".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "ids", Dtype::I32, 8, 1);
+        set_slot(&mut c, "table", Dtype::Bf16, 128, 64);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 64);
+        c.attrs.insert("mode".into(), BoundAttr::U32(0));
+        c.attrs.insert("vocab".into(), BoundAttr::U32(128));
+        c.attrs.insert("concat".into(), BoundAttr::Bool(false));
+        assert_eq!(first_pass(&eval("gather.embed", &c)).entry, "embed_bfloat16");
+
+        c.attrs.insert("mode".into(), BoundAttr::U32(1));
+        c.attrs.insert("band".into(), BoundAttr::U32(64));
+        c.attrs.insert("vocab_offset".into(), BoundAttr::U32(64));
+        assert_eq!(
+            first_pass(&eval("gather.embed", &c)).entry,
+            "embed_vocab_shard_bfloat16"
+        );
+
+        c.attrs.insert("mode".into(), BoundAttr::U32(2));
+        c.tuning.insert("bank_bits".into(), BoundAttr::U32(4));
+        c.tuning.insert("bank_group".into(), BoundAttr::U32(64));
+        c.tuning.insert("bank_affine".into(), BoundAttr::Bool(true));
+        assert_eq!(
+            first_pass(&eval("gather.embed", &c)).entry,
+            "embed_gather_mb_4bit_bfloat16_gs_64_b_4"
+        );
+
+        let mut c = CallSnapshot {
+            symbol: "elemwise.relative_bucket_bias".into(),
+            bucket_rows: 8,
+            ..Default::default()
+        };
+        set_slot(&mut c, "embedding", Dtype::Bf16, 32, 8);
+        set_slot(&mut c, "y", Dtype::F32, 8, 31);
+        c.attrs.insert("max_len".into(), BoundAttr::U32(16));
+        c.attrs.insert("num_buckets".into(), BoundAttr::U32(32));
+        c.attrs.insert("bidirectional".into(), BoundAttr::Bool(true));
+        c.attrs.insert("log_ratio".into(), BoundAttr::F32(2.7725887));
+        assert_eq!(
+            first_pass(&eval("elemwise.relative_bucket_bias", &c)).entry,
+            "relative_bucket_bias_bfloat16"
+        );
+
+        let mut c = CallSnapshot {
+            symbol: "sampling.selector_walk".into(),
+            bucket_rows: 16,
+            ..Default::default()
+        };
+        set_slot(&mut c, "cand", Dtype::I32, 16, 8);
+        set_slot(&mut c, "unary", Dtype::F32, 16, 8);
+        set_slot(&mut c, "hp", Dtype::Bf16, 16, 64);
+        set_slot(&mut c, "tokens", Dtype::I32, 16, 1);
+        set_slot(&mut c, "pred", Dtype::Bf16, 128, 64);
+        set_slot(&mut c, "succ", Dtype::Bf16, 128, 64);
+        set_slot(&mut c, "picks", Dtype::I32, 16, 1);
+        c.attrs.insert("first".into(), BoundAttr::U32(1));
+        c.attrs.insert("lanes".into(), BoundAttr::U32(4));
+        let pass = first_pass(&eval("sampling.selector_walk", &c));
+        assert_eq!(pass.entry, "selector_walk_bfloat16");
+        assert!(pass.args.iter().any(|a| matches!(a, LaunchArg::RaggedIndptr { .. })));
     }
 }

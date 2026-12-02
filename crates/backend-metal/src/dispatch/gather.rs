@@ -128,16 +128,60 @@ impl Run<'_> {
                 concat: false,
                 ..
             } => match self.banked(*table)? {
-                Some(bank) => gather::embed_gather_mb_4bit(
-                    self.ctx(),
-                    self.tensor(*ids)?,
-                    bank,
-                    self.bank_rows(*table),
-                    *vocab,
-                    self.tensor(*y)?,
-                ),
+                Some(bank) => {
+                    if self.bank_rows(*table).is_none()
+                        && self.try_gather_primitive(
+                            "gather.embed",
+                            vec![Some(*ids), Some(*table), None],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(2),
+                                poem_ir::BoundAttr::U32(*vocab),
+                                poem_ir::BoundAttr::Bool(false),
+                                poem_ir::BoundAttr::Bool(true),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(bank.group),
+                                poem_ir::BoundAttr::U32(bank.bits),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                            ],
+                        )?
+                    {
+                        return Ok(());
+                    }
+                    gather::embed_gather_mb_4bit(
+                        self.ctx(),
+                        self.tensor(*ids)?,
+                        bank,
+                        self.bank_rows(*table),
+                        *vocab,
+                        self.tensor(*y)?,
+                    )
+                }
                 // A tensor-parallel rank's band of a vocab-split table.
                 None if self.row_table(*table).is_none() && self.tensor(*table)?.rows < *vocab => {
+                    let local = self.tensor(*table)?.rows;
+                    let offset = self.tp_rank().saturating_mul(local);
+                    if self.try_gather_primitive(
+                        "gather.embed",
+                        vec![Some(*ids), Some(*table), None],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(1),
+                            poem_ir::BoundAttr::U32(*vocab),
+                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::U32(offset),
+                            poem_ir::BoundAttr::U32(local),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
                     gather::embed_vocab_shard(
                         self.ctx(),
                         self.tensor(*ids)?,
@@ -146,14 +190,37 @@ impl Run<'_> {
                         self.tensor(*y)?,
                     )
                 }
-                None => gather::embed_tabled(
-                    self.ctx(),
-                    self.tensor(*ids)?,
-                    self.tensor(*table)?,
-                    self.row_table(*table),
-                    *vocab,
-                    self.tensor(*y)?,
-                ),
+                None => {
+                    if self.row_table(*table).is_none()
+                        && self.try_gather_primitive(
+                            "gather.embed",
+                            vec![Some(*ids), Some(*table), None],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(*vocab),
+                                poem_ir::BoundAttr::Bool(false),
+                                poem_ir::BoundAttr::Bool(true),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                            ],
+                        )?
+                    {
+                        return Ok(());
+                    }
+                    gather::embed_tabled(
+                        self.ctx(),
+                        self.tensor(*ids)?,
+                        self.tensor(*table)?,
+                        self.row_table(*table),
+                        *vocab,
+                        self.tensor(*y)?,
+                    )
+                }
             },
             Gather::Embed {
                 scales: Some(_),
@@ -174,6 +241,25 @@ impl Run<'_> {
             } => match self.banked(*table)? {
                 Some(bank) => {
                     let guard = bank.codes.rows.min(*vocab);
+                    if self.try_gather_primitive(
+                        "gather.embed",
+                        vec![Some(*ids), Some(*table), None],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(2),
+                            poem_ir::BoundAttr::U32(guard),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(bank.group),
+                            poem_ir::BoundAttr::U32(bank.bits),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
                     gather::embed_concat_mb_4bit(
                         self.ctx(),
                         self.tensor(*ids)?,
@@ -185,6 +271,25 @@ impl Run<'_> {
                 None => {
                     let plane = self.tensor(*table)?;
                     let guard = plane.rows.min(*vocab);
+                    if self.try_gather_primitive(
+                        "gather.embed",
+                        vec![Some(*ids), Some(*table), None],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(guard),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )? {
+                        return Ok(());
+                    }
                     gather::embed_concat(
                         self.ctx(),
                         self.tensor(*ids)?,
@@ -363,26 +468,46 @@ impl Run<'_> {
                 groups,
                 lanes,
                 y,
-            } => crate::kernels_metal::conv::rule::group_first(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*csr)?,
-                self.tensor(*groups)?,
-                self.tensor(*lanes)?,
-                self.tensor(*y)?,
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.group_first",
+                    vec![Some(*x), Some(*csr), Some(*groups), Some(*lanes)],
+                    vec![Some(*y)],
+                    vec![],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_metal::conv::rule::group_first(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*csr)?,
+                    self.tensor(*groups)?,
+                    self.tensor(*lanes)?,
+                    self.tensor(*y)?,
+                )
+            }
             Gather::GroupRows {
                 csr,
                 groups,
                 lanes,
                 y,
-            } => crate::kernels_metal::conv::rule::group_rows(
-                self.ctx(),
-                self.tensor(*csr)?,
-                self.tensor(*groups)?,
-                self.tensor(*lanes)?,
-                self.tensor(*y)?,
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.group_rows",
+                    vec![Some(*csr), Some(*groups), Some(*lanes)],
+                    vec![Some(*y)],
+                    vec![],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_metal::conv::rule::group_rows(
+                    self.ctx(),
+                    self.tensor(*csr)?,
+                    self.tensor(*groups)?,
+                    self.tensor(*lanes)?,
+                    self.tensor(*y)?,
+                )
+            }
             Gather::ConcatCols { xs, y } => {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x0 = self.tensor(xs[0])?;
@@ -465,28 +590,75 @@ impl Run<'_> {
                 scales: None,
                 concat: false,
                 ..
-            } => gather::embed_weighted(
-                self.ctx(),
-                self.tensor(*ids)?,
-                self.tensor(*weights)?,
-                self.tensor(*table)?,
-                *vocab,
-                self.tensor(*y)?,
-            ),
+            } => {
+                if self.try_gather_primitive(
+                    "gather.embed",
+                    vec![Some(*ids), Some(*table), Some(*weights)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(3),
+                        poem_ir::BoundAttr::U32(*vocab),
+                        poem_ir::BoundAttr::Bool(false),
+                        poem_ir::BoundAttr::Bool(true),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                gather::embed_weighted(
+                    self.ctx(),
+                    self.tensor(*ids)?,
+                    self.tensor(*weights)?,
+                    self.tensor(*table)?,
+                    *vocab,
+                    self.tensor(*y)?,
+                )
+            }
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
-            Gather::PackRows { x, perm, y } => gather::pack_rows(
-                self.ctx(),
-                self.uncut(*x)?,
-                self.tensor(*perm)?,
-                self.tensor(*y)?,
-            ),
-            Gather::UnpackRows { x, perm, y } => gather::unpack_rows(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*perm)?,
-                self.uncut(*y)?,
-            ),
+            Gather::PackRows { x, perm, y } => {
+                if self.try_gather_primitive(
+                    "gather.pack_rows",
+                    vec![Some(*x), Some(*perm)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Bool(true),
+                        poem_ir::BoundAttr::Bool(true),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                gather::pack_rows(
+                    self.ctx(),
+                    self.uncut(*x)?,
+                    self.tensor(*perm)?,
+                    self.tensor(*y)?,
+                )
+            }
+            Gather::UnpackRows { x, perm, y } => {
+                if self.try_gather_primitive(
+                    "gather.unpack_rows",
+                    vec![Some(*x), Some(*perm)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Bool(true),
+                        poem_ir::BoundAttr::Bool(true),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                gather::unpack_rows(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*perm)?,
+                    self.uncut(*y)?,
+                )
+            }
             Gather::Rows { x, rows, y } => {
                 if self.try_gather_primitive(
                     "gather.rows",

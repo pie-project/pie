@@ -244,10 +244,6 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 || (spec.stage == poem_ir::KernelStage::PostChain && !spec.may_decline)
         });
     }
-    #[cfg(feature = "rocm")]
-    {
-        boot.trace = crate::split_arm::split_into_arms(boot.trace.clone());
-    }
     let had_single_token = boot
         .trace
         .facts
@@ -285,6 +281,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             prepares = rep.prepares.len(),
             "desugared RegimeSplits to Guard + Def::Merge"
         );
+    }
+    // An arm's own copy of the unguarded chain it shares with its twin,
+    // over the desugared arms (`split_arm::ARM_CLONES`).
+    #[cfg(feature = "rocm")]
+    if crate::split_arm::ARM_CLONES {
+        boot.trace = crate::split_arm::clone_shared_into_arms(boot.trace.clone());
     }
     let locked_benefits = std::collections::BTreeMap::new();
     boot.trace = poem_compiler::fuse::select::annotate_specs_where(

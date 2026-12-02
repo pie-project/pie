@@ -1,0 +1,533 @@
+# WebGPU WGSL Convolution & Resampling Kernel Manifest (`kernels/wgpu/conv/conv.poem`).
+# Direct Tier-1 primitive dispatch for all 10 `conv.*` ops (all <= 6 storage buffers,
+# <= 16 KB workgroup memory).
+
+WGPU_MAX_WORKGROUP_MEM = 16384
+
+def _wgpu_ok(dev, bufs, smem):
+    return dev.max_storage_buffers >= bufs and dev.max_smem >= smem and smem <= WGPU_MAX_WORKGROUP_MEM
+
+def _wgpu_row_grid(lanes, rows, group):
+    span = rows if rows < 65535 else 65535
+    if span < 1:
+        span = 1
+    gx = (lanes + group - 1) // group
+    gz = (rows + span - 1) // span
+    return ([gx, span, gz], span)
+
+# 1. conv.grid (2 bufs)
+def _wgpu_conv_grid(call, dev):
+    if not _wgpu_ok(dev, 2, 0):
+        return None
+    if call.dtype("grid") != dtype.i32 or call.dtype("y") != dtype.i32:
+        return None
+    clips = call.rows("grid")
+    if clips <= 0 or call.cols("grid") != 4 or call.rows("y") != clips or call.cols("y") != 4:
+        return None
+    return launch(
+        source = "../../include/slang_common/conv/rule.slang",
+        entry = "conv_rule",
+        grid = [1, 1, 1],
+        block = [1, 1, 1],
+        args = [
+            IN("grid"),
+            OUT("y"),
+            i32_val(call.attr("kind", 0)),
+            i32_val(call.attr("a0", 1)),
+            i32_val(call.attr("a1", 1)),
+            i32_val(call.attr("a2", 1)),
+            i32_val(call.attr("b0", 1)),
+            i32_val(call.attr("b1", 1)),
+            i32_val(call.attr("b2", 1)),
+            i32_val(call.attr("c0", 0)),
+            i32_val(call.attr("c1", 0)),
+            i32_val(call.attr("c2", 0)),
+            i32_val(call.attr("d0", 0)),
+            i32_val(call.attr("d1", 0)),
+            i32_val(call.attr("d2", 0)),
+            i32_val(call.attr("flag", 0)),
+            i32_val(clips),
+        ],
+    )
+
+kernel(
+    "conv.grid",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["grid"],
+    outs = ["y"],
+    attrs = ["kind", "a0", "a1", "a2", "b0", "b1", "b2", "c0", "c1", "c2", "d0", "d1", "d2", "flag"],
+    variants = [variant(when = {"grid.dtype": dtype.i32}, configure = _wgpu_conv_grid)],
+)
+
+# 2. conv.cells (3 bufs)
+def _wgpu_conv_cells(call, dev):
+    if not _wgpu_ok(dev, 3, 0):
+        return None
+    if call.dtype("tgrid") != dtype.i32 or call.dtype("positions") != dtype.i32 or call.dtype("y") != dtype.f32:
+        return None
+    clips = call.rows("tgrid")
+    axis = call.attr("axis", 0)
+    y_rows = call.rows("y")
+    y_w = call.cols("y")
+    want_w = (axis if axis > 2 else 2) + 4
+    if clips <= 0 or call.cols("tgrid") != 4 or y_rows <= 0 or y_w != want_w:
+        return None
+    return launch(
+        source = "../../include/slang_common/conv/cells.slang",
+        entry = "conv_cells_rows",
+        grid = [(y_rows + 63) // 64, 1, 1],
+        block = [64, 1, 1],
+        args = [IN("tgrid"), IN("positions"), OUT("y"), clips, axis, y_w, y_rows, GRID_BASE(0)],
+    )
+
+kernel(
+    "conv.cells",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["tgrid", "positions"],
+    outs = ["y"],
+    attrs = ["axis"],
+    variants = [variant(when = {"tgrid.dtype": dtype.i32}, configure = _wgpu_conv_cells)],
+)
+
+def _wgpu_resample_dt(dt):
+    if dt == dtype.bf16:
+        return "bf16"
+    if dt == dtype.f32:
+        return "f32"
+    return None
+
+# 3. conv.upsample (4 bufs)
+def _wgpu_conv_upsample(call, dev):
+    if not _wgpu_ok(dev, 4, 0):
+        return None
+    suf = _wgpu_resample_dt(call.dtype("y"))
+    if suf == None or call.dtype("x") != call.dtype("y"):
+        return None
+    if call.dtype("grid") != dtype.i32 or call.dtype("y_grid") != dtype.i32:
+        return None
+    clips = call.rows("grid")
+    y_rows = call.rows("y")
+    y_w = call.cols("y")
+    if clips <= 0 or call.cols("grid") != 4 or call.rows("y_grid") != clips or call.cols("y_grid") != 4:
+        return None
+    if y_rows <= 0 or y_w <= 0 or call.cols("x") != y_w:
+        return None
+    if suf == "bf16" and y_w % 2 != 0:
+        return None
+    g, span = _wgpu_row_grid((y_w + 1) // 2, y_rows, 256)
+    return launch(
+        source = "../../include/slang_common/conv/resample.slang",
+        entry = "conv_resample_upsample_{}".format(suf),
+        grid = g,
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            IN("grid"),
+            OUT("y"),
+            IN("y_grid"),
+            y_w,
+            clips,
+            call.attr("ft", 1),
+            call.attr("fh", 1),
+            call.attr("fw", 1),
+            1 if call.attr("keep_first", False) else 0,
+            y_rows,
+            span,
+            GRID_BASE(0),
+            GRID_BASE(1),
+        ],
+    )
+
+kernel(
+    "conv.upsample",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["ft", "fh", "fw", "keep_first"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_conv_upsample),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_conv_upsample),
+    ],
+)
+
+# 4 & 5. conv.pixel_shuffle & conv.unpatchify (4 bufs)
+def _wgpu_conv_shuffle(call, dev):
+    if not _wgpu_ok(dev, 4, 0):
+        return None
+    suf = _wgpu_resample_dt(call.dtype("y"))
+    if suf == None or call.dtype("x") != call.dtype("y"):
+        return None
+    if call.dtype("grid") != dtype.i32 or call.dtype("y_grid") != dtype.i32:
+        return None
+    clips = call.rows("grid")
+    y_rows = call.rows("y")
+    y_w = call.cols("y")
+    r1 = call.attr("r1", 1)
+    r2 = call.attr("r2", 1)
+    r3 = call.attr("r3", 1)
+    block = r1 * r2 * r3
+    if clips <= 0 or call.cols("grid") != 4 or call.rows("y_grid") != clips or call.cols("y_grid") != 4:
+        return None
+    if y_rows <= 0 or y_w <= 0 or block <= 0 or call.cols("x") != y_w * block:
+        return None
+    if suf == "bf16" and y_w % 2 != 0:
+        return None
+    g, span = _wgpu_row_grid((y_w + 1) // 2, y_rows, 256)
+    return launch(
+        source = "../../include/slang_common/conv/resample.slang",
+        entry = "conv_resample_shuffle_{}".format(suf),
+        grid = g,
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            IN("grid"),
+            OUT("y"),
+            IN("y_grid"),
+            y_w,
+            clips,
+            r1,
+            r2,
+            r3,
+            call.attr("trim_t", 0),
+            y_rows,
+            span,
+            GRID_BASE(0),
+            GRID_BASE(1),
+        ],
+    )
+
+kernel(
+    "conv.pixel_shuffle",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["r1", "r2", "r3", "trim_t"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_conv_shuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_conv_shuffle),
+    ],
+)
+
+kernel(
+    "conv.unpatchify",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["r1", "r2", "r3", "trim_t"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_conv_shuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_conv_shuffle),
+    ],
+)
+
+# 6 & 7. conv.pixel_unshuffle & conv.patchify (4 bufs)
+def _wgpu_conv_unshuffle(call, dev):
+    if not _wgpu_ok(dev, 4, 0):
+        return None
+    suf = _wgpu_resample_dt(call.dtype("y"))
+    if suf == None or call.dtype("x") != call.dtype("y"):
+        return None
+    if call.dtype("grid") != dtype.i32 or call.dtype("y_grid") != dtype.i32:
+        return None
+    clips = call.rows("grid")
+    y_rows = call.rows("y")
+    x_w = call.cols("x")
+    y_w = call.cols("y")
+    r1 = call.attr("r1", 1)
+    r2 = call.attr("r2", 1)
+    r3 = call.attr("r3", 1)
+    block = r1 * r2 * r3
+    if clips <= 0 or call.cols("grid") != 4 or call.rows("y_grid") != clips or call.cols("y_grid") != 4:
+        return None
+    if y_rows <= 0 or x_w <= 0 or block <= 0 or y_w != x_w * block:
+        return None
+    if suf == "bf16" and y_w % 2 != 0:
+        return None
+    g, span = _wgpu_row_grid((y_w + 1) // 2, y_rows, 256)
+    return launch(
+        source = "../../include/slang_common/conv/resample.slang",
+        entry = "conv_resample_unshuffle_{}".format(suf),
+        grid = g,
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            IN("grid"),
+            OUT("y"),
+            IN("y_grid"),
+            x_w,
+            clips,
+            r1,
+            r2,
+            r3,
+            y_rows,
+            span,
+            GRID_BASE(0),
+            GRID_BASE(1),
+        ],
+    )
+
+kernel(
+    "conv.pixel_unshuffle",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["r1", "r2", "r3"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_conv_unshuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_conv_unshuffle),
+    ],
+)
+
+kernel(
+    "conv.patchify",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["r1", "r2", "r3"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_conv_unshuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_conv_unshuffle),
+    ],
+)
+
+# 8. conv.avg_down (4 bufs)
+def _wgpu_conv_avg_down(call, dev):
+    if not _wgpu_ok(dev, 4, 0):
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    if call.dtype("grid") != dtype.i32 or call.dtype("y_grid") != dtype.i32:
+        return None
+    clips = call.rows("grid")
+    y_rows = call.rows("y")
+    x_w = call.cols("x")
+    y_w = call.cols("y")
+    r1 = call.attr("r1", 1)
+    r2 = call.attr("r2", 1)
+    r3 = call.attr("r3", 1)
+    group = call.attr("group", 0)
+    block = r1 * r2 * r3
+    if clips <= 0 or call.cols("grid") != 4 or call.rows("y_grid") != clips or call.cols("y_grid") != 4:
+        return None
+    if y_rows <= 0 or x_w <= 0 or group <= 0 or block <= 0 or block % group != 0:
+        return None
+    if y_w != x_w * (block // group) or y_w % 2 != 0:
+        return None
+    g, span = _wgpu_row_grid(y_w // 2, y_rows, 256)
+    return launch(
+        source = "../../include/slang_common/conv/resample.slang",
+        entry = "conv_resample_avg_down_bf16",
+        grid = g,
+        block = [256, 1, 1],
+        args = [
+            IN("x"),
+            IN("grid"),
+            OUT("y"),
+            IN("y_grid"),
+            x_w,
+            clips,
+            r1,
+            r2,
+            r3,
+            group,
+            y_rows,
+            span,
+            GRID_BASE(0),
+            GRID_BASE(1),
+        ],
+    )
+
+kernel(
+    "conv.avg_down",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["r1", "r2", "r3", "group"],
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_conv_avg_down)],
+)
+
+# 9. conv.group_norm (3 passes, max 6 bufs)
+def _wgpu_conv_group_norm(call, dev):
+    if not _wgpu_ok(dev, 6, 4096):
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16 or call.dtype("grid") != dtype.i32:
+        return None
+    if call.dtype("weight") != dtype.f32 or call.dtype("bias") != dtype.f32:
+        return None
+    clips = call.rows("grid")
+    channels = call.cols("x")
+    rows = call.rows("x")
+    groups = call.attr("groups", 0)
+    if clips <= 0 or call.cols("grid") != 4 or rows <= 0 or channels <= 0 or channels % 2 != 0:
+        return None
+    if groups <= 0 or channels % groups != 0 or call.rows("y") != rows or call.cols("y") != channels:
+        return None
+    splits = 32
+    partials_bytes = clips * splits * groups * 4 * 4
+    stats_bytes = clips * groups * 2 * 4
+    g_apply, span = _wgpu_row_grid(channels // 2, rows, 256)
+    return plan(
+        passes = [
+            launch(
+                source = "../../include/slang_common/conv/group_norm.slang",
+                entry = "conv_group_norm_stats_bf16",
+                grid = [splits, clips, groups],
+                block = [256, 1, 1],
+                smem = 4096,
+                args = [IN("x"), IN("grid"), SCRATCH, channels, groups, splits, GRID_BASE(0)],
+            ),
+            launch(
+                source = "../../include/slang_common/conv/group_norm.slang",
+                entry = "conv_group_norm_finalize",
+                grid = [groups, clips, 1],
+                block = [32, 1, 1],
+                smem = 1024,
+                args = [SCRATCH, SCRATCH_AT(partials_bytes), groups, splits, call.attr("eps", 1e-5)],
+            ),
+            launch(
+                source = "../../include/slang_common/conv/group_norm.slang",
+                entry = "conv_group_norm_apply_bf16",
+                grid = g_apply,
+                block = [256, 1, 1],
+                args = [
+                    IN("x"),
+                    IN("grid"),
+                    SCRATCH_AT(partials_bytes),
+                    IN("weight", offset = False),
+                    IN("bias", offset = False),
+                    OUT("y"),
+                    channels,
+                    groups,
+                    clips,
+                    1 if call.attr("silu", False) else 0,
+                    rows,
+                    span,
+                    GRID_BASE(0),
+                ],
+            ),
+        ],
+        scratch_bytes = partials_bytes + stats_bytes,
+    )
+
+kernel(
+    "conv.group_norm",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "grid", "weight", "bias"],
+    outs = ["y"],
+    attrs = ["groups", "eps", "silu"],
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_conv_group_norm)],
+)
+
+# 10. conv.conv3d (6 bufs; WGSL uses 4x4 tiled or strip/flat)
+def _wgpu_conv3d(call, dev):
+    if not _wgpu_ok(dev, 6, 16384):
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("w") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+        return None
+    if call.dtype("grid") != dtype.i32 or call.dtype("y_grid") != dtype.i32:
+        return None
+    has_bias = call.has("bias")
+    if has_bias and call.dtype("bias") != dtype.f32:
+        return None
+    clips = call.rows("grid")
+    if clips <= 0 or call.cols("grid") != 4 or call.rows("y_grid") != clips or call.cols("y_grid") != 4:
+        return None
+    c_in = call.cols("x")
+    c_out = call.cols("y")
+    rows_out = call.rows("y")
+    kt = call.attr("kt", 1)
+    kh = call.attr("kh", 1)
+    kw = call.attr("kw", 1)
+    st = call.attr("st", 1)
+    sh = call.attr("sh", 1)
+    sw = call.attr("sw", 1)
+    pt = call.attr("pt", 0)
+    ph = call.attr("ph", 0)
+    pw = call.attr("pw", 0)
+    causal = 1 if call.attr("causal", False) else 0
+    replicate = 1 if call.attr("replicate", False) else 0
+    dt = call.attr("dt", 1)
+    dh = call.attr("dh", 1)
+    dw = call.attr("dw", 1)
+    depthwise = call.attr("depthwise", False)
+    if c_in <= 0 or c_out <= 0 or rows_out <= 0:
+        return None
+    taps = kt * kh * kw
+    per = 1 if depthwise else c_in
+    if call.rows("w") != c_out or call.cols("w") != taps * per:
+        return None
+    base_args = [
+        IN("x"),
+        IN("grid"),
+        IN("w", offset = False),
+        IN("bias", offset = False) if has_bias else NULL_PTR,
+        OUT("y"),
+        IN("y_grid"),
+        i32_val(c_in),
+        i32_val(c_out),
+        i32_val(kt),
+        i32_val(kh),
+        i32_val(kw),
+        i32_val(st),
+        i32_val(sh),
+        i32_val(sw),
+        i32_val(pt),
+        i32_val(ph),
+        i32_val(pw),
+        i32_val(causal),
+        i32_val(replicate),
+        i32_val(clips),
+        i32_val(rows_out),
+        1 if has_bias else 0,
+    ]
+    flat = c_out % 2 != 0
+    if not flat and not depthwise and c_in % 16 == 0:
+        tiles = (rows_out + 63) // 64
+        if tiles > 65535:
+            return None
+        return launch(
+            source = "../../include/slang_common/conv/conv3d_tiled.slang",
+            entry = "conv_conv3d_tiled_bf16",
+            grid = [(c_out + 63) // 64, tiles, 1],
+            block = [16, 16, 1],
+            smem = 16384,
+            args = base_args + [GRID_BASE(0), GRID_BASE(1), i32_val(dt), i32_val(dh), i32_val(dw)],
+        )
+    if flat:
+        groups = (rows_out * c_out + 3) // 4
+        g, span = _wgpu_row_grid(128, groups, 128)
+        return launch(
+            source = "../../include/slang_common/conv/conv3d.slang",
+            entry = "conv_conv3d_flat_bf16",
+            grid = g,
+            block = [128, 1, 1],
+            args = base_args + [span, GRID_BASE(0), GRID_BASE(1), i32_val(dt), i32_val(dh), i32_val(dw), i32_val(1 if depthwise else 0)],
+        )
+    cols_g = (c_out + 3) // 4
+    g, span = _wgpu_row_grid(cols_g * 128, rows_out, 128)
+    return launch(
+        source = "../../include/slang_common/conv/conv3d.slang",
+        entry = "conv_conv3d_bf16",
+        grid = g,
+        block = [128, 1, 1],
+        args = base_args + [span, GRID_BASE(0), GRID_BASE(1), i32_val(dt), i32_val(dh), i32_val(dw), i32_val(1 if depthwise else 0)],
+    )
+
+kernel(
+    "conv.conv3d",
+    target = "wgpu",
+    stage = "pre",
+    ins = ["x", "grid", "w", "bias", "y_grid"],
+    outs = ["y"],
+    attrs = ["kt", "kh", "kw", "st", "sh", "sw", "pt", "ph", "pw", "causal", "replicate", "dt", "dh", "dw", "depthwise", "aligned16"],
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_conv3d)],
+)

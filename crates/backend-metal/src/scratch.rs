@@ -102,6 +102,8 @@ pub struct Scratch {
     plane: Plane,
     /// The plane's bytes.
     plane_bytes: u64,
+    /// Bytes available for ephemeral scratch (before `copy`, if any).
+    ephemeral_bytes: u64,
     /// The n-gram hash constants (`ple`'s rooms), model bytes.
     /// The model's constants (the n-gram hash tables), laid in the pool's
     /// tables run once the pool is ([`Scratch::lay_constants`]), and what
@@ -410,6 +412,7 @@ impl Scratch {
         Ok(Scratch {
             plane,
             plane_bytes: at,
+            ephemeral_bytes: union,
             constants,
             constant_image,
             precast,
@@ -547,6 +550,19 @@ impl Scratch {
         Some(handles.bind(
             &self.plane.buffer,
             self.plane.base + room.at + offset,
+            bytes,
+        ))
+    }
+
+    /// Binds an ephemeral scratch slice `[offset, offset + bytes)` from the
+    /// shared scratch union (strictly before the `copy` room).
+    pub fn ephemeral(&self, handles: &Handles, offset: u64, bytes: u64) -> Option<Result<u32>> {
+        if bytes == 0 || offset.saturating_add(bytes) > self.ephemeral_bytes {
+            return None;
+        }
+        Some(handles.bind(
+            &self.plane.buffer,
+            self.plane.base + offset,
             bytes,
         ))
     }

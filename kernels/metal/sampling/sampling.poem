@@ -84,3 +84,66 @@ kernel(
         variant(when = {"x.dtype": dtype.f32}, configure = _metal_top_k),
     ],
 )
+
+# 3. sampling.selector_walk
+def _metal_selector_walk(call, dev):
+    if call.dtype("pred") != dtype.bf16 or call.dtype("succ") != dtype.bf16:
+        return None
+    if call.dtype("cand") != dtype.i32 or call.dtype("tokens") != dtype.i32 or call.dtype("picks") != dtype.i32:
+        return None
+    if call.dtype("unary") != dtype.f32:
+        return None
+    has_hp = call.has("hp")
+    if has_hp and call.dtype("hp") != dtype.bf16:
+        return None
+    first = call.attr("first", 0)
+    lanes = call.attr("lanes", 0)
+    if first > 1 or lanes <= 0:
+        return None
+    rows = call.rows("cand")
+    k = call.cols("cand")
+    rank = call.cols("pred")
+    vocab = call.rows("pred")
+    if rows <= 0 or k <= 0 or k > 16 or rank <= 0 or vocab <= 0:
+        return None
+    if call.rows("succ") != vocab or call.cols("succ") != rank:
+        return None
+    if call.rows("unary") != rows or call.cols("unary") != k:
+        return None
+    if call.rows("tokens") != rows or call.rows("picks") != rows:
+        return None
+    if has_hp and (call.rows("hp") != rows or call.cols("hp") != rank):
+        return None
+    return launch(
+        source = "selector_walk.metal",
+        entry = "selector_walk_bfloat16",
+        grid = [1, lanes, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("cand"),
+            RAGGED_INDPTR("cand"),
+            IN("unary"),
+            IN("hp") if has_hp else IN("pred", offset = False),
+            IN("tokens"),
+            IN("pred"),
+            IN("succ"),
+            OUT("picks"),
+            i32_val(k),
+            i32_val(rank),
+            i32_val(vocab),
+            i32_val(1 if has_hp else 0),
+            i32_val(first),
+        ],
+    )
+
+kernel(
+    "sampling.selector_walk",
+    target = "metal",
+    stage = "pre",
+    ins = ["cand", "unary", "hp", "tokens", "pred", "succ"],
+    outs = ["picks"],
+    attrs = ["first", "lanes"],
+    variants = [
+        variant(when = {"pred.dtype": dtype.bf16}, configure = _metal_selector_walk),
+    ],
+)

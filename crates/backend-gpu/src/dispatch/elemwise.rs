@@ -117,46 +117,38 @@ impl<B: GpuApi> Run<'_, B> {
             Elemwise::Unary { x, op: uop, y } => {
                 let xt = self.tensor(*x);
                 let yt = self.tensor(*y);
-                let op_name = match uop {
-                    poem_ir::UnaryOp::Silu => Some("silu"),
-                    poem_ir::UnaryOp::Gelu { tanh: true } => Some("gelu_tanh"),
-                    poem_ir::UnaryOp::Gelu { tanh: false } => Some("gelu"),
-                    poem_ir::UnaryOp::Tanh => Some("tanh"),
-                    poem_ir::UnaryOp::Sqrt => Some("sqrt"),
-                    _ => None,
+                let (name, code) = match uop {
+                    poem_ir::UnaryOp::Exp => ("exp", 0u32),
+                    poem_ir::UnaryOp::Log => ("log", 1),
+                    poem_ir::UnaryOp::Recip => ("recip", 2),
+                    poem_ir::UnaryOp::Sin => ("sin", 3),
+                    poem_ir::UnaryOp::Cos => ("cos", 4),
+                    poem_ir::UnaryOp::Sqrt => ("sqrt", 5),
+                    poem_ir::UnaryOp::Rsqrt => ("rsqrt", 6),
+                    poem_ir::UnaryOp::Tanh => ("tanh", 7),
+                    poem_ir::UnaryOp::Erf => ("erf", 8),
+                    poem_ir::UnaryOp::Floor => ("floor", 9),
+                    poem_ir::UnaryOp::Neg => ("neg", 10),
+                    poem_ir::UnaryOp::Abs => ("abs", 11),
+                    poem_ir::UnaryOp::Sign => ("sign", 12),
+                    poem_ir::UnaryOp::Sigmoid => ("sigmoid", 13),
+                    poem_ir::UnaryOp::Silu => ("silu", 14),
+                    poem_ir::UnaryOp::Gelu { tanh: false } => ("gelu", 15),
+                    poem_ir::UnaryOp::Gelu { tanh: true } => ("gelu_tanh", 16),
                 };
-                let Some(name) = op_name else {
-                    return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
-                };
-                if xt.buf != yt.buf {
-                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[xt], yt)?;
-                }
                 if self.try_elemwise_primitive(
                     "elemwise.unary",
-                    vec![Some(*y)],
+                    vec![Some(*x)],
                     vec![Some(*y)],
                     vec![
                         poem_ir::BoundAttr::Str(name.to_owned()),
                         poem_ir::BoundAttr::U32(1),
+                        poem_ir::BoundAttr::Bool(xt.buf == yt.buf),
                     ],
                 )? {
                     return Ok(());
                 }
-                match uop {
-                    poem_ir::UnaryOp::Silu => {
-                        crate::kernels_slang::elemwise::pointwise::silu(self.ctx, yt)
-                    }
-                    poem_ir::UnaryOp::Gelu { tanh } => {
-                        crate::kernels_slang::elemwise::pointwise::gelu(self.ctx, yt, *tanh)
-                    }
-                    poem_ir::UnaryOp::Tanh => {
-                        crate::kernels_slang::elemwise::pointwise::tanh(self.ctx, yt)
-                    }
-                    poem_ir::UnaryOp::Sqrt => {
-                        crate::kernels_slang::elemwise::pointwise::sqrt(self.ctx, yt)
-                    }
-                    _ => unreachable!(),
-                }
+                crate::kernels_slang::elemwise::pointwise::unary_op(self.ctx, code, xt, yt)
             }
             Elemwise::Binary {
                 x,
@@ -167,11 +159,37 @@ impl<B: GpuApi> Run<'_, B> {
                 let xt = self.tensor(*x);
                 let yt = self.tensor(*y);
                 let zt = self.tensor(*z);
+                let is_const_row = |id: poem_ir::ValueId| -> bool {
+                    self.values().get(id.0 as usize).is_some_and(|decl| {
+                        matches!(decl.def, poem_ir::Def::Weight(_))
+                            || matches!(
+                                &decl.ty,
+                                poem_ir::Ty::Tensor { shape, .. }
+                                    if matches!(
+                                        shape.as_slice(),
+                                        [poem_ir::Dim::Const(_)]
+                                            | [poem_ir::Dim::Const(1), poem_ir::Dim::Const(_)]
+                                    )
+                            )
+                    })
+                };
+                let x_is_w = is_const_row(*x);
+                let y_is_w = is_const_row(*y);
+                let (xr, xw) = if x_is_w {
+                    (1, xt.rows.saturating_mul(xt.width))
+                } else {
+                    (xt.rows, xt.width)
+                };
+                let (yr, yw) = if y_is_w {
+                    (1, yt.rows.saturating_mul(yt.width))
+                } else {
+                    (yt.rows, yt.width)
+                };
                 if matches!(binary, poem_ir::BinaryOp::Mul)
-                    && yt.rows == 1
-                    && yt.width == 1
-                    && xt.rows == zt.rows
-                    && xt.width == zt.width
+                    && yr == 1
+                    && yw == 1
+                    && xr == zt.rows
+                    && xw == zt.width
                     && xt.dtype == poem_ir::Dtype::Bf16
                     && yt.dtype == poem_ir::Dtype::Bf16
                     && zt.dtype == poem_ir::Dtype::Bf16
@@ -181,42 +199,70 @@ impl<B: GpuApi> Run<'_, B> {
                     }
                     return crate::kernels_slang::elemwise::pointwise::scale(self.ctx, yt, zt);
                 }
-                let op_name = match binary {
-                    poem_ir::BinaryOp::Add => Some("add"),
-                    poem_ir::BinaryOp::Mul => Some("mul"),
-                    poem_ir::BinaryOp::Div => Some("div"),
-                    poem_ir::BinaryOp::Mod => Some("mod"),
-                    _ => None,
+                let (name, code) = match binary {
+                    poem_ir::BinaryOp::Add => ("add", 0u32),
+                    poem_ir::BinaryOp::Sub => ("sub", 1),
+                    poem_ir::BinaryOp::Mul => ("mul", 2),
+                    poem_ir::BinaryOp::Div => ("div", 3),
+                    poem_ir::BinaryOp::Mod => ("mod", 4),
+                    poem_ir::BinaryOp::Max => ("max", 5),
+                    poem_ir::BinaryOp::Min => ("min", 6),
+                    poem_ir::BinaryOp::Pow => ("pow", 7),
+                    poem_ir::BinaryOp::Gt => ("gt", 8),
+                    poem_ir::BinaryOp::Ge => ("ge", 9),
+                    poem_ir::BinaryOp::Eq => ("eq", 10),
+                    poem_ir::BinaryOp::Ne => ("ne", 11),
+                    poem_ir::BinaryOp::Lt => ("lt", 12),
+                    poem_ir::BinaryOp::Le => ("le", 13),
                 };
-                if let Some(name) = op_name
-                    && self.try_elemwise_primitive(
-                        "elemwise.binary",
-                        vec![Some(*x), Some(*y)],
-                        vec![Some(*z)],
-                        vec![
-                            poem_ir::BoundAttr::Str(name.to_owned()),
-                            poem_ir::BoundAttr::Bool(xt == yt),
-                        ],
-                    )?
-                {
+                let same = xt == yt && xr == yr && xw == yw && x_is_w == y_is_w;
+                if self.try_elemwise_primitive(
+                    "elemwise.binary",
+                    vec![Some(*x), Some(*y)],
+                    vec![Some(*z)],
+                    vec![
+                        poem_ir::BoundAttr::Str(name.to_owned()),
+                        poem_ir::BoundAttr::Bool(same),
+                        poem_ir::BoundAttr::Bool(x_is_w),
+                        poem_ir::BoundAttr::Bool(y_is_w),
+                        poem_ir::BoundAttr::U32(xr),
+                        poem_ir::BoundAttr::U32(xw),
+                        poem_ir::BoundAttr::U32(yr),
+                        poem_ir::BoundAttr::U32(yw),
+                    ],
+                )? {
                     return Ok(());
                 }
-                let bop = match binary {
-                    poem_ir::BinaryOp::Add => {
-                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Add
+                let same_shape_dtype = xt.dtype == zt.dtype
+                    && yt.dtype == zt.dtype
+                    && xr == zt.rows
+                    && xw == zt.width
+                    && yr == zt.rows
+                    && yw == zt.width;
+                if same_shape_dtype
+                    && let Some(bop) = match binary {
+                        poem_ir::BinaryOp::Add => {
+                            Some(crate::kernels_slang::elemwise::pointwise::BinaryOp::Add)
+                        }
+                        poem_ir::BinaryOp::Mul => {
+                            Some(crate::kernels_slang::elemwise::pointwise::BinaryOp::Mul)
+                        }
+                        poem_ir::BinaryOp::Div => {
+                            Some(crate::kernels_slang::elemwise::pointwise::BinaryOp::Div)
+                        }
+                        poem_ir::BinaryOp::Mod => {
+                            Some(crate::kernels_slang::elemwise::pointwise::BinaryOp::Mod)
+                        }
+                        _ => None,
                     }
-                    poem_ir::BinaryOp::Mul => {
-                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Mul
-                    }
-                    poem_ir::BinaryOp::Div => {
-                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Div
-                    }
-                    poem_ir::BinaryOp::Mod => {
-                        crate::kernels_slang::elemwise::pointwise::BinaryOp::Mod
-                    }
-                    _ => return Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
-                };
-                crate::kernels_slang::elemwise::pointwise::binary(self.ctx, bop, xt, yt, zt)
+                {
+                    return crate::kernels_slang::elemwise::pointwise::binary(
+                        self.ctx, bop, xt, yt, zt,
+                    );
+                }
+                crate::kernels_slang::elemwise::pointwise::binary_broadcast(
+                    self.ctx, code, xt, xr, xw, x_is_w, yt, yr, yw, y_is_w, zt,
+                )
             }
             Elemwise::Cast { x, y } => {
                 if self.try_elemwise_primitive(
@@ -229,20 +275,136 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 let src = self.tensor(*x);
                 let dst = self.tensor(*y);
-                if src.dtype == dst.dtype {
-                    crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
-                } else if src.dtype == poem_ir::Dtype::F32 && dst.dtype == poem_ir::Dtype::Bf16 {
-                    crate::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(self.ctx, src, dst)
-                } else {
-                    Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+                match (src.dtype, dst.dtype) {
+                    (a, b) if a == b => {
+                        crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
+                    }
+                    (poem_ir::Dtype::F32, poem_ir::Dtype::Bf16) => {
+                        crate::kernels_slang::elemwise::pointwise::cast_f32_to_bf16(
+                            self.ctx, src, dst,
+                        )
+                    }
+                    (poem_ir::Dtype::Bf16, poem_ir::Dtype::F32) => {
+                        crate::kernels_slang::elemwise::pointwise::cast_bf16_to_f32(
+                            self.ctx, src, dst,
+                        )
+                    }
+                    (poem_ir::Dtype::I32, poem_ir::Dtype::F32) => {
+                        crate::kernels_slang::elemwise::pointwise::cast_i32_to_f32(
+                            self.ctx, src, dst,
+                        )
+                    }
+                    (poem_ir::Dtype::F32, poem_ir::Dtype::I32) => {
+                        crate::kernels_slang::elemwise::pointwise::cast_f32_to_i32(
+                            self.ctx, src, dst,
+                        )
+                    }
+                    _ => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
                 }
             }
-            Elemwise::Select { .. }
-            | Elemwise::Fill { .. }
-            | Elemwise::Reduce { .. }
-            | Elemwise::Iota { .. }
-            | Elemwise::Peer { .. }
-            | Elemwise::BitUnpack { .. } => {
+            Elemwise::Select { cond, a, b, y } => {
+                let ct = self.tensor(*cond);
+                let at = self.tensor(*a);
+                let bt = self.tensor(*b);
+                let yt = self.tensor(*y);
+                let a_eq_c = at == ct;
+                let b_eq_c = bt == ct;
+                let b_eq_a = !b_eq_c && bt == at;
+                if self.try_elemwise_primitive(
+                    "elemwise.select",
+                    vec![Some(*cond), Some(*a), Some(*b)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Bool(a_eq_c),
+                        poem_ir::BoundAttr::Bool(b_eq_c),
+                        poem_ir::BoundAttr::Bool(b_eq_a),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::elemwise::pointwise::select_broadcast(
+                    self.ctx, ct, at, bt, yt,
+                )
+            }
+            Elemwise::Reduce { x, op: rop, axis, y } => {
+                let (op_code, op_name) = match rop {
+                    poem_ir::ReduceOp::Sum => (0u32, "sum"),
+                    poem_ir::ReduceOp::Max => (1, "max"),
+                    poem_ir::ReduceOp::Min => (2, "min"),
+                };
+                let (axis_kind, axis_param) = match axis {
+                    poem_ir::ReduceAxis::Row => (0u32, 0u32),
+                    poem_ir::ReduceAxis::Head(d) => (1, *d),
+                    poem_ir::ReduceAxis::Stride(s) => (2, *s),
+                };
+                if self.try_elemwise_primitive(
+                    "elemwise.reduce",
+                    vec![Some(*x)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::Str(op_name.to_owned()),
+                        poem_ir::BoundAttr::U32(axis_kind),
+                        poem_ir::BoundAttr::U32(axis_param),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::elemwise::pointwise::reduce_axis(
+                    self.ctx,
+                    op_code,
+                    axis_kind,
+                    axis_param,
+                    self.tensor(*x),
+                    self.tensor(*y),
+                )
+            }
+            Elemwise::Fill {
+                like,
+                width,
+                value,
+                y,
+            } => {
+                if self.try_elemwise_primitive(
+                    "elemwise.fill",
+                    vec![Some(*like)],
+                    vec![Some(*y)],
+                    vec![
+                        poem_ir::BoundAttr::U32(*width),
+                        poem_ir::BoundAttr::F32(*value),
+                    ],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::elemwise::pointwise::fill(self.ctx, *value, self.tensor(*y))
+            }
+            Elemwise::Iota { like, width, y } => {
+                if self.try_elemwise_primitive(
+                    "elemwise.iota",
+                    vec![Some(*like)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::U32(*width)],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::elemwise::pointwise::iota(self.ctx, self.tensor(*y))
+            }
+            Elemwise::Peer { x, at, y } => {
+                if self.try_elemwise_primitive(
+                    "elemwise.peer",
+                    vec![Some(*x), Some(*at)],
+                    vec![Some(*y)],
+                    vec![],
+                )? {
+                    return Ok(());
+                }
+                crate::kernels_slang::elemwise::pointwise::peer_gather(
+                    self.ctx,
+                    self.tensor(*x),
+                    self.tensor(*at),
+                    self.tensor(*y),
+                )
+            }
+            Elemwise::BitUnpack { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Elemwise::RopeAxes {

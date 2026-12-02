@@ -433,3 +433,302 @@ kernel(
         variant(when = {"positions.dtype": dtype.i32}, configure = _metal_grid_taps),
     ],
 )
+
+# 10. gather.embed (plain / vocab-shard / concat / affine-bank / weighted)
+def _metal_embed(call, dev):
+    if call.dtype("ids") != dtype.i32 or call.dtype("y") != dtype.bf16:
+        return None
+    mode = call.attr("mode", 0)
+    vocab = call.attr("vocab", 0)
+    concat = call.attr("concat", False)
+    rows = call.rows("y")
+    y_width = call.cols("y")
+    if rows <= 0 or y_width <= 0:
+        return None
+    if mode == 3:
+        if not call.has("weights") or call.dtype("weights") != dtype.f32 or call.dtype("table") != dtype.bf16:
+            return None
+        taps = call.cols("ids")
+        if vocab <= 0 or taps <= 0 or call.rows("ids") != rows or call.rows("weights") != rows or call.cols("weights") != taps:
+            return None
+        g, b = _cols_bounded(y_width, rows)
+        return launch(
+            source = "embed_weighted.metal",
+            entry = "embed_weighted_bfloat16",
+            grid = g,
+            block = b,
+            args = [
+                IN("ids"),
+                IN("weights"),
+                IN("table"),
+                OUT("y"),
+                i32_val(y_width),
+                i32_val(vocab),
+                i32_val(taps),
+            ],
+        )
+    if mode == 1:
+        if call.dtype("table") != dtype.bf16 or call.rows("ids") != rows:
+            return None
+        local = call.attr("band", call.rows("table"))
+        vocab_offset = call.attr("vocab_offset", 0)
+        if local <= 0:
+            return None
+        g, b = _cols_bounded(y_width, rows)
+        return launch(
+            source = "embed.metal",
+            entry = "embed_vocab_shard_bfloat16",
+            grid = g,
+            block = b,
+            args = [
+                IN("ids"),
+                IN("table"),
+                OUT("y"),
+                i32_val(y_width),
+                i32_val(local),
+                i32_val(vocab_offset),
+            ],
+        )
+    bank_bits = call.tuning("bank_bits", 0)
+    if mode == 2 or bank_bits > 0:
+        bits = bank_bits if bank_bits > 0 else call.attr("code_bits", 0)
+        group = call.tuning("bank_group", call.attr("group", 0))
+        affine = call.tuning("bank_affine", 1 if mode == 2 else 0)
+        if affine == 0 or (bits != 4 and bits != 8) or (group != 32 and group != 64 and group != 128):
+            return None
+        if vocab <= 0 or call.rows("ids") != rows:
+            return None
+        if concat:
+            heads = call.cols("ids")
+            if heads <= 0 or y_width % heads != 0:
+                return None
+            slices = rows * heads
+            width = y_width // heads
+        else:
+            slices = rows
+            width = y_width
+        g, b = _cols_bounded(width, slices)
+        entry = "embed_gather_mb_4bit_bfloat16_gs_{}_b_{}".format(group, bits)
+        return launch(
+            source = "embed_gather.metal",
+            entry = entry,
+            grid = g,
+            block = b,
+            args = [
+                IN("table"),
+                IN_AUX("table", 0),
+                IN_AUX("table", 1),
+                IN("ids"),
+                OUT("y"),
+                i32_val(width),
+                i32_val(vocab),
+                IN("_absent", offset = False),
+                IN("_absent", offset = False),
+                IN("_absent", offset = False),
+                i32_val(0),
+                IN("_absent", offset = False),
+                i32_val(0),
+            ],
+        )
+    if mode != 0 or call.dtype("table") != dtype.bf16 or vocab <= 0 or call.rows("ids") != rows:
+        return None
+    if concat:
+        heads = call.cols("ids")
+        if heads <= 0 or y_width % heads != 0:
+            return None
+        slices = rows * heads
+        width = y_width // heads
+        entry = "embed_concat_bfloat16"
+    else:
+        slices = rows
+        width = y_width
+        entry = "embed_bfloat16"
+    g, b = _cols_bounded(width, slices)
+    return launch(
+        source = "embed.metal",
+        entry = entry,
+        grid = g,
+        block = b,
+        args = [
+            IN("ids"),
+            IN("table"),
+            OUT("y"),
+            i32_val(width),
+            i32_val(vocab),
+            IN("_absent", offset = False),
+            i32_val(0),
+            IN("_absent", offset = False),
+            i32_val(0),
+        ],
+    )
+
+kernel(
+    "gather.embed",
+    target = "metal",
+    stage = "pre",
+    ins = ["ids", "table", "weights"],
+    outs = ["y"],
+    attrs = ["mode", "vocab", "concat", "aligned16", "vocab_offset", "band", "group", "code_bits", "codes_lo", "codes_hi"],
+    variants = [
+        variant(when = {"y.dtype": dtype.bf16}, configure = _metal_embed),
+    ],
+)
+
+# 11. gather.pack_rows
+def _metal_pack_rows(call, dev):
+    dt = call.dtype("y")
+    if dt == dtype.bf16:
+        entry = "row_gather_bfloat16"
+    elif dt == dtype.f32:
+        entry = "row_gather_float32"
+    elif dt == dtype.i32:
+        entry = "row_gather_int32"
+    else:
+        return None
+    if call.dtype("x") != dt or call.dtype("perm") != dtype.i32:
+        return None
+    count = call.rows("y")
+    width = call.cols("y")
+    if count <= 0 or width <= 0 or call.cols("x") != width or call.rows("perm") != count:
+        return None
+    g, b = _cols_bounded(width, count)
+    return launch(
+        source = "rows.metal",
+        entry = entry,
+        grid = g,
+        block = b,
+        args = [IN_WIDE("x"), OUT("y"), IN("perm"), width, count],
+    )
+
+kernel(
+    "gather.pack_rows",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "perm"],
+    outs = ["y"],
+    attrs = ["aligned16", "aligned4"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_pack_rows),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_pack_rows),
+        variant(when = {"x.dtype": dtype.i32}, configure = _metal_pack_rows),
+    ],
+)
+
+# 12. gather.unpack_rows
+def _metal_unpack_rows(call, dev):
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        entry = "row_scatter_bfloat16"
+    elif dt == dtype.f32:
+        entry = "row_scatter_float32"
+    else:
+        return None
+    if call.dtype("y") != dt or call.dtype("perm") != dtype.i32:
+        return None
+    count = call.rows("x")
+    width = call.cols("x")
+    if count <= 0 or width <= 0 or call.cols("y") != width or call.rows("perm") != count:
+        return None
+    g, b = _cols_bounded(width, count)
+    return launch(
+        source = "rows.metal",
+        entry = entry,
+        grid = g,
+        block = b,
+        args = [IN("x"), OUT_WIDE("y"), IN("perm"), width, count],
+    )
+
+kernel(
+    "gather.unpack_rows",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "perm"],
+    outs = ["y"],
+    attrs = ["aligned16", "aligned4"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_unpack_rows),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_unpack_rows),
+    ],
+)
+
+# 13. gather.group_first
+def _metal_group_first(call, dev):
+    if call.dtype("x") != dtype.f32 or call.dtype("y") != dtype.f32:
+        return None
+    if call.dtype("csr") != dtype.i32 or call.dtype("groups") != dtype.i32 or call.dtype("lanes") != dtype.i32:
+        return None
+    rows = call.rows("y")
+    width = call.cols("y")
+    csr_rows = call.rows("csr")
+    if rows <= 0 or width <= 0 or csr_rows <= 0 or call.cols("x") != width:
+        return None
+    tg = min(256, rows)
+    return launch(
+        source = "../conv/rule.metal",
+        entry = "group_first",
+        grid = [(rows + tg - 1) // tg, 1, 1],
+        block = [tg, 1, 1],
+        args = [
+            IN("x"),
+            IN("csr"),
+            IN("groups"),
+            IN("lanes"),
+            OUT("y"),
+            i32_val(width),
+            i32_val(call.rows("x")),
+            i32_val(call.rows("groups")),
+            i32_val(csr_rows - 1),
+            i32_val(rows),
+        ],
+    )
+
+kernel(
+    "gather.group_first",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "csr", "groups", "lanes"],
+    outs = ["y"],
+    attrs = [],
+    variants = [
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_group_first),
+    ],
+)
+
+# 14. gather.group_rows
+def _metal_group_rows(call, dev):
+    if call.dtype("y") != dtype.f32:
+        return None
+    if call.dtype("csr") != dtype.i32 or call.dtype("groups") != dtype.i32 or call.dtype("lanes") != dtype.i32:
+        return None
+    rows = call.rows("y")
+    csr_rows = call.rows("csr")
+    if rows <= 0 or call.cols("y") != 1 or csr_rows <= 0:
+        return None
+    tg = min(256, rows)
+    return launch(
+        source = "../conv/rule.metal",
+        entry = "group_rows",
+        grid = [(rows + tg - 1) // tg, 1, 1],
+        block = [tg, 1, 1],
+        args = [
+            IN("csr"),
+            IN("groups"),
+            IN("lanes"),
+            OUT("y"),
+            i32_val(call.rows("groups")),
+            i32_val(csr_rows - 1),
+            i32_val(rows),
+        ],
+    )
+
+kernel(
+    "gather.group_rows",
+    target = "metal",
+    stage = "pre",
+    ins = ["csr", "groups", "lanes"],
+    outs = ["y"],
+    attrs = [],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _metal_group_rows),
+    ],
+)

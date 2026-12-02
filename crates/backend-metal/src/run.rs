@@ -1369,6 +1369,12 @@ impl<'c> Run<'c> {
         here
     }
 
+    pub(crate) fn tiles_is_gated(&self, y: ValueId) -> bool {
+        self.tiles
+            .get()
+            .is_some_and(|t| t.step == TiledStep::Gated && t.shared.is_some_and(|s| s.out == y))
+    }
+
     /// Lands the gated add's `y` from the register chain's rooms, when it is
     /// the chain's: true where it ran, which ends the chain.
     pub(crate) fn tiles_gate_add(&self, y: ValueId) -> Result<bool, crate::kernels_metal::Error> {
@@ -2289,6 +2295,18 @@ impl<'c> Run<'c> {
             .map_err(|fault| {
                 run_fault(format!(
                     "the moment planes this load reserved do not mint: {fault}"
+                ))
+            })
+    }
+
+    pub(crate) fn ephemeral_scratch(&self, offset: u64, bytes: u64) -> Ran<Option<u32>> {
+        self.table.set(None);
+        self.scratch
+            .ephemeral(self.handles, offset, bytes)
+            .transpose()
+            .map_err(|fault| {
+                run_fault(format!(
+                    "the ephemeral scratch plane this load reserved does not mint: {fault}"
                 ))
             })
     }
