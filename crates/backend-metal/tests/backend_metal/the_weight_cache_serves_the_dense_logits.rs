@@ -649,3 +649,63 @@ fn an_unclaimed_quantized_weight_is_read_whole_in_place() {
         );
     }
 }
+
+/// A weight read in place past what one buffer binds is cut into windows of
+/// whole cache entries, and every miss reads its entry through the window
+/// that holds it: under a window ceiling a quarter of the largest such
+/// weight, a miniature's routed banks and MXFP8 Engram rows are each read
+/// through several windows, landing the logits one window a weight does,
+/// bit for bit.
+#[test]
+fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    for name in [
+        "qwen3-30b-a3b-mini-u4g64-kv-bf16",
+        "dsv41-flash-mini-u4g64-mxfp4-kv-bf16",
+    ] {
+        let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
+        assert!(
+            is_serving(&fixture),
+            "{name}: the warm road keeps weights apart"
+        );
+        let whole = load_planned(
+            &fixture,
+            backend_metal::ResidencyPlan::default(),
+            &fixture.container,
+        );
+        let read = whole.read_in_place();
+        assert!(
+            read.iter().all(|(_, _, windows)| *windows <= 1),
+            "{name}: a weight within a buffer is read through one window: {read:?}"
+        );
+        let largest = read
+            .iter()
+            .filter(|(_, _, windows)| *windows == 1)
+            .map(|(_, bytes, _)| *bytes)
+            .max()
+            .unwrap_or_else(|| panic!("{name}: a miss reads a weight in place: {read:?}"));
+        let whole = decoded(&fixture, whole);
+        // A window spans the pages around its bytes: a page either side.
+        let ceiling = largest / 4 + 2 * 16384;
+        let cut = load_planned(
+            &fixture,
+            backend_metal::ResidencyPlan::default().with_window_ceiling(ceiling),
+            &fixture.container,
+        );
+        let read = cut.read_in_place();
+        assert!(
+            read.iter().any(|(_, _, windows)| *windows >= 3),
+            "{name}: under a {ceiling}-byte ceiling the largest weight is cut: {read:?}"
+        );
+        let cut = decoded(&fixture, cut);
+        same(
+            &format!("{name}: several windows a weight against one"),
+            &cut,
+            &whole,
+        );
+    }
+}
