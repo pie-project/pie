@@ -38,34 +38,23 @@ impl Drop for Scratch {
     }
 }
 
-/// Restores `PIE_HOME` on drop even if an assertion panics.
-struct EnvGuard {
-    prev: Option<std::ffi::OsString>,
+fn write_f32s(path: &Path, vals: &[f32]) {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, bytes).expect("write f32 output");
 }
 
-impl EnvGuard {
-    fn set_pie_home(dir: &Path) -> Self {
-        let prev = std::env::var_os("PIE_HOME");
-        // SAFETY: GPU integration tests run with `--test-threads=1`.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("PIE_HOME", dir);
-        }
-        Self { prev }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        #[allow(unsafe_code)]
-        // SAFETY: integration tests run single-threaded under `--test-threads=1`.
-        unsafe {
-            match &self.prev {
-                Some(v) => std::env::set_var("PIE_HOME", v),
-                None => std::env::remove_var("PIE_HOME"),
-            }
-        }
-    }
+fn read_f32s(path: &Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).expect("read f32 output");
+    assert_eq!(bytes.len() % 4, 0);
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
 }
 
 const ADD_BF16_PTX: &str = r#"
@@ -262,25 +251,89 @@ fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
         return;
     }
 
-    let dir = std::env::temp_dir().join(format!("pie-n61d-layer1-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir test dir");
-    let _scratch = Scratch(dir.clone());
-    let ckpt_path = dir.join("qwen3-micro-text.zt");
-
     let base_trace = poem_compiler::catalog::trace_of(
         "qwen3-micro-text",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,
     );
+    let budget = Budget::new(1, CEILING);
+
+    // Child process entrypoint: runs under an isolated process-scoped `PIE_HOME`
+    // so the parent test process NEVER mutates `PIE_HOME` across concurrent tests.
+    if std::env::var_os("PIE_TEST_DROPIN_LAYER1_CHILD").is_some() {
+        let dir = PathBuf::from(
+            std::env::var_os("PIE_TEST_DROPIN_DIR").expect("PIE_TEST_DROPIN_DIR set for child"),
+        );
+        let ckpt_path = dir.join("qwen3-micro-text.zt");
+        let source = ztensor::Source::open(&ckpt_path).expect("open checkpoint");
+        let contract = poem::import::own_contract(&source, &base_trace.params, 1, Platform::Cuda)
+            .expect("contract");
+        drop(source);
+
+        let mut knobs = backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
+            profiles: Some(dir.clone()),
+            ..Default::default()
+        };
+        knobs.diagnostics.fuse_chains = false;
+        let mut dropin_shell = Shell::load(backend_cuda::Boot {
+            knobs,
+            ..crate::common::boot(
+                base_trace.clone(),
+                &contract,
+                &ckpt_path,
+                budget,
+                CEILING,
+                1,
+            )
+        })
+        .expect("drop-in Layer-1 PTX Shell::load");
+
+        // Fire 1 (3 tokens -> bucket 4), then Fire 2 (1 decode token -> patched graph replay!).
+        dropin_shell.open(0).expect("open dropin slot 0");
+        let prompt = [1u32, 2, 3];
+        let word = base_trace
+            .facts
+            .word(&Request::new(prompt.len() as u32, false));
+        let mut out1 = dropin_shell
+            .fire(&[Lane {
+                slot: 0,
+                word,
+                tokens: &prompt,
+            }])
+            .expect("dropin fire 1");
+        write_f32s(&dir.join("dropin_logits.bin"), &out1.remove(0));
+
+        // Trigger a decode step on the SAME lane (1 token -> replaying captured bucket graph!).
+        let dec_tok = [4u32];
+        let dec_word = base_trace.facts.word(&Request::new(1, false));
+        let out2 = dropin_shell
+            .fire(&[Lane {
+                slot: 0,
+                word: dec_word,
+                tokens: &dec_tok,
+            }])
+            .expect("dropin fire 2 (patched graph replay)");
+        assert!(
+            out2[0].iter().all(|v| v.is_finite()),
+            "decode logits after CUgraphNode param patch must be finite"
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("pie-n61d-layer1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir test dir");
+    let _scratch = Scratch(dir.clone());
+    let ckpt_path = dir.join("qwen3-micro-text.zt");
+
     write_checkpoint(&ckpt_path, &base_trace);
 
     let source = ztensor::Source::open(&ckpt_path).expect("open checkpoint");
     let contract = poem::import::own_contract(&source, &base_trace.params, 1, Platform::Cuda)
         .expect("contract");
     drop(source);
-    let budget = Budget::new(1, CEILING);
 
     // 1. Baseline run with built-in kernels (no PIE_HOME drop-in).
     let baseline_logits = {
@@ -296,7 +349,7 @@ fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
                 base_trace.clone(),
                 &contract,
                 &ckpt_path,
-                budget.clone(),
+                budget,
                 CEILING,
                 1,
             )
@@ -318,7 +371,7 @@ fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
     };
 
     // 2. Drop a Layer-1 PTX kernel (`add_bf16_rows.ptx`) + `by_bucket_rows`
-    //    `optim.star` into `$PIE_HOME/kernels/cuda/` with ZERO Rust rebuilds!
+    //    `optim.poem` into `$PIE_HOME/kernels/cuda/` with ZERO Rust rebuilds!
     let cuda_dir = dir.join("kernels/cuda");
     std::fs::create_dir_all(&cuda_dir).expect("mkdir kernels/cuda");
     std::fs::write(cuda_dir.join("add_bf16_rows.ptx"), ADD_BF16_PTX).expect("write ptx");
@@ -358,42 +411,28 @@ optim(
     )
     .expect("write optim.poem");
 
-    // Load Shell under `$PIE_HOME` with CUDA Graphs ARMED so internal
-    // `cuGraphExecKernelNodeSetParams_v2` patching executes across replay sizes!
-    let _env = EnvGuard::set_pie_home(&dir);
-    let mut knobs = backend_cuda::Knobs {
-        chip: Some(backend_cuda::chip::profile(OPS_ONLY)),
-        profiles: Some(dir.clone()),
-        ..Default::default()
-    };
-    knobs.diagnostics.fuse_chains = false;
-    let mut dropin_shell = Shell::load(backend_cuda::Boot {
-        knobs,
-        ..crate::common::boot(
-            base_trace.clone(),
-            &contract,
-            &ckpt_path,
-            budget,
-            CEILING,
-            1,
-        )
-    })
-    .expect("drop-in Layer-1 PTX Shell::load");
-
-    // Fire 1 (3 tokens -> bucket 4), then Fire 2 (1 decode token -> patched graph replay!).
-    dropin_shell.open(0).expect("open dropin slot 0");
-    let prompt = [1u32, 2, 3];
-    let word = base_trace
-        .facts
-        .word(&Request::new(prompt.len() as u32, false));
-    let mut out1 = dropin_shell
-        .fire(&[Lane {
-            slot: 0,
-            word,
-            tokens: &prompt,
-        }])
-        .expect("dropin fire 1");
-    let dropin_logits = out1.remove(0);
+    // Load Shell under an isolated child `$PIE_HOME` with CUDA Graphs ARMED so
+    // internal `cuGraphExecKernelNodeSetParams_v2` patching executes cleanly
+    // without mutating the parent process environment!
+    let out = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "a_drop_in_layer1_layer2_and_extern_run_on_gpu::a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PIE_TEST_DROPIN_LAYER1_CHILD", "1")
+        .env("PIE_TEST_DROPIN_DIR", &dir)
+        .env("PIE_HOME", &dir)
+        .output()
+        .expect("spawn Layer-1 drop-in child");
+    assert!(
+        out.status.success(),
+        "Layer-1 drop-in child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let dropin_logits = read_f32s(&dir.join("dropin_logits.bin"));
 
     assert_eq!(baseline_logits.len(), dropin_logits.len());
     let max_diff = baseline_logits
@@ -404,21 +443,6 @@ optim(
     assert!(
         max_diff <= 2e-2,
         "Layer-1 PTX drop-in diverged from baseline: max_diff={max_diff}"
-    );
-
-    // Trigger a decode step on the SAME lane (1 token -> replaying captured bucket graph!).
-    let dec_tok = [4u32];
-    let dec_word = base_trace.facts.word(&Request::new(1, false));
-    let out2 = dropin_shell
-        .fire(&[Lane {
-            slot: 0,
-            word: dec_word,
-            tokens: &dec_tok,
-        }])
-        .expect("dropin fire 2 (patched graph replay)");
-    assert!(
-        out2[0].iter().all(|v| v.is_finite()),
-        "decode logits after CUgraphNode param patch must be finite"
     );
 }
 

@@ -1955,3 +1955,528 @@ kernel(
         variant(when = {"x.dtype": dtype.f16}, configure = _linear_moe_select_quant),
     ],
 )
+
+# ---------------------------------------------------------------------------
+# 16. Register-dequant MXFP4 / NVFP4 MoE MMA helpers + fused.moe_select_glu
+#     (2-pass) and fused.moe_experts (4-pass, shared moe_route_order_scan)
+# ---------------------------------------------------------------------------
+
+def _align256(n):
+    return ((n + 255) // 256) * 256
+
+def _fp4_bank_kind(call, dev, slot, route_count, allow_streamed):
+    if not call.has(slot):
+        return None
+    if not call.attr(slot + "_planes_ok", True):
+        return None
+    if call.attr(slot + "_host", False) and not call.attr(slot + "_tabled", False):
+        return None
+    if call.attr(slot + "_scales_dtype", "u8") != "u8":
+        return None
+    dt = call.dtype(slot)
+    has_aux1 = call.attr(slot + "_has_aux1", dt == dtype.nvfp4)
+    if (dt == dtype.mxfp4 or dt == dtype.u8) and not has_aux1:
+        kind = "mxfp4"
+    elif dt == dtype.nvfp4 and has_aux1:
+        kind = "nvfp4"
+    else:
+        return None
+    if kind == "mxfp4":
+        bf16_from = call.tuning("mxfp4_bf16_from", 0)
+        if call.attr(slot + "_has_bf16_copy", False) and bf16_from > 0 and route_count >= bf16_from:
+            return None
+        fp8_from = call.tuning("mxfp4_fp8_from", 0)
+        if call.attr(slot + "_has_fp8_copy", False) and fp8_from > 0 and route_count >= fp8_from:
+            return None
+    if call.attr(slot + "_streamed", False):
+        if not allow_streamed:
+            return None
+        if dev.sm == 90 or _is_tc5_sm(dev.sm) or call.attr(slot + "_has_hits", False):
+            return None
+    return kind
+
+def _fp4_glu_code(call):
+    act = call.attr("act", "")
+    limit = call.attr("limit", None)
+    param = call.attr("act_param", None)
+    up_cap = call.attr("up_cap", None)
+    if act == "swiglu":
+        if limit == None:
+            return (1, 0.0, 1.0)
+        return (2, limit, 1.0)
+    if act == "swiglu_alpha":
+        if limit != None and param != None:
+            return (3, limit, param)
+        return None
+    if act == "geglu_tanh":
+        if limit == None:
+            return (4, 0.0, 1.0)
+        return None
+    if act == "situ":
+        beta = param if param != None else 2.0
+        cap = up_cap if up_cap != None else 0.0
+        return (5, beta, cap)
+    return None
+
+def _fp4_mma_plan_leg(call, dev, kind, route_count, experts, k, scale_atoms):
+    if k <= 0 or k % 32 != 0 or route_count <= 0:
+        return None
+    is_tc5 = _is_tc5_sm(dev.sm)
+    hopper = (dev.sm == 90)
+    is_nv = (kind == "nvfp4")
+    cvt = call.tuning("mxfp4_cvt", False) and is_tc5 and (not is_nv)
+    if scale_atoms and not cvt:
+        return None
+    exp_c = 1 if experts < 1 else (4096 if experts > 4096 else experts)
+    per = (route_count + exp_c - 1) // exp_c
+    if is_nv:
+        nv_from = call.tuning("nvfp4_mma_from", 0)
+        nv_until = call.tuning("nvfp4_mma_until", 0)
+        if not (nv_from <= route_count and route_count <= nv_until):
+            return None
+    else:
+        mx_from = call.tuning("mxfp4_mma_from", 64)
+        mx_until = call.tuning("mxfp4_mma_until", 0)
+        mx_per_from = call.tuning("mxfp4_mma_per_from", 0)
+        if not (mx_from <= route_count and route_count <= mx_until and per >= mx_per_from):
+            return None
+    ada_run = (not cvt) and (not is_nv) and (dev.sm == 89) and (k % 64 == 0)
+    staged_from = call.tuning("mxfp4_run_until", 16) if ada_run else call.tuning("mxfp4_staged_from", 16)
+    staged = (not cvt) and ((per > staged_from) or (hopper and per >= 13 and k % 64 == 0))
+    run = ada_run and (not staged)
+    nv_wide_from = call.tuning("nvfp4_wide_from", 0)
+    wide = staged and hopper and (k % 64 == 0) and ((nv_wide_from > 0 and per >= nv_wide_from) if is_nv else (per >= 128))
+    narrow_until = call.tuning("mxfp4_staged_narrow_until", 0)
+    if wide:
+        nb = 16
+    elif staged and per <= narrow_until:
+        nb = 4
+    elif staged:
+        nb = 8
+    elif run:
+        nb = 4
+    elif per <= 4:
+        nb = 1
+    elif per <= 12:
+        nb = 2
+    else:
+        nb = 4
+    pipe_smem = 3 * (64 * 256 + 256 * 64 + 256 * 4)
+    pipe = staged and (per >= 192) and (not hopper) and (not is_nv) and (k % 128 == 0) and (pipe_smem <= dev.max_smem_optin)
+    return {
+        "cvt": cvt,
+        "hopper": hopper,
+        "is_nv": is_nv,
+        "staged": staged,
+        "run": run,
+        "wide": wide,
+        "pipe": pipe,
+        "nb": nb,
+        "experts": exp_c,
+        "scale_atoms": scale_atoms,
+    }
+
+def _fp4_route_order_layout(route_count, experts, slice_w):
+    offsets_at = ((route_count + 63) // 64) * 64
+    exp_min = experts if experts < route_count else route_count
+    work_cap = (route_count + slice_w - 1) // slice_w + exp_min
+    work_at = ((offsets_at + experts + 3 + 63) // 64) * 64
+    offsets_bytes = offsets_at * 4
+    work_bytes = work_at * 4
+    order_bytes = (work_at + work_cap) * 4
+    return (offsets_bytes, work_bytes, work_cap, order_bytes)
+
+def _fp4_route_order_pass(call, route_count, top_k, experts, slice_w, offsets_bytes, work_bytes, work_cap):
+    return launch(
+        source = "cuda/linear/moe/route.cu",
+        entry = "::pie::linear::moe_route_order_scan",
+        grid = [1, 1, 1],
+        block = [1024, 1, 1],
+        smem = 2 * (experts + 1) * 4,
+        programmatic = call.tuning("pdl", False),
+        args = [
+            IN("routes", offset = False),
+            SCRATCH,
+            SCRATCH_AT(offsets_bytes),
+            SCRATCH_AT(work_bytes),
+            i32_val(work_cap),
+            i32_val(slice_w),
+            i32_val(top_k),
+            i32_val(route_count),
+            i32_val(experts),
+            WINDOW,
+        ],
+    )
+
+def _fp4_mma_launch(
+    call,
+    dev,
+    leg,
+    bank_slot,
+    bias_slot,
+    x_arg,
+    y_arg,
+    act_div,
+    y_width,
+    k,
+    code,
+    limit,
+    alpha,
+    offsets_bytes,
+    work_bytes,
+    work_cap,
+    route_count,
+):
+    has_glu = (code != 0)
+    bank_rows = (2 * y_width) if has_glu else y_width
+    cols = 64 if has_glu else 128
+    nb = leg["nb"]
+    is_nv = leg["is_nv"]
+    nv_str = "true" if is_nv else "false"
+    has_bias = (bias_slot != "") and call.has(bias_slot)
+    experts = leg["experts"]
+    sms = dev.sm_count if dev.sm_count > 0 else 108
+
+    if leg["cvt"]:
+        ksplit_until = call.tuning("mxfp4_cvt_ksplit_until", 0)
+        ksplit = 2 if route_count <= ksplit_until else 1
+        win = 8 // nb
+        blocks = 4 if nb == 1 else (3 if nb == 2 else 2)
+        src = "cuda/linear/moe/select_fp4_sm100.cu"
+        entry = "::pie::linear::moe_select_mxfp4_cvt<{}, {}, 2, {}, {}, {}>".format(
+            nb, code, win, blocks, ksplit
+        )
+        grid = [work_cap * ksplit, (y_width + cols - 1) // cols, 1]
+        block = [128, 1, 1]
+        smem = nb * win * 4096
+        cluster = ksplit if ksplit > 1 else 0
+        arch_acc = True
+    elif leg["staged"] and leg["hopper"] and (k % 64 == 0):
+        slice_w = 128 if leg["wide"] else 64
+        wg = 2 if leg["wide"] else 1
+        y_tiles = (y_width + cols * wg - 1) // (cols * wg)
+        ctas = ((route_count + slice_w - 1) // slice_w) * y_tiles
+        stages = 2 if ((not leg["wide"]) and ctas >= 3 * sms - sms // 2) else 3
+        src = "cuda/linear/moe/select_sm90.cu"
+        entry = "::pie::linear::moe_select_fp4_wgmma<{}, {}, {}, {}, {}>".format(
+            code, nv_str, stages, slice_w, wg
+        )
+        grid = [work_cap, y_tiles, 1]
+        block = [128 * wg, 1, 1]
+        smem = stages * (slice_w * 256 + wg * 128 * (64 + 8)) + wg * 128 * 32 + 1024
+        cluster = 0
+        arch_acc = True
+    elif leg["pipe"]:
+        pipe_cols = 128 if has_glu else 256
+        tiles = (y_width + pipe_cols - 1) // pipe_cols
+        src = "cuda/linear/moe/select_fp4_sm80.cu"
+        entry = "::pie::linear::moe_select_mxfp4_mma_pipe<{}, 3>".format(code)
+        grid = [tiles, work_cap, 1]
+        block = [256, 1, 1]
+        smem = 3 * (64 * 256 + 256 * 64 + 256 * 4)
+        cluster = 0
+        arch_acc = False
+    elif leg["run"]:
+        y_tiles = (y_width + cols - 1) // cols
+        src = "cuda/linear/moe/select_fp4_sm80.cu"
+        entry = "::pie::linear::moe_select_mxfp4_mma_run<{}, 4, {}, 4>".format(nb, code)
+        grid = [y_tiles, work_cap, 1] if act_div == 1 else [work_cap, y_tiles, 1]
+        block = [128, 1, 1]
+        smem = 4 * 8 * nb * 256
+        cluster = 0
+        arch_acc = False
+    elif leg["staged"]:
+        y_tiles = (y_width + cols * 2 - 1) // (cols * 2)
+        src = "cuda/linear/moe/select_fp4_sm80.cu"
+        entry = "::pie::linear::moe_select_mxfp4_mma_staged<{}, 3, {}, {}, 8>".format(
+            nb, code, nv_str
+        )
+        grid = [y_tiles, work_cap, 1] if act_div == 1 else [work_cap, y_tiles, 1]
+        block = [256, 1, 1]
+        smem = 3 * 8 * nb * 16 * 16
+        cluster = 0
+        arch_acc = False
+    else:
+        y_tiles = (y_width + cols - 1) // cols
+        ctas = work_cap * y_tiles
+        if ctas < 1:
+            ctas = 1
+        if nb == 1:
+            need = (4 * sms + ctas - 1) // ctas
+            ksplit = _next_pow2(need)
+            if ksplit < 1:
+                ksplit = 1
+            if ksplit > 4:
+                ksplit = 4
+        else:
+            ksplit = 1
+        src = "cuda/linear/moe/select_fp4_sm80.cu"
+        entry = "::pie::linear::moe_select_mxfp4_mma<{}, 1, {}, {}, {}>".format(
+            nb, code, nv_str, ksplit
+        )
+        grid = [work_cap, y_tiles, 1]
+        block = [128 * ksplit, 1, 1]
+        smem = 0
+        cluster = 0
+        arch_acc = False
+
+    if leg["cvt"]:
+        arg15 = i32_val(1 if leg["scale_atoms"] else 0)
+    else:
+        arg15 = IN_AUX(bank_slot, 1) if is_nv else NULL_PTR
+
+    return launch(
+        source = src,
+        entry = entry,
+        grid = grid,
+        block = block,
+        smem = smem,
+        cluster = cluster,
+        arch_accelerated = arch_acc,
+        args = [
+            x_arg,
+            SCRATCH,
+            SCRATCH_AT(offsets_bytes),
+            SCRATCH_AT(work_bytes),
+            IN(bank_slot, offset = False),
+            IN_AUX(bank_slot, 0),
+            IN(bias_slot, offset = False) if has_bias else NULL_PTR,
+            y_arg,
+            i32_val(act_div),
+            i32_val(bank_rows),
+            i32_val(k),
+            i32_val(experts),
+            i32_val(y_width),
+            f32_val(limit),
+            f32_val(alpha),
+            arg15,
+            EXPERT_TABLE(bank_slot),
+        ],
+    )
+
+def _fused_moe_select_glu(call, dev):
+    if call.attr("quant", None) != None or call.has("in_scales"):
+        return None
+    if not call.has("x") or not call.has("bank") or not call.has("routes") or not call.has("y"):
+        return None
+    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16 or call.dtype("routes") != dtype.i32:
+        return None
+    glu_info = _fp4_glu_code(call)
+    if glu_info == None:
+        return None
+    code, limit, alpha = glu_info
+    r_rows = call.rows("routes")
+    top_k = call.cols("routes")
+    k = call.cols("x")
+    y_width = call.cols("y")
+    experts = call.rows("bank")
+    if r_rows <= 0 or top_k <= 0 or k <= 0 or y_width <= 0 or experts <= 0:
+        return None
+    if r_rows > 2147483647 // top_k:
+        return None
+    route_count = r_rows * top_k
+    if call.rows("y") != route_count:
+        return None
+    x_rows = call.rows("x")
+    if x_rows == route_count:
+        act_div = 1
+    elif x_rows == r_rows:
+        act_div = top_k
+    else:
+        return None
+    kind = _fp4_bank_kind(call, dev, "bank", route_count, True)
+    if kind == None:
+        return None
+    if call.has("bias"):
+        if kind != "mxfp4" or call.dtype("bias") != dtype.bf16:
+            return None
+    scale_atoms = call.attr("bank_scale_atoms", False)
+    leg = _fp4_mma_plan_leg(call, dev, kind, route_count, experts, k, scale_atoms)
+    if leg == None:
+        return None
+    slice_w = 8 * leg["nb"]
+    offsets_bytes, work_bytes, work_cap, order_bytes = _fp4_route_order_layout(
+        route_count, leg["experts"], slice_w
+    )
+    pass1 = _fp4_route_order_pass(
+        call, route_count, top_k, leg["experts"], slice_w, offsets_bytes, work_bytes, work_cap
+    )
+    pass2 = _fp4_mma_launch(
+        call,
+        dev,
+        leg,
+        "bank",
+        "bias",
+        IN("x", offset = False),
+        OUT("y", offset = False),
+        act_div,
+        y_width,
+        k,
+        code,
+        limit,
+        alpha,
+        offsets_bytes,
+        work_bytes,
+        work_cap,
+        route_count,
+    )
+    return plan(passes = [pass1, pass2], scratch_bytes = order_bytes)
+
+kernel(
+    "fused.moe_select_glu",
+    target = "cuda",
+    stage = "pre",
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _fused_moe_select_glu),
+    ],
+)
+
+def _fused_moe_experts(call, dev):
+    if call.attr("bank_quant", None) != None or call.attr("down_quant", None) != None:
+        return None
+    if call.has("bank_in_scales") or call.has("down_in_scales"):
+        return None
+    if call.attr("weights_first", False) or call.attr("gated_shared", False):
+        return None
+    if call.has("route_scale") or call.has("down_bias"):
+        return None
+    if (
+        not call.has("x")
+        or not call.has("routes")
+        or not call.has("weights")
+        or not call.has("bank")
+        or not call.has("down")
+        or not call.has("y")
+    ):
+        return None
+    if (
+        call.dtype("x") != dtype.bf16
+        or call.dtype("y") != dtype.bf16
+        or call.dtype("routes") != dtype.i32
+        or call.dtype("weights") != dtype.f32
+    ):
+        return None
+    glu_info = _fp4_glu_code(call)
+    if glu_info == None:
+        return None
+    code, limit, alpha = glu_info
+    r_rows = call.rows("routes")
+    top_k = call.cols("routes")
+    k = call.cols("x")
+    hidden = call.cols("y")
+    inter = call.attr("intermediate", 0)
+    experts = call.rows("bank")
+    if r_rows <= 0 or top_k <= 0 or k <= 0 or hidden <= 0 or inter <= 0 or experts <= 0:
+        return None
+    if call.rows("down") != experts:
+        return None
+    if call.rows("x") != r_rows or call.rows("y") != r_rows:
+        return None
+    if call.rows("weights") != r_rows or call.cols("weights") != top_k:
+        return None
+    if r_rows > 2147483647 // top_k:
+        return None
+    route_count = r_rows * top_k
+    kind_up = _fp4_bank_kind(call, dev, "bank", route_count, True)
+    kind_down = _fp4_bank_kind(call, dev, "down", route_count, True)
+    if kind_up == None or kind_down == None:
+        return None
+    if call.has("bias"):
+        if kind_up != "mxfp4" or call.dtype("bias") != dtype.bf16:
+            return None
+    leg_up = _fp4_mma_plan_leg(
+        call, dev, kind_up, route_count, experts, k, call.attr("bank_scale_atoms", False)
+    )
+    leg_down = _fp4_mma_plan_leg(
+        call, dev, kind_down, route_count, experts, inter, call.attr("down_scale_atoms", False)
+    )
+    if leg_up == None or leg_down == None:
+        return None
+    # Both legs share one moe_route_order_scan work queue, so their route slice
+    # width (`8 * nb`) must match.
+    if leg_up["nb"] != leg_down["nb"]:
+        return None
+    slice_w = 8 * leg_up["nb"]
+    offsets_bytes, work_bytes, work_cap, order_bytes = _fp4_route_order_layout(
+        route_count, leg_up["experts"], slice_w
+    )
+    hidden_off = _align256(order_bytes)
+    hidden_size = route_count * inter * 2
+    routed_off = _align256(hidden_off + hidden_size)
+    routed_size = route_count * hidden * 2
+    total_scratch = routed_off + routed_size
+
+    pass1 = _fp4_route_order_pass(
+        call, route_count, top_k, leg_up["experts"], slice_w, offsets_bytes, work_bytes, work_cap
+    )
+    pass2 = _fp4_mma_launch(
+        call,
+        dev,
+        leg_up,
+        "bank",
+        "bias",
+        IN("x", offset = False),
+        SCRATCH_AT(hidden_off),
+        top_k,
+        inter,
+        k,
+        code,
+        limit,
+        alpha,
+        offsets_bytes,
+        work_bytes,
+        work_cap,
+        route_count,
+    )
+    pass3 = _fp4_mma_launch(
+        call,
+        dev,
+        leg_down,
+        "down",
+        "",
+        SCRATCH_AT(hidden_off),
+        SCRATCH_AT(routed_off),
+        1,
+        hidden,
+        inter,
+        0,
+        0.0,
+        1.0,
+        offsets_bytes,
+        work_bytes,
+        work_cap,
+        route_count,
+    )
+    vec8 = (hidden % 8 == 0)
+    comb_entry = (
+        "::pie::linear::moe_weighted_sum_vec8<::pie::bf16>"
+        if vec8
+        else "::pie::linear::moe_weighted_sum<::pie::bf16>"
+    )
+    comb_threads = (hidden // 8) if vec8 else hidden
+    comb_pdl = call.tuning("pdl", False) and vec8
+    pass4 = launch(
+        source = "cuda/linear/moe/combine.cu",
+        entry = comb_entry,
+        grid = [r_rows, (comb_threads + 255) // 256, 1],
+        block = [256, 1, 1],
+        programmatic = comb_pdl,
+        args = [
+            OUT("y", offset = False),
+            SCRATCH_AT(routed_off),
+            IN("weights", offset = False),
+            i32_val(top_k),
+            i32_val(hidden),
+            WINDOW,
+        ],
+    )
+    return plan(passes = [pass1, pass2, pass3, pass4], scratch_bytes = total_scratch)
+
+kernel(
+    "fused.moe_experts",
+    target = "cuda",
+    stage = "pre",
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _fused_moe_experts),
+    ],
+)

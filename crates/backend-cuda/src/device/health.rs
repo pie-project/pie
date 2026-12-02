@@ -368,7 +368,7 @@ pub fn inject_illegal_address(ordinal: i32) -> Result<(), String> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    const ROLE: &str = "PIE_HEALTH_CHILD";
+    const ROLE: &str = "PIE_TEST_HEALTH_CHILD";
     const SAID: &str = "health watch reported: ";
 
     /// A context faulted by an illegal-address write is reported by the
@@ -414,7 +414,7 @@ mod tests {
     /// runs; inert unless it is that child.
     #[test]
     fn faulting_child() {
-        if std::env::var_os(ROLE).is_none() {
+        if std::env::var_os("PIE_TEST_HEALTH_CHILD").is_none() {
             return;
         }
         let device = crate::device::Context::bind(0, None).expect("device 0 opens");

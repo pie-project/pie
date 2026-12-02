@@ -192,6 +192,56 @@ pub fn embed_concat(
     )
 }
 
+/// An MXFP8 table's rows side by side: `codes` e4m3 `[rows, width]`, `exps`
+/// e8m0 `[rows, width / 32]`, each element decoded on the gather to `y`'s
+/// bf16; an id at or past `vocab` lands zeros. The table is read where it is
+/// bound (a mapped checkpoint's pages), not copied.
+pub fn embed_concat_mxfp8(
+    ctx: &Ctx<'_>,
+    ids: Tensor,
+    codes: Tensor,
+    exps: Tensor,
+    vocab: u32,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed(mxfp8)";
+    debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
+    let entry = dtype_dispatch!(OP, y.dtype, { Bf16 => "embed_concat_mxfp8_bfloat16" });
+    nonzero(OP, "the row count this embedding table states", vocab)?;
+    let (slices, width) = concat_slices(OP, ids, y)?;
+    if !width.is_multiple_of(32) || codes.width != width || exps.width != width / 32 {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {width}-wide row reads {} codes beside {} exponents; MXFP8 holds one \
+                 exponent a 32",
+                codes.width, exps.width
+            ),
+        ));
+    }
+    if codes.rows < vocab || exps.rows < vocab {
+        return Err(refuse(
+            OP,
+            format!(
+                "the table holds {} code rows and {} exponent rows of the {vocab} it states",
+                codes.rows, exps.rows
+            ),
+        ));
+    }
+    ctx.fire(
+        Fire::at("gather/embed.metal", entry)
+            .apply(Grid::of(elementwise_rows(OP, width, slices)?, [256, 1, 1])),
+        &[
+            ids.arg(),
+            codes.arg(),
+            exps.arg(),
+            y.arg_mut(),
+            stated(OP, width)?.arg(),
+            stated(OP, vocab)?.arg(),
+        ],
+    )
+}
+
 pub fn embed_concat_mb_4bit(
     ctx: &Ctx<'_>,
     ids: Tensor,

@@ -556,6 +556,11 @@ fn emit_op_slang(
     let _ = writeln!(s, "{indent}{ty} v{vid} = {expr};");
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn slangc_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("PIE_SLANGC").map(std::path::PathBuf::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

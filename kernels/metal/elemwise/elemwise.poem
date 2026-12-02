@@ -820,6 +820,8 @@ _BINARY_BCAST_DTYPES = (
     "f16_f32_f32",
     "f16_f16_f32",
     "f32_f32_f16",
+    "f32_f16_f16",
+    "f16_f32_f16",
 )
 
 # P2. elemwise.binary

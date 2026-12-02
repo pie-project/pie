@@ -223,13 +223,30 @@ impl Run<'_> {
                 }
             },
             Gather::Embed {
-                scales: Some(_),
+                ids,
+                table,
+                scales: Some(scales),
+                vocab,
+                y,
                 weights: None,
                 concat: true,
-                ..
-            } => Err(crate::kernels_metal::Error::Unsupported {
-                op: "gather.embed(mxfp8)",
-            }),
+            } => {
+                if self.row_table(*table).is_some() {
+                    return Err(crate::kernels_metal::Error::Unsupported {
+                        op: "gather.embed(mxfp8, row-streamed)",
+                    });
+                }
+                let codes = self.tensor(*table)?;
+                let guard = codes.rows.min(*vocab);
+                gather::embed_concat_mxfp8(
+                    self.ctx(),
+                    self.tensor(*ids)?,
+                    codes,
+                    self.tensor(*scales)?,
+                    guard,
+                    self.tensor(*y)?,
+                )
+            }
             Gather::Embed {
                 ids,
                 table,

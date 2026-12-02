@@ -644,6 +644,41 @@ mod tests {
         );
     }
 
+    /// Qwen3.5's gated attention prologue turns by interleaved multimodal
+    /// rope: the q_gate cover forms over each attention layer through the
+    /// patterns' mrope alt, binding its sections.
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn qwen35_attention_forms_the_q_gate_cover_by_its_mrope_alt() {
+        let catalog = poem_compiler::kernels::builtin_catalog("rocm");
+        let locked = std::collections::BTreeMap::new();
+        let covered = poem_compiler::fuse::select::annotate_specs_where(
+            clone_shared_into_arms(desugared()),
+            &catalog,
+            |spec| spec.stage == poem_ir::KernelStage::Pre,
+            &locked,
+        );
+        let calls: Vec<&poem_ir::BoundCall> = covered
+            .covers
+            .iter()
+            .flat_map(|c| c.candidates.iter())
+            .filter_map(|cand| cand.call.as_ref())
+            .filter(|call| call.symbol == "fused.q_gate_norm_rope_append")
+            .collect();
+        let mrope: Vec<_> = calls.iter().filter(|call| call.alt == 1).collect();
+        eprintln!("q_gate covers {} (mrope {})", calls.len(), mrope.len());
+        assert!(
+            mrope.len() >= 6,
+            "Qwen3.5-0.8B's 6 attention layers each form it"
+        );
+        for call in mrope {
+            let attrs = &call.attrs;
+            assert_eq!(attrs[7], poem_ir::BoundAttr::Bool(true), "the mrope flag");
+            assert_eq!(attrs[8], poem_ir::BoundAttr::U32(11), "section 1");
+            assert_eq!(attrs[9], poem_ir::BoundAttr::U32(10), "section 2");
+        }
+    }
+
     #[test]
     fn rs_write_takes_only_a_plain_step() {
         assert!(crate::plugins::rs_takes_for_test(true, false, false));

@@ -1562,15 +1562,30 @@ fn try_bind_builtin(
                     Some(m.value("gate")),
                     Some(m.value("q_out")),
                 ],
-                vec![
-                    BoundAttr::Bool(written),
-                    BoundAttr::U32(m.u32("d")),
-                    BoundAttr::F32(q_eps),
-                    BoundAttr::F32(k_eps),
-                    BoundAttr::U32(m.u32("rotary")),
-                    BoundAttr::U32(m.u32("span")),
-                    BoundAttr::F32(m.f32("theta")),
-                ],
+                {
+                    // Alt 1 turns by interleaved multimodal rope: pair `i`
+                    // of the first `rotary` turns by axis `i % 3` within its
+                    // section, partner `rotary / 2` away (`rope_mrope`).
+                    let mrope = alt == 1;
+                    let rotary = m.u32("rotary");
+                    let (span, s1, s2) = if mrope {
+                        (rotary / 2, m.u32("s1"), m.u32("s2"))
+                    } else {
+                        (m.u32("span"), 0, 0)
+                    };
+                    vec![
+                        BoundAttr::Bool(written),
+                        BoundAttr::U32(m.u32("d")),
+                        BoundAttr::F32(q_eps),
+                        BoundAttr::F32(k_eps),
+                        BoundAttr::U32(rotary),
+                        BoundAttr::U32(span),
+                        BoundAttr::F32(m.f32("theta")),
+                        BoundAttr::Bool(mrope),
+                        BoundAttr::U32(s1),
+                        BoundAttr::U32(s2),
+                    ]
+                },
             )
         }
         "fused.norm_rope" => {

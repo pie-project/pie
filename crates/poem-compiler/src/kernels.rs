@@ -159,6 +159,7 @@ pub fn all_catalog() -> CompiledCatalog {
         let mut spec = KernelSpec::builtin("all", pat.symbol.clone(), pat.form.clone());
         spec.priority = pat.priority;
         spec.unconditional = crate::fuse::cover::is_unconditional_pack_rule(&pat.symbol);
+        spec.may_decline = !spec.unconditional;
         spec.forbids_aliasing = matches!(
             pat.symbol.as_str(),
             "fused.residual_add_rmsnorm_matmul"
@@ -170,6 +171,9 @@ pub fn all_catalog() -> CompiledCatalog {
             "fused.residual_add" | "fused.residual_add_rmsnorm" | "fused.rmsnorm_residual_add"
         ) {
             spec.inplace.push(("y_out".into(), "y".into()));
+        }
+        if pat.symbol.as_str() == "fused.softcap" {
+            spec.inplace.push(("y_out".into(), "x".into()));
         }
         specs.push(spec);
     }
@@ -1938,10 +1942,75 @@ mod tests {
                             call.attrs.insert(name.into(), BoundAttr::U32(v));
                         }
                     }
+                    "fused.moe_bias_sum" => {
+                        // gpt-oss-20b: 2880 wide, four routes a row.
+                        set_slot(&mut call, "x", Dtype::Bf16, 1, 2880);
+                        set_slot(&mut call, "bias", Dtype::Bf16, 32, 2880);
+                        set_slot(&mut call, "routes", Dtype::I32, 1, 4);
+                        set_slot(&mut call, "weights", Dtype::F32, 1, 4);
+                        set_slot(&mut call, "y", Dtype::Bf16, 1, 2880);
+                    }
                     "fused.sink" | "fused.sink_rows" => {
                         set_slot(&mut call, "o", Dtype::Bf16, 16, 512);
                         set_slot(&mut call, "lse", Dtype::F32, 16, 4);
                         set_slot(&mut call, "sink", Dtype::Bf16, 16, 4);
+                    }
+                    "fused.moe_select_glu" => {
+                        call.bucket_rows = 256;
+                        set_slot(&mut call, "x", Dtype::Bf16, 256, 256);
+                        set_slot(&mut call, "bank", Dtype::Mxfp4, 8, 256 * 256);
+                        set_slot(&mut call, "routes", Dtype::I32, 256, 4);
+                        set_slot(&mut call, "y", Dtype::Bf16, 1024, 256);
+                        call.dtypes.remove("bias");
+                        call.rows.remove("bias");
+                        call.cols.remove("bias");
+                        call.attrs
+                            .insert("quantized".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("quant".into(), BoundAttr::None);
+                        call.attrs
+                            .insert("act".into(), BoundAttr::Str("swiglu_alpha".into()));
+                        call.attrs.insert("act_param".into(), BoundAttr::F32(1.702));
+                        call.attrs.insert("limit".into(), BoundAttr::F32(7.0));
+                        call.attrs
+                            .insert("intermediate".into(), BoundAttr::U32(256));
+                        call.tuning
+                            .insert("mxfp4_mma_from".into(), BoundAttr::U32(49));
+                        call.tuning
+                            .insert("mxfp4_mma_until".into(), BoundAttr::U32(65536));
+                    }
+                    "fused.moe_experts" => {
+                        call.bucket_rows = 256;
+                        set_slot(&mut call, "x", Dtype::Bf16, 256, 256);
+                        set_slot(&mut call, "routes", Dtype::I32, 256, 4);
+                        set_slot(&mut call, "weights", Dtype::F32, 256, 4);
+                        set_slot(&mut call, "bank", Dtype::Mxfp4, 8, 256 * 256);
+                        set_slot(&mut call, "down", Dtype::Mxfp4, 8, 256 * 128);
+                        set_slot(&mut call, "y", Dtype::Bf16, 256, 256);
+                        for drop_slot in ["bias", "down_bias", "route_scale", "shared", "gate"] {
+                            call.dtypes.remove(drop_slot);
+                            call.rows.remove(drop_slot);
+                            call.cols.remove(drop_slot);
+                        }
+                        call.attrs
+                            .insert("bank_quantized".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("bank_quant".into(), BoundAttr::None);
+                        call.attrs
+                            .insert("down_quantized".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("down_quant".into(), BoundAttr::None);
+                        call.attrs
+                            .insert("act".into(), BoundAttr::Str("swiglu_alpha".into()));
+                        call.attrs.insert("act_param".into(), BoundAttr::F32(1.702));
+                        call.attrs.insert("limit".into(), BoundAttr::F32(7.0));
+                        call.attrs
+                            .insert("intermediate".into(), BoundAttr::U32(256));
+                        call.attrs
+                            .insert("weights_first".into(), BoundAttr::Bool(false));
+                        call.attrs
+                            .insert("gated_shared".into(), BoundAttr::Bool(false));
+                        call.tuning
+                            .insert("mxfp4_mma_from".into(), BoundAttr::U32(49));
+                        call.tuning
+                            .insert("mxfp4_mma_until".into(), BoundAttr::U32(65536));
                     }
                     _ => {}
                 }
@@ -3334,6 +3403,16 @@ kernel(
                                     fan: 1,
                                     ..Default::default()
                                 };
+                                let shape_rows = |shape: &[Dim]| -> u32 {
+                                    match shape.first() {
+                                        Some(Dim::Const(c)) => u32::try_from(*c).unwrap_or(0),
+                                        Some(Dim::TokensTimes(k)) => {
+                                            bucket_rows.saturating_mul((*k).max(1))
+                                        }
+                                        Some(_) => bucket_rows,
+                                        None => 0,
+                                    }
+                                };
                                 for (i, opt_vid) in call.ins.iter().enumerate() {
                                     let Some(vid) = opt_vid else { continue };
                                     let name =
@@ -3349,6 +3428,7 @@ kernel(
                                             })
                                             .unwrap_or(0);
                                         snap.dtypes.insert(name.clone(), *dtype);
+                                        snap.rows.insert(name.clone(), shape_rows(shape));
                                         snap.cols.insert(name.clone(), cols);
                                         snap.strides.insert(name, cols);
                                     }
@@ -3370,6 +3450,7 @@ kernel(
                                             })
                                             .unwrap_or(0);
                                         snap.dtypes.entry(name.clone()).or_insert(*dtype);
+                                        snap.rows.entry(name.clone()).or_insert(shape_rows(shape));
                                         snap.cols.entry(name.clone()).or_insert(cols);
                                         snap.strides.entry(name).or_insert(cols);
                                     }
@@ -5069,6 +5150,115 @@ kernel(
             ],
         );
         assert!(matches!(&p_wg.passes[1], PassOp::Launch(lp) if lp.arch_accelerated));
+
+        // 18. fused.moe_select_glu (2-pass) and fused.moe_experts (4-pass, shared route scan)
+        let dev_sm120 = DevSnapshot {
+            target: "cuda".into(),
+            sm_major: 12,
+            sm_minor: 0,
+            sm_count: 82,
+            max_smem: 101376,
+            max_smem_optin: 101376,
+            ipc_p2p: true,
+            max_storage_buffers: 16,
+            ..DevSnapshot::default()
+        };
+        let mut msg = CallSnapshot {
+            symbol: "fused.moe_select_glu".into(),
+            bucket_rows: 900,
+            ..Default::default()
+        };
+        set_slot(&mut msg, "x", Dtype::Bf16, 900, 2880);
+        set_slot(&mut msg, "bank", Dtype::Mxfp4, 32, 5760 * 1440);
+        set_slot(&mut msg, "routes", Dtype::I32, 900, 4);
+        set_slot(&mut msg, "bias", Dtype::Bf16, 32, 5760);
+        set_slot(&mut msg, "y", Dtype::Bf16, 3600, 2880);
+        msg.attrs.insert("quantized".into(), BoundAttr::Bool(false));
+        msg.attrs.insert("quant".into(), BoundAttr::None);
+        msg.attrs
+            .insert("act".into(), BoundAttr::Str("swiglu_alpha".into()));
+        msg.attrs.insert("act_param".into(), BoundAttr::F32(1.702));
+        msg.attrs.insert("limit".into(), BoundAttr::F32(7.0));
+        msg.attrs
+            .insert("intermediate".into(), BoundAttr::U32(2880));
+        msg.tuning
+            .insert("mxfp4_mma_from".into(), BoundAttr::U32(49));
+        msg.tuning
+            .insert("mxfp4_mma_until".into(), BoundAttr::U32(65536));
+        msg.tuning
+            .insert("mxfp4_staged_from".into(), BoundAttr::U32(16));
+        assert_plan_abi(
+            "fused.moe_select_glu",
+            &msg,
+            &dev_sm120,
+            &[
+                Some("::pie::linear::moe_route_order_scan"),
+                Some("::pie::linear::moe_select_mxfp4_mma_staged<8, 3, 3, false, 8>"),
+            ],
+        );
+
+        let mut me = CallSnapshot {
+            symbol: "fused.moe_experts".into(),
+            bucket_rows: 900,
+            ..Default::default()
+        };
+        set_slot(&mut me, "x", Dtype::Bf16, 900, 2880);
+        set_slot(&mut me, "routes", Dtype::I32, 900, 4);
+        set_slot(&mut me, "weights", Dtype::F32, 900, 4);
+        set_slot(&mut me, "bank", Dtype::Mxfp4, 32, 5760 * 1440);
+        set_slot(&mut me, "down", Dtype::Mxfp4, 32, 2880 * 1440);
+        set_slot(&mut me, "bias", Dtype::Bf16, 32, 5760);
+        set_slot(&mut me, "y", Dtype::Bf16, 900, 2880);
+        me.attrs
+            .insert("bank_quantized".into(), BoundAttr::Bool(false));
+        me.attrs.insert("bank_quant".into(), BoundAttr::None);
+        me.attrs
+            .insert("down_quantized".into(), BoundAttr::Bool(true));
+        me.attrs.insert("down_quant".into(), BoundAttr::None);
+        me.attrs
+            .insert("bank_streamed".into(), BoundAttr::Bool(true));
+        me.attrs
+            .insert("down_streamed".into(), BoundAttr::Bool(true));
+        me.attrs
+            .insert("act".into(), BoundAttr::Str("swiglu_alpha".into()));
+        me.attrs.insert("act_param".into(), BoundAttr::F32(1.702));
+        me.attrs.insert("limit".into(), BoundAttr::F32(7.0));
+        me.attrs.insert("intermediate".into(), BoundAttr::U32(2880));
+        me.attrs
+            .insert("weights_first".into(), BoundAttr::Bool(false));
+        me.attrs
+            .insert("gated_shared".into(), BoundAttr::Bool(false));
+        me.tuning
+            .insert("mxfp4_mma_from".into(), BoundAttr::U32(49));
+        me.tuning
+            .insert("mxfp4_mma_until".into(), BoundAttr::U32(65536));
+        me.tuning
+            .insert("mxfp4_staged_from".into(), BoundAttr::U32(16));
+        assert_plan_abi(
+            "fused.moe_experts",
+            &me,
+            &dev_sm120,
+            &[
+                Some("::pie::linear::moe_route_order_scan"),
+                Some("::pie::linear::moe_select_mxfp4_mma_staged<8, 3, 3, false, 8>"),
+                Some("::pie::linear::moe_select_mxfp4_mma_staged<8, 3, 0, false, 8>"),
+                Some("::pie::linear::moe_weighted_sum_vec8<::pie::bf16>"),
+            ],
+        );
+
+        // Decode below `mxfp4_mma_from` declines cleanly so laminar fallback takes per-route select.
+        let mut me_dec = me.clone();
+        me_dec.bucket_rows = 1;
+        set_slot(&mut me_dec, "x", Dtype::Bf16, 1, 2880);
+        set_slot(&mut me_dec, "routes", Dtype::I32, 1, 4);
+        set_slot(&mut me_dec, "weights", Dtype::F32, 1, 4);
+        set_slot(&mut me_dec, "y", Dtype::Bf16, 1, 2880);
+        assert!(
+            eval_configure_variants(get_cfg("fused.moe_experts"), &me_dec, &dev_sm120)
+                .unwrap()
+                .is_none(),
+            "fused.moe_experts must decline when route_count < mxfp4_mma_from"
+        );
     }
 
     #[cfg(all(feature = "star", not(target_arch = "wasm32")))]

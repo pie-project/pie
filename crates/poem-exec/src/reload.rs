@@ -518,6 +518,7 @@ mod tests {
             live_in: vec![],
             cover_scratch: vec![],
             bytes,
+            classes: None,
         }
     }
 

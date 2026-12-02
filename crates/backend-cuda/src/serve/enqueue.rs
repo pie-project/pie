@@ -743,6 +743,10 @@ impl FireCtx<'_> {
                 clips: u64::from(p.composition.clips()),
                 readouts: p.readout_rows.len() as u64,
             },
+            &p.descriptor
+                .classes
+                .present_in_order()
+                .collect::<Vec<u32>>(),
         )?;
         self.lay_capture(p)?;
         if let Some(ep) = self.ep {

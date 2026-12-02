@@ -2938,6 +2938,36 @@ impl<'c> Run<'c> {
         }
     }
 
+    /// Detailed split-plane flags `(repacked, atoms, lanes, scales_dtype, has_aux1, is_host)`
+    /// for a `WeightRow::Planes` weight/bank value.
+    #[cfg(feature = "device")]
+    pub(crate) fn weight_plane_flags(
+        &self,
+        id: ValueId,
+    ) -> Option<(bool, bool, bool, poem_ir::Dtype, bool, bool)> {
+        let (Def::Weight(w) | Def::Bank(w)) = self.values.get(id.0 as usize)?.def else {
+            return None;
+        };
+        match self.weights.0.get(w as usize).copied().flatten() {
+            Some(WeightRow::Planes {
+                codes,
+                scales,
+                biases,
+                repacked,
+                atoms,
+                lanes,
+            }) => Some((
+                repacked,
+                atoms,
+                lanes,
+                scales.dtype,
+                biases.is_some(),
+                crate::device::alloc::is_host_pointer(codes.ptr),
+            )),
+            _ => None,
+        }
+    }
+
     /// Auxiliary device pointer (`index`: 0 = scales, 1 = biases) for a
     /// quantized weight or bank value, or `0` when absent.
     #[cfg(feature = "device")]
