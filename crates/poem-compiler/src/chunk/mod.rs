@@ -1249,7 +1249,13 @@ fn plan_with(
         else {
             continue;
         };
-        let Some(slots) = weights::layout(&weight_groups, chunk, align, device.cut_experts) else {
+        let Some(slots) = weights::layout(
+            &weight_groups,
+            chunk,
+            align,
+            device.cut_experts,
+            device.layer_floor,
+        ) else {
             continue;
         };
         weighed.push((chunk, pick, rs, lists, weights::tail(&slots, chunk)));
@@ -1297,15 +1303,21 @@ fn plan_with(
     }
     let (chunk_bytes, mut waste, pick, rs_pick, lists) =
         best.unwrap_or((least, Waste::default(), None, None, Vec::new()));
-    let weights = weights::layout(&weight_groups, chunk_bytes, align, device.cut_experts)
-        .ok_or_else(|| ChunkError::Expert {
-            bytes: weight_groups
-                .iter()
-                .map(|g| g.whole(align))
-                .max()
-                .unwrap_or(0),
-            most: chunk_bytes,
-        })?;
+    let weights = weights::layout(
+        &weight_groups,
+        chunk_bytes,
+        align,
+        device.cut_experts,
+        device.layer_floor,
+    )
+    .ok_or_else(|| ChunkError::Expert {
+        bytes: weight_groups
+            .iter()
+            .map(|g| g.whole(align))
+            .max()
+            .unwrap_or(0),
+        most: chunk_bytes,
+    })?;
     waste.weight_tail = weights
         .iter()
         .map(|w| w.chunks(chunk_bytes) * chunk_bytes - w.total_bytes())
