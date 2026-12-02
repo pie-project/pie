@@ -37,11 +37,41 @@ pub(crate) struct RequestCapacityUsage {
     /// float lane's rows land through the engine's readout landing and are
     /// not counted.
     pub(crate) readouts: usize,
+    /// The images and patch rows carried in `FireRequest::media`.
+    pub(crate) images: usize,
+    pub(crate) patch_rows: usize,
+    /// The voxel clips and voxel rows carried in `FireRequest::voxels`.
+    pub(crate) clips: usize,
+    pub(crate) voxel_rows: usize,
 }
 
 pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> RequestCapacityUsage {
     let forward_requests = req.wire_row_count().max(1);
     let _ = page_size;
+    let images = req
+        .request
+        .media
+        .iter()
+        .map(|m| m.rows.len())
+        .fold(0usize, usize::saturating_add);
+    let patch_rows = req
+        .request
+        .media
+        .iter()
+        .map(|m| m.payload_rows() as usize)
+        .fold(0usize, usize::saturating_add);
+    let clips = req
+        .request
+        .voxels
+        .iter()
+        .map(|v| v.clips.len())
+        .fold(0usize, usize::saturating_add);
+    let voxel_rows = req
+        .request
+        .voxels
+        .iter()
+        .map(|v| usize::try_from(v.voxels()).unwrap_or(usize::MAX))
+        .fold(0usize, usize::saturating_add);
 
     RequestCapacityUsage {
         forward_requests,
@@ -50,6 +80,10 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         replayed_rows: req.request.replayed as usize,
         page_refs: req.request.pages().count(),
         readouts: req.request.sequence_readouts(),
+        images,
+        patch_rows,
+        clips,
+        voxel_rows,
     }
 }
 
@@ -94,6 +128,30 @@ impl AdmissionLimits {
             return Some(format!(
                 "forward request has {} page refs, exceeding engine limit {}",
                 usage.page_refs, self.limits.max_page_refs
+            ));
+        }
+        if self.limits.max_images > 0 && usage.images > self.limits.max_images {
+            return Some(format!(
+                "forward request of instance {} carries {} images, exceeding engine limit {}",
+                req.instance_id.0, usage.images, self.limits.max_images
+            ));
+        }
+        if self.limits.max_patch_rows > 0 && usage.patch_rows > self.limits.max_patch_rows {
+            return Some(format!(
+                "forward request of instance {} carries {} patch rows, exceeding engine limit {}",
+                req.instance_id.0, usage.patch_rows, self.limits.max_patch_rows
+            ));
+        }
+        if self.limits.max_clips > 0 && usage.clips > self.limits.max_clips {
+            return Some(format!(
+                "forward request of instance {} carries {} voxel clips, exceeding engine limit {}",
+                req.instance_id.0, usage.clips, self.limits.max_clips
+            ));
+        }
+        if self.limits.max_voxel_rows > 0 && usage.voxel_rows > self.limits.max_voxel_rows {
+            return Some(format!(
+                "forward request of instance {} carries {} voxel rows, exceeding engine limit {}",
+                req.instance_id.0, usage.voxel_rows, self.limits.max_voxel_rows
             ));
         }
         // A request whose lanes alone make a step outside the set the load
@@ -251,6 +309,10 @@ pub(crate) struct StepGroup {
     /// `max_readouts`, its fixed readout store's rows under its ceiling
     /// ([`SchedulerLimits::read_out_by`]).
     readouts: usize,
+    images: usize,
+    patch_rows: usize,
+    clips: usize,
+    voxel_rows: usize,
     /// Lanes taken, and whether any decodes: a step of prompts only holds
     /// no more than `prefill_lanes`.
     lanes: usize,
@@ -368,6 +430,18 @@ impl StepGroup {
             && self.page_refs.saturating_add(usage.page_refs) <= limits.max_page_refs
             && (limits.max_readouts == 0
                 || self.readouts.saturating_add(usage.readouts) <= limits.max_readouts)
+            && (limits.max_images == 0
+                || self.forward_requests == 0
+                || self.images.saturating_add(usage.images) <= limits.max_images)
+            && (limits.max_patch_rows == 0
+                || self.forward_requests == 0
+                || self.patch_rows.saturating_add(usage.patch_rows) <= limits.max_patch_rows)
+            && (limits.max_clips == 0
+                || self.forward_requests == 0
+                || self.clips.saturating_add(usage.clips) <= limits.max_clips)
+            && (limits.max_voxel_rows == 0
+                || self.forward_requests == 0
+                || self.voxel_rows.saturating_add(usage.voxel_rows) <= limits.max_voxel_rows)
     }
 
     /// Whether a step holding `request` too keeps its members' replay
@@ -423,6 +497,10 @@ impl StepGroup {
         self.replayed_rows = self.replayed_rows.saturating_add(usage.replayed_rows);
         self.page_refs = self.page_refs.saturating_add(usage.page_refs);
         self.readouts = self.readouts.saturating_add(usage.readouts);
+        self.images = self.images.saturating_add(usage.images);
+        self.patch_rows = self.patch_rows.saturating_add(usage.patch_rows);
+        self.clips = self.clips.saturating_add(usage.clips);
+        self.voxel_rows = self.voxel_rows.saturating_add(usage.voxel_rows);
         if self.replay_rungs.is_none() {
             self.replay_rungs.clone_from(&request.request.replay_rungs);
         }
@@ -439,6 +517,10 @@ impl StepGroup {
             || (limits.max_replayed_rows > 0 && self.replayed_rows >= limits.max_replayed_rows)
             || self.page_refs >= limits.max_page_refs
             || (limits.max_readouts > 0 && self.readouts >= limits.max_readouts)
+            || (limits.max_images > 0 && self.images >= limits.max_images)
+            || (limits.max_patch_rows > 0 && self.patch_rows >= limits.max_patch_rows)
+            || (limits.max_clips > 0 && self.clips >= limits.max_clips)
+            || (limits.max_voxel_rows > 0 && self.voxel_rows >= limits.max_voxel_rows)
     }
 }
 
@@ -808,6 +890,10 @@ mod tests {
             max_readouts: 0,
             readout_store: 0,
             max_replayed_rows: 0,
+            max_images: 0,
+            max_patch_rows: 0,
+            max_clips: 0,
+            max_voxel_rows: 0,
             shapes: None,
         }
     }
@@ -1444,6 +1530,179 @@ mod tests {
             refused.contains("instance 9")
                 && refused.contains("readout rows 40 (the shape's 0-16)"),
             "{refused}"
+        );
+    }
+
+    fn media_request(rows: Vec<u32>, tokens: usize, page: u32) -> FireRequest {
+        let mut req = FireRequest::one(crate::engine::fire::lane_of(
+            0,
+            vec![7; tokens],
+            0,
+            vec![page],
+        ));
+        req.media.push(::engine::fire::StepMedia {
+            lane: 0,
+            rows,
+            patches: Vec::new(),
+            routes: Vec::new(),
+            positions: Vec::new(),
+            grids: Vec::new(),
+            token_positions: Vec::new(),
+        });
+        req
+    }
+
+    fn voxel_request(clips: Vec<[u32; 3]>, page: u32) -> FireRequest {
+        let mut req = FireRequest::one(crate::engine::fire::lane_of(0, vec![7], 0, vec![page]));
+        req.voxels.push(::engine::fire::StepVoxels {
+            lane: 0,
+            clips,
+            payload: Vec::new(),
+        });
+        req
+    }
+
+    #[test]
+    fn a_burst_past_the_image_or_patch_row_ceiling_splits_across_steps() {
+        // 20 single-image requests (64 patch rows each) arriving in one burst
+        // against a 16-image / 1024-patch-row seat: step 1 closes at 16 images
+        // (1024 rows), step 2 carries the remaining 4 images (256 rows).
+        let burst: Vec<Box<PendingRequest>> = (0..20u64)
+            .map(|i| pending(media_request(vec![64], 16, i as u32), InstanceId(i + 1)))
+            .collect();
+        let limits = SchedulerLimits {
+            max_forward_requests: 64,
+            max_forward_tokens: 2048,
+            max_page_refs: 256,
+            max_images: 16,
+            max_patch_rows: 1024,
+            ..limits()
+        };
+        let (frame, _) =
+            build_frame_submission(vec![burst], limits, 16, &SchedulerStats::default());
+        assert_eq!(frame.steps.len(), 2, "20 images split across 2 steps");
+        let step_counts: Vec<(usize, u32)> = frame
+            .steps
+            .iter()
+            .map(|s| {
+                let imgs = s
+                    .submission
+                    .media
+                    .iter()
+                    .map(|m| m.rows.len())
+                    .sum::<usize>();
+                let rows = s
+                    .submission
+                    .media
+                    .iter()
+                    .map(|m| m.payload_rows())
+                    .sum::<u32>();
+                (imgs, rows)
+            })
+            .collect();
+        assert_eq!(step_counts, vec![(16, 1024), (4, 256)]);
+
+        // Patch-row bound tighter than image count: 5 requests x 300 patch rows
+        // against max_images=16, max_patch_rows=1024 -> 3 (900 rows) + 2 (600 rows).
+        let wide_burst: Vec<Box<PendingRequest>> = (0..5u64)
+            .map(|i| pending(media_request(vec![300], 16, i as u32), InstanceId(100 + i)))
+            .collect();
+        let (wide_frame, _) =
+            build_frame_submission(vec![wide_burst], limits, 16, &SchedulerStats::default());
+        assert_eq!(wide_frame.steps.len(), 2);
+        let wide_rows: Vec<u32> = wide_frame
+            .steps
+            .iter()
+            .map(|s| s.submission.media.iter().map(|m| m.payload_rows()).sum())
+            .collect();
+        assert_eq!(wide_rows, vec![900, 600]);
+
+        // Voxel clips and voxel rows split identically.
+        let voxel_burst: Vec<Box<PendingRequest>> = (0..5u64)
+            .map(|i| {
+                pending(
+                    voxel_request(vec![[2, 4, 4]], i as u32),
+                    InstanceId(200 + i),
+                )
+            })
+            .collect();
+        let vlimits = SchedulerLimits {
+            max_forward_requests: 64,
+            max_forward_tokens: 2048,
+            max_page_refs: 256,
+            max_clips: 3,
+            max_voxel_rows: 100,
+            ..limits
+        };
+        let (vframe, _) =
+            build_frame_submission(vec![voxel_burst], vlimits, 16, &SchedulerStats::default());
+        assert_eq!(vframe.steps.len(), 2);
+        let clip_counts: Vec<usize> = vframe
+            .steps
+            .iter()
+            .map(|s| s.submission.voxels.iter().map(|v| v.clips.len()).sum())
+            .collect();
+        assert_eq!(clip_counts, vec![3, 2]);
+    }
+
+    #[test]
+    fn a_single_request_past_media_or_voxel_limits_is_refused_by_name() {
+        let lim = SchedulerLimits {
+            max_forward_requests: 64,
+            max_forward_tokens: 2048,
+            max_page_refs: 256,
+            max_images: 16,
+            max_patch_rows: 1024,
+            max_clips: 4,
+            max_voxel_rows: 512,
+            ..limits()
+        };
+        let admission = AdmissionLimits::new(lim, 16);
+
+        let too_many_images = pending(media_request(vec![16; 17], 16, 0), InstanceId(11));
+        let err = admission
+            .single_request_limit_error(&too_many_images)
+            .expect("17 images past 16");
+        assert!(
+            err.contains("instance 11") && err.contains("17 images") && err.contains("16"),
+            "{err}"
+        );
+
+        let too_many_patches = pending(media_request(vec![1088], 16, 0), InstanceId(12));
+        let err = admission
+            .single_request_limit_error(&too_many_patches)
+            .expect("1088 patch rows past 1024");
+        assert!(
+            err.contains("instance 12") && err.contains("1088 patch rows") && err.contains("1024"),
+            "{err}"
+        );
+
+        let too_many_clips = pending(voxel_request(vec![[1, 2, 2]; 5], 0), InstanceId(13));
+        let err = admission
+            .single_request_limit_error(&too_many_clips)
+            .expect("5 clips past 4");
+        assert!(
+            err.contains("instance 13") && err.contains("5 voxel clips") && err.contains("4"),
+            "{err}"
+        );
+
+        let too_many_voxels = pending(voxel_request(vec![[4, 16, 16]], 0), InstanceId(14));
+        let err = admission
+            .single_request_limit_error(&too_many_voxels)
+            .expect("1024 voxel rows past 512");
+        assert!(
+            err.contains("instance 14") && err.contains("1024 voxel rows") && err.contains("512"),
+            "{err}"
+        );
+
+        // Exact limit is admitted (and closes its step when pushed).
+        let exact = pending(media_request(vec![64; 16], 16, 0), InstanceId(15));
+        assert!(admission.single_request_limit_error(&exact).is_none());
+        let mut group = StepGroup::default();
+        assert!(group.accepts(&exact, lim, 16));
+        assert!(
+            group.push(&exact, lim, 16),
+            "hitting max_images/max_patch_rows closes the step"
         );
     }
 }

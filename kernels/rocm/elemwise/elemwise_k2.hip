@@ -78,13 +78,64 @@ extern "C" __global__ void pie_rmsnorm_bf16(
     const uint32_t head = blockIdx.y;
     if (row >= live_rows || head >= heads) return;
     const size_t base = static_cast<size_t>(row + row_offset) * width + static_cast<size_t>(head) * head_dim;
+    const size_t w_base = (weight_width == head_dim) ? 0u : (static_cast<size_t>(head) * head_dim);
+    // Eight bf16 a 16-byte load, the row held in registers (one read of x):
+    // a decode row of a few thousand columns is a handful of loads a lane.
+    constexpr uint32_t kVecPerLane = 4u;
+    if (head_dim % 8u == 0u && (base % 8u) == 0u && (w_base % 8u) == 0u
+        && head_dim <= blockDim.x * 8u * kVecPerLane) {
+        const uint32_t vecs = head_dim / 8u;
+        const uint4* xv = reinterpret_cast<const uint4*>(x + base);
+        uint4 held[kVecPerLane];
+        float sq = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0u; i < kVecPerLane; ++i) {
+            const uint32_t v = threadIdx.x + i * blockDim.x;
+            held[i] = (v < vecs) ? xv[v] : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t words[4] = {held[i].x, held[i].y, held[i].z, held[i].w};
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const float lo = __uint_as_float(words[j] << 16);
+                const float hi = __uint_as_float(words[j] & 0xffff0000u);
+                sq = fmaf(lo, lo, sq);
+                sq = fmaf(hi, hi, sq);
+            }
+        }
+        const float inv = rsqrtf(block_sum_f32(sq) / static_cast<float>(head_dim) + eps);
+        uint4* yv = reinterpret_cast<uint4*>(y + base);
+#pragma unroll
+        for (uint32_t i = 0u; i < kVecPerLane; ++i) {
+            const uint32_t v = threadIdx.x + i * blockDim.x;
+            if (v >= vecs) continue;
+            const uint32_t words[4] = {held[i].x, held[i].y, held[i].z, held[i].w};
+            uint32_t out[4];
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t c = v * 8u + j * 2u;
+                float w0 = 1.0f, w1 = 1.0f;
+                if (has_weight && weight != nullptr) {
+                    w0 = load_bf16_or_f32(weight, w_base + c, weight_is_f32);
+                    w1 = load_bf16_or_f32(weight, w_base + c + 1u, weight_is_f32);
+                    if (plus_one) {
+                        w0 += 1.0f;
+                        w1 += 1.0f;
+                    }
+                }
+                const pie::bf16 r0 = pie::from_f32<pie::bf16>(__uint_as_float(words[j] << 16) * inv * w0);
+                const pie::bf16 r1 = pie::from_f32<pie::bf16>(__uint_as_float(words[j] & 0xffff0000u) * inv * w1);
+                out[j] = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, r0))
+                    | (static_cast<uint32_t>(__builtin_bit_cast(uint16_t, r1)) << 16);
+            }
+            yv[v] = make_uint4(out[0], out[1], out[2], out[3]);
+        }
+        return;
+    }
     float sum_sq = 0.0f;
     for (uint32_t c = threadIdx.x; c < head_dim; c += blockDim.x) {
         const float v = pie::to_f32(x[base + c]);
         sum_sq = fmaf(v, v, sum_sq);
     }
     const float inv_rms = rsqrtf(block_sum_f32(sum_sq) / static_cast<float>(head_dim) + eps);
-    const size_t w_base = (weight_width == head_dim) ? 0u : (static_cast<size_t>(head) * head_dim);
     for (uint32_t c = threadIdx.x; c < head_dim; c += blockDim.x) {
         float w = 1.0f;
         if (has_weight && weight != nullptr) {

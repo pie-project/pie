@@ -526,6 +526,10 @@ impl Engine for CerebrasEngine {
                 // Each lane's rung bounds what it replays.
                 replayed_rows: 0,
                 dispatch_depth,
+                max_images: 0,
+                max_patch_rows: 0,
+                max_clips: 0,
+                max_voxel_rows: 0,
             },
             has_lora: false,
             // (a ring's seats each hold a lane's every row in their own window)

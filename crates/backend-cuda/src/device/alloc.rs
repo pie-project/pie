@@ -746,6 +746,24 @@ impl Pinned {
         })
     }
 
+    /// `bytes` of mapped page-locked memory, zeroed, its pages faulted in
+    /// first by `threads` threads, in huge pages where the kernel has them
+    /// ([`Pinning::faulted`]): the driver then only pins pages that are
+    /// there, a fraction of `cudaHostAlloc`'s time under its lock and of its
+    /// unpinning at exit. [`Pinned::mapped`]'s where that is refused.
+    pub fn mapped_faulted(bytes: usize, threads: usize) -> Result<Pinned> {
+        #[cfg(target_os = "linux")]
+        if bytes > 0
+            && let Some(faulted) = Pinning::faulted(bytes, threads)
+            && let Ok(pinned) = faulted.lock()
+        {
+            return Ok(pinned);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = threads;
+        Pinned::mapped(bytes)
+    }
+
     pub fn mapped_uninit(bytes: usize) -> Result<Pinned> {
         Pinned::alloc(bytes, false)
     }

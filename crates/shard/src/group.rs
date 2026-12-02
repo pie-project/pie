@@ -663,6 +663,18 @@ impl ShardGroup {
                     loaded.caps.limits.max_page_refs =
                         loaded.caps.limits.max_page_refs.min(lim.max_page_refs);
                 }
+                let min_bound = |a: u32, b: u32| match (a, b) {
+                    (0, x) | (x, 0) => x,
+                    (x, y) => x.min(y),
+                };
+                loaded.caps.limits.max_images =
+                    min_bound(loaded.caps.limits.max_images, lim.max_images);
+                loaded.caps.limits.max_patch_rows =
+                    min_bound(loaded.caps.limits.max_patch_rows, lim.max_patch_rows);
+                loaded.caps.limits.max_clips =
+                    min_bound(loaded.caps.limits.max_clips, lim.max_clips);
+                loaded.caps.limits.max_voxel_rows =
+                    min_bound(loaded.caps.limits.max_voxel_rows, lim.max_voxel_rows);
                 if let Some(c) = f.fire_ceiling {
                     loaded.caps.limits.max_lanes = loaded.caps.limits.max_lanes.min(c.lanes);
                     loaded.caps.limits.max_tokens = loaded.caps.limits.max_tokens.min(c.tokens);

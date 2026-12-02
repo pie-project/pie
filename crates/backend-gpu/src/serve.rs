@@ -5393,6 +5393,26 @@ impl<B: Serve> Shell<B> {
     }
 
     #[must_use]
+    pub fn patch_limits(&self) -> (u32, u32) {
+        self.patch_seat.map_or((0, 0), |seat| {
+            (
+                u32::try_from(seat.images).unwrap_or(u32::MAX),
+                u32::try_from(seat.rows).unwrap_or(u32::MAX),
+            )
+        })
+    }
+
+    #[must_use]
+    pub fn voxel_limits(&self) -> (u32, u32) {
+        self.voxel_seat.map_or((0, 0), |seat| {
+            (
+                u32::try_from(seat.clips).unwrap_or(u32::MAX),
+                u32::try_from(seat.rows).unwrap_or(u32::MAX),
+            )
+        })
+    }
+
+    #[must_use]
     pub fn paging(&self) -> Paging {
         self.pools.paging()
     }

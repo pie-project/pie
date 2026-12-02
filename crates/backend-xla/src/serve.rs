@@ -1532,6 +1532,23 @@ impl Shell {
         self.patch_seat.map(|seat| seat.dtype)
     }
 
+    #[must_use]
+    pub fn patch_limits(&self) -> (u32, u32) {
+        match (self.patch_seat, self.budgets.patches.as_ref()) {
+            (Some(seat), Some(ladder)) => (seat.images, ladder.max_patches),
+            (Some(seat), None) => (seat.images, 0),
+            (None, _) => (0, 0),
+        }
+    }
+
+    #[must_use]
+    pub fn voxel_limits(&self) -> (u32, u32) {
+        self.budgets
+            .voxels
+            .as_ref()
+            .map_or((0, 0), |ladder| (ladder.max_clips, ladder.max_voxels))
+    }
+
     /// Whether the plan declares recurrent state its lanes can buffer.
     #[must_use]
     pub fn serves_rs_verbs(&self) -> bool {
