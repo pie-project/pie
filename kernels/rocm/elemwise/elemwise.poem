@@ -1272,3 +1272,67 @@ kernel(
         variant(when = {"x.dtype": dtype.i64}, configure = _rocm_elemwise_cast),
     ],
 )
+
+# 24. fused.norm_rope, "first": a head's rmsnorm and the rotation of its
+# leading pairs in one pass (Gemma's query on a layer that reads another's
+# KV). Main's `q_rmsnorm_rope_partial`, a block a (row, head).
+def _rocm_attr(call, name, at, default):
+    v = call.attr(name)
+    if v != None:
+        return v
+    v = call.attr(at)
+    if v != None:
+        return v
+    return default
+
+def _rocm_norm_rope_first(call, dev):
+    if _rocm_attr(call, "rotated", "0", "last") != "first":
+        return None
+    if call.dtype("positions") != dtype.i32 or call.dtype("q_out") != dtype.bf16:
+        return None
+    if not call.has("weight") or call.dtype("weight") != dtype.bf16:
+        return None
+    head_dim = _rocm_attr(call, "head_dim", "1", 0)
+    rotary_dim = _rocm_attr(call, "rotary_dim", "2", 0)
+    span = _rocm_attr(call, "span", "3", 0)
+    theta = _rocm_attr(call, "theta", "4", 10000.0)
+    eps = _rocm_attr(call, "eps", "5", 1e-6)
+    width = call.cols("q_out")
+    if head_dim <= 0 or head_dim % 2 != 0 or width % head_dim != 0 or call.cols("x") != width:
+        return None
+    if call.cols("weight") != head_dim:
+        return None
+    if rotary_dim <= 0 or rotary_dim % 2 != 0 or span < rotary_dim // 2 or span + rotary_dim // 2 > head_dim:
+        return None
+    return launch(
+        source = "rocm/elemwise/rope.hip",
+        entry = "::pie::elemwise::q_rmsnorm_rope_partial<128>",
+        grid = [call.bucket_rows, width // head_dim, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("weight", offset = False),
+            IN("positions", offset = False),
+            OUT("q_out", offset = False),
+            i32_val(head_dim),
+            i32_val(width // head_dim),
+            i32_val(rotary_dim),
+            i32_val(span),
+            f32_val(theta),
+            f32_val(eps),
+            WINDOW,
+        ],
+    )
+
+kernel(
+    "fused.norm_rope",
+    form = "first",
+    target = "rocm",
+    stage = "post_anchor",
+    unconditional = True,
+    ins = ["x", "positions", "weight"],
+    outs = ["q_out"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_norm_rope_first),
+    ],
+)
