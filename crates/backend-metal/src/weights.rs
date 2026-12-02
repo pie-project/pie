@@ -62,6 +62,9 @@ pub struct Weights {
     /// mapping and each one's offset in it, so a pool slot is filled from
     /// the file without touching the mapping's pages.
     filed: BTreeMap<usize, (std::sync::Arc<Mapping>, u64, u64)>,
+    /// Of `filed`, the windows past the first of a weight read in place
+    /// through more than one (`Weights::open_filed`).
+    pieces: BTreeMap<usize, Vec<Buffer>>,
     places: Vec<Place>,
 }
 
@@ -290,6 +293,7 @@ impl Weights {
             decoded: Vec::new(),
             hosted,
             filed: BTreeMap::new(),
+            pieces: BTreeMap::new(),
             places,
         })
     }
@@ -496,27 +500,60 @@ impl Weights {
     /// (`store::streamed`): answers whether there was one. No fire reads it.
     pub fn release_hosted(&mut self, param: usize) -> bool {
         self.filed.remove(&param);
+        self.pieces.remove(&param);
         self.hosted.remove(&param).is_some()
     }
 
     /// Opens `param`'s window of its own over the serving file (see
-    /// `filed`), and points `handle` at it: answers the binding a fire then
-    /// reads it in place through. `None` where it is not kept apart.
+    /// `filed`), and points `handle` at it: answers where a fire then reads
+    /// it in place, each window with the byte of the weight it starts at.
+    /// A weight past what one buffer binds is cut into windows of whole
+    /// `grain`s (a cache's entry group: no entry straddles two), the first
+    /// at `handle`, the rest reached through addresses; with no `grain` it
+    /// is one window. `None` where it is not kept apart.
     pub fn open_filed(
         &mut self,
         device: &Context,
         handles: &Handles,
         param: usize,
         handle: u32,
-    ) -> Result<Option<crate::device::handles::Binding>> {
+        grain: Option<u64>,
+    ) -> Result<Option<Vec<(u64, crate::device::handles::Binding)>>> {
         let Some((map, offset, bytes)) = self.filed.get(&param).cloned() else {
             return Ok(None);
         };
-        let cut = mapping::Cut::around(&map, offset, bytes);
-        let window = Buffer::window(device, map, cut)?;
-        handles.rebind_at(handle, &window, cut.view(offset).unwrap_or(0))?;
-        self.hosted.insert(param, window);
-        Ok(handles.get(handle).map(|binding| binding.clone()))
+        // A window spans whole pages around its bytes: a page either side.
+        let most = mapping::ceiling(device.max_buffer()).saturating_sub(2 * mapping::page() as u64);
+        let span = window_span(bytes, grain, most)?;
+        let mut opened = Vec::new();
+        let mut pieces = Vec::new();
+        for (start, len) in window_spans(bytes, span) {
+            let cut = mapping::Cut::around(&map, offset + start, len);
+            let window = Buffer::window(device, std::sync::Arc::clone(&map), cut)?;
+            let view = cut.view(offset + start).unwrap_or(0);
+            if start == 0 {
+                handles.rebind_at(handle, &window, view)?;
+                let Some(binding) = handles.get(handle).map(|binding| binding.clone()) else {
+                    return Ok(None);
+                };
+                opened.push((0, binding));
+                self.hosted.insert(param, window);
+            } else {
+                opened.push((start, crate::device::handles::Binding::of(&window, view)));
+                pieces.push(window);
+            }
+        }
+        if !pieces.is_empty() {
+            tracing::info!(
+                param,
+                bytes,
+                windows = opened.len(),
+                span,
+                "a weight read in place past one buffer is read through windows of whole entries"
+            );
+            self.pieces.insert(param, pieces);
+        }
+        Ok(Some(opened))
     }
 
     /// Opens the window of every weight kept apart that `claimed` (the
@@ -540,7 +577,7 @@ impl Weights {
                 Some(WeightRow::Planes(bank)) => bank.codes.buf,
                 None => continue,
             };
-            self.open_filed(device, handles, param, handle)?;
+            self.open_filed(device, handles, param, handle, None)?;
             self.filed.remove(&param);
         }
         Ok(())
@@ -1380,6 +1417,7 @@ fn warm(
         decoded: Vec::new(),
         hosted,
         filed,
+        pieces: BTreeMap::new(),
         places: Vec::new(),
     })
 }
@@ -1576,5 +1614,74 @@ mod tests {
         assert_eq!(places[0].rows, 248_320);
         assert_eq!(places[0].width, 1024);
         assert_eq!(places[0].bytes, 248_320 * 1024 * 2);
+    }
+}
+
+/// The bytes each window over a weight of `bytes` read in place spans:
+/// the whole weight where it fits `most`, else the most whole `grain`s
+/// (an entry group a window must not cut) that do.
+fn window_span(bytes: u64, grain: Option<u64>, most: u64) -> Result<u64> {
+    let span = match grain {
+        Some(grain) if grain > 0 && bytes > most => most / grain * grain,
+        _ => bytes,
+    };
+    if span == 0 {
+        return Err(Fault::Ceiling {
+            what: "bytes of one entry of a weight read in place, in one buffer",
+            need: grain.unwrap_or(bytes),
+            have: most,
+        });
+    }
+    Ok(span)
+}
+
+/// The windows `(start, len)` a weight of `bytes` is read through, each
+/// `span` bytes but the last: one window of no bytes for an empty weight.
+fn window_spans(bytes: u64, span: u64) -> Vec<(u64, u64)> {
+    if bytes == 0 {
+        return vec![(0, 0)];
+    }
+    (0..bytes.div_ceil(span))
+        .map(|k| (k * span, span.min(bytes - k * span)))
+        .collect()
+}
+
+#[cfg(test)]
+mod windows_in_place {
+    use super::{window_span, window_spans};
+
+    #[test]
+    fn a_weight_past_one_buffer_is_read_through_windows_of_whole_entries() {
+        const GIB: u64 = 1 << 30;
+        // RDMA's stage 0: layer 1's Engram codes, a block of one 256-byte
+        // row, under a device that binds 86.6 GB in one buffer.
+        let bytes = 384_006_168 * 256;
+        let most = 86_586_540_032 - 2 * 16384;
+        let span = window_span(bytes, Some(256), most).expect("a row fits a buffer");
+        assert!(span <= most && span % 256 == 0 && span > most - 256);
+        let spans = window_spans(bytes, span);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans.iter().map(|(_, len)| len).sum::<u64>(), bytes);
+        assert!(spans.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0));
+        assert!(spans.iter().all(|(start, _)| start % 256 == 0));
+        // A weight that fits is one window, whatever its grain.
+        assert_eq!(window_span(6 * GIB, Some(7), most).unwrap(), 6 * GIB);
+        assert_eq!(window_spans(6 * GIB, 6 * GIB), vec![(0, 6 * GIB)]);
+        // No grain past the ceiling: one window (the device then refuses it).
+        assert_eq!(window_span(bytes, None, most).unwrap(), bytes);
+        // An entry wider than a buffer is refused.
+        assert!(window_span(bytes, Some(most + 1), most).is_err());
+        // An expert bank: entries of a group, whole groups a window.
+        let group = 3 * 1_000_000;
+        let span = window_span(10 * group + 5, Some(group), 4 * group + 1).unwrap();
+        assert_eq!(span, 4 * group);
+        assert_eq!(
+            window_spans(10 * group + 5, span),
+            vec![
+                (0, 4 * group),
+                (4 * group, 4 * group),
+                (8 * group, 2 * group + 5)
+            ]
+        );
     }
 }
