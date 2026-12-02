@@ -52,9 +52,9 @@ impl Shell {
             for &kernel in &wanted[&shape].candidates {
                 self.device
                     .set_routes(std::sync::Arc::new(decided.forcing(shape, kernel)));
-                // Time only the single decode body at bucket `shape.m`; the
-                // rest of the bucket is re-armed once below under `decided`.
-                self.rearm_timing_bucket(shape.m)?;
+                // A product's rows in a body are its bucket's: only that
+                // bucket's bodies change with its kernel.
+                self.rearm_bucket(shape.m)?;
                 let (ns, spread) = self.time_decode_body(shape.m)?;
                 times.push((kernel, ns, spread));
             }
@@ -150,25 +150,6 @@ pub(super) fn timing_target<'a, R: Copy>(
         .copied()
         .find(|(target, _)| matches!(target, BodySynth::Decode { .. }))
         .or_else(|| at.first().copied())
-}
-
-/// Index into `targets` of the composition [`timing_target`] picks for bucket `m`.
-pub(super) fn timing_target_index(
-    targets: &[(u32, BodySynth, Treatment)],
-    m: u32,
-) -> Option<usize> {
-    let rows = |target: &BodySynth| target.lanes().0.iter().map(|&(_, rows)| rows).sum::<u32>();
-    let at: Vec<(usize, &BodySynth)> = targets
-        .iter()
-        .enumerate()
-        .filter(|(_, (bucket, target, _))| *bucket == m && rows(target) == m)
-        .map(|(index, (_, target, _))| (index, target))
-        .collect();
-    at.iter()
-        .copied()
-        .find(|(_, target)| matches!(target, BodySynth::Decode { .. }))
-        .or_else(|| at.first().copied())
-        .map(|(index, _)| index)
 }
 
 /// Rounds a decode body is timed in (`Shell::routes_by_body`): the median

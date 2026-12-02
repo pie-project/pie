@@ -327,26 +327,9 @@ impl Shell {
     pub(super) fn rearm_bucket(&mut self, bucket: u32) -> Result<()> {
         self.cache.forget_bodies_at(bucket);
         self.arm_only = Some(bucket);
-        self.arm_timing_only = false;
         self.rearming = true;
         let armed = self.arm_bodies();
         self.rearming = false;
-        self.arm_only = None;
-        armed
-    }
-
-    /// Bucket `bucket`'s bodies forgotten and only its decode timing target
-    /// (`timing_target`) armed, for `routes_by_body` candidate timing: avoids
-    /// re-capturing every prefill/mixed/wide/`~rsx` body on each candidate
-    /// kernel before the final `rearm_bucket` arms the bucket whole.
-    pub(super) fn rearm_timing_bucket(&mut self, bucket: u32) -> Result<()> {
-        self.cache.forget_bodies_at(bucket);
-        self.arm_only = Some(bucket);
-        self.arm_timing_only = true;
-        self.rearming = true;
-        let armed = self.arm_bodies();
-        self.rearming = false;
-        self.arm_timing_only = false;
         self.arm_only = None;
         armed
     }
@@ -355,8 +338,8 @@ impl Shell {
         // A beam group's folds launch ahead of a fire's body, eagerly, and
         // no arming fire carries one: their kernels are made here. The
         // extended recurrent row channel kernels (`rs_ext_csr`/`gather`/`land`)
-        // preload here too so cold `~rsx` captures record them without running
-        // synthetic row copies in a warm walk.
+        // preload here too so arming warm walks can skip copying synthetic
+        // rows while every other kernel still resolves ahead of capture.
         if self.buffers.is_some() {
             crate::kernels_cuda::runtime::channel::load_rs_ext_kernels()
                 .map_err(|error| Fault::from(crate::error::kernel(error)))?;
@@ -549,13 +532,6 @@ impl Shell {
         } = self.lattice_targets()?;
         if let Some(bucket) = self.arm_only {
             targets.retain(|(at, ..)| *at == bucket);
-            if self.arm_timing_only
-                && let Some(keep) = timing::timing_target_index(&targets, bucket)
-            {
-                let one = targets.swap_remove(keep);
-                targets.clear();
-                targets.push(one);
-            }
         }
         let ballot = Ballot::open(&self.device);
         // By rows, every kind's fewest first (`lattice_targets`): the
@@ -768,17 +744,8 @@ impl Shell {
         }
         self.arm_rs = treatment.rs;
         // Past its kind's widest bucket a target captures cold: the top
-        // bucket's fires made what its warm fire would. Likewise:
-        // - `RsBody::Replays` (`~rsx`) follows the same bucket's `Folds`/`~rs`
-        //   targets and preloaded `rs_ext_*` kernels, so it captures cold first
-        //   (falling back to a warm walk without synthetic row copies only if a
-        //   kernel/slab needs warming).
-        // - Full-lattice re-arming (`self.rearming && self.arm_only.is_none()`,
-        //   e.g. `measured_refit`) re-captures the same already-warmed lattice.
-        self.arm_cold = (st.narrower(bucket, &target)
-            || treatment.rs == record::RsBody::Replays
-            || (self.rearming && self.arm_only.is_none()))
-            && !st.verify;
+        // bucket's fires made what its warm fire would.
+        self.arm_cold = st.narrower(bucket, &target) && !st.verify;
         // A single rank that is short of room (its allowance spent, or the
         // pool's headroom under a unit's margin) gives back the held capture
         // the user's rule ranks worst while that ranks below this one; where
@@ -1239,7 +1206,7 @@ impl Shell {
         // allowance armed short of whole.
         let took = stats.census.bytes as u64;
         let captured = st.took.unwrap_or(took);
-        if !st.verify && !self.arm_timing_only {
+        if !st.verify {
             // What this arming took, the allowance a re-arm within the same
             // load starts from ([`Shell::rearm_bodies`]) and a measuring
             // load's refit holds: a load with no record to keep (no cache
