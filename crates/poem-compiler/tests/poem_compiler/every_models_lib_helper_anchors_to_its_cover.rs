@@ -223,8 +223,12 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
     // the full CUDA cover pipeline (Pre -> SynthAnchored -> PostAnchor ->
     // SynthRegion -> PostChain) matching `main`'s op census, plus zero
     // uncovered composite reductions.
+    // Qwen3-0.6B: CUDA's `fused.qkv_fused_qknorm_rope_vnorm_write` is stage
+    // `pre`, so it covers the 25 ops after the QKV product and the product
+    // stays its own GEMM launch (28 plain `linear.matmul`, not composites),
+    // where a `post_anchor` form let the anchored region take the product in.
     let targets: [(&str, usize); 6] = [
-        ("qwen3-0.6b-bf16-kv-bf16", 280),
+        ("qwen3-0.6b-bf16-kv-bf16", 290),
         ("qwen35-d0.8b-bf16-kv-bf16", 378),
         ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", 550),
         ("qwen35-d9b-bf16-kv-bf16", 400),
