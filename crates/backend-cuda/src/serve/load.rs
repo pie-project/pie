@@ -583,6 +583,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // A fire of `tokens`' working set (the activation arena, the attention
     // workspaces and one fire's windowed kv rows) and the launches its
     // compiled plan issues; the compile's error where it does not compile.
+    let (device_info, toggles) = (device.device(), device.toggles());
     let laid = |tokens: u32,
                 voxels: &Option<poem_compiler::VoxelLadder>|
      -> std::result::Result<(u64, u32), String> {
@@ -605,8 +606,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     engine.fire_lanes_of(budget.max_lanes),
                     boot.page_size,
                     &facts,
-                    &device.device(),
-                    device.toggles(),
+                    &device_info,
+                    toggles,
                     &crate::exports::schedule_streams(&boot.trace, &compiled),
                 )
                 .map_err(|e| e.to_string())?,
@@ -628,8 +629,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let tokens = {
         let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
         let mut candidates = Vec::new();
-        for rung in budget_at(asked_tokens).buckets {
-            let plan = laid(rung, &voxels).map_err(|why| crate::top::no_plan(&why));
+        // Each rung's plan compiles apart from every other's: a lattice to
+        // a long context is dozens of them, laid side by side.
+        let asked_rungs = budget_at(asked_tokens).buckets;
+        let plans = side_by_side(&asked_rungs, |&rung| laid(rung, &voxels));
+        for (rung, plan) in asked_rungs.into_iter().zip(plans) {
+            let plan = plan.map_err(|why| crate::top::no_plan(&why));
             let sequence =
                 crate::store::least_sequence_bytes(&boot.trace, paging.windowed(window, rung))?;
             candidates.push(crate::top::Candidate {
@@ -2226,6 +2231,38 @@ pub(super) struct Baked {
     pub(super) timed_at_open: Vec<String>,
     pub(super) desugared_single_token: Option<u8>,
     pub(super) desugared_lane_tokens: bool,
+}
+
+/// `f` of each of `items`, in their order, over the host's threads: each
+/// item's work its own, none shared.
+fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, 32)
+        .min(items.len().max(1));
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                let f = &f;
+                scope.spawn(move || {
+                    (t..items.len())
+                        .step_by(threads)
+                        .map(|at| (at, f(&items[at])))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    done.sort_unstable_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
 /// The widest fire whose lanes of `rows` prompt rows put no more (lane,

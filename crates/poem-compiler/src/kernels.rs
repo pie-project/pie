@@ -1769,10 +1769,14 @@ mod tests {
                         set_slot(&mut call, "positions", Dtype::I32, 16, 1);
                         set_slot(&mut call, "weight", Dtype::Bf16, 1, 128);
                         set_slot(&mut call, "q_out", Dtype::Bf16, 16, 4 * 128);
+                        // The spec's form names which pairs it rotates
+                        // (`last`, or Gemma's shared-KV query's `first`).
+                        let rotated = if spec.form == "first" { "first" } else { "last" };
                         call.attrs
-                            .insert("rotated".into(), BoundAttr::Str("last".into()));
+                            .insert("rotated".into(), BoundAttr::Str(rotated.into()));
                         call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
                         call.attrs.insert("rotary_dim".into(), BoundAttr::U32(64));
+                        call.attrs.insert("span".into(), BoundAttr::U32(64));
                         call.attrs.insert("theta".into(), BoundAttr::F32(10000.0));
                         call.attrs.insert("eps".into(), BoundAttr::F32(1e-6));
                         call.attrs
