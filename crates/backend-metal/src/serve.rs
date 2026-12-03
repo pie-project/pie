@@ -3609,13 +3609,21 @@ impl engine::frame::Shell for Shell {
                 return Err(fault);
             }
         };
-        if !post_sends.is_empty()
-            && let Err(fault) = pending
-                .wait()
-                .and_then(|()| self.flush_host_comm_post(&post_sends))
-        {
-            self.handles.rewind();
-            return Err(fault);
+        if !post_sends.is_empty() {
+            let wall = || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis())
+            };
+            let committed = wall();
+            let waited = pending.wait();
+            let done = wall();
+            let sent = waited.and_then(|()| self.flush_host_comm_post(&post_sends));
+            fire_trace(|| format!("post-sends committed={committed} device-done={done} sent={}", wall()));
+            if let Err(fault) = sent {
+                self.handles.rewind();
+                return Err(fault);
+            }
         }
 
         self.handles.rewind();
