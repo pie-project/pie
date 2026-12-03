@@ -685,6 +685,7 @@ impl Landed {
         let mut rounds = 0u64;
         // Read, not slept on: a thread asleep in the event's wait was seen to
         // hold back another's commit on the queue for seconds.
+        buffer.waitUntilCompleted();
         while !self.reached(value) && !finished(buffer) {
             std::thread::sleep(std::time::Duration::from_micros(if rounds < 200 { 20 } else { 200 }));
             rounds += 1;
