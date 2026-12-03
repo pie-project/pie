@@ -399,11 +399,13 @@ impl LoadedGpuPacks {
             call.outs.get(idx).copied().flatten()
         };
         // In-place Slang shaders mutate the output buffer directly; if the
-        // arena did not alias `out_slot` onto `in_slot` (because `in_slot`
+        // arena did not place `out_slot` on `in_slot` (because `in_slot`
         // has another consumer), decline so the caller copies first.
         for (out_slot, in_slot) in &spec.inplace {
             if let (Some(o_vid), Some(i_vid)) = (find_out(out_slot), find_in(in_slot))
-                && run.tensor(o_vid).buf != run.tensor(i_vid).buf
+                && !run
+                    .handles()
+                    .same_place(run.tensor(o_vid).buf, run.tensor(i_vid).buf)
             {
                 return Ok(false);
             }

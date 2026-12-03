@@ -194,7 +194,7 @@ impl<B: GpuApi> Run<'_, B> {
                     && yt.dtype == poem_ir::Dtype::Bf16
                     && zt.dtype == poem_ir::Dtype::Bf16
                 {
-                    if xt.buf != zt.buf {
+                    if !self.handles().same_place(xt.buf, zt.buf) {
                         crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[xt], zt)?;
                     }
                     return crate::kernels_slang::elemwise::pointwise::scale(self.ctx, yt, zt);
