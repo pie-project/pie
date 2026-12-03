@@ -213,6 +213,10 @@ pub struct Shell {
     rearming: bool,
     /// An arming narrowed to one bucket's targets (`Shell::rearm_bucket`).
     arm_only: Option<arming::ArmFilter>,
+    /// The product banks `(rows, k, m)` each bucket's one-row-a-lane decode
+    /// bodies picked as they were captured (`Routes::met`): the shapes its
+    /// timing body holds (`Shell::routes_by_body`).
+    timing_held: std::collections::HashMap<u32, std::collections::BTreeSet<(u32, u32, u32)>>,
     /// The kernels each composition launches, as the size-only walk passed
     /// over them (`Shell::size_arming`), by its bucket and composition: the
     /// order arming takes within one row count (`lattice_targets`).

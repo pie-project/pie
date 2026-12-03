@@ -1003,7 +1003,22 @@ impl Shell {
         self.select_within_headroom(&mut st);
         self.agree_targets(&st)?;
         while let Some((bucket, target, treatment)) = st.targets.pop_front() {
-            self.arm_target(&mut st, bucket, target, treatment)?;
+            // A decode body of a one-row lane a row is what times a product
+            // at its rows (`timing::timing_target`): the banks its capture
+            // picks are the ones it can time.
+            let timing = matches!(target, BodySynth::Decode { lanes, .. } if lanes == bucket);
+            let routes = timing
+                .then(|| self.device.ctx().routes().cloned())
+                .flatten();
+            if let Some(routes) = &routes {
+                routes.meet();
+            }
+            let armed = self.arm_target(&mut st, bucket, target, treatment);
+            if let Some(routes) = routes {
+                let met = routes.met();
+                self.timing_held.entry(bucket).or_default().extend(met);
+            }
+            armed?;
         }
         // The compositions given back for the allowance, stated eager by
         // name: each fired once, sealed, so nothing captures.

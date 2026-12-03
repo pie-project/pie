@@ -88,6 +88,10 @@ pub struct Routes {
     /// not with a probe's ([`Routes::forcing`]): what the load's bodies
     /// were armed under ([`Routes::fingerprint`]).
     picked: std::sync::Arc<Mutex<BTreeMap<Bank, u32>>>,
+    /// The banks [`Routes::pick`] met since [`Routes::meet`] opened the
+    /// note, shared as `picked` is: which products one body's capture holds
+    /// ([`Routes::met`]).
+    met: std::sync::Arc<Mutex<Option<std::collections::BTreeSet<Bank>>>>,
 }
 
 impl Routes {
@@ -156,11 +160,31 @@ impl Routes {
     /// kernel where it is a candidate.
     pub fn pick(&self, shape: Shape, weight: u64, candidates: &[u32]) -> u32 {
         let kernel = self.choose(shape, weight, candidates);
+        let bank = (shape.rows, shape.k, shape.m);
         self.picked
             .lock()
             .expect("routes lock poisoned")
-            .insert((shape.rows, shape.k, shape.m), kernel);
+            .insert(bank, kernel);
+        if let Some(met) = self.met.lock().expect("routes lock poisoned").as_mut() {
+            met.insert(bank);
+        }
         kernel
+    }
+
+    /// Opens a note of the banks [`Routes::pick`] meets from here on: what
+    /// a body's capture holds, taken by [`Routes::met`].
+    pub fn meet(&self) {
+        *self.met.lock().expect("routes lock poisoned") = Some(Default::default());
+    }
+
+    /// The banks `(rows, k, m)` [`Routes::pick`] met since [`Routes::meet`];
+    /// the note is closed.
+    pub fn met(&self) -> std::collections::BTreeSet<(u32, u32, u32)> {
+        self.met
+            .lock()
+            .expect("routes lock poisoned")
+            .take()
+            .unwrap_or_default()
     }
 
     /// The kernel for `shape` among `candidates` without recording the call in
@@ -264,6 +288,7 @@ impl Routes {
             times,
             estimated,
             picked: self.picked.clone(),
+            met: self.met.clone(),
             ..Self::default()
         }
     }
@@ -341,5 +366,28 @@ mod tests {
         assert_eq!(measured.peek(shape, &[10, 20]), 20);
         assert_eq!(measured.fingerprint(), fp_empty);
         assert!(measured.wanted().is_empty());
+    }
+
+    #[test]
+    fn met_holds_the_banks_picked_since_meet_only() {
+        let shape = |rows, m| Shape {
+            kind: Kind::Plain,
+            rows,
+            k: 1024,
+            m,
+        };
+        let routes = Routes::default();
+        routes.pick(shape(768, 64), 0, &[10, 20]);
+        assert!(routes.met().is_empty(), "nothing is noted before `meet`");
+        routes.meet();
+        let laid = routes.with(&[]);
+        laid.pick(shape(3584, 64), 0, &[10, 20]);
+        assert_eq!(
+            routes.met().into_iter().collect::<Vec<_>>(),
+            vec![(3584, 1024, 64)],
+            "a table laid over this one notes into the same `met`"
+        );
+        routes.pick(shape(1024, 64), 0, &[10, 20]);
+        assert!(routes.met().is_empty(), "`met` closes the note");
     }
 }
