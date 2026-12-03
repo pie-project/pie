@@ -248,7 +248,15 @@ impl Encode for Sink<'_> {
     }
 
     #[cfg(target_vendor = "apple")]
-    fn commit_ahead(&self) -> Result<Box<dyn Fn() -> bool + Send>, Error> {
+    fn watch_open(&self) -> Result<Box<dyn Fn() -> bool + Send>, Error> {
+        self.frame.watch_open().map_err(|fault| Error::Backend {
+            op: "collective.watch_open",
+            detail: fault.to_string(),
+        })
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn commit_ahead(&self) -> Result<(), Error> {
         if self.dry {
             return Err(Error::Unsupported {
                 op: "collective.commit_ahead in a dry frame",

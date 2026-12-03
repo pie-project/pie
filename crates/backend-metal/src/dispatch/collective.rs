@@ -512,6 +512,22 @@ impl Run<'_> {
             1,
             U32,
         );
+        // The job goes to the service before the await is encoded: an
+        // encode that runs each dispatch as it fires (the kernel profile)
+        // waits on the await at once.
+        let ended = self.ctx().watch_open()?;
+        let host = |at: std::ptr::NonNull<u32>| crate::device::host_service::HostPtr(at.cast());
+        device
+            .host_service()
+            .map_err(|e| fault(e.to_string()))?
+            .submit(crate::device::host_service::Job {
+                fence: (host(fence_at), fence_value),
+                landed: (host(landed_at), landed_value),
+                send: (send_at, x_bytes),
+                recv: (recv_at, y_bytes),
+                ended,
+                work,
+            });
         let fenced = Tensor::new(fence_word, 1, 1, U32);
         self.ctx().fire(
             Fire::at("tp/exchange.metal", "host_await").apply(Grid::of([1, 1, 1], [1, 1, 1])),
@@ -533,20 +549,7 @@ impl Run<'_> {
             &[Tensor::new(out, y.rows, y.width, y.dtype)],
             y,
         )?;
-        let ended = self.ctx().commit_ahead()?;
-        let host = |at: std::ptr::NonNull<u32>| crate::device::host_service::HostPtr(at.cast());
-        device
-            .host_service()
-            .map_err(|e| fault(e.to_string()))?
-            .submit(crate::device::host_service::Job {
-                fence: (host(fence_at), fence_value),
-                landed: (host(landed_at), landed_value),
-                send: (send_at, x_bytes),
-                recv: (recv_at, y_bytes),
-                ended,
-                work,
-            });
-        Ok(())
+        self.ctx().commit_ahead()
     }
 
     /// A dry walk's landed collective: the await and take kernels a live

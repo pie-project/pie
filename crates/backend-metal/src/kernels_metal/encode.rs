@@ -94,10 +94,17 @@ pub trait Encode {
         })
     }
 
-    /// Commits work encoded so far without waiting for it, going on in a
-    /// fresh buffer; answers whether the committed buffer ended faulted.
+    /// Whether the buffer open now ends faulted, asked from any thread.
     /// Only a live encode can.
-    fn commit_ahead(&self) -> Result<Box<dyn Fn() -> bool + Send>, Error> {
+    fn watch_open(&self) -> Result<Box<dyn Fn() -> bool + Send>, Error> {
+        Err(Error::Unsupported {
+            op: "collective.watch_open",
+        })
+    }
+
+    /// Commits work encoded so far without waiting for it, going on in a
+    /// fresh buffer. Only a live encode can.
+    fn commit_ahead(&self) -> Result<(), Error> {
         Err(Error::Unsupported {
             op: "collective.commit_ahead",
         })

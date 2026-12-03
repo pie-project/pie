@@ -1010,11 +1010,32 @@ impl Frame {
         }
     }
 
+    /// Whether the buffer open now ends faulted, asked from any thread: a
+    /// host-bridged collective's job, whose fence was just encoded in it,
+    /// is let go if the buffer faults before running the fence.
+    pub(crate) fn watch_open(&self) -> Result<Box<dyn Fn() -> bool + Send>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            struct Watched(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
+            // SAFETY: a command buffer's status is documented safe to read
+            // from any thread.
+            unsafe impl Send for Watched {}
+            let watched = Watched(self.buffer.borrow().clone());
+            Ok(Box::new(move || {
+                let watched = &watched;
+                matches!(watched.0.status(), MTLCommandBufferStatus::Error)
+            }))
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            Err(Fault::Deviceless)
+        }
+    }
+
     /// Commits what is encoded so far and goes on in a fresh buffer without
     /// waiting for any of it: a host-bridged collective's landing is held in
-    /// the buffer itself ([`super::host_service`]). Answers whether the
-    /// committed buffer has ended faulted, for the job waiting on its fence.
-    pub(crate) fn commit_ahead(&self) -> Result<Box<dyn Fn() -> bool + Send>> {
+    /// the buffer itself ([`super::host_service`]).
+    pub(crate) fn commit_ahead(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
             if !self.flush()? {
@@ -1023,19 +1044,7 @@ impl Frame {
                     why: "cannot commit a frame while a blit pass is open".to_string(),
                 });
             }
-            let buffer = self.flushed.borrow().last().cloned().ok_or(Fault::Device {
-                call: "commit_ahead",
-                why: "no buffer was committed".to_string(),
-            })?;
-            struct Watched(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
-            // SAFETY: a command buffer's status is documented safe to read
-            // from any thread.
-            unsafe impl Send for Watched {}
-            let watched = Watched(buffer);
-            Ok(Box::new(move || {
-                let watched = &watched;
-                matches!(watched.0.status(), MTLCommandBufferStatus::Error)
-            }))
+            Ok(())
         }
         #[cfg(not(target_vendor = "apple"))]
         {
