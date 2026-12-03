@@ -641,8 +641,10 @@ impl Engine for Cuda {
         self.overlay_root = comm_cfg
             .overlay_root
             .unwrap_or_else(|| coord.pp_size.saturating_sub(1) * coord.tp_size.max(1));
-        let bridge = comm::HostBridge::open(comm_cfg, auth_token.map(str::to_string))
-            .map_err(|e| engine::Error::Device(format!("opening the peer-to-peer channels: {e}")))?;
+        let bridge =
+            comm::HostBridge::open(comm_cfg, auth_token.map(str::to_string)).map_err(|e| {
+                engine::Error::Device(format!("opening the peer-to-peer channels: {e}"))
+            })?;
         if !bridge.is_empty() {
             self.host_comm = Some(Arc::new(bridge));
         }
