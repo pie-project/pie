@@ -1806,6 +1806,13 @@ impl Shell {
         let flight = 1 << shell.device.device().num_sm.max(1).ilog2();
         shell.programs.set_flight(flight);
         shell.programs.set_fire_lanes(shell.fire_lanes());
+        let voxel_rows = shell
+            .voxels
+            .as_ref()
+            .map_or(0, |store| store.seat().rows);
+        shell.programs.set_fire_readouts(
+            u32::try_from(u64::from(shell.budget.max_tokens).max(voxel_rows)).unwrap_or(u32::MAX),
+        );
         // A fire that replays a recorded body carves for the body's lane
         // capacity, not its own lanes: the rungs stated to the runtime
         // follow that carve, so state is never lent under a carve a fire
