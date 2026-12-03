@@ -1678,20 +1678,37 @@ impl FireCtx<'_> {
                     u32::try_from(wanted.len()).unwrap_or(u32::MAX),
                 )
             }
-            poem_ir::InputAxis::Voxel => self.programs.bind_output(
-                instance,
-                name,
-                k,
-                plane.ptr,
-                storage,
-                width,
-                width,
-                first_voxel,
-                held(&|lane| {
-                    let row = lane_rows(lane);
-                    Some((row.voxel_offset, row.voxels))
-                }),
-            ),
+            poem_ir::InputAxis::Voxel => {
+                // An output on a scaled voxel axis (a decoder's pixels) holds
+                // its lanes' voxels at its own scale, as the run slices it.
+                let (num, den) = match self.trace.values.get(out.values[0].0 as usize) {
+                    Some(poem_ir::ValueDecl {
+                        ty: poem_ir::Ty::Tensor { shape, .. },
+                        ..
+                    }) => shape.first().and_then(|dim| dim.voxel_scale()),
+                    _ => None,
+                }
+                .unwrap_or((1, 1));
+                self.programs.bind_output(
+                    instance,
+                    name,
+                    k,
+                    plane.ptr,
+                    storage,
+                    width,
+                    width,
+                    first_voxel,
+                    held(&|lane| {
+                        let row = lane_rows(lane);
+                        Some(poem_ir::value::scaled_span(
+                            num,
+                            den,
+                            row.voxel_offset,
+                            row.voxels,
+                        ))
+                    }),
+                )
+            }
         }
     }
 }
