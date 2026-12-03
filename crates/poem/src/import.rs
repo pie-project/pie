@@ -223,6 +223,23 @@ impl<'a> Builder<'a> {
         if recorded(|| format!("read_own {w:?}")) {
             return Ok(());
         }
+        if matches!(w.dtype, Dtype::Fp8b128 | Dtype::Fp8b32 | Dtype::Mxfp8) {
+            // Block-fp8's codes and exponents are raw planes of their own,
+            // each claimed whole as the artifact holds it (as the release's
+            // own reading states them: a rank's band is cut at load).
+            for plane in w.planes() {
+                let claim = Claim {
+                    name: format!("{}{}", w.name, plane.suffix),
+                    shape: plane.shape.iter().map(|&d| d as i64).collect(),
+                    bands: None,
+                    encoding: encoding(plane.dtype),
+                    scales: None,
+                };
+                let read = resolve(self.src, claim)?;
+                self.tensors.extend(read);
+            }
+            return Ok(());
+        }
         let read = resolve(self.src, claim(w, self.tp))?;
         self.tensors.extend(read);
         Ok(())
