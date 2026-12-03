@@ -1473,7 +1473,7 @@ impl Pending {
     pub fn landed(&self) -> bool {
         #[cfg(target_vendor = "apple")]
         {
-            self.landed.reached(self.stamp) || finished(&self.buffer)
+            (!crate::diag::on().landed_unread && self.landed.reached(self.stamp)) || finished(&self.buffer)
         }
         #[cfg(not(target_vendor = "apple"))]
         {
@@ -1529,6 +1529,9 @@ impl Pending {
             // nothing past its fault.
             {
                 use objc2_metal::MTLSharedEvent as _;
+                if crate::diag::on().landed_unread {
+                    self.buffer.waitUntilCompleted();
+                }
                 while !self.landed() {
                     let _ = self.landed.event.waitUntilSignaledValue_timeoutMS(self.stamp, 10);
                 }

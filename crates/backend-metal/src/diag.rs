@@ -58,6 +58,7 @@ pub struct Diagnostics {
     pub keepalive_iters: Option<u32>,
     pub keepalive_linger_ms: Option<u64>,
     pub send_on_event: bool,
+    pub landed_unread: bool,
     pub window_ceiling: Option<u64>,
     pub streamed_groups: Option<u32>,
     pub streamed_repeat: usize,
@@ -90,6 +91,7 @@ impl Default for Diagnostics {
             keepalive_iters: None,
             keepalive_linger_ms: None,
             send_on_event: false,
+            landed_unread: false,
             window_ceiling: None,
             streamed_groups: None,
             streamed_repeat: 1,
@@ -155,6 +157,7 @@ impl std::str::FromStr for Diagnostics {
                 "streamed-trace" => diag.streamed_trace = switch(word, value)?,
                 "keepalive" => diag.keepalive = switch(word, value)?,
                 "send-on-event" => diag.send_on_event = switch(word, value)?,
+                "landed-unread" => diag.landed_unread = switch(word, value)?,
                 "host-rows" => diag.host_rows = switch(word, value)?,
                 "nan-check" => diag.nan_check = switch(word, value)?,
                 "nan-limit" => {
