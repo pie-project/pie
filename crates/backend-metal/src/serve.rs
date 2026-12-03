@@ -3624,14 +3624,27 @@ impl engine::frame::Shell for Shell {
             let done = wall();
             let done_host = host_us();
             let (gpu_start, gpu_end) = pending.gpu_span_us();
+            let spans: Vec<String> = pending
+                .buffer_spans_us()
+                .iter()
+                .map(|(s, e, l)| {
+                    format!(
+                        "{}..{}{}",
+                        i128::from(*s) - committed_host as i128,
+                        i128::from(*e) - committed_host as i128,
+                        if l.is_empty() { String::new() } else { format!("[{l}]") }
+                    )
+                })
+                .collect();
             let sent = waited.and_then(|()| self.flush_host_comm_post(&post_sends));
             fire_trace(|| {
                 format!(
-                    "post-sends committed={committed} device-done={done} sent={} host: gpu-start+{} gpu-end+{} woke+{}",
+                    "post-sends committed={committed} device-done={done} sent={} host: gpu-start+{} gpu-end+{} woke+{} buffers {}",
                     wall(),
                     i128::from(gpu_start) - committed_host as i128,
                     i128::from(gpu_end) - committed_host as i128,
                     done_host as i128 - committed_host as i128,
+                    spans.join(" "),
                 )
             });
             if let Err(fault) = sent {

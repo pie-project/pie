@@ -1422,6 +1422,27 @@ impl Pending {
         }
     }
 
+    /// Each command buffer of the frame, heads then tail: its GPU start and
+    /// end on the host clock in µs, and its label.
+    #[must_use]
+    pub fn buffer_spans_us(&self) -> Vec<(u64, u64, String)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            self.flushed
+                .iter()
+                .chain([&self.buffer])
+                .map(|b| {
+                    let label = b.label().map(|l| l.to_string()).unwrap_or_default();
+                    ((b.GPUStartTime() * 1e6) as u64, (b.GPUEndTime() * 1e6) as u64, label)
+                })
+                .collect()
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            Vec::new()
+        }
+    }
+
     pub fn wait(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
