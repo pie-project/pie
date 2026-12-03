@@ -58,6 +58,9 @@ const TAG_SYNC_FIRE: u8 = 0x02;
 const TAG_ASYNC_FIRE: u8 = 0x03;
 const TAG_SHUTDOWN: u8 = 0x04;
 const TAG_PING: u8 = 0x05;
+/// Coordinator → shard: a peer this shard may be waiting for is gone (its
+/// open failed); end this process's peer waits (`comm::abort_peer_waits`).
+const TAG_ABORT: u8 = 0x06;
 const TAG_SYNC_RESP: u8 = 0x81;
 const TAG_FIRE_RESP: u8 = 0x82;
 const TAG_EVENT: u8 = 0x83;
@@ -485,17 +488,66 @@ pub(crate) struct RemoteClient {
     live: engine::live::Live,
 }
 
+/// Dials a shard daemon until it answers: one not listening yet (refused,
+/// unreachable, a dropped SYN past `attempt`) is retried with backoff for as
+/// long as it takes, saying so every 10 s, the way a pipeline edge waits for
+/// its peer (`comm::wait`). Only `wait`'s abort (this process's
+/// `comm::abort_peer_waits`) ends the dial; an error no retry can cure (a bad
+/// address) fails at once. Once TCP connects, the TLS handshake and hello keep
+/// their bound: a live daemon answers them from its I/O thread at once.
+async fn connect_tcp_waiting(
+    addr: &str,
+    attempt: Duration,
+    wait: &comm::PeerWait,
+) -> Result<TcpStream> {
+    use io::ErrorKind::{
+        ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable, TimedOut,
+    };
+    const LOG_EVERY: Duration = Duration::from_secs(10);
+    let since = std::time::Instant::now();
+    let mut next_log = since + LOG_EVERY;
+    let mut backoff = Duration::from_millis(5);
+    loop {
+        let last = match tokio::time::timeout(attempt, TcpStream::connect(addr)).await {
+            Ok(Ok(tcp)) => return Ok(tcp),
+            Ok(Err(e))
+                if matches!(
+                    e.kind(),
+                    ConnectionRefused
+                        | ConnectionReset
+                        | HostUnreachable
+                        | NetworkUnreachable
+                        | TimedOut
+                ) =>
+            {
+                e.to_string()
+            }
+            Ok(Err(e)) => return Err(Error::Disconnected(format!("connect {addr}: {e}"))),
+            Err(_) => format!("no answer in {} s", attempt.as_secs()),
+        };
+        if let Some(reason) = wait.aborted() {
+            return Err(Error::Disconnected(format!(
+                "connect {addr} stopped waiting for the shard (last: {last}): {reason}"
+            )));
+        }
+        if std::time::Instant::now() >= next_log {
+            next_log += LOG_EVERY;
+            tracing::info!(
+                "still waiting ({} s) for shard at {addr} (last: {last})",
+                since.elapsed().as_secs()
+            );
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_millis(100));
+    }
+}
+
 async fn connect_and_handshake(
     addr: &str,
     tls_cfg: Arc<rustls::ClientConfig>,
     cfg: &RemoteConnectConfig,
 ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, HandshakeMeta)> {
-    let tcp = timed_io(
-        cfg.connect_timeout,
-        &format!("connect {addr}"),
-        TcpStream::connect(addr),
-    )
-    .await?;
+    let tcp = connect_tcp_waiting(addr, cfg.connect_timeout, &comm::PeerWait::new()).await?;
     let _ = tcp.set_nodelay(true);
     let sn = ServerName::try_from("pie-shard.local").expect("static DNS name");
     let mut tls = match tokio::time::timeout(
@@ -747,6 +799,18 @@ impl RemoteClient {
 
     pub(crate) fn backend_kind(&self) -> &str {
         &self.backend_kind
+    }
+
+    /// Tells the shard, from any thread and while a request is in flight,
+    /// that a peer it may be waiting for is gone: it ends its peer waits.
+    pub(crate) fn peer_abort(&self) -> impl Fn(&str) + Send + Sync + 'static {
+        let out_tx = self.out_tx.clone();
+        move |reason: &str| {
+            let _ = out_tx.send(ClientOutMsg::Frame {
+                tag: TAG_ABORT,
+                payload: reason.as_bytes().to_vec(),
+            });
+        }
     }
     pub(crate) fn data_port(&self) -> Option<u16> {
         self.data_port
@@ -1114,9 +1178,15 @@ async fn handle_connection(
     });
 
     let mut clean_shutdown = false;
+    // Whether this connection drove the shard (sent it a request): only its
+    // loss ends the shard's peer waits, not a probe's.
+    let mut drove = false;
     while let Ok((tag, payload)) = read_tagged_frame(&mut rd).await {
         let msg = match tag {
-            TAG_SYNC_REQ => ServerWorkerReq::Sync(payload),
+            TAG_SYNC_REQ => {
+                drove = true;
+                ServerWorkerReq::Sync(payload)
+            }
             TAG_SYNC_FIRE => ServerWorkerReq::SyncFire(payload),
             TAG_ASYNC_FIRE => ServerWorkerReq::AsyncFire(payload),
             TAG_PING => {
@@ -1130,6 +1200,12 @@ async fn handle_connection(
                 let _ = req_tx.send(ServerWorkerReq::Close);
                 break;
             }
+            TAG_ABORT => {
+                let reason = String::from_utf8_lossy(&payload).into_owned();
+                tracing::error!(%peer_addr, %reason, "coordinator aborts this shard's peer waits");
+                comm::abort_peer_waits(&reason);
+                continue;
+            }
             other => {
                 tracing::warn!(%peer_addr, tag = other, "unknown frame tag");
                 break;
@@ -1142,6 +1218,11 @@ async fn handle_connection(
 
     drop(req_tx);
     write_task.abort();
+    if !clean_shutdown && drove {
+        // A connect still waiting for a peer (this shard's open) waits for a
+        // run that is gone: end it, so the worker returns and is joined.
+        comm::abort_peer_waits(&format!("coordinator {peer_addr} disconnected"));
+    }
     if !clean_shutdown && opened_flag.load(Ordering::Acquire) {
         tracing::error!(%peer_addr, abort_grace_ms = cfg.abort_grace.as_millis() as u64, "fatal coordinator disconnect; arming ABORT_GRACE watchdog");
         if cfg.exit_on_fatal_disconnect {
@@ -1279,6 +1360,75 @@ mod tests {
         );
         let _ = rel_tx.send(());
         peer_task.abort();
+    }
+
+    /// Serve dials a shard whose daemon is not listening yet; the daemon comes
+    /// up 30 s later, twice the 15 s connect bound the dial used to fail at.
+    /// The dial waits for it and the handshake completes.
+    #[test]
+    fn a_shard_daemon_up_30s_after_serve_dials_is_waited_for() {
+        let late = Duration::from_secs(30);
+        let (tls_cfg, cert_sha256) = build_server_tls_config().unwrap();
+        let addr = StdTcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (rel_tx, rel_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer_task = shared_remote_runtime().unwrap().spawn(async move {
+            tokio::time::sleep(late).await;
+            let l = TcpListener::bind(addr).await.unwrap();
+            if let Ok((s, _)) = l.accept().await
+                && let Ok(mut tls) = TlsAcceptor::from(tls_cfg).accept(s).await
+                && read_msg::<_, ClientHello>(&mut tls).await.is_ok()
+            {
+                let _ = write_msg(
+                    &mut tls,
+                    &ServerHello::Accepted {
+                        backend_kind: "cpu".into(),
+                        data_port: None,
+                        comm_advertise: Vec::new(),
+                    },
+                )
+                .await;
+                let _ = rel_rx.await;
+            }
+        });
+        let mut cfg = RemoteConnectConfig::new("late-token");
+        cfg.expected_cert_sha256 = Some(cert_sha256);
+        let t0 = std::time::Instant::now();
+        let client = RemoteClient::connect(&addr.to_string(), cfg)
+            .unwrap_or_else(|e| panic!("a late daemon must be waited for: {e}"));
+        assert!(t0.elapsed() >= late, "{:?}", t0.elapsed());
+        assert_eq!(client.backend_kind(), "cpu");
+        drop(client);
+        let _ = rel_tx.send(());
+        peer_task.abort();
+    }
+
+    /// A dial on a daemon that never comes ends on the wait's abort (the
+    /// launcher tearing the run down), with a named error.
+    #[test]
+    fn a_dial_on_a_daemon_that_never_comes_ends_on_abort() {
+        let addr = StdTcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let wait = comm::PeerWait::unregistered();
+        let aborter = std::sync::Arc::clone(&wait);
+        let t0 = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            aborter.abort("run torn down");
+        });
+        let res = shared_remote_runtime()
+            .unwrap()
+            .block_on(connect_tcp_waiting(&addr, Duration::from_secs(2), &wait));
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        match res {
+            Err(Error::Disconnected(why)) => assert!(why.contains("run torn down"), "{why}"),
+            other => panic!("expected Disconnected, got {:?}", other.map(|_| ())),
+        }
     }
 
     #[test]

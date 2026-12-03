@@ -13,6 +13,7 @@ use poem_ir::CommId;
 use crate::handshake::CommHandshake;
 use crate::host::{HostClient, TransportAddr};
 use crate::p2p::P2pMesh;
+use crate::wait::PeerWait;
 use crate::{
     CollectiveBackend, CommAuth, CommChannelConfig, CommConfig, CommError, CommGroupKind,
     CommResult, CommTopology, CommTransportKind, ReduceOp,
@@ -62,6 +63,9 @@ pub struct HostBridge {
     auth_token: Option<String>,
     clients: Mutex<BTreeMap<CommId, BridgeChannel>>,
     aborted: Mutex<Option<String>>,
+    /// Ends a connect still waiting for a peer, on this bridge's abort or the
+    /// process's (`crate::abort_peer_waits`).
+    wait: Arc<PeerWait>,
 }
 
 impl std::fmt::Debug for HostBridge {
@@ -91,7 +95,60 @@ impl HostBridge {
             auth_token,
             clients: Mutex::new(BTreeMap::new()),
             aborted: Mutex::new(None),
+            wait: PeerWait::new(),
         }
+    }
+
+    /// [`Self::new`] with its direct peer-to-peer channels connected
+    /// ([`Self::connect_p2p`]): what a rank builds when it is configured, so
+    /// it reports ready with every edge up.
+    pub fn open(config: &CommConfig, auth_token: Option<String>) -> CommResult<Self> {
+        let bridge = Self::new(config, auth_token);
+        bridge.connect_p2p()?;
+        Ok(bridge)
+    }
+
+    /// Opens every direct peer-to-peer channel now (`FullMesh`, `Ring`,
+    /// `BridgeBroadcast`), all at once so no two ranks wait on each other's
+    /// channels in opposite orders. Called before the rank reports ready:
+    /// ready then means every edge is connected, and no first connect is
+    /// left for the first fire. A peer not up yet is waited for without a
+    /// deadline; only [`Self::abort`] or the process's
+    /// [`crate::abort_peer_waits`] ends the wait, as `Disconnected`.
+    pub fn connect_p2p(&self) -> CommResult<()> {
+        let comms: Vec<CommId> = self
+            .channels
+            .values()
+            .filter(|ch| {
+                matches!(
+                    ch.topology,
+                    CommTopology::FullMesh
+                        | CommTopology::Ring { .. }
+                        | CommTopology::BridgeBroadcast
+                )
+            })
+            .map(|ch| ch.id)
+            .collect();
+        // The edge that failed first is the cause; the others' failures may
+        // be only the abort it sent them.
+        let first: Mutex<Option<CommError>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for &comm in &comms {
+                let first = &first;
+                s.spawn(move || {
+                    if let Err(e) = self.connect_or_get(comm) {
+                        let mut first = first.lock().unwrap();
+                        if first.is_none() {
+                            // One edge failing fails the rank: end its other waits.
+                            self.wait
+                                .abort(&format!("channel {comm:?} failed to connect: {e}"));
+                            *first = Some(e);
+                        }
+                    }
+                });
+            }
+        });
+        first.into_inner().unwrap().map_or(Ok(()), Err)
     }
 
     /// Fails every communicator this rank holds, at once and on both ends:
@@ -106,6 +163,7 @@ impl HostBridge {
             }
             *aborted = Some(reason.to_string());
         }
+        self.wait.abort(reason);
         for ch in self.clients.lock().unwrap().values() {
             match ch {
                 BridgeChannel::P2p(mesh) => mesh.abort(reason),
@@ -201,10 +259,21 @@ impl HostBridge {
                 BridgeChannel::Star(Arc::new(HostClient::connect(&addr, hs)?))
             }
             CommTopology::FullMesh | CommTopology::Ring { .. } | CommTopology::BridgeBroadcast => {
-                BridgeChannel::P2p(Arc::new(P2pMesh::connect(ch, self.auth_token.as_deref())?))
+                let mesh = P2pMesh::connect_waiting(ch, self.auth_token.as_deref(), &self.wait)?;
+                BridgeChannel::P2p(Arc::new(mesh))
             }
         };
         let mut guard = self.clients.lock().unwrap();
+        // An abort that landed while this connect was finishing reaches it too.
+        if let Some(reason) = self.aborted.lock().unwrap().as_ref() {
+            match &connected {
+                BridgeChannel::P2p(mesh) => mesh.abort(reason),
+                BridgeChannel::Star(client) => client.abort(),
+            }
+            return Err(CommError::Disconnected(format!(
+                "host bridge aborted: {reason}"
+            )));
+        }
         let entry = guard.entry(comm).or_insert_with(|| match &connected {
             BridgeChannel::Star(c) => BridgeChannel::Star(Arc::clone(c)),
             BridgeChannel::P2p(m) => BridgeChannel::P2p(Arc::clone(m)),

@@ -231,7 +231,8 @@ impl Engine for CerebrasEngine {
         comm_cfg: &comm::CommConfig,
         auth_token: Option<&str>,
     ) -> EngineResult<()> {
-        let bridge = comm::HostBridge::new(comm_cfg, auth_token.map(str::to_string));
+        let bridge = comm::HostBridge::open(comm_cfg, auth_token.map(str::to_string))
+            .map_err(|e| engine::Error::Device(format!("opening the peer-to-peer channels: {e}")))?;
         self.shard_coord = Some(coord);
         self.host_comm = (!bridge.is_empty()).then(|| std::sync::Arc::new(bridge));
         Ok(())

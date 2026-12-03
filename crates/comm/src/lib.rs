@@ -21,6 +21,7 @@ pub mod rendezvous;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tb_rdma;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod wait;
 pub mod watchdog;
 
 use std::collections::HashSet;
@@ -48,6 +49,7 @@ pub use tb_rdma::{
     DeviceBudgetRegistry, ExternalStaging, TbRdmaChannel, TbRdmaOptions, TbRdmaTrunkLink,
 };
 #[cfg(not(target_arch = "wasm32"))]
+pub use wait::{PeerWait, abort_peer_waits};
 pub use watchdog::{AbortWatchdog, hard_exit};
 
 /// Errors returned by collective, P2P, rendezvous, and rebalance operations.
