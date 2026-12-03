@@ -488,6 +488,7 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
+ "rustc-hash 2.1.3",
  "shard",
  "toml",
  "tracing",

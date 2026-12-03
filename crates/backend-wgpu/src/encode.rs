@@ -285,29 +285,28 @@ impl Sink<'_> {
     /// The view an argument that names no buffer binds: the dummy whole,
     /// or, where no two views may overlap (`exact`), the `nils`th window of
     /// it, so a dispatch with several binds no window twice.
-    fn dummy_view(&self, exact: bool, nils: &mut u64) -> (wgpu::Buffer, u64, u64, bool) {
+    fn dummy_view(&self, exact: bool, nils: &mut u64) -> crate::device::pipelines::View {
         let dummy = &self.device.dummy;
         if !exact {
-            return (dummy.buffer.clone(), 0, dummy.size, false);
+            return (dummy.buffer.clone(), 0, dummy.size);
         }
         let at = *nils % crate::device::ctx::DUMMY_WINDOWS;
         *nils += 1;
         let bytes = crate::device::ctx::DUMMY_BYTES;
-        (dummy.buffer.clone(), at * bytes, bytes, false)
+        (dummy.buffer.clone(), at * bytes, bytes)
     }
 
     fn fire_inner(&self, fire: Fire, args: &[ArgValue]) -> Result<(), Error> {
-        let name =
-            backend_gpu::kernels_slang::key(fire.entrypoint, fire.tier).ok_or_else(|| {
+        let (name, pipeline) = self
+            .pipelines
+            .fired(self.device, &fire)
+            .map_err(|fault| Sink::refuse(fire, fault))?
+            .ok_or_else(|| {
                 Sink::backend(
                     fire,
                     format!("not instantiated at the {} tier", fire.tier.name()),
                 )
             })?;
-        let pipeline = self
-            .pipelines
-            .get(self.device, fire.file, name)
-            .map_err(|fault| Sink::refuse(fire, fault))?;
         let core = self.device.core();
         let limits = &core.limits;
         let groups = backend_gpu::workgroups(
@@ -323,7 +322,10 @@ impl Sink<'_> {
         // window of the dummy where no two views may overlap.
         let mut nils = 0u64;
 
-        let mut views: Vec<(wgpu::Buffer, u64, u64, bool)> = Vec::with_capacity(args.len());
+        // Each view the dispatch binds, and whether the kernel writes it:
+        // the views are the bind group's key as they stand.
+        let mut views: Vec<crate::device::pipelines::View> = Vec::with_capacity(args.len());
+        let mut writes: Vec<bool> = Vec::with_capacity(args.len());
 
         // A window of a value binds the value from its aligned first byte,
         // the kernel's rebased twin stepping each binding over its element
@@ -337,6 +339,7 @@ impl Sink<'_> {
                     let mutable = matches!(arg, ArgValue::BufferMut(_));
                     if handle == NIL {
                         views.push(self.dummy_view(exact_views, &mut nils));
+                        writes.push(false);
                         continue;
                     }
                     let binding = self.handles.get(handle).ok_or_else(|| {
@@ -359,6 +362,7 @@ impl Sink<'_> {
                             ));
                         }
                         views.push(self.dummy_view(exact_views, &mut nils));
+                        writes.push(false);
                         continue;
                     }
                     let view = remaining.next_multiple_of(4).min(
@@ -397,12 +401,8 @@ impl Sink<'_> {
                     let origin = binding.origin().min(at);
                     let base = origin - origin % storage_align;
                     if at == base {
-                        views.push((
-                            binding.buffer().slab().buffer.clone(),
-                            at,
-                            whole(at, view),
-                            mutable,
-                        ));
+                        views.push((binding.buffer().slab().buffer.clone(), at, whole(at, view)));
+                        writes.push(mutable);
                         continue;
                     }
 
@@ -414,8 +414,8 @@ impl Sink<'_> {
                             binding.buffer().slab().buffer.clone(),
                             base,
                             whole(base, lead + view),
-                            mutable,
                         ));
+                        writes.push(mutable);
                         continue;
                     }
                     let step = u64::from(pipeline.stride.get(slot).copied().unwrap_or(0));
@@ -456,8 +456,8 @@ impl Sink<'_> {
                         binding.buffer().slab().buffer.clone(),
                         base,
                         whole(base, lead + view),
-                        mutable,
                     ));
+                    writes.push(mutable);
                 }
                 ArgValue::I32(v) => words.extend_from_slice(&v.to_le_bytes()),
                 ArgValue::U32(v) => words.extend_from_slice(&v.to_le_bytes()),
@@ -476,11 +476,11 @@ impl Sink<'_> {
                 ),
             ));
         }
-        for (at, view) in views.iter().enumerate() {
+        for (at, (view, &writes)) in views.iter().zip(&writes).enumerate() {
             if at >= declared {
                 // A one-segment form's undeclared segments are passed and
                 // not bound: the pool lies whole in the first.
-                if view.3 && !pipeline.one_segment {
+                if writes && !pipeline.one_segment {
                     return Err(Sink::backend(
                         fire,
                         format!(
@@ -506,7 +506,7 @@ impl Sink<'_> {
                         ),
                     ));
                 }
-            } else if pipeline.used[at] && view.3 && pipeline.read_only[at] {
+            } else if pipeline.used[at] && writes && pipeline.read_only[at] {
                 return Err(Sink::backend(
                     fire,
                     format!(
@@ -549,10 +549,6 @@ impl Sink<'_> {
             ));
         }
 
-        let keyed: Vec<crate::device::pipelines::View> = views
-            .iter()
-            .map(|(buffer, offset, size, _)| (buffer.clone(), *offset, *size))
-            .collect();
         let uniform_bytes = u64::from(pipeline.push_bytes.max(rounded).max(16));
         // The twin where a view was rebased: its offsets block beside the
         // kernel's scalars.
@@ -562,13 +558,13 @@ impl Sink<'_> {
             // is built and kept (and the kernel's rebased twin, where a view
             // is a window); nothing is encoded.
             self.pipelines
-                .bind_group(core, &pipeline, &keyed, uniform_bytes, rebased.as_deref())
+                .bind_group(core, &pipeline, &views, uniform_bytes, rebased.as_deref())
                 .map_err(|fault| Sink::refuse(fire, fault))?;
             return Ok(());
         }
         let group = self
             .pipelines
-            .bind_group(core, &pipeline, &keyed, uniform_bytes, rebased.as_deref())
+            .bind_group(core, &pipeline, &views, uniform_bytes, rebased.as_deref())
             .map_err(|fault| Sink::refuse(fire, fault))?;
         // The scalars in this frame's slot, the group reading them there.
         let mut offsets: Vec<u32> = Vec::with_capacity(1);

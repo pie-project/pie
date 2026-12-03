@@ -36,7 +36,11 @@ impl KernelProfile {
     /// Counts a fire of `name`.
     pub fn fire(&self, name: &str) {
         let mut table = self.0.lock().expect("kernel profile lock poisoned");
-        table.entry(name.to_string()).or_insert((0, 0)).1 += 1;
+        if let Some(row) = table.get_mut(name) {
+            row.1 += 1;
+        } else {
+            table.insert(name.to_string(), (0, 1));
+        }
     }
 
     pub fn clear(&self) {
