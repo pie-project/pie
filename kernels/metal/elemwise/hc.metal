@@ -364,6 +364,300 @@ template <typename T>
 
 instantiate_hc_fold(bfloat16, bfloat)
 
+// ---------------------------------------------------------------------------
+// Single-Pass mHC pre-mix (`fused.hc_fold_pre_shifted`, `fused.hc_pre_shifted`)
+// in two launches, each the arithmetic of the kernels it replaces, in their
+// order: `hc_fold` -> `hc_rmsnorm_f32` -> `hc_project`, then `hc_gates` (the
+// streams' own mixes: post and combine) -> `hc_gates` (the previous mixes:
+// the pre-mixed row) -> `rms_single_row`.
+// ---------------------------------------------------------------------------
+
+// The `d`th element of row `n`'s streams: the fold of the sublayer output `x`
+// into `residual` as `hc_fold` lands it (rounded to `T`), or the stream
+// element as it stands.
+template <typename T, bool FOLD>
+METAL_FUNC float hc_stream_at(
+    const device T* x_n, const device T* res_n,
+    const device float* post_n, const device float* comb_n,
+    int M, int H, uint d) {
+  if (!FOLD) return float(res_n[d]);
+  const int j = int(d) / H;
+  const int h = int(d) - j * H;
+  float acc = post_n[j] * float(x_n[h]);
+  for (int i = 0; i < M; ++i) {
+    acc += comb_n[i * M + j] * float(res_n[size_t(i) * size_t(H) + size_t(h)]);
+  }
+  return float(T(acc));
+}
+
+// One threadgroup a (row, mix): the row's streams (folded first under FOLD,
+// threadgroup `o == 0` landing them), their unscaled f32 RMS norm, and the
+// norm's dot with the projection's `o`th row. Every reduction runs in the
+// order `hc_rmsnorm_f32` and `hc_project` run it at BLOCK threads.
+template <typename T, int BLOCK, bool FOLD>
+[[kernel]] void hc_fold_norm_project(
+    const device T* x            [[buffer(0)]],
+    const device T* residual     [[buffer(1)]],
+    const device float* post_in  [[buffer(2)]],
+    const device float* comb_in  [[buffer(3)]],
+    const device float* plane    [[buffer(4)]],
+    device T* folded             [[buffer(5)]],
+    device float* mixes          [[buffer(6)]],
+    const constant int& M        [[buffer(7)]],
+    const constant int& H        [[buffer(8)]],
+    const constant int& mix_hc   [[buffer(9)]],
+    const constant float& eps    [[buffer(10)]],
+    uint gid        [[threadgroup_position_in_grid]],
+    uint lid        [[thread_position_in_threadgroup]],
+    uint simd_lane  [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  if (M > HC_MAX_MULT) return;
+  threadgroup float partials[32];
+  threadgroup float inv_rms[1];
+
+  const int o = int(gid) % mix_hc;
+  const int n = int(gid) / mix_hc;
+  const uint dim = uint(M) * uint(H);
+  const device T* x_n = FOLD ? x + size_t(n) * size_t(H) : x;
+  const device T* res_n = residual + size_t(n) * size_t(dim);
+  const device float* post_n = FOLD ? post_in + size_t(n) * size_t(M) : post_in;
+  const device float* comb_n = FOLD ? comb_in + size_t(n) * size_t(M) * size_t(M) : comb_in;
+
+  float local = 0.0f;
+  for (uint d = lid; d < dim; d += BLOCK) {
+    const float v = hc_stream_at<T, FOLD>(x_n, res_n, post_n, comb_n, M, H, d);
+    local += v * v;
+  }
+  local = simd_sum(local);
+  if (simd_group == 0) partials[simd_lane] = 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_lane == 0) partials[simd_group] = local;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_group == 0) {
+    const float total = simd_sum(partials[simd_lane]);
+    if (simd_lane == 0) inv_rms[0] = precise::rsqrt(total / float(dim) + eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float s = inv_rms[0];
+
+  const device float* w = plane + size_t(o) * size_t(dim);
+  device T* out_n = folded + size_t(n) * size_t(dim);
+  const bool lands = FOLD && o == 0;
+  float dot = 0.0f;
+  for (uint d = lid; d < dim; d += BLOCK) {
+    const float v = hc_stream_at<T, FOLD>(x_n, res_n, post_n, comb_n, M, H, d);
+    if (lands) out_n[d] = T(v);
+    const float normed = v * s;
+    dot += normed * w[d];
+  }
+  dot = simd_sum(dot);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_group == 0) partials[simd_lane] = 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_lane == 0) partials[simd_group] = dot;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_group == 0) {
+    const float total = simd_sum(partials[simd_lane]);
+    if (simd_lane == 0) mixes[size_t(n) * size_t(mix_hc) + size_t(o)] = total;
+  }
+}
+
+#define instantiate_hc_fold_norm_project(name, itype, block)          \
+  template [[host_name("hc_fold_norm_project_" #name)]]              \
+  [[kernel]] void hc_fold_norm_project<itype, block, true>(          \
+      const device itype*, const device itype*, const device float*, \
+      const device float*, const device float*, device itype*,       \
+      device float*, const constant int&, const constant int&,       \
+      const constant int&, const constant float&,                    \
+      uint, uint, uint, uint);                                        \
+  template [[host_name("hc_norm_project_" #name)]]                   \
+  [[kernel]] void hc_fold_norm_project<itype, block, false>(         \
+      const device itype*, const device itype*, const device float*, \
+      const device float*, const device float*, device itype*,       \
+      device float*, const constant int&, const constant int&,       \
+      const constant int&, const constant float&,                    \
+      uint, uint, uint, uint);
+
+instantiate_hc_fold_norm_project(bfloat16, bfloat, 256)
+
+
+// The pre-mixed row's `N_READS` elements from `h0`: `hc_gates`' sum over the
+// streams, each rounded to `T`; past the row, zero.
+template <typename T, int N_READS>
+METAL_FUNC void hc_pre_mixed_run(
+    const device T* res_n, threadgroup const float* pre, int M, uint H, uint h0,
+    thread T* out) {
+  float r[N_READS][HC_MAX_MULT];
+#pragma unroll
+  for (int k = 0; k < N_READS; ++k) {
+    const uint h = h0 + uint(k);
+    for (int i = 0; i < M; ++i) {
+      r[k][i] = 0.0f;
+      if (h < H) r[k][i] = float(res_n[size_t(i) * size_t(H) + size_t(h)]);
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < N_READS; ++k) {
+    float acc = 0.0f;
+    for (int i = 0; i < M; ++i) acc += pre[i] * r[k][i];
+    out[k] = T(acc);
+  }
+}
+
+// Two threadgroups a row. The first: the previous mixes' pre gate, the
+// pre-mixed row and its RMS norm through `weight`, as `rms_single_row<T, 4>`
+// norms it at this threadgroup's width. The second, its first simdgroup:
+// the streams' own mixes' post gate and Sinkhorn-normalized combine gate.
+template <typename T>
+[[kernel]] void hc_gates_shifted_norm(
+    const device float* mixes        [[buffer(0)]],
+    const device float* scale        [[buffer(1)]],
+    const device float* base         [[buffer(2)]],
+    const device float* prev         [[buffer(3)]],
+    const device float* prev_scale   [[buffer(4)]],
+    const device float* prev_base    [[buffer(5)]],
+    const device T* streams          [[buffer(6)]],
+    const device T* weight           [[buffer(7)]],
+    device float* post_mix           [[buffer(8)]],
+    device float* comb_mix           [[buffer(9)]],
+    device T* y                      [[buffer(10)]],
+    const constant int& M            [[buffer(11)]],
+    const constant int& H            [[buffer(12)]],
+    const constant int& prev_stride  [[buffer(13)]],
+    const constant float& hc_eps     [[buffer(14)]],
+    const constant float& hc_post_alpha [[buffer(15)]],
+    const constant int& sinkhorn_iters  [[buffer(16)]],
+    const constant float& prev_eps   [[buffer(17)]],
+    const constant float& norm_eps   [[buffer(18)]],
+    uint gid        [[threadgroup_position_in_grid]],
+    uint lid        [[thread_position_in_threadgroup]],
+    uint simd_lane  [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint tg_size    [[threads_per_threadgroup]]) {
+  if (M > HC_MAX_MULT) return;
+  constexpr int N_READS = 4;
+  const int n = int(gid) / 2;
+  const int tid = int(lid);
+
+  threadgroup float pre[HC_MAX_MULT];
+  threadgroup float comb[HC_MAX_MULT * HC_MAX_MULT];
+  threadgroup float partials[32];
+
+  if (gid % 2 == 1) {
+    // The gates: one simdgroup, its lanes in step.
+    if (simd_group != 0) return;
+    const int mix_hc = M * 2 + M * M;
+    const device float* row = mixes + size_t(n) * size_t(mix_hc);
+    if (tid < M) {
+      const float logit = row[M + tid] * scale[1] + base[M + tid];
+      post_mix[size_t(n) * size_t(M) + size_t(tid)] =
+          1.0f / (1.0f + precise::exp(-logit)) * hc_post_alpha;
+    }
+    if (tid < M * M) {
+      comb[tid] = row[2 * M + tid] * scale[2] + base[2 * M + tid];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < M) {
+      float max_v = -INFINITY;
+      for (int j = 0; j < M; ++j) max_v = max(max_v, comb[tid * M + j]);
+      float sum = 0.0f;
+      for (int j = 0; j < M; ++j) {
+        comb[tid * M + j] = precise::exp(comb[tid * M + j] - max_v);
+        sum += comb[tid * M + j];
+      }
+      for (int j = 0; j < M; ++j) comb[tid * M + j] = comb[tid * M + j] / sum + hc_eps;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < M) {
+      float col_sum = 0.0f;
+      for (int i = 0; i < M; ++i) col_sum += comb[i * M + tid];
+      col_sum += hc_eps;
+      for (int i = 0; i < M; ++i) comb[i * M + tid] = comb[i * M + tid] / col_sum;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int iter = 0; iter < sinkhorn_iters - 1; ++iter) {
+      if (tid < M) {
+        float row_sum = 0.0f;
+        for (int j = 0; j < M; ++j) row_sum += comb[tid * M + j];
+        row_sum += hc_eps;
+        for (int j = 0; j < M; ++j) comb[tid * M + j] = comb[tid * M + j] / row_sum;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid < M) {
+        float col_sum = 0.0f;
+        for (int i = 0; i < M; ++i) col_sum += comb[i * M + tid];
+        col_sum += hc_eps;
+        for (int i = 0; i < M; ++i) comb[i * M + tid] = comb[i * M + tid] / col_sum;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < M * M) {
+      comb_mix[size_t(n) * size_t(M) * size_t(M) + size_t(tid)] = comb[tid];
+    }
+    return;
+  }
+
+  const device float* prev_row = prev + size_t(n) * size_t(prev_stride);
+  if (tid < M) {
+    const float logit = prev_row[tid] * prev_scale[0] + prev_base[tid];
+    pre[tid] = 1.0f / (1.0f + precise::exp(-logit)) + prev_eps;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const device T* res_n = streams + size_t(n) * size_t(M) * size_t(H);
+  const uint axis = uint(H);
+  const uint span = tg_size * uint(N_READS);
+  float acc = 0.0f;
+  for (uint start = lid * uint(N_READS); start < axis; start += span) {
+    T xs[N_READS];
+    hc_pre_mixed_run<T, N_READS>(res_n, pre, M, axis, start, xs);
+    float lane = 0.0f;
+#pragma unroll
+    for (int i = 0; i < N_READS; ++i) {
+      if (start + uint(i) < axis) {
+        const float xi = float(xs[i]);
+        lane += xi * xi;
+      }
+    }
+    acc += lane;
+  }
+  acc = simd_sum(acc);
+  if (simd_group == 0) partials[simd_lane] = 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_lane == 0) partials[simd_group] = acc;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  acc = simd_sum(partials[simd_lane]);
+  const float inv = precise::rsqrt(acc / float(axis) + norm_eps);
+
+  device T* out = y + size_t(n) * size_t(H);
+  for (uint start = lid * uint(N_READS); start < axis; start += span) {
+    T xs[N_READS];
+    hc_pre_mixed_run<T, N_READS>(res_n, pre, M, axis, start, xs);
+#pragma unroll
+    for (int i = 0; i < N_READS; ++i) {
+      const uint h = start + uint(i);
+      if (h < axis) {
+        const T wv = T(1.0f * float(weight[h]));
+        out[h] = wv * static_cast<T>(xs[i] * inv);
+      }
+    }
+  }
+}
+
+#define instantiate_hc_gates_shifted_norm(name, itype)                 \
+  template [[host_name("hc_gates_shifted_norm_" #name)]]              \
+  [[kernel]] void hc_gates_shifted_norm<itype>(                       \
+      const device float*, const device float*, const device float*,  \
+      const device float*, const device float*, const device float*,  \
+      const device itype*, const device itype*, device float*,        \
+      device float*, device itype*, const constant int&,              \
+      const constant int&, const constant int&, const constant float&, \
+      const constant float&, const constant int&, const constant float&, \
+      const constant float&, uint, uint, uint, uint, uint);
+
+instantiate_hc_gates_shifted_norm(bfloat16, bfloat)
+
+
 
 template <typename T>
 [[kernel]] void hc_mix(

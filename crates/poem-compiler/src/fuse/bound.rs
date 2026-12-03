@@ -213,6 +213,65 @@ fn find_hc_gates_attrs(nodes: &[Node]) -> (u32, f32, f32, u32, bool) {
     (stream_count, gate_eps, alpha, 20, true)
 }
 
+/// A Single-Pass mHC pre-mix's attrs, `[mix_eps, streams, gate_eps, alpha,
+/// sinkhorn, norm_eps, prev_gate_eps]`, read off its nodes: past the
+/// projection, the streams' own gates and then the previous mixes' gates,
+/// each opening on its `iota(streams)` pre index; the last norm is the
+/// sublayer input's.
+fn shifted_pre_attrs(nodes: &[Node], values: &[poem_ir::ValueDecl]) -> Option<Vec<BoundAttr>> {
+    let project = nodes
+        .iter()
+        .position(|n| matches!(n.op, Operation::Linear(Linear::Matmul { .. })))?;
+    let gates = &nodes[project + 1..];
+    let (streams, gate_eps, alpha, _, comb) = find_hc_gates_attrs(gates);
+    if !comb || streams == 0 {
+        return None;
+    }
+    let pre_idx: Vec<usize> = gates
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            matches!(n.op, Operation::Elemwise(Elemwise::Iota { width, .. }) if width == streams)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let [own, prev] = pre_idx[..] else {
+        return None;
+    };
+    let divs = gates[own..prev]
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.op,
+                Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Div,
+                    ..
+                })
+            )
+        })
+        .count();
+    // One softmax div and one column norm, then a row and a column norm a
+    // further iteration (`find_hc_gates_attrs`).
+    let sinkhorn = u32::try_from(divs / 2).ok().filter(|&s| s > 0)?;
+    let (prev_streams, prev_gate_eps, _, _, _) = find_hc_gates_attrs(&gates[prev..]);
+    if prev_streams != streams {
+        return None;
+    }
+    let rm = all_rmsnorms(gates, values).pop()?;
+    if !matches!(rm.weight, NormWeight::Scale(_)) || !matches!(rm.axis, NormAxis::Row) {
+        return None;
+    }
+    Some(vec![
+        BoundAttr::F32(find_hc_rmsnorm_eps(nodes)),
+        BoundAttr::U32(streams),
+        BoundAttr::F32(gate_eps),
+        BoundAttr::F32(alpha),
+        BoundAttr::U32(sinkhorn),
+        BoundAttr::F32(rm.eps),
+        BoundAttr::F32(prev_gate_eps),
+    ])
+}
+
 fn find_index_rope_attrs(nodes: &[Node]) -> (u32, u32, f32) {
     let fill_val = |vid: ValueId| -> Option<f32> {
         nodes.iter().find_map(|n| match &n.op {
@@ -972,6 +1031,42 @@ fn try_bind_builtin(
 
         // -----------------------------------------------------------------
         // 4. GEMM Epilogues & Multi-GEMM
+        "fused.hc_fold_pre_shifted" | "fused.hc_pre_shifted" => {
+            let attrs = shifted_pre_attrs(&nodes, values)?;
+            let folds = sym == "fused.hc_fold_pre_shifted";
+            let mut ins = if folds {
+                vec![
+                    Some(m.value("x")),
+                    Some(m.value("residual")),
+                    Some(m.value("post_in")),
+                    Some(m.value("comb_in")),
+                ]
+            } else {
+                vec![Some(m.value("streams"))]
+            };
+            ins.extend([
+                Some(m.value("plane")),
+                Some(m.value("scale")),
+                Some(m.value("base")),
+                Some(m.value("prev")),
+                Some(m.value("prev_scale")),
+                Some(m.value("prev_base")),
+                Some(m.value("weight")),
+            ]);
+            let mut outs = if folds {
+                vec![Some(m.value("folded"))]
+            } else {
+                vec![]
+            };
+            outs.extend([
+                Some(m.value("mixes")),
+                Some(m.value("post")),
+                Some(m.value("comb")),
+                Some(m.value("y")),
+            ]);
+            build(sym, alt, ins, outs, attrs)
+        }
+
         // -----------------------------------------------------------------
         "fused.matmul_bias" => {
             let (in_s, sc, quant) = matmul_opt_scales(m.op("y"));
