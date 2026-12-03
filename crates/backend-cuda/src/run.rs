@@ -1990,11 +1990,17 @@ impl<'c> Run<'c> {
         {
             return self.compacted(id, handle);
         }
+        // A selection's packing tables are indexed by group, or by the
+        // selection's own lanes in packing order, never by the fire's lanes:
+        // a class window's lane offset does not slice them (as the kv
+        // indptr it shares a shape with is sliced).
         if matches!(
             self.values[at].def,
             Def::Input(RuntimeInput::Mask)
                 | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices,
+                    kind: GeomKind::Indices
+                        | GeomKind::GroupIndptr { .. }
+                        | GeomKind::LaneIndptr { .. },
                     ..
                 })
         ) {
