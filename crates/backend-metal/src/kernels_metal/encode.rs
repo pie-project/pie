@@ -102,6 +102,13 @@ pub trait Encode {
             op: "collective.sync_for_host",
         })
     }
+
+    /// [`Encode::sync_for_host`] where a fence kernel fired last publishes
+    /// `value` to the host word at `word`: waits for the word.
+    fn sync_for_host_until(&self, word: std::ptr::NonNull<u32>, value: u32) -> Result<(), Error> {
+        let _ = (word, value);
+        self.sync_for_host()
+    }
 }
 
 pub type Ctx<'a> = dyn Encode + 'a;

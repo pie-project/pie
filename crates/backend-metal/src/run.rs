@@ -625,6 +625,12 @@ impl<'c> Run<'c> {
             .map_err(|fault| run_fault(format!("host collective staging: {fault}")))
     }
 
+    /// The device whose fence word a host read waits on, where this walk
+    /// stages host collectives.
+    pub(crate) fn host_staging_device(&self) -> Option<&'c crate::device::Context> {
+        self.host_staging.as_ref().map(|staging| staging.device)
+    }
+
     /// One more host-bridged collective run by this walk (a host round trip).
     pub(crate) fn note_host_bridged(&self) {
         if let Some(staging) = self.host_staging.as_ref() {

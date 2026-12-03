@@ -1696,6 +1696,7 @@ impl Run<'_> {
                 t.dtype,
             );
             crate::kernels_metal::gather::concat_cols(self.ctx(), &[t], staged)?;
+            self.host_read_dry(staged)?;
             return Ok(None);
         }
         if self.seat_once(value) {

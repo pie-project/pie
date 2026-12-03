@@ -395,14 +395,71 @@ impl Run<'_> {
                 t.dtype,
             );
             crate::kernels_metal::gather::concat_cols(self.ctx(), &[t], staged)?;
-            self.ctx().sync_for_host()?;
+            self.sync_to_read(staged, nbytes)?;
             return self
                 .handles()
                 .read(staged.buf, nbytes as u64)
                 .map_err(backend);
         }
-        self.ctx().sync_for_host()?;
+        self.sync_to_read(t, nbytes)?;
         self.handles().read(t.buf, nbytes as u64).map_err(backend)
+    }
+
+    /// Commits what is fired so far and waits until the host may read
+    /// `nbytes` of `t`: through a fence kernel the GPU runs after making
+    /// those bytes system-coherent, where this walk stages host collectives;
+    /// else through the buffer's completion.
+    fn sync_to_read(
+        &self,
+        t: crate::kernels_metal::Tensor,
+        nbytes: usize,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        let Some(device) = self.host_staging_device() else {
+            return self.ctx().sync_for_host();
+        };
+        let fault = |e: crate::error::Fault| crate::kernels_metal::Error::Backend {
+            op: "collective.host_fence",
+            detail: e.to_string(),
+        };
+        let (word, at, value) = device.host_fence().map_err(fault)?;
+        let word = self.handles().bind(word, 0, word.bytes()).map_err(fault)?;
+        self.fire_host_fence(t, nbytes, word, value)?;
+        self.ctx().sync_for_host_until(at, value)
+    }
+
+    /// Fires the host-read fence over `nbytes` of `t`: its words rewritten
+    /// system-coherent, then `value` published to the word `word` binds.
+    fn fire_host_fence(
+        &self,
+        t: crate::kernels_metal::Tensor,
+        nbytes: usize,
+        word: u32,
+        value: u32,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        use crate::kernels_metal::encode::{Arg as _, Fire, Grid};
+        let words = u32::try_from(nbytes / 4).unwrap_or(u32::MAX);
+        let x = crate::kernels_metal::Tensor::new(t.buf, 1, words.max(1), ::dtype::Dtype::U32);
+        if words > 0 {
+            self.ctx().fire(
+                Fire::at("tp/exchange.metal", "host_coherent")
+                    .apply(Grid::of([words, 1, 1], [256.min(words), 1, 1])),
+                &[x.arg_mut(), words.arg()],
+            )?;
+        }
+        let w = crate::kernels_metal::Tensor::new(word, 1, 1, ::dtype::Dtype::U32);
+        self.ctx().fire(
+            Fire::at("tp/exchange.metal", "host_fence").apply(Grid::of([1, 1, 1], [1, 1, 1])),
+            &[x.arg(), w.arg_mut(), value.arg()],
+        )
+    }
+
+    /// A dry walk's host read of `t`: builds the fence kernels a live one
+    /// fires (over `t` alone, its own word: a dry frame's bytes are scratch).
+    pub(super) fn host_read_dry(&self, t: crate::kernels_metal::Tensor) -> Result<(), crate::kernels_metal::Error> {
+        if self.host_staging_device().is_none() {
+            return Ok(());
+        }
+        self.fire_host_fence(t, 4, t.buf, 0)
     }
 
     /// Lands a host-bridged collective's result `bytes` in `t`: in place
@@ -455,6 +512,7 @@ impl Run<'_> {
         for v in [x, y] {
             if let Ok(t) = self.tensor(v) {
                 crate::kernels_metal::gather::concat_cols(self.ctx(), &[t], t)?;
+                self.host_read_dry(t)?;
             }
         }
         Ok(())

@@ -121,6 +121,10 @@ pub struct Context {
     /// What [`Frame::barrier`] signals and waits on, and the value it last set.
     #[cfg(target_vendor = "apple")]
     barrier: (Retained<ProtocolObject<dyn MTLEvent>>, std::cell::Cell<u64>),
+    /// The word a host read's fence kernel publishes to, and the value it
+    /// last handed out ([`Context::host_fence`]).
+    host_fence: std::cell::OnceCell<super::alloc::Buffer>,
+    host_fence_value: std::cell::Cell<u32>,
     /// Buffers kernels reach through an address in another (the pool's
     /// buffers past the first): every compute pass declares them
     /// (`useResource`), so Metal orders their writes and reads as it does a
@@ -200,6 +204,8 @@ impl Context {
                 family,
                 sparse: std::cell::OnceCell::new(),
                 barrier: (barrier, std::cell::Cell::new(0)),
+                host_fence: std::cell::OnceCell::new(),
+                host_fence_value: std::cell::Cell::new(0),
                 indirect: RefCell::new(Vec::new()),
                 empty: std::cell::OnceCell::new(),
             };
@@ -917,6 +923,61 @@ impl Frame {
         Ok(())
     }
 
+    /// [`Frame::sync_for_host`] where a fence kernel encoded last publishes
+    /// `value` to the host word at `word`: waits for the word, not the
+    /// buffer's completion (or the buffer done, as an errored one runs
+    /// nothing past its fault).
+    pub(crate) fn sync_for_host_until(&self, word: std::ptr::NonNull<u32>, value: u32) -> Result<()> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if !self.flush()? {
+                return Err(Fault::Device {
+                    call: "sync_for_host",
+                    why: "cannot flush frame while a blit pass is open".to_string(),
+                });
+            }
+            let Some(buffer) = self.flushed.borrow().last().cloned() else {
+                return Ok(());
+            };
+            let since = std::time::Instant::now();
+            let reached = || {
+                // SAFETY: `word` is the context's live fence word, written by
+                // the GPU only through a system-coherent store.
+                let seen = unsafe { std::ptr::read_volatile(word.as_ptr()) };
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                seen.wrapping_sub(value) as i32 >= 0
+            };
+            let mut spins = 0u32;
+            while !reached() {
+                if matches!(
+                    buffer.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                ) {
+                    break;
+                }
+                spins += 1;
+                if since.elapsed() < std::time::Duration::from_micros(200) {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(if spins % 64 == 0 { 200 } else { 20 }));
+                }
+            }
+            crate::diag::clock::add(&crate::diag::clock::SYNC_NS, &crate::diag::clock::SYNC_N, since);
+            if let Some(error) = buffer.error() {
+                return Err(Fault::Device {
+                    call: "sync_for_host",
+                    why: error.localizedDescription().to_string(),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (word, value);
+            Err(Fault::Deviceless)
+        }
+    }
+
     /// Commits work encoded so far in this frame and waits for GPU completion,
     /// opening a fresh command buffer for subsequent ops. Used by mid-graph
     /// unified-memory collectives (`AllReduce`/`AllGather`/`ReduceScatter`).
@@ -1019,6 +1080,21 @@ impl CommSharedEvent {
 }
 
 impl Context {
+    /// The shared word a host read's fence kernel publishes to, its host
+    /// address, and the next value to publish: the frames of this context
+    /// run in queue order, so the word only rises (wrapping).
+    pub(crate) fn host_fence(&self) -> Result<(&super::alloc::Buffer, std::ptr::NonNull<u32>, u32)> {
+        if self.host_fence.get().is_none() {
+            let word = super::alloc::Buffer::zeroed(self, 64)?;
+            let _ = self.host_fence.set(word);
+        }
+        let word = self.host_fence.get().expect("seated above");
+        let at = word.host_span(0, 4)?.cast::<u32>();
+        let value = self.host_fence_value.get().wrapping_add(1);
+        self.host_fence_value.set(value);
+        Ok((word, at, value))
+    }
+
     /// Allocates a monotonic `MTLSharedEvent` for collective staging sync on
     /// Apple Silicon (`None` off-Apple).
     pub(crate) fn new_comm_shared_event(&self) -> Option<CommSharedEvent> {

@@ -253,6 +253,15 @@ impl Encode for Sink<'_> {
             detail: fault.to_string(),
         })
     }
+
+    fn sync_for_host_until(&self, word: std::ptr::NonNull<u32>, value: u32) -> Result<(), Error> {
+        self.frame
+            .sync_for_host_until(word, value)
+            .map_err(|fault| Error::Backend {
+                op: "collective.sync_for_host",
+                detail: fault.to_string(),
+            })
+    }
 }
 
 impl<'a> Sink<'a> {
