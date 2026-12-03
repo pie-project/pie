@@ -58,6 +58,16 @@ pub struct WeightShape {
     /// elsewhere the engine fills again.
     #[serde(default)]
     pub seated: Option<u32>,
+    /// A shape the engine fills itself (0: one the runtime names atoms of):
+    /// the engine keeps its floor in slots of its own and caches its atoms,
+    /// least recently read evicted, filling each miss from its serving
+    /// file. The runtime names none of its atoms and never holds it whole;
+    /// it may lend the cache up to this many slots of pool chunks no state
+    /// needs, as the shape's `staging` in a residency, and take any of them
+    /// back with a residency that leaves them out (the atoms in them are
+    /// filled again on their next read). Not counted with `floor_slots`.
+    #[serde(default)]
+    pub lendable: u32,
 }
 
 impl WeightShape {

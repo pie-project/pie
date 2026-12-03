@@ -4,7 +4,7 @@
 //! the copies, spills and evacuations that move slots.
 
 use crate::kernels_metal::{KvPool, RecurrentPool, StateMap, Tensor};
-use engine::chunk::{ChunkFacts, Evacuation, ShapeId, SlotCopy};
+use engine::chunk::{ChunkFacts, Evacuation, ShapeId, SlotCopy, WeightShape};
 use engine::transfer::{DeviceReach, KvRun, MemoryDomain};
 use poem_compiler::chunk::{ChunkRecipe, RowId, SlotLayout};
 use poem_ir::{CacheRow, Dtype, Trace};
@@ -1045,12 +1045,23 @@ impl Pools {
             facts.record_bytes = ring.layers.iter().map(|layer| layer.bytes).sum();
         }
         // A ring-filled shape is the engine's own: the runtime names none of
-        // its atoms.
+        // its atoms, holds no floor of it (the ring's lies in the tables
+        // run) and may lend it slots of chunks no state needs
+        // (`WeightShape::lendable`).
         facts.weights = self
             .weight_caches
             .iter()
-            .filter(|cache| !cache.ringed())
-            .map(super::streamed::Cache::facts)
+            .filter_map(|cache| {
+                if !cache.ringed() {
+                    return Some(cache.facts());
+                }
+                // A ring its floor holds whole takes no loan.
+                (cache.lendable() > 0).then(|| WeightShape {
+                    floor_slots: 0,
+                    lendable: cache.lendable(),
+                    ..cache.facts()
+                })
+            })
             .collect();
         facts.disk_chunks = self.disk_chunks();
         facts
@@ -2528,7 +2539,12 @@ impl Pools {
                 what: format!("param {param}, which no weight cache streams, seated by a commit"),
             });
         };
-        match cache.ring_seat(atoms, seq, landed)? {
+        let (per_chunk, slot_bytes) = (cache.shape.per_chunk, cache.shape.slot_bytes);
+        let lent_at = |slot: u32| {
+            let at = self.weight_slot(per_chunk, slot_bytes, slot)?;
+            Ok((at, self.pool.address(at)))
+        };
+        match cache.ring_seat(atoms, seq, landed, &lent_at)? {
             Ok(fills) => {
                 // A ring slot lies in the tables run, laid back to back, so
                 // one may cross a chunk's end: its bytes are written through
@@ -2659,6 +2675,45 @@ impl Pools {
         let taken = (|| -> Result<()> {
             for cache in &mut caches {
                 let shape = cache.shape.clone();
+                if cache.ringed() {
+                    // A cache the engine fills itself: the runtime names
+                    // none of its atoms, and lends it slots of pool chunks
+                    // as its staging, the ring's past its floor.
+                    if residency
+                        .resident
+                        .iter()
+                        .any(|resident| resident.atom.shape == shape.id)
+                    {
+                        return Err(Fault::Unbound {
+                            what: format!(
+                                "a residency naming atoms of {}, which the engine fills \
+                                 itself: the runtime only lends it slots",
+                                shape.name
+                            ),
+                        });
+                    }
+                    let lent: Vec<u32> = residency
+                        .staging
+                        .iter()
+                        .filter(|(id, _)| *id == shape.id)
+                        .flat_map(|(_, slots)| slots.iter().copied())
+                        .collect();
+                    for &slot in &lent {
+                        self.weight_slot(shape.per_chunk, shape.slot_bytes, slot)?;
+                    }
+                    cache.ring_lend(&lent);
+                    if let Some((floor, lent)) = cache.ring_size() {
+                        tracing::info!(
+                            "{}: a ring of {} slots of {} bytes, its floor's {floor} and {lent} \
+                             lent of the pool's chunks: the least recently read atom is \
+                             evicted, a miss filled from the serving file",
+                            shape.name,
+                            floor + lent,
+                            shape.slot_bytes,
+                        );
+                    }
+                    continue;
+                }
                 let mut named: Vec<Option<u32>> = vec![None; shape.count as usize];
                 for resident in residency
                     .resident

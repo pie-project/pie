@@ -1146,6 +1146,7 @@ impl Chunks {
                     floor_slots: rows.floor.min(rows.blocks),
                     name: format!("param {}", rows.param),
                     seated: None,
+                    lendable: 0,
                 })
                 .chain(
                     layout
@@ -1167,6 +1168,7 @@ impl Chunks {
                                     .map_or(0, |p| p.param)
                             ),
                             seated: None,
+                            lendable: 0,
                         }),
                 )
                 .collect(),

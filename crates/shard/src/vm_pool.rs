@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::chunk::{
     ChunkFacts, ChunkTable, Evacuation, Growth, Reserved, ReservedRun, ResidentWeight,
-    SegmentFacts, ShapeId, SlotCopy, SlotKind, SlotRole, WeightAtom, WeightResidency,
+    SegmentFacts, ShapeId, SlotCopy, SlotKind, SlotRole, WeightAtom, WeightResidency, WeightShape,
 };
 use engine::driver::DeviceDriver;
 use engine::error::{Error, Result};
@@ -218,6 +218,16 @@ pub struct VmPool {
     adapter_shape: Option<ShapeMeta>,
     table: ChunkTable,
     reserved_chunks: BTreeSet<u32>,
+    /// The chunks lent to the engine's own weight caches (shapes it fills
+    /// itself, `WeightShape::lendable`), by the shape each is lent to. Not
+    /// reserved: kv counts them as room, and takes them back when no free
+    /// chunk is left ([`VmPool::give_back_lent`]).
+    lent: BTreeMap<u32, ShapeId>,
+    /// The shapes the engine fills itself, lent chunks.
+    rings: Vec<WeightShape>,
+    /// The weight residency last told the engine, resent with the lent
+    /// chunks it leaves out when some are taken back.
+    weight_residency: Option<WeightResidency>,
     committed_segments: u32,
     max_segments: u32,
     segment_chunks: u32,
@@ -282,6 +292,9 @@ impl VmPool {
             adapter_shape: None,
             table: ChunkTable::default(),
             reserved_chunks: BTreeSet::new(),
+            lent: BTreeMap::new(),
+            rings: Vec::new(),
+            weight_residency: None,
             committed_segments: 0,
             max_segments: 0,
             segment_chunks: 1,
@@ -589,6 +602,9 @@ impl VmPool {
         self.current_rung_idx = facts.act_chunks.len().saturating_sub(1);
 
         self.open_chunks.clear();
+        self.lent.clear();
+        self.rings.clear();
+        self.weight_residency = None;
         self.free_logical = (0..facts.total_chunks)
             .filter(|l| !self.reserved_chunks.contains(l))
             .collect();
@@ -619,7 +635,15 @@ impl VmPool {
         if !self.initialized || self.facts.weights.is_empty() {
             return Ok(());
         }
-        let weights = self.facts.weights.clone();
+        // The shapes the engine fills itself take no floor and no held
+        // slots of the pool: they are lent the chunks no state needs once
+        // the others are seated (`lend_to_rings`).
+        let (rings, weights): (Vec<WeightShape>, Vec<WeightShape>) = self
+            .facts
+            .weights
+            .iter()
+            .cloned()
+            .partition(|w| w.lendable > 0);
         let chunks_all: u32 = weights
             .iter()
             .map(|w| w.count.div_ceil(w.slots_per_chunk.max(1)))
@@ -631,7 +655,10 @@ impl VmPool {
 
         let avail = self.state_chunks_capacity();
         // Keep at least 1 chunk of state headroom when choosing held vs streaming.
-        let held = chunks_all > 0 && chunks_all.saturating_add(1) <= avail;
+        // With none but the engine's own caches, nothing the runtime names
+        // is evicted: the set is held.
+        let held = (weights.is_empty() && !rings.is_empty())
+            || (chunks_all > 0 && chunks_all.saturating_add(1) <= avail);
         if !held && chunks_floor > avail {
             return Err(Error::Impossible(format!(
                 "VmPool cannot seat weight staging floor: needs {chunks_floor} chunks, has {avail}"
@@ -698,6 +725,12 @@ impl VmPool {
                 residency.staging.push((w.id, staging));
             }
         }
+        if !rings.is_empty() {
+            self.rings = rings;
+            self.lend_to_rings(engine)?;
+            residency.staging.extend(self.ring_staging());
+            self.weight_residency = Some(residency.clone());
+        }
 
         let new_held_bytes = engine.set_weight_residency(&residency)?;
         self.facts.held_bytes = new_held_bytes;
@@ -708,6 +741,126 @@ impl VmPool {
         };
         self.budget_chunks = self.facts.total_chunks.saturating_sub(held_chunks);
         Ok(())
+    }
+
+    /// Lends the engine's own weight caches the chunks no state needs now:
+    /// every chunk the pool can back below the activation, less a
+    /// segment's headroom and the guests' reserve, split across the caches
+    /// in proportion to the bytes each could take, none past what it
+    /// states (`WeightShape::lendable`). Lent chunks stay kv's room: a kv
+    /// page with no free chunk takes them back ([`Self::give_back_lent`]).
+    fn lend_to_rings(&mut self, engine: &mut dyn DeviceDriver) -> Result<()> {
+        while self.try_commit_more_segments(engine)? {}
+        let keep = self.segment_chunks.max(1) + self.guest_reserve_chunks() + 1;
+        let limit = self.committed_phys_limit();
+        let free = self
+            .free_logical
+            .iter()
+            .filter(|&&l| self.table.physical(l).is_some_and(|p| p < limit))
+            .count();
+        let spare = u32::try_from(free).unwrap_or(u32::MAX).saturating_sub(keep);
+        let wants: Vec<(u32, u128)> = self
+            .rings
+            .iter()
+            .map(|w| {
+                (
+                    w.lendable.div_ceil(w.slots_per_chunk.max(1)),
+                    u128::from(w.lendable) * u128::from(w.slot_bytes),
+                )
+            })
+            .collect();
+        let chunks = split_lend(spare, &wants);
+        for (w, take) in self.rings.clone().iter().zip(chunks) {
+            for _ in 0..take {
+                let Some(logical) = self.take_free_logical_below(limit) else {
+                    break;
+                };
+                self.lent.insert(logical, w.id);
+            }
+        }
+        tracing::info!(
+            lent = self.lent.len(),
+            kept = keep,
+            chunk_bytes = self.facts.chunk_bytes,
+            "shard pool: lends the engine's own weight caches the chunks no state needs now"
+        );
+        Ok(())
+    }
+
+    /// Each engine-filled cache's lent slots, as its residency staging.
+    fn ring_staging(&self) -> Vec<(ShapeId, Vec<u32>)> {
+        self.rings
+            .iter()
+            .map(|w| {
+                let spc = w.slots_per_chunk.max(1);
+                let slots: Vec<u32> = self
+                    .lent
+                    .iter()
+                    .filter(|(_, shape)| **shape == w.id)
+                    .flat_map(|(&logical, _)| (0..spc).map(move |k| logical * spc + k))
+                    .take(w.lendable as usize)
+                    .collect();
+                (w.id, slots)
+            })
+            .collect()
+    }
+
+    /// Takes back from the engine's weight caches at least `wanted` lent
+    /// chunks (those at or past physical chunk `above` first, then the
+    /// highest), at least a segment's worth or a sixteenth of what is lent
+    /// so each give-back serves several kv pages, and tells the engine the
+    /// residency without them: the atoms they held are filled again on
+    /// their next read. Whether any came back.
+    fn give_back_lent(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        wanted: u32,
+        above: Option<u32>,
+    ) -> Result<bool> {
+        if self.lent.is_empty() {
+            return Ok(false);
+        }
+        let mut order: Vec<(u32, u32)> = self
+            .lent
+            .keys()
+            .map(|&l| (self.table.physical(l).unwrap_or(0), l))
+            .collect();
+        order.sort_unstable_by(|a, b| b.cmp(a));
+        let past: Vec<u32> = above.map_or_else(Vec::new, |limit| {
+            order
+                .iter()
+                .filter(|(p, _)| *p >= limit)
+                .map(|&(_, l)| l)
+                .collect()
+        });
+        let batch = wanted
+            .max(self.segment_chunks.max(1))
+            .max(u32::try_from(self.lent.len().div_ceil(16)).unwrap_or(u32::MAX))
+            .max(u32::try_from(past.len()).unwrap_or(u32::MAX));
+        let taken: Vec<u32> = past
+            .iter()
+            .copied()
+            .chain(order.iter().map(|&(_, l)| l).filter(|l| !past.contains(l)))
+            .take(batch as usize)
+            .collect();
+        for logical in &taken {
+            self.lent.remove(logical);
+            self.free_logical.insert(*logical);
+        }
+        let mut residency = self.weight_residency.clone().unwrap_or_default();
+        let staging = self.ring_staging();
+        residency
+            .staging
+            .retain(|(id, _)| !staging.iter().any(|(ring, _)| ring == id));
+        residency.staging.extend(staging);
+        engine.set_weight_residency(&residency)?;
+        self.weight_residency = Some(residency);
+        tracing::debug!(
+            taken = taken.len(),
+            lent = self.lent.len(),
+            "shard pool: took lent chunks back from the engine's weight caches"
+        );
+        Ok(!taken.is_empty())
     }
 
     fn claim_weight_chunk(&mut self, engine: &mut dyn DeviceDriver) -> Result<u32> {
@@ -1043,6 +1196,18 @@ impl VmPool {
                 prefer_shape.is_some_and(|s| this.has_slot_or_chunk_below(s, limit))
             }
         };
+        // A chunk lent to the engine's weight caches is state's room: taken
+        // back before any page is evicted (the atoms in it are filled again
+        // on their next read).
+        if self
+            .lent
+            .keys()
+            .any(|&l| self.table.physical(l).is_some_and(|p| p < limit))
+            && self.give_back_lent(engine, 1, None)?
+            && satisfied(self)
+        {
+            return Ok(true);
+        }
 
         while let Some((_, kind, id, slot, shape)) =
             self.next_eviction_page(UnpinMode::Droppable, prefer_shape, None)
@@ -2178,7 +2343,12 @@ impl VmPool {
                 break;
             }
         }
-        if self.has_open_chunk_at_or_above(target_limit) {
+        if self.has_open_chunk_at_or_above(target_limit)
+            || self
+                .lent
+                .keys()
+                .any(|&l| self.table.physical(l).is_some_and(|p| p >= target_limit))
+        {
             let _ = self.evacuate_above(engine, target_limit, events);
         }
         if self.supports_pool && self.facts.segments.growth != Growth::Fixed {
@@ -2195,7 +2365,10 @@ impl VmPool {
                         .physical(l)
                         .is_some_and(|p| p >= seg_start && p < seg_end)
                 };
-                if self.open_chunks.keys().any(in_seg) || self.reserved_chunks.iter().any(in_seg) {
+                if self.open_chunks.keys().any(in_seg)
+                    || self.reserved_chunks.iter().any(in_seg)
+                    || self.lent.keys().any(in_seg)
+                {
                     break;
                 }
                 releasable += 1;
@@ -2222,6 +2395,15 @@ impl VmPool {
         new_limit: u32,
         events: &mut Vec<ShardEvent>,
     ) -> Result<()> {
+        // A lent chunk past the limit is the activation's or gone: taken
+        // back before anything moves.
+        if self
+            .lent
+            .keys()
+            .any(|&l| self.table.physical(l).is_some_and(|p| p >= new_limit))
+        {
+            self.give_back_lent(engine, 0, Some(new_limit))?;
+        }
         while self.has_open_chunk_at_or_above(new_limit) {
             if let Some((_, kind, id, slot, shape)) =
                 self.next_eviction_page(UnpinMode::Droppable, None, Some(new_limit))
@@ -2880,6 +3062,36 @@ impl VmPool {
     }
 }
 
+/// Splits `spare` chunks across caches that want `(chunks, bytes)` each: in
+/// proportion to their bytes, none past its chunks, what a capped one leaves
+/// shared again among the rest.
+fn split_lend(spare: u32, wants: &[(u32, u128)]) -> Vec<u32> {
+    let mut given = vec![0u32; wants.len()];
+    let mut spare = u128::from(spare);
+    let mut open: Vec<usize> = (0..wants.len()).filter(|&k| wants[k].0 > 0).collect();
+    while !open.is_empty() && spare > 0 {
+        let weight: u128 = open.iter().map(|&k| wants[k].1.max(1)).sum();
+        let share = |k: usize| spare * wants[k].1.max(1) / weight.max(1);
+        let capped: Vec<usize> = open
+            .iter()
+            .copied()
+            .filter(|&k| share(k) >= u128::from(wants[k].0 - given[k]))
+            .collect();
+        if capped.is_empty() {
+            for &k in &open {
+                given[k] += u32::try_from(share(k)).unwrap_or(u32::MAX);
+            }
+            break;
+        }
+        for &k in &capped {
+            spare = spare.saturating_sub(u128::from(wants[k].0 - given[k]));
+            given[k] = wants[k].0;
+        }
+        open.retain(|k| !capped.contains(k));
+    }
+    given
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3332,6 +3544,122 @@ mod tests {
         assert_eq!(lane.rs_snapshots[0].slot, rec_8[0].1[0]);
     }
 
+    /// A pool of 20 chunks of 1 KiB, segments of 2: a kv list of 2 slots a
+    /// chunk, and one weight shape the engine fills itself, lendable 30
+    /// slots of 2 a chunk (15 chunks).
+    fn lending_pool() -> (VmPool, MockPoolEngine) {
+        let facts = ChunkFacts {
+            chunk_bytes: 1024,
+            total_chunks: 20,
+            segment_chunks: 2,
+            segments: SegmentFacts {
+                committed: 10,
+                max: 10,
+                growth: Growth::Fixed,
+            },
+            reserved: vec![ReservedRun {
+                what: Reserved::Null,
+                first: 0,
+                chunks: 1,
+            }],
+            shapes: vec![SlotShape {
+                id: ShapeId(0),
+                kind: SlotKind::List {
+                    tokens: 16,
+                    rate: 1,
+                    window: None,
+                },
+                slot_bytes: 512,
+                slots_per_chunk: 2,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+                role: SlotRole::State,
+            }],
+            weights: vec![WeightShape {
+                id: ShapeId(10),
+                kind: WeightKind::Expert,
+                slot_bytes: 512,
+                slots_per_chunk: 2,
+                count: 34,
+                floor_slots: 0,
+                name: "routed".into(),
+                seated: None,
+                lendable: 30,
+            }],
+            ..ChunkFacts::default()
+        };
+        let eng = MockPoolEngine::new(20);
+        let mut pool = VmPool::new();
+        pool.init(&facts, dev_domain(), None);
+        (pool, eng)
+    }
+
+    #[test]
+    fn an_engine_filled_cache_is_lent_the_chunks_no_state_needs() {
+        let (mut pool, mut eng) = lending_pool();
+        let kv_before = pool.target_kv_capacity_pages();
+        pool.boot_weights(&mut eng).unwrap();
+        assert_eq!(eng.residencies.len(), 1);
+        let res = &eng.residencies[0];
+        assert!(res.held && res.resident.is_empty());
+        // 19 free chunks less a segment and one of headroom: 16 lendable,
+        // the shape takes 15 (its 30 slots).
+        let (shape, slots) = &res.staging[0];
+        assert_eq!(*shape, ShapeId(10));
+        assert_eq!(slots.len(), 30);
+        assert_eq!(pool.lent.len(), 15);
+        // Lent, not reserved: kv still counts them as its room.
+        assert_eq!(pool.target_kv_capacity_pages(), kv_before);
+    }
+
+    #[test]
+    fn a_kv_page_with_no_free_chunk_takes_a_lent_chunk_back() {
+        let (mut pool, mut eng) = lending_pool();
+        pool.boot_weights(&mut eng).unwrap();
+        let lent: BTreeSet<u32> = pool.lent.keys().copied().collect();
+        // Four chunks free (19 less 15 lent): eight pages fill them; the
+        // ninth takes chunks back from the cache.
+        let mut ev = Vec::new();
+        let pages: Vec<u32> = (1..=9).collect();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &pages, &mut ev)
+            .unwrap();
+        assert!(ev.is_empty(), "no kv page was evicted: {ev:?}");
+        assert_eq!(
+            eng.residencies.len(),
+            2,
+            "the engine is told the loan shrank"
+        );
+        let taken = eng.residencies[0].staging[0].1.len() - eng.residencies[1].staging[0].1.len();
+        assert!(
+            taken >= 2,
+            "at least a segment's chunks came back: {taken} slots"
+        );
+        let ninth = pool.resolve_pinned_page(PageKind::Kv, 9).unwrap() / 2;
+        assert!(
+            lent.contains(&ninth),
+            "the ninth page lies in a returned chunk"
+        );
+        assert!(!pool.lent.contains_key(&ninth));
+        let still: BTreeSet<u32> = eng.residencies[1].staging[0]
+            .1
+            .iter()
+            .map(|slot| slot / 2)
+            .collect();
+        assert!(
+            !still.contains(&ninth),
+            "a returned chunk is no longer lent"
+        );
+    }
+
+    #[test]
+    fn a_lent_share_follows_each_caches_bytes_and_stops_at_its_want() {
+        assert_eq!(split_lend(10, &[(100, 3), (100, 1)]), vec![7, 2]);
+        assert_eq!(split_lend(10, &[(2, 3), (100, 1)]), vec![2, 8]);
+        assert_eq!(split_lend(10, &[(2, 1), (3, 1)]), vec![2, 3]);
+        assert_eq!(split_lend(0, &[(2, 1)]), vec![0]);
+    }
+
     #[test]
     fn boot_weights_reserves_chunks_and_notifies_engine_residency() {
         let mk = |id, kind, role| SlotShape {
@@ -3376,6 +3704,7 @@ mod tests {
                 floor_slots: 2,
                 name: "moe.experts".into(),
                 seated: None,
+                lendable: 0,
             }],
             held_bytes: 2048,
             ..ChunkFacts::default()

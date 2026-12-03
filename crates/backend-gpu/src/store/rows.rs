@@ -197,6 +197,7 @@ impl RowsShape {
             floor_slots: self.floor,
             name: self.name.clone(),
             seated: None,
+            lendable: 0,
         }
     }
 }

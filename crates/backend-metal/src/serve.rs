@@ -2412,6 +2412,17 @@ impl Shell {
         *self.pools.layout()
     }
 
+    /// Each ring-filled weight cache's ring: its floor's slots and the
+    /// slots of pool chunks lent to it now.
+    #[must_use]
+    pub fn weight_rings(&self) -> Vec<(u32, u32)> {
+        self.pools
+            .weight_caches()
+            .iter()
+            .filter_map(crate::store::streamed::Cache::ring_size)
+            .collect()
+    }
+
     /// The page ids kernels address kv list slot refs `refs` by.
     pub fn kv_page_ids(&self, refs: &[u32]) -> Result<Vec<u32>> {
         self.pools.kv_pages(refs, None)

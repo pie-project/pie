@@ -259,6 +259,7 @@ impl ExpertShape {
             name: self.name.clone(),
             // The runtime places every expert; the load seats none.
             seated: None,
+            lendable: 0,
         }
     }
 
