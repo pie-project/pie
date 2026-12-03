@@ -249,11 +249,13 @@ impl Run<'_> {
                             detail: e.to_string(),
                         }
                     })?;
+                    let net = std::time::Instant::now();
                     hc.all_reduce_f32(*comm, comm::ReduceOp::Sum, &mut vals)
                         .map_err(|e| crate::kernels_metal::Error::Backend {
                             op: "collective.all_reduce",
                             detail: e.to_string(),
                         })?;
+                    crate::diag::clock::add(&crate::diag::clock::NET_NS, &crate::diag::clock::NET_N, net);
                     let mut out = vec![0u8; nbytes];
                     comm::encode_f32_to_bytes(t.dtype, &vals, &mut out).map_err(|e| {
                         crate::kernels_metal::Error::Backend {
@@ -281,12 +283,14 @@ impl Run<'_> {
                     }
                     let send = self.host_read("collective.all_gather", tx, x_bytes)?;
                     let mut recv = vec![0u8; y_bytes];
+                    let net = std::time::Instant::now();
                     hc.all_gather_bytes(*comm, &send, &mut recv).map_err(|e| {
                         crate::kernels_metal::Error::Backend {
                             op: "collective.all_gather",
                             detail: e.to_string(),
                         }
                     })?;
+                    crate::diag::clock::add(&crate::diag::clock::NET_NS, &crate::diag::clock::NET_N, net);
                     // `all_gather_bytes` lands rank after rank. A column-split
                     // value (as many rows, `world` times as wide) gathers row
                     // by row, as the GPU-ordered path's `tp_gather_rows` does.
@@ -332,11 +336,13 @@ impl Run<'_> {
                     })?;
                     let recv_elems = (ty.rows as usize).saturating_mul(ty.width as usize);
                     let mut recv_vals = vec![0.0f32; recv_elems];
+                    let net = std::time::Instant::now();
                     hc.reduce_scatter_f32(*comm, comm::ReduceOp::Sum, &send_vals, &mut recv_vals)
                         .map_err(|e| crate::kernels_metal::Error::Backend {
                             op: "collective.reduce_scatter",
                             detail: e.to_string(),
                         })?;
+                    crate::diag::clock::add(&crate::diag::clock::NET_NS, &crate::diag::clock::NET_N, net);
                     let mut out = vec![0u8; y_bytes];
                     comm::encode_f32_to_bytes(ty.dtype, &recv_vals, &mut out).map_err(|e| {
                         crate::kernels_metal::Error::Backend {
