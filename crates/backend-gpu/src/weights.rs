@@ -23,11 +23,49 @@ use crate::weight_store::Store;
 
 pub const ALIGN: u64 = 256;
 
-/// The page a device plane of at least its size starts on: what lies
-/// before a plane does not then move where its reads fall across the
-/// device's large pages. On an L40S a decode's gemvs read their planes up
-/// to 3% slower from a start off it than from one on it.
+/// The page a plane of at least its size starts on: what lies before a
+/// plane does not then move where its reads fall across the device's large
+/// pages. On an L40S a decode's gemvs read their planes up to 3% slower
+/// from a start off it than from one on it.
 const PLANE_PAGE: u64 = 64 << 10;
+
+/// The bytes a plane of `bytes` takes in the weight store, as the budget
+/// counts it and as [`lay_plane`] lays it: its bytes to the binding
+/// alignment, and for a plane of at least a page the most its start moves
+/// to land on one.
+#[must_use]
+pub fn plane_reservation(bytes: u64) -> u64 {
+    let aligned = bytes.next_multiple_of(ALIGN);
+    if bytes >= PLANE_PAGE {
+        aligned + PLANE_PAGE - ALIGN
+    } else {
+        aligned
+    }
+}
+
+/// Each of `trace`'s planes' [`plane_reservation`]: what its weights take
+/// of the device where the load holds them there.
+pub fn plane_reservations(trace: &Trace) -> Result<Vec<u64>> {
+    Ok(plane_bytes(trace)?
+        .into_iter()
+        .map(plane_reservation)
+        .collect())
+}
+
+/// A plane of `bytes` laid at `cursor` (on the binding alignment): where its
+/// reservation begins, where the plane starts within it and the
+/// reservation's bytes; `cursor` moves past it.
+fn lay_plane(cursor: &mut u64, bytes: u64) -> (u64, u64, u64) {
+    let at = *cursor;
+    let start = if bytes >= PLANE_PAGE {
+        at.next_multiple_of(PLANE_PAGE)
+    } else {
+        at
+    };
+    let reserved = plane_reservation(bytes);
+    *cursor += reserved;
+    (at, start, reserved)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct AdapterPlane<'a> {
@@ -206,10 +244,7 @@ impl<B: GpuApi> Weights<B> {
 
         let pairings = pairings(&landing, &index)?;
 
-        let reserved: Vec<u64> = plane_bytes(trace)?
-            .iter()
-            .map(|bytes| bytes.next_multiple_of(ALIGN))
-            .collect();
+        let reserved = plane_reservations(trace)?;
         let mut planes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (name, pairing) in &pairings {
             let at = index[name];
@@ -226,7 +261,7 @@ impl<B: GpuApi> Weights<B> {
             places
                 .iter()
                 .filter(|p| p.tier == tier)
-                .map(|p| (p.offset, p.reserved))
+                .map(|p| (p.at, p.reserved))
                 .collect()
         };
         let mut store = Store::with(
@@ -863,6 +898,9 @@ pub fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> R
 #[derive(Debug, Clone, Copy)]
 struct Place {
     tier: Tier,
+    /// Where the plane's reservation begins in its tier.
+    at: u64,
+    /// Where the plane starts, within its reservation.
     offset: u64,
 
     bytes: u64,
@@ -1027,36 +1065,23 @@ fn rectangle(shape: &[u64]) -> (u64, u64) {
 
 fn places(trace: &Trace, layout: &Layout) -> Result<Vec<Place>> {
     let bytes = plane_bytes(trace)?;
-    let mut out: Vec<Place> = Vec::with_capacity(trace.params.len());
-    let mut at = [0u64; 2];
-    let mut device_before: Option<usize> = None;
+    let mut out = Vec::with_capacity(trace.params.len());
+    let mut cursors = [0u64; 2];
     for (index, param) in trace.params.iter().enumerate() {
         let (rows, width) = rectangle(&param.shape);
         let full = bytes[index];
         let tier = layout.tier[index];
-        let cursor = &mut at[usize::from(tier == Tier::Host)];
-        if tier == Tier::Device {
-            // The bytes up to a plane's page go to the device plane before
-            // it, so the store's spans stay packed.
-            if full >= PLANE_PAGE
-                && let Some(before) = device_before
-            {
-                let start = cursor.next_multiple_of(PLANE_PAGE);
-                out[before].reserved += start - *cursor;
-                *cursor = start;
-            }
-            device_before = Some(index);
-        }
+        let (at, offset, reserved) = lay_plane(&mut cursors[usize::from(tier == Tier::Host)], full);
         out.push(Place {
             tier,
-            offset: *cursor,
+            at,
+            offset,
             bytes: full,
-            reserved: full.next_multiple_of(ALIGN),
+            reserved,
             rows: u32::try_from(rows).unwrap_or(u32::MAX),
             width: u32::try_from(width).unwrap_or(u32::MAX),
             dtype: param.dtype,
         });
-        *cursor += full.next_multiple_of(ALIGN);
     }
     Ok(out)
 }
@@ -1129,5 +1154,47 @@ impl<B: GpuApi> TensorSink for Landing<'_, B> {
             .map_err(|fault| LoadError::Internal(fault.to_string()))?;
         self.landed[at] = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod plane_tests {
+    use super::{ALIGN, PLANE_PAGE, lay_plane, plane_reservation};
+
+    /// The bytes the budget counts for a run of planes are the bytes the
+    /// store lays them in, each plane within its own reservation, a plane
+    /// of a page or more starting on one.
+    #[test]
+    fn the_counted_plane_bytes_are_the_laid_ones() {
+        let sizes = [
+            1,
+            ALIGN - 1,
+            ALIGN,
+            PLANE_PAGE - 1,
+            PLANE_PAGE,
+            PLANE_PAGE + 1,
+            3,
+            (3 << 20) + 17,
+            2 * PLANE_PAGE + ALIGN,
+            100,
+        ];
+        let mut cursor = 0u64;
+        let mut end = 0u64;
+        for &bytes in &sizes {
+            let (at, start, reserved) = lay_plane(&mut cursor, bytes);
+            assert_eq!(at, end, "reservations pack");
+            assert_eq!(reserved, plane_reservation(bytes));
+            assert!(start >= at && start + bytes <= at + reserved);
+            assert_eq!(at % ALIGN, 0);
+            if bytes >= PLANE_PAGE {
+                assert_eq!(start % PLANE_PAGE, 0);
+            }
+            end = at + reserved;
+        }
+        assert_eq!(cursor, end);
+        assert_eq!(
+            cursor,
+            sizes.iter().map(|&b| plane_reservation(b)).sum::<u64>()
+        );
     }
 }

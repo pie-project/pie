@@ -708,8 +708,7 @@ impl LoadedGpuPacks {
             Some(plan) => plan,
             None => {
                 let snap = build_gpu_call_snapshot(run, call, slots, bucket_rows, one_segment);
-                let plan =
-                    eval_plan(&snap)?.map(|plan| std::rc::Rc::new(Served::of(plan, slots)));
+                let plan = eval_plan(&snap)?.map(|plan| std::rc::Rc::new(Served::of(plan, slots)));
                 SERVED.with(|cache| cache.borrow_mut().insert(key, plan.clone()));
                 plan
             }
@@ -803,7 +802,9 @@ impl LoadedGpuPacks {
                             &mut args,
                         )?;
                     }
-                    run.ctx.fire(recipe.fire, &args).map_err(crate::error::kernel)?;
+                    run.ctx
+                        .fire(recipe.fire, &args)
+                        .map_err(crate::error::kernel)?;
                 }
                 poem_ir::PassOp::BlasGemm(bg) => {
                     let (Some(a_id), Some(b_id), Some(out_id)) =
@@ -1077,7 +1078,13 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
                 );
             } else {
                 let pool = run.recurrent(*vid);
-                sink.slot(false, idx, pool.state.dtype, pool.state.rows, pool.state.width);
+                sink.slot(
+                    false,
+                    idx,
+                    pool.state.dtype,
+                    pool.state.rows,
+                    pool.state.width,
+                );
                 sink.tuning("pool_words", Tune::U32(pool.pool.words));
                 sink.tuning("state_origin", Tune::U32(pool.origin));
                 sink.tuning("state_slot_stride", Tune::U32(pool.slot_stride));
@@ -1094,7 +1101,13 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
         let is_weight = matches!(def, Some(poem_ir::Def::Weight(_)));
         if is_weight {
             if let Some(bank) = run.banked(*vid) {
-                sink.slot(false, idx, poem_ir::Dtype::U8, bank.codes.rows, bank.codes.width);
+                sink.slot(
+                    false,
+                    idx,
+                    poem_ir::Dtype::U8,
+                    bank.codes.rows,
+                    bank.codes.width,
+                );
                 sink.tuning("bank_bits", Tune::U32(bank.bits));
                 sink.tuning("bank_group", Tune::U32(bank.group));
                 sink.tuning("bank_has_biases", Tune::Bool(bank.biases.is_some()));
@@ -3605,4 +3618,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
-
