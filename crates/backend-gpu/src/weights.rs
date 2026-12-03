@@ -23,6 +23,12 @@ use crate::weight_store::Store;
 
 pub const ALIGN: u64 = 256;
 
+/// The page a device plane of at least its size starts on: what lies
+/// before a plane does not then move where its reads fall across the
+/// device's large pages. On an L40S a decode's gemvs read their planes up
+/// to 3% slower from a start off it than from one on it.
+const PLANE_PAGE: u64 = 64 << 10;
+
 #[derive(Debug, Clone, Copy)]
 pub struct AdapterPlane<'a> {
     pub bank: &'a str,
@@ -1021,13 +1027,26 @@ fn rectangle(shape: &[u64]) -> (u64, u64) {
 
 fn places(trace: &Trace, layout: &Layout) -> Result<Vec<Place>> {
     let bytes = plane_bytes(trace)?;
-    let mut out = Vec::with_capacity(trace.params.len());
+    let mut out: Vec<Place> = Vec::with_capacity(trace.params.len());
     let mut at = [0u64; 2];
+    let mut device_before: Option<usize> = None;
     for (index, param) in trace.params.iter().enumerate() {
         let (rows, width) = rectangle(&param.shape);
         let full = bytes[index];
         let tier = layout.tier[index];
         let cursor = &mut at[usize::from(tier == Tier::Host)];
+        if tier == Tier::Device {
+            // The bytes up to a plane's page go to the device plane before
+            // it, so the store's spans stay packed.
+            if full >= PLANE_PAGE
+                && let Some(before) = device_before
+            {
+                let start = cursor.next_multiple_of(PLANE_PAGE);
+                out[before].reserved += start - *cursor;
+                *cursor = start;
+            }
+            device_before = Some(index);
+        }
         out.push(Place {
             tier,
             offset: *cursor,

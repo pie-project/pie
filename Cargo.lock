@@ -400,6 +400,7 @@ dependencies = [
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",
+ "rustc-hash 2.1.3",
  "tracing",
  "web-std",
  "windows-sys 0.61.2",

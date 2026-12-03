@@ -211,6 +211,21 @@ impl<B: GpuApi> Handles<B> {
         Ok(at as u32)
     }
 
+    /// Whether handles `a` and `b` bind the same bytes: one handle, or two
+    /// minted over one place of one reservation, as an in-place cover's
+    /// output and the input it overwrites are, each bound where the arena
+    /// placed them both.
+    #[must_use]
+    pub fn same_place(&self, a: u32, b: u32) -> bool {
+        a == b
+            || match (self.get(a), self.get(b)) {
+                (Some(a), Some(b)) => {
+                    a.slab_id() == b.slab_id() && a.offset == b.offset && a.extent == b.extent
+                }
+                _ => false,
+            }
+    }
+
     #[must_use]
     pub fn get(&self, handle: u32) -> Option<Ref<'_, Binding<B>>> {
         if handle == NIL {

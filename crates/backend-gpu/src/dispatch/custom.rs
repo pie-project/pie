@@ -330,7 +330,7 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
                 "fused.residual_add" => {
                     let src = self.tensor(call.req_in(1));
                     let dst = self.tensor(call.req_out(0));
-                    if src.buf != dst.buf {
+                    if !self.handles().same_place(src.buf, dst.buf) {
                         crate::kernels_slang::gather::rows::concat_cols(self.ctx, &[src], dst)
                             .map_err(crate::error::kernel)?;
                     }

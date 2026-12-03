@@ -200,15 +200,128 @@ pub fn launch_pass_to_gpu_fire(pass: &LaunchPass) -> crate::kernels_slang::encod
 #[cfg(not(target_arch = "wasm32"))]
 type SlotNames = (Vec<String>, Vec<String>, Vec<String>);
 
+/// The plan each spec of a pack took for a call, by the pack, the spec
+/// and the hash of the call's snapshot ([`served_key`]).
+#[cfg(not(target_arch = "wasm32"))]
+type ServedPlans = rustc_hash::FxHashMap<(usize, usize, u64), Option<std::rc::Rc<Served>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// The plans a walk on this thread took: a walk that fires a call
+    /// again lays no snapshot, and walks on two threads share no lock.
+    static SERVED: std::cell::RefCell<ServedPlans> =
+        std::cell::RefCell::new(ServedPlans::default());
+}
+
+/// A plan a spec took for a call, with what each launch pass reads of the
+/// plan resolved once: its fire and each argument's slot.
+#[cfg(not(target_arch = "wasm32"))]
+struct Served {
+    plan: poem_ir::ConcreteLaunchPlan,
+    passes: Vec<Option<Recipe>>,
+}
+
+/// A launch pass as a walk fires it.
+#[cfg(not(target_arch = "wasm32"))]
+struct Recipe {
+    fire: crate::kernels_slang::encode::Fire,
+    has_out: bool,
+    has_scratch_offset: bool,
+    windowed: bool,
+    /// Each argument's slot among the call's inputs, outputs and attributes.
+    slots: Vec<ArgSlot>,
+}
+
+/// Where an argument's named slot lies among a call's inputs, outputs and
+/// attributes, as a [`SlotNames`] names them (or a slot named by its index).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default)]
+struct ArgSlot {
+    input: Option<usize>,
+    output: Option<usize>,
+    attr: Option<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ArgSlot {
+    fn of(slots: Option<&SlotNames>, arg: &LaunchArg) -> ArgSlot {
+        let at = |names: Option<&Vec<String>>, name: &str| {
+            names
+                .and_then(|n| n.iter().position(|n| n == name))
+                .or_else(|| name.parse::<usize>().ok())
+        };
+        let name = match arg {
+            LaunchArg::PoolSegments { slot, .. }
+            | LaunchArg::InPtr { slot, .. }
+            | LaunchArg::InAuxPtr { slot, .. }
+            | LaunchArg::InWidePtr { slot }
+            | LaunchArg::OutPtr { slot, .. }
+            | LaunchArg::OutWidePtr { slot }
+            | LaunchArg::KvPages { slot, .. }
+            | LaunchArg::RaggedIndptr { slot }
+            | LaunchArg::Cols { slot }
+            | LaunchArg::Stride { slot } => slot.as_str(),
+            LaunchArg::Attr { name } => name.as_str(),
+            _ => return ArgSlot::default(),
+        };
+        ArgSlot {
+            input: at(slots.map(|s| &s.0), name),
+            output: at(slots.map(|s| &s.1), name),
+            attr: at(slots.map(|s| &s.2), name),
+        }
+    }
+
+    fn input(self, call: &poem_ir::BoundCall) -> Option<poem_ir::ValueId> {
+        call.ins.get(self.input?).copied().flatten()
+    }
+
+    fn output(self, call: &poem_ir::BoundCall) -> Option<poem_ir::ValueId> {
+        call.outs.get(self.output?).copied().flatten()
+    }
+
+    fn attr(self, call: &poem_ir::BoundCall) -> Option<&poem_ir::BoundAttr> {
+        call.attrs.get(self.attr?)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Served {
+    fn of(plan: poem_ir::ConcreteLaunchPlan, slots: Option<&SlotNames>) -> Served {
+        let passes = plan
+            .passes
+            .iter()
+            .map(|op| match op {
+                poem_ir::PassOp::Launch(pass) => Some(Recipe {
+                    fire: launch_pass_to_gpu_fire(pass),
+                    has_out: pass.args.iter().any(|a| {
+                        matches!(a, LaunchArg::OutPtr { .. } | LaunchArg::OutWidePtr { .. })
+                    }),
+                    has_scratch_offset: pass
+                        .args
+                        .iter()
+                        .any(|a| matches!(a, LaunchArg::ScratchPtrOffset(_))),
+                    windowed: pass
+                        .args
+                        .iter()
+                        .any(|a| matches!(a, LaunchArg::DeviceWindowPtr)),
+                    slots: pass.args.iter().map(|a| ArgSlot::of(slots, a)).collect(),
+                }),
+                _ => None,
+            })
+            .collect();
+        Served { plan, passes }
+    }
+}
+
 /// Runtime Tier-1 `.poem` `configure(call, dev)` launcher for `backend-vulkan`
 /// and `backend-wgpu` (zero Starlark runtime on `wasm32`).
 pub struct LoadedGpuPacks {
     target: &'static str,
     specs: Vec<KernelSpec>,
     #[cfg(not(target_arch = "wasm32"))]
-    primitive_specs: std::collections::HashMap<String, usize>,
+    primitive_specs: rustc_hash::FxHashMap<String, usize>,
     #[cfg(not(target_arch = "wasm32"))]
-    slots: std::collections::HashMap<String, SlotNames>,
+    slots: rustc_hash::FxHashMap<String, SlotNames>,
     #[cfg(not(target_arch = "wasm32"))]
     plans: std::sync::Mutex<
         std::collections::HashMap<(usize, u32, u64), Option<poem_ir::ConcreteLaunchPlan>>,
@@ -236,12 +349,12 @@ impl LoadedGpuPacks {
         let specs = poem_compiler::kernels::builtin_specs(target).to_vec();
         #[cfg(not(target_arch = "wasm32"))]
         let (slots, primitive_specs) = {
-            let mut m = std::collections::HashMap::new();
+            let mut m = rustc_hash::FxHashMap::default();
             for p in poem_compiler::kernels::builtin_patterns() {
                 m.entry(p.symbol.clone())
                     .or_insert_with(|| (p.ins.clone(), p.outs.clone(), p.attrs.clone()));
             }
-            let mut prim = std::collections::HashMap::new();
+            let mut prim = rustc_hash::FxHashMap::default();
             for (idx, spec) in specs.iter().enumerate() {
                 if !spec.ins.is_empty() || !spec.outs.is_empty() || !spec.attrs.is_empty() {
                     m.entry(spec.symbol.clone()).or_insert_with(|| {
@@ -399,11 +512,13 @@ impl LoadedGpuPacks {
             call.outs.get(idx).copied().flatten()
         };
         // In-place Slang shaders mutate the output buffer directly; if the
-        // arena did not alias `out_slot` onto `in_slot` (because `in_slot`
+        // arena did not place `out_slot` on `in_slot` (because `in_slot`
         // has another consumer), decline so the caller copies first.
         for (out_slot, in_slot) in &spec.inplace {
             if let (Some(o_vid), Some(i_vid)) = (find_out(out_slot), find_in(in_slot))
-                && run.tensor(o_vid).buf != run.tensor(i_vid).buf
+                && !run
+                    .handles()
+                    .same_place(run.tensor(o_vid).buf, run.tensor(i_vid).buf)
             {
                 return Ok(false);
             }
@@ -412,7 +527,6 @@ impl LoadedGpuPacks {
         let one_segment = self.target == "wgpu"
             && self.max_storage_buffers
                 < crate::kernels_slang::POOL_OWN_MAX + crate::kernels_slang::SEGMENTS as u32;
-        let call_snap = build_gpu_call_snapshot(run, call, slots, bucket_rows, one_segment);
 
         let eval_plan = |snap: &poem::star::pattern::CallSnapshot| -> Result<
             Option<poem_ir::ConcreteLaunchPlan>,
@@ -469,6 +583,8 @@ impl LoadedGpuPacks {
         if let Some(names) = run.ctx.naming() {
             use crate::backend::Tactics as _;
             use crate::kernels_slang::Tier;
+
+            let call_snap = build_gpu_call_snapshot(run, call, slots, bucket_rows, one_segment);
 
             let most_rows = names.most_rows().max(bucket_rows);
             let mut probes: Vec<u32> = [1u32, 2, 4, 8, 16, 32, 64, 128, 256, most_rows]
@@ -582,9 +698,26 @@ impl LoadedGpuPacks {
             return Ok(!plans_for_naming.is_empty() && !any_declined);
         }
 
-        let Some(plan) = eval_plan(&call_snap)? else {
+        let key = (
+            spec_idx,
+            served_key(run, call, slots, spec_idx, bucket_rows, one_segment),
+        );
+        let key = (std::ptr::from_ref(self) as usize, key.0, key.1);
+        let served = SERVED.with(|cache| cache.borrow().get(&key).cloned());
+        let plan = match served {
+            Some(plan) => plan,
+            None => {
+                let snap = build_gpu_call_snapshot(run, call, slots, bucket_rows, one_segment);
+                let plan =
+                    eval_plan(&snap)?.map(|plan| std::rc::Rc::new(Served::of(plan, slots)));
+                SERVED.with(|cache| cache.borrow_mut().insert(key, plan.clone()));
+                plan
+            }
+        };
+        let Some(served) = plan else {
             return Ok(false);
         };
+        let plan = &served.plan;
 
         // Resolve per-dispatch spatial scratch planes if the plan requests scratch.
         let scratch_planes: Option<(crate::kernels_slang::Tensor, crate::kernels_slang::Tensor)> =
@@ -593,9 +726,9 @@ impl LoadedGpuPacks {
                     let Some(grid_vid) = find_in("grid") else {
                         return Ok(false);
                     };
-                    let groups = call_snap
-                        .attrs
-                        .get("groups")
+                    let groups = slots
+                        .and_then(|s| s.2.iter().position(|n| n == "groups"))
+                        .and_then(|at| call.attrs.get(at))
                         .and_then(|a| match a {
                             poem_ir::BoundAttr::U32(g) => Some(*g),
                             poem_ir::BoundAttr::I32(g) => u32::try_from(*g).ok(),
@@ -614,39 +747,28 @@ impl LoadedGpuPacks {
                 None
             };
 
-        for op in &plan.passes {
+        for (op, recipe) in plan.passes.iter().zip(&served.passes) {
             match op {
                 poem_ir::PassOp::Launch(pass) => {
-                    let fire = launch_pass_to_gpu_fire(pass);
-                    let has_out = pass.args.iter().any(|a| {
-                        matches!(a, LaunchArg::OutPtr { .. } | LaunchArg::OutWidePtr { .. })
-                    });
-                    let has_scratch_offset = pass
-                        .args
-                        .iter()
-                        .any(|a| matches!(a, LaunchArg::ScratchPtrOffset(_)));
-                    let pass_window = if pass
-                        .args
-                        .iter()
-                        .any(|a| matches!(a, LaunchArg::DeviceWindowPtr))
-                    {
+                    let recipe = recipe.as_ref().expect("a launch pass has its recipe");
+                    let pass_window = if recipe.windowed {
                         let mut first_row0: Option<u32> = None;
                         let mut uniform = true;
-                        for a in &pass.args {
+                        for (a, at) in pass.args.iter().zip(&recipe.slots) {
                             let vid = match a {
                                 LaunchArg::InPtr {
-                                    slot,
                                     offset_by_window: true,
-                                } => find_in(slot).filter(|&v| {
+                                    ..
+                                } => at.input(call).filter(|&v| {
                                     !matches!(
                                         run.values().get(v.0 as usize).map(|d| &d.def),
                                         Some(poem_ir::Def::Weight(_) | poem_ir::Def::Cache(_))
                                     )
                                 }),
                                 LaunchArg::OutPtr {
-                                    slot,
                                     offset_by_window: true,
-                                } => find_out(slot),
+                                    ..
+                                } => at.output(call),
                                 _ => None,
                             };
                             if let Some(v) = vid {
@@ -666,21 +788,22 @@ impl LoadedGpuPacks {
                         None
                     };
                     let mut args = Vec::with_capacity(pass.args.len() + 4);
-                    for arg in &pass.args {
+                    for (arg, &at) in pass.args.iter().zip(&recipe.slots) {
                         push_gpu_arg(
                             arg,
+                            at,
                             run,
                             call,
                             slots,
                             bucket_rows,
                             scratch_planes,
-                            has_out,
-                            has_scratch_offset,
+                            recipe.has_out,
+                            recipe.has_scratch_offset,
                             pass_window,
                             &mut args,
                         )?;
                     }
-                    run.ctx.fire(fire, &args).map_err(crate::error::kernel)?;
+                    run.ctx.fire(recipe.fire, &args).map_err(crate::error::kernel)?;
                 }
                 poem_ir::PassOp::BlasGemm(bg) => {
                     let (Some(a_id), Some(b_id), Some(out_id)) =
@@ -728,6 +851,112 @@ fn gpu_call_fan<B: crate::backend::GpuApi>(
     }
 }
 
+/// A tuning entry of a call's snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+enum Tune {
+    Bool(bool),
+    U32(u32),
+    Str(&'static str),
+}
+
+/// What a call's snapshot is made of, as [`visit_gpu_call`] reads it: its
+/// tuning entries, each input's and output's element, rows and columns, and
+/// its attributes. [`Snapshot`] lays them in a [`CallSnapshot`]; [`Keyed`]
+/// hashes them, so a walk finds the plan a call took before without laying
+/// its snapshot again.
+#[cfg(not(target_arch = "wasm32"))]
+trait SnapSink {
+    fn tuning(&mut self, key: &'static str, value: Tune);
+    /// Input `idx` (`out` false, the last one laid under its name wins) or
+    /// output `idx` (`out` true, laid only where no input took its name).
+    fn slot(&mut self, out: bool, idx: usize, dtype: poem_ir::Dtype, rows: u32, cols: u32);
+    fn attr(&mut self, idx: usize, value: &poem_ir::BoundAttr);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Snapshot<'a> {
+    snap: poem::star::pattern::CallSnapshot,
+    slots: Option<&'a SlotNames>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SnapSink for Snapshot<'_> {
+    fn tuning(&mut self, key: &'static str, value: Tune) {
+        let value = match value {
+            Tune::Bool(b) => poem_ir::BoundAttr::Bool(b),
+            Tune::U32(u) => poem_ir::BoundAttr::U32(u),
+            Tune::Str(s) => poem_ir::BoundAttr::Str(s.into()),
+        };
+        self.snap.tuning.insert(key.into(), value);
+    }
+
+    fn slot(&mut self, out: bool, idx: usize, dtype: poem_ir::Dtype, rows: u32, cols: u32) {
+        let snap = &mut self.snap;
+        if out {
+            let name = self
+                .slots
+                .and_then(|s| s.1.get(idx))
+                .cloned()
+                .unwrap_or_else(|| format!("out{idx}"));
+            snap.dtypes.entry(name.clone()).or_insert(dtype);
+            snap.rows.entry(name.clone()).or_insert(rows);
+            snap.cols.entry(name.clone()).or_insert(cols);
+            snap.strides.entry(name).or_insert(cols);
+        } else {
+            let name = self
+                .slots
+                .and_then(|s| s.0.get(idx))
+                .cloned()
+                .unwrap_or_else(|| idx.to_string());
+            snap.dtypes.insert(name.clone(), dtype);
+            snap.rows.insert(name.clone(), rows);
+            snap.cols.insert(name.clone(), cols);
+            snap.strides.insert(name, cols);
+        }
+    }
+
+    fn attr(&mut self, idx: usize, value: &poem_ir::BoundAttr) {
+        let name = self
+            .slots
+            .and_then(|s| s.2.get(idx))
+            .cloned()
+            .unwrap_or_else(|| format!("attr{idx}"));
+        self.snap.attrs.insert(name, value.clone());
+    }
+}
+
+/// Every part of a call's snapshot hashed in the order it is read: two
+/// calls of one spec that hash alike lay one snapshot, so take one plan.
+/// A tuning entry hashes its name by where the name lies, a walk's every
+/// read of it from one place in [`visit_gpu_call`].
+#[cfg(not(target_arch = "wasm32"))]
+struct Keyed(rustc_hash::FxHasher);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SnapSink for Keyed {
+    fn tuning(&mut self, key: &'static str, value: Tune) {
+        use std::hash::Hash;
+        (key.as_ptr(), key.len()).hash(&mut self.0);
+        match value {
+            Tune::Bool(b) => (0u8, u32::from(b)).hash(&mut self.0),
+            Tune::U32(u) => (1u8, u).hash(&mut self.0),
+            Tune::Str(s) => (2u8, s.as_ptr(), s.len()).hash(&mut self.0),
+        }
+    }
+
+    fn slot(&mut self, out: bool, idx: usize, dtype: poem_ir::Dtype, rows: u32, cols: u32) {
+        use std::hash::Hash;
+        (out, idx, core::mem::discriminant(&dtype), rows, cols).hash(&mut self.0);
+    }
+
+    fn attr(&mut self, idx: usize, value: &poem_ir::BoundAttr) {
+        use std::hash::Hash;
+        idx.hash(&mut self.0);
+        hash_bound_attr(value, &mut self.0);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
     run: &crate::run::Run<'_, B>,
@@ -736,16 +965,48 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
     bucket_rows: u32,
     one_segment: bool,
 ) -> poem::star::pattern::CallSnapshot {
+    let mut sink = Snapshot {
+        snap: poem::star::pattern::CallSnapshot {
+            symbol: call.symbol.clone(),
+            bucket_rows: bucket_rows.max(1),
+            fan: gpu_call_fan(run, call),
+            ..Default::default()
+        },
+        slots,
+    };
+    visit_gpu_call(run, call, slots, bucket_rows, one_segment, &mut sink);
+    sink.snap
+}
+
+/// The key of the plan spec `spec_idx` lays for `call` at `bucket_rows`:
+/// the hash of what [`build_gpu_call_snapshot`] would lay.
+#[cfg(not(target_arch = "wasm32"))]
+fn served_key<B: crate::backend::GpuApi>(
+    run: &crate::run::Run<'_, B>,
+    call: &poem_ir::BoundCall,
+    slots: Option<&SlotNames>,
+    spec_idx: usize,
+    bucket_rows: u32,
+    one_segment: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut sink = Keyed(rustc_hash::FxHasher::default());
+    (spec_idx, bucket_rows.max(1), gpu_call_fan(run, call)).hash(&mut sink.0);
+    visit_gpu_call(run, call, slots, bucket_rows, one_segment, &mut sink);
+    sink.0.finish()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn visit_gpu_call<B: crate::backend::GpuApi>(
+    run: &crate::run::Run<'_, B>,
+    call: &poem_ir::BoundCall,
+    slots: Option<&SlotNames>,
+    bucket_rows: u32,
+    one_segment: bool,
+    sink: &mut impl SnapSink,
+) {
     use crate::backend::Tactics as _;
     use crate::kernels_slang::Tier;
-    use poem_ir::BoundAttr;
-
-    let mut snap = poem::star::pattern::CallSnapshot {
-        symbol: call.symbol.clone(),
-        bucket_rows: bucket_rows.max(1),
-        fan: gpu_call_fan(run, call),
-        ..Default::default()
-    };
 
     let dev_tier = run.tier();
     let tier_str = match dev_tier {
@@ -754,116 +1015,78 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
         Tier::Fp16 => "fp16",
         Tier::Coopmat => "coopmat",
     };
-    snap.tuning
-        .insert("device_tier".into(), BoundAttr::Str(tier_str.into()));
-    snap.tuning.insert(
-        "has_subgroup".into(),
-        BoundAttr::Bool(!matches!(dev_tier, Tier::Baseline)),
+    sink.tuning("device_tier", Tune::Str(tier_str));
+    sink.tuning(
+        "has_subgroup",
+        Tune::Bool(!matches!(dev_tier, Tier::Baseline)),
     );
     let gemm_tactic = run.tuning().gemm(dev_tier, bucket_rows);
-    snap.tuning.insert(
-        "has_coopmat".into(),
-        BoundAttr::Bool(
-            matches!(dev_tier, Tier::Coopmat) || matches!(gemm_tactic.tier, Tier::Coopmat),
-        ),
+    sink.tuning(
+        "has_coopmat",
+        Tune::Bool(matches!(dev_tier, Tier::Coopmat) || matches!(gemm_tactic.tier, Tier::Coopmat)),
     );
-    snap.tuning
-        .insert("one_segment".into(), BoundAttr::Bool(one_segment));
-    snap.tuning.insert(
-        "binds_overlap".into(),
-        BoundAttr::Bool(run.ctx.binds_overlap()),
-    );
-    snap.tuning
-        .insert("fixed_rows".into(), BoundAttr::Bool(run.ctx.fixed_rows()));
-    snap.tuning.insert(
-        "is_step_window".into(),
-        BoundAttr::Bool(run.is_step_window()),
-    );
+    sink.tuning("one_segment", Tune::Bool(one_segment));
+    sink.tuning("binds_overlap", Tune::Bool(run.ctx.binds_overlap()));
+    sink.tuning("fixed_rows", Tune::Bool(run.ctx.fixed_rows()));
+    sink.tuning("is_step_window", Tune::Bool(run.is_step_window()));
     let kq = run.tuning().kquant();
-    snap.tuning
-        .insert("kquant_slices".into(), BoundAttr::U32(kq.slices));
-    snap.tuning.insert(
-        "kquant_subgroup".into(),
-        BoundAttr::Bool(matches!(kq.tier, Tier::Subgroup)),
+    sink.tuning("kquant_slices", Tune::U32(kq.slices));
+    sink.tuning(
+        "kquant_subgroup",
+        Tune::Bool(matches!(kq.tier, Tier::Subgroup)),
     );
-    snap.tuning.insert(
-        "lora_subgroup".into(),
-        BoundAttr::Bool(matches!(run.tuning().lora_tier(), Tier::Subgroup)),
+    sink.tuning(
+        "lora_subgroup",
+        Tune::Bool(matches!(run.tuning().lora_tier(), Tier::Subgroup)),
     );
     let rec = run.tuning().recurrent();
-    snap.tuning.insert(
-        "recurrent_subgroup".into(),
-        BoundAttr::Bool(matches!(rec.tier, Tier::Subgroup)),
+    sink.tuning(
+        "recurrent_subgroup",
+        Tune::Bool(matches!(rec.tier, Tier::Subgroup)),
     );
-    snap.tuning.insert(
-        "recurrent_register_min_rows".into(),
-        BoundAttr::U32(rec.register_min_rows),
+    sink.tuning(
+        "recurrent_register_min_rows",
+        Tune::U32(rec.register_min_rows),
     );
 
     let mut act_k: Option<u32> = None;
     let mut stored_w: Option<crate::kernels_slang::Tensor> = None;
-
     for (idx, opt_vid) in call.ins.iter().enumerate() {
         let Some(vid) = opt_vid else { continue };
-        let name = slots
-            .and_then(|s| s.0.get(idx))
-            .cloned()
-            .unwrap_or_else(|| idx.to_string());
         let def = run.values().get(vid.0 as usize).map(|d| &d.def);
         if matches!(def, Some(poem_ir::Def::Cache(_))) {
             if run.is_kv_cache(*vid) {
                 let pool = run.pool(*vid);
-                snap.dtypes.insert(name.clone(), pool.keys.dtype);
-                snap.rows.insert(name.clone(), pool.keys.rows);
-                snap.cols.insert(name.clone(), pool.keys.width);
-                snap.strides.insert(name, pool.keys.width);
-                snap.tuning
-                    .insert("pool_words".into(), BoundAttr::U32(pool.pool.words));
-                snap.tuning
-                    .insert("pool_origin0".into(), BoundAttr::U32(pool.origin[0]));
-                snap.tuning
-                    .insert("pool_origin1".into(), BoundAttr::U32(pool.origin[1]));
-                snap.tuning.insert(
-                    "pool_page_stride0".into(),
-                    BoundAttr::U32(pool.page_stride[0]),
+                sink.slot(false, idx, pool.keys.dtype, pool.keys.rows, pool.keys.width);
+                sink.tuning("pool_words", Tune::U32(pool.pool.words));
+                sink.tuning("pool_origin0", Tune::U32(pool.origin[0]));
+                sink.tuning("pool_origin1", Tune::U32(pool.origin[1]));
+                sink.tuning("pool_page_stride0", Tune::U32(pool.page_stride[0]));
+                sink.tuning("pool_page_stride1", Tune::U32(pool.page_stride[1]));
+                sink.tuning(
+                    "kv_page_size",
+                    Tune::U32(u32::try_from(pool.page_size).unwrap_or(0)),
                 );
-                snap.tuning.insert(
-                    "pool_page_stride1".into(),
-                    BoundAttr::U32(pool.page_stride[1]),
+                sink.tuning(
+                    "kv_head_stride",
+                    Tune::U32(u32::try_from(pool.head_stride).unwrap_or(0)),
                 );
-                snap.tuning.insert(
-                    "kv_page_size".into(),
-                    BoundAttr::U32(u32::try_from(pool.page_size).unwrap_or(0)),
-                );
-                snap.tuning.insert(
-                    "kv_head_stride".into(),
-                    BoundAttr::U32(u32::try_from(pool.head_stride).unwrap_or(0)),
-                );
-                snap.tuning.insert(
-                    "kv_seq_stride".into(),
-                    BoundAttr::U32(u32::try_from(pool.seq_stride).unwrap_or(0)),
+                sink.tuning(
+                    "kv_seq_stride",
+                    Tune::U32(u32::try_from(pool.seq_stride).unwrap_or(0)),
                 );
             } else {
                 let pool = run.recurrent(*vid);
-                snap.dtypes.insert(name.clone(), pool.state.dtype);
-                snap.rows.insert(name.clone(), pool.state.rows);
-                snap.cols.insert(name.clone(), pool.state.width);
-                snap.strides.insert(name, pool.state.width);
-                snap.tuning
-                    .insert("pool_words".into(), BoundAttr::U32(pool.pool.words));
-                snap.tuning
-                    .insert("state_origin".into(), BoundAttr::U32(pool.origin));
-                snap.tuning
-                    .insert("state_slot_stride".into(), BoundAttr::U32(pool.slot_stride));
-                snap.tuning
-                    .insert("state_pieces".into(), BoundAttr::U32(pool.pieces));
-                snap.tuning
-                    .insert("state_piece_first".into(), BoundAttr::U32(pool.piece_first));
-                snap.tuning
-                    .insert("state_piece_atoms".into(), BoundAttr::U32(pool.piece_atoms));
-                snap.tuning.insert(
-                    "state_has_snapshots".into(),
-                    BoundAttr::Bool(run.rs_snapshots().is_some()),
+                sink.slot(false, idx, pool.state.dtype, pool.state.rows, pool.state.width);
+                sink.tuning("pool_words", Tune::U32(pool.pool.words));
+                sink.tuning("state_origin", Tune::U32(pool.origin));
+                sink.tuning("state_slot_stride", Tune::U32(pool.slot_stride));
+                sink.tuning("state_pieces", Tune::U32(pool.pieces));
+                sink.tuning("state_piece_first", Tune::U32(pool.piece_first));
+                sink.tuning("state_piece_atoms", Tune::U32(pool.piece_atoms));
+                sink.tuning(
+                    "state_has_snapshots",
+                    Tune::Bool(run.rs_snapshots().is_some()),
                 );
             }
             continue;
@@ -871,37 +1094,25 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
         let is_weight = matches!(def, Some(poem_ir::Def::Weight(_)));
         if is_weight {
             if let Some(bank) = run.banked(*vid) {
-                snap.dtypes.insert(name.clone(), poem_ir::Dtype::U8);
-                snap.rows.insert(name.clone(), bank.codes.rows);
-                snap.cols.insert(name.clone(), bank.codes.width);
-                snap.strides.insert(name, bank.codes.width);
-                snap.tuning
-                    .insert("bank_bits".into(), BoundAttr::U32(bank.bits));
-                snap.tuning
-                    .insert("bank_group".into(), BoundAttr::U32(bank.group));
-                snap.tuning.insert(
-                    "bank_has_biases".into(),
-                    BoundAttr::Bool(bank.biases.is_some()),
-                );
-                snap.tuning.insert(
-                    "bank_pieces_empty".into(),
-                    BoundAttr::Bool(run.bank_pieces(*vid).is_empty()),
+                sink.slot(false, idx, poem_ir::Dtype::U8, bank.codes.rows, bank.codes.width);
+                sink.tuning("bank_bits", Tune::U32(bank.bits));
+                sink.tuning("bank_group", Tune::U32(bank.group));
+                sink.tuning("bank_has_biases", Tune::Bool(bank.biases.is_some()));
+                sink.tuning(
+                    "bank_pieces_empty",
+                    Tune::Bool(run.bank_pieces(*vid).is_empty()),
                 );
                 continue;
             }
             if let Some(stored) = run.maybe_stored(*vid) {
-                snap.dtypes.insert(name.clone(), poem_ir::Dtype::U8);
-                snap.rows.insert(name.clone(), stored.rows);
-                snap.cols.insert(name.clone(), stored.width);
-                snap.strides.insert(name, stored.width);
-                snap.tuning
-                    .insert("stored_row_bytes".into(), BoundAttr::U32(stored.width));
+                sink.slot(false, idx, poem_ir::Dtype::U8, stored.rows, stored.width);
+                sink.tuning("stored_row_bytes", Tune::U32(stored.width));
                 stored_w = Some(stored);
                 continue;
             }
         }
         let t = run.tensor(*vid);
-        if name == "act" {
+        if slots.and_then(|s| s.0.get(idx)).map(String::as_str) == Some("act") {
             act_k = Some(t.width);
         }
         let (rows, cols) = if is_weight && t.width == 1 && t.rows > 1 {
@@ -909,10 +1120,7 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
         } else {
             (t.rows, t.width)
         };
-        snap.dtypes.insert(name.clone(), t.dtype);
-        snap.rows.insert(name.clone(), rows);
-        snap.cols.insert(name.clone(), cols);
-        snap.strides.insert(name, cols);
+        sink.slot(false, idx, t.dtype, rows, cols);
     }
 
     if let (Some(stored), Some(k)) = (stored_w, act_k)
@@ -927,34 +1135,21 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
             crate::kernels_slang::linear::kquant::Scheme::Q5K => "q5k",
             crate::kernels_slang::linear::kquant::Scheme::Q6K => "q6k",
         };
-        snap.tuning
-            .insert("stored_scheme".into(), BoundAttr::Str(tag.into()));
+        sink.tuning("stored_scheme", Tune::Str(tag));
     }
 
     for (idx, opt_vid) in call.outs.iter().enumerate() {
         let Some(vid) = opt_vid else { continue };
-        let name = slots
-            .and_then(|s| s.1.get(idx))
-            .cloned()
-            .unwrap_or_else(|| format!("out{idx}"));
         let t = run.tensor(*vid);
-        snap.dtypes.entry(name.clone()).or_insert(t.dtype);
-        snap.rows.entry(name.clone()).or_insert(t.rows);
-        snap.cols.entry(name.clone()).or_insert(t.width);
-        snap.strides.entry(name).or_insert(t.width);
+        sink.slot(true, idx, t.dtype, t.rows, t.width);
     }
     for (idx, val) in call.attrs.iter().enumerate() {
-        let name = slots
-            .and_then(|s| s.2.get(idx))
-            .cloned()
-            .unwrap_or_else(|| format!("attr{idx}"));
-        snap.attrs.insert(name, val.clone());
+        sink.attr(idx, val);
     }
-    snap
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn hash_bound_attr(v: &poem_ir::BoundAttr, h: &mut std::collections::hash_map::DefaultHasher) {
+fn hash_bound_attr(v: &poem_ir::BoundAttr, h: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     match v {
         poem_ir::BoundAttr::None => 0u8.hash(h),
@@ -1025,6 +1220,7 @@ fn fingerprint_call_snapshot(snap: &poem::star::pattern::CallSnapshot) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn push_gpu_arg<B: crate::backend::GpuApi>(
     arg: &LaunchArg,
+    at: ArgSlot,
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
     slots: Option<&SlotNames>,
@@ -1048,12 +1244,6 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             .or_else(|| name.parse::<usize>().ok())?;
         call.outs.get(idx).copied().flatten()
     };
-    let find_attr = |name: &str| {
-        let idx = slots
-            .and_then(|s| s.2.iter().position(|n| n == name))
-            .or_else(|| name.parse::<usize>().ok())?;
-        call.attrs.get(idx)
-    };
     match arg {
         LaunchArg::RsWrite { .. } => Err(poem_exec::KernelError::Backend {
             op: "poem_launch",
@@ -1063,8 +1253,8 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             op: "poem_launch",
             detail: "TICKETS is not served on the GPU (Vulkan/WGPU) engine".to_owned(),
         }),
-        LaunchArg::PoolSegments { slot, mutable } => {
-            if let Some(vid) = find_in(slot)
+        LaunchArg::PoolSegments { mutable, .. } => {
+            if let Some(vid) = at.input(call)
                 && matches!(
                     run.values().get(vid.0 as usize).map(|d| &d.def),
                     Some(poem_ir::Def::Cache(_))
@@ -1084,10 +1274,9 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             Ok(())
         }
         LaunchArg::InPtr {
-            slot,
-            offset_by_window,
+            offset_by_window, ..
         } => {
-            let v = match find_in(slot) {
+            let v = match at.input(call) {
                 Some(vid) => {
                     let is_weight = matches!(
                         run.values().get(vid.0 as usize).map(|d| &d.def),
@@ -1118,8 +1307,8 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             out.push(v);
             Ok(())
         }
-        LaunchArg::InAuxPtr { slot, index } => {
-            let v = match find_in(slot) {
+        LaunchArg::InAuxPtr { index, .. } => {
+            let v = match at.input(call) {
                 Some(vid) => {
                     let def = run.values().get(vid.0 as usize).map(|d| &d.def);
                     if matches!(def, Some(poem_ir::Def::Weight(_)))
@@ -1157,8 +1346,8 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             out.push(v);
             Ok(())
         }
-        LaunchArg::InWidePtr { slot } => {
-            let v = match find_in(slot) {
+        LaunchArg::InWidePtr { .. } => {
+            let v = match at.input(call) {
                 Some(vid) => run.uncut(vid).arg(),
                 None => run.ctx.absent().map_err(crate::error::kernel)?,
             };
@@ -1166,10 +1355,9 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             Ok(())
         }
         LaunchArg::OutPtr {
-            slot,
-            offset_by_window,
+            offset_by_window, ..
         } => {
-            let v = match find_out(slot) {
+            let v = match at.output(call) {
                 Some(vid) => {
                     if !*offset_by_window {
                         run.uncut(vid).arg_mut()
@@ -1184,16 +1372,16 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             out.push(v);
             Ok(())
         }
-        LaunchArg::OutWidePtr { slot } => {
-            let v = match find_out(slot) {
+        LaunchArg::OutWidePtr { .. } => {
+            let v = match at.output(call) {
                 Some(vid) => run.uncut(vid).arg_mut(),
                 None => run.ctx.absent().map_err(crate::error::kernel)?,
             };
             out.push(v);
             Ok(())
         }
-        LaunchArg::KvPages { slot, plane, .. } => {
-            let v = match find_in(slot) {
+        LaunchArg::KvPages { plane, .. } => {
+            let v = match at.input(call) {
                 Some(vid) if run.is_kv_cache(vid) => {
                     let pool = run.pool(vid);
                     match plane {
@@ -1228,7 +1416,7 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
                 run.cut_rows(run.bindings().positions).arg()
             } else if slot == "qo_indptr" {
                 run.qo_indptr().arg()
-            } else if let Some(vid) = find_in(slot) {
+            } else if let Some(vid) = at.input(call) {
                 run.ragged(vid).indptr.arg()
             } else {
                 run.ctx.absent().map_err(crate::error::kernel)?
@@ -1294,9 +1482,10 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             out.push(ArgValue::U32(live_rows));
             Ok(())
         }
-        LaunchArg::Cols { slot } | LaunchArg::Stride { slot } => {
-            let w = find_in(slot)
-                .or_else(|| find_out(slot))
+        LaunchArg::Cols { .. } | LaunchArg::Stride { .. } => {
+            let w = at
+                .input(call)
+                .or_else(|| at.output(call))
                 .map_or(0, |vid| run.tensor(vid).width);
             out.push(ArgValue::U32(w));
             Ok(())
@@ -1317,8 +1506,8 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
             out.push(ArgValue::U32(*v as u32));
             Ok(())
         }
-        LaunchArg::Attr { name } => {
-            let v = match find_attr(name) {
+        LaunchArg::Attr { .. } => {
+            let v = match at.attr(call) {
                 Some(poem_ir::BoundAttr::U32(v)) => ArgValue::U32(*v),
                 Some(poem_ir::BoundAttr::I32(v)) => ArgValue::I32(*v),
                 Some(poem_ir::BoundAttr::F32(v)) => ArgValue::F32(*v),
@@ -3416,3 +3605,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
+
