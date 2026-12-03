@@ -355,21 +355,23 @@ pub mod clock {
     pub static FILL_N: AtomicU64 = AtomicU64::new(0);
     pub static COLL_NS: AtomicU64 = AtomicU64::new(0);
     pub static COLL_N: AtomicU64 = AtomicU64::new(0);
+    pub static ROWS_NS: AtomicU64 = AtomicU64::new(0);
+    pub static ROWS_N: AtomicU64 = AtomicU64::new(0);
     pub fn add(ns: &AtomicU64, n: &AtomicU64, since: std::time::Instant) {
         ns.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
         n.fetch_add(1, Relaxed);
     }
     pub fn reset() {
-        for a in [&SYNC_NS, &SYNC_N, &FILL_NS, &FILL_N, &COLL_NS, &COLL_N] {
+        for a in [&SYNC_NS, &SYNC_N, &FILL_NS, &FILL_N, &COLL_NS, &COLL_N, &ROWS_NS, &ROWS_N] {
             a.store(0, Relaxed);
         }
     }
     pub fn line() -> String {
         let ms = |a: &AtomicU64| a.load(Relaxed) as f64 / 1e6;
         format!(
-            "clock sync={:.1}ms/{} fill={:.1}ms/{} coll={:.1}ms/{}",
+            "clock sync={:.1}ms/{} fill={:.1}ms/{} coll={:.1}ms/{} rows={:.1}ms/{}",
             ms(&SYNC_NS), SYNC_N.load(Relaxed), ms(&FILL_NS), FILL_N.load(Relaxed),
-            ms(&COLL_NS), COLL_N.load(Relaxed)
+            ms(&COLL_NS), COLL_N.load(Relaxed), ms(&ROWS_NS), ROWS_N.load(Relaxed)
         )
     }
 }

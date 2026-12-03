@@ -1786,7 +1786,11 @@ impl Run<'_> {
             // A band past what an i32 id names holds none of them.
             Err(_) => Vec::new(),
         };
-        fill.fill_rows(param, &picked)
-            .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail })
+        let since = std::time::Instant::now();
+        let r = fill
+            .fill_rows(param, &picked)
+            .map_err(|detail| crate::kernels_metal::Error::Backend { op: OP, detail });
+        crate::diag::clock::add(&crate::diag::clock::ROWS_NS, &crate::diag::clock::ROWS_N, since);
+        r
     }
 }

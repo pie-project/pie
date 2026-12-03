@@ -1608,10 +1608,16 @@ impl engine::WeightCache for Metal {
     fn set_residency(&mut self, residency: &engine::chunk::WeightResidency) -> EngineResult<u64> {
         // This engine holds back none of the chunks it states
         // (`ChunkFacts::held_bytes` is 0 at load): the answer repeats it.
-        self.loaded_mut()?
+        let since = std::time::Instant::now();
+        let r = self
+            .loaded_mut()?
             .weight_residency(residency)
             .map(|()| 0)
-            .map_err(fault)
+            .map_err(fault);
+        if crate::diag::on().fire_trace {
+            println!("[fire residency {:.1}ms]", since.elapsed().as_secs_f64() * 1e3);
+        }
+        r
     }
 
     fn uses(&mut self) -> EngineResult<engine::chunk::WeightUses> {
