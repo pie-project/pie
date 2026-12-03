@@ -3620,7 +3620,35 @@ impl engine::frame::Shell for Shell {
             let host_us = crate::device::ctx::host_us;
             let committed = wall();
             let committed_host = host_us();
+            // A wait past 200 ms has its process's threads sampled then
+            // (`PIE_SAMPLE_SLOW_WAIT=<dir>`), once per 20 fires at most.
+            let watchdog = std::env::var("PIE_SAMPLE_SLOW_WAIT").ok().map(|dir| {
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let seen = std::sync::Arc::clone(&flag);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if !seen.load(std::sync::atomic::Ordering::Relaxed) {
+                        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 6 {
+                            let _ = std::process::Command::new("/usr/bin/sample")
+                                .args([
+                                    std::process::id().to_string(),
+                                    "0.3".to_string(),
+                                    "1".to_string(),
+                                    "-file".to_string(),
+                                    format!("{dir}/slow-wait-{n}.txt"),
+                                ])
+                                .output();
+                        }
+                    }
+                });
+                flag
+            });
             let waited = pending.wait();
+            if let Some(flag) = &watchdog {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             let done = wall();
             let done_host = host_us();
             let (gpu_start, gpu_end) = pending.gpu_span_us();
