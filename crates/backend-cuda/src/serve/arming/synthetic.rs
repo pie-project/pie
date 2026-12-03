@@ -53,6 +53,10 @@ impl Shell {
                 u32::try_from(seat.clips).unwrap_or(u32::MAX),
             )
         });
+        // One voxel class a fire (M0: a spatial launch runs over the whole
+        // voxel rectangle): the clips go to the lanes of the first class that
+        // takes any, and a lane of another voxel class feeds none.
+        let mut voxel_class: Option<usize> = None;
         lanes
             .iter()
             .enumerate()
@@ -77,7 +81,15 @@ impl Shell {
                         table
                     },
                     held: Some(0),
-                    voxels: self.synthetic_voxels(class, rows, &mut voxel_room),
+                    voxels: if voxel_class.is_none_or(|first| first == class) {
+                        let voxels = self.synthetic_voxels(class, rows, &mut voxel_room);
+                        if voxels.is_some() {
+                            voxel_class = Some(class);
+                        }
+                        voxels
+                    } else {
+                        None
+                    },
                     media: media
                         .get(at)
                         .copied()
