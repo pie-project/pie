@@ -65,7 +65,10 @@ pub struct WeightShape {
     /// it may lend the cache up to this many slots of pool chunks no state
     /// needs, as the shape's `staging` in a residency, and take any of them
     /// back with a residency that leaves them out (the atoms in them are
-    /// filled again on their next read). Not counted with `floor_slots`.
+    /// filled again on their next read). Its `floor_slots` are the slots
+    /// one fire reads, which the engine holds itself: the runtime claims
+    /// none of them, and weighs a loan by them (what a fire reads of the
+    /// shape, not what the shape holds in all).
     #[serde(default)]
     pub lendable: u32,
 }

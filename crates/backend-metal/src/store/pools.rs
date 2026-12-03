@@ -1045,9 +1045,9 @@ impl Pools {
             facts.record_bytes = ring.layers.iter().map(|layer| layer.bytes).sum();
         }
         // A ring-filled shape is the engine's own: the runtime names none of
-        // its atoms, holds no floor of it (the ring's lies in the tables
-        // run) and may lend it slots of chunks no state needs
-        // (`WeightShape::lendable`).
+        // its atoms, claims none of its floor (the ring's, in the tables
+        // run, stated as what one fire reads of it) and may lend it slots of
+        // chunks no state needs (`WeightShape::lendable`).
         facts.weights = self
             .weight_caches
             .iter()
@@ -1057,7 +1057,7 @@ impl Pools {
                 }
                 // A ring its floor holds whole takes no loan.
                 (cache.lendable() > 0).then(|| WeightShape {
-                    floor_slots: 0,
+                    floor_slots: cache.ring_size().map_or(0, |(floor, _)| floor),
                     lendable: cache.lendable(),
                     ..cache.facts()
                 })

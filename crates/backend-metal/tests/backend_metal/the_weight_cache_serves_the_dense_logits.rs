@@ -717,8 +717,8 @@ fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
 
 /// A held load whose pool cannot seat every atom beside the seats fills a
 /// ring of its own slots instead of reading weights in place, states each
-/// ring-filled shape lendable (no floor of the pool's, no atom the runtime
-/// names), and lands the seated load's logits from its floor alone.
+/// ring-filled shape lendable (its floor what one fire reads, held in its
+/// own slots; no atom the runtime names), and lands the seated load's logits from its floor alone.
 #[test]
 fn a_held_load_its_pool_cannot_seat_is_ring_filled_and_states_its_rings_lendable() {
     let _device = crate::device_alone();
@@ -733,13 +733,11 @@ fn a_held_load_its_pool_cannot_seat_is_ring_filled_and_states_its_rings_lendable
         !lendable.is_empty(),
         "a ring-filled shape is stated lendable"
     );
-    assert!(
-        lendable
-            .iter()
-            .all(|w| w.floor_slots == 0 && w.seated.is_none())
-    );
     let rings = ringed.weight_rings();
     assert!(!rings.is_empty() && rings.iter().all(|&(_, lent)| lent == 0));
+    assert!(lendable.iter().all(|w| w.seated.is_none()
+        && w.floor_slots > 0
+        && rings.iter().any(|&(floor, _)| floor == w.floor_slots)));
     same("a ring at its floor", &decode(&fixture, &mut ringed), &want);
 }
 

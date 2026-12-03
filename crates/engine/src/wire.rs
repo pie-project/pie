@@ -827,6 +827,12 @@ pub enum ShardMutation {
         device_bytes: Option<u64>,
         yield_ratio: f32,
     },
+    /// The bytes of pool chunks the shard lends the engine's own weight
+    /// caches (`WeightShape::lendable`), cut to at most `cap` where given
+    /// (the loan split again within it): answers the bytes lent after, as
+    /// `ApplyResult::U64`. The ranks of one tensor-parallel stage fire in
+    /// lockstep, so the group cuts each to the least of them.
+    CapWeightLoan(Option<u64>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
