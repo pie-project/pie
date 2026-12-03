@@ -176,6 +176,51 @@ pub(crate) fn group_masked_classes(trace: &Trace, compiled: &CompiledModel) -> p
     poem_ir::ClassSet::of(ragged.iter().filter(|&class| !cached.contains(class)))
 }
 
+/// The classes whose lanes a pass joins with lanes of other classes in one
+/// attention group: each class a group's attention (`RaggedMask::GroupBlockDiagonal`
+/// over a selection's group bounds) holds, where that selection holds more
+/// than one class (a diffusion transformer's caption and latents lanes,
+/// attending as one sequence). A fire of two or more of them splits its
+/// rows between their windows however its groups do, and a recorded body
+/// holds each class window's grid at the split it recorded: no armed body
+/// replays such a fire, which runs stated eager
+/// (`serve::prepare::is_stated_eager_group`).
+#[must_use]
+pub(crate) fn grouped_classes(trace: &Trace, compiled: &CompiledModel) -> poem_ir::ClassSet {
+    let table = &compiled.classes;
+    let mut grouped = poem_ir::ClassSet::default();
+    for node in &trace.nodes {
+        let poem_ir::Operation::Attn(poem_ir::Attn::Ragged {
+            q_indptr,
+            mask: poem_ir::RaggedMask::GroupBlockDiagonal,
+            ..
+        }) = &node.op
+        else {
+            continue;
+        };
+        let Some(poem_ir::Def::Input(poem_ir::RuntimeInput::Geometry {
+            kind: poem_ir::GeomKind::GroupIndptr { select },
+        })) = trace.values.get(q_indptr.0 as usize).map(|decl| &decl.def)
+        else {
+            continue;
+        };
+        let held: Vec<usize> = (0..table.classes.len())
+            .filter(|&class| {
+                table.classes[class]
+                    .words
+                    .iter()
+                    .any(|&word| select.holds(word))
+            })
+            .collect();
+        if held.len() > 1 {
+            for class in held {
+                grouped.insert(class);
+            }
+        }
+    }
+    grouped
+}
+
 #[must_use]
 pub(crate) fn wide_classes(trace: &Trace, compiled: &CompiledModel) -> poem_ir::ClassSet {
     classes_running(trace, compiled, |op| {

@@ -2456,7 +2456,8 @@ impl Shell {
         let stated_eager = token_classes
             .present_in_order()
             .any(|class| self.eager_classes.contains(class as usize))
-            || is_stated_eager_media(token_classes.present_in_order(), &self.media, rs_body);
+            || is_stated_eager_media(token_classes.present_in_order(), &self.media, rs_body)
+            || is_stated_eager_group(token_classes.present_in_order(), &self.grouped);
         let bodied = records_bodies
             && !self.size_force_eager
             && !stated_eager
@@ -2908,10 +2909,68 @@ pub(crate) fn is_stated_eager_media(
     has_media && (count > 1 || rs != record::RsBody::Folds)
 }
 
+/// Whether a fire whose present token classes are `present` holds two or more
+/// classes one attention group joins (`exports::grouped_classes`): its rows
+/// split between their windows as its groups do, which no armed body's grids
+/// hold, so it walks eagerly by statement.
+pub(crate) fn is_stated_eager_group(
+    present: impl IntoIterator<Item = u32>,
+    grouped: &poem_ir::ClassSet,
+) -> bool {
+    present
+        .into_iter()
+        .filter(|&class| grouped.contains(class as usize))
+        .nth(1)
+        .is_some()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{fold_cell, fold_held, is_stated_eager_media, readout_extent};
+    use super::{
+        fold_cell, fold_held, is_stated_eager_group, is_stated_eager_media, readout_extent,
+    };
     use crate::record::RsBody;
+
+    /// A diffusion transformer's denoise fire (its caption lane beside its
+    /// latents lane, one attention group) is stated eager at load, since no
+    /// armed body replays its split; each of its classes alone keeps the
+    /// armed bodies the lattice records; and a text model joins no classes.
+    #[test]
+    fn a_diffusion_denoise_composition_is_stated_eager_and_a_text_models_none() {
+        let compiled = |name: &str| {
+            let trace = poem_compiler::catalog::deployment(name)
+                .expect("the catalog ships the deployment")
+                .trace(poem::Platform::Cuda);
+            let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256))
+                .with_voxels(poem_compiler::VoxelLadder {
+                    max_voxels: 1024,
+                    buckets: vec![256, 1024],
+                    max_clips: 4,
+                });
+            let compiled = poem_compiler::compile_axes(
+                &trace,
+                &budgets,
+                &poem_compiler::DeviceProfile::default(),
+            )
+            .unwrap_or_else(|why| panic!("{name} bakes: {why}"));
+            crate::exports::grouped_classes(&trace, &compiled)
+        };
+        let grouped = compiled("z-image-mini-bf16-kv-bf16");
+        let classes: Vec<u32> = grouped.iter().map(|class| class as u32).collect();
+        assert!(
+            classes.len() >= 2,
+            "the denoiser's joint attention joins its caption and latents classes: {classes:?}"
+        );
+        for (at, &a) in classes.iter().enumerate() {
+            assert!(!is_stated_eager_group([a], &grouped));
+            for &b in &classes[at + 1..] {
+                assert!(is_stated_eager_group([a, b], &grouped), "c{a}+c{b}");
+            }
+        }
+        let text = compiled("qwen35-d0.8b-bf16-kv-bf16");
+        assert!(text.is_empty(), "a text model joins no classes: {text:?}");
+        assert!(!is_stated_eager_group([0, 1], &text));
+    }
 
     #[test]
     fn mixed_or_buffered_media_fires_are_stated_eager_while_standalone_folded_tower_is_bodied() {

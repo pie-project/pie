@@ -1253,6 +1253,20 @@ impl Shell {
                  plain media fires replay armed tower bodies)"
             );
         }
+        let grouped = crate::exports::grouped_classes(&boot.trace, &compiled);
+        if !grouped.is_empty() {
+            let named: Vec<String> = grouped
+                .iter()
+                .map(|class| format!("class {class}"))
+                .collect();
+            tracing::info!(
+                classes = named.len(),
+                grouped = ?named,
+                "fires of two or more classes one attention group joins run eager, stated at \
+                 load (a recorded body holds each class window at the split it recorded; a \
+                 fire of one of them alone replays its armed body)"
+            );
+        }
         let shifted = regions_shifting(&boot.trace, &compiled);
         let lane_shifted = regions_lane_shifting(&boot.trace, &compiled);
         let staging = crate::exports::regions_staging(&boot.trace, &compiled);
@@ -1719,6 +1733,7 @@ impl Shell {
             feeds,
             adapter_fact,
             eager_classes,
+            grouped,
             corrected,
             decoding,
             desugared_single_token,
@@ -1815,10 +1830,7 @@ impl Shell {
         let flight = 1 << shell.device.device().num_sm.max(1).ilog2();
         shell.programs.set_flight(flight);
         shell.programs.set_fire_lanes(shell.fire_lanes());
-        let voxel_rows = shell
-            .voxels
-            .as_ref()
-            .map_or(0, |store| store.seat().rows);
+        let voxel_rows = shell.voxels.as_ref().map_or(0, |store| store.seat().rows);
         shell.programs.set_fire_readouts(
             u32::try_from(u64::from(shell.budget.max_tokens).max(voxel_rows)).unwrap_or(u32::MAX),
         );

@@ -179,6 +179,9 @@ pub struct Shell {
     /// The classes only adapted requests land in (`exports::adapted_of`): a
     /// fire with a lane of one is stated eager at load.
     eager_classes: poem_ir::ClassSet,
+    /// The classes one attention group joins (`exports::grouped_classes`):
+    /// a fire of two or more of them is stated eager at load.
+    grouped: poem_ir::ClassSet,
     adapters: crate::blob::Adapters,
     held: Vec<u32>,
     readout_rows: crate::device::Buffer,
