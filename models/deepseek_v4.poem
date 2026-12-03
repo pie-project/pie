@@ -38,6 +38,8 @@ SPECS = [
             # widened from its fp8, the Engram tables kept MXFP8 as released:
             # a few rows a token, read where they are held.
             schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16),
+            # ... with DSpark's head beside it.
+            schema(weights = [dtype.u4g64, dtype.mxfp4], kv = dtype.bf16, drafter = "dspark"),
             # V4.1's release as DeepSeek serves it: MXFP8 projections (32x32 blocks)
             # and MXFP4 experts, each against e4m3 activations in 1x32 blocks.
             schema(weights = [dtype.fp8b32a8g32, dtype.mxfp4a8g32], kv = dtype.bf16),
@@ -1589,7 +1591,7 @@ def model(c, deploy):
             w_dt, quant, banks_dt = dtype.u4g64, None, dtype.u4g64
         elif deploy.weights == [dtype.bf16, dtype.mxfp4] and deploy.drafter == None:
             w_dt, quant, banks_dt = dtype.bf16, None, dtype.mxfp4
-        elif deploy.weights == [dtype.u4g64, dtype.mxfp4] and deploy.drafter == None:
+        elif deploy.weights == [dtype.u4g64, dtype.mxfp4] and deploy.drafter in [None, "dspark"]:
             w_dt, quant, banks_dt, table_dt = dtype.u4g64, None, dtype.mxfp4, dtype.mxfp8
         elif (deploy.weights == [dtype.fp8b32a8g32, dtype.mxfp4a8g32]
               and deploy.drafter in [None, "dspark"]):
@@ -2111,16 +2113,19 @@ def checkpoints(m):
         if ds != None:
             if mlx:
                 fail("the DSpark head is read from DeepSeek's release only")
-            if not has("mtp.0.main_proj.weight"):
+            # The head in the release itself, or overlaid onto an artifact
+            # (`--aux`, its planes under `aux.`).
+            mtp = "mtp" if has("mtp.0.main_proj.weight") else "aux.mtp"
+            if not has(mtp + ".0.main_proj.weight"):
                 fail("this deployment declares a DSpark head, and the checkpoint holds no `mtp.0.main_proj`")
-            reads.read(ds.main_proj, "mtp.0.main_proj.weight")
-            reads.read(ds.main_norm.w, "mtp.0.main_norm.weight")
+            reads.read(ds.main_proj, mtp + ".0.main_proj.weight")
+            reads.read(ds.main_norm.w, mtp + ".0.main_norm.weight")
             for st_idx, w in enumerate(ds.stages):
-                v41_block(reads, w, lambda name: "mtp.{}.{}".format(st_idx, name), False)
+                v41_block(reads, w, lambda name: "{}.{}.{}".format(mtp, st_idx, name), False)
             last = len(ds.stages) - 1
-            reads.read(ds.norm.w, "mtp.{}.norm.weight".format(last))
-            reads.read(ds.markov_embed, "mtp.{}.markov_head.embed.weight".format(last))
-            reads.read(ds.markov_head, "mtp.{}.markov_head.head.weight".format(last))
+            reads.read(ds.norm.w, "{}.{}.norm.weight".format(mtp, last))
+            reads.read(ds.markov_embed, "{}.{}.markov_head.embed.weight".format(mtp, last))
+            reads.read(ds.markov_head, "{}.{}.markov_head.head.weight".format(mtp, last))
 
     def v41_mlx(reads, m):
         if not has("model.layers.0.ffn.switch_mlp.gate_proj.weight"):
