@@ -1059,8 +1059,6 @@ mod tests {
     /// — leaving zero `unrecorded` / `sealed_declines` gaps.
     #[test]
     fn every_scheduler_composition_is_either_armed_or_stated_eager() {
-        use std::collections::HashSet;
-
         let buckets = [1u32, 2, 4, 8, 16, 32, 64, 128, 256];
         let buffered_rungs = [64u32, 256];
         let patch_points = [64u32, 256];
@@ -1160,25 +1158,41 @@ mod tests {
             }
         }
         let deduped = dedup_targets(raw_targets, &plain);
+        // Record each armed key alongside the `(max_lanes, max_images)` its
+        // captured body holds (so a replay with `images > held_images` or
+        // `lanes > held_lanes` would fail `grew_past` / `sealed_short`).
         type ArmedKey = (u32, Vec<u32>, Option<u32>, record::RsBody);
-        let mut armed: HashSet<ArmedKey> = HashSet::new();
+        let mut armed: std::collections::HashMap<ArmedKey, (u32, u32)> =
+            std::collections::HashMap::new();
         for (bucket, target, treatment) in &deduped {
-            let (lanes, _) = target.lanes();
+            let (lanes, media_lanes) = target.lanes();
             let mut classes: Vec<u32> = lanes.iter().map(|&(c, _)| c as u32).collect();
             classes.sort_unstable();
             classes.dedup();
-            let patch = match *target {
-                BodySynth::Tower { patches, .. } => Some(patches),
-                _ => None,
+            let (patch, held_images) = match *target {
+                BodySynth::Tower {
+                    patches, images, ..
+                } => (Some(patches), images),
+                _ => (None, media_lanes.iter().map(|&(imgs, _)| imgs).sum()),
             };
+            let held_lanes = lanes.len() as u32;
             assert!(
-                armed.insert((*bucket, classes, patch, treatment.rs)),
+                armed
+                    .insert(
+                        (*bucket, classes, patch, treatment.rs),
+                        (held_lanes, held_images)
+                    )
+                    .is_none(),
                 "dedup_targets left duplicate key for bucket={bucket} target={target} rs={:?}",
                 treatment.rs
             );
         }
 
-        // Sweep every non-empty class subset the scheduler can pack into a fire.
+        // Sweep every non-empty class subset, bucket, patch rung (including
+        // padding-overshoot cases where `patch_bucket / patch_fold > bucket`),
+        // recurrent treatment, and A3 span-cut `(lanes, images)` shape (e.g.
+        // 0-image text head/tail, 1-image standalone, 8x64px interleaved
+        // multi-image cuts, and multi-lane media batches).
         let all_classes = [0u32, 1, 2, 16];
         for mask in 1usize..(1usize << all_classes.len()) {
             let present: Vec<u32> = all_classes
@@ -1193,6 +1207,13 @@ mod tests {
             } else {
                 &[None]
             };
+            let lane_image_choices: &[(u32, u32)] = if has_media {
+                // 1-lane 1-image (standalone), 1-lane 8-image (A3 8x64px interleaved),
+                // 1-lane 2-image (A3 split piece), 2-lane 2-image (concurrent media).
+                &[(1, 1), (1, 2), (1, 8), (2, 2)]
+            } else {
+                &[(present.len() as u32, 0)]
+            };
             for &bucket in &buckets {
                 if decode_only && bucket > deployment.decode_top {
                     continue;
@@ -1201,11 +1222,6 @@ mod tests {
                     continue;
                 }
                 for &patch in patch_choices {
-                    if let Some(p) = patch
-                        && p.div_ceil(patch_fold).max(1) > bucket
-                    {
-                        continue;
-                    }
                     let rs_choices: Vec<record::RsBody> = if decode_only {
                         vec![
                             record::RsBody::Folds,
@@ -1232,19 +1248,57 @@ mod tests {
                         vec![record::RsBody::Folds]
                     };
                     for rs in rs_choices {
-                        let stated_eager =
-                            present.iter().any(|&c| eager_classes.contains(c as usize))
-                                || crate::serve::prepare::is_stated_eager_media(
-                                    present.iter().copied(),
-                                    &media,
-                                    rs,
+                        for &(lanes, images) in lane_image_choices {
+                            if lanes < present.len() as u32 || lanes > bucket {
+                                continue;
+                            }
+                            let stated_eager =
+                                present.iter().any(|&c| eager_classes.contains(c as usize))
+                                    || crate::serve::prepare::is_stated_eager_media(
+                                        present.iter().copied(),
+                                        &media,
+                                        &plain,
+                                        crate::serve::prepare::MediaFireShape {
+                                            rs,
+                                            lanes,
+                                            images,
+                                            token_bucket: bucket,
+                                            patch_bucket: patch.unwrap_or(0),
+                                            patch_fold,
+                                        },
+                                    );
+                            let replays_without_grew_past = armed
+                                .get(&(bucket, present.clone(), patch, rs))
+                                .is_some_and(|&(held_lanes, held_images)| {
+                                    if has_media {
+                                        lanes <= held_lanes && images <= held_images
+                                    } else {
+                                        true
+                                    }
+                                });
+                            assert!(
+                                replays_without_grew_past || stated_eager,
+                                "unrecorded/sealed_short fire gap: bucket={bucket} \
+                                 classes={present:?} patch={patch:?} rs={rs:?} \
+                                 lanes={lanes} images={images} is neither replayable \
+                                 from an armed body nor stated_eager"
+                            );
+                            // Standalone 1-lane, 1-image folded plain media within
+                            // `owed <= bucket` must stay on the armed tower graph.
+                            if present == [1]
+                                && rs == record::RsBody::Folds
+                                && lanes == 1
+                                && images == 1
+                                && let Some(p) = patch
+                                && p.div_ceil(patch_fold).max(1) <= bucket
+                            {
+                                assert!(
+                                    replays_without_grew_past && !stated_eager,
+                                    "standalone 1-image folded tower at bucket={bucket} \
+                                     patch={p} must replay an armed body, not run eager"
                                 );
-                        let is_armed = armed.contains(&(bucket, present.clone(), patch, rs));
-                        assert!(
-                            is_armed || stated_eager,
-                            "unrecorded fire gap: bucket={bucket} classes={present:?} \
-                             patch={patch:?} rs={rs:?} is neither armed nor stated_eager"
-                        );
+                            }
+                        }
                     }
                 }
             }

@@ -2438,16 +2438,33 @@ impl Shell {
         let snapshots_fit = snapshots.rows.len() <= crate::store::rs::SNAPSHOTS as usize;
         // A fire with an adapted lane is stated eager: it keys no body, and
         // its key past the plain classes is its bucket alone, which names
-        // another composition's. Likewise, a fire mixing a media class with
-        // another token class (e.g. image prefill beside a decoding lane) or
-        // running a media class under non-folding recurrent treatment has no
-        // armed tower body (arming only records standalone folded plain media
-        // compositions in `tower_keys`), so it walks eagerly by statement.
-        let token_classes = &composition.axis(poem_ir::RowAxis::Tokens).classes;
+        // another composition's. Likewise, arming only records standalone
+        // 1-lane, 1-image folded plain media compositions in `tower_keys`
+        // (subject to `patch_bucket.div_ceil(patch_fold) <= token_bucket` and
+        // `images == 1`, since `attn::ragged` bakes image count into its
+        // captured schedule), so any other media composition (mixed with
+        // decode/text, buffered, multi-image like A3 interleaved cuts,
+        // multi-lane, non-plain media, or patch-padding overshoot) walks
+        // eagerly by statement.
+        let token_axis_comp = composition.axis(poem_ir::RowAxis::Tokens);
+        let patch_axis_comp = composition.axis(poem_ir::RowAxis::Patches);
+        let token_classes = &token_axis_comp.classes;
         let stated_eager = token_classes
             .present_in_order()
             .any(|class| self.eager_classes.contains(class as usize))
-            || is_stated_eager_media(token_classes.present_in_order(), &self.media, rs_body);
+            || is_stated_eager_media(
+                token_classes.present_in_order(),
+                &self.media,
+                &self.tiers.plain,
+                MediaFireShape {
+                    rs: rs_body,
+                    lanes: composition.lanes().len() as u32,
+                    images: composition.images(),
+                    token_bucket: token_axis_comp.bucket,
+                    patch_bucket: patch_axis_comp.bucket,
+                    patch_fold: self.patch_fold,
+                },
+            );
         let bodied = records_bodies
             && !self.size_force_eager
             && !stated_eager
@@ -2877,50 +2894,194 @@ impl Shell {
     }
 }
 
-/// Whether a fire whose present token classes are `present` and recurrent
-/// treatment is `rs` carries a media class in a combination that arming states
-/// eager: mixed with any other token class (e.g. an image prefill beside a
-/// decoding or text-prefill lane), or with non-folding recurrent state
-/// (`RsBody::Buffers`/`Splits`/`Replays`). Standalone folded plain-media fires
-/// return `false` and replay their armed `BodySynth::Tower` bodies.
+/// Shape parameters of a fire checked by [`is_stated_eager_media`] against
+/// what `tower_keys` arms (`BodySynth::Tower`: standalone 1-lane, 1-image
+/// folded plain media with `patch_bucket.div_ceil(patch_fold) <= token_bucket`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MediaFireShape {
+    pub rs: record::RsBody,
+    pub lanes: u32,
+    pub images: u32,
+    pub token_bucket: u32,
+    pub patch_bucket: u32,
+    pub patch_fold: u32,
+}
+
+/// Whether a fire whose present token classes are `present` and shape is
+/// `shape` carries a media class in a combination that arming states eager:
+/// - mixed with any other token class (e.g. image prefill beside decoding or
+///   text-prefill lanes),
+/// - non-plain media class (e.g. media + custom mask / scores),
+/// - non-folding recurrent state (`RsBody::Buffers`/`Splits`/`Replays`),
+/// - multi-lane (`lanes != 1`) or multi-image (`images != 1`, e.g. A3 span-cut
+///   interleaved 8x64px fires, since `attn::ragged` bakes `groups = images`
+///   into the captured tower graph and `grew_past` declines `images > 1`), or
+/// - unarmed patch-padding overshoot (`patch_bucket == 0` or
+///   `patch_bucket.div_ceil(patch_fold) > token_bucket`, which `tower_keys`
+///   skips as unfireable).
+///
+/// Standalone 1-lane, 1-image folded plain-media fires within `tower_keys`'s
+/// `owed <= token_bucket` guard return `false` and replay their armed
+/// `BodySynth::Tower` CUDA graphs.
 pub(crate) fn is_stated_eager_media(
     present: impl IntoIterator<Item = u32>,
     media: &poem_ir::ClassSet,
-    rs: record::RsBody,
+    plain: &poem_ir::ClassSet,
+    shape: MediaFireShape,
 ) -> bool {
     let mut count = 0usize;
     let mut has_media = false;
+    let mut all_plain = true;
     for class in present {
         count += 1;
         if media.contains(class as usize) {
             has_media = true;
         }
+        if !plain.contains(class as usize) {
+            all_plain = false;
+        }
     }
-    has_media && (count > 1 || rs != record::RsBody::Folds)
+    if !has_media {
+        return false;
+    }
+    let fold = shape.patch_fold.max(1);
+    let owed = shape.patch_bucket.div_ceil(fold).max(1);
+    count > 1
+        || !all_plain
+        || shape.rs != record::RsBody::Folds
+        || shape.lanes != 1
+        || shape.images != 1
+        || shape.patch_bucket == 0
+        || owed > shape.token_bucket
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{fold_cell, fold_held, is_stated_eager_media, readout_extent};
+    use super::{MediaFireShape, fold_cell, fold_held, is_stated_eager_media, readout_extent};
     use crate::record::RsBody;
 
     #[test]
     fn mixed_or_buffered_media_fires_are_stated_eager_while_standalone_folded_tower_is_bodied() {
-        let media = poem_ir::ClassSet::of([1usize]);
-        // Standalone folded media fire -> armed tower body (NOT stated eager).
-        assert!(!is_stated_eager_media([1], &media, RsBody::Folds));
+        let media = poem_ir::ClassSet::of([1usize, 5]);
+        let plain = poem_ir::ClassSet::of([0usize, 1, 16]);
+        let standalone_1img = MediaFireShape {
+            rs: RsBody::Folds,
+            lanes: 1,
+            images: 1,
+            token_bucket: 1024,
+            patch_bucket: 4096,
+            patch_fold: 4,
+        };
+        // Standalone 1x1024px folded plain media fire -> armed tower body (NOT stated eager).
+        assert!(!is_stated_eager_media([1], &media, &plain, standalone_1img));
         // Text-only decode / prefill / mixed fires -> armed bodies (NOT stated eager).
-        assert!(!is_stated_eager_media([16], &media, RsBody::Folds));
-        assert!(!is_stated_eager_media([0, 16], &media, RsBody::Folds));
-        assert!(!is_stated_eager_media([0, 16], &media, RsBody::Buffers));
+        let text_shape = MediaFireShape {
+            images: 0,
+            patch_bucket: 0,
+            ..standalone_1img
+        };
+        assert!(!is_stated_eager_media([16], &media, &plain, text_shape));
+        assert!(!is_stated_eager_media([0, 16], &media, &plain, text_shape));
+        assert!(!is_stated_eager_media(
+            [0, 16],
+            &media,
+            &plain,
+            MediaFireShape {
+                rs: RsBody::Buffers,
+                ..text_shape
+            }
+        ));
+        // A3 8x64px interleaved multi-image fires (b664+p2048, b4096+p2048) -> stated eager.
+        assert!(is_stated_eager_media(
+            [1],
+            &media,
+            &plain,
+            MediaFireShape {
+                images: 8,
+                token_bucket: 664,
+                patch_bucket: 2048,
+                ..standalone_1img
+            }
+        ));
+        assert!(is_stated_eager_media(
+            [1],
+            &media,
+            &plain,
+            MediaFireShape {
+                images: 4,
+                token_bucket: 4096,
+                patch_bucket: 2048,
+                ..standalone_1img
+            }
+        ));
+        // Multi-lane concurrent media batch -> stated eager.
+        assert!(is_stated_eager_media(
+            [1],
+            &media,
+            &plain,
+            MediaFireShape {
+                lanes: 2,
+                images: 2,
+                ..standalone_1img
+            }
+        ));
+        // Patch-padding overshoot (e.g. 272 patches -> p512, owed=128 > b96) -> stated eager.
+        assert!(is_stated_eager_media(
+            [1],
+            &media,
+            &plain,
+            MediaFireShape {
+                token_bucket: 96,
+                patch_bucket: 512,
+                ..standalone_1img
+            }
+        ));
+        // Non-plain media class (e.g. media + custom_mask) -> stated eager.
+        assert!(is_stated_eager_media([5], &media, &plain, standalone_1img));
         // Media + decoding lane (e.g. `b128[c1:128 c16:128]+p256[c1:256]`) -> stated eager.
-        assert!(is_stated_eager_media([1, 16], &media, RsBody::Folds));
+        assert!(is_stated_eager_media(
+            [1, 16],
+            &media,
+            &plain,
+            MediaFireShape {
+                lanes: 2,
+                token_bucket: 128,
+                patch_bucket: 256,
+                ..standalone_1img
+            }
+        ));
         // Media + text prefill or text prefill + decode -> stated eager.
-        assert!(is_stated_eager_media([0, 1], &media, RsBody::Folds));
-        assert!(is_stated_eager_media([0, 1, 16], &media, RsBody::Folds));
+        assert!(is_stated_eager_media(
+            [0, 1],
+            &media,
+            &plain,
+            standalone_1img
+        ));
+        assert!(is_stated_eager_media(
+            [0, 1, 16],
+            &media,
+            &plain,
+            standalone_1img
+        ));
         // Buffered/split/replay recurrent state with media -> stated eager.
-        assert!(is_stated_eager_media([1], &media, RsBody::Buffers));
-        assert!(is_stated_eager_media([1, 16], &media, RsBody::Replays));
+        assert!(is_stated_eager_media(
+            [1],
+            &media,
+            &plain,
+            MediaFireShape {
+                rs: RsBody::Buffers,
+                ..standalone_1img
+            }
+        ));
+        assert!(is_stated_eager_media(
+            [1, 16],
+            &media,
+            &plain,
+            MediaFireShape {
+                rs: RsBody::Replays,
+                ..standalone_1img
+            }
+        ));
     }
 
     #[test]

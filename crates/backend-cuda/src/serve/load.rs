@@ -1236,13 +1236,14 @@ impl Shell {
         if !media.is_empty() {
             let named: Vec<String> = media
                 .iter()
-                .map(|class| format!("class {class} (mixed/buffered media)"))
+                .map(|class| format!("class {class} (non-standalone/multi-image/buffered media)"))
                 .collect();
             tracing::info!(
                 classes = named.len(),
                 media = ?named,
-                "mixed or buffered media fires run eager, stated at load (standalone folded \
-                 plain media fires replay armed tower bodies)"
+                "mixed, buffered, multi-image, multi-lane, or overshoot media fires run eager, \
+                 stated at load (standalone 1-image folded plain media fires replay armed tower \
+                 bodies)"
             );
         }
         let shifted = regions_shifting(&boot.trace, &compiled);
