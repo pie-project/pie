@@ -249,16 +249,6 @@ fn act_x_wt_over(
             ),
         ));
     }
-    let group = stated(op, w.group)?;
-    let bits = stated(op, w.bits)?;
-    // `n` is the row stride every kernel lands by; `cols` is how many of
-    // the row this call computes, and sizes the grids.
-    let (m, n, k) = (
-        stated(op, rows)?,
-        stated(op, stride)?,
-        stated(op, contraction)?,
-    );
-    let cols = stated(op, columns)?;
     if w.ld < contraction || !w.ld.is_multiple_of(w.group) {
         return Err(refuse(
             op,
@@ -269,8 +259,50 @@ fn act_x_wt_over(
             ),
         ));
     }
-    let ld = stated(op, w.ld)?;
     addressable(op, w.ld)?;
+    let shape = (rows, stride, contraction, columns);
+    route(
+        ctx,
+        tuning,
+        op,
+        (act, w, biases, y),
+        shape,
+        &scratch,
+        capacity_rows,
+    )?;
+    cover(
+        ctx,
+        tuning,
+        op,
+        (act, w, biases, y),
+        shape,
+        &scratch,
+        capacity_rows,
+    )
+}
+
+/// The profile's `kernel.qmm` rungs that fit `rows` rows of this shape, in
+/// order, `ctx` encoding the first that finds its scratch.
+fn route(
+    ctx: &Ctx<'_>,
+    tuning: &Tuning,
+    op: &'static str,
+    (act, w, biases, y): (Tensor, Bank, Tensor, Tensor),
+    (rows, stride, contraction, columns): (u32, u32, u32, u32),
+    scratch: &Scratch<'_>,
+    capacity_rows: u32,
+) -> Result<(), Error> {
+    let group = stated(op, w.group)?;
+    let bits = stated(op, w.bits)?;
+    // `n` is the row stride every kernel lands by; `cols` is how many of
+    // the row this call computes, and sizes the grids.
+    let (m, n, k) = (
+        stated(op, rows)?,
+        stated(op, stride)?,
+        stated(op, contraction)?,
+    );
+    let cols = stated(op, columns)?;
+    let ld = stated(op, w.ld)?;
     let fp16 = tuning.fp16_gemm_format(w.bits, w.group);
     let at = tuning.qmm_at(rows, columns, contraction, w.bits, w.group);
     // The profile's `kernel.qmm` rungs that fit this shape, in order: each
@@ -281,21 +313,21 @@ fn act_x_wt_over(
                 ctx,
                 tuning,
                 (act, w, biases, y),
-                &scratch,
+                scratch,
                 (rows, columns, stride, contraction),
                 capacity_rows,
                 (k, n, ld),
             )?,
             Qmm::Staged => {
                 staged::TILE.unsigned_abs() <= capacity_rows
-                    && staged::fire(ctx, op, (act, w, biases, y), &scratch, (m, n, k, cols, ld))
+                    && staged::fire(ctx, op, (act, w, biases, y), scratch, (m, n, k, cols, ld))
                         .map(|()| true)?
             }
             Qmm::Register => sg::fire(
                 ctx,
                 tuning,
                 (act, w, biases, y),
-                &scratch,
+                scratch,
                 contraction,
                 (m, n, k, cols, ld),
             )?,
@@ -304,7 +336,7 @@ fn act_x_wt_over(
                 tuning,
                 op,
                 (act, w, biases, y),
-                &scratch,
+                scratch,
                 (crossover_tg, capacity_rows, fp16),
                 (m, n, k, cols, ld, group, bits),
             )?,
@@ -328,6 +360,134 @@ fn act_x_wt_over(
         }
     }
     unreachable!("`kernel.qmm` ends on the vector kernel, which serves every shape")
+}
+
+/// A pipeline's key as a fire names it: its file, entry and stamp.
+type PointKey = (&'static str, &'static str, &'static str);
+
+/// What one projection's route turns on past its rows: its columns, row
+/// stride and contraction, the bank's codec, bits, group, packing and row
+/// stride, the rows its planes hold, and whether it keeps a register table.
+type Signature = (u32, u32, u32, Dtype, u32, u32, bool, u32, u32, bool);
+
+/// The walk's cover of the `kernel.qmm` route ([`cover_rows`]).
+#[derive(Default)]
+struct Cover {
+    /// Each projection signature's rows covered so far.
+    probed: HashMap<Signature, u32>,
+    /// The points the cover fired itself.
+    fired: std::collections::HashSet<PointKey>,
+}
+
+thread_local! {
+    /// The cover a load's walk keeps on this thread; `None` while serving.
+    /// Per thread, as `gemm::record_shapes`: a load walks on its own thread.
+    static COVER: std::cell::RefCell<Option<Cover>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Starts (`true`) or stops (`false`) covering, on this thread, every row
+/// count of each quantized projection a walk fires, and returns how many
+/// points the cover fired since it started.
+///
+/// The walk fires its rungs' tops and the row bands; the `kernel.qmm`
+/// route keys its points on more row counts than those (the MPP tile's
+/// 8 / 16 / 24 / 32-row tiers, its pipelined and split forms, the tiled
+/// kernel's row tiles, profile rungs on the fill), so a fire of rows
+/// between two walked counts could reach a point no walk built (a 17-24
+/// row prefill met `affine_qmm_mpp_*_m24_*`, refused while serving). While
+/// covering, each projection the walk fires at `rows` also routes every
+/// row count below it on a probe, over the same planes and scratch, and
+/// fires (dry, as the walk does) each count whose points the cover has not
+/// fired: every point a fire of at most the walked rows reaches is built
+/// before ready.
+pub fn cover_rows(on: bool) -> u32 {
+    COVER.with(|cover| {
+        let kept = cover.replace(on.then(Cover::default));
+        kept.map_or(0, |kept| {
+            u32::try_from(kept.fired.len()).unwrap_or(u32::MAX)
+        })
+    })
+}
+
+/// The cover of one walked projection ([`cover_rows`]): each row count
+/// below `rows` not covered yet routed on a probe, and fired on `ctx` where
+/// the probe meets a point the cover has not fired. Nothing while serving.
+fn cover(
+    ctx: &Ctx<'_>,
+    tuning: &Tuning,
+    op: &'static str,
+    (act, w, biases, y): (Tensor, Bank, Tensor, Tensor),
+    (rows, stride, contraction, columns): (u32, u32, u32, u32),
+    scratch: &Scratch<'_>,
+    capacity_rows: u32,
+) -> Result<(), Error> {
+    let signature: Signature = (
+        columns,
+        stride,
+        contraction,
+        w.codes.dtype,
+        w.bits,
+        w.group,
+        w.mpp_codes.is_some(),
+        w.ld,
+        capacity_rows,
+        scratch.table.is_some(),
+    );
+    let Some(from) = COVER.with(|cover| {
+        cover
+            .borrow()
+            .as_ref()
+            .map(|cover| cover.probed.get(&signature).copied().unwrap_or(0))
+    }) else {
+        return Ok(());
+    };
+    if from >= rows {
+        return Ok(());
+    }
+    // A covered count lays its own register table (none is kept across
+    // the cover's routes): its points are a kept table's and the laying
+    // pass's.
+    let alone = Scratch {
+        precast: scratch.precast,
+        partials: scratch.partials,
+        table: None,
+    };
+    for at in (from + 1)..rows {
+        let planes = (
+            Tensor { rows: at, ..act },
+            w,
+            biases,
+            Tensor { rows: at, ..y },
+        );
+        let shape = (at, stride, contraction, columns);
+        let probe = crate::kernels_metal::probe::Probe::default();
+        route(&probe, tuning, op, planes, shape, &alone, capacity_rows)?;
+        let points: Vec<PointKey> = probe
+            .fires()
+            .iter()
+            .map(|(fire, _)| (fire.file, fire.entrypoint, fire.stamp))
+            .collect();
+        let unfired = COVER.with(|cover| {
+            cover
+                .borrow()
+                .as_ref()
+                .is_some_and(|cover| points.iter().any(|point| !cover.fired.contains(point)))
+        });
+        if unfired {
+            route(ctx, tuning, op, planes, shape, &alone, capacity_rows)?;
+            COVER.with(|cover| {
+                if let Some(cover) = cover.borrow_mut().as_mut() {
+                    cover.fired.extend(points);
+                }
+            });
+        }
+    }
+    COVER.with(|cover| {
+        if let Some(cover) = cover.borrow_mut().as_mut() {
+            cover.probed.insert(signature, rows);
+        }
+    });
+    Ok(())
 }
 
 fn extent(op: &'static str, act: Tensor, y: Tensor) -> Result<(u32, u32, u32), Error> {

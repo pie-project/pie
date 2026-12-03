@@ -444,6 +444,10 @@ impl Shell {
             .unwrap_or(u32::MAX)
             .max(1);
         let _ = crate::kernels_metal::linear::gemm::record_shapes(true);
+        // Each quantized projection's route at every row count below the
+        // most the walk fires it at (`qmm::cover_rows`): the bands and tops
+        // alone miss points the route keys on other row counts.
+        let _ = crate::kernels_metal::linear::qmm::cover_rows(true);
         let walked = (|| -> Result<u32> {
             let mut fires = 0u32;
             for (rung, rows, reads, form, verb) in plan {
@@ -505,6 +509,11 @@ impl Shell {
         })();
         self.warming = false;
         let shapes = crate::kernels_metal::linear::gemm::record_shapes(false);
+        let covered = crate::kernels_metal::linear::qmm::cover_rows(false);
+        tracing::debug!(
+            covered,
+            "metal: the walk covered every row count of its quantized projections"
+        );
         let fires = walked?;
         // What the walk mapped goes back, and the rung stands where it
         // stood, its staged regions zeroed as the load laid them.
