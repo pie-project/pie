@@ -1089,6 +1089,36 @@ fn bind_tcp_coord(
     Ok((coord, advertised.to_string()))
 }
 
+/// Each stage's cut of its routed experts as `topo` states them: one a
+/// stage, or none where every stage cuts them as products.
+#[cfg(feature = "net")]
+fn experts_per_stage(
+    topo: Option<&crate::topology::ClusterTopology>,
+    stages: u32,
+) -> Result<Vec<poem_compiler::shard::infer::Experts>> {
+    use crate::topology::StageExperts;
+    use poem_compiler::shard::infer::Experts;
+    let Some(topo) = topo else {
+        return Ok(Vec::new());
+    };
+    let stated = topo.stage_experts();
+    if stated.iter().all(|e| *e == StageExperts::Contract) {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(
+        stated.len() == stages as usize,
+        "the topology states the experts of {} stages, and the pipeline runs {stages}",
+        stated.len()
+    );
+    Ok(stated
+        .into_iter()
+        .map(|e| match e {
+            StageExperts::Contract => Experts::Contract,
+            StageExperts::Cut => Experts::Cut,
+        })
+        .collect())
+}
+
 #[cfg(feature = "net")]
 fn to_compiler_stage_cut(cut: &crate::config::PpStageCut) -> poem_compiler::project::StageCut {
     match cut {
@@ -2281,9 +2311,11 @@ pub(crate) fn create_gpu_pp_shard_group(
     };
     let eta_rank = stage_shard_ids[(pp - 1) as usize][0];
 
+    let experts_per_stage = experts_per_stage(cluster_topo, pp)?;
     let mesh_plan = MeshPlan::new(pp, 1, 1)
         .with_stage_cuts(to_compiler_stage_cut(stage_cut))
-        .with_tp_per_stage(tp_per_stage.clone());
+        .with_tp_per_stage(tp_per_stage.clone())
+        .with_experts_per_stage(experts_per_stage.clone());
     let mut projected_by_platform = HashMap::new();
     let mut stages_plan = Vec::with_capacity(pp as usize);
     let mut shard_plans = BTreeMap::new();
@@ -2344,6 +2376,18 @@ pub(crate) fn create_gpu_pp_shard_group(
             .iter()
             .find(|p| p.stage.pp_stage == s)
             .ok_or_else(|| anyhow!("missing projected trace for stage {s}"))?;
+        if experts_per_stage.get(s as usize) == Some(&poem_compiler::shard::infer::Experts::Cut) {
+            let uncut = poem_compiler::shard::infer::uncut_banks(&ps.trace);
+            if !uncut.is_empty() {
+                tracing::warn!(
+                    stage = s,
+                    tp = tp_s,
+                    banks = ?uncut,
+                    "the stage cuts its experts, and its ranks cannot split these banks' \
+                     experts evenly: they are cut as products"
+                );
+            }
+        }
         stages_plan.push(StageAssignment {
             pp_stage: s,
             tp_size: tp_s,
@@ -2537,6 +2581,14 @@ pub(crate) fn create_gpu_tp_shard_group(
     if tp < 2 {
         anyhow::bail!("--tp-shards requires at least 2 ranks, got {tp}");
     }
+    // A lone group serves the trace its deployment lowers, which cuts the
+    // experts as products: a stage's `experts = "cut"` is a pipeline's.
+    anyhow::ensure!(
+        experts_per_stage(cluster_topo, 1)?.is_empty(),
+        "the topology cuts a stage's experts (`experts = \"cut\"`), which a pipeline's \
+         stages read (two or more `[[stages]]`); a lone tensor-parallel group cuts them \
+         as products"
+    );
     let (_has_remote, auth_token) =
         load_optional_auth_token(tp_shards, "--tp-shards", auth_token_file)?;
     let all_loopback = all_loopback_endpoints(tp_shards);

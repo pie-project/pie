@@ -30,6 +30,14 @@
 //! it apart, and a segment's heads are what an op reading it `head_dim`
 //! wide, or packing heads it counts, says it holds; a weight an op reads one
 //! row a group of (a norm over groups of heads) holds the op's groups.
+//!
+//! A [`Policy`] may cut each routed bank by its experts instead (expert
+//! parallelism inside the ranks): each rank holds whole experts and makes
+//! the rows routed to them, zeros for the rest, a sum whose terms do not
+//! overlap. Ops that map zero to zero keep it so, and it is reduced where
+//! something reads it otherwise (`rules::kept_disjoint`); it puts back no
+//! cut. A bank whose experts the ranks cannot split evenly is cut as a
+//! product.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,11 +104,27 @@ const NARROW: u64 = 8;
 /// field that counts its groups: a rank holds whole groups of them.
 const GROUPED: [(&str, &str, &str); 1] = [("ssm.mamba2", "norm", "groups")];
 
+/// How the ranks may cut a routed bank.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Experts {
+    /// As a product: each rank a share of every expert's rows or columns.
+    #[default]
+    Contract,
+    /// Along its experts: each rank whole experts, an even block of them.
+    Cut,
+}
+
+/// What the inference may choose beyond the Megatron pattern.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    pub experts: Experts,
+}
+
 /// Each param's cut, inferred from `trace`'s dataflow whatever the model
 /// states.
 #[must_use]
 pub fn infer(trace: &Trace) -> Vec<Split> {
-    inferred(trace, 1).0
+    inferred(trace, 1, Policy::default()).0
 }
 
 /// `trace` with each weight whose cut the model left to the compiler cut as
@@ -109,11 +133,16 @@ pub fn infer(trace: &Trace) -> Vec<Split> {
 /// whose cut `world` ranks cannot split (a vocabulary of an odd count of
 /// rows, a block of scales fewer than the ranks) is whole.
 pub fn resolve(trace: &mut Trace, world: u32) -> Vec<(String, Split)> {
+    resolve_with(trace, world, Policy::default())
+}
+
+/// [`resolve`], choosing as `policy` says.
+pub fn resolve_with(trace: &mut Trace, world: u32, policy: Policy) -> Vec<(String, Split)> {
     if !trace.params.iter().any(|p| p.shard == Split::Inferred) {
         return Vec::new();
     }
-    let owner = Reading::of(trace).owner;
-    let (shards, lead) = inferred(trace, world);
+    let owner = Reading::of(trace, world, policy).owner;
+    let (shards, lead) = inferred(trace, world, policy);
     let mut cuts = Vec::new();
     for (p, cut) in shards.into_iter().enumerate() {
         let param = &mut trace.params[p];
@@ -128,10 +157,35 @@ pub fn resolve(trace: &mut Trace, world: u32) -> Vec<(String, Split)> {
     cuts
 }
 
+/// The routed banks `trace` selects from that its ranks do not cut by
+/// their experts, by name: under [`Experts::Cut`], those whose experts the
+/// ranks cannot split evenly, cut as products instead.
+#[must_use]
+pub fn uncut_banks(trace: &Trace) -> Vec<String> {
+    let mut names: Vec<String> = trace
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.op {
+            Operation::Linear(poem_ir::Linear::MoeSelect { bank, .. }) => {
+                match trace.values[bank.0 as usize].def {
+                    Def::Weight(p) => Some(&trace.params[p as usize]),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .filter(|param| !matches!(param.shard, Split::Cut { axis: 0, .. }))
+        .map(|param| param.name.clone())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// Each param's cut and each leading param's cut over its logical shape; a
 /// cut `world` ranks cannot split is put back whole.
-fn inferred(trace: &Trace, world: u32) -> (Vec<Split>, Vec<Split>) {
-    let reading = Reading::of(trace);
+fn inferred(trace: &Trace, world: u32, policy: Policy) -> (Vec<Split>, Vec<Split>) {
+    let reading = Reading::of(trace, world, policy);
     let mut whole = BTreeSet::new();
     loop {
         let mut walk = Walk::new(&reading, &whole);
@@ -170,6 +224,8 @@ fn splits(cut: &Split, world: u32) -> bool {
 /// What a walk reads of the trace that does not change between walks.
 struct Reading<'t> {
     trace: &'t Trace,
+    world: u32,
+    policy: Policy,
     /// The param each param is a plane of, if any.
     owner: Vec<Option<usize>>,
     /// Each leading param's logical shape: the shape of the value it is.
@@ -186,7 +242,7 @@ struct Reading<'t> {
 }
 
 impl<'t> Reading<'t> {
-    fn of(trace: &'t Trace) -> Reading<'t> {
+    fn of(trace: &'t Trace, world: u32, policy: Policy) -> Reading<'t> {
         let by_name: BTreeMap<&str, usize> = trace
             .params
             .iter()
@@ -249,6 +305,8 @@ impl<'t> Reading<'t> {
         }
         Reading {
             trace,
+            world,
+            policy,
             owner,
             logical,
             tied: looked.intersection(&contracted_params).copied().collect(),
@@ -286,6 +344,9 @@ enum Held {
     Split(BTreeSet<Origin>),
     /// Each rank a term of a sum, contracted from these column cuts' shares.
     Partial(BTreeSet<Origin>),
+    /// Each rank the rows of a select by these routes whose experts it
+    /// holds, zeros for the rest: a sum whose terms do not overlap.
+    Disjoint(ValueId),
     /// Downstream of cuts this walk put back: the next walk says.
     Unknown,
 }
@@ -300,6 +361,8 @@ enum Cut {
     Row(u32),
     /// Along `axis`, as the shares it is read beside are.
     Beside(u32, BTreeSet<Origin>),
+    /// Along its experts, axis 0: each rank whole experts.
+    Experts,
 }
 
 struct Walk<'r, 't> {
@@ -423,8 +486,16 @@ impl<'r, 't> Walk<'r, 't> {
     }
 
     /// Values a linear op sums, or a merge picks between, held as one: the
-    /// way they all are, else whole, the shares among them put back.
+    /// way they all are, else whole, the shares among them put back. A
+    /// disjoint sum met by others is the partial sum it is.
     fn joined(&mut self, helds: &[Held]) -> Held {
+        if let [first @ Held::Disjoint(_), rest @ ..] = helds
+            && rest.iter().all(|h| h == first)
+        {
+            return first.clone();
+        }
+        let helds: Vec<Held> = helds.iter().cloned().map(summed).collect();
+        let helds = &helds[..];
         if helds.contains(&Held::Unknown) {
             Held::Unknown
         } else if helds.iter().all(|h| matches!(h, Held::Split(_))) {
@@ -460,6 +531,27 @@ impl<'r, 't> Walk<'r, 't> {
         } else {
             Held::Unknown
         }
+    }
+
+    /// How an op that keeps no disjoint sum reads `v`: a disjoint sum
+    /// reduced, whole.
+    fn read(&mut self, v: ValueId) -> Held {
+        match self.held(v) {
+            Held::Disjoint(_) => Held::Whole,
+            held => held,
+        }
+    }
+
+    /// Whether the policy cuts the bank `p` by its experts, and it is so
+    /// cut: its experts split evenly across the ranks.
+    fn cut_experts(&mut self, p: usize) -> bool {
+        let world = u64::from(self.reading.world);
+        self.reading.policy.experts == Experts::Cut
+            && self.reading.logical[p]
+                .as_ref()
+                .and_then(|shape| shape.first())
+                .is_some_and(|experts| experts.is_multiple_of(world))
+            && self.decide(p, Cut::Experts)
     }
 
     /// `v` read where an op wants it whole: a share's column cuts are put
@@ -529,6 +621,31 @@ impl<'r, 't> Walk<'r, 't> {
             return;
         }
         let rule = self.reading.rules[at];
+        // An op that keeps a disjoint sum keeps it, reading any weight whole.
+        let terms: Vec<rules::Term> = ins
+            .iter()
+            .map(|v| match self.held(*v) {
+                Held::Whole => rules::Term::Whole,
+                Held::Disjoint(routes) => rules::Term::Disjoint(routes),
+                _ => rules::Term::Other,
+            })
+            .collect();
+        let term = |v: ValueId| {
+            ins.iter()
+                .position(|u| *u == v)
+                .map_or(rules::Term::Other, |i| terms[i])
+        };
+        if let Some(routes) = rules::kept_disjoint(op, self.trace(), term) {
+            for &v in ins {
+                if self.param(v).is_some() {
+                    self.read_whole(v);
+                }
+            }
+            for &o in outs {
+                self.held[o.0 as usize] = Some(Held::Disjoint(routes));
+            }
+            return;
+        }
         // Partial sums any op but a sum reads are reduced first. A score
         // capture adds into a row the ranks hold a term of each, so its
         // `into` stays one.
@@ -598,7 +715,13 @@ impl<'r, 't> Walk<'r, 't> {
                 }
                 vec![held; outs.len()]
             }
-            Rule::Contract { act, w, out, input } => {
+            Rule::Contract {
+                act,
+                w,
+                out,
+                input,
+                experts,
+            } => {
                 let a = field(act)[0];
                 let p = self
                     .param(field(w)[0])
@@ -609,7 +732,16 @@ impl<'r, 't> Walk<'r, 't> {
                         self.read_whole(*v);
                     }
                 }
-                let share = self.held(a);
+                if let Some(routes) = experts.and_then(|e| field(e).first().copied())
+                    && self.cut_experts(p)
+                {
+                    let held = self.select_by_experts(a, routes, &others);
+                    for &o in outs {
+                        self.held[o.0 as usize] = Some(held.clone());
+                    }
+                    return;
+                }
+                let share = self.read(a);
                 let one = match share.clone() {
                     Held::Split(origins) if self.after_reduce[a.0 as usize] => {
                         self.reject(&origins)
@@ -708,6 +840,25 @@ impl<'r, 't> Walk<'r, 't> {
         }
     }
 
+    /// A select of rows `a` by `routes` over a bank the ranks cut by its
+    /// experts: the weights it reads beside the bank (a bias, a row an
+    /// expert) cut with it, its rows read whole or as the disjoint sum by
+    /// its routes they are. Each rank holds the rows its experts make.
+    fn select_by_experts(&mut self, a: ValueId, routes: ValueId, others: &[ValueId]) -> Held {
+        for &v in others {
+            if let Some(q) = self.param(v)
+                && !self.is_plane(v)
+            {
+                self.decide(q, Cut::Experts);
+            }
+        }
+        match self.held(a) {
+            Held::Disjoint(by) if by == routes => {}
+            _ => self.want_whole(a),
+        }
+        Held::Disjoint(routes)
+    }
+
     /// Weight `p` cut with the column cuts `origins` came from: weighed in
     /// their chain.
     fn cut_with(&mut self, p: usize, origins: &BTreeSet<Origin>) {
@@ -784,7 +935,7 @@ impl<'r, 't> Walk<'r, 't> {
                 self.want_whole(*v);
             }
         }
-        let helds: Vec<Held> = followed.iter().map(|(_, v)| self.held(*v)).collect();
+        let helds: Vec<Held> = followed.iter().map(|(_, v)| self.read(*v)).collect();
         let split = helds.iter().any(|h| matches!(h, Held::Split(_)));
         let cut = others.iter().filter_map(|v| self.cache(*v)).any(cache_cut);
         let reads_cache = others.iter().any(|v| self.cache(*v).is_some());
@@ -1202,6 +1353,11 @@ impl<'r, 't> Walk<'r, 't> {
                 segments: vec![*shape.get(*axis as usize)?],
                 heads: Vec::new(),
             }),
+            Cut::Experts => Some(Split::Cut {
+                axis: 0,
+                segments: vec![*shape.first()?],
+                heads: Vec::new(),
+            }),
             Cut::Beside(axis, origins) => {
                 let extent = *shape.get(*axis as usize)?;
                 // Read beside a share as wide as it, the weight holds that
@@ -1268,6 +1424,15 @@ fn shares(helds: &[Held]) -> BTreeSet<Origin> {
             _ => Vec::new(),
         })
         .collect()
+}
+
+/// Held as a sum reads it: a disjoint sum is the partial sum it is, of no
+/// column cut's share.
+fn summed(held: Held) -> Held {
+    match held {
+        Held::Disjoint(_) => Held::Partial(BTreeSet::new()),
+        other => other,
+    }
 }
 
 /// The column cuts whose shares `helds` sum.
