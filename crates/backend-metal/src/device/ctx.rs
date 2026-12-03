@@ -1366,6 +1366,27 @@ impl std::fmt::Debug for Pending {
     }
 }
 
+/// Host time on the GPU's clock, in µs: `mach_absolute_time`, the timebase
+/// `GPUStartTime` and `GPUEndTime` read in. 0 off Apple platforms.
+#[must_use]
+pub fn host_us() -> u128 {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+        // SAFETY: plain out-parameter and clock reads.
+        #[allow(deprecated)]
+        let ticks = unsafe {
+            libc::mach_timebase_info(&mut tb);
+            libc::mach_absolute_time()
+        };
+        u128::from(ticks) * u128::from(tb.numer) / u128::from(tb.denom.max(1)) / 1000
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        0
+    }
+}
+
 impl Pending {
     #[must_use]
     pub fn landed(&self) -> bool {

@@ -3615,11 +3615,25 @@ impl engine::frame::Shell for Shell {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis())
             };
+            // Host time on the GPU's clock (`mach_absolute_time` in µs, the
+            // timebase `GPUStartTime` reads in).
+            let host_us = crate::device::ctx::host_us;
             let committed = wall();
+            let committed_host = host_us();
             let waited = pending.wait();
             let done = wall();
+            let done_host = host_us();
+            let (gpu_start, gpu_end) = pending.gpu_span_us();
             let sent = waited.and_then(|()| self.flush_host_comm_post(&post_sends));
-            fire_trace(|| format!("post-sends committed={committed} device-done={done} sent={}", wall()));
+            fire_trace(|| {
+                format!(
+                    "post-sends committed={committed} device-done={done} sent={} host: gpu-start+{} gpu-end+{} woke+{}",
+                    wall(),
+                    i128::from(gpu_start) - committed_host as i128,
+                    i128::from(gpu_end) - committed_host as i128,
+                    done_host as i128 - committed_host as i128,
+                )
+            });
             if let Err(fault) = sent {
                 self.handles.rewind();
                 return Err(fault);
