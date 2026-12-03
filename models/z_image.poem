@@ -482,12 +482,15 @@ def denoiser(c, banks, tap):
             cell, size = ops.gather.split_rows(ops.conv.cells(sub.token_grid(patch_box), sub.positions(), 0), c.rope_axes)
             return add_bias(s.origin, cell), size
 
+        # A caption row sits at `(1 + i, 0, 0)`, its padding rows past the
+        # prompt's tokens too, as the reference lays them (its pad rows'
+        # `(0, 0, 0)` ids fall past the padded length it keeps).
         def padded_caption(sub):
-            t, hw = ops.gather.split_rows(cells(sub)[0], 1)
+            cell = cells(sub)[0]
+            t, _ = ops.gather.split_rows(cell, 1)
             length = ops.gather.gather_rows(sub.input("length", dtype.f32, "lane", 1), sub.request_of_token())
             pad = clamp(ops.elemwise.add(t, ops.elemwise.mul_scalar(-1.0, length)), 0.0, 1.0)
-            t = ops.elemwise.add(t, ops.elemwise.mul_scalar(-1.0, ops.elemwise.mul(t, pad)))
-            return ops.gather.concat_cols([t, hw]), pad
+            return cell, pad
 
         image = switch_is("stream", "latents")
         img, ctx = arm.on(image), arm.on(~image)
