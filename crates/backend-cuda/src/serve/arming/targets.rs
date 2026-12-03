@@ -589,7 +589,11 @@ impl Shell {
         // kept apart from which compositions the allowance keeps: that is
         // the set's order (`Shell::rule_rank`), applied by giving back the
         // worst-ranked capture whenever the bodies pass their allowance
-        // (`arm_target`).
+        // (`arm_target`). A vision tower's compositions all follow the
+        // rest, its top bucket's first (the warm fire its narrower ones
+        // capture cold behind): captured ahead of the decode bodies, the
+        // tower's graphs left an L40S one-lane decode's every kernel-to-
+        // kernel gap ~0.3 us wider (Qwen3.5-0.8B c1 2.6% slower).
         let rank = |kind: Kind| match kind {
             Kind::Decode => 0u8,
             Kind::Mixed => 1,
@@ -599,7 +603,9 @@ impl Shell {
             Kind::Idle => 5,
         };
         targets.sort_by_key(|(bucket, target, _)| {
-            (Some(*bucket) != top, rank(target.kind()), *bucket)
+            let at_top = Some(*bucket) == top;
+            let tower = target.kind() == Kind::Tower;
+            (!at_top || tower, rank(target.kind()), !at_top, *bucket)
         });
         if targets.is_empty() {
             return None;

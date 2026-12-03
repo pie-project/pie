@@ -49,11 +49,12 @@ impl Shell {
         let measured = self.routes_by_body(routes, &wanted)?;
         if measured.is_empty() {
             // Every shape a decode body times is the profile's: nothing is
-            // measured or saved; the rest (rows no decode body carries) keep
-            // their stated kernel.
+            // measured or saved; the rest (rows no decode body carries, or
+            // a product the decode body there does not hold) keep their
+            // stated kernel.
             tracing::info!(
                 "decode products' kernels from the profile: 0 measured; {} shape(s) \
-                 at rows no decode body carries keep their stated kernel",
+                 no decode body holds keep their stated kernel",
                 wanted.len()
             );
             return Ok(());

@@ -29,8 +29,10 @@ impl Shell {
             return Ok(Vec::new());
         }
         // A shape is timed by the decode body of its rows: one at rows no
-        // decode body carries (a prefill's or a mixed fire's) keeps its
-        // stated kernel, unmeasured.
+        // decode body carries (a prefill's or a mixed fire's), or that the
+        // decode body there does not hold (a vision tower's product over as
+        // many patch rows: timed by a body that never runs it, its choice is
+        // the step's noise), keeps its stated kernel, unmeasured.
         let targets = self
             .lattice_targets()
             .map_or_else(Vec::new, |lattice| lattice.targets);
@@ -43,10 +45,22 @@ impl Shell {
             )
             .is_some()
         };
-        let mut shapes: Vec<_> = wanted.keys().copied().filter(|s| timable(s.m)).collect();
+        let held = |s: &crate::kernels_cuda::linear::routes::Shape| {
+            self.timing_held
+                .get(&s.m)
+                .is_none_or(|banks| banks.contains(&(s.rows, s.k, s.m)))
+        };
+        let mut shapes: Vec<_> = wanted
+            .keys()
+            .copied()
+            .filter(|s| timable(s.m) && held(s))
+            .collect();
         shapes.sort_by_key(|s| (s.m, s.rows, s.k));
         let mut decided = std::sync::Arc::clone(&base);
         let mut measured = Vec::new();
+        let mut buckets: Vec<u32> = shapes.iter().map(|s| s.m).collect();
+        buckets.sort_unstable();
+        buckets.dedup();
         for shape in shapes {
             let mut times = Vec::new();
             for &kernel in &wanted[&shape].candidates {
@@ -80,10 +94,6 @@ impl Shell {
             self.rearming = false;
             armed?;
         } else {
-            let mut buckets: Vec<u32> =
-                wanted.keys().map(|s| s.m).filter(|&m| timable(m)).collect();
-            buckets.sort_unstable();
-            buckets.dedup();
             for bucket in buckets {
                 self.rearm_bucket(bucket)?;
             }
