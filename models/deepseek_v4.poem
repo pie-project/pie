@@ -19,6 +19,9 @@ load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
 
+# The join a weight is a leg of (the readers below name their own `joined`).
+join_of = joined
+
 TEMPLATE = template("deepseek")
 TOKENIZER = tokenizer(markers = [["<｜end▁of▁sentence｜>", "<|EOT|>"]])
 
@@ -2099,8 +2102,18 @@ def checkpoints(m):
     def owned(reads):
         """`reads` for the planes an artifact already holds: each weight as the
         artifact lays it, whatever the release named it."""
+        legs = {}
+
         def own(w, name = None, over = None):
-            reads.read_own(w)
+            j = join_of(w.name)
+            if j == None:
+                reads.read_own(w)
+                return
+            # A joined weight's legs are held once, as the join.
+            legs[w.name] = w
+            if all([leg in legs for leg in j.legs]):
+                reads.read_own(join([legs[leg] for leg in j.legs], j.name, axis = j.axis))
+
         return struct(read = own, read_over = own)
 
     def read_v41(reads, m, mlx, onto = False):
