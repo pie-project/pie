@@ -121,8 +121,7 @@ pub struct Context {
     /// What [`Frame::barrier`] signals and waits on, and the value it last set.
     #[cfg(target_vendor = "apple")]
     barrier: (Retained<ProtocolObject<dyn MTLEvent>>, std::cell::Cell<u64>),
-    /// The timeline every committed buffer signals as its last command
-    /// ([`Landed`]): what a wait on a frame reads.
+    /// The timeline each frame's last buffer signals ([`Landed`]).
     #[cfg(target_vendor = "apple")]
     landed: Landed,
     /// Buffers kernels reach through an address in another (the pool's
@@ -605,8 +604,6 @@ impl Context {
                 flushed: RefCell::new(Vec::new()),
                 gate: RefCell::new(None),
                 landed: self.landed.clone(),
-                stamps: RefCell::new(Vec::new()),
-                reserved: std::cell::Cell::new(None),
             })
         }
         #[cfg(not(target_vendor = "apple"))]
@@ -616,23 +613,22 @@ impl Context {
     }
 }
 
-/// A timeline the GPU signals at the end of every buffer a frame commits.
+/// A timeline the GPU signals as the last command of each frame committed
+/// to run on its own ([`Frame::commit_async`]): what a wait on the frame
+/// reads instead of its buffer's completion.
 ///
-/// What a host wait on a frame reads instead of the buffer's completion: a
-/// serving process was seen to have its buffers' completion reported ~750 ms
-/// after the GPU ran their last command (`GPUEndTime`), in a fifth of a
-/// pipeline stage's fires, while an event signalled by that same last
-/// command was seen at once. The queue runs its buffers in the order they
-/// were stamped, so the timeline only rises.
-///
-/// A value is taken where the buffer takes its place in the queue — at its
-/// commit, or at its `enqueue` for a buffer committed later (past a TP
-/// exchange) — under one lock, so the queue runs the values in order.
+/// A pipeline stage's buffers were seen reported complete ~750 ms after the
+/// GPU ran their last command, in a fifth of its fires, while an event that
+/// same command signalled was seen at once. Only a frame's last buffer
+/// signals: a signal at the end of every buffer of a TP stage's frame (a
+/// couple of hundred) was seen to hold its GPU back by seconds. A context's
+/// frames commit their last buffers in the order they took their values,
+/// so the timeline only rises.
 #[cfg(target_vendor = "apple")]
 #[derive(Clone)]
 pub(crate) struct Landed {
     event: Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
-    last: std::sync::Arc<std::sync::Mutex<u64>>,
+    last: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -644,72 +640,22 @@ impl Landed {
         })?;
         Ok(Landed {
             event,
-            last: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            last: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
     /// Has `buffer` (its passes ended) signal the next value as its last
-    /// command and takes its place in the queue (`place`: its commit, or its
-    /// `enqueue`) under the lock; the value.
-    fn take(&self, buffer: &ProtocolObject<dyn MTLCommandBuffer>, place: impl FnOnce()) -> u64 {
-        let mut last = self.last.lock().expect("landing timeline lock");
-        *last += 1;
-        buffer.encodeSignalEvent_value(ProtocolObject::from_ref(&*self.event), *last);
-        place();
-        *last
-    }
-
-    /// Takes the next value for a buffer `enqueue`d now and committed later:
-    /// its signal is encoded once its passes end ([`Landed::signal`]).
-    fn reserve(&self, buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> u64 {
-        let mut last = self.last.lock().expect("landing timeline lock");
-        *last += 1;
-        buffer.enqueue();
-        *last
-    }
-
-    fn signal(&self, buffer: &ProtocolObject<dyn MTLCommandBuffer>, value: u64) {
+    /// command; the value.
+    fn stamp(&self, buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> u64 {
+        let value = self.last.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         buffer.encodeSignalEvent_value(ProtocolObject::from_ref(&*self.event), value);
+        value
     }
 
     fn reached(&self, value: u64) -> bool {
         use objc2_metal::MTLSharedEvent as _;
         self.event.signaledValue() >= value
     }
-
-    /// Blocks until the timeline reaches `value` or `buffer` reports itself
-    /// done (an errored buffer signals nothing past its fault).
-    fn wait(&self, value: u64, buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
-        use objc2_metal::MTLSharedEvent as _;
-        let since = std::time::Instant::now();
-        let mut rounds = 0u64;
-        // Read, not slept on: a thread asleep in the event's wait was seen to
-        // hold back another's commit on the queue for seconds.
-        buffer.waitUntilCompleted();
-        while !self.reached(value) && !finished(buffer) {
-            std::thread::sleep(std::time::Duration::from_micros(if rounds < 200 { 20 } else { 200 }));
-            rounds += 1;
-        }
-        let ms = since.elapsed().as_millis();
-        if ms > 500 {
-            eprintln!(
-                "[landed slow wait {ms}ms value={value} signaled={} last={} status={:?} rounds={rounds} reached={}]",
-                self.event.signaledValue(),
-                *self.last.lock().expect("landing timeline lock"),
-                buffer.status(),
-                self.reached(value)
-            );
-        }
-    }
-}
-
-/// Whether `buffer` reports itself done: completed or errored.
-#[cfg(target_vendor = "apple")]
-fn finished(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
-    matches!(
-        buffer.status(),
-        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-    )
 }
 
 /// One command buffer and the compute pass open on it. A fence (see
@@ -745,16 +691,9 @@ pub struct Frame {
     /// ([`crate::tp::Gate::seal`]) once the peers published, not directly.
     #[cfg(target_vendor = "apple")]
     gate: RefCell<Option<std::sync::Arc<crate::tp::Gate>>>,
-    /// The context's landing timeline, and the value each flushed buffer
-    /// signals (in `flushed`'s order).
+    /// The context's landing timeline, which the frame's last buffer signals.
     #[cfg(target_vendor = "apple")]
     landed: Landed,
-    #[cfg(target_vendor = "apple")]
-    stamps: RefCell<Vec<u64>>,
-    /// The value the open buffer took when it was `enqueue`d (past a TP
-    /// exchange): signalled at its end, its place already held.
-    #[cfg(target_vendor = "apple")]
-    reserved: std::cell::Cell<Option<u64>>,
 }
 
 // SAFETY: a `Frame` is created, encoded into and committed on one thread —
@@ -825,35 +764,19 @@ impl Frame {
             why: "the command buffer would not open a compute pass".to_string(),
         })?;
         declare(&encoder, &self.indirect);
-        let stamp = self.place(&head);
+        self.commit_through_gate(&head);
         for then in self.committed.borrow_mut().drain(..) {
             then();
         }
         *self.buffer.borrow_mut() = tail;
         *self.encoder.borrow_mut() = Some(encoder);
         self.flushed.borrow_mut().push(head);
-        self.stamps.borrow_mut().push(stamp);
         Ok(true)
     }
 
     /// Commits `buffer`, the open one: through the TP exchange it waits
     /// behind where there is one, so it reaches the GPU only once the peers
     /// published (the GPU never waits on a peer that is merely slow).
-    /// Signals the landing timeline at the end of `buffer` (the open one,
-    /// its passes ended) and commits it: with the value it took at its
-    /// `enqueue` where it holds one, else a value taken as it commits.
-    #[cfg(target_vendor = "apple")]
-    fn place(&self, buffer: &Retained<ProtocolObject<dyn MTLCommandBuffer>>) -> u64 {
-        match self.reserved.take() {
-            Some(value) => {
-                self.landed.signal(buffer, value);
-                self.commit_through_gate(buffer);
-                value
-            }
-            None => self.landed.take(buffer, || self.commit_through_gate(buffer)),
-        }
-    }
-
     #[cfg(target_vendor = "apple")]
     fn commit_through_gate(&self, buffer: &Retained<ProtocolObject<dyn MTLCommandBuffer>>) {
         match self.gate.borrow_mut().take() {
@@ -885,14 +808,13 @@ impl Frame {
             call: "commandBuffer",
             why: "the queue would not open the buffer past a TP exchange".to_string(),
         })?;
-        let stamp = self.place(&head);
+        self.commit_through_gate(&head);
         for then in self.committed.borrow_mut().drain(..) {
             then();
         }
         self.flushed.borrow_mut().push(head);
-        self.stamps.borrow_mut().push(stamp);
         // Its place in the queue now; its commit once the peers are there.
-        self.reserved.set(Some(self.landed.reserve(&tail)));
+        tail.enqueue();
         tail.encodeWaitForEvent_value(ProtocolObject::from_ref(group.ready()), seq);
         let encoder = tail.computeCommandEncoder().ok_or(Fault::Device {
             call: "computeCommandEncoder",
@@ -909,7 +831,7 @@ impl Frame {
     fn commit_buffer(&mut self) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
         self.end_pass();
         let buffer = self.buffer.get_mut().clone();
-        self.place(&buffer);
+        self.commit_through_gate(&buffer);
         for then in self.committed.get_mut().drain(..) {
             then();
         }
@@ -1055,18 +977,10 @@ impl Frame {
                     why: "cannot flush frame while a blit pass is open".to_string(),
                 });
             }
-            let last = self.flushed.borrow().last().cloned();
-            let stamp = self.stamps.borrow().last().copied();
-            if let (Some(buffer), Some(stamp)) = (last, stamp) {
+            if let Some(buffer) = self.flushed.borrow().last().cloned() {
                 let since = std::time::Instant::now();
-                self.landed.wait(stamp, &buffer);
+                buffer.waitUntilCompleted();
                 crate::diag::clock::add(&crate::diag::clock::SYNC_NS, &crate::diag::clock::SYNC_N, since);
-                if let Some(error) = buffer.error() {
-                    return Err(Fault::Device {
-                        call: "sync_for_host",
-                        why: error.localizedDescription().to_string(),
-                    });
-                }
             }
             Ok(())
         }
@@ -1371,6 +1285,8 @@ impl Frame {
         #[cfg(target_vendor = "apple")]
         {
             let flushed = std::mem::take(self.flushed.get_mut());
+            self.end_pass();
+            let stamp = self.landed.stamp(self.buffer.get_mut());
             #[cfg(feature = "fault-injection")]
             let injected = FAIL_NEXT.with(|next| next.replace(false));
             if let Some(on_done) = on_done {
@@ -1407,14 +1323,8 @@ impl Frame {
                         .addCompletedHandler(block2::RcBlock::as_ptr(&handler));
                 }
             }
-            self.end_pass();
-            let buffer = self.buffer.get_mut().clone();
-            let stamp = self.place(&buffer);
-            for then in self.committed.get_mut().drain(..) {
-                then();
-            }
             Ok(Pending {
-                buffer,
+                buffer: self.commit_buffer(),
                 flushed,
                 landed: self.landed.clone(),
                 stamp,
@@ -1614,8 +1524,15 @@ impl Pending {
     pub fn wait(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
-            // The landing timeline, not the buffer's completion: see [`Landed`].
-            self.landed.wait(self.stamp, &self.buffer);
+            // The landing timeline, not the buffer's completion (see
+            // [`Landed`]); or the buffer done, as an errored one signals
+            // nothing past its fault.
+            {
+                use objc2_metal::MTLSharedEvent as _;
+                while !self.landed() {
+                    let _ = self.landed.event.waitUntilSignaledValue_timeoutMS(self.stamp, 10);
+                }
+            }
             #[cfg(feature = "fault-injection")]
             if self.injected {
                 return Err(Fault::Device {
@@ -1819,4 +1736,13 @@ pub fn host_resident(gpu: u64) -> u64 {
         let _ = gpu;
         0
     }
+}
+
+/// Whether `buffer` reports itself done: completed or errored.
+#[cfg(target_vendor = "apple")]
+fn finished(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
+    matches!(
+        buffer.status(),
+        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+    )
 }
