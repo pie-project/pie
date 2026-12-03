@@ -1446,6 +1446,13 @@ impl Pending {
     pub fn wait(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
+            // `poll-wait`: read the buffer's status on a short sleep instead
+            // of sleeping on its completion (which of the two lags).
+            if crate::diag::on().poll_wait {
+                while !self.landed() {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
             self.buffer.waitUntilCompleted();
             #[cfg(feature = "fault-injection")]
             if self.injected {

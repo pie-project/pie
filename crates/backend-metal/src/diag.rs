@@ -57,6 +57,7 @@ pub struct Diagnostics {
     pub copy_resident: bool,
     pub keepalive_iters: Option<u32>,
     pub keepalive_linger_ms: Option<u64>,
+    pub poll_wait: bool,
     pub window_ceiling: Option<u64>,
     pub streamed_groups: Option<u32>,
     pub streamed_repeat: usize,
@@ -88,6 +89,7 @@ impl Default for Diagnostics {
             copy_resident: true,
             keepalive_iters: None,
             keepalive_linger_ms: None,
+            poll_wait: false,
             window_ceiling: None,
             streamed_groups: None,
             streamed_repeat: 1,
@@ -152,6 +154,7 @@ impl std::str::FromStr for Diagnostics {
                 "region-trace" => diag.region_trace = switch(word, value)?,
                 "streamed-trace" => diag.streamed_trace = switch(word, value)?,
                 "keepalive" => diag.keepalive = switch(word, value)?,
+                "poll-wait" => diag.poll_wait = switch(word, value)?,
                 "host-rows" => diag.host_rows = switch(word, value)?,
                 "nan-check" => diag.nan_check = switch(word, value)?,
                 "nan-limit" => {
