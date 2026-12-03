@@ -379,6 +379,66 @@ pub(super) const ARMS: [fn(&Deployment, u32, &mut Targets); Kind::COUNT] = [
     idle_keys,
 ];
 
+/// Removes compositions that would record the exact same [`record::BodyKey`]
+/// (`bucket`, ladder classes under `plain`, patch rung, and recurrent-row
+/// treatment). On a standard two-class model (`decoders=[d]`, `prefilling=[p]`,
+/// `wide=[d, p]`), `mixed_keys` and `wide_keys` emit identical keys at every
+/// bucket >= 2, causing the second capture to overwrite (or redundantly fire
+/// over) the first and inflating cold-ready time.
+///
+/// When distinct compositions share a key (such as a switched-class
+/// `Decode`/`Prefill`/`Mixed` colliding with `Wide(plain + switched)`, all of
+/// which collapse to an empty `Ladder` in `record::Ladder::of`), the strictly
+/// broader composition `(distinct_present_classes.len(), total_lanes)` wins so
+/// the captured body's grids and conditional arms cover every firing lane. On
+/// an exact tie (2-class `Mixed` vs `Wide`), the earlier target (`Mixed`) is
+/// kept, preserving capture order (`Kind::Mixed` rank). `BodySynth::Idle` uses
+/// its own dedup slot so it never collides with a switched-class body whose
+/// `Ladder` is also empty.
+pub(super) fn dedup_targets(
+    targets: Vec<(u32, BodySynth, Treatment)>,
+    plain: &poem_ir::ClassSet,
+) -> Vec<(u32, BodySynth, Treatment)> {
+    type DedupKey = (u32, Vec<usize>, Option<u32>, record::RsBody, bool);
+    let mut out: Vec<(u32, BodySynth, Treatment)> = Vec::with_capacity(targets.len());
+    let mut by_key: std::collections::HashMap<DedupKey, (usize, (usize, usize))> =
+        std::collections::HashMap::with_capacity(targets.len());
+    for entry in targets {
+        let (bucket, ref target, treatment) = entry;
+        let (lanes, _) = target.lanes();
+        let mut present: Vec<usize> = lanes.iter().map(|&(c, _)| c).collect();
+        present.sort_unstable();
+        present.dedup();
+        let breadth = (present.len(), lanes.len());
+        let ladder_classes = if present.iter().all(|&c| plain.contains(c)) {
+            present
+        } else {
+            Vec::new()
+        };
+        let patch_rung = match *target {
+            BodySynth::Tower { patches, .. } => Some(patches),
+            _ => None,
+        };
+        let is_idle = matches!(target, BodySynth::Idle);
+        let key: DedupKey = (bucket, ladder_classes, patch_rung, treatment.rs, is_idle);
+        match by_key.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let idx = out.len();
+                out.push(entry);
+                slot.insert((idx, breadth));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let (idx, prev_breadth) = *slot.get();
+                if breadth > prev_breadth {
+                    out[idx] = entry;
+                    slot.insert((idx, breadth));
+                }
+            }
+        }
+    }
+    out
+}
+
 impl core::fmt::Display for BodySynth {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -579,6 +639,7 @@ impl Shell {
         }
         unfireable.sort();
         unfireable.dedup();
+        let mut targets = dedup_targets(targets, &self.tiers.plain);
         let top = targets.iter().map(|(bucket, ..)| *bucket).max();
         // Captured in this order (the top bucket's compositions first, then
         // by kind and bucket; a bucket's folding body before those that
@@ -1031,36 +1092,31 @@ mod tests {
             idle: false,
         };
 
-        // Collect all armed `(bucket, sorted_present_classes, patch_rung, rs)` keys.
-        type ArmedKey = (u32, Vec<u32>, Option<u32>, record::RsBody);
-        let mut armed: HashSet<ArmedKey> = HashSet::new();
-        let record_target =
-            |armed: &mut HashSet<ArmedKey>, bucket: u32, target: &BodySynth, rs: record::RsBody| {
-                let (lanes, _) = target.lanes();
-                let mut classes: Vec<u32> = lanes.iter().map(|&(c, _)| c as u32).collect();
-                classes.sort_unstable();
-                classes.dedup();
-                let patch = match *target {
-                    BodySynth::Tower { patches, .. } => Some(patches),
-                    _ => None,
-                };
-                armed.insert((bucket, classes, patch, rs));
-            };
-
+        // Collect all armed `(bucket, sorted_present_classes, patch_rung, rs)` keys
+        // after `dedup_targets`, asserting zero duplicate keys remain.
+        let plain = poem_ir::ClassSet::of([0usize, 1, 16]);
+        let mut raw_targets: Vec<(u32, BodySynth, Treatment)> = Vec::new();
         for &bucket in &buckets {
             let mut found = Targets::default();
             for enumerate in &ARMS {
                 enumerate(&deployment, bucket, &mut found);
             }
-            for (b, t) in &found.targets {
-                record_target(&mut armed, *b, t, record::RsBody::Folds);
+            for (b, t) in found.targets {
+                raw_targets.push((
+                    b,
+                    t,
+                    Treatment {
+                        rs: record::RsBody::Folds,
+                        shape: 0,
+                    },
+                ));
             }
             if bucket <= deployment.decode_top {
                 let mut dec = Targets::default();
                 decode_keys(&deployment, bucket, &mut dec);
-                for (b, t) in &dec.targets {
+                for (b, t) in dec.targets {
                     for rs in [record::RsBody::Buffers, record::RsBody::Splits] {
-                        record_target(&mut armed, *b, t, rs);
+                        raw_targets.push((b, t.clone(), Treatment { rs, shape: 1 }));
                     }
                 }
             }
@@ -1069,18 +1125,57 @@ mod tests {
                 for enumerate in [prefill_keys, mixed_keys, wide_keys] {
                     enumerate(&deployment, bucket, &mut buf);
                 }
-                for (b, t) in &buf.targets {
+                for (b, t) in buf.targets {
                     let decodes = t.lanes().0.iter().any(|&(c, _)| decoding.contains(c));
                     let prompts = t.lanes().0.iter().any(|&(c, _)| !decoding.contains(c));
-                    record_target(&mut armed, *b, t, record::RsBody::Buffers);
+                    raw_targets.push((
+                        b,
+                        t.clone(),
+                        Treatment {
+                            rs: record::RsBody::Buffers,
+                            shape: 2,
+                        },
+                    ));
                     if decodes {
-                        record_target(&mut armed, *b, t, record::RsBody::Splits);
+                        raw_targets.push((
+                            b,
+                            t.clone(),
+                            Treatment {
+                                rs: record::RsBody::Splits,
+                                shape: 2,
+                            },
+                        ));
                     }
                     if prompts {
-                        record_target(&mut armed, *b, t, record::RsBody::Replays);
+                        raw_targets.push((
+                            b,
+                            t,
+                            Treatment {
+                                rs: record::RsBody::Replays,
+                                shape: 2,
+                            },
+                        ));
                     }
                 }
             }
+        }
+        let deduped = dedup_targets(raw_targets, &plain);
+        type ArmedKey = (u32, Vec<u32>, Option<u32>, record::RsBody);
+        let mut armed: HashSet<ArmedKey> = HashSet::new();
+        for (bucket, target, treatment) in &deduped {
+            let (lanes, _) = target.lanes();
+            let mut classes: Vec<u32> = lanes.iter().map(|&(c, _)| c as u32).collect();
+            classes.sort_unstable();
+            classes.dedup();
+            let patch = match *target {
+                BodySynth::Tower { patches, .. } => Some(patches),
+                _ => None,
+            };
+            assert!(
+                armed.insert((*bucket, classes, patch, treatment.rs)),
+                "dedup_targets left duplicate key for bucket={bucket} target={target} rs={:?}",
+                treatment.rs
+            );
         }
 
         // Sweep every non-empty class subset the scheduler can pack into a fire.
@@ -1154,5 +1249,149 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dedup_targets_eliminates_duplicate_mixed_and_wide_keys() {
+        let mk_treatment = |rs| Treatment { rs, shape: 0 };
+
+        // 1. Standard 2-class model: Mixed(16, 0) and Wide(16, 0) collide at every
+        // bucket >= 2 and every RsBody; dedup drops every duplicate Wide and keeps Mixed.
+        let plain2 = poem_ir::ClassSet::of([0usize, 16]);
+        let dep2 = Deployment {
+            ceiling: 32,
+            decode_top: 32,
+            decode_top_scored: 32,
+            patch_points: Vec::new(),
+            decoders: vec![16],
+            prefilling: vec![0],
+            drafting: Vec::new(),
+            scored: poem_ir::ClassSet::default(),
+            scored_decode_buckets: Vec::new(),
+            scored_prefill_buckets: Vec::new(),
+            switched: Vec::new(),
+            media: Vec::new(),
+            wide: vec![16, 0],
+            decoding: poem_ir::ClassSet::of([16usize]),
+            seats: 64,
+            context: 4096,
+            max_lanes: 64,
+            prefill_lanes: 0,
+            patch_fold: 1,
+            idle: false,
+        };
+        let mut raw = Vec::new();
+        for bucket in [1u32, 2, 4, 8, 16, 32, 64, 128] {
+            let mut found = Targets::default();
+            for enumerate in &ARMS {
+                enumerate(&dep2, bucket, &mut found);
+            }
+            for (b, t) in found.targets {
+                raw.push((b, t, mk_treatment(record::RsBody::Folds)));
+            }
+        }
+        let wide_before = raw
+            .iter()
+            .filter(|(_, t, _)| matches!(t, BodySynth::Wide { .. }))
+            .count();
+        let mixed_before = raw
+            .iter()
+            .filter(|(_, t, _)| matches!(t, BodySynth::Mixed { .. }))
+            .count();
+        assert_eq!(wide_before, 7);
+        assert_eq!(mixed_before, 7);
+
+        let deduped = dedup_targets(raw.clone(), &plain2);
+        assert_eq!(deduped.len(), raw.len() - wide_before);
+        assert_eq!(
+            deduped
+                .iter()
+                .filter(|(_, t, _)| matches!(t, BodySynth::Wide { .. }))
+                .count(),
+            0,
+            "all duplicate 2-class Wide targets must be eliminated"
+        );
+        assert_eq!(
+            deduped
+                .iter()
+                .filter(|(_, t, _)| matches!(t, BodySynth::Mixed { .. }))
+                .count(),
+            mixed_before,
+            "Mixed targets must be retained on exact tie"
+        );
+
+        // 2. Three plain classes: Mixed(0, 1), Mixed(2, 1), and Wide(0, 2, 1) all have
+        // distinct class sets and must all be kept.
+        let plain3 = poem_ir::ClassSet::of([0usize, 1, 2]);
+        let dep3 = Deployment {
+            decoders: vec![0, 2],
+            prefilling: vec![1],
+            wide: vec![0, 2, 1],
+            decoding: poem_ir::ClassSet::of([0usize, 2]),
+            ..dep2
+        };
+        let mut found3 = Targets::default();
+        for enumerate in &ARMS {
+            enumerate(&dep3, 16, &mut found3);
+        }
+        let raw3: Vec<_> = found3
+            .targets
+            .into_iter()
+            .map(|(b, t)| (b, t, mk_treatment(record::RsBody::Folds)))
+            .collect();
+        let deduped3 = dedup_targets(raw3.clone(), &plain3);
+        assert_eq!(deduped3.len(), raw3.len());
+        assert_eq!(
+            deduped3
+                .iter()
+                .filter(|(_, t, _)| matches!(t, BodySynth::Wide { .. }))
+                .count(),
+            1
+        );
+
+        // 3. Switched class + Idle at the same bucket: Decode(sw), Prefill(sw),
+        // Mixed(plain_dec, sw), and Wide(plain + sw) all map to an empty Ladder,
+        // so the strictly broadest Wide(plain + sw) wins; Idle is preserved on
+        // its own slot.
+        let plain_sw = poem_ir::ClassSet::of([0usize, 1]);
+        let raw_sw = vec![
+            (
+                16u32,
+                BodySynth::Decode {
+                    lanes: 16,
+                    class: 2,
+                },
+                mk_treatment(record::RsBody::Folds),
+            ),
+            (
+                16u32,
+                BodySynth::Prefill {
+                    class: 2,
+                    rows: vec![16],
+                },
+                mk_treatment(record::RsBody::Folds),
+            ),
+            (
+                16u32,
+                BodySynth::Mixed {
+                    decode: 0,
+                    class: 2,
+                    rows: vec![15],
+                },
+                mk_treatment(record::RsBody::Folds),
+            ),
+            (
+                16u32,
+                BodySynth::Wide {
+                    lanes: vec![(0, 1), (1, 8), (2, 7)],
+                },
+                mk_treatment(record::RsBody::Folds),
+            ),
+            (16u32, BodySynth::Idle, mk_treatment(record::RsBody::Folds)),
+        ];
+        let deduped_sw = dedup_targets(raw_sw, &plain_sw);
+        assert_eq!(deduped_sw.len(), 2);
+        assert!(matches!(deduped_sw[0].1, BodySynth::Wide { .. }));
+        assert!(matches!(deduped_sw[1].1, BodySynth::Idle));
     }
 }
