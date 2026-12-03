@@ -160,12 +160,7 @@ impl Shell {
         rows: u32,
         room: &mut (u32, u32),
     ) -> Option<SyntheticVoxels> {
-        let input = self
-            .feeds
-            .inputs
-            .iter()
-            .find(|(input, readers)| input.voxel() && readers.contains(class))
-            .map(|(input, _)| *input)?;
+        let row_bytes = self.voxel_row_bytes(class)?;
         let (most, _) = self.seat_patches(class)?;
         let patches = most.min(rows).min(room.0);
         let (clips, voxels) = self.clips_of(patches, room.1)?;
@@ -173,8 +168,18 @@ impl Shell {
         room.1 -= u32::try_from(clips.len()).unwrap_or(room.1);
         Some(SyntheticVoxels {
             clips,
-            payload: vec![0u8; usize::try_from(u64::from(voxels) * input.row_bytes()).ok()?],
+            payload: vec![0u8; usize::try_from(u64::from(voxels) * row_bytes).ok()?],
         })
+    }
+
+    /// The bytes a voxel row of the input `class` reads takes (its own width,
+    /// not the seat's widest); `None` where the class reads no voxel input.
+    pub(super) fn voxel_row_bytes(&self, class: usize) -> Option<u64> {
+        self.feeds
+            .inputs
+            .iter()
+            .find(|(input, readers)| input.voxel() && readers.contains(class))
+            .map(|(input, _)| input.row_bytes())
     }
 
     /// The token patches a fire of `class` feeds at most (the seat's rows its
