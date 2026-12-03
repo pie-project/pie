@@ -1175,6 +1175,7 @@ impl FireCtx<'_> {
             } else {
                 self.cache.eager_walk(p.rs.body.buffers());
                 if p.stated_eager {
+                    self.cache.eager_stated();
                     self.live.tally(engine::live::Tally::Eager, 1);
                 } else {
                     self.live.tally(engine::live::Tally::Unrecorded, 1);

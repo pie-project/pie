@@ -989,4 +989,170 @@ mod tests {
             "buffered_rungs must still arm Mixed bodies at top rung"
         );
     }
+
+    /// Host-only structural coverage gate: across every non-empty subset of
+    /// `{plain_prefill (c0), plain_media (c1), adapted (c2), plain_decode (c16)}`
+    /// and every `(bucket, patch_rung, RsBody)` combination the scheduler can
+    /// form, every fire must EITHER match an armed key produced by `ARMS` OR be
+    /// explicitly classified as `stated_eager` (adapted or mixed/buffered media)
+    /// — leaving zero `unrecorded` / `sealed_declines` gaps.
+    #[test]
+    fn every_scheduler_composition_is_either_armed_or_stated_eager() {
+        use std::collections::HashSet;
+
+        let buckets = [1u32, 2, 4, 8, 16, 32, 64, 128, 256];
+        let buffered_rungs = [64u32, 256];
+        let patch_points = [64u32, 256];
+        let patch_fold = 4u32;
+        let media = poem_ir::ClassSet::of([1usize]);
+        let eager_classes = poem_ir::ClassSet::of([2usize]);
+        let decoding = poem_ir::ClassSet::of([16usize]);
+
+        let deployment = Deployment {
+            ceiling: 32,
+            decode_top: 32,
+            decode_top_scored: 32,
+            patch_points: patch_points.to_vec(),
+            decoders: vec![16],
+            prefilling: vec![0],
+            drafting: Vec::new(),
+            scored: poem_ir::ClassSet::default(),
+            scored_decode_buckets: Vec::new(),
+            scored_prefill_buckets: Vec::new(),
+            switched: Vec::new(),
+            media: vec![1],
+            wide: vec![16, 0],
+            decoding: decoding.clone(),
+            seats: 64,
+            context: 4096,
+            max_lanes: 64,
+            prefill_lanes: 0,
+            patch_fold,
+            idle: false,
+        };
+
+        // Collect all armed `(bucket, sorted_present_classes, patch_rung, rs)` keys.
+        type ArmedKey = (u32, Vec<u32>, Option<u32>, record::RsBody);
+        let mut armed: HashSet<ArmedKey> = HashSet::new();
+        let record_target =
+            |armed: &mut HashSet<ArmedKey>, bucket: u32, target: &BodySynth, rs: record::RsBody| {
+                let (lanes, _) = target.lanes();
+                let mut classes: Vec<u32> = lanes.iter().map(|&(c, _)| c as u32).collect();
+                classes.sort_unstable();
+                classes.dedup();
+                let patch = match *target {
+                    BodySynth::Tower { patches, .. } => Some(patches),
+                    _ => None,
+                };
+                armed.insert((bucket, classes, patch, rs));
+            };
+
+        for &bucket in &buckets {
+            let mut found = Targets::default();
+            for enumerate in &ARMS {
+                enumerate(&deployment, bucket, &mut found);
+            }
+            for (b, t) in &found.targets {
+                record_target(&mut armed, *b, t, record::RsBody::Folds);
+            }
+            if bucket <= deployment.decode_top {
+                let mut dec = Targets::default();
+                decode_keys(&deployment, bucket, &mut dec);
+                for (b, t) in &dec.targets {
+                    for rs in [record::RsBody::Buffers, record::RsBody::Splits] {
+                        record_target(&mut armed, *b, t, rs);
+                    }
+                }
+            }
+            if buffered_rungs.contains(&bucket) {
+                let mut buf = Targets::default();
+                for enumerate in [prefill_keys, mixed_keys, wide_keys] {
+                    enumerate(&deployment, bucket, &mut buf);
+                }
+                for (b, t) in &buf.targets {
+                    let decodes = t.lanes().0.iter().any(|&(c, _)| decoding.contains(c));
+                    let prompts = t.lanes().0.iter().any(|&(c, _)| !decoding.contains(c));
+                    record_target(&mut armed, *b, t, record::RsBody::Buffers);
+                    if decodes {
+                        record_target(&mut armed, *b, t, record::RsBody::Splits);
+                    }
+                    if prompts {
+                        record_target(&mut armed, *b, t, record::RsBody::Replays);
+                    }
+                }
+            }
+        }
+
+        // Sweep every non-empty class subset the scheduler can pack into a fire.
+        let all_classes = [0u32, 1, 2, 16];
+        for mask in 1usize..(1usize << all_classes.len()) {
+            let present: Vec<u32> = all_classes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &c)| ((mask >> i) & 1 != 0).then_some(c))
+                .collect();
+            let has_media = present.iter().any(|&c| media.contains(c as usize));
+            let decode_only = present.iter().all(|&c| decoding.contains(c as usize));
+            let patch_choices: &[Option<u32>] = if has_media {
+                &[Some(64), Some(256)]
+            } else {
+                &[None]
+            };
+            for &bucket in &buckets {
+                if decode_only && bucket > deployment.decode_top {
+                    continue;
+                }
+                if present.len() > 1 && bucket < present.len() as u32 {
+                    continue;
+                }
+                for &patch in patch_choices {
+                    if let Some(p) = patch
+                        && p.div_ceil(patch_fold).max(1) > bucket
+                    {
+                        continue;
+                    }
+                    let rs_choices: Vec<record::RsBody> = if decode_only {
+                        vec![
+                            record::RsBody::Folds,
+                            record::RsBody::Buffers,
+                            record::RsBody::Splits,
+                        ]
+                    } else if buffered_rungs.contains(&bucket) {
+                        let has_dec = present.iter().any(|&c| decoding.contains(c as usize));
+                        if has_dec {
+                            vec![
+                                record::RsBody::Folds,
+                                record::RsBody::Buffers,
+                                record::RsBody::Splits,
+                                record::RsBody::Replays,
+                            ]
+                        } else {
+                            vec![
+                                record::RsBody::Folds,
+                                record::RsBody::Buffers,
+                                record::RsBody::Replays,
+                            ]
+                        }
+                    } else {
+                        vec![record::RsBody::Folds]
+                    };
+                    for rs in rs_choices {
+                        let stated_eager =
+                            present.iter().any(|&c| eager_classes.contains(c as usize))
+                                || crate::serve::prepare::is_stated_eager_media(
+                                    present.iter().copied(),
+                                    &media,
+                                    rs,
+                                );
+                        let is_armed = armed.contains(&(bucket, present.clone(), patch, rs));
+                        assert!(
+                            is_armed || stated_eager,
+                            "unrecorded fire gap: bucket={bucket} classes={present:?} \
+                             patch={patch:?} rs={rs:?} is neither armed nor stated_eager"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

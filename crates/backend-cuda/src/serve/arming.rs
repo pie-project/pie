@@ -2058,10 +2058,15 @@ mod resolve_coverage_tests {
         let max_rows = 8192u32;
         let decode_top = 32u32;
         // Representative Qwen3.5 / dense model projections: narrow GDN a/b
-        // (n=32, k=1024), square, wide-K, packed gate_up, wide-K down, and
-        // vocab-wide lm_head.
+        // (n=32, k=1024), square, wide-K, packed gate_up, wide-K down,
+        // vocab-wide lm_head, and ViT vision-tower projections (exercised
+        // eagerly by mixed image+decode fires).
         let shapes: &[(u32, u32)] = &[
             (32, 1024),
+            (768, 768),
+            (2304, 768),
+            (3072, 768),
+            (768, 3072),
             (1024, 1024),
             (1024, 2048),
             (6144, 1024),

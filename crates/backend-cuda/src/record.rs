@@ -118,6 +118,10 @@ impl Bodies {
         self.recorder.eager_copy_world();
     }
 
+    pub fn eager_stated(&mut self) {
+        self.recorder.eager_stated();
+    }
+
     /// A serving fire of a load that records bodies walked with none:
     /// counted, and warned of at the first and every power of two after,
     /// so an unrecorded serving path cannot hide.
@@ -152,6 +156,10 @@ impl Recorder {
 
     pub fn eager_copy_world(&mut self) {
         self.bstats.eager_copy_world += 1;
+    }
+
+    pub fn eager_stated(&mut self) {
+        self.bstats.stated_eager += 1;
     }
 }
 

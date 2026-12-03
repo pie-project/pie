@@ -2438,12 +2438,16 @@ impl Shell {
         let snapshots_fit = snapshots.rows.len() <= crate::store::rs::SNAPSHOTS as usize;
         // A fire with an adapted lane is stated eager: it keys no body, and
         // its key past the plain classes is its bucket alone, which names
-        // another composition's.
-        let stated_eager = composition
-            .axis(poem_ir::RowAxis::Tokens)
-            .classes
+        // another composition's. Likewise, a fire mixing a media class with
+        // another token class (e.g. image prefill beside a decoding lane) or
+        // running a media class under non-folding recurrent treatment has no
+        // armed tower body (arming only records standalone folded plain media
+        // compositions in `tower_keys`), so it walks eagerly by statement.
+        let token_classes = &composition.axis(poem_ir::RowAxis::Tokens).classes;
+        let stated_eager = token_classes
             .present_in_order()
-            .any(|class| self.eager_classes.contains(class as usize));
+            .any(|class| self.eager_classes.contains(class as usize))
+            || is_stated_eager_media(token_classes.present_in_order(), &self.media, rs_body);
         let bodied = records_bodies
             && !self.size_force_eager
             && !stated_eager
@@ -2873,9 +2877,51 @@ impl Shell {
     }
 }
 
+/// Whether a fire whose present token classes are `present` and recurrent
+/// treatment is `rs` carries a media class in a combination that arming states
+/// eager: mixed with any other token class (e.g. an image prefill beside a
+/// decoding or text-prefill lane), or with non-folding recurrent state
+/// (`RsBody::Buffers`/`Splits`/`Replays`). Standalone folded plain-media fires
+/// return `false` and replay their armed `BodySynth::Tower` bodies.
+pub(crate) fn is_stated_eager_media(
+    present: impl IntoIterator<Item = u32>,
+    media: &poem_ir::ClassSet,
+    rs: record::RsBody,
+) -> bool {
+    let mut count = 0usize;
+    let mut has_media = false;
+    for class in present {
+        count += 1;
+        if media.contains(class as usize) {
+            has_media = true;
+        }
+    }
+    has_media && (count > 1 || rs != record::RsBody::Folds)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{fold_cell, fold_held, readout_extent};
+    use super::{fold_cell, fold_held, is_stated_eager_media, readout_extent};
+    use crate::record::RsBody;
+
+    #[test]
+    fn mixed_or_buffered_media_fires_are_stated_eager_while_standalone_folded_tower_is_bodied() {
+        let media = poem_ir::ClassSet::of([1usize]);
+        // Standalone folded media fire -> armed tower body (NOT stated eager).
+        assert!(!is_stated_eager_media([1], &media, RsBody::Folds));
+        // Text-only decode / prefill / mixed fires -> armed bodies (NOT stated eager).
+        assert!(!is_stated_eager_media([16], &media, RsBody::Folds));
+        assert!(!is_stated_eager_media([0, 16], &media, RsBody::Folds));
+        assert!(!is_stated_eager_media([0, 16], &media, RsBody::Buffers));
+        // Media + decoding lane (e.g. `b128[c1:128 c16:128]+p256[c1:256]`) -> stated eager.
+        assert!(is_stated_eager_media([1, 16], &media, RsBody::Folds));
+        // Media + text prefill or text prefill + decode -> stated eager.
+        assert!(is_stated_eager_media([0, 1], &media, RsBody::Folds));
+        assert!(is_stated_eager_media([0, 1, 16], &media, RsBody::Folds));
+        // Buffered/split/replay recurrent state with media -> stated eager.
+        assert!(is_stated_eager_media([1], &media, RsBody::Buffers));
+        assert!(is_stated_eager_media([1, 16], &media, RsBody::Replays));
+    }
 
     #[test]
     fn a_fold_cell_states_every_lanes_fold_or_a_fold_a_lane() {

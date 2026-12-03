@@ -1233,6 +1233,18 @@ impl Shell {
             ),
         };
         let media = media_classes(&boot.trace, &compiled);
+        if !media.is_empty() {
+            let named: Vec<String> = media
+                .iter()
+                .map(|class| format!("class {class} (mixed/buffered media)"))
+                .collect();
+            tracing::info!(
+                classes = named.len(),
+                media = ?named,
+                "mixed or buffered media fires run eager, stated at load (standalone folded \
+                 plain media fires replay armed tower bodies)"
+            );
+        }
         let shifted = regions_shifting(&boot.trace, &compiled);
         let lane_shifted = regions_lane_shifting(&boot.trace, &compiled);
         let staging = crate::exports::regions_staging(&boot.trace, &compiled);
