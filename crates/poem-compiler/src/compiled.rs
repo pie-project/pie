@@ -243,6 +243,19 @@ pub struct AxisPlan {
 }
 
 impl CompiledModel {
+    /// The activation arena a load backs for this compile: the larger of the
+    /// carve every fire lays and the one the forking fires lay under stream
+    /// concurrency. The one estimate the load's fits (the fire top, the
+    /// voxel rung) and its reservation all read.
+    #[must_use]
+    pub fn arena_bytes(&self) -> u64 {
+        self.arena_forked
+            .as_ref()
+            .map_or(self.arena.bytes, |forked| {
+                self.arena.bytes.max(forked.bytes)
+            })
+    }
+
     #[must_use]
     pub fn template(&self) -> &[Region] {
         &self.regions

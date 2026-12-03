@@ -598,8 +598,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             poem_compiler::compile_axes(&boot.trace, &budgets_at(&budget, voxels), &profile)
                 .map_err(|e| e.to_string())?;
         let bytes = compiled
-            .arena
-            .bytes
+            .arena_bytes()
             .saturating_add(
                 crate::inputs::attention_workspace_bytes(
                     &budget,
@@ -1281,12 +1280,9 @@ impl Shell {
         }
         // The fires that run the side streams carve their own arena
         // (`CompiledModel::arena_forked`): the larger of the two is what the
-        // pool keeps under its end for a fire's activation.
-        let forked_bytes = compiled
-            .arena_forked
-            .as_ref()
-            .map_or(0, |forked| forked.bytes);
-        let arena_bytes = compiled.arena.bytes.max(forked_bytes);
+        // pool keeps under its end for a fire's activation, as the fits
+        // above priced it (`CompiledModel::arena_bytes`).
+        let arena_bytes = compiled.arena_bytes();
         // What allocates on the device beside the pools allocates before
         // they read the card: the guests' fan streams, and on ROCm what the
         // runtime and its libraries take at their first use. A flat range
