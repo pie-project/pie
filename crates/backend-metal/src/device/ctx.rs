@@ -121,9 +121,6 @@ pub struct Context {
     /// What [`Frame::barrier`] signals and waits on, and the value it last set.
     #[cfg(target_vendor = "apple")]
     barrier: (Retained<ProtocolObject<dyn MTLEvent>>, std::cell::Cell<u64>),
-    /// The timeline each frame's last buffer signals ([`Landed`]).
-    #[cfg(target_vendor = "apple")]
-    landed: Landed,
     /// Buffers kernels reach through an address in another (the pool's
     /// buffers past the first): every compute pass declares them
     /// (`useResource`), so Metal orders their writes and reads as it does a
@@ -193,7 +190,6 @@ impl Context {
                 call: "newEvent",
                 why: "the device would not open an event".to_string(),
             })?;
-            let landed = Landed::open(&device)?;
             let mut context = Context {
                 device,
                 queue,
@@ -204,7 +200,6 @@ impl Context {
                 family,
                 sparse: std::cell::OnceCell::new(),
                 barrier: (barrier, std::cell::Cell::new(0)),
-                landed,
                 indirect: RefCell::new(Vec::new()),
                 empty: std::cell::OnceCell::new(),
             };
@@ -603,58 +598,13 @@ impl Context {
                 committed: RefCell::new(Vec::new()),
                 flushed: RefCell::new(Vec::new()),
                 gate: RefCell::new(None),
-                landed: self.landed.clone(),
+                signalled: None,
             })
         }
         #[cfg(not(target_vendor = "apple"))]
         {
             Err(Fault::Deviceless)
         }
-    }
-}
-
-/// A timeline the GPU signals as the last command of each frame committed
-/// to run on its own ([`Frame::commit_async`]): what a wait on the frame
-/// reads instead of its buffer's completion.
-///
-/// A pipeline stage's buffers were seen reported complete ~750 ms after the
-/// GPU ran their last command, in a fifth of its fires, while an event that
-/// same command signalled was seen at once. Only a frame's last buffer
-/// signals: a signal at the end of every buffer of a TP stage's frame (a
-/// couple of hundred) was seen to hold its GPU back by seconds. A context's
-/// frames commit their last buffers in the order they took their values,
-/// so the timeline only rises.
-#[cfg(target_vendor = "apple")]
-#[derive(Clone)]
-pub(crate) struct Landed {
-    event: Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
-    last: std::sync::Arc<std::sync::atomic::AtomicU64>,
-}
-
-#[cfg(target_vendor = "apple")]
-impl Landed {
-    fn open(device: &Retained<ProtocolObject<dyn MTLDevice>>) -> Result<Landed> {
-        let event = device.newSharedEvent().ok_or(Fault::Device {
-            call: "newSharedEvent",
-            why: "the device would not open the frames' landing timeline".to_string(),
-        })?;
-        Ok(Landed {
-            event,
-            last: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        })
-    }
-
-    /// Has `buffer` (its passes ended) signal the next value as its last
-    /// command; the value.
-    fn stamp(&self, buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> u64 {
-        let value = self.last.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-        buffer.encodeSignalEvent_value(ProtocolObject::from_ref(&*self.event), value);
-        value
-    }
-
-    fn reached(&self, value: u64) -> bool {
-        use objc2_metal::MTLSharedEvent as _;
-        self.event.signaledValue() >= value
     }
 }
 
@@ -691,9 +641,11 @@ pub struct Frame {
     /// ([`crate::tp::Gate::seal`]) once the peers published, not directly.
     #[cfg(target_vendor = "apple")]
     gate: RefCell<Option<std::sync::Arc<crate::tp::Gate>>>,
-    /// The context's landing timeline, which the frame's last buffer signals.
+    /// The shared event and value [`Frame::signal_comm_event`] last had the
+    /// open buffer signal: the frame's landing, where nothing is encoded
+    /// after it ([`Pending`]).
     #[cfg(target_vendor = "apple")]
-    landed: Landed,
+    signalled: Option<(Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>, u64)>,
 }
 
 // SAFETY: a `Frame` is created, encoded into and committed on one thread —
@@ -1002,6 +954,7 @@ impl Frame {
             self.buffer
                 .get_mut()
                 .encodeSignalEvent_value(ProtocolObject::from_ref(&*ev.event), next);
+            self.signalled = Some((ev.event.clone(), next));
         }
         #[cfg(not(target_vendor = "apple"))]
         {
@@ -1285,8 +1238,12 @@ impl Frame {
         #[cfg(target_vendor = "apple")]
         {
             let flushed = std::mem::take(self.flushed.get_mut());
-            self.end_pass();
-            let stamp = self.landed.stamp(self.buffer.get_mut());
+            // The shared event signalled last, nothing encoded after it.
+            let landing = if self.encoder.get_mut().is_none() && self.blit.is_none() {
+                self.signalled.take()
+            } else {
+                None
+            };
             #[cfg(feature = "fault-injection")]
             let injected = FAIL_NEXT.with(|next| next.replace(false));
             if let Some(on_done) = on_done {
@@ -1326,8 +1283,7 @@ impl Frame {
             Ok(Pending {
                 buffer: self.commit_buffer(),
                 flushed,
-                landed: self.landed.clone(),
-                stamp,
+                landing,
                 #[cfg(feature = "fault-injection")]
                 injected,
             })
@@ -1377,11 +1333,13 @@ pub struct Pending {
     /// The heads a flushed frame committed ahead of `buffer`.
     #[cfg(target_vendor = "apple")]
     flushed: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
-    /// The timeline `buffer` signals as its last command, and the value.
+    /// A shared event `buffer` signals as its last command, and the value:
+    /// what a wait reads before the buffer's completion. A pipeline stage's
+    /// buffers were seen reported complete ~750 ms after the GPU ran their
+    /// last command, in a fifth of its fires, while the event that command
+    /// signalled was seen at once.
     #[cfg(target_vendor = "apple")]
-    landed: Landed,
-    #[cfg(target_vendor = "apple")]
-    stamp: u64,
+    landing: Option<(Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>, u64)>,
     /// Answers as failed whatever the device did ([`fail_next_frame`]).
     #[cfg(all(target_vendor = "apple", feature = "fault-injection"))]
     injected: bool,
@@ -1473,7 +1431,14 @@ impl Pending {
     pub fn landed(&self) -> bool {
         #[cfg(target_vendor = "apple")]
         {
-            (!crate::diag::on().landed_unread && self.landed.reached(self.stamp)) || finished(&self.buffer)
+            use objc2_metal::MTLSharedEvent as _;
+            self.landing
+                .as_ref()
+                .is_some_and(|(event, value)| event.signaledValue() >= *value)
+                || matches!(
+                    self.buffer.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                )
         }
         #[cfg(not(target_vendor = "apple"))]
         {
@@ -1524,17 +1489,17 @@ impl Pending {
     pub fn wait(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
-            // The landing timeline, not the buffer's completion (see
-            // [`Landed`]); or the buffer done, as an errored one signals
-            // nothing past its fault.
-            {
-                use objc2_metal::MTLSharedEvent as _;
-                if crate::diag::on().landed_unread {
-                    self.buffer.waitUntilCompleted();
+            // The landing event where the frame signals one (or the buffer
+            // done, as an errored one signals nothing past its fault); else
+            // the buffer's completion.
+            match &self.landing {
+                Some((event, value)) => {
+                    use objc2_metal::MTLSharedEvent as _;
+                    while !self.landed() {
+                        let _ = event.waitUntilSignaledValue_timeoutMS(*value, 10);
+                    }
                 }
-                while !self.landed() {
-                    let _ = self.landed.event.waitUntilSignaledValue_timeoutMS(self.stamp, 10);
-                }
+                None => self.buffer.waitUntilCompleted(),
             }
             #[cfg(feature = "fault-injection")]
             if self.injected {
@@ -1739,13 +1704,4 @@ pub fn host_resident(gpu: u64) -> u64 {
         let _ = gpu;
         0
     }
-}
-
-/// Whether `buffer` reports itself done: completed or errored.
-#[cfg(target_vendor = "apple")]
-fn finished(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
-    matches!(
-        buffer.status(),
-        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-    )
 }
