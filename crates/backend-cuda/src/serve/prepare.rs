@@ -1727,7 +1727,9 @@ impl Shell {
                 seats
                     .iter()
                     .zip(&tables)
-                    .map(|(seat, table)| {
+                    .zip(&kv_less_seats)
+                    .filter(|(_, kv_less)| !**kv_less)
+                    .map(|((seat, table), _)| {
                         let after = u64::from(seat.have).saturating_add(u64::from(seat.rows));
                         let pages = after.div_ceil(page_size).max(1);
                         if table.is_empty() {
@@ -1752,7 +1754,14 @@ impl Shell {
             workspace: 0,
         };
         let mut kv_ranges: Vec<(u64, u64)> = Vec::new();
-        for (seat, table) in seats.iter().zip(&tables).filter(|_| !kv_less) {
+        // A lane that reads no kv (a float lane of a kv model) holds no
+        // pages: it commits none.
+        for ((seat, table), _) in seats
+            .iter()
+            .zip(&tables)
+            .zip(&kv_less_seats)
+            .filter(|(_, lane_kv_less)| !kv_less && !**lane_kv_less)
+        {
             let after = u64::from(seat.have).saturating_add(u64::from(seat.rows));
             let pages = after.div_ceil(page_size).max(1);
             if table.is_empty() {
