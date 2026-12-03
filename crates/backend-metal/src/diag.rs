@@ -56,6 +56,7 @@ pub struct Diagnostics {
     pub prefault: bool,
     pub copy_resident: bool,
     pub keepalive_iters: Option<u32>,
+    pub keepalive_linger_ms: Option<u64>,
     pub window_ceiling: Option<u64>,
     pub streamed_groups: Option<u32>,
     pub streamed_repeat: usize,
@@ -86,6 +87,7 @@ impl Default for Diagnostics {
             prefault: true,
             copy_resident: true,
             keepalive_iters: None,
+            keepalive_linger_ms: None,
             window_ceiling: None,
             streamed_groups: None,
             streamed_repeat: 1,
@@ -197,6 +199,9 @@ impl std::str::FromStr for Diagnostics {
                     diag.kernel_dump = Some(PathBuf::from(value));
                 }
                 "keepalive-iters" => diag.keepalive_iters = Some(number(word, value)?),
+                "keepalive-linger-ms" => {
+                    diag.keepalive_linger_ms = Some(number::<u64>(word, value)?);
+                }
                 "window-ceiling" => {
                     let bytes: u64 = number(word, value)?;
                     if bytes == 0 {
