@@ -439,6 +439,42 @@ pub(super) fn dedup_targets(
     out
 }
 
+/// Sorts the lattice's compositions into the order they are captured in:
+/// every decode body first, then the top bucket's other compositions, then
+/// the rest by kind and bucket (a bucket's folding body before those that
+/// buffer, as the set orders them), a vision tower's compositions last, its
+/// top bucket's first (the warm fire its narrower ones capture cold behind).
+/// A body's replay gaps depend on what the process captured before it, so
+/// the decode bodies the step rate rides on are captured first: captured
+/// after the top bucket's compositions, an L40S one-lane decode's every
+/// kernel-to-kernel gap ran ~0.3 us wider (64 -> 320 ns; Qwen3.5-0.8B c1
+/// 369.6 against 379.5 tok/s, Qwen3-0.6B 444 against 459), its kernels the
+/// same. The order is
+/// kept apart from which compositions the allowance keeps: that is the
+/// set's order (`Shell::rule_rank`), applied by giving back the worst-ranked
+/// capture whenever the bodies pass their allowance (`arm_target`).
+pub(super) fn capture_order(targets: &mut [(u32, BodySynth, Treatment)], top: Option<u32>) {
+    let rank = |kind: Kind| match kind {
+        Kind::Decode => 0u8,
+        Kind::Mixed => 1,
+        Kind::Prefill => 2,
+        Kind::Wide => 3,
+        Kind::Tower => 4,
+        Kind::Idle => 5,
+    };
+    targets.sort_by_key(|(bucket, target, _)| {
+        let at_top = Some(*bucket) == top;
+        let kind = target.kind();
+        (
+            kind != Kind::Decode,
+            !at_top || kind == Kind::Tower,
+            rank(kind),
+            !at_top,
+            *bucket,
+        )
+    });
+}
+
 impl core::fmt::Display for BodySynth {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -641,33 +677,7 @@ impl Shell {
         unfireable.dedup();
         let mut targets = dedup_targets(targets, &self.tiers.plain);
         let top = targets.iter().map(|(bucket, ..)| *bucket).max();
-        // Captured in this order (the top bucket's compositions first, then
-        // by kind and bucket; a bucket's folding body before those that
-        // buffer, as the set orders them): the order bodies are captured in
-        // leaves process-wide state behind that every later graph's
-        // kernel-to-kernel transitions pay for (an L40S decode at one lane
-        // ran 3.4% slower after a capture across kinds by rows), so it is
-        // kept apart from which compositions the allowance keeps: that is
-        // the set's order (`Shell::rule_rank`), applied by giving back the
-        // worst-ranked capture whenever the bodies pass their allowance
-        // (`arm_target`). A vision tower's compositions all follow the
-        // rest, its top bucket's first (the warm fire its narrower ones
-        // capture cold behind): captured ahead of the decode bodies, the
-        // tower's graphs left an L40S one-lane decode's every kernel-to-
-        // kernel gap ~0.3 us wider (Qwen3.5-0.8B c1 2.6% slower).
-        let rank = |kind: Kind| match kind {
-            Kind::Decode => 0u8,
-            Kind::Mixed => 1,
-            Kind::Prefill => 2,
-            Kind::Wide => 3,
-            Kind::Tower => 4,
-            Kind::Idle => 5,
-        };
-        targets.sort_by_key(|(bucket, target, _)| {
-            let at_top = Some(*bucket) == top;
-            let tower = target.kind() == Kind::Tower;
-            (!at_top || tower, rank(target.kind()), !at_top, *bucket)
-        });
+        capture_order(&mut targets, top);
         if targets.is_empty() {
             return None;
         }
@@ -1447,5 +1457,111 @@ mod tests {
         assert_eq!(deduped_sw.len(), 2);
         assert!(matches!(deduped_sw[0].1, BodySynth::Wide { .. }));
         assert!(matches!(deduped_sw[1].1, BodySynth::Idle));
+    }
+
+    #[test]
+    fn capture_order_puts_decode_bodies_first_and_towers_last() {
+        let folds = Treatment {
+            rs: record::RsBody::Folds,
+            shape: 0,
+        };
+        let tower = |rows, patches| BodySynth::Tower {
+            class: 3,
+            rows,
+            images: 1,
+            patches,
+        };
+        let mut targets: Vec<(u32, BodySynth, Treatment)> = vec![
+            (64, tower(64, 64), folds),
+            (
+                16,
+                BodySynth::Prefill {
+                    class: 0,
+                    rows: vec![16],
+                },
+                folds,
+            ),
+            (
+                64,
+                BodySynth::Mixed {
+                    decode: 16,
+                    class: 0,
+                    rows: vec![1],
+                },
+                folds,
+            ),
+            (
+                1,
+                BodySynth::Decode {
+                    lanes: 1,
+                    class: 16,
+                },
+                folds,
+            ),
+            (16, tower(16, 16), folds),
+            (
+                64,
+                BodySynth::Wide {
+                    lanes: vec![(16, 1), (0, 1)],
+                },
+                folds,
+            ),
+            (
+                64,
+                BodySynth::Prefill {
+                    class: 0,
+                    rows: vec![64],
+                },
+                folds,
+            ),
+            (
+                16,
+                BodySynth::Decode {
+                    lanes: 16,
+                    class: 16,
+                },
+                folds,
+            ),
+            (
+                16,
+                BodySynth::Mixed {
+                    decode: 16,
+                    class: 0,
+                    rows: vec![1],
+                },
+                folds,
+            ),
+            (
+                64,
+                BodySynth::Decode {
+                    lanes: 64,
+                    class: 16,
+                },
+                folds,
+            ),
+        ];
+        capture_order(&mut targets, Some(64));
+        let kinds: Vec<Kind> = targets.iter().map(|(_, t, _)| t.kind()).collect();
+        let decodes = kinds.iter().filter(|&&k| k == Kind::Decode).count();
+        assert!(
+            kinds[..decodes].iter().all(|&k| k == Kind::Decode),
+            "every decode body precedes every other kind: {kinds:?}"
+        );
+        let towers = kinds.iter().filter(|&&k| k == Kind::Tower).count();
+        assert!(
+            kinds[kinds.len() - towers..]
+                .iter()
+                .all(|&k| k == Kind::Tower),
+            "towers come last: {kinds:?}"
+        );
+        assert_eq!(
+            targets[kinds.len() - towers].0,
+            64,
+            "the top bucket's tower first"
+        );
+        assert_eq!(
+            targets[decodes].0, 64,
+            "after the decode bodies, the top bucket's compositions"
+        );
     }
 }
