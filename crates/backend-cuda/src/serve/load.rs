@@ -27,6 +27,9 @@ use crate::weights::Weights;
 
 use super::{Boot, Golden, Released, Shell};
 
+/// The most rows one fire may take, as `engine.fire_rows` ranges.
+const MOST_FIRE_ROWS: u32 = 1 << 16;
+
 /// The least `max_forward_tokens` is served at when the card is short: one
 /// prefill chunk a frame, which serves, and under it the halving stops.
 const TOKENS_FLOOR: u32 = 1024;
@@ -133,9 +136,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // lattice to it is a candidate: the fire top (`engine::load::fire_top`)
     // is chosen among them below, that bound and memory its only bounds. A
     // check's load sized for one kind of its fires lays the rungs to their
-    // rows.
+    // rows. A load that seats a voxel axis (a diffusion transformer beside
+    // its text encoder's cache) fires a clip's patches and the lanes grouped
+    // with them in one pass, which no context chunks: stating no rows, its
+    // rungs run to the most a fire may take (`engine.fire_rows`' range), the
+    // estimate and memory choosing among them.
     let prompt_rows = if boot.trace.caches.is_empty() && boot.budget.max_tokens > 0 {
         boot.budget.max_tokens
+    } else if boot.voxels.is_some() && boot.budget.max_tokens == 0 {
+        boot.context.max(MOST_FIRE_ROWS)
     } else {
         boot.context.max(1)
     };
