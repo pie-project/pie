@@ -993,6 +993,24 @@ pub(crate) struct CommSharedEvent {
 // encoding; `Shell` moves across threads only at construction/ownership transfer.
 unsafe impl Send for CommSharedEvent {}
 
+impl CommSharedEvent {
+    /// Blocks until the GPU has signalled the last value encoded; `false`
+    /// past `timeout_ms`.
+    pub(crate) fn host_wait(&self, timeout_ms: u64) -> bool {
+        #[cfg(target_vendor = "apple")]
+        {
+            use objc2_metal::MTLSharedEvent as _;
+            self.event
+                .waitUntilSignaledValue_timeoutMS(self.value.get(), timeout_ms)
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = timeout_ms;
+            true
+        }
+    }
+}
+
 impl Context {
     /// Allocates a monotonic `MTLSharedEvent` for collective staging sync on
     /// Apple Silicon (`None` off-Apple).

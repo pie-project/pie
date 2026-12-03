@@ -3645,6 +3645,20 @@ impl engine::frame::Shell for Shell {
                 });
                 flag
             });
+            // `send-on-event`: the sends go once the GPU signals the staging
+            // copies landed, not once the frame's buffer reports complete.
+            let mut event_host = 0u128;
+            if crate::diag::on().send_on_event
+                && let Some(ev) = self.comm_event.as_ref()
+                && ev.host_wait(60_000)
+            {
+                event_host = host_us();
+                let sent_early = self.flush_host_comm_post(&post_sends);
+                if let Err(fault) = sent_early {
+                    self.handles.rewind();
+                    return Err(fault);
+                }
+            }
             let waited = pending.wait();
             if let Some(flag) = &watchdog {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3664,14 +3678,19 @@ impl engine::frame::Shell for Shell {
                     )
                 })
                 .collect();
-            let sent = waited.and_then(|()| self.flush_host_comm_post(&post_sends));
+            let sent = if event_host > 0 {
+                waited
+            } else {
+                waited.and_then(|()| self.flush_host_comm_post(&post_sends))
+            };
             fire_trace(|| {
                 format!(
-                    "post-sends committed={committed} device-done={done} sent={} host: gpu-start+{} gpu-end+{} woke+{} buffers {}",
+                    "post-sends committed={committed} device-done={done} sent={} host: gpu-start+{} gpu-end+{} woke+{} event+{} buffers {}",
                     wall(),
                     i128::from(gpu_start) - committed_host as i128,
                     i128::from(gpu_end) - committed_host as i128,
                     done_host as i128 - committed_host as i128,
+                    event_host as i128 - committed_host as i128,
                     spans.join(" "),
                 )
             });
