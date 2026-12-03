@@ -1161,7 +1161,9 @@ impl VmPool {
             return Ok(false);
         }
         let next = self.committed_segments + 1;
+        let since = std::time::Instant::now();
         engine.commit_segments(next)?;
+        tracing::debug!(to = next, ms = since.elapsed().as_secs_f64() * 1e3, "segment committed");
         self.committed_segments = next;
         Ok(true)
     }
@@ -2373,6 +2375,13 @@ impl VmPool {
         if target_chunks == self.budget_chunks {
             return Ok(false);
         }
+        tracing::info!(
+            from = self.budget_chunks,
+            to = target_chunks,
+            room = ?host_room,
+            committed_segments = self.committed_segments,
+            "pressure tick moves the budget"
+        );
         self.apply_effective_budget(engine, target_chunks, pressure, host_room, events)?;
         Ok(true)
     }
@@ -2441,7 +2450,15 @@ impl VmPool {
             }
             if releasable > 0 {
                 let target = self.committed_segments.saturating_sub(releasable);
-                if engine.release_segments(target).is_ok() {
+                let since = std::time::Instant::now();
+                let released = engine.release_segments(target);
+                tracing::info!(
+                    from = self.committed_segments,
+                    to = target,
+                    ms = since.elapsed().as_secs_f64() * 1e3,
+                    "segments released"
+                );
+                if released.is_ok() {
                     self.committed_segments = target;
                 }
             }
