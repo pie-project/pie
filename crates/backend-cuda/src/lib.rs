@@ -335,9 +335,10 @@ mod tests {
                         .flatten()?;
                     let decl = covered.values.get(value.0 as usize)?;
                     match (&decl.def, &decl.ty) {
-                        (poem_ir::Def::Op(_) | poem_ir::Def::Input(_), poem_ir::Ty::Tensor { dtype, .. }) => {
-                            Some(*dtype)
-                        }
+                        (
+                            poem_ir::Def::Op(_) | poem_ir::Def::Input(_),
+                            poem_ir::Ty::Tensor { dtype, .. },
+                        ) => Some(*dtype),
                         _ => None,
                     }
                 };
@@ -346,7 +347,8 @@ mod tests {
                     .iter()
                     .flat_map(|cover| &cover.candidates)
                     .filter(|cand| {
-                        !cand.may_decline && matches!(cand.guard, poem_ir::RealizeGuard::Unconditional)
+                        !cand.may_decline
+                            && matches!(cand.guard, poem_ir::RealizeGuard::Unconditional)
                     })
                     .filter_map(|cand| {
                         let poem_ir::Binding::Pack(id) = cand.binding else {
@@ -378,7 +380,10 @@ mod tests {
             .into_iter()
             .flatten()
             .collect();
-        assert!(unfit.is_empty(), "bound with no variant for its dtypes: {unfit:?}");
+        assert!(
+            unfit.is_empty(),
+            "bound with no variant for its dtypes: {unfit:?}"
+        );
     }
 
     /// Every cover symbol this backend's rules form on a catalog deployment is
