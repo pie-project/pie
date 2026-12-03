@@ -373,6 +373,10 @@ pub mod clock {
     pub static BOOK_NS: AtomicU64 = AtomicU64::new(0);
     pub static COPY_NS: AtomicU64 = AtomicU64::new(0);
     pub static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// The file reads inside the copy (summed over fill threads), and the
+    /// bytes they read.
+    pub static READ_NS: AtomicU64 = AtomicU64::new(0);
+    pub static READ_BYTES: AtomicU64 = AtomicU64::new(0);
     pub static PP_NS: AtomicU64 = AtomicU64::new(0);
     pub static PP_N: AtomicU64 = AtomicU64::new(0);
     /// Sparse mapping operations issued, and mapping-queue flushes (with
@@ -385,16 +389,16 @@ pub mod clock {
         n.fetch_add(1, Relaxed);
     }
     pub fn reset() {
-        for a in [&SYNC_NS, &SYNC_N, &FILL_NS, &FILL_N, &COLL_NS, &COLL_N, &ROWS_NS, &ROWS_N, &PP_NS, &PP_N, &NET_NS, &NET_N, &BOOK_NS, &COPY_NS, &COPY_BYTES, &MAP_N, &MAPF_NS, &MAPF_N] {
+        for a in [&SYNC_NS, &SYNC_N, &FILL_NS, &FILL_N, &COLL_NS, &COLL_N, &ROWS_NS, &ROWS_N, &PP_NS, &PP_N, &NET_NS, &NET_N, &BOOK_NS, &COPY_NS, &COPY_BYTES, &READ_NS, &READ_BYTES, &MAP_N, &MAPF_NS, &MAPF_N] {
             a.store(0, Relaxed);
         }
     }
     pub fn line() -> String {
         let ms = |a: &AtomicU64| a.load(Relaxed) as f64 / 1e6;
         format!(
-            "clock sync={:.1}ms/{} fill={:.1}ms/{} coll={:.1}ms/{} net={:.1}ms/{} book={:.1}ms copy={:.1}ms/{}MB rows={:.1}ms/{} pp={:.1}ms/{} map={} mapflush={:.1}ms/{}",
+            "clock sync={:.1}ms/{} fill={:.1}ms/{} coll={:.1}ms/{} net={:.1}ms/{} book={:.1}ms copy={:.1}ms/{}MB read={:.1}ms/{}MB rows={:.1}ms/{} pp={:.1}ms/{} map={} mapflush={:.1}ms/{}",
             ms(&SYNC_NS), SYNC_N.load(Relaxed), ms(&FILL_NS), FILL_N.load(Relaxed),
-            ms(&COLL_NS), COLL_N.load(Relaxed), ms(&NET_NS), NET_N.load(Relaxed), ms(&BOOK_NS), ms(&COPY_NS), COPY_BYTES.load(Relaxed) >> 20, ms(&ROWS_NS), ROWS_N.load(Relaxed), ms(&PP_NS), PP_N.load(Relaxed),
+            ms(&COLL_NS), COLL_N.load(Relaxed), ms(&NET_NS), NET_N.load(Relaxed), ms(&BOOK_NS), ms(&COPY_NS), COPY_BYTES.load(Relaxed) >> 20, ms(&READ_NS), READ_BYTES.load(Relaxed) >> 20, ms(&ROWS_NS), ROWS_N.load(Relaxed), ms(&PP_NS), PP_N.load(Relaxed),
             MAP_N.load(Relaxed), ms(&MAPF_NS), MAPF_N.load(Relaxed)
         )
     }
