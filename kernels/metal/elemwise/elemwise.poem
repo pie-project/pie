@@ -1804,7 +1804,8 @@ def _metal_hc_shifted(call, dev, folds):
     fan = call.attr("streams", 0)
     hidden = call.cols("y")
     wide = call.cols(streams_slot)
-    if fan <= 0 or fan > 8 or hidden <= 0 or wide != fan * hidden:
+    # The kernels unroll over four streams (hc.metal's `HC_PRE_M`).
+    if fan != 4 or hidden <= 0 or wide != fan * hidden:
         return None
     mix_hc = 2 * fan + fan * fan
     if call.cols("mixes") != mix_hc or call.rows("plane") != mix_hc or call.cols("plane") != wide:

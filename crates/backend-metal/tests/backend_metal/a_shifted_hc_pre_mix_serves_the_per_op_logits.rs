@@ -1,12 +1,14 @@
 #![cfg(target_vendor = "apple")]
 
-//! DeepSeek-V4.1-Flash's miniature (its first two layers, the second an
-//! Engram layer) forms its Single-Pass mHC pre-mixes as fused ops
-//! (`fused.hc_fold_pre_shifted` past a sublayer's fold,
-//! `fused.hc_pre_shifted` past the Engram's write), and serves, bit for bit,
-//! the logits the per-op kernels serve with both turned off by the device
+//! DeepSeek-V4.1-Flash's miniature (its first layer: its MLP's pre-mix is
+//! a Single-Pass one, past the attention's fold) forms
+//! `fused.hc_fold_pre_shifted` (and under it `fused.hc_pre_shifted`, what
+//! runs where the fold's cover declines), and serves, bit for bit, the
+//! logits the per-op kernels serve with both turned off by the device
 //! profile (`fuse.*`): a prompt (more rows than the fused ops take, so the
-//! per-op kernels' in both loads) and greedy decodes on the fused ops.
+//! per-op kernels' in both loads) and greedy decodes on the fused ops. (The
+//! second layer, an Engram one, makes a fixture past what a test's disk
+//! holds.)
 
 use std::collections::BTreeMap;
 
@@ -91,29 +93,29 @@ fn a_shifted_hc_pre_mix_serves_the_per_op_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    // The miniature's first two layers, its dense planes bf16 and its
-    // experts MXFP4.
+    // The miniature's first layer, its dense planes bf16 and its experts
+    // MXFP4.
     let model = "dsv41-flash-mini";
     let deploy = poem::star::Deploy {
         weights: vec![Dtype::Bf16.into(), Dtype::Mxfp4.into()],
-        layers: Some(2),
+        layers: Some(1),
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
     };
     let trace = poem_compiler::catalog::package_of(model)
         .expect("the model is listed")
         .trace(model, &deploy, model, Platform::Metal)
-        .unwrap_or_else(|why| panic!("`{model}` traces two layers: {why:#}"));
-    let fixture = deployed_fixture_of(trace, "dsv41-flash-mini-l2-bf16-mxfp4");
+        .unwrap_or_else(|why| panic!("`{model}` traces one layer: {why:#}"));
+    let fixture = deployed_fixture_of(trace, "dsv41-flash-mini-l1-bf16-mxfp4");
 
     let profiles = Profiles::new("shifted-hc-pre-mix");
     let mut shell = load_stored(&fixture, CONTEXT, None, &profiles);
     let fused = serve(&mut shell, &fixture);
     drop(shell);
-    // Layer 0's MLP and layer 1's: past a fold, each over the pre-mix alone
-    // (what runs where the fold's cover declines); layer 1's attention: past
-    // the Engram's write. Layer 0's attention has no previous mixes.
+    // The MLP's: past the attention's fold, over the pre-mix alone too (what
+    // runs where the fold's cover declines). The attention's pre-mix has no
+    // previous mixes.
     let counts = |profiles: &Profiles| SHIFTED.map(|s| formed(&fixture.trace, profiles, s));
-    assert_eq!(counts(&profiles), [2, 3], "the fused load's pre-mixes");
+    assert_eq!(counts(&profiles), [1, 1], "the fused load's pre-mixes");
 
     turn_off(&profiles);
     assert_eq!(counts(&profiles), [0, 0], "the per-op load's pre-mixes");

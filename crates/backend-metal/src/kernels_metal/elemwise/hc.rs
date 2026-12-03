@@ -271,6 +271,10 @@ pub fn fold(
     )
 }
 
+/// The streams `fold_norm_project` and `gates_shifted_norm` serve (hc.metal's
+/// `HC_PRE_M`).
+const PRE_STREAMS: u32 = 4;
+
 /// The fold a Single-Pass pre-mix opens on: the sublayer output `x` folded
 /// into the streams by the previous gates, landed in `folded`.
 #[derive(Clone, Copy)]
@@ -301,10 +305,13 @@ pub fn fold_norm_project(
         "hc_norm_project_bfloat16"
     } });
     let wide = nonzero(OP, "the stream row", streams.width)?;
-    if stream_count == 0 || stream_count > MAX_HC_MULT || !wide.is_multiple_of(stream_count) {
+    if stream_count != PRE_STREAMS || !wide.is_multiple_of(stream_count) {
         return Err(refuse(
             OP,
-            format!("a {wide}-wide row is not {stream_count} whole streams"),
+            format!(
+                "a {wide}-wide row of {stream_count} streams; the kernel folds \
+                 {PRE_STREAMS} whole streams"
+            ),
         ));
     }
     let mix_hc = 2 * stream_count + stream_count * stream_count;

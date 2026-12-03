@@ -136,6 +136,58 @@ template <int BLOCK>
 instantiate_hc_project(256)
 
 
+// The combine gate's Sinkhorn normalization over `MM` streams: a row
+// softmax plus `hc_eps`, a column normalization, and `iters - 1` more row
+// and column normalizations, lane `tid < MM` a row, then a column, of
+// `comb` (threadgroup memory, row-major). `hc_gates` and
+// `hc_gates_shifted_norm` both run it, so their gates agree bit for bit.
+// ONE_SIMD: only the first simdgroup calls it.
+template <int MM, bool ONE_SIMD>
+METAL_FUNC void hc_sinkhorn(threadgroup float* comb, int tid, float hc_eps, int iters) {
+  auto step = [] {
+    if (ONE_SIMD) {
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  };
+  if (tid < MM) {
+    float max_v = -INFINITY;
+    for (int j = 0; j < MM; ++j) max_v = max(max_v, comb[tid * MM + j]);
+    float sum = 0.0f;
+    for (int j = 0; j < MM; ++j) {
+      comb[tid * MM + j] = precise::exp(comb[tid * MM + j] - max_v);
+      sum += comb[tid * MM + j];
+    }
+    for (int j = 0; j < MM; ++j) comb[tid * MM + j] = comb[tid * MM + j] / sum + hc_eps;
+  }
+  step();
+  if (tid < MM) {
+    float col_sum = 0.0f;
+    for (int i = 0; i < MM; ++i) col_sum += comb[i * MM + tid];
+    col_sum += hc_eps;
+    for (int i = 0; i < MM; ++i) comb[i * MM + tid] = comb[i * MM + tid] / col_sum;
+  }
+  step();
+  for (int iter = 0; iter < iters - 1; ++iter) {
+    if (tid < MM) {
+      float row_sum = 0.0f;
+      for (int j = 0; j < MM; ++j) row_sum += comb[tid * MM + j];
+      row_sum += hc_eps;
+      for (int j = 0; j < MM; ++j) comb[tid * MM + j] = comb[tid * MM + j] / row_sum;
+    }
+    step();
+    if (tid < MM) {
+      float col_sum = 0.0f;
+      for (int i = 0; i < MM; ++i) col_sum += comb[i * MM + tid];
+      col_sum += hc_eps;
+      for (int i = 0; i < MM; ++i) comb[i * MM + tid] = comb[i * MM + tid] / col_sum;
+    }
+    step();
+  }
+}
+
+
 template <typename T, int BLOCK>
 [[kernel]] void hc_gates(
     const device float* mixes    [[buffer(0)]],
@@ -204,32 +256,18 @@ template <typename T, int BLOCK>
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (tid < M) {
-    float max_v = -INFINITY;
-    for (int j = 0; j < M; ++j) max_v = max(max_v, comb[tid * M + j]);
-    float sum = 0.0f;
-    for (int j = 0; j < M; ++j) {
-      comb[tid * M + j] = precise::exp(comb[tid * M + j] - max_v);
-      sum += comb[tid * M + j];
-    }
-    for (int j = 0; j < M; ++j) comb[tid * M + j] = comb[tid * M + j] / sum + hc_eps;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (tid < M) {
-    float col_sum = 0.0f;
-    for (int i = 0; i < M; ++i) col_sum += comb[i * M + tid];
-    col_sum += hc_eps;
-    for (int i = 0; i < M; ++i) comb[i * M + tid] = comb[i * M + tid] / col_sum;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  for (int iter = 0; iter < sinkhorn_iters - 1; ++iter) {
+  if (M == 4) {
+    hc_sinkhorn<4, false>(comb, tid, hc_eps, sinkhorn_iters);
+  } else {
     if (tid < M) {
-      float row_sum = 0.0f;
-      for (int j = 0; j < M; ++j) row_sum += comb[tid * M + j];
-      row_sum += hc_eps;
-      for (int j = 0; j < M; ++j) comb[tid * M + j] = comb[tid * M + j] / row_sum;
+      float max_v = -INFINITY;
+      for (int j = 0; j < M; ++j) max_v = max(max_v, comb[tid * M + j]);
+      float sum = 0.0f;
+      for (int j = 0; j < M; ++j) {
+        comb[tid * M + j] = precise::exp(comb[tid * M + j] - max_v);
+        sum += comb[tid * M + j];
+      }
+      for (int j = 0; j < M; ++j) comb[tid * M + j] = comb[tid * M + j] / sum + hc_eps;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -240,6 +278,24 @@ template <typename T, int BLOCK>
       for (int i = 0; i < M; ++i) comb[i * M + tid] = comb[i * M + tid] / col_sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int iter = 0; iter < sinkhorn_iters - 1; ++iter) {
+      if (tid < M) {
+        float row_sum = 0.0f;
+        for (int j = 0; j < M; ++j) row_sum += comb[tid * M + j];
+        row_sum += hc_eps;
+        for (int j = 0; j < M; ++j) comb[tid * M + j] = comb[tid * M + j] / row_sum;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (tid < M) {
+        float col_sum = 0.0f;
+        for (int i = 0; i < M; ++i) col_sum += comb[i * M + tid];
+        col_sum += hc_eps;
+        for (int i = 0; i < M; ++i) comb[i * M + tid] = comb[i * M + tid] / col_sum;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
   }
 
   if (tid < M * M && gid.y == 0) {
@@ -372,21 +428,39 @@ instantiate_hc_fold(bfloat16, bfloat)
 // the pre-mixed row) -> `rms_single_row`.
 // ---------------------------------------------------------------------------
 
+// The streams' count the fused pre-mix serves (DeepSeek-V4.1's), at compile
+// time: every per-element loop unrolls and the fold's coefficients index
+// threadgroup memory, not a spilled array.
+constant constexpr int HC_PRE_M = 4;
+// The elements a lane loads ahead of summing them: its loads in flight
+// together, its sums still one after another in `hc_rmsnorm_f32`'s and
+// `hc_project`'s order.
+constant constexpr int HC_PRE_BATCH = 20;
+// The positions a lane holds a stream's elements at in registers on the
+// fast path: a 5120-wide stream at 256 threads. Another width takes the
+// batched loop, the same sums, slower.
+constant constexpr int HC_PRE_SPAN = 20;
+// The runs of `N_READS` a lane norms the pre-mixed row in, held in
+// registers (a 5120-wide row at 256 threads).
+constant constexpr int HC_PRE_GROUPS = 5;
+
 // The `d`th element of row `n`'s streams: the fold of the sublayer output `x`
-// into `residual` as `hc_fold` lands it (rounded to `T`), or the stream
-// element as it stands.
+// into `residual` as `hc_fold` lands it (rounded to `T`; `coef` the combine
+// gate, then the post gate), or the stream element as it stands.
 template <typename T, bool FOLD>
 METAL_FUNC float hc_stream_at(
-    const device T* x_n, const device T* res_n,
-    const device float* post_n, const device float* comb_n,
-    int M, int H, uint d) {
+    const device T* x_n, const device T* res_n, threadgroup const float* coef,
+    uint H, uint d) {
   if (!FOLD) return float(res_n[d]);
-  const int j = int(d) / H;
-  const int h = int(d) - j * H;
-  float acc = post_n[j] * float(x_n[h]);
-  for (int i = 0; i < M; ++i) {
-    acc += comb_n[i * M + j] * float(res_n[size_t(i) * size_t(H) + size_t(h)]);
-  }
+  const uint j = d / H;
+  const uint h = d - j * H;
+  const float x_h = float(x_n[h]);
+  float r[HC_PRE_M];
+#pragma unroll
+  for (int i = 0; i < HC_PRE_M; ++i) r[i] = float(res_n[size_t(i) * size_t(H) + size_t(h)]);
+  float acc = coef[HC_PRE_M * HC_PRE_M + j] * x_h;
+#pragma unroll
+  for (int i = 0; i < HC_PRE_M; ++i) acc += coef[i * HC_PRE_M + int(j)] * r[i];
   return float(T(acc));
 }
 
@@ -411,22 +485,119 @@ template <typename T, int BLOCK, bool FOLD>
     uint lid        [[thread_position_in_threadgroup]],
     uint simd_lane  [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  if (M > HC_MAX_MULT) return;
+  if (M != HC_PRE_M) return;
   threadgroup float partials[32];
   threadgroup float inv_rms[1];
+  threadgroup float coef[HC_PRE_M * HC_PRE_M + HC_PRE_M];
 
   const int o = int(gid) % mix_hc;
   const int n = int(gid) / mix_hc;
-  const uint dim = uint(M) * uint(H);
+  const uint width = uint(H);
+  const uint dim = uint(HC_PRE_M) * width;
   const device T* x_n = FOLD ? x + size_t(n) * size_t(H) : x;
   const device T* res_n = residual + size_t(n) * size_t(dim);
-  const device float* post_n = FOLD ? post_in + size_t(n) * size_t(M) : post_in;
-  const device float* comb_n = FOLD ? comb_in + size_t(n) * size_t(M) * size_t(M) : comb_in;
+  if (FOLD && lid < uint(HC_PRE_M * HC_PRE_M + HC_PRE_M)) {
+    coef[lid] = lid < uint(HC_PRE_M * HC_PRE_M)
+        ? comb_in[size_t(n) * size_t(HC_PRE_M * HC_PRE_M) + lid]
+        : post_in[size_t(n) * size_t(HC_PRE_M) + lid - uint(HC_PRE_M * HC_PRE_M)];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  constexpr uint STRIDE = uint(BLOCK) * uint(HC_PRE_BATCH);
+  const device float* w = plane + size_t(o) * size_t(dim);
+  device T* out_n = folded + size_t(n) * size_t(dim);
+  const bool lands = FOLD && o == 0;
+
+  if (width == uint(BLOCK) * uint(HC_PRE_SPAN)) {
+    // A lane's elements (`d = lid + BLOCK * k`, in that order) are its
+    // HC_PRE_SPAN positions in each stream, stream by stream: folded once
+    // into registers, from one load of `x` and of each stream a position,
+    // and held for both sums.
+    float v[HC_PRE_M][HC_PRE_SPAN];
+#pragma unroll
+    for (int k = 0; k < HC_PRE_SPAN; ++k) {
+      {
+        const uint h = lid + uint(k) * uint(BLOCK);
+        if (FOLD) {
+          const float x_h = float(x_n[h]);
+          float r[HC_PRE_M];
+#pragma unroll
+          for (int i = 0; i < HC_PRE_M; ++i) r[i] = float(res_n[size_t(i) * size_t(width) + h]);
+#pragma unroll
+          for (int j = 0; j < HC_PRE_M; ++j) {
+            float acc = coef[HC_PRE_M * HC_PRE_M + j] * x_h;
+#pragma unroll
+            for (int i = 0; i < HC_PRE_M; ++i) acc += coef[i * HC_PRE_M + j] * r[i];
+            v[j][k] = float(T(acc));
+          }
+        } else {
+#pragma unroll
+          for (int j = 0; j < HC_PRE_M; ++j) v[j][k] = float(res_n[size_t(j) * size_t(width) + h]);
+        }
+      }
+    }
+    float local = 0.0f;
+#pragma unroll
+    for (int j = 0; j < HC_PRE_M; ++j) {
+#pragma unroll
+      for (int k = 0; k < HC_PRE_SPAN; ++k) {
+        local = fma(v[j][k], v[j][k], local);
+      }
+    }
+    local = simd_sum(local);
+    if (simd_group == 0) partials[simd_lane] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_lane == 0) partials[simd_group] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) {
+      const float total = simd_sum(partials[simd_lane]);
+      if (simd_lane == 0) inv_rms[0] = precise::rsqrt(total / float(dim) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float s = inv_rms[0];
+
+    float dot = 0.0f;
+#pragma unroll
+    for (int j = 0; j < HC_PRE_M; ++j) {
+      float wv[HC_PRE_SPAN];
+#pragma unroll
+      for (int k = 0; k < HC_PRE_SPAN; ++k) {
+        wv[k] = w[size_t(j) * size_t(width) + lid + uint(k) * uint(BLOCK)];
+      }
+#pragma unroll
+      for (int k = 0; k < HC_PRE_SPAN; ++k) {
+        {
+          const uint d = uint(j) * width + lid + uint(k) * uint(BLOCK);
+          if (lands) out_n[d] = T(v[j][k]);
+          const float normed = v[j][k] * s;
+          dot = fma(normed, wv[k], dot);
+        }
+      }
+    }
+    dot = simd_sum(dot);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) partials[simd_lane] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_lane == 0) partials[simd_group] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) {
+      const float total = simd_sum(partials[simd_lane]);
+      if (simd_lane == 0) mixes[size_t(n) * size_t(mix_hc) + size_t(o)] = total;
+    }
+    return;
+  }
 
   float local = 0.0f;
-  for (uint d = lid; d < dim; d += BLOCK) {
-    const float v = hc_stream_at<T, FOLD>(x_n, res_n, post_n, comb_n, M, H, d);
-    local += v * v;
+  for (uint at = lid; at < dim; at += STRIDE) {
+    float v[HC_PRE_BATCH];
+#pragma unroll
+    for (int b = 0; b < HC_PRE_BATCH; ++b) {
+      const uint d = at + uint(b) * uint(BLOCK);
+      v[b] = d < dim ? hc_stream_at<T, FOLD>(x_n, res_n, coef, width, d) : 0.0f;
+    }
+#pragma unroll
+    for (int b = 0; b < HC_PRE_BATCH; ++b) {
+      if (at + uint(b) * uint(BLOCK) < dim) local += v[b] * v[b];
+    }
   }
   local = simd_sum(local);
   if (simd_group == 0) partials[simd_lane] = 0.0f;
@@ -440,15 +611,25 @@ template <typename T, int BLOCK, bool FOLD>
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float s = inv_rms[0];
 
-  const device float* w = plane + size_t(o) * size_t(dim);
-  device T* out_n = folded + size_t(n) * size_t(dim);
-  const bool lands = FOLD && o == 0;
   float dot = 0.0f;
-  for (uint d = lid; d < dim; d += BLOCK) {
-    const float v = hc_stream_at<T, FOLD>(x_n, res_n, post_n, comb_n, M, H, d);
-    if (lands) out_n[d] = T(v);
-    const float normed = v * s;
-    dot += normed * w[d];
+  for (uint at = lid; at < dim; at += STRIDE) {
+    float v[HC_PRE_BATCH];
+    float wv[HC_PRE_BATCH];
+#pragma unroll
+    for (int b = 0; b < HC_PRE_BATCH; ++b) {
+      const uint d = at + uint(b) * uint(BLOCK);
+      v[b] = d < dim ? hc_stream_at<T, FOLD>(x_n, res_n, coef, width, d) : 0.0f;
+      wv[b] = d < dim ? w[d] : 0.0f;
+    }
+#pragma unroll
+    for (int b = 0; b < HC_PRE_BATCH; ++b) {
+      const uint d = at + uint(b) * uint(BLOCK);
+      if (d < dim) {
+        if (lands) out_n[d] = T(v[b]);
+        const float normed = v[b] * s;
+        dot += normed * wv[b];
+      }
+    }
   }
   dot = simd_sum(dot);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -545,52 +726,20 @@ template <typename T>
 
   if (gid % 2 == 1) {
     // The gates: one simdgroup, its lanes in step.
-    if (simd_group != 0) return;
-    const int mix_hc = M * 2 + M * M;
+    if (simd_group != 0 || M != HC_PRE_M) return;
+    constexpr int MM = HC_PRE_M;
+    const int mix_hc = MM * 2 + MM * MM;
     const device float* row = mixes + size_t(n) * size_t(mix_hc);
-    if (tid < M) {
-      const float logit = row[M + tid] * scale[1] + base[M + tid];
-      post_mix[size_t(n) * size_t(M) + size_t(tid)] =
+    if (tid < MM) {
+      const float logit = row[MM + tid] * scale[1] + base[MM + tid];
+      post_mix[size_t(n) * size_t(MM) + size_t(tid)] =
           1.0f / (1.0f + precise::exp(-logit)) * hc_post_alpha;
     }
-    if (tid < M * M) {
-      comb[tid] = row[2 * M + tid] * scale[2] + base[2 * M + tid];
+    if (tid < MM * MM) {
+      comb[tid] = row[2 * MM + tid] * scale[2] + base[2 * MM + tid];
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < M) {
-      float max_v = -INFINITY;
-      for (int j = 0; j < M; ++j) max_v = max(max_v, comb[tid * M + j]);
-      float sum = 0.0f;
-      for (int j = 0; j < M; ++j) {
-        comb[tid * M + j] = precise::exp(comb[tid * M + j] - max_v);
-        sum += comb[tid * M + j];
-      }
-      for (int j = 0; j < M; ++j) comb[tid * M + j] = comb[tid * M + j] / sum + hc_eps;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < M) {
-      float col_sum = 0.0f;
-      for (int i = 0; i < M; ++i) col_sum += comb[i * M + tid];
-      col_sum += hc_eps;
-      for (int i = 0; i < M; ++i) comb[i * M + tid] = comb[i * M + tid] / col_sum;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (int iter = 0; iter < sinkhorn_iters - 1; ++iter) {
-      if (tid < M) {
-        float row_sum = 0.0f;
-        for (int j = 0; j < M; ++j) row_sum += comb[tid * M + j];
-        row_sum += hc_eps;
-        for (int j = 0; j < M; ++j) comb[tid * M + j] = comb[tid * M + j] / row_sum;
-      }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      if (tid < M) {
-        float col_sum = 0.0f;
-        for (int i = 0; i < M; ++i) col_sum += comb[i * M + tid];
-        col_sum += hc_eps;
-        for (int i = 0; i < M; ++i) comb[i * M + tid] = comb[i * M + tid] / col_sum;
-      }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    hc_sinkhorn<MM, true>(comb, tid, hc_eps, sinkhorn_iters);
     if (tid < M * M) {
       comb_mix[size_t(n) * size_t(M) * size_t(M) + size_t(tid)] = comb[tid];
     }
@@ -607,6 +756,66 @@ template <typename T>
   const device T* res_n = streams + size_t(n) * size_t(M) * size_t(H);
   const uint axis = uint(H);
   const uint span = tg_size * uint(N_READS);
+
+  if (M == HC_PRE_M && axis == span * uint(HC_PRE_GROUPS)) {
+    // A lane's `HC_PRE_GROUPS` runs of the pre-mixed row, mixed once from
+    // the streams into registers and held for both passes.
+    float g[HC_PRE_M];
+#pragma unroll
+    for (int i = 0; i < HC_PRE_M; ++i) g[i] = pre[i];
+    T xs[HC_PRE_GROUPS][N_READS];
+#pragma unroll
+    for (int q = 0; q < HC_PRE_GROUPS; ++q) {
+      const uint start = lid * uint(N_READS) + uint(q) * span;
+      float r[N_READS][HC_PRE_M];
+#pragma unroll
+      for (int k = 0; k < N_READS; ++k) {
+#pragma unroll
+        for (int i = 0; i < HC_PRE_M; ++i) {
+          r[k][i] = float(res_n[size_t(i) * size_t(axis) + size_t(start + uint(k))]);
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < N_READS; ++k) {
+        float mixed = 0.0f;
+#pragma unroll
+        for (int i = 0; i < HC_PRE_M; ++i) mixed += g[i] * r[k][i];
+        xs[q][k] = T(mixed);
+      }
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int q = 0; q < HC_PRE_GROUPS; ++q) {
+      float lane = 0.0f;
+#pragma unroll
+      for (int i = 0; i < N_READS; ++i) {
+        const float xi = float(xs[q][i]);
+        lane += xi * xi;
+      }
+      acc += lane;
+    }
+    acc = simd_sum(acc);
+    if (simd_group == 0) partials[simd_lane] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_lane == 0) partials[simd_group] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    acc = simd_sum(partials[simd_lane]);
+    const float inv = precise::rsqrt(acc / float(axis) + norm_eps);
+
+    device T* out = y + size_t(n) * size_t(H);
+#pragma unroll
+    for (int q = 0; q < HC_PRE_GROUPS; ++q) {
+      const uint start = lid * uint(N_READS) + uint(q) * span;
+#pragma unroll
+      for (int i = 0; i < N_READS; ++i) {
+        const uint h = start + uint(i);
+        const T wv = T(1.0f * float(weight[h]));
+        out[h] = wv * static_cast<T>(xs[q][i] * inv);
+      }
+    }
+    return;
+  }
+
   float acc = 0.0f;
   for (uint start = lid * uint(N_READS); start < axis; start += span) {
     T xs[N_READS];
