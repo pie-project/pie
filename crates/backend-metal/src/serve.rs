@@ -2447,6 +2447,16 @@ impl Shell {
         if self.pools.weight_caches().is_empty() && residency.resident.is_empty() {
             return Ok(());
         }
+        // A change of the rings' loan alone (the shard pool taking lent
+        // chunks back for kv, or lending more): the slots it changes, no
+        // table rewritten whole, the queue drained only where a slot given
+        // back holds an atom a commit in flight may read.
+        if self.pools.lends_only(residency) {
+            if self.pools.ring_returns_held(residency) {
+                self.drain()?;
+            }
+            return self.pools.ring_relend(residency);
+        }
         self.drain()?;
         let mut frame = self.device.frame()?;
         self.pools.weight_residency(&mut frame, residency)?;

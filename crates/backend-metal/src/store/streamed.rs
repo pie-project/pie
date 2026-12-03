@@ -1400,15 +1400,18 @@ impl Cache {
     /// ring-filled cache now, as its slots past the floor: a slot lent
     /// before and still lent keeps its atom; one no longer lent is given
     /// back, its atom unseated (read from the zero slot until a commit
-    /// seats it again, filled anew); a newly lent slot joins empty. The
-    /// tables are rewritten by [`Cache::restage`]. No frame is in flight.
-    pub fn ring_lend(&mut self, lent: &[u32]) {
+    /// seats it again, filled anew); a newly lent slot joins empty. Answers
+    /// the atoms unseated. The tables are rewritten by [`Cache::restage`],
+    /// or [`Cache::ring_relend`] does it for the unseated atoms alone. No
+    /// commit that read a slot given back is in flight.
+    pub fn ring_lend(&mut self, lent: &[u32]) -> Vec<u32> {
         let Some(ring) = &mut self.ring else {
-            return;
+            return Vec::new();
         };
-        let wanted: std::collections::BTreeSet<u32> = lent.iter().copied().collect();
+        let wanted: std::collections::HashSet<u32> = lent.iter().copied().collect();
         let mut held = ring.ring.borrow_mut();
-        let mut kept = std::collections::BTreeSet::new();
+        let mut kept = std::collections::HashSet::new();
+        let mut unseated = Vec::new();
         for (k, at) in ring.lent.iter_mut().enumerate() {
             let slot = ring.floor + u32::try_from(k).unwrap_or(u32::MAX);
             match *at {
@@ -1416,7 +1419,7 @@ impl Cache {
                     kept.insert(r);
                 }
                 Some(_) => {
-                    held.retire(slot);
+                    unseated.extend(held.retire(slot));
                     *at = None;
                 }
                 None => {}
@@ -1437,6 +1440,62 @@ impl Cache {
             ring.lent.push(Some(r));
             held.grow();
         }
+        unseated
+    }
+
+    /// Of `lent` (as [`Cache::ring_lend`] takes it), the slot refs this
+    /// ring-filled cache does not hold lent now: the ones to check before
+    /// it takes them.
+    #[must_use]
+    pub fn ring_newly_lent(&self, lent: &[u32]) -> Vec<u32> {
+        let Some(ring) = &self.ring else {
+            return Vec::new();
+        };
+        let now: std::collections::HashSet<u32> = ring.lent.iter().flatten().copied().collect();
+        lent.iter().copied().filter(|r| !now.contains(r)).collect()
+    }
+
+    /// Whether a slot `lent` leaves out (as [`Cache::ring_lend`] takes it)
+    /// holds an atom: a commit in flight may read it, so the caller fences
+    /// them before the slot is given back.
+    #[must_use]
+    pub fn ring_returns_held(&self, lent: &[u32]) -> bool {
+        let Some(ring) = &self.ring else {
+            return false;
+        };
+        let wanted: std::collections::HashSet<u32> = lent.iter().copied().collect();
+        let held = ring.ring.borrow();
+        ring.lent.iter().enumerate().any(|(k, at)| {
+            at.is_some_and(|r| !wanted.contains(&r))
+                && held
+                    .holder(ring.floor + u32::try_from(k).unwrap_or(u32::MAX))
+                    .is_some()
+        })
+    }
+
+    /// [`Cache::ring_lend`], and the address table entries of each atom it
+    /// unseats rewritten to the zero slot, every other entry left as it is:
+    /// a change of the loan alone costs the slots it changes, not the
+    /// tables. Answers the atoms unseated.
+    pub fn ring_relend(&mut self, lent: &[u32]) -> Result<Vec<u32>> {
+        let unseated = self.ring_lend(lent);
+        let Some(ring) = &self.ring else {
+            return Ok(unseated);
+        };
+        let zero = ring.gpu + u64::from(ring.floor) * self.shape.slot_bytes;
+        for (k, plane) in self.shape.planes.iter().enumerate() {
+            let table = &self.tables[k].0;
+            for &atom in &unseated {
+                let Some(entry) = atom
+                    .checked_sub(plane.atom)
+                    .filter(|entry| *entry < plane.entries)
+                else {
+                    continue;
+                };
+                table.write_through(u64::from(entry) * 8, &(zero + plane.at).to_le_bytes())?;
+            }
+        }
+        Ok(unseated)
     }
 
     /// Whether the engine fills this shape's slots itself ([`Cache::ring_lay`]).
@@ -1694,6 +1753,12 @@ impl Ring {
         }
     }
 
+    /// The atom `slot` holds, if any.
+    #[must_use]
+    pub fn holder(&self, slot: u32) -> Option<u32> {
+        self.holder.get(slot as usize).copied().flatten()
+    }
+
     /// The slots that may hold an atom now.
     #[must_use]
     pub fn live_slots(&self) -> u32 {
@@ -1877,6 +1942,31 @@ mod ring {
         ring.revive(lent);
         let seated = ring.seat(&[5, 6, 7], 3, 2).expect("three live slots");
         assert!(seated.iter().any(|&(_, slot, _)| slot == lent));
+    }
+
+    #[test]
+    fn a_returned_slot_unseats_its_own_atom_and_no_other() {
+        // What a change of the loan alone rewrites: the table entries of
+        // the atoms in the slots given back, every other atom seated where
+        // it was.
+        let mut ring = Ring::new(2, 100);
+        ring.grow();
+        ring.grow();
+        ring.seat(&[4, 5, 6, 7], 1, 0).expect("four slots seat");
+        let before: Vec<_> = [4, 5, 6, 7].map(|a| ring.slot_of(a)).to_vec();
+        assert_eq!(ring.holder(3), Some(7));
+        assert_eq!(ring.retire(3), Some(7));
+        assert_eq!(ring.holder(3), None);
+        assert_eq!(
+            ring.retire(3),
+            None,
+            "a slot given back twice unseats nothing"
+        );
+        assert_eq!(
+            [4, 5, 6].map(|a| ring.slot_of(a)).to_vec(),
+            before[..3].to_vec()
+        );
+        assert_eq!(ring.first_unseated(&[4, 5, 6, 7]), Some(7));
     }
 
     #[test]
