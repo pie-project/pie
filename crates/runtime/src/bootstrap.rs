@@ -895,6 +895,14 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     let cover_skipped = engine_configs
         .iter()
         .all(|d| d.engine_backend.skips_measuring());
+    // The cover is timed by a text decode: a model no class of which reads
+    // out `logits` (a diffusion model's) has none to time.
+    let cover_decodes = engine_configs.iter().any(|d| {
+        d.classes
+            .classes
+            .iter()
+            .any(|class| class.outputs.iter().any(|output| output.name == "logits"))
+    });
     // Every engine's own measurements beside the cover's, said once the
     // load stands: "measured 0" where none was timed.
     let mut measured: Vec<String> = Vec::new();
@@ -1042,7 +1050,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     }
     // The host cover, measured through the ordinary pipeline before ready,
     // or read where an earlier boot measured it under the same key.
-    match host_cover(&name, warm_context, cover_cache.as_ref(), cover_skipped).await {
+    match host_cover(
+        &name,
+        warm_context,
+        cover_cache.as_ref(),
+        cover_skipped,
+        cover_decodes,
+    )
+    .await
+    {
         Ok((cover, timed)) => {
             crate::scheduler::set_host_cover(cover);
             if timed {
@@ -1106,7 +1122,17 @@ async fn host_cover(
     context: usize,
     cache: Option<&CoverCache>,
     skipped: bool,
+    decodes: bool,
 ) -> Result<(usize, bool)> {
+    if !decodes {
+        return Ok((
+            cover_estimate(
+                "no class of the model reads out `logits`, which the warm decode that times \
+                 it reads",
+            ),
+            false,
+        ));
+    }
     // The key a stored cover is read under. Under `measure = false` a
     // sampler that is not installed names no key (the tab's has none), and
     // nothing is resolved further, launched or measured.
@@ -1163,10 +1189,13 @@ enum CoverChoice {
 fn cover_choice(skipped: bool, keyed: bool, stored: Option<usize>) -> CoverChoice {
     match (stored, skipped) {
         (Some(cover), _) => CoverChoice::Stored(cover),
-        (None, true) if keyed => {
-            CoverChoice::Estimate("neither the home's cache nor a committed cover holds this key")
+        (None, true) if keyed => CoverChoice::Estimate(
+            "`[engine] measure = false`; neither the home's cache nor a committed cover \
+                 holds this key",
+        ),
+        (None, true) => {
+            CoverChoice::Estimate("`[engine] measure = false`; no engine or sampler keys the cover")
         }
-        (None, true) => CoverChoice::Estimate("no engine or sampler keys the cover"),
         (None, false) => CoverChoice::Measure,
     }
 }
@@ -1285,7 +1314,7 @@ fn cover_estimate(why: &str) -> usize {
     let cover = crate::scheduler::configured_dispatch_depth().max(1);
     tracing::info!(
         cover,
-        "the host cover: skipped (`[engine] measure = false`; {why}), served by the estimate: \
+        "the host cover: not measured ({why}), served by the estimate: \
          the frames dispatched ahead at most, so no turnaround idles the device (a cover too \
          large costs window, never a result); no warm runs, kept nowhere"
     );
