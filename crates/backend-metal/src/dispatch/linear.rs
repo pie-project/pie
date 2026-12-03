@@ -1802,6 +1802,9 @@ impl Run<'_> {
             return Ok(());
         };
         let named = engine::chunk::routed_experts(&picked, experts);
+        if crate::diag::on().route_trace {
+            eprintln!("[route p={param} of={experts} e={named:?}]");
+        }
         if named.is_empty() {
             return Ok(());
         }

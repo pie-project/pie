@@ -46,6 +46,7 @@ pub struct Diagnostics {
     pub alloc_trace: bool,
     pub region_trace: bool,
     pub streamed_trace: bool,
+    pub route_trace: bool,
     pub kernel_profile: Profile,
     pub kernel_dump: Option<PathBuf>,
     pub keepalive: bool,
@@ -75,6 +76,7 @@ impl Default for Diagnostics {
             alloc_trace: false,
             region_trace: false,
             streamed_trace: false,
+            route_trace: false,
             kernel_profile: Profile::Off,
             kernel_dump: None,
             keepalive: true,
@@ -124,7 +126,7 @@ fn number<T: std::str::FromStr>(word: &str, value: &str) -> std::result::Result<
 }
 
 const WORDS: &str = "`tier-trace`, `rs-trace`, `fire-trace`, `alloc-trace`, \
-     `region-trace`, `streamed-trace`, `kernel-profile[=1|2]`, \
+     `region-trace`, `streamed-trace`, `route-trace`, `kernel-profile[=1|2]`, \
      `nan-check`, `nan-limit=<float>`, `kernel-dump=<dir>`, \
      `keepalive=off`, `host-rows`, `prefault`, `copy-resident`, \
      `keepalive-iters=<n>`, \
@@ -153,6 +155,7 @@ impl std::str::FromStr for Diagnostics {
                 "alloc-trace" => diag.alloc_trace = switch(word, value)?,
                 "region-trace" => diag.region_trace = switch(word, value)?,
                 "streamed-trace" => diag.streamed_trace = switch(word, value)?,
+                "route-trace" => diag.route_trace = switch(word, value)?,
                 "keepalive" => diag.keepalive = switch(word, value)?,
                 "send-on-event" => diag.send_on_event = switch(word, value)?,
                 "host-rows" => diag.host_rows = switch(word, value)?,
