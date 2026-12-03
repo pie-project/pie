@@ -963,6 +963,28 @@ impl Frame {
                 }
             }
             crate::diag::clock::add(&crate::diag::clock::SYNC_NS, &crate::diag::clock::SYNC_N, since);
+            let waited_ms = since.elapsed().as_millis();
+            if waited_ms > 300 && crate::diag::on().fire_trace {
+                // Where the slow wait went: each buffer's GPU span (once the
+                // buffer completes) against the host clock at the commit.
+                let committed = host_us() - since.elapsed().as_micros();
+                buffer.waitUntilCompleted();
+                let spans: Vec<String> = self
+                    .flushed
+                    .borrow()
+                    .iter()
+                    .map(|b| {
+                        let s = (b.GPUStartTime() * 1e6) as i128 - committed as i128;
+                        let e = (b.GPUEndTime() * 1e6) as i128 - committed as i128;
+                        format!("{}..{}us", s, e)
+                    })
+                    .collect();
+                eprintln!(
+                    "[slow host sync {waited_ms}ms value={value} reached={} buffers(from commit) {}]",
+                    reached(),
+                    spans.join(" ")
+                );
+            }
             if let Some(error) = buffer.error() {
                 return Err(Fault::Device {
                     call: "sync_for_host",
