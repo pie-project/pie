@@ -79,11 +79,14 @@ impl Shell {
         }
         fire_trace(|| {
             let (start, end) = flight.pending.gpu_span_us();
+            let spans = flight.pending.buffer_spans_us();
+            let busy: u64 = spans.iter().map(|(s, e, _)| e.saturating_sub(*s)).sum();
             format!(
-                "device-done seq={} rows={} gpu_us={}",
+                "device-done seq={} rows={} gpu_us={} busy_us={busy} buffers={}",
                 flight.seq,
                 flight.lanes,
-                end.saturating_sub(start)
+                end.saturating_sub(start),
+                spans.len()
             )
         });
         if let Err(fault) = waited {
