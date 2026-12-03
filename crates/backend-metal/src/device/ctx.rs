@@ -681,8 +681,21 @@ impl Landed {
     /// done (an errored buffer signals nothing past its fault).
     fn wait(&self, value: u64, buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
         use objc2_metal::MTLSharedEvent as _;
+        let since = std::time::Instant::now();
+        let mut rounds = 0u64;
         while !self.reached(value) && !finished(buffer) {
             let _ = self.event.waitUntilSignaledValue_timeoutMS(value, 10);
+            rounds += 1;
+        }
+        let ms = since.elapsed().as_millis();
+        if ms > 500 {
+            eprintln!(
+                "[landed slow wait {ms}ms value={value} signaled={} last={} status={:?} rounds={rounds} reached={}]",
+                self.event.signaledValue(),
+                *self.last.lock().expect("landing timeline lock"),
+                buffer.status(),
+                self.reached(value)
+            );
         }
     }
 }
