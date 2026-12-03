@@ -6,7 +6,14 @@ use crate::run::{Run, TiledFold};
 
 impl DispatchLinear for Run<'_> {
     fn dispatch(&mut self, op: &Linear) -> Result<(), KernelError> {
-        let ran = self.linear(op);
+        let mut ran = self.linear(op);
+        if ran.is_ok()
+            && let Linear::MoeRoute {
+                routes, experts, ..
+            } = op
+        {
+            ran = self.band_routes(*routes, *experts);
+        }
         self.settled(ran).map_err(crate::error::kernel)
     }
 }
@@ -1709,6 +1716,56 @@ impl Run<'_> {
                 .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect(),
         ))
+    }
+
+    /// A tensor-parallel rank's routes over a bank the ranks cut by its
+    /// experts, rebased into the rank's band: the selects reading `routes`
+    /// read a bank of fewer experts than the `experts` the routes name, the
+    /// rank's even share of them, `[rank * local, (rank + 1) * local)` (as a
+    /// vocab-split table's band is read, `gather::band_start`). A route to
+    /// an expert another rank holds is dropped, its rows zero, so the ranks'
+    /// routed rows sum to the whole; the fill seats the band's experts alone.
+    fn band_routes(
+        &self,
+        routes: poem_ir::ValueId,
+        experts: u32,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        const OP: &str = "linear.moe_route";
+        let mut local = None;
+        for &at in self.readers_of(routes) {
+            let Some(poem_ir::Operation::Linear(Linear::MoeSelect { bank, .. })) =
+                self.nodes().get(at as usize).map(|n| &n.op)
+            else {
+                continue;
+            };
+            let held = self.const_dim(*bank, 0).unwrap_or(experts);
+            match local {
+                None => local = Some(held),
+                Some(seen) if seen == held => {}
+                Some(seen) => {
+                    return Err(crate::kernels_metal::Error::Backend {
+                        op: OP,
+                        detail: format!(
+                            "the selects over one set of routes read banks of {seen} and \
+                             {held} experts"
+                        ),
+                    });
+                }
+            }
+        }
+        let Some(local) = local.filter(|held| *held < experts) else {
+            return Ok(());
+        };
+        if local == 0 || experts % local != 0 || self.tp_rank() >= experts / local {
+            return Err(crate::kernels_metal::Error::Backend {
+                op: OP,
+                detail: format!(
+                    "rank {} holds {local} of {experts} experts, no even band of them",
+                    self.tp_rank()
+                ),
+            });
+        }
+        linear::moe::band_routes(self.ctx(), self.tensor(routes)?, self.tp_rank() * local, local)
     }
 
     fn weight_param(&self, id: poem_ir::ValueId) -> Option<usize> {
