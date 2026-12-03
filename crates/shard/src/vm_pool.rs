@@ -2361,7 +2361,18 @@ impl VmPool {
         self.tick_pressure_now(engine, events)
     }
 
+    /// The least a pressure tick moves the budget by: a step of state's room
+    /// as the loan keeps it ([`Self::lend_to_rings`]), a segment at least.
+    /// A reading that wavers by less leaves the budget where it is: every
+    /// move evicts or regrows state, may change the rung, and backs or
+    /// gives back segments, which a wavering reading did on every tick.
+    fn budget_step(&self) -> u32 {
+        self.lend_step.max(self.segment_chunks.max(1))
+    }
+
     /// Unthrottled OS-pressure evaluation (for tests and explicit budget ticks).
+    /// The budget moves by a step ([`Self::budget_step`]) or more, or at
+    /// once where the device's memory is past what the host can give it.
     pub fn tick_pressure_now(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -2372,7 +2383,10 @@ impl VmPool {
         }
         let pressure = self.sample_pressure(engine, false);
         let (target_chunks, host_room) = self.compute_effective_budget_chunks(engine, pressure);
-        if target_chunks == self.budget_chunks {
+        let over = host_room.is_some_and(|room| room < 0);
+        if target_chunks == self.budget_chunks
+            || (target_chunks.abs_diff(self.budget_chunks) < self.budget_step() && !over)
+        {
             return Ok(false);
         }
         tracing::info!(
@@ -4193,6 +4207,63 @@ mod tests {
             pool.budget_chunks, full_budget,
             "budget must recover when pressure eases"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pressure reading that wavers by less than a step leaves the budget
+    /// and the segments as they are; one that moves it by a step moves it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pressure_reading_that_wavers_by_less_than_a_step_leaves_the_budget() {
+        let dir = std::env::temp_dir().join(format!("pie-shard-waver-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let pfile = dir.join("pressure");
+        std::fs::write(&pfile, "0.0").unwrap();
+        let facts = ChunkFacts {
+            chunk_bytes: 2048,
+            total_chunks: 8,
+            segment_chunks: 2,
+            segments: SegmentFacts {
+                committed: 4,
+                max: 4,
+                growth: Growth::Bottom,
+            },
+            shapes: vec![SlotShape {
+                id: ShapeId(0),
+                kind: SlotKind::List {
+                    tokens: 16,
+                    rate: 1,
+                    window: None,
+                },
+                slot_bytes: 1024,
+                slots_per_chunk: 2,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+                role: SlotRole::State,
+            }],
+            act_chunks: vec![(64, 0)],
+            host_chunks: 4,
+            disk_chunks: 0,
+            ..ChunkFacts::default()
+        };
+        let (mut pool, mut eng) = (VmPool::new(), MockPoolEngine::new(8));
+        pool.init(&facts, dev_domain(), Some(eng.table.clone()));
+        pool.set_pressure_source(Some(engine::pressure::Source::File(pfile.clone())));
+        let mut ev = Vec::new();
+        pool.update_budget(&mut eng, None, 1.0, &mut ev).unwrap();
+        assert_eq!(pool.budget_chunks, 8);
+
+        // 0.1 asks for 7 chunks of 8: less than the step (a segment, 2).
+        std::fs::write(&pfile, "0.1").unwrap();
+        assert!(!pool.tick_pressure_now(&mut eng, &mut ev).unwrap());
+        assert_eq!(pool.budget_chunks, 8);
+        assert!(eng.released_to.is_empty());
+
+        // 0.5 asks for 4: a step and more, so the budget moves.
+        std::fs::write(&pfile, "0.5").unwrap();
+        assert!(pool.tick_pressure_now(&mut eng, &mut ev).unwrap());
+        assert!(pool.budget_chunks <= 5, "{}", pool.budget_chunks);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
