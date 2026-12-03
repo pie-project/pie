@@ -683,8 +683,10 @@ impl Landed {
         use objc2_metal::MTLSharedEvent as _;
         let since = std::time::Instant::now();
         let mut rounds = 0u64;
+        // Read, not slept on: a thread asleep in the event's wait was seen to
+        // hold back another's commit on the queue for seconds.
         while !self.reached(value) && !finished(buffer) {
-            let _ = self.event.waitUntilSignaledValue_timeoutMS(value, 10);
+            std::thread::sleep(std::time::Duration::from_micros(if rounds < 200 { 20 } else { 200 }));
             rounds += 1;
         }
         let ms = since.elapsed().as_millis();
