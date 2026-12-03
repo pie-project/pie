@@ -644,6 +644,9 @@ pub struct Pools {
     weights_stale: Option<String>,
     /// The runtime holds the weight set for the load's life.
     weights_held: bool,
+    /// The last weight residency taken whole ([`Pools::weight_residency`])
+    /// or as a change of the rings' loan alone ([`Pools::ring_relend`]).
+    last_residency: Option<engine::chunk::WeightResidency>,
     /// The last commit the engine numbered ([`Pools::next_commit_seq`]):
     /// a ring-filled cache's fence counts in it.
     commit_seq: std::sync::atomic::AtomicU64,
@@ -817,6 +820,7 @@ impl Pools {
             weight_caches: Vec::new(),
             weights_stale: None,
             weights_held: false,
+            last_residency: None,
             commit_seq: std::sync::atomic::AtomicU64::new(0),
             table_run: (
                 layout.chunk_bytes,
@@ -1064,6 +1068,11 @@ impl Pools {
             })
             .collect();
         facts.disk_chunks = self.disk_chunks();
+        // What the host can give the device's memory to lend them, its own
+        // share kept (`ChunkFacts::lend_bytes`).
+        if facts.weights.iter().any(|w| w.lendable > 0) {
+            facts.lend_bytes = crate::device::Context::host_lend_room();
+        }
         facts
     }
 
@@ -2737,9 +2746,96 @@ impl Pools {
         })();
         self.weight_caches = caches;
         taken?;
+        self.last_residency = Some(residency.clone());
         // Slots filled from the serving file, on the host: no frame reads
         // them (the caller drained every frame).
         self.fill_from_files(&fills)
+    }
+
+    /// Whether `residency` changes, of the last one taken, only the slots
+    /// lent to ring-filled caches: [`Pools::ring_relend`] takes it then,
+    /// at the cost of the slots it changes.
+    #[must_use]
+    pub fn lends_only(&self, residency: &engine::chunk::WeightResidency) -> bool {
+        let Some(last) = &self.last_residency else {
+            return false;
+        };
+        let ringed = |id: &engine::chunk::ShapeId| {
+            self.weight_caches
+                .iter()
+                .any(|cache| cache.ringed() && cache.shape.id == *id)
+        };
+        let named = |r: &engine::chunk::WeightResidency| {
+            r.staging
+                .iter()
+                .filter(|(id, _)| !ringed(id))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        last.held == residency.held
+            && last.resident == residency.resident
+            && named(last) == named(residency)
+    }
+
+    /// The slots each ring-filled cache is lent in `residency`, by cache.
+    fn ring_loans(&self, residency: &engine::chunk::WeightResidency) -> Vec<Vec<u32>> {
+        self.weight_caches
+            .iter()
+            .map(|cache| {
+                residency
+                    .staging
+                    .iter()
+                    .filter(|(id, _)| *id == cache.shape.id)
+                    .flat_map(|(_, slots)| slots.iter().copied())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Whether a slot `residency` takes back from a ring-filled cache
+    /// holds an atom a commit in flight may read: the caller drains first.
+    #[must_use]
+    pub fn ring_returns_held(&self, residency: &engine::chunk::WeightResidency) -> bool {
+        self.weight_caches
+            .iter()
+            .zip(self.ring_loans(residency))
+            .any(|(cache, lent)| cache.ringed() && cache.ring_returns_held(&lent))
+    }
+
+    /// Takes a residency that changes only the rings' loan
+    /// ([`Pools::lends_only`]): each ring keeps the slots still lent and
+    /// their atoms, gives back the others (their atoms' table entries
+    /// rewritten to the zero slot) and takes the new ones empty. No table
+    /// is rewritten whole and nothing is filled: the next commit that
+    /// names an unseated atom fills it. No commit that read a slot given
+    /// back is in flight ([`Pools::ring_returns_held`]).
+    pub fn ring_relend(&mut self, residency: &engine::chunk::WeightResidency) -> Result<()> {
+        let loans = self.ring_loans(residency);
+        for (cache, lent) in self.weight_caches.iter().zip(&loans) {
+            if !cache.ringed() {
+                continue;
+            }
+            for slot in cache.ring_newly_lent(lent) {
+                self.weight_slot(cache.shape.per_chunk, cache.shape.slot_bytes, slot)?;
+            }
+        }
+        for (cache, lent) in self.weight_caches.iter_mut().zip(&loans) {
+            if !cache.ringed() {
+                continue;
+            }
+            let unseated = cache.ring_relend(lent)?;
+            if let Some((floor, lent)) = cache.ring_size() {
+                tracing::info!(
+                    "{}: a ring of {} slots, its floor's {floor} and {lent} lent; {} atoms \
+                     unseated with the slots given back",
+                    cache.shape.name,
+                    floor + lent,
+                    unseated.len(),
+                );
+            }
+        }
+        self.last_residency = Some(residency.clone());
+        Ok(())
     }
 
     /// Writes `fills` into the pool on the host. The file is read a window

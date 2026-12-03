@@ -1134,6 +1134,7 @@ impl Chunks {
             disk_chunks: 0,
             disk_persistent: false,
             disk_kept: false,
+            lend_bytes: None,
             weights: layout
                 .rows
                 .iter()
