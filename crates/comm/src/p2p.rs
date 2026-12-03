@@ -12,12 +12,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use poem_ir::CommId;
 use serde::{Deserialize, Serialize};
 
 use crate::tb_rdma::{self, DeviceBudgetRegistry, TbRdmaOptions, VerbsDriver};
+use crate::wait::{PeerWait, WaitLog};
 use crate::{
     CollectiveBackend, CommAuth, CommChannelConfig, CommError, CommResult, CommTopology,
     CommTransportKind, LinkEndpoint, PeerEndpoint, ReduceOp,
@@ -37,8 +38,6 @@ const FULL_MESH_SMALL_BYTES: usize = 64 * 1024;
 const RING_SMALL_BYTES: usize = 16 * 1024;
 
 const MAX_P2P_FRAME_BYTES: usize = 256 * 1024 * 1024;
-const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
-const ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 const TAG_ALLREDUCE: u32 = 0x7000_0001;
 const TAG_ALLGATHER: u32 = 0x7000_0002;
@@ -390,21 +389,27 @@ fn recv_msg<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> CommResult<
     rmp_serde::from_slice(&buf).map_err(|e| CommError::Transport(format!("decode p2p hello: {e}")))
 }
 
+/// Dials `target` until it answers: a peer not listening yet (refused,
+/// unreachable while its link comes up) is retried with backoff for as long
+/// as it takes. Only `wait`'s abort ends the dial, as `Disconnected`.
 fn connect_with_retry(
     target: SocketAddr,
-    _local_bind: Option<&str>,
-    deadline: Instant,
+    wait: &PeerWait,
+    what: impl Fn() -> String,
 ) -> CommResult<TcpStream> {
     let mut backoff = Duration::from_millis(5);
+    let mut log = WaitLog::new();
     loop {
         match TcpStream::connect_timeout(&target, Duration::from_secs(2)) {
             Ok(stream) => return Ok(stream),
             Err(e) => {
-                if Instant::now() >= deadline {
-                    return Err(CommError::Timeout(format!(
-                        "p2p dial {target} timed out: {e}"
+                if let Some(reason) = wait.aborted() {
+                    return Err(CommError::Disconnected(format!(
+                        "{} stopped (last: {e}): {reason}",
+                        what()
                     )));
                 }
+                log.tick(|| format!("{} (last: {e})", what()));
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_millis(100));
             }
@@ -525,12 +530,23 @@ impl P2pMesh {
     /// without deadlocks. When `cfg.transport == CommTransportKind::TbRdma`,
     /// each authenticated TCP trunk upgrades in place to macOS TB5 UC verbs.
     pub fn connect(cfg: &CommChannelConfig, auth_token: Option<&str>) -> CommResult<Self> {
-        Self::connect_with_rdma_driver(
+        Self::connect_waiting(cfg, auth_token, &PeerWait::unregistered())
+    }
+
+    /// [`Self::connect`] whose wait for peers not up yet ends only on `wait`'s
+    /// abort: no wall-clock deadline (see [`crate::wait`]).
+    pub fn connect_waiting(
+        cfg: &CommChannelConfig,
+        auth_token: Option<&str>,
+        wait: &PeerWait,
+    ) -> CommResult<Self> {
+        Self::connect_with_rdma_driver_waiting(
             cfg,
             auth_token,
             tb_rdma::platform_driver(),
             Arc::clone(DeviceBudgetRegistry::global()),
             TbRdmaOptions::default(),
+            wait,
         )
     }
 
@@ -542,6 +558,26 @@ impl P2pMesh {
         rdma_driver: Arc<dyn VerbsDriver>,
         rdma_budget: Arc<DeviceBudgetRegistry>,
         rdma_opts: TbRdmaOptions,
+    ) -> CommResult<Self> {
+        Self::connect_with_rdma_driver_waiting(
+            cfg,
+            auth_token,
+            rdma_driver,
+            rdma_budget,
+            rdma_opts,
+            &PeerWait::unregistered(),
+        )
+    }
+
+    /// [`Self::connect_with_rdma_driver`] whose wait for peers not up yet
+    /// ends only on `wait`'s abort.
+    pub fn connect_with_rdma_driver_waiting(
+        cfg: &CommChannelConfig,
+        auth_token: Option<&str>,
+        rdma_driver: Arc<dyn VerbsDriver>,
+        rdma_budget: Arc<DeviceBudgetRegistry>,
+        rdma_opts: TbRdmaOptions,
+        wait: &PeerWait,
     ) -> CommResult<Self> {
         cfg.validate()?;
         let required = required_peer_ranks(cfg);
@@ -616,7 +652,7 @@ impl P2pMesh {
                 let cred_ref = credential.as_deref();
                 let expected_ref = &accept_expected;
                 scope.spawn(move || -> CommResult<BTreeMap<u32, Vec<(TcpStream, u16)>>> {
-                    let deadline = Instant::now() + ACCEPT_TIMEOUT;
+                    let mut log = WaitLog::new();
                     let mut collected: BTreeMap<u32, Vec<Option<(TcpStream, u16)>>> = expected_ref
                         .iter()
                         .map(|(&pr, &cnt)| (pr, (0..cnt).map(|_| None).collect()))
@@ -690,11 +726,26 @@ impl P2pMesh {
                                 accepted += 1;
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                if Instant::now() >= deadline {
-                                    return Err(CommError::Timeout(format!(
-                                        "p2p rank {local_rank} timed out waiting for incoming peers ({accepted}/{total_accept_trunks} trunks)"
+                                let missing = || {
+                                    collected
+                                        .iter()
+                                        .filter(|(_, slots)| slots.iter().any(Option::is_none))
+                                        .map(|(pr, _)| pr.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                if let Some(reason) = wait.aborted() {
+                                    return Err(CommError::Disconnected(format!(
+                                        "p2p rank {local_rank} of {comm_id:?} stopped waiting for incoming rank(s) {} ({accepted}/{total_accept_trunks} trunks): {reason}",
+                                        missing()
                                     )));
                                 }
+                                log.tick(|| {
+                                    format!(
+                                        "p2p rank {local_rank} of {comm_id:?} awaits rank(s) {} dialing in ({accepted}/{total_accept_trunks} trunks)",
+                                        missing()
+                                    )
+                                });
                                 std::thread::sleep(Duration::from_millis(2));
                             }
                             Err(e) => {
@@ -717,7 +768,6 @@ impl P2pMesh {
                 .map(|(pr, trunks)| {
                     let cred = credential.clone();
                     scope.spawn(move || -> CommResult<(u32, Vec<(TcpStream, u16)>)> {
-                        let deadline = Instant::now() + DIAL_TIMEOUT;
                         let trunk_count = trunks.len() as u16;
                         let mut streams = Vec::with_capacity(trunks.len());
                         for (idx, link) in trunks.into_iter().enumerate() {
@@ -727,8 +777,9 @@ impl P2pMesh {
                                     link.address
                                 ))
                             })?;
-                            let mut stream =
-                                connect_with_retry(target, link.local_bind.as_deref(), deadline)?;
+                            let mut stream = connect_with_retry(target, wait, || {
+                                format!("p2p rank {local_rank} of {comm_id:?} dialing rank {pr} at {target}")
+                            })?;
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                             let hello = P2pHello {
@@ -1358,6 +1409,7 @@ mod tests {
 
     use super::*;
     use crate::{CommGroupKind, CommTransportKind};
+    use std::time::Instant;
 
     fn free_loopback_addr() -> String {
         let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1407,6 +1459,72 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// One side of each edge comes up 30 s after the other started waiting,
+    /// twice the 15 s the dial and accept used to give up at: a late
+    /// listener (the dialer retries refused connects) and a late dialer (the
+    /// listener keeps accepting). Both meshes form.
+    #[test]
+    fn a_peer_up_30s_late_is_waited_for_not_failed() {
+        let late = Duration::from_secs(30);
+        let listener_late =
+            build_mesh_cfgs(CommId(70), 2, CommTopology::FullMesh, 2, CommAuth::None);
+        let dialer_late = build_mesh_cfgs(CommId(71), 2, CommTopology::FullMesh, 2, CommAuth::None);
+        let started = Instant::now();
+        let meshes: Vec<CommResult<P2pMesh>> = std::thread::scope(|s| {
+            let hs = [
+                s.spawn(|| P2pMesh::connect(&listener_late[0], None)),
+                s.spawn(|| {
+                    std::thread::sleep(late);
+                    P2pMesh::connect(&listener_late[1], None)
+                }),
+                s.spawn(|| {
+                    std::thread::sleep(late);
+                    P2pMesh::connect(&dialer_late[0], None)
+                }),
+                s.spawn(|| P2pMesh::connect(&dialer_late[1], None)),
+            ];
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(started.elapsed() >= late);
+        for (i, m) in meshes.into_iter().enumerate() {
+            let m = m.unwrap_or_else(|e| panic!("mesh {i} failed: {e}"));
+            assert_eq!(m.connected_peers(), vec![u32::from(i % 2 == 0)]);
+        }
+    }
+
+    /// A peer that never comes (it died before listening or dialing): the
+    /// wait ends on news of its death, with a named error, not a timeout.
+    #[test]
+    fn a_wait_on_a_dead_peer_ends_on_its_abort_as_disconnected() {
+        for side in [0usize, 1] {
+            let cfgs = build_mesh_cfgs(
+                CommId(72 + side as u32),
+                2,
+                CommTopology::FullMesh,
+                1,
+                CommAuth::None,
+            );
+            let wait = PeerWait::unregistered();
+            let started = Instant::now();
+            let res = std::thread::scope(|s| {
+                let h = s.spawn(|| P2pMesh::connect_waiting(&cfgs[side], None, &wait));
+                std::thread::sleep(Duration::from_secs(2));
+                wait.abort("peer shard 1 exited");
+                h.join().unwrap()
+            });
+            let err = res.err().expect("the wait must fail once its peer is gone");
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                started.elapsed()
+            );
+            assert!(
+                matches!(&err, CommError::Disconnected(why) if why.contains("peer shard 1 exited")),
+                "side {side}: {err}"
+            );
+        }
     }
 
     /// Ranks 0 and 1 enter collectives rank 2 never joins; rank 2 aborts its

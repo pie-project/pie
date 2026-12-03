@@ -58,6 +58,9 @@ const TAG_SYNC_FIRE: u8 = 0x02;
 const TAG_ASYNC_FIRE: u8 = 0x03;
 const TAG_SHUTDOWN: u8 = 0x04;
 const TAG_PING: u8 = 0x05;
+/// Coordinator → shard: a peer this shard may be waiting for is gone (its
+/// open failed); end this process's peer waits (`comm::abort_peer_waits`).
+const TAG_ABORT: u8 = 0x06;
 const TAG_SYNC_RESP: u8 = 0x81;
 const TAG_FIRE_RESP: u8 = 0x82;
 const TAG_EVENT: u8 = 0x83;
@@ -748,6 +751,18 @@ impl RemoteClient {
     pub(crate) fn backend_kind(&self) -> &str {
         &self.backend_kind
     }
+
+    /// Tells the shard, from any thread and while a request is in flight,
+    /// that a peer it may be waiting for is gone: it ends its peer waits.
+    pub(crate) fn peer_abort(&self) -> impl Fn(&str) + Send + Sync + 'static {
+        let out_tx = self.out_tx.clone();
+        move |reason: &str| {
+            let _ = out_tx.send(ClientOutMsg::Frame {
+                tag: TAG_ABORT,
+                payload: reason.as_bytes().to_vec(),
+            });
+        }
+    }
     pub(crate) fn data_port(&self) -> Option<u16> {
         self.data_port
     }
@@ -1114,9 +1129,15 @@ async fn handle_connection(
     });
 
     let mut clean_shutdown = false;
+    // Whether this connection drove the shard (sent it a request): only its
+    // loss ends the shard's peer waits, not a probe's.
+    let mut drove = false;
     while let Ok((tag, payload)) = read_tagged_frame(&mut rd).await {
         let msg = match tag {
-            TAG_SYNC_REQ => ServerWorkerReq::Sync(payload),
+            TAG_SYNC_REQ => {
+                drove = true;
+                ServerWorkerReq::Sync(payload)
+            }
             TAG_SYNC_FIRE => ServerWorkerReq::SyncFire(payload),
             TAG_ASYNC_FIRE => ServerWorkerReq::AsyncFire(payload),
             TAG_PING => {
@@ -1130,6 +1151,12 @@ async fn handle_connection(
                 let _ = req_tx.send(ServerWorkerReq::Close);
                 break;
             }
+            TAG_ABORT => {
+                let reason = String::from_utf8_lossy(&payload).into_owned();
+                tracing::error!(%peer_addr, %reason, "coordinator aborts this shard's peer waits");
+                comm::abort_peer_waits(&reason);
+                continue;
+            }
             other => {
                 tracing::warn!(%peer_addr, tag = other, "unknown frame tag");
                 break;
@@ -1142,6 +1169,11 @@ async fn handle_connection(
 
     drop(req_tx);
     write_task.abort();
+    if !clean_shutdown && drove {
+        // A connect still waiting for a peer (this shard's open) waits for a
+        // run that is gone: end it, so the worker returns and is joined.
+        comm::abort_peer_waits(&format!("coordinator {peer_addr} disconnected"));
+    }
     if !clean_shutdown && opened_flag.load(Ordering::Acquire) {
         tracing::error!(%peer_addr, abort_grace_ms = cfg.abort_grace.as_millis() as u64, "fatal coordinator disconnect; arming ABORT_GRACE watchdog");
         if cfg.exit_on_fatal_disconnect {

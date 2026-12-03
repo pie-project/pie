@@ -570,6 +570,13 @@ impl ShardGroup {
             // The shard whose open failed first: the others' failures may be
             // only the abort it sent them, so its error is the one reported.
             let first_failed: Mutex<Option<u32>> = Mutex::new(None);
+            // Each shard's open may wait on its peers' channels without a
+            // deadline; a shard whose open fails ends the others' waits.
+            let peer_aborts: Vec<(u32, crate::PeerAbort)> = open_pairs
+                .iter()
+                .map(|(id, sh, _)| (*id, sh.peer_abort()))
+                .collect();
+            let peer_aborts = &peer_aborts;
             let results: Vec<_> = std::thread::scope(|s| {
                 open_pairs
                     .into_iter()
@@ -583,6 +590,11 @@ impl ShardGroup {
                                 let reason = format!("shard {id} open failed: {err}");
                                 for c in coords.lock().unwrap().iter() {
                                     c.abort(&reason);
+                                }
+                                for (other, abort) in peer_aborts {
+                                    if *other != id {
+                                        abort(&reason);
+                                    }
                                 }
                             }
                             (id, res)

@@ -38,6 +38,10 @@ use engine::{
 pub use core::ShardCore;
 pub use group::{DRAIN_GRACE, DrainReport};
 
+/// Ends a shard's peer waits from another thread (`Shard::peer_abort`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type PeerAbort = Box<dyn Fn(&str) + Send + Sync>;
+
 enum Transport {
     Local(Box<dyn Backend>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -432,6 +436,17 @@ impl Shard {
             return client.data_port();
         }
         None
+    }
+
+    /// Ends the peer waits of this shard's open (`comm::abort_peer_waits`),
+    /// callable from another thread while the open is in flight: a remote
+    /// shard is told over its connection, a shard in this process directly.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn peer_abort(&self) -> PeerAbort {
+        if let Transport::Remote(client) = &*self.transport.lock().unwrap() {
+            return Box::new(client.peer_abort());
+        }
+        Box::new(comm::abort_peer_waits)
     }
 
     /// Optional interface IPs advertised by a remote shard (`--comm-advertise`).
