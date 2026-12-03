@@ -247,6 +247,19 @@ impl Encode for Sink<'_> {
             })
     }
 
+    #[cfg(target_vendor = "apple")]
+    fn commit_ahead(&self) -> Result<Box<dyn Fn() -> bool + Send>, Error> {
+        if self.dry {
+            return Err(Error::Unsupported {
+                op: "collective.commit_ahead in a dry frame",
+            });
+        }
+        self.frame.commit_ahead().map_err(|fault| Error::Backend {
+            op: "collective.commit_ahead",
+            detail: fault.to_string(),
+        })
+    }
+
     fn sync_for_host(&self) -> Result<(), Error> {
         self.frame.sync_for_host().map_err(|fault| Error::Backend {
             op: "collective.sync_for_host",

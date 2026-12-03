@@ -242,6 +242,22 @@ impl Run<'_> {
                     if nbytes == 0 {
                         return Ok(());
                     }
+                    if let Some(hc) = self.host_landing() {
+                        let (comm, dtype) = (*comm, t.dtype);
+                        return self.host_landed_collective(
+                            "collective.all_reduce",
+                            (t, nbytes),
+                            (t, nbytes),
+                            Box::new(move |input, output| {
+                                let mut vals = comm::decode_bytes_to_f32(dtype, input)
+                                    .map_err(|e| e.to_string())?;
+                                hc.all_reduce_f32(comm, comm::ReduceOp::Sum, &mut vals)
+                                    .map_err(|e| format!("collective.all_reduce: {e}"))?;
+                                comm::encode_f32_to_bytes(dtype, &vals, output)
+                                    .map_err(|e| e.to_string())
+                            }),
+                        );
+                    }
                     let raw = self.host_read("collective.all_reduce", t, nbytes)?;
                     let mut vals = comm::decode_bytes_to_f32(t.dtype, &raw).map_err(|e| {
                         crate::kernels_metal::Error::Backend {
@@ -280,6 +296,31 @@ impl Run<'_> {
                     let y_bytes = tensor_bytes(ty)?;
                     if y_bytes == 0 {
                         return Ok(());
+                    }
+                    if let Some(hc) = self.host_landing() {
+                        let comm = *comm;
+                        let (rows, x_w, y_rows, y_w) = (tx.rows, tx.width, ty.rows, ty.width);
+                        return self.host_landed_collective(
+                            "collective.all_gather",
+                            (tx, x_bytes),
+                            (ty, y_bytes),
+                            Box::new(move |input, output| {
+                                hc.all_gather_bytes(comm, input, output)
+                                    .map_err(|e| format!("collective.all_gather: {e}"))?;
+                                let world = y_w.checked_div(x_w).unwrap_or(1) as usize;
+                                if y_rows == rows && world > 1 && y_w as usize == x_w as usize * world {
+                                    let row = x_bytes / (rows.max(1) as usize);
+                                    let got = output.to_vec();
+                                    for (rank, part) in got.chunks_exact(x_bytes).enumerate() {
+                                        for (r, src) in part.chunks_exact(row).enumerate() {
+                                            let at = r * row * world + rank * row;
+                                            output[at..at + row].copy_from_slice(src);
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            }),
+                        );
                     }
                     let send = self.host_read("collective.all_gather", tx, x_bytes)?;
                     let mut recv = vec![0u8; y_bytes];
@@ -326,6 +367,24 @@ impl Run<'_> {
                     let y_bytes = tensor_bytes(ty)?;
                     if y_bytes == 0 {
                         return Ok(());
+                    }
+                    if let Some(hc) = self.host_landing() {
+                        let (comm, x_dtype, y_dtype) = (*comm, tx.dtype, ty.dtype);
+                        let recv_elems = (ty.rows as usize).saturating_mul(ty.width as usize);
+                        return self.host_landed_collective(
+                            "collective.reduce_scatter",
+                            (tx, x_bytes),
+                            (ty, y_bytes),
+                            Box::new(move |input, output| {
+                                let send = comm::decode_bytes_to_f32(x_dtype, input)
+                                    .map_err(|e| e.to_string())?;
+                                let mut recv = vec![0.0f32; recv_elems];
+                                hc.reduce_scatter_f32(comm, comm::ReduceOp::Sum, &send, &mut recv)
+                                    .map_err(|e| format!("collective.reduce_scatter: {e}"))?;
+                                comm::encode_f32_to_bytes(y_dtype, &recv, output)
+                                    .map_err(|e| e.to_string())
+                            }),
+                        );
                     }
                     let raw = self.host_read("collective.reduce_scatter", tx, x_bytes)?;
                     let send_vals = comm::decode_bytes_to_f32(tx.dtype, &raw).map_err(|e| {
@@ -375,6 +434,137 @@ impl Run<'_> {
                 Err(crate::kernels_metal::Error::Unsupported { op: "combine" })
             }
         }
+    }
+}
+
+/// The host half of a host-bridged collective: the operand's bytes in, the
+/// result's out.
+type HostWork = Box<dyn FnOnce(&[u8], &mut [u8]) -> Result<(), String> + Send>;
+
+/// Whether host-bridged collectives land in the buffer (the default) or
+/// drain it for the host (`PIE_HOST_COLL=drain`, kept to compare).
+fn host_landing_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PIE_HOST_COLL").map_or(true, |v| v != "drain"))
+}
+
+impl Run<'_> {
+    /// The bridge a host-bridged collective's exchange runs on off this
+    /// thread, where this walk lands host collectives in the buffer.
+    fn host_landing(&self) -> Option<std::sync::Arc<comm::HostBridge>> {
+        if !host_landing_on() || self.host_staging_device().is_none() {
+            return None;
+        }
+        self.host_comm_shared()
+    }
+
+    /// A host-bridged collective whose result lands in the buffer
+    /// ([`crate::device::host_service`]): `x` staged and published past a
+    /// fence, the GPU held at an await on the landed word while the service
+    /// runs `work` over the staged bytes, the result taken system-coherent
+    /// and placed in `y`. What is encoded so far is committed, and the walk
+    /// goes on without waiting for any of it.
+    fn host_landed_collective(
+        &self,
+        op: &'static str,
+        (x, x_bytes): (crate::kernels_metal::Tensor, usize),
+        (y, y_bytes): (crate::kernels_metal::Tensor, usize),
+        work: HostWork,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        use crate::kernels_metal::Tensor;
+        use crate::kernels_metal::encode::{Arg as _, Fire, Grid};
+        use ::dtype::Dtype::U32;
+        let fault = |detail: String| crate::kernels_metal::Error::Backend { op, detail };
+        let device = self
+            .host_staging_device()
+            .ok_or_else(|| fault("no shared staging".to_string()))?;
+        if let Some(why) = device.host_service_fault() {
+            return Err(fault(format!("an earlier host exchange failed: {why}")));
+        }
+        self.note_host_bridged();
+        let regions = self.host_staged_regions(&[x_bytes as u64, y_bytes as u64, y_bytes as u64])?;
+        let [(send, send_at), (recv, recv_at), (out, _)] = regions[..] else {
+            return Err(fault("staging regions".to_string()));
+        };
+        crate::kernels_metal::gather::concat_cols(
+            self.ctx(),
+            &[x],
+            Tensor::new(send, x.rows, x.width, x.dtype),
+        )?;
+        let (fence_buf, fence_at, fence_value) = device.host_fence().map_err(|e| fault(e.to_string()))?;
+        let fence_word = self
+            .handles()
+            .bind(fence_buf, 0, fence_buf.bytes())
+            .map_err(|e| fault(e.to_string()))?;
+        self.fire_host_fence(
+            Tensor::new(send, 1, 1, U32),
+            x_bytes.next_multiple_of(4),
+            fence_word,
+            fence_value,
+        )?;
+        let (landed_buf, landed_at, landed_value) =
+            device.host_landed().map_err(|e| fault(e.to_string()))?;
+        let landed = Tensor::new(
+            self.handles()
+                .bind(landed_buf, 0, landed_buf.bytes())
+                .map_err(|e| fault(e.to_string()))?,
+            1,
+            1,
+            U32,
+        );
+        let fenced = Tensor::new(fence_word, 1, 1, U32);
+        self.ctx().fire(
+            Fire::at("tp/exchange.metal", "host_await").apply(Grid::of([1, 1, 1], [1, 1, 1])),
+            &[fenced.arg(), landed.arg_mut(), landed_value.arg()],
+        )?;
+        let words = u32::try_from(y_bytes.div_ceil(4)).unwrap_or(u32::MAX).max(1);
+        self.ctx().fire(
+            Fire::at("tp/exchange.metal", "host_take")
+                .apply(Grid::of([words, 1, 1], [256.min(words), 1, 1])),
+            &[
+                Tensor::new(recv, 1, words, U32).arg(),
+                Tensor::new(out, 1, words, U32).arg_mut(),
+                words.arg(),
+                landed.arg(),
+            ],
+        )?;
+        crate::kernels_metal::gather::concat_cols(
+            self.ctx(),
+            &[Tensor::new(out, y.rows, y.width, y.dtype)],
+            y,
+        )?;
+        let ended = self.ctx().commit_ahead()?;
+        let host = |at: std::ptr::NonNull<u32>| crate::device::host_service::HostPtr(at.cast());
+        device
+            .host_service()
+            .map_err(|e| fault(e.to_string()))?
+            .submit(crate::device::host_service::Job {
+                fence: (host(fence_at), fence_value),
+                landed: (host(landed_at), landed_value),
+                send: (send_at, x_bytes),
+                recv: (recv_at, y_bytes),
+                ended,
+                work,
+            });
+        Ok(())
+    }
+
+    /// A dry walk's landed collective: the await and take kernels a live
+    /// one fires, built over `t` (the dry frame runs nothing).
+    fn host_landed_dry(&self, t: crate::kernels_metal::Tensor) -> Result<(), crate::kernels_metal::Error> {
+        use crate::kernels_metal::encode::{Arg as _, Fire, Grid};
+        if !host_landing_on() || self.host_staging_device().is_none() {
+            return Ok(());
+        }
+        let w = crate::kernels_metal::Tensor::new(t.buf, 1, 1, ::dtype::Dtype::U32);
+        self.ctx().fire(
+            Fire::at("tp/exchange.metal", "host_await").apply(Grid::of([1, 1, 1], [1, 1, 1])),
+            &[w.arg(), w.arg_mut(), 0u32.arg()],
+        )?;
+        self.ctx().fire(
+            Fire::at("tp/exchange.metal", "host_take").apply(Grid::of([1, 1, 1], [1, 1, 1])),
+            &[w.arg(), w.arg_mut(), 1u32.arg(), w.arg()],
+        )
     }
 }
 
@@ -519,6 +709,7 @@ impl Run<'_> {
             if let Ok(t) = self.tensor(v) {
                 crate::kernels_metal::gather::concat_cols(self.ctx(), &[t], t)?;
                 self.host_read_dry(t)?;
+                self.host_landed_dry(t)?;
             }
         }
         Ok(())

@@ -94,6 +94,15 @@ pub trait Encode {
         })
     }
 
+    /// Commits work encoded so far without waiting for it, going on in a
+    /// fresh buffer; answers whether the committed buffer ended faulted.
+    /// Only a live encode can.
+    fn commit_ahead(&self) -> Result<Box<dyn Fn() -> bool + Send>, Error> {
+        Err(Error::Unsupported {
+            op: "collective.commit_ahead",
+        })
+    }
+
     /// Commits work encoded so far and waits for GPU completion so unified-memory
     /// host/SHM collectives see coherent bytes before continuing in a fresh command
     /// buffer.

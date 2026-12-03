@@ -611,6 +611,13 @@ impl<'c> Run<'c> {
                     .to_string(),
             )
         })?;
+        if staging.slot.borrow().as_ref().is_some_and(|buf| buf.bytes() < bytes) {
+            // A host collective's job may still read the staging it grows
+            // out of (`host_staged_regions`): the queue drains first.
+            self.ctx().sync_for_host().map_err(|e| {
+                run_fault(format!("draining before host collective staging grows: {e}"))
+            })?;
+        }
         let mut slot = staging.slot.borrow_mut();
         if slot.as_ref().is_none_or(|buf| buf.bytes() < bytes) {
             *slot = Some(
@@ -623,6 +630,60 @@ impl<'c> Run<'c> {
         self.handles
             .bind(buf, 0, buf.bytes())
             .map_err(|fault| run_fault(format!("host collective staging: {fault}")))
+    }
+
+    /// Regions of the shell's shared staging of at least each of `sizes`
+    /// bytes, bound, with their host addresses: a host-bridged collective's
+    /// operand, result and the result's coherent copy. Every collective's
+    /// regions start at the same place: the GPU runs one's landing before
+    /// the next one's staging, and the service runs them in that order.
+    /// Staging that must grow is replaced only once the queue has drained
+    /// (no job or frame in flight reads the old one).
+    pub(crate) fn host_staged_regions(
+        &self,
+        sizes: &[u64],
+    ) -> Ran<Vec<(u32, crate::device::host_service::HostPtr)>> {
+        const ALIGN: u64 = 256;
+        let staging = self.host_staging.as_ref().ok_or_else(|| {
+            run_fault("a host-bridged collective has no shared staging".to_string())
+        })?;
+        let at: Vec<u64> = sizes
+            .iter()
+            .scan(0u64, |end, &len| {
+                let start = *end;
+                *end = start + len.div_ceil(ALIGN).max(1) * ALIGN;
+                Some(start)
+            })
+            .collect();
+        let total = at.last().copied().unwrap_or(0)
+            + sizes.last().copied().unwrap_or(0).div_ceil(ALIGN).max(1) * ALIGN;
+        if staging.slot.borrow().as_ref().is_none_or(|buf| buf.bytes() < total) {
+            if staging.slot.borrow().is_some() {
+                self.ctx().sync_for_host().map_err(|e| {
+                    run_fault(format!("draining before host collective staging grows: {e}"))
+                })?;
+            }
+            *staging.slot.borrow_mut() = Some(
+                crate::device::Buffer::zeroed(staging.device, total.max(1 << 20))
+                    .map_err(|fault| run_fault(format!("host collective staging: {fault}")))?,
+            );
+        }
+        let slot = staging.slot.borrow();
+        let buf = slot.as_ref().expect("staging seated above");
+        at.iter()
+            .zip(sizes)
+            .map(|(&start, &len)| {
+                let len = len.div_ceil(ALIGN).max(1) * ALIGN;
+                let handle = self
+                    .handles
+                    .bind(buf, start, len)
+                    .map_err(|fault| run_fault(format!("host collective staging: {fault}")))?;
+                let host = buf
+                    .host_span(start, len)
+                    .map_err(|fault| run_fault(format!("host collective staging: {fault}")))?;
+                Ok((handle, crate::device::host_service::HostPtr(host)))
+            })
+            .collect()
     }
 
     /// The device whose fence word a host read waits on, where this walk
@@ -642,6 +703,13 @@ impl<'c> Run<'c> {
     #[must_use]
     pub(crate) fn host_comm_active(&self) -> bool {
         self.host_comm.is_some()
+    }
+
+    /// The attached host-bridged `comm` handle, shared, for an exchange run
+    /// off this thread.
+    #[must_use]
+    pub(crate) fn host_comm_shared(&self) -> Option<std::sync::Arc<comm::HostBridge>> {
+        self.host_comm.clone()
     }
 
     /// Returns the attached host-bridged `comm` handle, if any.

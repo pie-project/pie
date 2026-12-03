@@ -125,6 +125,13 @@ pub struct Context {
     /// last handed out ([`Context::host_fence`]).
     host_fence: std::cell::OnceCell<super::alloc::Buffer>,
     host_fence_value: std::cell::Cell<u32>,
+    /// The word the host stores a host-bridged collective's landing to, and
+    /// the value it last handed out ([`Context::host_landed`]).
+    host_landed: std::cell::OnceCell<super::alloc::Buffer>,
+    host_landed_value: std::cell::Cell<u32>,
+    /// The thread that runs host-bridged collectives' exchanges
+    /// ([`super::host_service`]), started on first use.
+    host_service: std::cell::OnceCell<super::host_service::HostService>,
     /// Buffers kernels reach through an address in another (the pool's
     /// buffers past the first): every compute pass declares them
     /// (`useResource`), so Metal orders their writes and reads as it does a
@@ -206,6 +213,9 @@ impl Context {
                 barrier: (barrier, std::cell::Cell::new(0)),
                 host_fence: std::cell::OnceCell::new(),
                 host_fence_value: std::cell::Cell::new(0),
+                host_landed: std::cell::OnceCell::new(),
+                host_landed_value: std::cell::Cell::new(0),
+                host_service: std::cell::OnceCell::new(),
                 indirect: RefCell::new(Vec::new()),
                 empty: std::cell::OnceCell::new(),
             };
@@ -1000,6 +1010,39 @@ impl Frame {
         }
     }
 
+    /// Commits what is encoded so far and goes on in a fresh buffer without
+    /// waiting for any of it: a host-bridged collective's landing is held in
+    /// the buffer itself ([`super::host_service`]). Answers whether the
+    /// committed buffer has ended faulted, for the job waiting on its fence.
+    pub(crate) fn commit_ahead(&self) -> Result<Box<dyn Fn() -> bool + Send>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if !self.flush()? {
+                return Err(Fault::Device {
+                    call: "commit_ahead",
+                    why: "cannot commit a frame while a blit pass is open".to_string(),
+                });
+            }
+            let buffer = self.flushed.borrow().last().cloned().ok_or(Fault::Device {
+                call: "commit_ahead",
+                why: "no buffer was committed".to_string(),
+            })?;
+            struct Watched(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
+            // SAFETY: a command buffer's status is documented safe to read
+            // from any thread.
+            unsafe impl Send for Watched {}
+            let watched = Watched(buffer);
+            Ok(Box::new(move || {
+                let watched = &watched;
+                matches!(watched.0.status(), MTLCommandBufferStatus::Error)
+            }))
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            Err(Fault::Deviceless)
+        }
+    }
+
     /// Commits work encoded so far in this frame and waits for GPU completion,
     /// opening a fresh command buffer for subsequent ops. Used by mid-graph
     /// unified-memory collectives (`AllReduce`/`AllGather`/`ReduceScatter`).
@@ -1115,6 +1158,41 @@ impl Context {
         let value = self.host_fence_value.get().wrapping_add(1);
         self.host_fence_value.set(value);
         Ok((word, at, value))
+    }
+
+    /// The shared word the host stores a host-bridged collective's landing
+    /// to, its host address, and the next value to store: the GPU's await
+    /// kernel spins until the word reaches the value. Jobs land in the
+    /// order they were encoded, so the word only rises (wrapping).
+    pub(crate) fn host_landed(&self) -> Result<(&super::alloc::Buffer, std::ptr::NonNull<u32>, u32)> {
+        if self.host_landed.get().is_none() {
+            let word = super::alloc::Buffer::zeroed(self, 64)?;
+            let _ = self.host_landed.set(word);
+        }
+        let word = self.host_landed.get().expect("seated above");
+        let at = word.host_span(0, 4)?.cast::<u32>();
+        let value = self.host_landed_value.get().wrapping_add(1);
+        self.host_landed_value.set(value);
+        Ok((word, at, value))
+    }
+
+    /// The service that runs host-bridged collectives' exchanges, started
+    /// on first use.
+    pub(crate) fn host_service(&self) -> Result<&super::host_service::HostService> {
+        if self.host_service.get().is_none() {
+            let service = super::host_service::HostService::start().map_err(|e| Fault::Device {
+                call: "host collective service",
+                why: e.to_string(),
+            })?;
+            let _ = self.host_service.set(service);
+        }
+        Ok(self.host_service.get().expect("started above"))
+    }
+
+    /// The first host-bridged exchange that failed on the service, if one
+    /// did: a fire harvested after it did not get its result.
+    pub(crate) fn host_service_fault(&self) -> Option<String> {
+        self.host_service.get().and_then(super::host_service::HostService::fault)
     }
 
     /// Allocates a monotonic `MTLSharedEvent` for collective staging sync on
