@@ -18,7 +18,7 @@ The checks, the ones the rest of the convention leans on:
   * kernels-slang: every unit sits in one of the convention's groups and
     has its host module at the mirrored path; every `pie:instantiate` entry
     is named by host code (kernels-slang's `src/`, an engine's dispatch, or
-    backend-vulkan's device code);
+    backend-vulkan's device code, or the Vulkan/WGPU Poem manifests);
     every entry and unit the host names exists; every host module has its
     test at the mirrored path in each engine's tests.
 
@@ -393,6 +393,9 @@ GROUPS = {
 SLANG_TREE = "kernels/include/slang_common"
 SLANG_SRC = "crates/backend-gpu/src/kernels_slang"
 SLANG_HOSTS = [SLANG_SRC, "crates/backend-gpu/src/dispatch", "crates/backend-vulkan/src"]
+# The engines' Poem manifests pick entries too (a spec's configure names its
+# `entry`), so their literals name entries the same way host Rust does.
+SLANG_MANIFESTS = ["kernels/vulkan", "kernels/wgpu"]
 SLANG_TESTS = ["crates/backend-gpu/suite"]
 SLANG_INSTANTIATE = re.compile(r"(?m)^\s*// pie:instantiate (\w+)")
 SLANG_UNIT = re.compile(r'"([a-z_0-9/]+\.slang)"')
@@ -472,6 +475,14 @@ def slang_checks():
                 if not any(pattern.fullmatch(e) for e in entries):
                     line = text.count("\n", 0, m.start()) + 1
                     findings.append(f"{rel}:{line}: `{m.group(1)}` names no `pie:instantiate` entry")
+    for root in SLANG_MANIFESTS:
+        for path in sorted((REPO / root).rglob("*.poem")):
+            # Only as namers: a manifest's other literals (attribute names
+            # such as "conv_width") share the groups' prefixes.
+            for m in SLANG_ENTRY.finditer(path.read_text()):
+                pattern = slang_pattern(m.group(1))
+                if pattern is not None:
+                    patterns.append(pattern)
     for unit, names in units.items():
         for name in names:
             plain = re.sub(r"_(chunked|committed)_snap", r"_\1", name, count=1)
