@@ -28,7 +28,8 @@ fn copy_threads() -> usize {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Mapping {
-    map: memmap2::Mmap,
+    /// Each mapped checkpoint file, by its id in the streaming plan.
+    maps: BTreeMap<u32, memmap2::Mmap>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -38,31 +39,30 @@ pub struct Mapping {
 
 impl std::fmt::Debug for Mapping {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Mapping").field("len", &self.len()).finish()
+        f.debug_struct("Mapping").finish_non_exhaustive()
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 impl Mapping {
-    pub fn open(path: &std::path::Path) -> Result<Mapping> {
+    pub fn open(
+        _snapshot: &std::path::Path,
+        _files: &[checkpoint::plan::CheckpointFileDecl],
+        _used: &std::collections::BTreeSet<u32>,
+    ) -> Result<Mapping> {
         Err(Fault::Device {
             call: "mmap",
-            why: format!("{}: a browser host maps no file", path.display()),
+            why: "a browser host maps no file".into(),
         })
     }
 
     #[must_use]
-    pub fn bytes(&self, _offset: u64, _len: u64) -> Option<&[u8]> {
+    pub fn bytes(&self, _file: u32, _offset: u64, _len: u64) -> Option<&[u8]> {
         match self.never {}
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
-        match self.never {}
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub fn len(&self, _file: u32) -> u64 {
         match self.never {}
     }
 
@@ -73,7 +73,28 @@ impl Mapping {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Mapping {
-    pub fn open(path: &std::path::Path) -> Result<Mapping> {
+    /// The checkpoint files `used` of `files` (the streaming plan's, each
+    /// path under `snapshot` where relative), each mapped read-only: a
+    /// `.zt` artifact's one file, or a snapshot directory's shards.
+    pub fn open(
+        snapshot: &std::path::Path,
+        files: &[checkpoint::plan::CheckpointFileDecl],
+        used: &std::collections::BTreeSet<u32>,
+    ) -> Result<Mapping> {
+        let mut maps = BTreeMap::new();
+        for decl in files.iter().filter(|decl| used.contains(&decl.id.0)) {
+            let path = std::path::Path::new(&decl.path);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                snapshot.join(path)
+            };
+            maps.insert(decl.id.0, Mapping::map(&path)?);
+        }
+        Ok(Mapping { maps })
+    }
+
+    fn map(path: &std::path::Path) -> Result<memmap2::Mmap> {
         let file = std::fs::File::open(path).map_err(|e| Fault::Device {
             call: "open",
             why: format!("{}: {e}", path.display()),
@@ -91,52 +112,89 @@ impl Mapping {
                 why: format!("{} is empty", path.display()),
             });
         }
-        // SAFETY: the artifact is opened read-only and must not be written by
-        // another process for as long as this mapping lives.
-        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| Fault::Device {
+        // SAFETY: the checkpoint file is opened read-only and must not be
+        // written by another process for as long as this mapping lives.
+        unsafe { memmap2::Mmap::map(&file) }.map_err(|e| Fault::Device {
             call: "mmap",
-            why: e.to_string(),
-        })?;
-        Ok(Mapping { map })
+            why: format!("{}: {e}", path.display()),
+        })
     }
 
     #[must_use]
-    pub fn bytes(&self, offset: u64, len: u64) -> Option<&[u8]> {
+    pub fn bytes(&self, file: u32, offset: u64, len: u64) -> Option<&[u8]> {
+        let map = self.maps.get(&file)?;
         let offset = usize::try_from(offset).ok()?;
         let len = usize::try_from(len).ok()?;
         let end = offset.checked_add(len)?;
-        (end <= self.map.len()).then(|| &self.map[offset..end])
+        (end <= map.len()).then(|| &map[offset..end])
     }
 
+    /// The bytes file `file` maps (0 where it is not mapped).
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.map.len()
+    pub fn len(&self, file: u32) -> u64 {
+        self.maps.get(&file).map_or(0, |map| map.len() as u64)
     }
 
-    /// Lets go of the mapping's resident pages: what was copied out of the
-    /// artifact (into pool slots) is read again only to fill a slot or stage
-    /// a miss, from the page cache, so a load whose weights lie in the pool
-    /// keeps no host copy of them resident.
+    /// Lets go of the mappings' resident pages: what was copied out of the
+    /// checkpoint (into pool slots) is read again only to fill a slot or
+    /// stage a miss, from the page cache, so a load whose weights lie in
+    /// the pool keeps no host copy of them resident.
     pub fn release(&self) {
         // The advice is unix's; elsewhere the OS trims the mapping's pages.
         #[cfg(unix)]
-        // SAFETY: a read-only private file mapping; dropping its pages makes
-        // the next read fault them back in from the file, unchanged.
-        let _ = unsafe {
-            self.map
-                .unchecked_advise(memmap2::UncheckedAdvice::DontNeed)
-        };
+        for map in self.maps.values() {
+            // SAFETY: a read-only private file mapping; dropping its pages
+            // makes the next read fault them back in from the file, unchanged.
+            let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+    }
+}
+
+/// A stretch of a host plane: its `len` bytes at `virt` of the plane lie
+/// in checkpoint file `file` as blocks of `block` bytes, block `j` of the
+/// extent at `offset + j * pitch` (one block, `pitch == block`, where the
+/// file holds the stretch whole); the stretch starts `skip` bytes into its
+/// extent. A snapshot's column slice of a wider table (a layer's share of
+/// a per-layer embedding) reads so: a block a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Run {
+    pub virt: u64,
+    pub file: u32,
+    pub offset: u64,
+    pub len: u64,
+    pub skip: u64,
+    pub block: u64,
+    pub pitch: u64,
+}
+
+impl Run {
+    /// A stretch the file holds whole.
+    #[must_use]
+    pub fn whole(virt: u64, file: u32, offset: u64, len: u64) -> Run {
+        Run {
+            virt,
+            file,
+            offset,
+            len,
+            skip: 0,
+            block: len.max(1),
+            pitch: len.max(1),
+        }
     }
 
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+    /// Where plane byte `at` (within this run) lies in the file, and how
+    /// many bytes from it on lie contiguous there, within the run.
+    fn at(&self, at: u64) -> (u64, u64) {
+        let r = at - self.virt + self.skip;
+        let within = r % self.block;
+        let src = self.offset + (r / self.block) * self.pitch + within;
+        (src, (self.block - within).min(self.virt + self.len - at))
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct HostPlane {
-    runs: Vec<(u64, u64, u64)>,
+    runs: Vec<Run>,
 
     pub bytes: u64,
 
@@ -147,7 +205,7 @@ pub struct HostPlane {
 
 impl HostPlane {
     #[must_use]
-    pub fn new(runs: Vec<(u64, u64, u64)>, bytes: u64, per: u64, rows: u32) -> HostPlane {
+    pub fn new(runs: Vec<Run>, bytes: u64, per: u64, rows: u32) -> HostPlane {
         HostPlane {
             runs,
             bytes,
@@ -168,38 +226,33 @@ impl HostPlane {
         self.copy_row(map, row, out.as_mut_ptr())
     }
 
-    fn copy_row(&self, map: &Mapping, row: u64, into: *mut u8) -> Result<()> {
-        let start = row * self.per;
-        let end = start + self.per;
+    /// The plane's bytes `[start, end)`, each contiguous piece handed to
+    /// `put` with its place past `start`.
+    fn read(
+        &self,
+        map: &Mapping,
+        start: u64,
+        end: u64,
+        mut put: impl FnMut(u64, &[u8]),
+    ) -> Result<()> {
         let mut at = start;
-        for &(virt, file, len) in &self.runs {
-            let run_end = virt + len;
-            if run_end <= at {
-                continue;
+        let first = self.runs.partition_point(|run| run.virt + run.len <= at);
+        for run in &self.runs[first..] {
+            while at < end && at < run.virt + run.len {
+                if run.virt > at {
+                    break;
+                }
+                let (src, avail) = run.at(at);
+                let take = avail.min(end - at);
+                let bytes = map.bytes(run.file, src, take).ok_or(Fault::Ceiling {
+                    what: "bytes of the mapped checkpoint",
+                    need: src + take,
+                    have: map.len(run.file),
+                })?;
+                put(at - start, bytes);
+                at += take;
             }
-            if virt > at {
-                break;
-            }
-            let take = (run_end.min(end)) - at;
-            let src = map.bytes(file + (at - virt), take).ok_or(Fault::Ceiling {
-                what: "bytes of the mapped artifact",
-                need: file + (at - virt) + take,
-                have: map.len() as u64,
-            })?;
-
-            // SAFETY: `into` is this row's `per` bytes of a live staging view
-            // (`copy_row_at` seats row `seat` at `seat * per` of a stage sized
-            // `per * unique.len()`), and `at - start + take <= end - start = per`.
-            // `src` is `take` bytes of the mapping, which no view aliases.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    into.add((at - start) as usize),
-                    take as usize,
-                );
-            }
-            at += take;
-            if at >= end {
+            if at >= end || run.virt > at {
                 break;
             }
         }
@@ -213,45 +266,21 @@ impl HostPlane {
         Ok(())
     }
 
-    pub fn agrees(&self, map: &Mapping, bytes: &[u8]) -> bool {
-        if bytes.len() as u64 != self.bytes {
-            return false;
-        }
-        let page = 4096u64;
-        let mut probes: Vec<u64> = (0..self.bytes).step_by(1 << 20).collect();
-        probes.push(self.bytes.saturating_sub(page));
-        for start in probes {
-            let len = page.min(self.bytes - start);
-            let mut got = vec![0u8; len as usize];
-            let mut at = start;
-            let end = start + len;
-            for &(virt, file, run_len) in &self.runs {
-                let run_end = virt + run_len;
-                if run_end <= at {
-                    continue;
-                }
-                if virt > at {
-                    return false;
-                }
-                let take = run_end.min(end) - at;
-                let Some(src) = map.bytes(file + (at - virt), take) else {
-                    return false;
-                };
-                got[(at - start) as usize..(at - start + take) as usize].copy_from_slice(src);
-                at += take;
-                if at >= end {
-                    break;
-                }
+    fn copy_row(&self, map: &Mapping, row: u64, into: *mut u8) -> Result<()> {
+        let start = row * self.per;
+        self.read(map, start, start + self.per, |rel, src| {
+            // SAFETY: `into` is this row's `per` bytes of a live staging view
+            // (`copy_row_at` seats row `seat` at `seat * per` of a stage sized
+            // `per * unique.len()`), and `read` hands pieces within
+            // `[0, per)`. `src` is bytes of the mapping, which no view aliases.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), into.add(rel as usize), src.len());
             }
-            if at < end || got != bytes[start as usize..end as usize] {
-                return false;
-            }
-        }
-        true
+        })
     }
 
     #[must_use]
-    pub fn runs(&self) -> &[(u64, u64, u64)] {
+    pub fn runs(&self) -> &[Run] {
         &self.runs
     }
 }
@@ -260,7 +289,7 @@ pub fn identity_runs(
     plan: &LoadPlan,
     name: &str,
     bytes: u64,
-) -> std::result::Result<Vec<(u64, u64, u64)>, String> {
+) -> std::result::Result<Vec<Run>, String> {
     let mut finalized = None;
     let mut views = std::collections::HashMap::new();
     for instr in &plan.instrs {
@@ -292,7 +321,7 @@ pub fn identity_runs(
         .iter()
         .find(|b| b.id == root)
         .and_then(|b| b.arena_offset());
-    let mut runs: Vec<(u64, u64, u64)> = Vec::new();
+    let mut runs: Vec<Run> = Vec::new();
     for instr in &plan.instrs {
         let (source, virt) = match instr {
             StorageInstr::ExtentWrite { source, dest, .. } if dest.buffer == root => {
@@ -319,21 +348,9 @@ pub fn identity_runs(
             }
             _ => continue,
         };
-        if !source.stride.is_dense() {
-            return Err(format!("`{name}` is read through a strided extent"));
-        }
-        let len = source
-            .stride
-            .dims
-            .iter()
-            .try_fold(u64::from(source.stride.element_bytes), |n, d| {
-                u64::try_from(d.count).ok().and_then(|c| n.checked_mul(c))
-            })
-            .ok_or_else(|| format!("`{name}` has an extent that does not size"))?;
-        if source.file_id.0 != 0 && plan.files.len() > 1 {
-            return Err(format!("`{name}` is read from a second file"));
-        }
-        let file = source.file_offset + source.stride.base_offset;
+        let (len, block, pitch) = blocks(&source.stride)
+            .ok_or_else(|| format!("`{name}` is read through an extent of more than one stride"))?;
+        let offset = source.file_offset + source.stride.base_offset;
 
         if virt + len <= base || virt >= base + bytes {
             continue;
@@ -341,11 +358,19 @@ pub fn identity_runs(
         let skip = base.saturating_sub(virt);
         let start = virt + skip - base;
         let take = (virt + len).min(base + bytes) - (virt + skip);
-        runs.push((start, file + skip, take));
+        runs.push(Run {
+            virt: start,
+            file: source.file_id.0,
+            offset,
+            len: take,
+            skip,
+            block,
+            pitch,
+        });
     }
     runs.sort_unstable();
     let mut end = 0u64;
-    for &(virt, _, len) in &runs {
+    for &Run { virt, len, .. } in &runs {
         if virt != end {
             return Err(format!(
                 "`{name}` is not covered without gaps: a run starts at {virt}, the last ended at {end}"
@@ -357,6 +382,37 @@ pub fn identity_runs(
         return Err(format!("`{name}` covers {end} bytes of {bytes}"));
     }
     Ok(runs)
+}
+
+/// A source extent as `(bytes, block, pitch)`: blocks of `block` contiguous
+/// bytes, each `pitch` past the last in the file; `None` where its strides
+/// fold to no single pitch.
+fn blocks(extent: &checkpoint::extent::Extent) -> Option<(u64, u64, u64)> {
+    let mut block = u64::from(extent.element_bytes);
+    let mut dims = extent.dims.iter().rev().peekable();
+    // The dims the file holds dense extend the block.
+    while let Some(dim) = dims.next_if(|dim| u64::try_from(dim.src_stride).ok() == Some(block)) {
+        block = block.checked_mul(u64::try_from(dim.count).ok()?)?;
+    }
+    // The rest fold into one pitch, or none.
+    let mut pitch = block;
+    let mut count = 1u64;
+    for dim in dims {
+        let stride = u64::try_from(dim.src_stride).ok()?;
+        let n = u64::try_from(dim.count).ok()?;
+        if count == 1 {
+            pitch = stride;
+        } else if stride != pitch.checked_mul(count)? {
+            return None;
+        }
+        count = count.checked_mul(n)?;
+    }
+    if count == 1 {
+        pitch = block;
+    } else if pitch < block {
+        return None;
+    }
+    Some((block.checked_mul(count)?, block, pitch))
 }
 
 #[derive(Debug)]
@@ -722,9 +778,11 @@ impl Plan {
     }
 
     /// Where each plane lies; `streamed` (the tables and routed banks the
-    /// weight cache streams, [`crate::store::rows`],
-    /// [`crate::store::experts`]) on the host, their rows and experts read
-    /// from the artifact into pool slots.
+    /// weight cache takes, [`crate::store::rows`],
+    /// [`crate::store::experts`]) off the dense device planes: their host
+    /// copy is the checkpoint's mapped files, and the budget decides which
+    /// of their rows and experts the pool seats (`Shell::preseat_weights`:
+    /// every one, where the pool holds them, for a held load).
     pub fn tiers(
         &self,
         bytes: &[u64],
@@ -803,8 +861,9 @@ fn admit_streaming(tiers: Tiers) -> Result<()> {
         return Ok(());
     }
     Err(Fault::Residency(format!(
-        "this load would stream {} bytes of routed experts from the artifact between \
-         steps, and a browser host streams nothing: serve a smaller checkpoint",
+        "this load keeps {} bytes of token-id tables or routed experts off the device, \
+         read from the checkpoint between steps, and a browser host maps no file: serve a \
+         smaller checkpoint",
         tiers.host
     )))
 }
@@ -946,5 +1005,117 @@ fn weight_of(trace: &Trace, id: ValueId) -> Result<usize> {
             name: format!("value {}", id.0),
             why: "is read as a gathered table and is not a weight",
         }),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod host_copy {
+    use super::{HostPlane, Mapping, Run};
+    use checkpoint::extent::{Dim, Extent};
+    use checkpoint::plan::CheckpointFileDecl;
+    use checkpoint::types::{CheckpointFormat, FileId};
+
+    /// A host plane's rows read in place across a snapshot directory's
+    /// shards (a relative path under the directory, an absolute one as
+    /// it is), as from a `.zt` artifact's one file.
+    #[test]
+    fn a_host_plane_reads_its_rows_across_a_snapshots_files() {
+        let dir = std::env::temp_dir().join(format!("pie-host-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let a: Vec<u8> = (0u8..64).collect();
+        let b: Vec<u8> = (64u8..128).collect();
+        std::fs::write(dir.join("a.safetensors"), &a).expect("a");
+        std::fs::write(dir.join("b.safetensors"), &b).expect("b");
+        let decl = |id: u32, path: String| CheckpointFileDecl {
+            id: FileId(id),
+            path,
+            size_bytes: 64,
+            format: CheckpointFormat::Safetensors,
+        };
+        let files = [
+            decl(0, "a.safetensors".into()),
+            decl(1, dir.join("b.safetensors").display().to_string()),
+            decl(2, "unread.safetensors".into()),
+        ];
+        let map = Mapping::open(&dir, &files, &[0, 1].into()).expect("mapped");
+        // Rows of 8 bytes: the plane's first 12 bytes at 4 of `a`, the
+        // next 20 at 32 of `b`.
+        let runs = vec![Run::whole(0, 0, 4, 12), Run::whole(12, 1, 32, 20)];
+        let plane = HostPlane::new(runs, 32, 8, 4);
+        let mut row = [0u8; 8];
+        plane.row_into(&map, 1, &mut row).expect("row 1");
+        assert_eq!(row, [12, 13, 14, 15, 96, 97, 98, 99]);
+        plane.row_into(&map, 3, &mut row).expect("row 3");
+        assert_eq!(row, [108, 109, 110, 111, 112, 113, 114, 115]);
+        // Past the runs: refused by name, not read.
+        assert!(plane.row_into(&map, 4, &mut row).is_err());
+        // A column slice of a wider table: rows of 4 bytes, the second
+        // quarter of `b`'s 16-byte rows, the extent's first row skipped.
+        let extent = Extent {
+            base_offset: 0,
+            element_bytes: 4,
+            dims: vec![Dim {
+                count: 4,
+                src_stride: 16,
+                dst_stride: 4,
+            }],
+        };
+        let (len, block, pitch) = super::blocks(&extent).expect("one pitch");
+        assert_eq!((len, block, pitch), (16, 4, 16));
+        let sliced = HostPlane::new(
+            vec![Run {
+                virt: 0,
+                file: 1,
+                offset: 4,
+                len: 12,
+                skip: 4,
+                block,
+                pitch,
+            }],
+            12,
+            4,
+            3,
+        );
+        let mut row = [0u8; 4];
+        sliced.row_into(&map, 0, &mut row).expect("row 0");
+        assert_eq!(row, [84, 85, 86, 87]);
+        sliced.row_into(&map, 2, &mut row).expect("row 2");
+        assert_eq!(row, [116, 117, 118, 119]);
+        // Dense dims fold into the block; two pitches fold into none.
+        let dense = Extent {
+            base_offset: 0,
+            element_bytes: 2,
+            dims: vec![
+                Dim {
+                    count: 3,
+                    src_stride: 8,
+                    dst_stride: 8,
+                },
+                Dim {
+                    count: 4,
+                    src_stride: 2,
+                    dst_stride: 2,
+                },
+            ],
+        };
+        assert_eq!(super::blocks(&dense), Some((24, 24, 24)));
+        let two = Extent {
+            base_offset: 0,
+            element_bytes: 2,
+            dims: vec![
+                Dim {
+                    count: 2,
+                    src_stride: 100,
+                    dst_stride: 8,
+                },
+                Dim {
+                    count: 4,
+                    src_stride: 6,
+                    dst_stride: 2,
+                },
+            ],
+        };
+        assert_eq!(super::blocks(&two), None);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

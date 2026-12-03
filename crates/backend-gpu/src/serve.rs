@@ -3423,6 +3423,16 @@ impl<B: Serve> Shell<B> {
         // from slots from the first fire on, and the runtime adopts where.
         if weights_held {
             shell.preseat_weights()?;
+        } else {
+            for shape in shell.row_caches.shapes() {
+                tracing::info!(
+                    "table {} row-streamed: the load's weights are not held, so the runtime \
+                     seats its blocks (floor {} of {}) and a miss is staged from the checkpoint",
+                    shape.name,
+                    shape.floor,
+                    shape.blocks,
+                );
+            }
         }
         Ok(shell)
     }
@@ -5067,22 +5077,37 @@ impl<B: Serve> Shell<B> {
             return Ok(());
         }
         let layout = *self.pools.layout();
-        let mut first = 1 + layout.seat_chunks();
-        let mut resident = Vec::new();
-        let mut seated = Vec::with_capacity(shapes.len());
-        for shape in &shapes {
-            let per = shape.slots_per_chunk.max(1);
-            seated.push((shape.id, first * per));
-            resident.extend((0..shape.count).map(|atom| engine::chunk::ResidentWeight {
-                atom: engine::chunk::WeightAtom {
-                    shape: shape.id,
-                    atom,
-                },
-                slot: first * per + atom,
-            }));
-            first += shape.count.div_ceil(per);
+        let room = layout.total_chunks - self.pools.span_chunks();
+        let HeldSeats {
+            seated,
+            resident,
+            end: first,
+            fits,
+        } = held_seats(&shapes, 1 + layout.seat_chunks(), room);
+        // Where each token-id table went, and why: the budget decides.
+        for shape in self.row_caches.shapes() {
+            let bytes = u64::from(shape.blocks) * shape.slot_bytes;
+            if fits {
+                tracing::info!(
+                    "table {} seated in the pool: {} blocks of {} rows, {bytes} bytes, filled \
+                     from the checkpoint at load (the weight shapes take {first} chunks of the \
+                     {room} the pool has past its activation span)",
+                    shape.name,
+                    shape.blocks,
+                    shape.block_rows,
+                );
+            } else {
+                tracing::info!(
+                    "table {} row-streamed: the weight shapes take {first} chunks and the pool \
+                     has {room} past its activation span, so the runtime seats its blocks \
+                     (floor {} of {}) and a miss is staged from the checkpoint",
+                    shape.name,
+                    shape.floor,
+                    shape.blocks,
+                );
+            }
         }
-        if first > layout.total_chunks - self.pools.span_chunks() {
+        if !fits {
             tracing::warn!(
                 chunks = first,
                 total = layout.total_chunks,
@@ -12409,6 +12434,90 @@ impl<B: Serve> Shell<Named<B>> {
             unservable,
             rungs: span,
         })
+    }
+}
+
+/// Where a held load seats every atom of its weight shapes: each shape's
+/// in chunks of its own from chunk `first` on, a token-id table's blocks
+/// and a routed bank's experts alike. The budget decides: the seating
+/// stands where it `fits` the `room` chunks the pool has past its
+/// activation span (`Shell::preseat_weights`), else the runtime places them
+/// and the cache streams.
+struct HeldSeats {
+    /// Each shape's first slot.
+    seated: Vec<(engine::chunk::ShapeId, u32)>,
+    resident: Vec<engine::chunk::ResidentWeight>,
+    /// The chunk past the last a shape takes.
+    end: u32,
+    fits: bool,
+}
+
+fn held_seats(shapes: &[engine::chunk::WeightShape], first: u32, room: u32) -> HeldSeats {
+    let mut end = first;
+    let mut resident = Vec::new();
+    let mut seated = Vec::with_capacity(shapes.len());
+    for shape in shapes {
+        let per = shape.slots_per_chunk.max(1);
+        seated.push((shape.id, end * per));
+        resident.extend((0..shape.count).map(|atom| engine::chunk::ResidentWeight {
+            atom: engine::chunk::WeightAtom {
+                shape: shape.id,
+                atom,
+            },
+            slot: end * per + atom,
+        }));
+        end += shape.count.div_ceil(per);
+    }
+    HeldSeats {
+        seated,
+        resident,
+        end,
+        fits: end <= room,
+    }
+}
+
+#[cfg(test)]
+mod held_tables {
+    use super::held_seats;
+    use engine::chunk::{ShapeId, WeightKind, WeightShape};
+
+    fn table(id: u32, count: u32, per: u32) -> WeightShape {
+        WeightShape {
+            id: ShapeId(id),
+            kind: WeightKind::Rows,
+            slot_bytes: 1 << 20,
+            slots_per_chunk: per,
+            count,
+            floor_slots: 1,
+            name: format!("table{id}"),
+            seated: None,
+        }
+    }
+
+    /// A held load's token-id table is seated whole where the pool past
+    /// its activation span holds it, and left to the runtime (streamed)
+    /// where it does not: the budget decides, nothing else.
+    #[test]
+    fn a_token_id_table_is_seated_where_the_budget_holds_it() {
+        // gemma-4-E2B's per-layer table on an L40S: 2,048 blocks two a
+        // chunk past 3 seat chunks, in a pool of 4,125 with 197 spanned.
+        let shapes = [table(9, 2048, 2)];
+        let seats = held_seats(&shapes, 1 + 3, 4125 - 197);
+        assert!(seats.fits, "a roomy budget seats it");
+        assert_eq!(seats.end, 4 + 1024);
+        assert_eq!(seats.seated, vec![(ShapeId(9), 8)]);
+        assert_eq!(seats.resident.len(), 2048);
+        assert_eq!(seats.resident.last().map(|r| r.slot), Some(8 + 2047));
+        // Exactly the room: seated; a chunk short: streamed.
+        assert!(held_seats(&shapes, 4, 1028).fits);
+        assert!(!held_seats(&shapes, 4, 1027).fits);
+        // A tight budget (a pool of 900 chunks): streamed.
+        assert!(!held_seats(&shapes, 4, 900 - 197).fits);
+        // Shapes follow each other a chunk boundary apart.
+        let two = held_seats(&[table(9, 3, 2), table(10, 4, 4)], 1, 4);
+        assert_eq!(two.seated, vec![(ShapeId(9), 2), (ShapeId(10), 12)]);
+        assert_eq!(two.end, 1 + 2 + 1);
+        assert!(two.fits);
     }
 }
 

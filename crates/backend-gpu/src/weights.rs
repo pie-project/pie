@@ -214,13 +214,6 @@ impl<B: GpuApi> Weights<B> {
         let plan = Plan::of(trace)?;
 
         let layout = plan.tiers(&reserved, &planes, streamed, device_cap)?;
-        if layout.tiers.host > 0 {
-            tracing::info!(
-                host_mib = layout.tiers.host >> 20,
-                device_mib = layout.tiers.device >> 20,
-                "routed expert banks stream from the host tier"
-            );
-        }
         let places = places(trace, &layout)?;
 
         let spans = |tier: Tier| -> Vec<(u64, u64)> {
@@ -237,52 +230,101 @@ impl<B: GpuApi> Weights<B> {
             Memory::Device,
         )?;
 
-        let streaming = compile_streaming(&metadata, contract, target)?;
+        let streaming = compile_streaming(&metadata, contract, target.clone())?;
 
-        let host_map = if layout.streams() {
-            if path.is_dir() {
-                return Err(Fault::Residency(
-                    "a snapshot directory cannot stream routed experts; import it to a \
-                     `.zt` artifact first"
-                        .into(),
-                ));
+        // The weight cache's host copy of each plane off the device (a
+        // token-id table's rows, a routed bank's experts): where the
+        // checkpoint holds it, in place in its file (a `.zt` artifact's, or
+        // a snapshot directory's shard), mapped. The budget decides where
+        // the cache seats them (`Shell::preseat_weights`).
+        let tables = crate::store::rows::streamed(trace);
+        let kind = |at: usize| {
+            if tables.contains(&at) {
+                "token-id table"
+            } else {
+                "routed expert bank"
             }
-            Some(Mapping::open(path)?)
+        };
+        let mut host_planes: BTreeMap<usize, HostPlane> = BTreeMap::new();
+        for (at, place) in places.iter().enumerate() {
+            if place.tier != Tier::Host {
+                continue;
+            }
+            let name = trace.params[at].name.as_str();
+            let runs = identity_runs(&streaming, name, place.bytes).map_err(|why| {
+                Fault::Residency(format!(
+                    "`{name}` ({}) has its host copy read from the checkpoint as it lies, \
+                     and {} does not hold it so: {why}. Import the model to a `.zt` artifact \
+                     (`pie model import`), which lays it as the trace reads it",
+                    kind(at),
+                    path.display()
+                ))
+            })?;
+            let per = crate::experts::row_bytes(place.dtype, place.width);
+            host_planes.insert(at, HostPlane::new(runs, place.bytes, per, place.rows));
+        }
+        let host_map = if layout.streams() {
+            let files: std::collections::BTreeSet<u32> = host_planes
+                .values()
+                .flat_map(|plane| plane.runs().iter().map(|run| run.file))
+                .collect();
+            let (table_bytes, bank_bytes) =
+                host_planes
+                    .iter()
+                    .fold((0u64, 0u64), |(t, b), (&at, plane)| {
+                        if tables.contains(&at) {
+                            (t + plane.bytes, b)
+                        } else {
+                            (t, b + plane.bytes)
+                        }
+                    });
+            tracing::info!(
+                token_id_table_mib = table_bytes >> 20,
+                routed_bank_mib = bank_bytes >> 20,
+                dense_device_mib = layout.tiers.device >> 20,
+                files = files.len(),
+                "the weight cache's planes keep their host copy in the checkpoint, read in \
+                 place from its mapped files; the budget decides which the pool seats"
+            );
+            Some(Mapping::open(snapshot, &streaming.files, &files)?)
         } else {
             None
         };
-        let mut host_planes: BTreeMap<usize, HostPlane> = BTreeMap::new();
-        if host_map.is_some() {
-            for (at, place) in places.iter().enumerate() {
-                if place.tier != Tier::Host {
-                    continue;
-                }
-                let name = trace.params[at].name.as_str();
-                let runs = identity_runs(&streaming, name, place.bytes).map_err(|why| {
-                    Fault::Residency(format!("`{name}` cannot stream from the artifact: {why}"))
-                })?;
-                let per = crate::experts::row_bytes(place.dtype, place.width);
-                host_planes.insert(at, HostPlane::new(runs, place.bytes, per, place.rows));
-            }
-        }
 
         let landed = if B::LANDS {
+            // The device planes land; a host plane is the checkpoint's own
+            // bytes where it lies (`identity_runs` covers it whole, copied
+            // through), so the load reads none of it.
+            let lands = if host_planes.is_empty() {
+                None
+            } else {
+                let mut device_only = contract.clone();
+                device_only.tensors.retain(|tensor| {
+                    index
+                        .get(tensor.name.as_str())
+                        .is_none_or(|at| !host_planes.contains_key(at))
+                });
+                Some(compile_streaming(&metadata, &device_only, target)?)
+            };
             let mut sink = Landing {
                 store: &mut store,
                 device,
-                host: host_map.as_ref().map(|map| (map, &host_planes)),
                 places: &places,
                 index: &index,
                 landed: vec![false; places.len()],
             };
-            Execution::new(&streaming, snapshot)
+            Execution::new(lands.as_ref().unwrap_or(&streaming), snapshot)
                 .streaming()
                 .sink(&mut sink)
                 .run()?;
             // Each plane's host copy was freed as it landed; the pages go
             // back before the pool and its spans are reserved beside them.
             engine::memory::return_freed_heap();
-            sink.landed
+            let mut landed = sink.landed;
+            for &at in host_planes.keys() {
+                landed[at] = true;
+            }
+            landed
         } else {
             published(&streaming, &index, places.len())?
         };
@@ -1006,8 +1048,6 @@ struct Landing<'a, B: GpuApi> {
     /// stages a write until a submission carries it holds the whole model
     /// staged otherwise, beside the planes it lands in (wgpu).
     device: &'a B::Context,
-
-    host: Option<(&'a Mapping, &'a BTreeMap<usize, HostPlane>)>,
     places: &'a [Place],
     index: &'a BTreeMap<&'a str, usize>,
     landed: Vec<bool>,
@@ -1054,36 +1094,20 @@ impl<B: GpuApi> TensorSink for Landing<'_, B> {
                 place.bytes
             )));
         }
-        match place.tier {
-            Tier::Device => {
-                self.store
-                    .write(place.offset, bytes)
-                    .map_err(|fault| LoadError::Internal(fault.to_string()))?;
-                // The write lands and its staging goes before the next plane
-                // stages: the load holds one plane staged at most.
-                self.device
-                    .frame()
-                    .and_then(crate::backend::Frame::commit)
-                    .map_err(|fault| LoadError::Internal(fault.to_string()))?;
-            }
-            Tier::Host => {
-                let (map, planes) = self.host.ok_or_else(|| {
-                    LoadError::Internal(format!(
-                        "`{name}` is planned for a host tier this load did not map"
-                    ))
-                })?;
-                let plane = planes.get(&at).ok_or_else(|| {
-                    LoadError::Internal(format!("`{name}` has no host-tier plane"))
-                })?;
-
-                if !plane.agrees(map, bytes) {
-                    return Err(LoadError::Contract(format!(
-                        "`{name}` as published differs from the artifact's own bytes, \
-                         so it cannot stream from the file"
-                    )));
-                }
-            }
+        if place.tier != Tier::Device {
+            return Err(LoadError::Internal(format!(
+                "`{name}` lands, and the load keeps it on the host tier, read in place"
+            )));
         }
+        self.store
+            .write(place.offset, bytes)
+            .map_err(|fault| LoadError::Internal(fault.to_string()))?;
+        // The write lands and its staging goes before the next plane
+        // stages: the load holds one plane staged at most.
+        self.device
+            .frame()
+            .and_then(crate::backend::Frame::commit)
+            .map_err(|fault| LoadError::Internal(fault.to_string()))?;
         self.landed[at] = true;
         Ok(())
     }

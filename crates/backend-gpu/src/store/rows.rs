@@ -445,6 +445,11 @@ impl<B: GpuApi> RowCaches<B> {
         self.caches.is_empty()
     }
 
+    /// The row shapes the caches stream.
+    pub fn shapes(&self) -> impl Iterator<Item = &RowsShape> {
+        self.caches.iter().map(|c| &c.shape)
+    }
+
     /// The weight shapes the runtime counts.
     #[must_use]
     pub fn facts(&self) -> Vec<WeightShape> {
