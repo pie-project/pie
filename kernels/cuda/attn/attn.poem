@@ -188,7 +188,7 @@ def _build_merge_pass(call, dev, out_slot, lse_slot, sink_slot, hd, qh, padded_b
     )
 
 def _try_prefill_sm100(call, dev, kv_slot, out_slot, sink_slot, lse_slot, hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes):
-    if dev.sm_major < 10 or not call.tuning("prefill_tc5", False):
+    if (not dev.tcgen05) or not call.tuning("prefill_tc5", False):
         return None
     if hd not in [64, 128, 256, 512]:
         return None
@@ -213,7 +213,8 @@ def _try_prefill_sm100(call, dev, kv_slot, out_slot, sink_slot, lse_slot, hd, qh
         return None
 
     eff_reqs = max(1, min(max_lanes, call.bucket_rows))
-    if call.bucket_rows * group < 64 * eff_reqs:
+    heur_reqs = max(1, min(call.attr("fire_lanes", eff_reqs), eff_reqs))
+    if call.bucket_rows * group < 64 * heur_reqs:
         return None
 
     sms = max(dev.sm_count, 1)
@@ -319,7 +320,8 @@ def _try_prefill_sm100(call, dev, kv_slot, out_slot, sink_slot, lse_slot, hd, qh
             return None
         whole_toks = (128 % group == 0)
         q_box = [64, group, 128 // group] if whole_toks else [64, 1, 1]
-        map_q = TMA_MAP("q", 0, [hd, qh, max(call.bucket_rows, 1)], q_box, [hd * 2, q_stride * 2], dtype.bf16, 128)
+        q_backing = max(call.backing_rows("q"), max(call.bucket_rows, 1))
+        map_q = TMA_MAP("q", 0, [hd, qh, q_backing], q_box, [hd * 2, q_stride * 2], dtype.bf16, 128)
         return launch(
             source = "prefill_sm100.cu",
             entry = "::pie::attn::fmha::pie_tc5_fmha_prefill_wide<{}, {}, {}, {}, {}>".format(
@@ -940,11 +942,25 @@ def _a(call, name, idx_s, default):
 def _is_pow2(n):
     return n > 0 and (n & (n - 1)) == 0
 
-def _ds_rows_packed(call):
-    if call.attr("kv_keys_dtype", "") != "u8" or call.attr("kv_layout_hnd", False):
+def _kv_attr(call, slot, key, default):
+    v = call.attr(slot + "_" + key, None)
+    if v != None:
+        return v
+    return call.attr(key, default)
+
+def _ds_rows_packed_slot(call, slot):
+    if slot != "":
+        keys_dt = _kv_attr(call, slot, "kv_keys_dtype", "")
+        hnd = _kv_attr(call, slot, "kv_layout_hnd", False)
+        seq_stride = _kv_attr(call, slot, "kv_seq_stride", 0)
+        page_size = _kv_attr(call, slot, "kv_page_size", 0)
+    else:
+        keys_dt = call.attr("kv_keys_dtype", "")
+        hnd = call.attr("kv_layout_hnd", False)
+        seq_stride = call.attr("kv_seq_stride", 0)
+        page_size = call.attr("kv_page_size", 0)
+    if keys_dt != "u8" or hnd:
         return None
-    seq_stride = call.attr("kv_seq_stride", 0)
-    page_size = call.attr("kv_page_size", 0)
     if seq_stride <= 0 or page_size <= 0 or page_size % 2 != 0:
         return None
     for div in [1, 2, 4, 8, 16]:
@@ -954,6 +970,9 @@ def _ds_rows_packed(call):
             if seq_stride * div == width:
                 return (fmt, div)
     return None
+
+def _ds_rows_packed(call):
+    return _ds_rows_packed_slot(call, "")
 
 # 1. attn.kv_append (DS FP8/MX8/NV4 + BF16 & E4M3 explicit + optional kv_envelope update + shared K=V)
 def _kv_append(call, dev):
@@ -2006,7 +2025,7 @@ def _index_select_pass(call, dev, rows, num_requests, page_size, score_stride, t
         max_smem = dev.max_smem_optin if dev.max_smem_optin > 0 else 227 * 1024
         room = max(max_smem - header, 0)
         sms = dev.sm_count if dev.sm_count > 0 else 148
-        widest = (16 if sms >= 128 else 8) if dev.sm_major >= 9 else 1
+        widest = min(16, max(dev.max_cluster, 1))
         least = 0
         for cand in [1, 2, 4, 8, 16]:
             if cand <= widest and least == 0:
@@ -2147,8 +2166,7 @@ def _index_topk(call, dev):
     fp4 = (keys_dt == "u8") and seq_stride > 0 and (68 % seq_stride == 0)
     if fp4:
         if (
-            dev.sm_major == 10
-            and dev.sm_minor == 0
+            dev.tcgen05
             and call.tuning("index_fp4_tc5", False)
             and head_dim == 128
             and heads <= 64
@@ -2210,7 +2228,7 @@ def _index_topk(call, dev):
         return None
 
     # Path 0b: SM100 BF16 2-TMA tcgen05 scorer + 2-pass select
-    if dev.sm_major == 10 and dev.sm_minor == 0 and call.tuning("index_tc5", False) and head_dim == 128 and heads <= 64 and rows >= 512:
+    if dev.tcgen05 and call.tuning("index_tc5", False) and head_dim == 128 and heads <= 64 and rows >= 512:
         cells = call.attr("kv_cells", 0)
         per = (page_size // r) if (r > 0 and page_size % r == 0) else 0
         tc5_smem = (2 + 3) * 32768 + 8 * 128 * 4 + 2 * 128 * 4 + 256 + 1024
@@ -2484,7 +2502,7 @@ def _mla_paged(call, dev):
             return None
     else:
         # Path 0: SM100 tcgen05 sparse MLA (`mla/sparse_sm100.cu` — 3-TMA + e4 + 2-pass fold)
-        if dev.sm_major == 10 and call.tuning("mla_sparse", False) and call.attr("kv_packed", False):
+        if dev.tcgen05 and call.tuning("mla_sparse", False) and call.attr("kv_packed", False):
             # Cleanly decline fp8 && heads != 64 so Rust `by_sixty_four` chunked copy handles it.
             if fp8 and heads != 64:
                 return None
@@ -2504,8 +2522,6 @@ def _mla_paged(call, dev):
                 and call.attr("aligned16", True)
             )
             if fits_sm100:
-                if dev.sm_minor != 0:
-                    return None
                 sms100 = dev.sm_count if dev.sm_count > 0 else 148
                 tiles = max(_cdiv(top_k, 64), 1)
                 splits = min(max(min(sms100 // max(o_rows, 1), tiles), 1), 16)
@@ -3127,8 +3143,7 @@ def _window_sink(call, dev):
     # Path 0: SM100 tcgen05 prefill/window_only 5-TMA (`compressed/prefill_sm100.cu`)
     sparse_smem = 3 * 65536 + 2 * 8192 + 16384 + 6 * 64 * 4 + 512 + 1024
     if (
-        dev.sm_major == 10
-        and dev.sm_minor == 0
+        dev.tcgen05
         and window == 128
         and o_rows > call.tuning("compressed_decode_until", 64)
         and call.attr("kv_packed", False)
@@ -3137,7 +3152,7 @@ def _window_sink(call, dev):
     ):
         cells = call.attr("kv_cells", 0)
         if wf != 0 or cells > 0:
-            q_rows = max(call.rows("q"), o_rows)
+            q_rows = max(call.backing_rows("q"), o_rows)
             q_w = call.cols("q")
             o_w = call.cols("o") if call.cols("o") > 0 else q_w
             map_q = TMA_MAP("q", 0, [512, 64, q_rows], [64, 64, 1], [512 * 2, q_w * 2], dtype.bf16, 128)
@@ -3218,14 +3233,15 @@ def _window_sink(call, dev):
     smem = 16 * ld * 2 + ring + 2 * 16 * (32 + 8) * 4
     if max_smem > 0 and smem > max_smem:
         return None
-    if dev.sm_major < 9:
+    max_c = min(8, max(dev.max_cluster, 1))
+    if max_c <= 1:
         ranks = 1
     else:
         sms = dev.sm_count if dev.sm_count > 0 else 148
         blocks = o_rows * 4
         ranks = 1
         for _ in range(3):
-            if ranks < 8 and blocks * (ranks * 2) <= sms:
+            if ranks < max_c and blocks * (ranks * 2) <= sms:
                 ranks = ranks * 2
     return launch(
         source = "cuda/attn/compressed/decode.cu",
@@ -3280,10 +3296,8 @@ kernel(
     ],
 )
 
-# 20b. fused.pool_attention (`compressed/prefill_sm100.cu::pie_compressed_sparse` — SM100 5-TMA)
+# 20b. fused.pool_attention (`compressed/prefill_sm100.cu::pie_compressed_sparse` on SM100 prefill, `compressed/decode.cu::decode_flat` on decode / SM80+)
 def _fused_pool_attention(call, dev):
-    if dev.sm_major != 10 or dev.sm_minor != 0:
-        return None
     rows = call.bucket_rows
     if rows <= 0:
         return None
@@ -3304,7 +3318,7 @@ def _fused_pool_attention(call, dev):
     yarn_bs = _a(call, "yarn_beta_slow", "14", None)
     yarn_omp = _a(call, "yarn_orig_max_pos", "15", None)
 
-    if d != 512 or heads != 64 or kv_heads != 1 or window != 128 or ratio <= 0:
+    if d != 512 or heads != 64 or kv_heads != 1 or window <= 0 or ratio <= 0:
         return None
     if call.dtype("q") != dtype.bf16 or call.cols("q") != 64 * 512:
         return None
@@ -3321,19 +3335,14 @@ def _fused_pool_attention(call, dev):
     if out_dt != dtype.bf16 or out_cols != 64 * 512:
         return None
 
-    # `bound.rs` binds ins[6] = sink, ins[7] = optional selection, ins[8] = optional floor;
-    # `patterns/attn.poem` lists `selection` before `sink`, so inspect slot dtypes safely and
-    # address runtime launch args by positional index `"6"`, `"7"`, `"8"`, `"0"`.
-    if call.has("selection") and call.dtype("selection") != dtype.i32:
-        sink_dt = call.dtype("selection")
-        has_sel = call.has("sink") and call.dtype("sink") == dtype.i32
-        sel_cols = call.cols("sink") if has_sel else 0
-    else:
-        sink_dt = call.dtype("sink")
-        has_sel = call.has("selection") and call.dtype("selection") == dtype.i32
-        sel_cols = call.cols("selection") if has_sel else 0
+    if not call.has("sink"):
+        return None
+    sink_dt = call.dtype("sink")
     if sink_dt != dtype.f32 and sink_dt != dtype.bf16:
         return None
+    sink_ty = "float" if sink_dt == dtype.f32 else "::pie::bf16"
+    has_sel = call.has("selection") and call.dtype("selection") == dtype.i32
+    sel_cols = call.cols("selection") if has_sel else 0
     if has_sel:
         eff_top_k = top_k if top_k > 0 else sel_cols
         if eff_top_k <= 0:
@@ -3361,132 +3370,244 @@ def _fused_pool_attention(call, dev):
         turn_low = 0.0
         turn_high = 0.0
 
-    page_size = call.attr("kv_page_size", 0)
-    seq_stride = call.attr("kv_seq_stride", 0)
-    hnd = call.attr("kv_layout_hnd", False)
-    if page_size <= 0 or hnd or (not call.attr("kv_packed", False)):
+    # Read window (`cache`) and compressed pool (`entries`) metadata independently.
+    win_page = _kv_attr(call, "cache", "kv_page_size", 0)
+    win_seq_stride = _kv_attr(call, "cache", "kv_seq_stride", 0)
+    win_hnd = _kv_attr(call, "cache", "kv_layout_hnd", False)
+    win_packed = _kv_attr(call, "cache", "kv_packed", False)
+    win_cells = _kv_attr(call, "cache", "kv_cells", 0)
+    win_keys_dt = _kv_attr(call, "cache", "kv_keys_dtype", "")
+    win_k_stride = _kv_attr(call, "cache", "kv_page_stride_k_elems", 0)
+
+    ent_page_raw = _kv_attr(call, "entries", "kv_page_size", 0)
+    ent_seq_stride = _kv_attr(call, "entries", "kv_seq_stride", 0)
+    ent_hnd = _kv_attr(call, "entries", "kv_layout_hnd", False)
+    ent_packed = _kv_attr(call, "entries", "kv_packed", False)
+    ent_cells_raw = _kv_attr(call, "entries", "kv_cells", 0)
+    ent_keys_dt = _kv_attr(call, "entries", "kv_keys_dtype", "")
+    ent_k_stride = _kv_attr(call, "entries", "kv_page_stride_k_elems", 0)
+
+    if win_page <= 0 or ent_page_raw <= 0 or win_hnd or ent_hnd:
+        return None
+    if win_page >= 65536 or ent_page_raw >= 65536:
         return None
 
-    sparse_smem = 3 * 65536 + 2 * 8192 + 16384 + 6 * 64 * 4 + 512 + 1024
-    if dev.max_smem_optin < sparse_smem:
+    ds_win = _ds_rows_packed_slot(call, "cache")
+    ds_ent = _ds_rows_packed_slot(call, "entries")
+    is_ds = (ds_win != None) and (ds_ent != None)
+    if (ds_win != None) != (ds_ent != None):
         return None
 
-    q_rows = max(call.rows("q"), rows)
-    q_w = call.cols("q")
-    map_q = TMA_MAP("q", 0, [512, 64, q_rows], [64, 64, 1], [512 * 2, q_w * 2], dtype.bf16, 128)
-    sel_s = "true" if has_sel else "false"
-    ds = _ds_rows_packed(call)
-    if ds != None:
-        pf = ds[0]
-        div = ds[1]
+    if is_ds:
+        wf = ds_win[0]
+        pf = ds_ent[0]
+        if ds_win[1] != 1:
+            return None
+        div = ds_ent[1]
         if div > 1 and div != ratio:
             return None
-        wf = 1 if pf == 1 else 2
-        ent_compact = 1 if div > 1 else 0
-        win_page = page_size
-        ent_page = page_size // div
-        ent_runs = 0
-        map_win = map_q
-        map_ent = map_q
-        map_win_run = map_q
-        map_ent_run = map_q
-        win_raw = KV_K("cache")
-        ent_raw = KV_K("entries")
-        entry = "::pie::attn::compressed::sm100::pie_compressed_sparse<{}, {}, {}>".format(sel_s, wf, pf)
-    elif call.attr("kv_keys_dtype", "") == "bf16":
-        ent_compact_b = ratio > 1 and seq_stride * ratio == 512 and page_size % ratio == 0
-        if (not ent_compact_b) and (seq_stride < 512 or (seq_stride * 2) % 16 != 0):
+        ent_compact_b = div > 1
+        ent_page = ent_page_raw // div
+        ent_stride_elems = (584 if pf == 1 else (528 if pf == 2 else 288)) if ent_compact_b else ent_seq_stride
+        ent_cells = ent_cells_raw // div
+    elif win_keys_dt == "bf16" and ent_keys_dt == "bf16":
+        wf = 0
+        pf = 0
+        if win_seq_stride < 512 or (win_seq_stride * 2) % 16 != 0:
             return None
-        ent_cells = call.attr("kv_cells", 0)
-        if ent_cells <= 0:
+        ent_compact_b = ratio > 1 and ent_seq_stride * ratio == 512 and ent_page_raw % ratio == 0
+        if (not ent_compact_b) and (ent_seq_stride < 512 or (ent_seq_stride * 2) % 16 != 0):
             return None
-        win_page = page_size
-        ent_page = (page_size // ratio) if ent_compact_b else page_size
-        ent_compact = 1 if ent_compact_b else 0
-        eff_ratio = 1 if ent_compact_b else ratio
-        ent_stride_b = (512 * 2) if ent_compact_b else (seq_stride * 2)
-        ent_runs_b = ent_compact_b or (
-            eff_ratio > 1
-            and eff_ratio <= 16
-            and ent_page % eff_ratio == 0
-            and ent_cells % eff_ratio == 0
-        )
-        ent_runs = 1 if ent_runs_b else 0
-        win_cells = max(ent_cells, 67108864)
-        map_win = TMA_MAP("cache", 0, [512, win_cells], [64, 1], [512 * 2], dtype.bf16, 128)
-        map_ent = TMA_MAP("entries", 0, [512, ent_cells], [64, 1], [ent_stride_b], dtype.bf16, 128)
-        map_win_run = TMA_MAP("cache", 0, [512, win_cells], [64, 16], [512 * 2], dtype.bf16, 128)
-        if ent_runs_b:
-            map_ent_run = TMA_MAP(
-                "entries",
-                0,
-                [512, eff_ratio, ent_cells // max(eff_ratio, 1)],
-                [64, 1, 16],
-                [ent_stride_b, ent_stride_b * eff_ratio],
-                dtype.bf16,
-                128,
-            )
-        else:
-            map_ent_run = TMA_MAP(
-                "entries",
-                0,
-                [512, 1, ent_cells],
-                [64, 1, 16],
-                [ent_stride_b, ent_stride_b],
-                dtype.bf16,
-                128,
-            )
-        win_raw = NULL_PTR
-        ent_raw = NULL_PTR
-        entry = "::pie::attn::compressed::sm100::pie_compressed_sparse<{}>".format(sel_s)
+        ent_page = (ent_page_raw // ratio) if ent_compact_b else ent_page_raw
+        ent_stride_elems = 512 if ent_compact_b else ent_seq_stride
+        ent_cells = (ent_cells_raw // ratio) if ent_compact_b else ent_cells_raw
     else:
         return None
+    ent_compact = 1 if ent_compact_b else 0
 
-    sms = dev.sm_count if dev.sm_count > 0 else 148
+    # Path 0: SM100 tcgen05 prefill 5-TMA (`compressed/prefill_sm100.cu::pie_compressed_sparse`).
+    sparse_smem = 3 * 65536 + 2 * 8192 + 16384 + 6 * 64 * 4 + 512 + 1024
+    if (
+        dev.tcgen05
+        and window == 128
+        and rows > call.tuning("compressed_decode_until", 64)
+        and win_packed
+        and ent_packed
+        and dev.max_smem_optin >= sparse_smem
+        and (wf in (0, 1, 2))
+    ):
+        q_rows = max(call.backing_rows("q"), rows)
+        q_w = call.cols("q")
+        map_q = TMA_MAP("q", 0, [512, 64, q_rows], [64, 64, 1], [512 * 2, q_w * 2], dtype.bf16, 128)
+        sel_s = "true" if has_sel else "false"
+        if is_ds:
+            ent_runs = 0
+            map_win = map_q
+            map_ent = map_q
+            map_win_run = map_q
+            map_ent_run = map_q
+            win_raw = KV_K("cache")
+            ent_raw = KV_K("entries")
+            entry = "::pie::attn::compressed::sm100::pie_compressed_sparse<{}, {}, {}>".format(sel_s, wf, pf)
+            tma_ready = True
+        elif win_cells > 0 and ent_cells > 0 and ((not ent_compact_b) or (ent_cells_raw % ratio == 0)):
+            eff_ratio = 1 if ent_compact_b else ratio
+            win_stride_b = win_seq_stride * 2
+            ent_stride_b = ent_stride_elems * 2
+            ent_runs_b = ent_compact_b or (
+                eff_ratio > 1
+                and eff_ratio <= 16
+                and ent_page % eff_ratio == 0
+                and ent_cells % eff_ratio == 0
+            )
+            ent_runs = 1 if ent_runs_b else 0
+            map_win = TMA_MAP("cache", 0, [512, win_cells], [64, 1], [win_stride_b], dtype.bf16, 128)
+            map_ent = TMA_MAP("entries", 0, [512, ent_cells], [64, 1], [ent_stride_b], dtype.bf16, 128)
+            map_win_run = TMA_MAP("cache", 0, [512, win_cells], [64, 16], [win_stride_b], dtype.bf16, 128)
+            if ent_runs_b:
+                map_ent_run = TMA_MAP(
+                    "entries",
+                    0,
+                    [512, eff_ratio, ent_cells // max(eff_ratio, 1)],
+                    [64, 1, 16],
+                    [ent_stride_b, ent_stride_b * eff_ratio],
+                    dtype.bf16,
+                    128,
+                )
+            else:
+                map_ent_run = TMA_MAP(
+                    "entries",
+                    0,
+                    [512, 1, ent_cells],
+                    [64, 1, 16],
+                    [ent_stride_b, ent_stride_b],
+                    dtype.bf16,
+                    128,
+                )
+            win_raw = NULL_PTR
+            ent_raw = NULL_PTR
+            entry = "::pie::attn::compressed::sm100::pie_compressed_sparse<{}>".format(sel_s)
+            tma_ready = True
+        else:
+            tma_ready = False
+        if tma_ready:
+            sms = dev.sm_count if dev.sm_count > 0 else 148
+            return launch(
+                source = "cuda/attn/compressed/prefill_sm100.cu",
+                entry = entry,
+                grid = [max(1, min(rows, sms)), 1, 1],
+                block = [384, 1, 1],
+                smem = sparse_smem,
+                max_dynamic_smem = sparse_smem,
+                arch_accelerated = True,
+                args = [
+                    map_win,
+                    map_ent,
+                    map_win_run,
+                    map_ent_run,
+                    map_q,
+                    OUT("0", offset = False),
+                    IN("q", offset = False),
+                    IN("positions", offset = False),
+                    IN("requests", offset = False),
+                    IN("floor", offset = False) if has_floor else NULL_PTR,
+                    IN_AUX("cache", 5),
+                    IN_AUX("cache", 4),
+                    IN_AUX("entries", 5),
+                    IN_AUX("entries", 4),
+                    IN("selection", offset = False) if has_sel else NULL_PTR,
+                    IN("sink", offset = False),
+                    WINDOW,
+                    win_raw,
+                    ent_raw,
+                    i32_val(1 if sink_dt == dtype.f32 else 0),
+                    i32_val(ent_runs),
+                    i32_val(win_page),
+                    i32_val(ent_page),
+                    i32_val(ent_compact),
+                    i32_val(eff_top_k),
+                    i32_val(ratio),
+                    i32_val(rows),
+                    i32_val(q_w),
+                    i32_val(out_cols),
+                    f32_val(sm_scale * 1.4426950408889634),
+                    i32_val(turn_dim),
+                    f32_val(turn_theta),
+                    f32_val(turn_factor),
+                    f32_val(turn_low),
+                    f32_val(turn_high),
+                ],
+            )
+
+    # Path 1: SM80+ / decode (`compressed/decode.cu::decode_flat`).
+    ld = 512 + 8
+    tile = 32 * ld * 2
+    max_smem = dev.max_smem_optin
+    small = max_smem > 0 and max_smem < (128 * 1024)
+    if wf != 0:
+        stages = 2 if small else (5 if dev.sm_major < 9 else 6)
+        win_raw_row = 584 if wf == 1 else (528 if wf == 2 else 288)
+        ent_raw_row = 584 if pf == 1 else (528 if pf == 2 else 288)
+        raw_row = max(win_raw_row, ent_raw_row)
+        ring = stages * 32 * raw_row + tile
+    else:
+        ring = (2 if small else 4) * tile
+    smem = 16 * ld * 2 + ring + 2 * 16 * (32 + 8) * 4
+    if max_smem > 0 and smem > max_smem:
+        return None
+    win_k_stride_eff = win_k_stride if win_k_stride > 0 else (win_page * win_seq_stride)
+    ent_k_stride_eff = ent_k_stride if ent_k_stride > 0 else (ent_page_raw * ent_seq_stride)
+    if win_k_stride_eff <= 0 or ent_k_stride_eff <= 0:
+        return None
+    max_c = min(8, max(dev.max_cluster, 1))
+    if max_c <= 1:
+        ranks = 1
+    else:
+        sms = dev.sm_count if dev.sm_count > 0 else 148
+        blocks = rows * 4
+        ranks = 1
+        for _ in range(3):
+            if ranks < max_c and blocks * (ranks * 2) <= sms:
+                ranks = ranks * 2
     return launch(
-        source = "cuda/attn/compressed/prefill_sm100.cu",
-        entry = entry,
-        grid = [max(1, min(rows, sms)), 1, 1],
-        block = [384, 1, 1],
-        smem = sparse_smem,
-        max_dynamic_smem = sparse_smem,
-        arch_accelerated = True,
+        source = "cuda/attn/compressed/decode.cu",
+        entry = "::pie::attn::compressed::decode_flat<512, {}, {}, {}, {}>".format(sink_ty, ranks, wf, pf),
+        grid = [ranks, 4, rows],
+        block = [256, 1, 1],
+        smem = smem,
+        max_dynamic_smem = smem,
+        cluster = ranks if ranks > 1 else 0,
         args = [
-            map_win,
-            map_ent,
-            map_win_run,
-            map_ent_run,
-            map_q,
-            OUT("0", offset = False),
             IN("q", offset = False),
+            KV_K("cache"),
+            IN_AUX("cache", 4),
+            IN_AUX("cache", 5),
+            u64_val(win_seq_stride),
+            i32_val(win_page),
+            u64_val(win_k_stride_eff),
+            i32_val(window),
+            KV_K("entries"),
+            IN_AUX("entries", 4),
+            IN_AUX("entries", 5),
+            u64_val(ent_stride_elems),
+            i32_val(ent_page),
+            u64_val(ent_k_stride_eff),
+            i32_val(ratio),
+            IN("selection", offset = False) if has_sel else NULL_PTR,
+            i32_val(eff_top_k),
             IN("positions", offset = False),
             IN("requests", offset = False),
-            IN("8", offset = False) if has_floor else NULL_PTR,
-            IN_AUX("cache", 5),
-            IN_AUX("cache", 4),
-            IN_AUX("entries", 5),
-            IN_AUX("entries", 4),
-            IN("7", offset = False) if has_sel else NULL_PTR,
-            IN("6", offset = False),
-            WINDOW,
-            win_raw,
-            ent_raw,
-            i32_val(1 if sink_dt == dtype.f32 else 0),
-            i32_val(ent_runs),
-            i32_val(win_page),
-            i32_val(ent_page),
-            i32_val(ent_compact),
-            i32_val(eff_top_k),
-            i32_val(ratio),
-            i32_val(rows),
-            i32_val(q_w),
-            i32_val(out_cols),
-            f32_val(sm_scale * 1.4426950408889634),
+            IN("floor", offset = False) if has_floor else NULL_PTR,
+            IN("sink", offset = False),
+            OUT("0", offset = False),
+            f32_val(sm_scale),
             i32_val(turn_dim),
             f32_val(turn_theta),
             f32_val(turn_factor),
             f32_val(turn_low),
             f32_val(turn_high),
+            i32_val(ent_compact),
+            WINDOW,
         ],
     )
 
@@ -3494,7 +3615,7 @@ kernel(
     "fused.pool_attention",
     target = "cuda",
     stage = "post_anchor",
-    ins = ["q", "plan", "cache", "positions", "requests", "entries", "selection", "sink", "floor"],
+    ins = ["q", "plan", "cache", "positions", "requests", "entries", "sink", "selection", "floor"],
     outs = ["o_rot", "o_out"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _fused_pool_attention),

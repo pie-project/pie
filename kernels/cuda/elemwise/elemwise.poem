@@ -2125,7 +2125,7 @@ kernel(
 
 # 6b. fused.hc_fold_pre (`elemwise/hc_sm100.cu::pie_hc_fold_pre_tc5` — SM100 6-TMA + ZEROED_SCRATCH + PDL)
 def _fused_hc_fold_pre(call, dev):
-    if dev.sm_major != 10 or dev.sm_minor != 0:
+    if not dev.tcgen05:
         return None
     if (
         call.dtype("x") != dtype.bf16

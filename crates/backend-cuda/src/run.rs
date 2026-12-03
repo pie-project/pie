@@ -1682,6 +1682,18 @@ impl<'c> Run<'c> {
         self.whole(id)
     }
 
+    /// Backing row capacity starting at `self.tensor(id).ptr`: when the
+    /// standing window addresses the full plane (`plane_base() == true`),
+    /// kernels add `row0` from `WINDOW` so TMA descriptors must span `whole.rows`.
+    pub(crate) fn backing_rows(&self, id: ValueId) -> u32 {
+        let t = self.tensor(id);
+        if self.plane_base() {
+            self.whole(id).rows.max(t.rows)
+        } else {
+            t.rows
+        }
+    }
+
     pub(crate) fn set_copy(&mut self, plan: CopyPlan) {
         self.copy = plan;
     }

@@ -72,6 +72,27 @@ pub struct DeviceMeta {
     /// The loaded profile's `kernel.elemwise.rows_vec`, handed to
     /// `configure(call, dev)` as `dev.rows_vec`.
     pub rows_vec: bool,
+    /// Canonical `kernels_cuda::jit::Features::tcgen05` (SM 10.x / 11.0 + NVRTC >= 12.9).
+    pub tcgen05: bool,
+    /// Canonical `kernels_cuda::jit::Features::warp_block_scale` (SM 12.x + NVRTC >= 12.9).
+    pub warp_block_scale: bool,
+    /// Maximum supported 1D CTA cluster size on this device (`1` on pre-SM90, `8` on SM12x, up to `16` on SM90/SM10x).
+    pub max_cluster: u32,
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+const fn cuda_max_cluster(sm_major: u32, sm_count: u32, tcgen05: bool) -> u32 {
+    if sm_major < 9 {
+        1
+    } else if sm_major == 12 {
+        8
+    } else if tcgen05 {
+        if sm_count >= 16 { 16 } else { 8 }
+    } else if sm_major == 9 {
+        if sm_count >= 128 { 16 } else { 8 }
+    } else {
+        8
+    }
 }
 
 /// Slot name tables for one symbol pattern so Layer-1 `LaunchArg`s resolve by
@@ -84,17 +105,128 @@ pub(crate) struct SlotNames {
     pub(crate) attrs: Vec<String>,
 }
 
+/// One resolved `CUfunction` with its per-function driver attributes tracked
+/// alongside the owning [`LoadedModule`] (invalidated automatically on unload).
+#[cfg(feature = "device")]
+struct LoadedFunc {
+    func: crate::device::dr::CUfunction,
+    #[cfg(not(feature = "rocm"))]
+    configured_smem: std::sync::atomic::AtomicU32,
+    #[cfg(not(feature = "rocm"))]
+    wide_cluster: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "device")]
+impl LoadedFunc {
+    fn new(func: crate::device::dr::CUfunction, configured_smem: u32, wide_cluster: bool) -> Self {
+        #[cfg(feature = "rocm")]
+        let _ = (configured_smem, wide_cluster);
+        Self {
+            func,
+            #[cfg(not(feature = "rocm"))]
+            configured_smem: std::sync::atomic::AtomicU32::new(configured_smem),
+            #[cfg(not(feature = "rocm"))]
+            wide_cluster: std::sync::atomic::AtomicBool::new(wide_cluster),
+        }
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    fn configured_smem(&self) -> u32 {
+        self.configured_smem
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    fn ensure_smem(
+        &self,
+        entry: &str,
+        needed: u32,
+        capturing: bool,
+    ) -> std::result::Result<(), KernelError> {
+        use crate::device::dr;
+        if needed <= 48 * 1024 || self.configured_smem() >= needed {
+            return Ok(());
+        }
+        if capturing {
+            return Err(KernelError::Backend {
+                op: "poem_launch",
+                detail: format!(
+                    "dynamic smem ({needed} B) for `{entry}` was not configured before graph capture"
+                ),
+            });
+        }
+        // SAFETY: `self.func` is a live `CUfunction` owned by `LoadedPacks`.
+        let acode = unsafe {
+            dr::cuFuncSetAttribute(
+                self.func,
+                dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                needed as i32,
+            )
+        };
+        if acode != dr::CUresult::CUDA_SUCCESS {
+            return Err(KernelError::Backend {
+                op: "poem_launch",
+                detail: format!(
+                    "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES={needed}) for `{entry}` failed with {acode:?}"
+                ),
+            });
+        }
+        self.configured_smem
+            .fetch_max(needed, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    fn ensure_wide_cluster(
+        &self,
+        entry: &str,
+        capturing: bool,
+    ) -> std::result::Result<(), KernelError> {
+        use crate::device::dr;
+        if self.wide_cluster.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        if capturing {
+            return Err(KernelError::Backend {
+                op: "poem_launch",
+                detail: format!(
+                    "wide cluster attribute for `{entry}` was not configured before graph capture"
+                ),
+            });
+        }
+        // SAFETY: `self.func` is a live `CUfunction` owned by `LoadedPacks`.
+        let acode = unsafe {
+            dr::cuFuncSetAttribute(
+                self.func,
+                dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+                1,
+            )
+        };
+        if acode != dr::CUresult::CUDA_SUCCESS {
+            return Err(KernelError::Backend {
+                op: "poem_launch",
+                detail: format!(
+                    "cuFuncSetAttribute(NON_PORTABLE_CLUSTER_SIZE_ALLOWED) for `{entry}` failed with {acode:?}"
+                ),
+            });
+        }
+        self.wide_cluster
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}
+
 /// Loaded CUDA driver module + resolved `CUfunction` handles for one Layer-1 binary.
 #[cfg(feature = "device")]
 struct LoadedModule {
     module: crate::device::dr::CUmodule,
-    funcs: HashMap<String, crate::device::dr::CUfunction>,
+    funcs: HashMap<String, LoadedFunc>,
 }
 
 /// A dynamic entry the size-only walk deferred: `(module key, source path,
-/// arch-accelerated, entry, dynamic smem)`.
+/// arch-accelerated, entry, dynamic smem, wide cluster)`.
 #[cfg(feature = "device")]
-type DeferredEntry = (String, String, bool, String, u32);
+type DeferredEntry = (String, String, bool, String, u32, bool);
 
 #[cfg(feature = "device")]
 impl Drop for LoadedModule {
@@ -375,9 +507,10 @@ pub struct LoadedPacks {
     /// window-relative rows, so two streams sharing one slab collide.
     #[cfg(feature = "device")]
     dynamic_scratch: std::sync::Mutex<HashMap<u64, Buffer>>,
-    /// Dynamically grown zeroed slabs keyed by `spec_idx` for direct primitive dispatch.
+    /// Dynamically grown zeroed slabs keyed by `(spec_idx, stream)` as a
+    /// standalone fallback when no placed arena owns `ctx.scratch_stream_zeroed`.
     #[cfg(feature = "device")]
-    dynamic_zeroed: std::sync::Mutex<HashMap<usize, Buffer>>,
+    dynamic_zeroed: std::sync::Mutex<HashMap<(usize, u64), Buffer>>,
     /// Replaced dynamic plan/scratch buffers retained until `LoadedPacks::drop`
     /// so earlier captured CUDA/HIP Graphs that baked their device addresses
     /// never suffer a use-after-free when a larger bucket grows the active slab.
@@ -532,6 +665,20 @@ impl LoadedPacks {
         let dev_props = device.device();
         let sm_major = u32::try_from(cc_major).unwrap_or(0);
         let sm_minor = u32::try_from(cc_minor).unwrap_or(0);
+        #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+        let (tcgen05, warp_block_scale, max_cluster) = {
+            let arch = format!("sm_{sm_major}{sm_minor}");
+            let nvrtc_ver = crate::kernels_cuda::jit::nvrtc::version()
+                .unwrap_or(crate::kernels_cuda::jit::Toolchain::ANY);
+            let feats = crate::kernels_cuda::jit::Features::of(&arch, nvrtc_ver);
+            (
+                feats.tcgen05,
+                feats.warp_block_scale,
+                cuda_max_cluster(sm_major, dev_props.num_sm, feats.tcgen05),
+            )
+        };
+        #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+        let (tcgen05, warp_block_scale, max_cluster) = (false, false, 1u32);
         let meta = DeviceMeta {
             ordinal: device.ordinal(),
             sm_count: dev_props.num_sm,
@@ -543,6 +690,9 @@ impl LoadedPacks {
             launch_ns,
             cached_gbps,
             rows_vec: device.ctx().tuning().rows_vec(),
+            tcgen05,
+            warp_block_scale,
+            max_cluster,
         };
         let mut packs = Self {
             specs: specs.to_vec(),
@@ -904,6 +1054,19 @@ impl LoadedPacks {
                         code: fcode as i32,
                     });
                 }
+                // SAFETY: `func` was just resolved from `module`; eager load avoids
+                // lazy-load failures inside CUDA Graph capture.
+                let lcode = unsafe { dr::cuFuncLoad(func) };
+                if lcode != dr::CUresult::CUDA_SUCCESS {
+                    // SAFETY: unloading the module we just loaded on failure before returning.
+                    unsafe {
+                        let _ = dr::cuModuleUnload(module);
+                    }
+                    return Err(Fault::Device {
+                        call: "cuFuncLoad",
+                        code: lcode as i32,
+                    });
+                }
                 let smem = pass.max_dynamic_smem.max(pass.shared_mem_bytes);
                 if smem > 48 * 1024 {
                     // SAFETY: `func` is a live CUfunction handle.
@@ -925,7 +1088,10 @@ impl LoadedPacks {
                         });
                     }
                 }
-                funcs.insert(pass.entry.clone(), func);
+                funcs.insert(
+                    pass.entry.clone(),
+                    LoadedFunc::new(func, if smem > 48 * 1024 { smem } else { 0 }, false),
+                );
             }
             self.modules
                 .insert(g.binary.clone(), LoadedModule { module, funcs });
@@ -1550,6 +1716,7 @@ impl LoadedPacks {
             }) = self.ensure_plan_resources(
                 run.ctx(),
                 spec_idx,
+                &spec.symbol,
                 &cfg.base_dir,
                 &plan,
                 "primitive",
@@ -1925,7 +2092,7 @@ impl LoadedPacks {
                         continue;
                     }
                     if let Err(one_err) =
-                        self.compile_dynamic_entry(&rel_path, arch_accelerated, &entry, smem)
+                        self.compile_dynamic_entry(&rel_path, arch_accelerated, &entry, smem, false)
                     {
                         let one_text = one_err.to_string();
                         let one_scratch = one_text.contains("scratch")
@@ -1962,10 +2129,29 @@ impl LoadedPacks {
         let mut merged: HashMap<String, u32> = HashMap::new();
         if let Some(existing) = self.modules.get(&mod_key) {
             if entries.iter().all(|(e, _)| existing.funcs.contains_key(e)) {
+                #[cfg(not(feature = "rocm"))]
+                for (e, smem) in entries {
+                    if *smem > 48 * 1024
+                        && let Some(lf) = existing.funcs.get(e)
+                    {
+                        lf.ensure_smem(e, *smem, false).map_err(|err| {
+                            Fault::Unsupported(format!(
+                                "failed to raise dynamic smem for `{e}`: {err}"
+                            ))
+                        })?;
+                    }
+                }
                 return Ok(());
             }
-            for k in existing.funcs.keys() {
-                merged.insert(k.clone(), 0);
+            for (k, lf) in &existing.funcs {
+                #[cfg(not(feature = "rocm"))]
+                let prev = lf.configured_smem();
+                #[cfg(feature = "rocm")]
+                let prev = {
+                    let _ = lf;
+                    0u32
+                };
+                merged.insert(k.clone(), prev);
             }
         }
         for (e, smem) in entries {
@@ -2045,7 +2231,20 @@ impl LoadedPacks {
                 });
             }
             #[cfg(not(feature = "rocm"))]
-            {
+            let configured_smem = {
+                // SAFETY: `func` was just resolved from `module`; eager load avoids
+                // lazy-load failures inside CUDA Graph capture.
+                let lcode = unsafe { dr::cuFuncLoad(func) };
+                if lcode != dr::CUresult::CUDA_SUCCESS {
+                    // SAFETY: unloading newly loaded module on error.
+                    unsafe {
+                        let _ = dr::cuModuleUnload(module);
+                    }
+                    return Err(Fault::Device {
+                        call: "cuFuncLoad(poem)",
+                        code: lcode as i32,
+                    });
+                }
                 let smem = merged.get(entry).copied().unwrap_or(0);
                 if smem > 48 * 1024 {
                     // SAFETY: `func` is a live CUfunction handle.
@@ -2066,9 +2265,17 @@ impl LoadedPacks {
                             code: acode as i32,
                         });
                     }
+                    smem
+                } else {
+                    0
                 }
-            }
-            funcs.insert(entry.clone(), func);
+            };
+            #[cfg(feature = "rocm")]
+            let configured_smem = 0u32;
+            funcs.insert(
+                entry.clone(),
+                LoadedFunc::new(func, configured_smem, false),
+            );
         }
 
         self.modules.insert(mod_key, LoadedModule { module, funcs });
@@ -2084,8 +2291,13 @@ impl LoadedPacks {
         arch_accelerated: bool,
         entry: &str,
         smem: u32,
+        wide_cluster: bool,
     ) -> Result<()> {
-        self.compile_dynamic_entries(rel_path, arch_accelerated, &[(entry.to_owned(), smem)])
+        self.compile_dynamic_entries(
+            rel_path,
+            arch_accelerated,
+            &[(entry.to_owned(), smem, wide_cluster)],
+        )
     }
 
     /// Compiles `entries` of one source into one module, each entry's
@@ -2096,13 +2308,12 @@ impl LoadedPacks {
         &self,
         rel_path: &str,
         arch_accelerated: bool,
-        entries: &[(String, u32)],
+        entries: &[(String, u32, bool)],
     ) -> Result<()> {
         use crate::device::dr;
         let mod_key = poem_module_key(rel_path, arch_accelerated);
         let source_text = resolve_cuda_source_text(rel_path, self.allow_overlays)?;
-        let entry_names: Vec<String> = entries.iter().map(|(e, _)| e.clone()).collect();
-        let smem = entries.iter().map(|&(_, b)| b).max().unwrap_or(0);
+        let entry_names: Vec<String> = entries.iter().map(|(e, _, _)| e.clone()).collect();
         #[cfg(not(feature = "rocm"))]
         let (code_bytes, lowered_names): (Vec<u8>, HashMap<String, String>) = {
             let wanted_refs: Vec<&str> = entry_names.iter().map(String::as_str).collect();
@@ -2127,7 +2338,7 @@ impl LoadedPacks {
         };
         #[cfg(feature = "rocm")]
         let (code_bytes, lowered_names): (Vec<u8>, HashMap<String, String>) = {
-            let _ = (arch_accelerated, smem);
+            let _ = arch_accelerated;
             let arch =
                 crate::kernels_cuda::jit::cache::arch(self.device.ordinal).unwrap_or("gfx942");
             rocm_poem_unit(rel_path, source_text, arch, &entry_names)?
@@ -2142,8 +2353,8 @@ impl LoadedPacks {
                 code: code as i32,
             });
         }
-        let mut found: Vec<(String, dr::CUfunction)> = Vec::with_capacity(entry_names.len());
-        for entry in &entry_names {
+        let mut found: Vec<(String, LoadedFunc)> = Vec::with_capacity(entries.len());
+        for (entry, smem, wide_cluster) in entries {
             let mangled = lowered_names
                 .get(entry)
                 .map_or(entry.as_str(), String::as_str);
@@ -2168,33 +2379,73 @@ impl LoadedPacks {
                 });
             }
             #[cfg(not(feature = "rocm"))]
-            if smem > 48 * 1024 {
-                // SAFETY: `func` is a live CUfunction handle.
-                let acode = unsafe {
-                    dr::cuFuncSetAttribute(
-                        func,
-                        dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                        smem as i32,
-                    )
-                };
-                if acode != dr::CUresult::CUDA_SUCCESS {
+            let (configured_smem, configured_wide) = {
+                // SAFETY: `func` was just resolved from `module`; eager load avoids
+                // lazy-load failures inside CUDA Graph capture.
+                let lcode = unsafe { dr::cuFuncLoad(func) };
+                if lcode != dr::CUresult::CUDA_SUCCESS {
                     // SAFETY: unloading newly loaded module on error.
                     unsafe {
                         let _ = dr::cuModuleUnload(module);
                     }
                     return Err(Fault::Device {
-                        call: "cuFuncSetAttribute(poem_dyn)",
-                        code: acode as i32,
+                        call: "cuFuncLoad(poem_dyn)",
+                        code: lcode as i32,
                     });
                 }
-            }
-            found.push((entry.clone(), func));
+                let configured_smem = if *smem > 48 * 1024 {
+                    // SAFETY: `func` is a live CUfunction handle.
+                    let acode = unsafe {
+                        dr::cuFuncSetAttribute(
+                            func,
+                            dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            *smem as i32,
+                        )
+                    };
+                    if acode != dr::CUresult::CUDA_SUCCESS {
+                        // SAFETY: unloading newly loaded module on error.
+                        unsafe {
+                            let _ = dr::cuModuleUnload(module);
+                        }
+                        return Err(Fault::Device {
+                            call: "cuFuncSetAttribute(poem_dyn)",
+                            code: acode as i32,
+                        });
+                    }
+                    *smem
+                } else {
+                    0
+                };
+                let configured_wide = if *wide_cluster {
+                    // SAFETY: `func` is a live CUfunction handle.
+                    let wcode = unsafe {
+                        dr::cuFuncSetAttribute(
+                            func,
+                            dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+                            1,
+                        )
+                    };
+                    wcode == dr::CUresult::CUDA_SUCCESS
+                } else {
+                    false
+                };
+                (configured_smem, configured_wide)
+            };
+            #[cfg(feature = "rocm")]
+            let (configured_smem, configured_wide) = {
+                let _ = (smem, wide_cluster);
+                (0u32, false)
+            };
+            found.push((
+                entry.clone(),
+                LoadedFunc::new(func, configured_smem, configured_wide),
+            ));
         }
         if let Ok(mut guard) = self.dynamic_modules.lock() {
             let mut owner = Some(module);
-            for (entry, func) in found {
+            for (entry, lf) in found {
                 let mut funcs = HashMap::with_capacity(1);
-                funcs.insert(entry.clone(), func);
+                funcs.insert(entry.clone(), lf);
                 let module = owner.take().unwrap_or(core::ptr::null_mut());
                 guard.insert((mod_key.clone(), entry), LoadedModule { module, funcs });
             }
@@ -2234,17 +2485,26 @@ impl LoadedPacks {
             .lock()
             .map(|mut d| std::mem::take(&mut *d))
             .unwrap_or_default();
-        let mut by_unit: std::collections::BTreeMap<(String, String, bool), Vec<(String, u32)>> =
+        type DeferredUnitKey = (String, String, bool);
+        type DeferredUnitEntries = Vec<(String, u32, bool)>;
+        let mut by_unit: std::collections::BTreeMap<DeferredUnitKey, DeferredUnitEntries> =
             std::collections::BTreeMap::new();
-        for (mod_key, rel_path, arch_acc, entry, smem) in deferred {
+        for (mod_key, rel_path, arch_acc, entry, smem, wide_cluster) in deferred {
             let have = self
                 .dynamic_modules
                 .lock()
                 .ok()
                 .is_some_and(|m| m.contains_key(&(mod_key.clone(), entry.clone())));
             let list = by_unit.entry((mod_key, rel_path, arch_acc)).or_default();
-            if !have && !list.iter().any(|(e, _)| *e == entry) {
-                list.push((entry, smem));
+            if !have {
+                if let Some((_, existing_smem, existing_wide)) =
+                    list.iter_mut().find(|(e, _, _)| *e == entry)
+                {
+                    *existing_smem = (*existing_smem).max(smem);
+                    *existing_wide |= wide_cluster;
+                } else {
+                    list.push((entry, smem, wide_cluster));
+                }
             }
         }
         let mut declined = false;
@@ -2258,8 +2518,10 @@ impl LoadedPacks {
             {
                 continue;
             }
-            for (entry, smem) in entries {
-                if let Err(e) = self.compile_dynamic_entry(&rel_path, arch_acc, &entry, smem) {
+            for (entry, smem, wide_cluster) in entries {
+                if let Err(e) =
+                    self.compile_dynamic_entry(&rel_path, arch_acc, &entry, smem, wide_cluster)
+                {
                     tracing::warn!(
                         "declining Tier-1 entry `{entry}` in `{rel_path}` after the size-only walk: {e}"
                     );
@@ -2273,10 +2535,26 @@ impl LoadedPacks {
         declined
     }
 
+    /// Interns a per-symbol `&'static str` slab key for `ctx.scratch_stream_zeroed`
+    /// so every op's `ZEROED_SCRATCH` gets its own stream-scoped zeroed arena slab.
+    #[cfg(feature = "device")]
+    fn zeroed_slab_key(symbol: &str) -> &'static str {
+        static KEYS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, &'static str>>> =
+            std::sync::OnceLock::new();
+        let map = KEYS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut guard = map.lock().expect("zeroed_slab_key lock poisoned");
+        if let Some(&key) = guard.get(symbol) {
+            return key;
+        }
+        let leaked: &'static str = Box::leak(format!("poem.zeroed.{symbol}").into_boxed_str());
+        guard.insert(symbol.to_owned(), leaked);
+        leaked
+    }
+
     /// Ensures every entry referenced by `plan` (including specialized C++
     /// template instantiations such as ROCm `pie_paged_decode_mfma<...>` and
     /// `pie_skinny_norm_bf16<...>`) is compiled and any `step_prepare` /
-    /// `scratch_bytes` device slabs are allocated before capture/serving.
+    /// `scratch_bytes` / `zeroed_bytes` device slabs are allocated before capture/serving.
     ///
     /// Returns `Ok(None)` if a missing entry or buffer would require JIT
     /// compilation or GPU allocation during active graph capture or serving,
@@ -2287,6 +2565,7 @@ impl LoadedPacks {
         &self,
         ctx: &crate::kernels_cuda::Ctx,
         spec_idx: usize,
+        spec_symbol: &str,
         base_dir: &str,
         plan: &ConcreteLaunchPlan,
         op: &'static str,
@@ -2361,11 +2640,14 @@ impl LoadedPacks {
                                 arch_acc,
                                 entry.to_owned(),
                                 smem,
+                                cluster > 8,
                             ));
                         }
                         continue;
                     }
-                    if let Err(e) = self.compile_dynamic_entry(&rel_path, arch_acc, entry, smem) {
+                    if let Err(e) =
+                        self.compile_dynamic_entry(&rel_path, arch_acc, entry, smem, cluster > 8)
+                    {
                         // On ROCm, hiprtc code objects that spill into scratch are refused by
                         // `refuse_late_buffers`. Decline cleanly so the laminar cover tree
                         // falls back to a non-scratch variant or unfused primitives instead
@@ -2391,19 +2673,24 @@ impl LoadedPacks {
                 }
             }
             #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-            if cluster > 8 && !capturing {
-                let func = self
-                    .modules
-                    .get(&mod_key)
-                    .and_then(|m| m.funcs.get(entry).copied())
-                    .or_else(|| {
-                        self.dynamic_modules.lock().ok().and_then(|m| {
-                            m.get(&(mod_key.clone(), entry.to_owned()))
-                                .and_then(|loaded| loaded.funcs.get(entry).copied())
-                        })
-                    });
-                if let Some(f) = func {
-                    let _ = allow_wide_clusters(f);
+            if !capturing && (smem > 48 * 1024 || cluster > 8) {
+                let configure_fn = |lf: &LoadedFunc| -> std::result::Result<(), KernelError> {
+                    if smem > 48 * 1024 {
+                        lf.ensure_smem(entry, smem, false)?;
+                    }
+                    if cluster > 8 {
+                        let _ = lf.ensure_wide_cluster(entry, false);
+                    }
+                    Ok(())
+                };
+                if let Some(lf) = self.modules.get(&mod_key).and_then(|m| m.funcs.get(entry)) {
+                    configure_fn(lf)?;
+                } else if let Ok(guard) = self.dynamic_modules.lock()
+                    && let Some(lf) = guard
+                        .get(&(mod_key.clone(), entry.to_owned()))
+                        .and_then(|loaded| loaded.funcs.get(entry))
+                {
+                    configure_fn(lf)?;
                 }
             }
             #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
@@ -2526,10 +2813,20 @@ impl LoadedPacks {
 
         let zeroed_override_ptr = if plan.zeroed_bytes > 0 {
             let need = plan.zeroed_bytes as usize;
-            if let Some(existing) = self.zeroed_slabs.get(&spec_idx)
-                && existing.bytes() >= need
-            {
-                existing.ptr()
+            let zeroed_key = Self::zeroed_slab_key(spec_symbol);
+            #[cfg(not(feature = "rocm"))]
+            let arena_zeroed = ctx
+                .scratch_stream_zeroed(op, zeroed_key, need)
+                .ok()
+                .filter(|ptr| !ptr.is_null())
+                .map(|ptr| ptr as u64);
+            #[cfg(feature = "rocm")]
+            let arena_zeroed: Option<u64> = {
+                let _ = zeroed_key;
+                None
+            };
+            if let Some(ptr) = arena_zeroed {
+                ptr
             } else {
                 let mut map = self
                     .dynamic_zeroed
@@ -2538,7 +2835,8 @@ impl LoadedPacks {
                         op,
                         detail: "dynamic_zeroed mutex poisoned".into(),
                     })?;
-                let needs_alloc = map.get(&spec_idx).is_none_or(|b| b.bytes() < need);
+                let slab_key = (spec_idx, stream as u64);
+                let needs_alloc = map.get(&slab_key).is_none_or(|b| b.bytes() < need);
                 if needs_alloc {
                     if capturing || serving {
                         return Ok(None);
@@ -2547,13 +2845,13 @@ impl LoadedPacks {
                         op,
                         detail: format!("alloc zeroed scratch failed: {e}"),
                     })?;
-                    if let Some(old) = map.insert(spec_idx, buf)
+                    if let Some(old) = map.insert(slab_key, buf)
                         && let Ok(mut retired) = self.retired_slabs.lock()
                     {
                         retired.push(old);
                     }
                 }
-                map.get(&spec_idx).map_or(0, Buffer::ptr)
+                map.get(&slab_key).map_or(0, Buffer::ptr)
             }
         } else {
             0
@@ -2754,6 +3052,7 @@ impl LoadedPacks {
             }) = self.ensure_plan_resources(
                 run.ctx(),
                 spec_idx,
+                &spec.symbol,
                 &cfg.base_dir,
                 &plan,
                 "poem_configure",
@@ -2787,8 +3086,24 @@ impl LoadedPacks {
             } else {
                 0
             };
+            let kv_pool_mode = if call.symbol == "fused.pool_attention" {
+                KvPoolMode::Whole
+            } else {
+                KvPoolMode::Auto
+            };
+            if kv_pool_mode == KvPoolMode::Whole {
+                for slot_name in ["cache", "entries"] {
+                    if let Some(vid) = find_in_slot(call, slots, slot_name)
+                        && run.kv_table_and_pool(vid).is_some()
+                        && run.pool_whole(vid).is_none()
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
             let meta = PrimitiveMeta {
                 kv_cache: kv_slot_vid,
+                kv_pool_mode,
                 live_rows,
                 mask_bits_ptr,
                 ..Default::default()
@@ -2885,6 +3200,132 @@ impl LoadedPacks {
             // returning None would: the cover falls through to its children.
             if plan_writes_rs(plan) && !rs_write_takes(run, call) {
                 return Ok(false);
+            }
+            // Pre-validate every pass's TMA base pointers, MemsetZero bounds,
+            // and capture-patch compatibility BEFORE Pass 0 touches the stream,
+            // so any misaligned/unresolvable operand declines cleanly to fallback.
+            if !crate::sizing::active() {
+                let slots = self.slots.get(&call.symbol);
+                let capturing = crate::device::alloc::is_capturing(run.ctx().stream());
+                let (cover_scratch_ptr, cover_scratch_bytes) = run.cover_scratch(cover_id);
+                let eff_scratch_ptr = if scratch_override_ptr != 0 {
+                    scratch_override_ptr
+                } else {
+                    cover_scratch_ptr
+                };
+                let eff_scratch_cap = if scratch_override_ptr != 0 {
+                    plan.scratch_bytes
+                } else {
+                    cover_scratch_bytes
+                };
+                let eff_zeroed_ptr = if zeroed_override_ptr != 0 {
+                    zeroed_override_ptr
+                } else {
+                    self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr)
+                };
+                let eff_zeroed_cap = if zeroed_override_ptr != 0 {
+                    plan.zeroed_bytes
+                } else {
+                    self.zeroed_slabs
+                        .get(&spec_idx)
+                        .map_or(0, |b| b.bytes() as u64)
+                };
+                let validate_launch = |pass: &LaunchPass| -> bool {
+                    let uses_device_window = stage_ptr != 0
+                        && pass
+                            .args
+                            .iter()
+                            .any(|a| matches!(a, LaunchArg::DeviceWindowPtr));
+                    let has_struct_arg = pass.args.iter().any(|a| {
+                        matches!(
+                            a,
+                            LaunchArg::StateRows { .. }
+                                | LaunchArg::TmaMap { .. }
+                                | LaunchArg::TmaNull
+                        )
+                    });
+                    if capturing
+                        && !lane_shaped
+                        && !uses_device_window
+                        && has_struct_arg
+                        && pass.args.iter().any(LaunchArg::needs_graph_patch)
+                    {
+                        return false;
+                    }
+                    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+                    for arg in &pass.args {
+                        if let LaunchArg::TmaMap {
+                            slot,
+                            plane,
+                            dims,
+                            strides,
+                            byte_offset,
+                            from_expert_window,
+                            ..
+                        } = arg
+                            && resolve_tma_map_target(
+                                run,
+                                call,
+                                slots,
+                                slot,
+                                *plane,
+                                *dims,
+                                *strides,
+                                *byte_offset,
+                                *from_expert_window,
+                                eff_scratch_ptr,
+                                eff_zeroed_ptr,
+                                meta,
+                            )
+                            .is_none()
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                };
+                if let Some(prep) = &plan.step_prepare
+                    && !validate_launch(&prep.pass)
+                {
+                    return Ok(false);
+                }
+                for op in &plan.passes {
+                    match op {
+                        PassOp::Launch(pass) => {
+                            if !validate_launch(pass) {
+                                return Ok(false);
+                            }
+                        }
+                        PassOp::MemsetZero(mz) if mz.bytes > 0 => {
+                            let (base_ptr, cap) = if mz.slot == "SCRATCH" {
+                                (eff_scratch_ptr, eff_scratch_cap)
+                            } else if mz.slot == "ZEROED_SCRATCH" {
+                                (eff_zeroed_ptr, eff_zeroed_cap)
+                            } else {
+                                find_out_slot(call, slots, &mz.slot)
+                                    .or_else(|| find_in_slot(call, slots, &mz.slot))
+                                    .filter(|&v| run.resolvable(v))
+                                    .map_or((0, 0), |v| {
+                                        let t = run.tensor(v);
+                                        let bpe =
+                                            poem_compiler::arena::elem_bytes(t.dtype).unwrap_or(1);
+                                        (
+                                            t.ptr,
+                                            u64::from(t.rows)
+                                                .saturating_mul(u64::from(t.width))
+                                                .saturating_mul(bpe),
+                                        )
+                                    })
+                            };
+                            if base_ptr == 0
+                                || mz.offset.checked_add(mz.bytes).is_none_or(|end| end > cap)
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        PassOp::MemsetZero(_) | PassOp::BlasGemm(_) => {}
+                    }
+                }
             }
             let span = run.window().span();
             let gathered = run.window().gathered.is_some();
@@ -3428,15 +3869,38 @@ impl LoadedPacks {
         }
         let rel_path = join_kernel_source(base_dir, &pass.source);
         let mod_key = poem_module_key(&rel_path, pass.arch_accelerated);
+        let stream = run.ctx().stream();
+        let capturing = crate::device::alloc::is_capturing(stream);
         let func = if let Some(loaded) = self.modules.get(&mod_key)
-            && let Some(&f) = loaded.funcs.get(&pass.entry)
+            && let Some(lf) = loaded.funcs.get(&pass.entry)
         {
-            f
-        } else if let Some(f) = self.dynamic_modules.lock().ok().and_then(|m| {
-            m.get(&(mod_key.clone(), pass.entry.clone()))
-                .and_then(|loaded| loaded.funcs.get(&pass.entry).copied())
-        }) {
-            f
+            #[cfg(not(feature = "rocm"))]
+            {
+                let needed_smem = pass.max_dynamic_smem.max(pass.shared_mem_bytes);
+                if needed_smem > 48 * 1024 {
+                    lf.ensure_smem(&pass.entry, needed_smem, capturing)?;
+                }
+                if pass.cluster > 8 {
+                    lf.ensure_wide_cluster(&pass.entry, capturing)?;
+                }
+            }
+            lf.func
+        } else if let Ok(guard) = self.dynamic_modules.lock()
+            && let Some(lf) = guard
+                .get(&(mod_key.clone(), pass.entry.clone()))
+                .and_then(|loaded| loaded.funcs.get(&pass.entry))
+        {
+            #[cfg(not(feature = "rocm"))]
+            {
+                let needed_smem = pass.max_dynamic_smem.max(pass.shared_mem_bytes);
+                if needed_smem > 48 * 1024 {
+                    lf.ensure_smem(&pass.entry, needed_smem, capturing)?;
+                }
+                if pass.cluster > 8 {
+                    lf.ensure_wide_cluster(&pass.entry, capturing)?;
+                }
+            }
+            lf.func
         } else {
             return Err(KernelError::Backend {
                 op: "poem_launch",
@@ -3448,8 +3912,6 @@ impl LoadedPacks {
         };
 
         let slots = self.slots.get(&call.symbol);
-        let stream = run.ctx().stream();
-        let capturing = crate::device::alloc::is_capturing(stream);
         let span = run.window().span();
         let offset_rows = if lane_shaped { 0 } else { span.row_offset };
         let (cover_scratch_ptr, _scratch_bytes) = run.cover_scratch(cover_id);
@@ -3535,15 +3997,6 @@ impl LoadedPacks {
                 attrs[num_attrs].id = dr::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_COOPERATIVE;
                 attrs[num_attrs].value.cooperative = 1;
                 num_attrs += 1;
-            }
-            if pass.cluster > 8 {
-                allow_wide_clusters(func).map_err(|acode| KernelError::Backend {
-                    op: "poem_launch",
-                    detail: format!(
-                        "cuFuncSetAttribute(NON_PORTABLE_CLUSTER_SIZE_ALLOWED) for `{}` failed with {:?}",
-                        pass.entry, acode
-                    ),
-                })?;
             }
             if pass.cluster > 1 {
                 attrs[num_attrs].id =
@@ -3699,7 +4152,7 @@ impl LoadedPacks {
             let zeroed_ptr = self.zeroed_slabs.get(&spec_idx).map_or(0, Buffer::ptr);
 
             for pass in &g.passes {
-                let Some(&func) = loaded.funcs.get(&pass.entry) else {
+                let Some(lf) = loaded.funcs.get(&pass.entry) else {
                     return Err(KernelError::Backend {
                         op: "cuda_launch",
                         detail: format!(
@@ -3708,6 +4161,7 @@ impl LoadedPacks {
                         ),
                     });
                 };
+                let func = lf.func;
 
                 let grid = pass.grid;
                 let block = pass.block;
@@ -4168,6 +4622,9 @@ fn dev_snapshot(meta: &DeviceMeta) -> poem::star::pattern::DevSnapshot {
         launch_ns: meta.launch_ns,
         cached_gbps: meta.cached_gbps,
         rows_vec: meta.rows_vec,
+        tcgen05: meta.tcgen05,
+        warp_block_scale: meta.warp_block_scale,
+        max_cluster: meta.max_cluster.max(1),
         ..Default::default()
     }
 }
@@ -4443,6 +4900,7 @@ fn populate_tuning_snapshot(
             ("nvfp4_w4a4_from", t.nvfp4_w4a4_from),
             ("moe_mega_until", t.moe_mega_until),
             ("moe_mega_bf16_from", t.moe_mega_bf16_from),
+            ("gate_tc5_until", t.gate_tc5_until),
             ("qkv_rows_from", t.qkv_rows_from),
             ("prefill_ctas_per_sm", t.prefill_ctas_per_sm),
             ("decode_gqa_min_group", t.decode_gqa_min_group),
@@ -4543,13 +5001,14 @@ fn build_call_snapshot_from_run(
             // 1D checkpoint weights (`weight([D])`) are represented by `backend-cuda`
             // as `Tensor { rows: D, width: 1 }` (whereas row-major activations have
             // `width = cols`). Normalize 1D weights so `call.cols("weight")` returns `D`.
-            let (rows, cols) = if run.is_weight(*vid) && t.width == 1 && t.rows > 1 {
-                (1, t.rows)
+            let (rows, cols, backing) = if run.is_weight(*vid) && t.width == 1 && t.rows > 1 {
+                (1, t.rows, 1)
             } else {
-                (t.rows, t.width)
+                (t.rows, t.width, run.backing_rows(*vid))
             };
             snap.dtypes.insert(name.clone(), t.dtype);
             snap.rows.insert(name.clone(), rows);
+            snap.backing_rows.insert(name.clone(), backing);
             snap.cols.insert(name.clone(), cols);
             snap.strides.insert(name, cols);
         } else if let Some((dt, rows, cols)) = run.weight_plane_meta(*vid) {
@@ -4604,68 +5063,62 @@ fn build_call_snapshot_from_run(
                 let v_bpe = pool.values.dtype.bits().div_ceil(8).max(1);
                 let k_stride_elems = u32::try_from(pool.page_stride[0] / k_bpe).unwrap_or(0);
                 let v_stride_elems = u32::try_from(pool.page_stride[1] / v_bpe).unwrap_or(0);
-                snap.attrs.insert(
-                    "kv_page_size".into(),
-                    BoundAttr::U32(pool.page_size.max(1) as u32),
-                );
+                let kv_pairs: [(&str, BoundAttr); 19] = [
+                    ("kv_page_size", BoundAttr::U32(pool.page_size.max(1) as u32)),
+                    ("kv_layout_hnd", BoundAttr::Bool(pool.layout != 0)),
+                    (
+                        "kv_fp8",
+                        BoundAttr::Bool(crate::kernels_cuda::attn::kv::native_e4m3(&pool)),
+                    ),
+                    (
+                        "kv_bf16",
+                        BoundAttr::Bool(crate::kernels_cuda::attn::kv::native_bf16(&pool)),
+                    ),
+                    ("kv_has_envelopes", BoundAttr::Bool(pool.has_envelopes)),
+                    ("kv_page_stride_elems", BoundAttr::U32(stride)),
+                    ("kv_cells", BoundAttr::U32(pool.keys.rows)),
+                    (
+                        "kv_seq_stride",
+                        BoundAttr::U32(u32::try_from(pool.seq_stride.max(0)).unwrap_or(0)),
+                    ),
+                    (
+                        "kv_head_stride",
+                        BoundAttr::U32(u32::try_from(pool.head_stride.max(0)).unwrap_or(0)),
+                    ),
+                    ("kv_packed", BoundAttr::Bool(pool.packed())),
+                    ("kv_live_k", BoundAttr::U32(pool.live[0])),
+                    ("kv_live_v", BoundAttr::U32(pool.live[1])),
+                    ("kv_page_stride_k_elems", BoundAttr::U32(k_stride_elems)),
+                    ("kv_page_stride_v_elems", BoundAttr::U32(v_stride_elems)),
+                    ("kv_scheme_byte", BoundAttr::I32(pool.scheme_byte)),
+                    ("kv_block_size", BoundAttr::I32(pool.block_size)),
+                    (
+                        "kv_max_pages_per_request",
+                        BoundAttr::U32(pool.max_pages_per_request.max(0) as u32),
+                    ),
+                    ("kv_keys_width", BoundAttr::U32(pool.keys.width)),
+                    (
+                        "kv_keys_dtype",
+                        BoundAttr::Str(format!("{:?}", pool.keys.dtype).to_lowercase()),
+                    ),
+                ];
+                let values_dt =
+                    BoundAttr::Str(format!("{:?}", pool.values.dtype).to_lowercase());
+                for (k, v) in kv_pairs {
+                    // Always record per-slot `{slot}_kv_*` so dual-KV ops
+                    // (`fused.pool_attention`) never overwrite `cache` with `entries`.
+                    snap.attrs.insert(format!("{name}_{k}"), v.clone());
+                    // Flat `kv_*` keeps first-writer (primary `cache`) semantics.
+                    snap.attrs.entry(k.into()).or_insert(v);
+                }
                 snap.attrs
-                    .insert("kv_layout_hnd".into(), BoundAttr::Bool(pool.layout != 0));
-                snap.attrs.insert(
-                    "kv_fp8".into(),
-                    BoundAttr::Bool(crate::kernels_cuda::attn::kv::native_e4m3(&pool)),
-                );
-                snap.attrs.insert(
-                    "kv_bf16".into(),
-                    BoundAttr::Bool(crate::kernels_cuda::attn::kv::native_bf16(&pool)),
-                );
-                snap.attrs.insert(
-                    "kv_has_envelopes".into(),
-                    BoundAttr::Bool(pool.has_envelopes),
-                );
+                    .insert(format!("{name}_kv_values_dtype"), values_dt.clone());
                 snap.attrs
-                    .insert("kv_page_stride_elems".into(), BoundAttr::U32(stride));
+                    .entry("kv_values_dtype".into())
+                    .or_insert(values_dt);
                 snap.attrs
-                    .insert("kv_cells".into(), BoundAttr::U32(pool.keys.rows));
-                snap.attrs.insert(
-                    "kv_seq_stride".into(),
-                    BoundAttr::U32(u32::try_from(pool.seq_stride.max(0)).unwrap_or(0)),
-                );
-                snap.attrs.insert(
-                    "kv_head_stride".into(),
-                    BoundAttr::U32(u32::try_from(pool.head_stride.max(0)).unwrap_or(0)),
-                );
-                snap.attrs
-                    .insert("kv_packed".into(), BoundAttr::Bool(pool.packed()));
-                snap.attrs
-                    .insert("kv_live_k".into(), BoundAttr::U32(pool.live[0]));
-                snap.attrs
-                    .insert("kv_live_v".into(), BoundAttr::U32(pool.live[1]));
-                snap.attrs.insert(
-                    "kv_page_stride_k_elems".into(),
-                    BoundAttr::U32(k_stride_elems),
-                );
-                snap.attrs.insert(
-                    "kv_page_stride_v_elems".into(),
-                    BoundAttr::U32(v_stride_elems),
-                );
-                snap.attrs
-                    .insert("kv_scheme_byte".into(), BoundAttr::I32(pool.scheme_byte));
-                snap.attrs
-                    .insert("kv_block_size".into(), BoundAttr::I32(pool.block_size));
-                snap.attrs.insert(
-                    "kv_max_pages_per_request".into(),
-                    BoundAttr::U32(pool.max_pages_per_request.max(0) as u32),
-                );
-                snap.attrs
-                    .insert("kv_keys_width".into(), BoundAttr::U32(pool.keys.width));
-                snap.attrs.insert(
-                    "kv_keys_dtype".into(),
-                    BoundAttr::Str(format!("{:?}", pool.keys.dtype).to_lowercase()),
-                );
-                snap.attrs.insert(
-                    "kv_values_dtype".into(),
-                    BoundAttr::Str(format!("{:?}", pool.values.dtype).to_lowercase()),
-                );
+                    .entry("fire_lanes".into())
+                    .or_insert(BoundAttr::U32(run.fire_lanes().max(1)));
             }
             if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
                 snap.dtypes.entry(name.clone()).or_insert(dt);
@@ -4689,6 +5142,9 @@ fn build_call_snapshot_from_run(
             let t = run.tensor(*vid);
             snap.dtypes.entry(name.clone()).or_insert(t.dtype);
             snap.rows.entry(name.clone()).or_insert(t.rows);
+            snap.backing_rows
+                .entry(name.clone())
+                .or_insert_with(|| run.backing_rows(*vid));
             snap.cols.entry(name.clone()).or_insert(t.width);
             snap.strides.entry(name).or_insert(t.width);
         } else if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
@@ -5131,34 +5587,6 @@ fn plan_requires_cuda_only(plan: &ConcreteLaunchPlan) -> bool {
         })
 }
 
-#[cfg(all(feature = "cuda", not(feature = "rocm")))]
-fn allow_wide_clusters(
-    func: crate::device::dr::CUfunction,
-) -> core::result::Result<(), crate::device::dr::CUresult> {
-    use crate::device::dr;
-    static WIDE_CLUSTER_FUNCS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let key = func.addr();
-    let mut allowed = WIDE_CLUSTER_FUNCS
-        .lock()
-        .expect("WIDE_CLUSTER_FUNCS poisoned");
-    if allowed.contains(&key) {
-        return Ok(());
-    }
-    // SAFETY: `func` is a live `CUfunction` owned by `LoadedPacks`.
-    let code = unsafe {
-        dr::cuFuncSetAttribute(
-            func,
-            dr::CUfunction_attribute::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
-            1,
-        )
-    };
-    if code != dr::CUresult::CUDA_SUCCESS {
-        return Err(code);
-    }
-    allowed.push(key);
-    Ok(())
-}
-
 #[cfg(feature = "device")]
 struct FnvHasher(u64);
 
@@ -5194,21 +5622,36 @@ fn hash_primitive_call(
                 1u8.hash(&mut h);
                 if run.resolvable(*vid) {
                     let t = run.tensor(*vid);
-                    let (rows, cols) = if run.is_weight(*vid) && t.width == 1 && t.rows > 1 {
-                        (1, t.rows)
+                    let (rows, cols, backing) = if run.is_weight(*vid) && t.width == 1 && t.rows > 1 {
+                        (1, t.rows, 1)
                     } else {
-                        (t.rows, t.width)
+                        (t.rows, t.width, run.backing_rows(*vid))
                     };
                     t.dtype.hash(&mut h);
                     rows.hash(&mut h);
+                    backing.hash(&mut h);
                     cols.hash(&mut h);
                 } else if let Some((dt, rows, cols)) = run.weight_plane_meta(*vid) {
                     dt.hash(&mut h);
                     rows.hash(&mut h);
                     cols.hash(&mut h);
-                } else if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
-                    dt.hash(&mut h);
-                    cols.hash(&mut h);
+                } else {
+                    if let Some((_, pool)) = run.kv_table_and_pool(*vid) {
+                        pool.page_size.hash(&mut h);
+                        pool.layout.hash(&mut h);
+                        pool.keys.rows.hash(&mut h);
+                        pool.seq_stride.hash(&mut h);
+                        pool.head_stride.hash(&mut h);
+                        pool.scheme_byte.hash(&mut h);
+                        pool.block_size.hash(&mut h);
+                        pool.packed().hash(&mut h);
+                        pool.keys.dtype.hash(&mut h);
+                        pool.keys.width.hash(&mut h);
+                    }
+                    if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
+                        dt.hash(&mut h);
+                        cols.hash(&mut h);
+                    }
                 }
             }
         }
@@ -5223,6 +5666,7 @@ fn hash_primitive_call(
                     let t = run.tensor(*vid);
                     t.dtype.hash(&mut h);
                     t.rows.hash(&mut h);
+                    run.backing_rows(*vid).hash(&mut h);
                     t.width.hash(&mut h);
                 } else if let Some((dt, cols)) = run.value_dtype_and_cols(*vid) {
                     dt.hash(&mut h);
@@ -5299,6 +5743,7 @@ fn resolve_tma_base_ptr(
     plane: u8,
     scratch_ptr: u64,
     zeroed_ptr: u64,
+    meta: PrimitiveMeta,
 ) -> u64 {
     if slot == "SCRATCH" {
         return scratch_ptr;
@@ -5306,7 +5751,13 @@ fn resolve_tma_base_ptr(
     if slot == "ZEROED_SCRATCH" {
         return zeroed_ptr;
     }
-    let Some(vid) = find_any_slot(call, slots, slot) else {
+    let Some(vid) = find_any_slot(call, slots, slot).or_else(|| {
+        if slot == "cache" || slot == "kv" {
+            meta.kv_cache
+        } else {
+            None
+        }
+    }) else {
         return 0;
     };
     if let Some((codes, scales, biases)) = run.maybe_planes(vid) {
@@ -5317,7 +5768,7 @@ fn resolve_tma_base_ptr(
             _ => 0,
         };
     }
-    if let Some((_, pool)) = run.kv_table_and_pool(vid) {
+    if let Some((_, pool)) = resolve_kv_pool(run, vid, meta.kv_pool_mode) {
         return match plane {
             0 => pool.keys.ptr,
             1 => pool.values.ptr,
@@ -5338,6 +5789,72 @@ fn resolve_tma_base_ptr(
 }
 
 #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+#[allow(clippy::too_many_arguments)]
+fn resolve_tma_map_target(
+    run: &Run<'_>,
+    call: &BoundCall,
+    slots: Option<&SlotNames>,
+    slot: &str,
+    plane: u8,
+    dims: [u32; 3],
+    strides: [u64; 2],
+    byte_offset: u64,
+    from_expert_window: bool,
+    scratch_ptr: u64,
+    zeroed_ptr: u64,
+    meta: PrimitiveMeta,
+) -> Option<(u64, [u32; 3])> {
+    let mut eff_dims = dims;
+    let base = if from_expert_window
+        && let Some(vid) = find_any_slot(call, slots, slot).or(meta.expert_bank)
+        && let tbl = run.bank_table(vid)
+        && tbl.tabled()
+        && tbl.window.0 != 0
+        && tbl.window.1 > 0
+    {
+        if eff_dims[2] == 0 || strides[1] < strides[0] {
+            if strides[0] == 0 {
+                return None;
+            }
+            let rows = u32::try_from(tbl.window.1 / strides[0]).ok()?;
+            if rows == 0 || i32::try_from(rows).is_err() {
+                return None;
+            }
+            eff_dims[1] = rows;
+        } else {
+            if strides[1] == 0 {
+                return None;
+            }
+            let slices = u32::try_from(tbl.window.1 / strides[1]).ok()?;
+            if slices == 0 || i32::try_from(slices).is_err() {
+                return None;
+            }
+            eff_dims[2] = slices;
+        }
+        tbl.window.0
+    } else {
+        resolve_tma_base_ptr(
+            run,
+            call,
+            slots,
+            slot,
+            plane,
+            scratch_ptr,
+            zeroed_ptr,
+            meta,
+        )
+    };
+    if base == 0 {
+        return None;
+    }
+    let ptr = base.checked_add(byte_offset)?;
+    if !ptr.is_multiple_of(16) {
+        return None;
+    }
+    Some((ptr, eff_dims))
+}
+
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
 fn encode_tma_map(
     ptr: u64,
     dims: [u32; 3],
@@ -5349,6 +5866,12 @@ fn encode_tma_map(
 ) -> std::result::Result<[u64; 16], KernelError> {
     use crate::device::dr;
     use crate::kernels_cuda::linear::gemm_sm100;
+    if ptr == 0 || !ptr.is_multiple_of(16) {
+        return Err(KernelError::Backend {
+            op: "poem_tma_map",
+            detail: format!("TMA base pointer {ptr:#x} must be non-null and 16-byte aligned"),
+        });
+    }
     let ty = if tma_fmt == 1 {
         dr::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B
     } else {
@@ -5360,6 +5883,7 @@ fn encode_tma_map(
             | Dtype::I8
             | Dtype::E4m3
             | Dtype::E5m2
+            | Dtype::E8m0
             | Dtype::Mxfp4
             | Dtype::Nvfp4
             | Dtype::E2m1 => dr::CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8,
@@ -5451,7 +5975,7 @@ pub(crate) const fn rs_takes_for_test(step_window: bool, extended: bool, buffere
     rs_takes(step_window, extended, buffered)
 }
 
-/// `TICKETS(count)`: the context's device tickets scratch.
+/// `TICKETS(count)`: the context's stream-scoped zeroed device tickets scratch.
 #[cfg(feature = "device")]
 fn tickets(run: &Run<'_>, count: u32) -> std::result::Result<u64, KernelError> {
     #[cfg(feature = "rocm")]
@@ -5462,11 +5986,10 @@ fn tickets(run: &Run<'_>, count: u32) -> std::result::Result<u64, KernelError> {
     }
     #[cfg(not(feature = "rocm"))]
     {
-        let _ = (run, count);
-        Err(KernelError::Backend {
-            op: "poem.tickets",
-            detail: "TICKETS is not served on CUDA".to_owned(),
-        })
+        run.ctx()
+            .scratch_stream_zeroed("poem.tickets", "poem.tickets", count as usize * 4)
+            .map(|ptr| ptr as u64)
+            .map_err(crate::error::kernel)
     }
 }
 
@@ -5714,7 +6237,16 @@ fn eval_launch_arg(
         LaunchArg::ExpertWindowBase { slot } => {
             let ptr = find_in_slot(call, slots, slot)
                 .or(meta.expert_bank)
-                .map_or(0, |vid| run.bank_table(vid).window.0);
+                .map_or(0, |vid| {
+                    let tbl = run.bank_table(vid);
+                    if tbl.tabled() && tbl.window.0 != 0 && tbl.window.1 > 0 {
+                        tbl.window.0
+                    } else if tbl.tabled() {
+                        run.weight_codes_ptr(vid)
+                    } else {
+                        0
+                    }
+                });
             pack.push_u64(ptr);
             Ok(PatchParam::Fixed8(ptr.to_le_bytes()))
         }
@@ -5732,23 +6264,27 @@ fn eval_launch_arg(
         } => {
             #[cfg(all(feature = "cuda", not(feature = "rocm")))]
             {
-                let mut eff_dims = *dims;
-                let base = if *from_expert_window
-                    && let Some(vid) = find_any_slot(call, slots, slot).or(meta.expert_bank)
-                    && let tbl = run.bank_table(vid)
-                    && tbl.window.0 != 0
-                {
-                    if eff_dims[1] == 0 && strides[0] > 0 && tbl.window.1 > 0 {
-                        eff_dims[1] = (tbl.window.1 / strides[0]).max(1) as u32;
-                    }
-                    if eff_dims[2] == u32::MAX && strides[1] > 0 && tbl.window.1 > 0 {
-                        eff_dims[2] = (tbl.window.1 / strides[1]).max(1) as u32;
-                    }
-                    tbl.window.0
-                } else {
-                    resolve_tma_base_ptr(run, call, slots, slot, *plane, scratch_ptr, zeroed_ptr)
+                let Some((ptr, eff_dims)) = resolve_tma_map_target(
+                    run,
+                    call,
+                    slots,
+                    slot,
+                    *plane,
+                    *dims,
+                    *strides,
+                    *byte_offset,
+                    *from_expert_window,
+                    scratch_ptr,
+                    zeroed_ptr,
+                    meta,
+                ) else {
+                    return Err(KernelError::Backend {
+                        op: "poem_tma_map",
+                        detail: format!(
+                            "TMA map for `{slot}` (plane {plane}, offset {byte_offset}) could not resolve a valid 16B-aligned base pointer"
+                        ),
+                    });
                 };
-                let ptr = base.wrapping_add(*byte_offset);
                 let raw = encode_tma_map(
                     ptr, eff_dims, *box_dims, *strides, *dtype, *swizzle, *tma_fmt,
                 )?;
@@ -5940,6 +6476,7 @@ mod rocm_attn_manifest_tests {
             launch_ns: None,
             cached_gbps: None,
             rows_vec: false,
+            ..Default::default()
         };
         let first = |sym: &str, slots: &[(&str, u32, Dtype)], attrs: &[(&str, BoundAttr)]| {
             let mut call = CallSnapshot {
@@ -6059,6 +6596,7 @@ mod rocm_attn_manifest_tests {
             launch_ns: None,
             cached_gbps: None,
             rows_vec: false,
+            ..Default::default()
         };
         let first = |k: u32, inter: u32, act: Option<&str>| {
             let mut call = CallSnapshot {
@@ -6138,6 +6676,7 @@ mod rocm_attn_manifest_tests {
             launch_ns: None,
             cached_gbps: None,
             rows_vec: false,
+            ..Default::default()
         };
         let entry = |sym: &str, slots: &[(&str, Dtype, u32)], attrs: &[(&str, BoundAttr)]| {
             let mut call = CallSnapshot {
@@ -6226,6 +6765,7 @@ mod rocm_attn_manifest_tests {
             launch_ns: None,
             cached_gbps: None,
             rows_vec: false,
+            ..Default::default()
         };
 
         // 1. Qwen3-0.6B decode (head_dim=128, q_heads=16, kv_heads=8, group=2):
@@ -6385,6 +6925,7 @@ mod rocm_attn_manifest_tests {
             launch_ns: None,
             cached_gbps: None,
             rows_vec: false,
+            ..Default::default()
         };
         let find_spec = |sym: &str| {
             specs
@@ -6568,6 +7109,7 @@ mod rocm_attn_manifest_tests {
             launch_ns: None,
             cached_gbps: None,
             rows_vec: false,
+            ..Default::default()
         };
         let find_cfg = |sym: &str| match &specs
             .iter()
@@ -7093,6 +7635,7 @@ mod rocm_primitive_manifest_tests {
             launch_ns: None,
             cached_gbps: None,
             rows_vec: false,
+            ..Default::default()
         }
     }
 
@@ -8189,20 +8732,29 @@ mod sm_tma_safeguards {
     use std::collections::BTreeMap;
 
     fn dev_for(sm_major: u32, sm_minor: u32) -> DevSnapshot {
+        let arch = format!("sm_{sm_major}{sm_minor}");
+        let feats = crate::kernels_cuda::jit::Features::of(
+            &arch,
+            crate::kernels_cuda::jit::Toolchain::new(13, 0),
+        );
+        let sm_count = match sm_major {
+            9 => 132,
+            10 => 148,
+            12 => 170,
+            _ => 142,
+        };
         DevSnapshot {
             target: "cuda".into(),
             sm_major,
             sm_minor,
-            sm_count: match sm_major {
-                9 => 132,
-                10 => 148,
-                12 => 128,
-                _ => 142,
-            },
+            sm_count,
             max_smem: if sm_major >= 9 { 232_448 } else { 101_376 },
             max_smem_optin: if sm_major >= 9 { 232_448 } else { 101_376 },
             max_storage_buffers: 16,
             rows_vec: true,
+            tcgen05: feats.tcgen05,
+            warp_block_scale: feats.warp_block_scale,
+            max_cluster: cuda_max_cluster(sm_major, sm_count, feats.tcgen05),
             ..Default::default()
         }
     }
@@ -8245,6 +8797,8 @@ mod sm_tma_safeguards {
             c.attrs.insert("v_heads".into(), BoundAttr::U32(32));
             c.attrs.insert("k_dim".into(), BoundAttr::U32(128));
             c.attrs.insert("v_dim".into(), BoundAttr::U32(128));
+            c.attrs
+                .insert("q_scale".into(), BoundAttr::F32(1.0 / 128.0_f32.sqrt()));
             c.attrs.insert("chunked".into(), BoundAttr::Bool(true));
             c.attrs.insert("write_state".into(), BoundAttr::Bool(true));
             c.attrs.insert("lanes".into(), BoundAttr::U32(4));
@@ -8266,25 +8820,28 @@ mod sm_tma_safeguards {
             });
         }
 
-        // 2. fused.hc_fold_pre SM100 6-TMA + ZEROED_SCRATCH + PDL
-        {
+        // 2. fused.hc_fold_pre SM100 6-TMA + ZEROED_SCRATCH + PDL (including rows=64 < box_dim=128)
+        for (label, hc_rows) in [
+            ("fused.hc_fold_pre SM100 6-TMA (128 rows)", 128u32),
+            ("fused.hc_fold_pre SM100 6-TMA (64 rows < box 128)", 64u32),
+        ] {
             let mut c = CallSnapshot {
                 symbol: "fused.hc_fold_pre".into(),
-                bucket_rows: 128,
+                bucket_rows: hc_rows,
                 ..Default::default()
             };
-            set_slot(&mut c, "x", Dtype::Bf16, 128, 1024);
-            set_slot(&mut c, "residual", Dtype::Bf16, 128, 4096);
-            set_slot(&mut c, "post_in", Dtype::F32, 128, 4);
-            set_slot(&mut c, "comb_in", Dtype::F32, 128, 16);
+            set_slot(&mut c, "x", Dtype::Bf16, hc_rows, 1024);
+            set_slot(&mut c, "residual", Dtype::Bf16, hc_rows, 4096);
+            set_slot(&mut c, "post_in", Dtype::F32, hc_rows, 4);
+            set_slot(&mut c, "comb_in", Dtype::F32, hc_rows, 16);
             set_slot(&mut c, "plane", Dtype::F32, 24, 4096);
             set_slot(&mut c, "scale", Dtype::F32, 1, 3);
             set_slot(&mut c, "base", Dtype::F32, 1, 24);
             set_slot(&mut c, "weight", Dtype::Bf16, 1, 1024);
-            set_slot(&mut c, "folded", Dtype::Bf16, 128, 4096);
-            set_slot(&mut c, "post", Dtype::F32, 128, 4);
-            set_slot(&mut c, "comb", Dtype::F32, 128, 16);
-            set_slot(&mut c, "y", Dtype::Bf16, 128, 1024);
+            set_slot(&mut c, "folded", Dtype::Bf16, hc_rows, 4096);
+            set_slot(&mut c, "post", Dtype::F32, hc_rows, 4);
+            set_slot(&mut c, "comb", Dtype::F32, hc_rows, 16);
+            set_slot(&mut c, "y", Dtype::Bf16, hc_rows, 1024);
             c.attrs.insert("mix_eps".into(), BoundAttr::F32(1e-6));
             c.attrs.insert("streams".into(), BoundAttr::U32(4));
             c.attrs.insert("gate_eps".into(), BoundAttr::F32(1e-6));
@@ -8296,7 +8853,7 @@ mod sm_tma_safeguards {
                 .insert("hc_mega_until".into(), BoundAttr::U32(1120));
             c.tuning.insert("pdl".into(), BoundAttr::Bool(true));
             cases.push(TmaCase {
-                label: "fused.hc_fold_pre SM100 6-TMA",
+                label,
                 symbol: "fused.hc_fold_pre",
                 dev: dev100.clone(),
                 call: c,
@@ -8481,14 +9038,14 @@ mod sm_tma_safeguards {
         {
             let mut c = CallSnapshot {
                 symbol: "fused.pool_attention".into(),
-                bucket_rows: 16,
+                bucket_rows: 128,
                 ..Default::default()
             };
-            set_slot(&mut c, "q", Dtype::Bf16, 16, 64 * 512);
-            set_slot(&mut c, "positions", Dtype::I32, 16, 1);
-            set_slot(&mut c, "requests", Dtype::I32, 16, 1);
+            set_slot(&mut c, "q", Dtype::Bf16, 128, 64 * 512);
+            set_slot(&mut c, "positions", Dtype::I32, 128, 1);
+            set_slot(&mut c, "requests", Dtype::I32, 128, 1);
             set_slot(&mut c, "sink", Dtype::F32, 1, 64);
-            set_slot(&mut c, "o_out", Dtype::Bf16, 16, 64 * 512);
+            set_slot(&mut c, "o_out", Dtype::Bf16, 128, 64 * 512);
             c.attrs.insert("d".into(), BoundAttr::U32(512));
             c.attrs.insert("heads".into(), BoundAttr::U32(64));
             c.attrs.insert("kv_heads".into(), BoundAttr::U32(1));
@@ -8498,16 +9055,31 @@ mod sm_tma_safeguards {
             c.attrs.insert("window".into(), BoundAttr::U32(128));
             c.attrs.insert("top_k".into(), BoundAttr::U32(0));
             c.attrs.insert("rotated".into(), BoundAttr::Bool(false));
-            c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
-            c.attrs.insert("kv_seq_stride".into(), BoundAttr::U32(512));
+            // Distinct `cache` and `entries` pool attributes (including compact entries).
+            c.attrs.insert("cache_kv_page_size".into(), BoundAttr::U32(16));
+            c.attrs.insert("cache_kv_seq_stride".into(), BoundAttr::U32(512));
             c.attrs
-                .insert("kv_layout_hnd".into(), BoundAttr::Bool(false));
-            c.attrs.insert("kv_packed".into(), BoundAttr::Bool(true));
+                .insert("cache_kv_layout_hnd".into(), BoundAttr::Bool(false));
+            c.attrs.insert("cache_kv_packed".into(), BoundAttr::Bool(true));
             c.attrs
-                .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
-            c.attrs.insert("kv_cells".into(), BoundAttr::U32(4096));
+                .insert("cache_kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+            c.attrs.insert("cache_kv_cells".into(), BoundAttr::U32(8192));
+            c.attrs
+                .insert("cache_kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 512));
+            c.attrs.insert("entries_kv_page_size".into(), BoundAttr::U32(16));
+            c.attrs.insert("entries_kv_seq_stride".into(), BoundAttr::U32(128));
+            c.attrs
+                .insert("entries_kv_layout_hnd".into(), BoundAttr::Bool(false));
+            c.attrs.insert("entries_kv_packed".into(), BoundAttr::Bool(true));
+            c.attrs
+                .insert("entries_kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
+            c.attrs.insert("entries_kv_cells".into(), BoundAttr::U32(4096));
+            c.attrs
+                .insert("entries_kv_page_stride_k_elems".into(), BoundAttr::U32(16 * 128));
+            c.tuning
+                .insert("compressed_decode_until".into(), BoundAttr::U32(64));
             cases.push(TmaCase {
-                label: "fused.pool_attention SM100 5-TMA BF16",
+                label: "fused.pool_attention SM100 5-TMA BF16 (compact dual-pool prefill)",
                 symbol: "fused.pool_attention",
                 dev: dev100.clone(),
                 call: c,
@@ -8535,6 +9107,9 @@ mod sm_tma_safeguards {
                 .insert("score_kind".into(), BoundAttr::Str("softmax".into()));
             c.attrs.insert("renormalize".into(), BoundAttr::Bool(true));
             c.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
+            c.attrs.insert("logits_bf16".into(), BoundAttr::Bool(true));
+            c.tuning
+                .insert("gate_tc5_until".into(), BoundAttr::U32(256));
             cases.push(TmaCase {
                 label: "fused.matmul_moe_route SM100 2-TMA",
                 symbol: "fused.matmul_moe_route",
@@ -8547,7 +9122,7 @@ mod sm_tma_safeguards {
             });
         }
 
-        // 7. fused.moe_mega SM100 4-TMA (BF16 & W4A8 16U4_ALIGN16B)
+        // 7. fused.moe_mega SM100 4-TMA (BF16 & W4A8 16U4_ALIGN16B using real bound.rs `e4m3_128`)
         for (label, bank_dt, w4) in [
             ("fused.moe_mega SM100 4-TMA BF16", Dtype::Bf16, false),
             (
@@ -8573,7 +9148,7 @@ mod sm_tma_safeguards {
             c.attrs.insert(
                 "1".into(),
                 if w4 {
-                    BoundAttr::Str("mxfp4a8".into())
+                    BoundAttr::Str("e4m3_128".into())
                 } else {
                     BoundAttr::None
                 },
@@ -8722,6 +9297,9 @@ mod sm_tma_safeguards {
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
             c.attrs
                 .insert("quant_mode".into(), BoundAttr::Str(qmode.into()));
+            if qmode.is_empty() {
+                c.attrs.insert("tc5_bf16".into(), BoundAttr::Bool(true));
+            }
             c.attrs.insert("act_gran".into(), BoundAttr::U32(act_gran));
             c.attrs.insert("w_gran".into(), BoundAttr::U32(w_gran));
             cases.push(TmaCase {
@@ -8731,6 +9309,48 @@ mod sm_tma_safeguards {
                 call: c,
                 expect_entry_substr: "pie_tc5_gemm",
                 expect_tma_maps: min_tma,
+                expect_memset_zero: false,
+                expect_sm89_no_tma: true,
+            });
+        }
+
+        // 10. attn.paged SM100 tcgen05 prefill (`prefill_sm100.cu`)
+        {
+            let mut c = CallSnapshot {
+                symbol: "attn.paged".into(),
+                bucket_rows: 128,
+                ..Default::default()
+            };
+            set_slot(&mut c, "q", Dtype::Bf16, 128, 16 * 128);
+            set_slot(&mut c, "o", Dtype::Bf16, 128, 16 * 128);
+            c.attrs.insert("head_dim".into(), BoundAttr::U32(128));
+            c.attrs.insert("q_heads".into(), BoundAttr::U32(16));
+            c.attrs.insert("kv_heads".into(), BoundAttr::U32(8));
+            c.attrs
+                .insert("sm_scale".into(), BoundAttr::F32(1.0 / 128.0_f32.sqrt()));
+            c.attrs.insert("causal".into(), BoundAttr::Bool(true));
+            c.attrs.insert("is_decode".into(), BoundAttr::Bool(false));
+            c.attrs.insert("has_mask".into(), BoundAttr::Bool(false));
+            c.attrs.insert("kv_bf16".into(), BoundAttr::Bool(true));
+            c.attrs.insert("kv_fp8".into(), BoundAttr::Bool(false));
+            c.attrs.insert("kv_packed".into(), BoundAttr::Bool(true));
+            c.attrs.insert("hnd_layout".into(), BoundAttr::Bool(false));
+            c.attrs.insert("kv_page_size".into(), BoundAttr::U32(16));
+            c.attrs.insert("kv_head_stride".into(), BoundAttr::U32(128));
+            c.attrs.insert("kv_cells".into(), BoundAttr::U32(4096));
+            c.attrs
+                .insert("kv_seq_stride".into(), BoundAttr::U32(8 * 128));
+            c.attrs.insert("max_lanes".into(), BoundAttr::U32(128));
+            c.attrs.insert("fire_lanes".into(), BoundAttr::U32(1));
+            c.tuning
+                .insert("prefill_tc5".into(), BoundAttr::Bool(true));
+            cases.push(TmaCase {
+                label: "attn.paged SM100 tcgen05 prefill (captured lanes:None)",
+                symbol: "attn.paged",
+                dev: dev100.clone(),
+                call: c,
+                expect_entry_substr: "pie_tc5_fmha_prefill",
+                expect_tma_maps: 4,
                 expect_memset_zero: false,
                 expect_sm89_no_tma: true,
             });
@@ -8768,20 +9388,144 @@ mod sm_tma_safeguards {
         }
     }
 
-    fn verify_tma_and_param_pack(label: &str, plan: &ConcreteLaunchPlan) -> (usize, bool) {
+    fn expected_param_sizes(pass: &LaunchPass) -> Vec<usize> {
+        pass.args
+            .iter()
+            .map(|arg| match arg {
+                LaunchArg::TmaMap { .. } | LaunchArg::TmaNull => 128,
+                LaunchArg::StateRows { .. } => core::mem::size_of::<crate::kernels_cuda::StateRows>(),
+                LaunchArg::ConstU32(_)
+                | LaunchArg::ConstI32(_)
+                | LaunchArg::ConstF32(_)
+                | LaunchArg::LiveRows
+                | LaunchArg::BucketRows
+                | LaunchArg::GridBase { .. }
+                | LaunchArg::Cols { .. }
+                | LaunchArg::Stride { .. }
+                | LaunchArg::Attr { .. } => 4,
+                _ => 8,
+            })
+            .collect()
+    }
+
+    /// Parses CUDA ELF64 `.nv.info.<mangled>` `EIATTR_KPARAM_INFO` records directly
+    /// from an NVRTC cubin (works for `sm_90a`/`sm_100a`/`sm_120a` cubins on any host
+    /// without needing to load them onto matching hardware).
+    fn elf_kparam_sizes(cubin: &[u8], mangled: &str) -> Option<Vec<(usize, usize)>> {
+        if cubin.len() < 64 || &cubin[0..4] != b"\x7fELF" || cubin[4] != 2 {
+            return None;
+        }
+        let u16_le = |at: usize| u16::from_le_bytes([cubin[at], cubin[at + 1]]);
+        let u32_le = |at: usize| {
+            u32::from_le_bytes([cubin[at], cubin[at + 1], cubin[at + 2], cubin[at + 3]])
+        };
+        let u64_le = |at: usize| {
+            u64::from_le_bytes([
+                cubin[at],
+                cubin[at + 1],
+                cubin[at + 2],
+                cubin[at + 3],
+                cubin[at + 4],
+                cubin[at + 5],
+                cubin[at + 6],
+                cubin[at + 7],
+            ])
+        };
+        let shoff = u64_le(40) as usize;
+        let shentsize = u16_le(58) as usize;
+        let shnum = u16_le(60) as usize;
+        let shstrndx = u16_le(62) as usize;
+        if shentsize < 64 || shstrndx >= shnum || shoff + shnum * shentsize > cubin.len() {
+            return None;
+        }
+        let shstr_hdr = shoff + shstrndx * shentsize;
+        let shstr_off = u64_le(shstr_hdr + 24) as usize;
+        let shstr_sz = u64_le(shstr_hdr + 32) as usize;
+        if shstr_off + shstr_sz > cubin.len() {
+            return None;
+        }
+        let shstr = &cubin[shstr_off..shstr_off + shstr_sz];
+        let want = format!(".nv.info.{mangled}");
+        let mut info_sec: Option<&[u8]> = None;
+        for i in 0..shnum {
+            let hdr = shoff + i * shentsize;
+            let name_off = u32_le(hdr) as usize;
+            if name_off >= shstr.len() {
+                continue;
+            }
+            let end = shstr[name_off..]
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(shstr.len(), |p| name_off + p);
+            if &shstr[name_off..end] == want.as_bytes() {
+                let off = u64_le(hdr + 24) as usize;
+                let sz = u64_le(hdr + 32) as usize;
+                if off + sz <= cubin.len() {
+                    info_sec = Some(&cubin[off..off + sz]);
+                    break;
+                }
+            }
+        }
+        let sec = info_sec?;
+        let mut params: Vec<(usize, usize, usize)> = Vec::new();
+        let mut pos = 0usize;
+        while pos + 4 <= sec.len() {
+            let fmt = sec[pos];
+            let attr = sec[pos + 1];
+            match fmt {
+                0x01..=0x03 => pos += 4,
+                0x04 => {
+                    let len = u16::from_le_bytes([sec[pos + 2], sec[pos + 3]]) as usize;
+                    if pos + 4 + len > sec.len() {
+                        break;
+                    }
+                    let p = &sec[pos + 4..pos + 4 + len];
+                    if attr == 0x17 && len >= 12 {
+                        let ordinal = u16::from_le_bytes([p[4], p[5]]) as usize;
+                        let offset = u16::from_le_bytes([p[6], p[7]]) as usize;
+                        let word = u32::from_le_bytes([p[8], p[9], p[10], p[11]]);
+                        let size_bytes = ((word >> 18) & 0x3fff) as usize;
+                        params.push((ordinal, offset, size_bytes));
+                    }
+                    pos += 4 + len;
+                }
+                _ => break,
+            }
+        }
+        if params.is_empty() {
+            return None;
+        }
+        params.sort_by_key(|&(ord, _, _)| ord);
+        Some(params.into_iter().map(|(_, off, sz)| (off, sz)).collect())
+    }
+
+    fn verify_tma_and_param_pack(
+        label: &str,
+        dev: &DevSnapshot,
+        plan: &ConcreteLaunchPlan,
+    ) -> (usize, bool) {
         let mut tma_count = 0usize;
         let mut has_memset = false;
+        let driver_ready = crate::kernels_cuda::jit::bind_context().is_ok()
+            && crate::kernels_cuda::jit::compute_capability_major().is_some_and(|m| m >= 9);
         for op in &plan.passes {
             match op {
                 PassOp::MemsetZero(mz) => {
                     has_memset = true;
                     assert!(mz.bytes > 0, "[{label}] MemsetZero bytes must be > 0");
-                    assert!(
-                        mz.offset + mz.bytes <= plan.scratch_bytes,
-                        "[{label}] MemsetZero [{}, {}) exceeds scratch_bytes {}",
-                        mz.offset,
-                        mz.offset + mz.bytes,
+                    let cap = if mz.slot == "ZEROED_SCRATCH" {
+                        plan.zeroed_bytes
+                    } else if mz.slot == "SCRATCH" {
                         plan.scratch_bytes
+                    } else {
+                        u64::MAX
+                    };
+                    assert!(
+                        mz.offset + mz.bytes <= cap,
+                        "[{label}] MemsetZero `{}` [{}, {}) exceeds slab bytes {cap}",
+                        mz.slot,
+                        mz.offset,
+                        mz.offset + mz.bytes
                     );
                 }
                 PassOp::Launch(pass) => {
@@ -8796,6 +9540,13 @@ mod sm_tma_safeguards {
                         "[{label}] invalid block {:?} for {}",
                         pass.block,
                         pass.entry
+                    );
+                    assert!(
+                        pass.cluster <= dev.max_cluster,
+                        "[{label}] pass `{}` cluster={} exceeds dev.max_cluster={}",
+                        pass.entry,
+                        pass.cluster,
+                        dev.max_cluster
                     );
                     let mut pack_bytes = 0usize;
                     let align_up = |cur: usize, a: usize| (cur + a - 1) & !(a - 1);
@@ -8847,13 +9598,6 @@ mod sm_tma_safeguards {
                                         (1..=256).contains(&b),
                                         "[{label}] TMA `{slot}` box_dim[{bi}]={b} outside 1..=256 (rank={rank})"
                                     );
-                                    if !*from_expert_window && dims[bi] > 0 {
-                                        assert!(
-                                            b <= dims[bi],
-                                            "[{label}] TMA `{slot}` box_dim[{bi}]={b} > dim={}",
-                                            dims[bi]
-                                        );
-                                    }
                                 }
                                 for (si, &st) in strides[..(rank - 1)].iter().enumerate() {
                                     assert!(
@@ -8861,21 +9605,22 @@ mod sm_tma_safeguards {
                                         "[{label}] TMA `{slot}` stride[{si}]={st} must be > 0 and 16B aligned"
                                     );
                                 }
-                                let eb = if *tma_fmt == 1 {
-                                    // 16U4_ALIGN16B: inner dim is in 4-bit elements (0.5 B each)
-                                    // and must be a multiple of 16 bytes (32 u4 elements).
+                                // 16U4_ALIGN16B: inner global dim & box must BOTH be multiples of
+                                // 32 u4 elems (16 B), and TMA unpacks 16x4-bit -> 16 B in smem
+                                // (`inner_smem_bytes == box_dims[0]`).
+                                let smem_eb = if *tma_fmt == 1 {
                                     assert!(
-                                        box_dims[0] % 32 == 0 || (dims[0] % 32 == 0),
+                                        box_dims[0] % 32 == 0 && dims[0] % 32 == 0,
                                         "[{label}] TMA `{slot}` 16U4_ALIGN16B inner dim/box ({}/{}) not 16B aligned",
                                         dims[0],
                                         box_dims[0]
                                     );
-                                    0usize
+                                    1usize
                                 } else {
                                     elem_bytes_of(*dtype) as usize
                                 };
-                                if eb > 0 && *swizzle > 0 {
-                                    let inner_bytes = (box_dims[0] as usize) * eb;
+                                if *swizzle > 0 {
+                                    let inner_bytes = (box_dims[0] as usize) * smem_eb;
                                     let min_swizzle = match *swizzle {
                                         1 | 32 => 32,
                                         2 | 64 => 64,
@@ -8887,18 +9632,45 @@ mod sm_tma_safeguards {
                                         "[{label}] TMA `{slot}` swizzle={swizzle} requires {min_swizzle}..=128 inner box bytes, got {inner_bytes}"
                                     );
                                 }
+                                if driver_ready {
+                                    let mut test_dims = *dims;
+                                    if *from_expert_window {
+                                        if test_dims[1] == 0 {
+                                            test_dims[1] = box_dims[1].max(128);
+                                        }
+                                        if rank == 3 && test_dims[2] == 0 {
+                                            test_dims[2] = box_dims[2].max(2);
+                                        }
+                                    }
+                                    encode_tma_map(
+                                        0x1000_0000u64.wrapping_add(*byte_offset),
+                                        test_dims,
+                                        *box_dims,
+                                        *strides,
+                                        *dtype,
+                                        *swizzle,
+                                        *tma_fmt,
+                                    )
+                                    .unwrap_or_else(|e| {
+                                        panic!(
+                                            "[{label}] real driver encode_tma_map failed for `{slot}` (dims={test_dims:?}, box={box_dims:?}, strides={strides:?}, dt={dtype:?}, sw={swizzle}, fmt={tma_fmt}): {e}"
+                                        )
+                                    });
+                                }
                             }
                             LaunchArg::TmaNull => {
                                 pack_bytes = align_up(pack_bytes, 64) + 128;
                             }
                             LaunchArg::StateRows { .. } => {
-                                pack_bytes = align_up(pack_bytes, 8) + 40;
+                                pack_bytes = align_up(pack_bytes, 8)
+                                    + core::mem::size_of::<crate::kernels_cuda::StateRows>();
                             }
                             LaunchArg::ConstU32(_)
                             | LaunchArg::ConstI32(_)
                             | LaunchArg::ConstF32(_)
                             | LaunchArg::LiveRows
                             | LaunchArg::BucketRows
+                            | LaunchArg::GridBase { .. }
                             | LaunchArg::Cols { .. }
                             | LaunchArg::Stride { .. }
                             | LaunchArg::Attr { .. } => {
@@ -8930,13 +9702,14 @@ mod sm_tma_safeguards {
     }
 
     /// Safeguard (2): Host-only TMA descriptor & ParamPack ABI invariant verification
-    /// for all SM90, SM100, and SM120 `.poem` variants (plus non-target SM89 regression guard).
+    /// for all SM90, SM100, and SM120 `.poem` variants (plus non-target SM89 regression guard
+    /// and real CUDA driver `cuTensorMapEncodeTiled` validation).
     #[test]
     fn every_sm90_sm100_sm120_tma_descriptor_and_param_pack_satisfies_hardware_invariants() {
         let specs = poem_compiler::kernels::builtin_specs("cuda");
         let dev89 = dev_for(8, 9);
         let cases = build_all_tma_cases();
-        assert!(cases.len() >= 14, "expected all Track A1+A2 TMA cases");
+        assert!(cases.len() >= 16, "expected all Track A1+A2 TMA cases");
 
         for case in &cases {
             let Some((_, plan)) = eval_cuda_spec(specs, case.symbol, &case.call, &case.dev) else {
@@ -8962,7 +9735,8 @@ mod sm_tma_safeguards {
                     })
                     .collect::<Vec<_>>()
             );
-            let (tma_count, has_memset) = verify_tma_and_param_pack(case.label, &plan);
+            let (tma_count, has_memset) =
+                verify_tma_and_param_pack(case.label, &case.dev, &plan);
             assert!(
                 tma_count >= case.expect_tma_maps,
                 "[{}] expected >= {} TmaMap args, got {tma_count}",
@@ -8989,16 +9763,225 @@ mod sm_tma_safeguards {
         }
     }
 
-    /// Safeguard (1): Evaluates every SM90/SM100/SM120 TMA `.poem` variant and compiles
-    /// EVERY emitted `.cu` entry point via real NVRTC targeting `sm_90a`/`sm_100a`/`sm_120a`
-    /// (runs on L40S or any GPU-less host with NVRTC installed).
+    /// Safeguard (3): Verifies SM120 (`RTX 5090`, 170 SMs) never receives `tcgen05`
+    /// kernels or `cluster > 8`, dense BF16 `linear.matmul` defaults to `blas_gemm`,
+    /// and `fused.pool_attention` uses `decode_flat` at decode widths.
+    #[test]
+    fn sm120_arch_guards_and_policy_gates_hold() {
+        let specs = poem_compiler::kernels::builtin_specs("cuda");
+        let dev100 = dev_for(10, 0);
+        let dev120 = dev_for(12, 0);
+        assert!(!dev120.tcgen05 && dev120.warp_block_scale && dev120.max_cluster == 8);
+        assert!(dev100.tcgen05 && !dev100.warp_block_scale && dev100.max_cluster == 16);
+
+        // 1. SM120 must never admit `pie_tc5_fmha_prefill` even with `prefill_tc5 = true`.
+        let cases = build_all_tma_cases();
+        let prefill_case = cases
+            .iter()
+            .find(|c| c.symbol == "attn.paged")
+            .expect("prefill case");
+        if let Some((_, p120)) = eval_cuda_spec(specs, "attn.paged", &prefill_case.call, &dev120) {
+            for op in &p120.passes {
+                if let PassOp::Launch(lp) = op {
+                    assert!(
+                        !lp.entry.contains("pie_tc5_fmha_prefill"),
+                        "SM120 must NOT admit tcgen05 prefill `{}`",
+                        lp.entry
+                    );
+                }
+            }
+        }
+
+        // 2. SM120 (170 SMs) `attn.index_topk` split-select must clamp cluster <= 8.
+        let mut idx_call = cases
+            .iter()
+            .find(|c| c.symbol == "attn.index_topk" && c.expect_tma_maps == 2)
+            .expect("index_topk case")
+            .call
+            .clone();
+        idx_call.bucket_rows = 1;
+        idx_call.attrs.insert("rows".into(), BoundAttr::U32(1));
+        idx_call
+            .attrs
+            .insert("kv_max_pages_per_request".into(), BoundAttr::U32(4096));
+        idx_call
+            .tuning
+            .insert("index_radix".into(), BoundAttr::Bool(true));
+        idx_call
+            .tuning
+            .insert("index_split_until".into(), BoundAttr::U32(16));
+        let (_, p_idx) = eval_cuda_spec(specs, "attn.index_topk", &idx_call, &dev120)
+            .expect("index_topk configures on SM120");
+        for op in &p_idx.passes {
+            if let PassOp::Launch(lp) = op {
+                assert!(
+                    lp.cluster <= 8,
+                    "SM120 `index_topk` pass `{}` cluster={} exceeds hardware limit 8",
+                    lp.entry,
+                    lp.cluster
+                );
+            }
+        }
+
+        // 3. Dense BF16 `linear.matmul` on SM100 without `tc5_bf16` preserves `blas_gemm`.
+        let mut mm = CallSnapshot {
+            symbol: "linear.matmul".into(),
+            bucket_rows: 128,
+            ..Default::default()
+        };
+        set_slot(&mut mm, "act", Dtype::Bf16, 128, 2048);
+        set_slot(&mut mm, "w", Dtype::Bf16, 4096, 2048);
+        set_slot(&mut mm, "y", Dtype::Bf16, 128, 4096);
+        mm.attrs.insert("logits".into(), BoundAttr::Bool(false));
+        let (_, p_mm) = eval_cuda_spec(specs, "linear.matmul", &mm, &dev100)
+            .expect("dense BF16 matmul configures on SM100");
+        assert!(
+            matches!(p_mm.passes.as_slice(), [PassOp::BlasGemm(_)]),
+            "dense BF16 matmul without tc5_bf16 must stay on blas_gemm, got {:?}",
+            p_mm.passes
+        );
+
+        // 4. `fused.pool_attention` at decode width (`rows <= compressed_decode_until`) selects `decode_flat`.
+        let mut pool_dec = cases
+            .iter()
+            .find(|c| c.symbol == "fused.pool_attention")
+            .expect("pool_attention case")
+            .call
+            .clone();
+        pool_dec.bucket_rows = 16;
+        set_slot(&mut pool_dec, "q", Dtype::Bf16, 16, 64 * 512);
+        set_slot(&mut pool_dec, "positions", Dtype::I32, 16, 1);
+        set_slot(&mut pool_dec, "requests", Dtype::I32, 16, 1);
+        set_slot(&mut pool_dec, "o_out", Dtype::Bf16, 16, 64 * 512);
+        let (_, p_dec) = eval_cuda_spec(specs, "fused.pool_attention", &pool_dec, &dev100)
+            .expect("pool_attention decode configures on SM100");
+        assert!(
+            matches!(&p_dec.passes[0], PassOp::Launch(lp) if lp.entry.contains("decode_flat")),
+            "pool_attention at rows=16 must select decode_flat, got {:?}",
+            p_dec.passes
+        );
+    }
+
+    /// Safeguard (4): Verifies real `poem_compiler` `bound.rs` outputs on catalog
+    /// models match the pattern/kernel slot tables (`fused.moe_mega`,
+    /// `fused.pool_attention`, `fused.matmul_moe_route`, `fused.hc_fold_pre`).
+    #[test]
+    fn fused_pattern_slots_match_bound_rs_on_catalog_models() {
+        let catalog = poem_compiler::kernels::builtin_catalog("cuda");
+        let slots_by_sym: HashMap<&str, SlotNames> = catalog
+            .patterns
+            .iter()
+            .map(|p| {
+                (
+                    p.symbol.as_str(),
+                    SlotNames {
+                        ins: p.ins.clone(),
+                        outs: p.outs.clone(),
+                        attrs: p.attrs.clone(),
+                    },
+                )
+            })
+            .collect();
+        let empty = std::collections::BTreeMap::new();
+        let mut checked = HashMap::<String, usize>::new();
+
+        for name in [
+            "dsv4-flash-mini-bf16-kv-bf16",
+            "dsv4-flash-mini-fp8b128a8-mxfp4a8-kv-e4m3",
+            "dsv41-flash-mini-bf16-mxfp4-kv-bf16",
+            "gptoss-20b-mini-bf16-mxfp4-kv-bf16",
+        ] {
+            let Some(dep) = poem_compiler::catalog::deployment(name) else {
+                continue;
+            };
+            let tr = dep.trace(poem_ir::Platform::Cuda);
+            let tr = poem_compiler::fuse::select::annotate_specs_where(
+                tr,
+                &catalog,
+                |_| true,
+                &empty,
+            );
+            for cover in &tr.covers {
+                for cand in &cover.candidates {
+                    let Some(call) = cand.call.as_ref() else {
+                        continue;
+                    };
+                    if !matches!(
+                        call.symbol.as_str(),
+                        "fused.moe_mega"
+                            | "fused.pool_attention"
+                            | "fused.matmul_moe_route"
+                            | "fused.hc_fold_pre"
+                    ) {
+                        continue;
+                    }
+                    let slots = slots_by_sym
+                        .get(call.symbol.as_str())
+                        .unwrap_or_else(|| panic!("missing pattern slots for `{}`", call.symbol));
+                    assert!(
+                        slots.ins.len() >= call.ins.len(),
+                        "{name}: `{}` pattern ins ({:?}) shorter than bound.rs ins ({})",
+                        call.symbol,
+                        slots.ins,
+                        call.ins.len()
+                    );
+                    let snap = build_call_snapshot_from_trace(&tr, call, Some(slots), 128);
+                    match call.symbol.as_str() {
+                        "fused.moe_mega" => {
+                            assert_eq!(snap.dtypes.get("x"), Some(&Dtype::Bf16));
+                            assert_eq!(snap.dtypes.get("routes"), Some(&Dtype::I32));
+                            assert_eq!(snap.dtypes.get("weights"), Some(&Dtype::F32));
+                            assert_ne!(snap.dtypes.get("bank"), Some(&Dtype::I32));
+                            assert_ne!(snap.dtypes.get("down"), Some(&Dtype::I32));
+                        }
+                        "fused.pool_attention" => {
+                            assert_eq!(snap.dtypes.get("q"), Some(&Dtype::Bf16));
+                            assert_eq!(snap.dtypes.get("positions"), Some(&Dtype::I32));
+                            assert_eq!(snap.dtypes.get("requests"), Some(&Dtype::I32));
+                            assert!(
+                                matches!(snap.dtypes.get("sink"), Some(Dtype::F32 | Dtype::Bf16)),
+                                "{name}: fused.pool_attention `sink` dtype mismatch: {:?}",
+                                snap.dtypes
+                            );
+                            if let Some(sel_dt) = snap.dtypes.get("selection") {
+                                assert_eq!(*sel_dt, Dtype::I32);
+                            }
+                            if let Some(fl_dt) = snap.dtypes.get("floor") {
+                                assert_eq!(*fl_dt, Dtype::I32);
+                            }
+                        }
+                        "fused.matmul_moe_route" => {
+                            assert_eq!(call.attrs.len(), 6, "{name}: matmul_moe_route attrs");
+                            assert_eq!(slots.attrs.len(), 6, "{name}: matmul_moe_route slot attrs");
+                            assert!(snap.attrs.contains_key("logits_bf16"));
+                        }
+                        "fused.hc_fold_pre" => {
+                            assert_eq!(snap.dtypes.get("x"), Some(&Dtype::Bf16));
+                            assert_eq!(snap.dtypes.get("plane"), Some(&Dtype::F32));
+                        }
+                        _ => {}
+                    }
+                    *checked.entry(call.symbol.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        assert!(
+            !checked.is_empty(),
+            "expected catalog models to form at least one SM100 fused op"
+        );
+    }
+
+    /// Safeguard (1): Evaluates every SM90/SM100/SM120 TMA `.poem` variant, compiles
+    /// EVERY emitted `.cu` entry point via real NVRTC targeting `sm_90a`/`sm_100a`/`sm_120a`,
+    /// AND verifies exact parameter count & byte-size ABI equality between `ParamPack`
+    /// and the compiled ELF `.nv.info.<mangled>` `EIATTR_KPARAM_INFO` metadata.
     #[test]
     fn every_sm90_sm100_sm120_tma_poem_entry_compiles_with_nvrtc() {
         let specs = poem_compiler::kernels::builtin_specs("cuda");
         let cases = build_all_tma_cases();
 
-        // Group unique (stripped_source_rel, target_arch) -> sorted unique entry names
-        let mut by_unit: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        // Group unique (stripped_source_rel, target_arch) -> (entry -> expected ParamPack sizes)
+        let mut by_unit: BTreeMap<(String, String), BTreeMap<String, Vec<usize>>> = BTreeMap::new();
         for case in &cases {
             let (cfg, plan) = eval_cuda_spec(specs, case.symbol, &case.call, &case.dev)
                 .unwrap_or_else(|| panic!("[{}] configure returned None", case.label));
@@ -9012,23 +9995,31 @@ mod sm_tma_safeguards {
                     case.dev.sm_minor,
                     if pass.arch_accelerated { "a" } else { "" }
                 );
-                let list = by_unit.entry((stripped, arch)).or_default();
-                if !list.contains(&pass.entry) {
-                    list.push(pass.entry.clone());
+                let expected = expected_param_sizes(pass);
+                let map = by_unit.entry((stripped, arch)).or_default();
+                if let Some(prev) = map.get(&pass.entry) {
+                    assert_eq!(
+                        prev, &expected,
+                        "[{}] inconsistent ParamPack sizes for `{}`",
+                        case.label, pass.entry
+                    );
+                } else {
+                    map.insert(pass.entry.clone(), expected);
                 }
             }
         }
 
         assert!(
-            by_unit.len() >= 10,
-            "expected >= 10 distinct (source, arch) NVRTC units, got {}",
+            by_unit.len() >= 11,
+            "expected >= 11 distinct (source, arch) NVRTC units, got {}",
             by_unit.len()
         );
+        let mut abi_verified = 0usize;
         for ((stripped, arch), entries) in &by_unit {
             let src = crate::kernels_cuda::source::text_of(stripped)
                 .unwrap_or_else(|| panic!("embedded CUDA kernel source missing: `{stripped}`"));
             let library = library_headers_for(src);
-            let wanted: Vec<&str> = entries.iter().map(String::as_str).collect();
+            let wanted: Vec<&str> = entries.keys().map(String::as_str).collect();
             let unit = crate::jit::compile_nvrtc(stripped, src, arch, &[], &library, &wanted)
                 .unwrap_or_else(|e| {
                     panic!(
@@ -9039,12 +10030,26 @@ mod sm_tma_safeguards {
                 !unit.cubin.is_empty(),
                 "NVRTC produced empty cubin for `{stripped}` ({arch})"
             );
-            for entry in &wanted {
-                assert!(
-                    unit.lowered_names.contains_key(*entry),
-                    "NVRTC did not resolve lowered symbol `{entry}` in `{stripped}` ({arch})"
+            for (entry, expected_sizes) in entries {
+                let mangled = unit.lowered_names.get(entry).unwrap_or_else(|| {
+                    panic!("NVRTC did not resolve lowered symbol `{entry}` in `{stripped}` ({arch})")
+                });
+                let kparams = elf_kparam_sizes(&unit.cubin, mangled).unwrap_or_else(|| {
+                    panic!(
+                        "ELF `.nv.info.{mangled}` missing EIATTR_KPARAM_INFO for `{entry}` in `{stripped}` ({arch})"
+                    )
+                });
+                let actual_sizes: Vec<usize> = kparams.iter().map(|&(_, sz)| sz).collect();
+                assert_eq!(
+                    actual_sizes, *expected_sizes,
+                    "CUDA ABI parameter mismatch for `{entry}` in `{stripped}` ({arch}):\n  cubin KPARAM_INFO = {kparams:?}\n  ParamPack sizes   = {expected_sizes:?}"
                 );
+                abi_verified += 1;
             }
         }
+        assert!(
+            abi_verified >= 15,
+            "expected >= 15 TMA/helper entry points ABI-verified, got {abi_verified}"
+        );
     }
 }

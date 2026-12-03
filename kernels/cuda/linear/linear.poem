@@ -154,9 +154,11 @@ def _matmul_moe_route_bf16(call, dev):
     scale_f32 = 1 if (has_scale and call.dtype("scale") == dtype.f32) else 0
 
     # SM100 tcgen05 2-TMA cluster gate (`route_sm100.cu::pie_moe_gate_tc5`).
+    gate_until = call.tuning("gate_tc5_until", 0)
+    logits_bf16 = call.attr("logits_bf16", call.attr("5", True))
     if (
-        dev.sm_major == 10
-        and dev.sm_minor == 0
+        dev.tcgen05
+        and gate_until > 0
         and call.has("w")
         and call.dtype("w") == dtype.bf16
         and call.rows("w") == experts
@@ -168,13 +170,13 @@ def _matmul_moe_route_bf16(call, dev):
         and ((not call.has("weights")) or call.dtype("weights") == dtype.f32)
     ):
         rows = call.bucket_rows
-        tc5_ok = rows > 0
+        tc5_ok = rows > 0 and rows <= gate_until
         tc5_bias = NULL_PTR
         tc5_gain = NULL_PTR
         tc5_renorm = 0
         tc5_scaling = 1.0
         if sk == 0:
-            tc5_ok = tc5_ok and top_k <= 16 and (not has_bias) and ((not has_scale) or call.dtype("scale") == dtype.bf16)
+            tc5_ok = tc5_ok and logits_bf16 and top_k <= 16 and (not has_bias) and ((not has_scale) or call.dtype("scale") == dtype.bf16)
             if has_scale:
                 tc5_gain = IN("scale", offset = False)
         elif sk == 1:
@@ -192,7 +194,8 @@ def _matmul_moe_route_bf16(call, dev):
         if tc5_ok:
             groups = (experts + 127) // 128
             nb = (hidden + 63) // 64
-            split = 16 if nb >= 16 else nb
+            max_split = min(16, max(dev.max_cluster, 1))
+            split = max_split if nb >= max_split else nb
             gate_ring = 200 * 1024
             gate_blocks = 4
             widest = 16
@@ -212,10 +215,12 @@ def _matmul_moe_route_bf16(call, dev):
             if stages < 1:
                 stages = 1
             smem = _gate_smem(groups, bn, split, stages)
+            round_str = "true" if logits_bf16 else "false"
+            act_backing = max(call.backing_rows("act"), rows)
             return launch(
                 source = "cuda/linear/moe/route_sm100.cu",
-                entry = "::pie::linear::pie_moe_gate_tc5<{}, {}, {}, {}, {}, true>".format(
-                    groups, bn, split, stages, sk,
+                entry = "::pie::linear::pie_moe_gate_tc5<{}, {}, {}, {}, {}, {}>".format(
+                    groups, bn, split, stages, sk, round_str,
                 ),
                 grid = [blocks * split, 1, 1],
                 block = [256, 1, 1],
@@ -226,7 +231,7 @@ def _matmul_moe_route_bf16(call, dev):
                 programmatic = call.tuning("pdl", True),
                 args = [
                     TMA_MAP("w", 0, [hidden, experts, 0], [64, 128, 1], [hidden * 2, 0], dtype.bf16, swizzle = 128),
-                    TMA_MAP("act", 0, [hidden, rows, 0], [64, bn, 1], [hidden * 2, 0], dtype.bf16, swizzle = 128),
+                    TMA_MAP("act", 0, [hidden, act_backing, 0], [64, bn, 1], [hidden * 2, 0], dtype.bf16, swizzle = 128),
                     tc5_bias,
                     tc5_gain,
                     OUT("routes", offset = False),
@@ -300,50 +305,31 @@ def _mega_stages(bn):
     return 2
 
 def _moe_mega_sm100(call, dev):
-    if dev.sm_major != 10 or dev.sm_minor != 0:
+    if not dev.tcgen05:
         return None
-    # `bound.rs` binds `fused.moe_mega` inputs in order
-    # `[x, routes, weights, bank, down, bank_in_s, down_in_s, shared, gate]`,
-    # while `kernels/patterns/moe.poem` names slots
-    # `[x, bank, down, routes, weights, shared, gate]`. Detect which snapshot
-    # mapping we received via the i32 `routes` dtype and resolve LaunchArgs by
-    # numeric index when bound-remapped.
-    bound_remapped = call.has("bank") and call.dtype("bank") == dtype.i32
-    if bound_remapped:
-        x_meta, routes_meta, weights_meta, up_meta, down_meta, shared_meta, gate_meta = (
-            "x", "bank", "down", "routes", "weights", "7", "8",
-        )
-        x_slot, routes_slot, weights_slot, up_slot, down_slot, shared_slot, gate_slot = (
-            "0", "1", "2", "3", "4", "7", "8",
-        )
-    else:
-        x_meta, routes_meta, weights_meta, up_meta, down_meta, shared_meta, gate_meta = (
-            "x", "routes", "weights", "bank", "down", "shared", "gate",
-        )
-        x_slot, routes_slot, weights_slot, up_slot, down_slot, shared_slot, gate_slot = (
-            "x", "routes", "weights", "bank", "down", "shared", "gate",
-        )
     if (
-        not call.has(x_meta)
-        or not call.has(routes_meta)
-        or not call.has(weights_meta)
-        or not call.has(up_meta)
-        or not call.has(down_meta)
+        not call.has("x")
+        or not call.has("routes")
+        or not call.has("weights")
+        or not call.has("bank")
+        or not call.has("down")
         or not call.has("y")
     ):
         return None
+    if call.attr("bank_streamed", False) or call.attr("down_streamed", False):
+        return None
     if (
-        call.dtype(x_meta) != dtype.bf16
+        call.dtype("x") != dtype.bf16
         or call.dtype("y") != dtype.bf16
-        or call.dtype(routes_meta) != dtype.i32
-        or call.dtype(weights_meta) != dtype.f32
+        or call.dtype("routes") != dtype.i32
+        or call.dtype("weights") != dtype.f32
     ):
         return None
-    tokens = call.rows(routes_meta)
+    tokens = call.rows("routes")
     if tokens <= 0:
         tokens = call.bucket_rows
-    top = call.cols(routes_meta)
-    hidden = call.cols(x_meta)
+    top = call.cols("routes")
+    hidden = call.cols("x")
     count = tokens * top
     mega_until = call.tuning("moe_mega_until", 65536)
     if mega_until > 65536:
@@ -351,11 +337,11 @@ def _moe_mega_sm100(call, dev):
     if (
         count <= 0
         or count > mega_until
-        or call.rows(x_meta) != tokens
+        or call.rows("x") != tokens
         or call.rows("y") != tokens
         or call.cols("y") != hidden
-        or call.rows(weights_meta) != tokens
-        or call.cols(weights_meta) != top
+        or call.rows("weights") != tokens
+        or call.cols("weights") != top
         or top <= 0
         or top > 32
         or hidden <= 0
@@ -372,27 +358,29 @@ def _moe_mega_sm100(call, dev):
     gated_shared = call.attr("6", False)
     if glu_name != "swiglu":
         return None
-    up_dt = call.dtype(up_meta)
-    down_dt = call.dtype(down_meta)
+    up_dt = call.dtype("bank")
+    down_dt = call.dtype("down")
     if bank_q:
-        if bank_qt != "mxfp4a8":
+        if bank_qt not in ("e4m3_128", "mxfp4a8"):
+            return None
+        if up_dt not in (dtype.mxfp4, dtype.u8) or down_dt not in (dtype.mxfp4, dtype.u8):
             return None
         w4 = True
-    elif up_dt == dtype.mxfp4 or up_dt == dtype.u8:
+    elif up_dt in (dtype.mxfp4, dtype.u8) and down_dt in (dtype.mxfp4, dtype.u8):
         w4 = True
     elif up_dt == dtype.bf16 and down_dt == dtype.bf16:
         w4 = False
     else:
         return None
-    experts = call.rows(up_meta)
-    up_elems = call.cols(up_meta) * (2 if w4 else 1)
-    down_elems = call.cols(down_meta) * (2 if w4 else 1)
+    experts = call.rows("bank")
+    up_elems = call.cols("bank") * (2 if w4 else 1)
+    down_elems = call.cols("down") * (2 if w4 else 1)
     if inter <= 0 and hidden > 0:
         inter = up_elems // (2 * hidden)
     if (
         experts <= 0
         or experts > 512
-        or call.rows(down_meta) != experts
+        or call.rows("down") != experts
         or inter <= 0
         or inter % 256 != 0
         or inter // 128 > 32
@@ -412,14 +400,14 @@ def _moe_mega_sm100(call, dev):
         return None
     if (not w4) and count < call.tuning("moe_mega_bf16_from", 0):
         return None
-    has_shared = call.has(shared_meta)
-    has_gate = gated_shared or call.has(gate_meta)
+    has_shared = call.has("shared")
+    has_gate = gated_shared or call.has("gate")
     need_gate_pass = False
     if weights_first:
         if has_shared:
-            if call.dtype(shared_meta) != dtype.bf16 or call.cols(shared_meta) != hidden:
+            if call.dtype("shared") != dtype.bf16 or call.cols("shared") != hidden:
                 return None
-            shared_arg = IN(shared_slot, offset = False)
+            shared_arg = IN("shared", offset = False)
         else:
             shared_arg = NULL_PTR
     else:
@@ -427,10 +415,10 @@ def _moe_mega_sm100(call, dev):
         if has_gate:
             if (
                 not has_shared
-                or not call.has(gate_meta)
-                or call.dtype(shared_meta) != dtype.bf16
-                or call.dtype(gate_meta) != dtype.bf16
-                or call.cols(shared_meta) != hidden
+                or not call.has("gate")
+                or call.dtype("shared") != dtype.bf16
+                or call.dtype("gate") != dtype.bf16
+                or call.cols("shared") != hidden
             ):
                 return None
             need_gate_pass = True
@@ -496,7 +484,7 @@ def _moe_mega_sm100(call, dev):
                 smem = 2 * (experts + 1) * 4,
                 programmatic = pdl,
                 args = [
-                    IN(routes_slot, offset = False),
+                    IN("routes", offset = False),
                     SCRATCH_AT(order_off),
                     SCRATCH_AT(offsets_off),
                     SCRATCH_AT(work_off),
@@ -524,11 +512,11 @@ def _moe_mega_sm100(call, dev):
             programmatic = pdl,
             args = [
                 TMA_MAP(
-                    up_slot, 0, [hidden, inter, 2 * experts], [w_box_k, 128, 2],
+                    "bank", 0, [hidden, inter, 2 * experts], [w_box_k, 128, 2],
                     [up_row, up_row * inter], w_dt, swizzle = 128, tma_fmt = w_fmt, expert_window = True,
                 ),
                 TMA_MAP(
-                    down_slot, 0, [w_box_k, experts * hidden, inter // w_box_k], [w_box_k, 128, 2],
+                    "down", 0, [w_box_k, experts * hidden, inter // w_box_k], [w_box_k, 128, 2],
                     [down_row, w_box_bytes], w_dt, swizzle = 128, tma_fmt = w_fmt, expert_window = True,
                 ),
                 TMA_MAP(
@@ -539,13 +527,13 @@ def _moe_mega_sm100(call, dev):
                     "SCRATCH", 0, [a_box_k, pool, inter // a_box_k], [a_box_k, bn, 2],
                     [inter * eb, 128], a_dt, swizzle = 128, byte_offset = hpool_off,
                 ),
-                IN(x_slot, offset = False),
-                IN(routes_slot, offset = False),
-                IN(weights_slot, offset = False),
+                IN("x", offset = False),
+                IN("routes", offset = False),
+                IN("weights", offset = False),
                 shared_arg,
                 OUT("y", offset = False),
-                IN_AUX(up_slot, 0) if w4 else NULL_PTR,
-                IN_AUX(down_slot, 0) if w4 else NULL_PTR,
+                IN_AUX("bank", 0) if w4 else NULL_PTR,
+                IN_AUX("down", 0) if w4 else NULL_PTR,
                 SCRATCH_AT(xpool_off),
                 SCRATCH_AT(xpool_sf_off) if w4 else NULL_PTR,
                 SCRATCH_AT(hpool_off),
@@ -562,10 +550,10 @@ def _moe_mega_sm100(call, dev):
                 i32_val(hidden),
                 i32_val(inter),
                 f32_val(limit),
-                EXPERT_TABLE(up_slot),
-                EXPERT_TABLE(down_slot),
-                EXPERT_WINDOW_BASE(up_slot),
-                EXPERT_WINDOW_BASE(down_slot),
+                EXPERT_TABLE("bank"),
+                EXPERT_TABLE("down"),
+                EXPERT_WINDOW_BASE("bank"),
+                EXPERT_WINDOW_BASE("down"),
                 u64_val(up_row),
                 u64_val(down_row),
                 i32_val(2 if w4 else 1),
@@ -573,7 +561,7 @@ def _moe_mega_sm100(call, dev):
         )
     )
     if need_gate_pass:
-        gate_stride = call.cols(gate_meta)
+        gate_stride = call.cols("gate")
         passes.append(
             launch(
                 source = "cuda/elemwise/elemwise_k2.cu",
@@ -582,8 +570,8 @@ def _moe_mega_sm100(call, dev):
                 block = [_block_for(hidden), 1, 1],
                 args = [
                     OUT("y", offset = False),
-                    IN(shared_slot, offset = False),
-                    IN(gate_slot, offset = False),
+                    IN("shared", offset = False),
+                    IN("gate", offset = False),
                     OUT("y", offset = False),
                     WINDOW,
                     LIVE_ROWS,
@@ -598,6 +586,8 @@ kernel(
     "fused.moe_mega",
     target = "cuda",
     stage = "post_anchor",
+    ins = ["x", "routes", "weights", "bank", "down", "bank_in_s", "down_in_s", "shared", "gate"],
+    outs = ["y"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _moe_mega_sm100),
     ],
@@ -672,7 +662,7 @@ def _tc5_time(m, n, steps, rows, ctas, rate, sms):
     return float(waves) * area * float(per_split) / rate * penalty
 
 def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
-    if dev.sm_major != 10 or dev.sm_minor != 0:
+    if not dev.tcgen05:
         return None
     if not call.attr("aligned16", True):
         return None
@@ -764,7 +754,7 @@ def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
         part_off = 0
         use_tickets = splits > 1 and m <= call.tuning("gemm_tc5_split_tickets", 0)
         scratch_bytes = slab * 4 * splits if splits > 1 else 0
-        zeroed_bytes = ctas * tiles * 4 if use_tickets else 0
+        zeroed_bytes = 0
         act_box_rows = (bn // ctas) if swap else 128
         w_box_rows = 128 if swap else (bn // ctas)
         map_act = TMA_MAP("act", 0, [k, m, 0], [64, act_box_rows, 1], [k * 2, 0], dtype.bf16, swizzle = 128)
@@ -892,7 +882,7 @@ def _tc5_gemm_plan(call, dev, m, n, k, quant_mode):
                 NULL_PTR,
                 i32_val(raster),
                 u64_val(slab),
-                ZEROED_SCRATCH if use_tickets else NULL_PTR,
+                TICKETS(ctas * tiles) if use_tickets else NULL_PTR,
                 i32_val(0),
                 i32_val(0),
                 i32_val(1028),
@@ -956,9 +946,10 @@ def _linear_matmul_bf16(call, dev):
     if y_dt == dtype.f32:
         return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "f32_out")])
     if y_dt == dtype.bf16:
-        tc5 = _tc5_gemm_plan(call, dev, m, n, k, "")
-        if tc5 != None:
-            return tc5
+        if call.attr("tc5_bf16", False):
+            tc5 = _tc5_gemm_plan(call, dev, m, n, k, "")
+            if tc5 != None:
+                return tc5
         return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "bf16")])
     return None
 
@@ -1785,7 +1776,7 @@ def _linear_moe_select(call, dev):
     # SM120 / SM121 MXFP4 W4A8 2-TMA (`select_fp4_sm120.cu`), enabled via sm_120/sm_121 profiles
     # (`kernel.moe.mxfp4_w4a8_from` and `kernel.moe.mxfp4_w4a8_tma`).
     if mode == "mxfp4_w4a8_tma":
-        if dev.sm_major != 12:
+        if not dev.warp_block_scale:
             return None
         gran = call.attr("gran", 0)
         if dt != dtype.bf16 or (gran != 32 and gran != 128) or k % 128 != 0:
