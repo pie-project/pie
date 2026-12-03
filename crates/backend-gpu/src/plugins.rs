@@ -210,7 +210,7 @@ thread_local! {
     /// The plans a walk on this thread took: a walk that fires a call
     /// again lays no snapshot, and walks on two threads share no lock.
     static SERVED: std::cell::RefCell<ServedPlans> =
-        std::cell::RefCell::new(ServedPlans::default());
+        const { std::cell::RefCell::new(ServedPlans::with_hasher(rustc_hash::FxBuildHasher)) };
 }
 
 /// A plan a spec took for a call, with what each launch pass reads of the
@@ -584,7 +584,8 @@ impl LoadedGpuPacks {
             use crate::backend::Tactics as _;
             use crate::kernels_slang::Tier;
 
-            let call_snap = build_gpu_call_snapshot(run, call, slots, bucket_rows, one_segment);
+            let call_snap =
+                build_gpu_call_snapshot(run, call, slots, fan, bucket_rows, one_segment);
 
             let most_rows = names.most_rows().max(bucket_rows);
             let mut probes: Vec<u32> = [1u32, 2, 4, 8, 16, 32, 64, 128, 256, most_rows]
@@ -700,14 +701,14 @@ impl LoadedGpuPacks {
 
         let key = (
             spec_idx,
-            served_key(run, call, slots, spec_idx, bucket_rows, one_segment),
+            served_key(run, call, slots, spec_idx, fan, bucket_rows, one_segment),
         );
         let key = (std::ptr::from_ref(self) as usize, key.0, key.1);
         let served = SERVED.with(|cache| cache.borrow().get(&key).cloned());
         let plan = match served {
             Some(plan) => plan,
             None => {
-                let snap = build_gpu_call_snapshot(run, call, slots, bucket_rows, one_segment);
+                let snap = build_gpu_call_snapshot(run, call, slots, fan, bucket_rows, one_segment);
                 let plan = eval_plan(&snap)?.map(|plan| std::rc::Rc::new(Served::of(plan, slots)));
                 SERVED.with(|cache| cache.borrow_mut().insert(key, plan.clone()));
                 plan
@@ -963,6 +964,7 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
     run: &crate::run::Run<'_, B>,
     call: &poem_ir::BoundCall,
     slots: Option<&SlotNames>,
+    fan: u32,
     bucket_rows: u32,
     one_segment: bool,
 ) -> poem::star::pattern::CallSnapshot {
@@ -970,7 +972,7 @@ fn build_gpu_call_snapshot<B: crate::backend::GpuApi>(
         snap: poem::star::pattern::CallSnapshot {
             symbol: call.symbol.clone(),
             bucket_rows: bucket_rows.max(1),
-            fan: gpu_call_fan(run, call),
+            fan,
             ..Default::default()
         },
         slots,
@@ -987,12 +989,13 @@ fn served_key<B: crate::backend::GpuApi>(
     call: &poem_ir::BoundCall,
     slots: Option<&SlotNames>,
     spec_idx: usize,
+    fan: u32,
     bucket_rows: u32,
     one_segment: bool,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut sink = Keyed(rustc_hash::FxHasher::default());
-    (spec_idx, bucket_rows.max(1), gpu_call_fan(run, call)).hash(&mut sink.0);
+    (spec_idx, bucket_rows.max(1), fan).hash(&mut sink.0);
     visit_gpu_call(run, call, slots, bucket_rows, one_segment, &mut sink);
     sink.0.finish()
 }

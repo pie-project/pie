@@ -26,6 +26,7 @@ eta-exec = { path = "../eta-exec" }
 eta-compiler = { path = "../eta-compiler" }
 checkpoint = { path = "../checkpoint" }
 tracing = "0.1"
+rustc-hash = "2.1"
 
 naga = { version = "30", default-features = false, features = ["wgsl-in", "wgsl-out"], optional = true }
 

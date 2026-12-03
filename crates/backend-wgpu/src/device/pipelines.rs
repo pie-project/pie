@@ -418,6 +418,17 @@ pub(crate) fn aliased(group: &str, bound: &[Bound<'_>], one_segment: bool) -> Re
 /// the smaller block fails validation on the larger.
 type BindKey = (wgpu::BindGroupLayout, Vec<View>, u64);
 
+/// A [`BindKey`]'s hash, laid from its parts as they stand: a fire looks its
+/// group up over its own views, with nothing cloned to make a key.
+fn bind_hash(layout: &wgpu::BindGroupLayout, views: &[View], uniform_bytes: u64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    layout.hash(&mut hasher);
+    views.hash(&mut hasher);
+    uniform_bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// A bind group layout by what it holds: each storage binding a kernel
 /// reaches and whether it is read-only, its uniform's binding, and a
 /// rebased twin's offsets block's ([`Rebased`]).
@@ -425,7 +436,23 @@ type LayoutKey = (Vec<(u32, bool)>, Option<u32>, Option<u32>);
 
 #[derive(Default)]
 struct BindCache {
-    groups: HashMap<BindKey, wgpu::BindGroup>,
+    /// Each group by its key's hash ([`bind_hash`]), the keys that share a
+    /// hash side by side.
+    groups: rustc_hash::FxHashMap<u64, Vec<(BindKey, wgpu::BindGroup)>>,
+}
+
+impl BindCache {
+    fn get(
+        &self,
+        hash: u64,
+        layout: &wgpu::BindGroupLayout,
+        views: &[View],
+        uniform_bytes: u64,
+    ) -> Option<&wgpu::BindGroup> {
+        self.groups.get(&hash)?.iter().find_map(|(key, group)| {
+            (key.0 == *layout && key.1 == views && key.2 == uniform_bytes).then_some(group)
+        })
+    }
 }
 
 /// A bind group of `pipeline` over `views` (those it declares), its uniform
@@ -508,9 +535,16 @@ pub(crate) fn group_of(
     Ok(group)
 }
 
+/// A fire's entry by where its name and its file's lie, and its tier.
+type FiredKey = (usize, usize, usize, usize, backend_gpu::kernels_slang::Tier);
+
 #[derive(Default)]
 pub struct Pipelines {
-    built: RefCell<HashMap<&'static str, Arc<Pipeline>>>,
+    built: RefCell<rustc_hash::FxHashMap<&'static str, Arc<Pipeline>>>,
+    /// Each fired entry's key at its tier and its pipeline, by where the
+    /// entry's name lies and the tier: a fire finds its pipeline with no
+    /// name hashed ([`Pipelines::fired`]).
+    fired: RefCell<rustc_hash::FxHashMap<FiredKey, (&'static str, Arc<Pipeline>)>>,
     /// The kernels built, in the order their pipelines were (a rebased
     /// twin under its kernel's name), and each twin a fire needed that no
     /// bind walk built ([`Pipelines::rebased`]).
@@ -601,8 +635,8 @@ impl Pipelines {
         rebased: Option<&Rebased>,
     ) -> Result<wgpu::BindGroup> {
         let layout = rebased.map_or(&pipeline.layout, |rebased| &rebased.layout);
-        let key: BindKey = (layout.clone(), views.to_vec(), uniform_bytes);
-        if let Some(group) = self.binds.borrow().groups.get(&key) {
+        let hash = bind_hash(layout, views, uniform_bytes);
+        if let Some(group) = self.binds.borrow().get(hash, layout, views, uniform_bytes) {
             self.bind_hits.set(self.bind_hits.get() + 1);
             BIND_TRAFFIC[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(group.clone());
@@ -610,8 +644,44 @@ impl Pipelines {
         self.bind_misses.set(self.bind_misses.get() + 1);
         BIND_TRAFFIC[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let group = group_of(core, pipeline, views, uniform_bytes, rebased)?;
-        self.binds.borrow_mut().groups.insert(key, group.clone());
+        self.binds
+            .borrow_mut()
+            .groups
+            .entry(hash)
+            .or_default()
+            .push((
+                (layout.clone(), views.to_vec(), uniform_bytes),
+                group.clone(),
+            ));
         Ok(group)
+    }
+
+    /// The key `fire`'s entry is instantiated under at its tier and that
+    /// key's pipeline ([`Pipelines::get`]); `None` where the entry is not
+    /// instantiated at the tier.
+    pub(crate) fn fired(
+        &self,
+        device: &Context,
+        fire: &backend_gpu::kernels_slang::Fire,
+    ) -> Result<Option<(&'static str, Arc<Pipeline>)>> {
+        let at: FiredKey = (
+            fire.entrypoint.as_ptr() as usize,
+            fire.entrypoint.len(),
+            fire.file.as_ptr() as usize,
+            fire.file.len(),
+            fire.tier,
+        );
+        if let Some((key, pipeline)) = self.fired.borrow().get(&at) {
+            return Ok(Some((key, Arc::clone(pipeline))));
+        }
+        let Some(key) = backend_gpu::kernels_slang::key(fire.entrypoint, fire.tier) else {
+            return Ok(None);
+        };
+        let pipeline = self.get(device, fire.file, key)?;
+        self.fired
+            .borrow_mut()
+            .insert(at, (key, Arc::clone(&pipeline)));
+        Ok(Some((key, pipeline)))
     }
 
     /// The pipeline of kernels-slang's module `key` (an instantiation at a

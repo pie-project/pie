@@ -16,12 +16,12 @@ pub use generated::{CENSUS, POOL_OWN_MAX, SPIRV, WGSL};
 /// encode lays asks, the arm walk's millions of them too).
 #[must_use]
 pub fn key(name: &str, tier: Tier) -> Option<&'static str> {
-    type Index = std::collections::HashMap<&'static str, Vec<(&'static str, &'static str)>>;
+    type Index = rustc_hash::FxHashMap<&'static str, Vec<(&'static str, &'static str)>>;
     static INDEX: std::sync::OnceLock<Index> = std::sync::OnceLock::new();
     let tier = tier.name();
     INDEX
         .get_or_init(|| {
-            let mut index = Index::with_capacity(CENSUS.len());
+            let mut index = Index::with_capacity_and_hasher(CENSUS.len(), Default::default());
             for &(key, name, tier, _) in CENSUS {
                 index.entry(name).or_default().push((tier, key));
             }
