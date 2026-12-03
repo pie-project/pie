@@ -367,6 +367,12 @@ pub fn annotate_specs_where(
                     bound::BindOutcome::Declined => continue,
                     bound::BindOutcome::Unknown => build_spec_bound_call(pat, ca.alt_idx, &m),
                 };
+            // A pack none of whose configure variants takes the call's value
+            // dtypes declines it at every fire: bound, an unconditional one
+            // would cut the interior values the laminar walk then reads.
+            if !takes_dtypes(&trace, &spec.impl_, pat, &call) {
+                continue;
+            }
             let aliases = derive_safe_aliases(&trace, &uses, &matched, &m, spec);
             let layout_reqs: Vec<(u8, LayoutReq)> = spec
                 .layout_reqs
@@ -491,6 +497,62 @@ fn unify_cover_guard(trace: &mut Trace, cid: poem_ir::CoverId) {
         if node.guard == poem_ir::Guard::Always {
             node.guard = guard.clone();
         }
+    }
+}
+
+/// Whether `impl_` may run `call`: some configure variant's `when` names no
+/// slot dtype other than the one its value has in `trace`. A slot of a weight
+/// or a cache row (whose planes may land in another dtype), or one the call
+/// leaves unbound, is
+/// not judged here, nor is anything past dtypes (the device, an attribute):
+/// those the variant's `configure` decides at load.
+fn takes_dtypes(
+    trace: &Trace,
+    impl_: &poem_ir::KernelImpl,
+    pat: &PatternSpec,
+    call: &BoundCall,
+) -> bool {
+    let dtype_of = |slot: &str| -> Option<poem_ir::Dtype> {
+        let value = pat
+            .ins
+            .iter()
+            .position(|name| name == slot)
+            .and_then(|at| call.ins.get(at))
+            .or_else(|| {
+                pat.outs
+                    .iter()
+                    .position(|name| name == slot)
+                    .and_then(|at| call.outs.get(at))
+            })
+            .copied()
+            .flatten()?;
+        let decl = trace.values.get(value.0 as usize)?;
+        match (&decl.def, &decl.ty) {
+            (Def::Weight(_) | Def::Bank(_) | Def::Cache(_), _) | (_, poem_ir::Ty::Struct(_)) => {
+                None
+            }
+            (_, poem_ir::Ty::Tensor { dtype, .. }) => Some(*dtype),
+        }
+    };
+    match impl_ {
+        poem_ir::KernelImpl::PoemConfigure(spec) => {
+            spec.builtin_fallback
+                || spec.variants.is_empty()
+                || spec.variants.iter().any(|variant| {
+                    variant.when.iter().all(|(key, want)| {
+                        match (key.strip_suffix(".dtype"), want) {
+                            (Some(slot), poem_ir::WhenValue::Dtype(want)) => {
+                                dtype_of(slot).is_none_or(|have| have == *want)
+                            }
+                            _ => true,
+                        }
+                    })
+                })
+        }
+        poem_ir::KernelImpl::ByBucketRows(arms) => arms
+            .iter()
+            .any(|arm| takes_dtypes(trace, &arm.impl_, pat, call)),
+        _ => true,
     }
 }
 

@@ -27,6 +27,9 @@ use crate::weights::Weights;
 
 use super::{Boot, Golden, Released, Shell};
 
+/// The most rows one fire may take, as `engine.fire_rows` ranges.
+const MOST_FIRE_ROWS: u32 = 1 << 16;
+
 /// The least `max_forward_tokens` is served at when the card is short: one
 /// prefill chunk a frame, which serves, and under it the halving stops.
 const TOKENS_FLOOR: u32 = 1024;
@@ -133,9 +136,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // lattice to it is a candidate: the fire top (`engine::load::fire_top`)
     // is chosen among them below, that bound and memory its only bounds. A
     // check's load sized for one kind of its fires lays the rungs to their
-    // rows.
+    // rows. A load that seats a voxel axis (a diffusion transformer beside
+    // its text encoder's cache) fires a clip's patches and the lanes grouped
+    // with them in one pass, which no context chunks: stating no rows, its
+    // rungs run to the most a fire may take (`engine.fire_rows`' range), the
+    // estimate and memory choosing among them.
     let prompt_rows = if boot.trace.caches.is_empty() && boot.budget.max_tokens > 0 {
         boot.budget.max_tokens
+    } else if boot.voxels.is_some() && boot.budget.max_tokens == 0 {
+        boot.context.max(MOST_FIRE_ROWS)
     } else {
         boot.context.max(1)
     };
@@ -598,8 +607,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             poem_compiler::compile_axes(&boot.trace, &budgets_at(&budget, voxels), &profile)
                 .map_err(|e| e.to_string())?;
         let bytes = compiled
-            .arena
-            .bytes
+            .arena_bytes()
             .saturating_add(
                 crate::inputs::attention_workspace_bytes(
                     &budget,
@@ -1246,6 +1254,20 @@ impl Shell {
                  bodies)"
             );
         }
+        let grouped = crate::exports::grouped_classes(&boot.trace, &compiled);
+        if !grouped.is_empty() {
+            let named: Vec<String> = grouped
+                .iter()
+                .map(|class| format!("class {class}"))
+                .collect();
+            tracing::info!(
+                classes = named.len(),
+                grouped = ?named,
+                "fires of two or more classes one attention group joins run eager, stated at \
+                 load (a recorded body holds each class window at the split it recorded; a \
+                 fire of one of them alone replays its armed body)"
+            );
+        }
         let shifted = regions_shifting(&boot.trace, &compiled);
         let lane_shifted = regions_lane_shifting(&boot.trace, &compiled);
         let staging = crate::exports::regions_staging(&boot.trace, &compiled);
@@ -1282,12 +1304,9 @@ impl Shell {
         }
         // The fires that run the side streams carve their own arena
         // (`CompiledModel::arena_forked`): the larger of the two is what the
-        // pool keeps under its end for a fire's activation.
-        let forked_bytes = compiled
-            .arena_forked
-            .as_ref()
-            .map_or(0, |forked| forked.bytes);
-        let arena_bytes = compiled.arena.bytes.max(forked_bytes);
+        // pool keeps under its end for a fire's activation, as the fits
+        // above priced it (`CompiledModel::arena_bytes`).
+        let arena_bytes = compiled.arena_bytes();
         // What allocates on the device beside the pools allocates before
         // they read the card: the guests' fan streams, and on ROCm what the
         // runtime and its libraries take at their first use. A flat range
@@ -1715,6 +1734,7 @@ impl Shell {
             feeds,
             adapter_fact,
             eager_classes,
+            grouped,
             corrected,
             decoding,
             desugared_single_token,
@@ -1811,6 +1831,10 @@ impl Shell {
         let flight = 1 << shell.device.device().num_sm.max(1).ilog2();
         shell.programs.set_flight(flight);
         shell.programs.set_fire_lanes(shell.fire_lanes());
+        let voxel_rows = shell.voxels.as_ref().map_or(0, |store| store.seat().rows);
+        shell.programs.set_fire_readouts(
+            u32::try_from(u64::from(shell.budget.max_tokens).max(voxel_rows)).unwrap_or(u32::MAX),
+        );
         // A fire that replays a recorded body carves for the body's lane
         // capacity, not its own lanes: the rungs stated to the runtime
         // follow that carve, so state is never lent under a carve a fire

@@ -774,14 +774,17 @@ impl Shell {
     /// seat's every clip, a row wide: the most rows and the most clips a
     /// fire states, at the boxes that pad most.
     fn size_voxels(&mut self) -> Result<()> {
-        let Some(seat) = self.voxels.as_ref().map(crate::voxels::Store::seat) else {
+        if self.voxels.is_none() {
             return Ok(());
-        };
-        let row_bytes = seat.payload_bytes() / seat.rows.max(1);
+        }
         for class in 0..self.landing.len() {
             if self.landing[class].is_empty() {
                 continue;
             }
+            // Each class feeds the voxel input it reads, at that input's width.
+            let Some(row_bytes) = self.voxel_row_bytes(class) else {
+                continue;
+            };
             let Some((boxes, rows)) = self
                 .seat_patches(class)
                 .and_then(|(patches, clips)| self.clips_of(patches, clips))

@@ -53,6 +53,10 @@ impl Shell {
                 u32::try_from(seat.clips).unwrap_or(u32::MAX),
             )
         });
+        // One voxel class a fire (M0: a spatial launch runs over the whole
+        // voxel rectangle): the clips go to the lanes of the first class that
+        // takes any, and a lane of another voxel class feeds none.
+        let mut voxel_class: Option<usize> = None;
         lanes
             .iter()
             .enumerate()
@@ -77,7 +81,15 @@ impl Shell {
                         table
                     },
                     held: Some(0),
-                    voxels: self.synthetic_voxels(class, rows, &mut voxel_room),
+                    voxels: if voxel_class.is_none_or(|first| first == class) {
+                        let voxels = self.synthetic_voxels(class, rows, &mut voxel_room);
+                        if voxels.is_some() {
+                            voxel_class = Some(class);
+                        }
+                        voxels
+                    } else {
+                        None
+                    },
                     media: media
                         .get(at)
                         .copied()
@@ -148,12 +160,7 @@ impl Shell {
         rows: u32,
         room: &mut (u32, u32),
     ) -> Option<SyntheticVoxels> {
-        let input = self
-            .feeds
-            .inputs
-            .iter()
-            .find(|(input, readers)| input.voxel() && readers.contains(class))
-            .map(|(input, _)| *input)?;
+        let row_bytes = self.voxel_row_bytes(class)?;
         let (most, _) = self.seat_patches(class)?;
         let patches = most.min(rows).min(room.0);
         let (clips, voxels) = self.clips_of(patches, room.1)?;
@@ -161,8 +168,18 @@ impl Shell {
         room.1 -= u32::try_from(clips.len()).unwrap_or(room.1);
         Some(SyntheticVoxels {
             clips,
-            payload: vec![0u8; usize::try_from(u64::from(voxels) * input.row_bytes()).ok()?],
+            payload: vec![0u8; usize::try_from(u64::from(voxels) * row_bytes).ok()?],
         })
+    }
+
+    /// The bytes a voxel row of the input `class` reads takes (its own width,
+    /// not the seat's widest); `None` where the class reads no voxel input.
+    pub(super) fn voxel_row_bytes(&self, class: usize) -> Option<u64> {
+        self.feeds
+            .inputs
+            .iter()
+            .find(|(input, readers)| input.voxel() && readers.contains(class))
+            .map(|(input, _)| input.row_bytes())
     }
 
     /// The token patches a fire of `class` feeds at most (the seat's rows its

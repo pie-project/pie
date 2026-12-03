@@ -294,6 +294,10 @@ pub struct Plane {
     fan: fan::Fan,
     /// The most lanes one fire carries: the rows of a wave's own tables.
     fire_lanes: u32,
+    /// The most rows one fire reads out (its token top, or its voxel seat's
+    /// rows where wider): no fire carries more lanes of a program than
+    /// their sampled rows fill; 0 where unbounded.
+    fire_readouts: u32,
     /// The engine's lane arenas, where a sampler's blocks meet
     /// ([`launch::Arenas`]): laid at load ([`Plane::set_arenas`]).
     arenas: launch::Arenas,
@@ -489,6 +493,7 @@ impl Plane {
             closing: std::collections::BTreeSet::new(),
             fan: fan::Fan::default(),
             fire_lanes: 0,
+            fire_readouts: 0,
             arenas: launch::Arenas::default(),
             score_bytes: 0,
             beam_bounds: (0, 1),
@@ -551,6 +556,11 @@ impl Plane {
     /// The most lanes one fire carries.
     pub fn set_fire_lanes(&mut self, lanes: u32) {
         self.fire_lanes = lanes;
+    }
+
+    /// The most rows one fire reads out ([`Plane::fire_readouts`]).
+    pub fn set_fire_readouts(&mut self, rows: u32) {
+        self.fire_readouts = rows;
     }
 
     /// What a (program, extents) pair holds while bound ([`PairRoom`]):
@@ -620,10 +630,17 @@ impl Plane {
             }
             None => None,
         };
+        // A fire reads out no more rows than it carries: a lane of the most
+        // rows the bind samples fills that many of them, and its program
+        // flies no more lanes in one fire (a wider group flies in several).
+        let readable = match (self.fire_readouts, extents.sampled_rows) {
+            (0, _) | (_, 0) => u32::MAX,
+            (rows, sampled) => (rows / sampled).max(1),
+        };
         Ok(PairRoom {
             flight,
             beam,
-            lanes: flight.max_lanes.min(fire_lanes).max(1),
+            lanes: flight.max_lanes.min(fire_lanes).min(readable).max(1),
             wave: (lane * u64::from(fire_lanes) + fixed).next_multiple_of(launch::SPAN_ALIGN),
         })
     }

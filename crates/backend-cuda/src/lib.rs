@@ -303,6 +303,89 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A pack cover bound unconditionally (whose interior values the arena
+    /// cuts) has a configure variant that takes its call's value dtypes on
+    /// every catalog deployment: a variant naming another dtype declines the
+    /// call at every fire, and the laminar walk below it would read the cut
+    /// values (Z-Image's f32 caption and latents pad clamps against the bf16
+    /// `fused.clamp`).
+    #[test]
+    fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes() {
+        let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
+        let empty = std::collections::BTreeMap::new();
+        let unfit: Vec<String> =
+            poem_compiler::catalog::sweep(poem_ir::Platform::Cuda, |row, trace| {
+                #[cfg(feature = "rocm")]
+                let trace = crate::split_arm::split_into_arms(trace);
+                let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
+                let dtype_of = |symbol: &str, call: &poem_ir::BoundCall, slot: &str| {
+                    let pat = catalog.patterns.iter().find(|p| p.symbol == symbol)?;
+                    let value = pat
+                        .ins
+                        .iter()
+                        .position(|n| n == slot)
+                        .and_then(|at| call.ins.get(at))
+                        .or_else(|| {
+                            pat.outs
+                                .iter()
+                                .position(|n| n == slot)
+                                .and_then(|at| call.outs.get(at))
+                        })
+                        .copied()
+                        .flatten()?;
+                    let decl = covered.values.get(value.0 as usize)?;
+                    match (&decl.def, &decl.ty) {
+                        (
+                            poem_ir::Def::Op(_) | poem_ir::Def::Input(_),
+                            poem_ir::Ty::Tensor { dtype, .. },
+                        ) => Some(*dtype),
+                        _ => None,
+                    }
+                };
+                covered
+                    .covers
+                    .iter()
+                    .flat_map(|cover| &cover.candidates)
+                    .filter(|cand| {
+                        !cand.may_decline
+                            && matches!(cand.guard, poem_ir::RealizeGuard::Unconditional)
+                    })
+                    .filter_map(|cand| {
+                        let poem_ir::Binding::Pack(id) = cand.binding else {
+                            return None;
+                        };
+                        let call = cand.call.as_ref()?;
+                        let poem_ir::KernelImpl::PoemConfigure(cfg) =
+                            &catalog.specs.get(id.0 as usize)?.impl_
+                        else {
+                            return None;
+                        };
+                        let takes = cfg.builtin_fallback
+                            || cfg.variants.is_empty()
+                            || cfg.variants.iter().any(|variant| {
+                                variant.when.iter().all(|(key, want)| {
+                                    match (key.strip_suffix(".dtype"), want) {
+                                        (Some(slot), poem_ir::WhenValue::Dtype(want)) => {
+                                            dtype_of(&call.symbol, call, slot)
+                                                .is_none_or(|have| have == *want)
+                                        }
+                                        _ => true,
+                                    }
+                                })
+                            });
+                        (!takes).then(|| format!("{}: {}", row.name, call.symbol))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+        assert!(
+            unfit.is_empty(),
+            "bound with no variant for its dtypes: {unfit:?}"
+        );
+    }
+
     /// Every cover symbol this backend's rules form on a catalog deployment is
     /// one its dispatch fires.
     #[test]
