@@ -2892,11 +2892,12 @@ impl Pools {
         let bases = &bases;
         // One group's entries; those with no host address come back as
         // `(to, bytes)` for the pool to write.
-        let fill =
-            |group: &super::streamed::FileFills, bytes: &mut Vec<u8>| -> Result<Vec<Unhosted>> {
+        let fill = |(group, runs): (&super::streamed::FileFills, &[super::streamed::FileRun]),
+                    bytes: &mut Vec<u8>|
+         -> Result<Vec<Unhosted>> {
                 let mut left = Vec::new();
                 let (mut window, mut held) = (0u64, 0u64);
-                for (at, run) in group.runs.iter().enumerate() {
+                for (at, run) in runs.iter().enumerate() {
                     let len = usize::try_from(run.len).unwrap_or(usize::MAX);
                     for entry in 0..run.count {
                         let from = run.from + entry * run.len;
@@ -2907,7 +2908,7 @@ impl Pools {
                             // group's `gap` of bytes between two), at most
                             // `RUN` (or this run's rest, if longer).
                             let mut end = run.from + run.bytes();
-                            for next in &group.runs[at + 1..] {
+                            for next in &runs[at + 1..] {
                                 if next.from < end
                                     || next.from - end > group.gap
                                     || next.from + next.bytes() - from > RUN
@@ -2945,20 +2946,30 @@ impl Pools {
                 }
                 Ok(left)
             };
-        let threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .clamp(1, 8)
-            .min(fills.len());
-        let per = fills.len().div_ceil(threads);
+        // The reads go out together, not a group at a time: a fill is bound
+        // by the SSD's latency (a row block's few hundred bytes, an expert's
+        // pieces scattered in the file), which only reads in flight at once
+        // hide. Each group's runs are cut into consecutive parts, one a
+        // worker; runs that follow on in the file stay in one part, read
+        // through as one window. Past `THREADS` parts, a worker takes
+        // several in turn.
+        const THREADS: usize = 16;
+        let runs: usize = fills.iter().map(|group| group.runs.len()).sum();
+        let per_part = runs.div_ceil(THREADS).max(1);
+        let parts: Vec<(&super::streamed::FileFills, &[super::streamed::FileRun])> = fills
+            .iter()
+            .flat_map(|group| group.runs.chunks(per_part).map(move |runs| (group, runs)))
+            .collect();
+        let per = parts.len().div_ceil(THREADS).max(1);
         let left: Vec<Result<Vec<Unhosted>>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = fills
+            let workers: Vec<_> = parts
                 .chunks(per)
                 .map(|part| {
                     scope.spawn(move || -> Result<Vec<Unhosted>> {
                         let mut left = Vec::new();
                         let mut bytes = Vec::new();
-                        for group in part {
-                            left.extend(fill(group, &mut bytes)?);
+                        for &piece in part {
+                            left.extend(fill(piece, &mut bytes)?);
                         }
                         Ok(left)
                     })
