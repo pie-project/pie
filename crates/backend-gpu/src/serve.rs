@@ -1708,7 +1708,9 @@ impl<B: Serve> Shell<B> {
                 Some(ladder) => base.with_voxels(ladder),
             }
         };
-        let weights: u64 = crate::weights::plane_bytes(&boot.trace)?.iter().sum();
+        let weights: u64 = crate::weights::plane_reservations(&boot.trace)?
+            .iter()
+            .sum();
         let room = device.left().saturating_sub(weights) / 2;
         let mut budgets = poem_compiler::fit_voxels(&boot.trace, budgets, &profile, room);
         if boot.slots == 0 {
@@ -1996,7 +1998,7 @@ impl<B: Serve> Shell<B> {
         // every plane but those the token tables stream, and every plane the
         // load derives from them past sizing (`weights::derived_bytes`).
         let pool_left = {
-            let planes = crate::weights::plane_bytes(&boot.trace)?;
+            let planes = crate::weights::plane_reservations(&boot.trace)?;
             let held: u64 = planes
                 .iter()
                 .enumerate()
