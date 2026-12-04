@@ -620,11 +620,12 @@ impl Engine for Metal {
         };
         let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
 
-        let (working_set, outside, caches) = {
+        let (working_set, outside, others, caches) = {
             let device = crate::device::Context::bind().map_err(fault)?;
             (
                 device.working_set(),
                 device.allocated(),
+                device.others_allocated(),
                 // The weight cache runs where the queue keeps a residency set.
                 device
                     .hold_resident(std::iter::empty(), true)
@@ -741,7 +742,12 @@ impl Engine for Metal {
 
             accounting(weights, scratch)
                 .admit()
-                .map_err(|err| Error::ModelFit(err.to_string()))?;
+                .map_err(|err| {
+                    Error::ModelFit(format!(
+                        "{err}\nMetal memory in bytes: Pie before load {outside}, other GPU \
+                         allocations {others} (charged at final admission)"
+                    ))
+                })?;
 
             prepared
                 .set_residency(experts::Plan::default().with_weights_held(residency.weights_held));
@@ -761,6 +767,9 @@ impl Engine for Metal {
                     cut = Some(short);
                     budgets.max_tokens = narrower;
                     budgets.buckets.retain(|&rows| rows <= narrower);
+                }
+                Err(refused @ Fault::Refused { .. }) => {
+                    return Err(Error::ModelFit(refused.to_string()));
                 }
                 Err(other) => return Err(fault(other)),
             }

@@ -21,8 +21,7 @@ pub fn capacity(working_set: u64, outside: u64, budget: Option<u64>) -> u64 {
 pub struct Accounting {
     /// The working set Metal recommends for this process.
     pub working_set: u64,
-    /// What the device held for this process before the load placed
-    /// anything.
+    /// Existing GPU allocations charged to the load allowance.
     pub outside: u64,
     /// `[engine.memory] budget_device`, where stated.
     pub budget: Option<u64>,
@@ -92,9 +91,10 @@ impl Accounting {
             format!(", and `[engine.memory] budget_device` caps it at {budget}")
         });
         Err(Fault::Residency(format!(
-            "the device does not hold this deployment: recommendedMaxWorkingSetSize is \
-             {working_set} bytes and the device held {outside} of it for this process before \
-             the load{budget}, leaving {capacity}; the weights that stay in device memory take \
+            "the device does not hold this deployment: the working set is {working_set} bytes \
+             (based on recommendedMaxWorkingSetSize or the GPU wired limit), less {outside} bytes \
+             of existing GPU allocations and a {DRIVER_FLOOR}-byte driver reserve{budget}, \
+             leaving a load allowance of {capacity} bytes; the weights that stay in device memory take \
              {weights} (every dense plane{streamable}) and one fire's activations, staged \
              inputs, readout and kernel scratch take {fire} (sized by the widest fire), leaving \
              {pool} bytes for the kv pool, which needs {minimum}, one sequence at the declared \
