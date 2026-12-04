@@ -217,7 +217,7 @@ fn fault(fault: Fault) -> Error {
     match fault {
         Fault::Deviceless | Fault::Device { .. } => Error::Device(fault.to_string()),
         Fault::TierFull(_) => Error::TierFull(fault.to_string()),
-        Fault::Refused { bytes } => Error::Exhausted {
+        Fault::Refused { bytes, .. } => Error::Exhausted {
             resource: "device memory",
             wanted: bytes,
             available: 0,
@@ -766,11 +766,7 @@ impl Engine for Metal {
                     budgets.max_tokens = narrower;
                     budgets.buckets.retain(|&rows| rows <= narrower);
                 }
-                Err(Fault::Refused { bytes }) => {
-                    return Err(Error::Device(format!(
-                        "Metal `newHeapWithDescriptor:` returned nil for {bytes} bytes. The cause is unknown."
-                    )));
-                }
+                Err(Fault::Refused { why, .. }) => return Err(Error::Device(why)),
                 Err(other) => return Err(fault(other)),
             }
         };
