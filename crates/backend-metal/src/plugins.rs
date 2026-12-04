@@ -1675,14 +1675,14 @@ mod tests {
 
         // 18. linear.moe_combine
         let mut c = CallSnapshot {
-            symbol: "linear.moe_combine".into(),
+            symbol: "linear.weighted_sum".into(),
             bucket_rows: 8,
             ..Default::default()
         };
         set_slot(&mut c, "routed", Dtype::Bf16, 32, 128);
         set_slot(&mut c, "weights", Dtype::F32, 8, 4);
         set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
-        let pass = first_pass(&eval("linear.moe_combine", &c));
+        let pass = first_pass(&eval("linear.weighted_sum", &c));
         assert_eq!(pass.entry, "expert_combine");
         assert_eq!(pass.args.len(), 5);
 
@@ -2255,22 +2255,20 @@ mod tests {
         );
 
         let mut c = CallSnapshot {
-            symbol: "linear.lora_correct".into(),
+            symbol: "fused.lora_shrink_expand".into(),
             bucket_rows: 4,
             ..Default::default()
         };
         set_slot(&mut c, "x", Dtype::Bf16, 4, 64);
-        set_slot(&mut c, "bank_a", Dtype::I64, 4, 1);
-        set_slot(&mut c, "bank_b", Dtype::I64, 4, 1);
+        set_slot(&mut c, "bank_a", Dtype::Bf16, 8, 64);
+        set_slot(&mut c, "bank_b", Dtype::Bf16, 128, 8);
         set_slot(&mut c, "routes", Dtype::I32, 4, 1);
+        set_slot(&mut c, "y", Dtype::Bf16, 4, 128);
         set_slot(&mut c, "y_out", Dtype::Bf16, 4, 128);
-        c.attrs.insert("rank".into(), BoundAttr::U32(8));
-        c.attrs.insert("seg_count".into(), BoundAttr::U32(1));
-        c.attrs.insert("seg_cap".into(), BoundAttr::U32(1));
-        c.attrs.insert("seg_max_rows".into(), BoundAttr::U32(4));
+        c.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
         assert_eq!(
-            first_pass(&eval("linear.lora_correct", &c)).entry,
-            "lora_correct"
+            first_pass(&eval("fused.lora_shrink_expand", &c)).entry,
+            "lora_correct_bf16"
         );
 
         // linear.matmul: dense gemv + quantized affine QMV + PTQ1_0

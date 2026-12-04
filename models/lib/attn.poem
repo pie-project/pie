@@ -11,63 +11,63 @@ _LOG2_E = 1.4426950408889634
 def merge_lse(o1, lse1, o2, lse2, heads, head_dim):
     """Merges two `(output, base-2 lse)` attention streams with finite guards."""
     a, b = o1.cast(dtype.f32), o2.cast(dtype.f32)
-    big = lse1.fill(3.0e38)
+    big = fill_like(lse1, 3.0e38)
     f1, f2 = lse1.abs().lt(big), lse2.abs().lt(big)
     mx = lse1.max(lse2)
-    ln2 = lse1.fill(_LN_2)
+    ln2 = fill_like(lse1, _LN_2)
     w1, w2 = ((lse1 - mx) * ln2).exp(), ((lse2 - mx) * ln2).exp()
     total = w1 + w2
     inv = total.recip()
     merged = a * (w1 * inv) + b * (w2 * inv)
-    o = f2.select(f1.select(merged, b), a).cast(o1.dtype())
-    lm = mx + total.log() * lse1.fill(_LOG2_E)
+    o = f2.select(f1.select(merged, b), a).cast(o1.dtype)
+    lm = mx + total.log() * fill_like(lse1, _LOG2_E)
     lse = f2.select(f1.select(lm, lse2), lse1)
     return (o, lse)
 
 def sink(o, lse, sink_w, head_dim):
     """Rescales attention output `o` by per-head learned sink logits `sink_w`."""
-    big = lse.fill(3.0e38)
+    big = fill_like(lse, 3.0e38)
     finite = lse.abs().lt(big)
-    diff = lse * lse.fill(_LN_2) - lse.weight(sink_w)
-    r = finite.select(diff.sigmoid(), lse.fill(1.0))
-    return (o.cast(dtype.f32) * r).cast(o.dtype())
+    diff = lse * fill_like(lse, _LN_2) - sink_w
+    r = finite.select(diff.sigmoid(), fill_like(lse, 1.0))
+    return (o.cast(dtype.f32) * r).cast(o.dtype)
 
 def logit_softcap(x, cap):
     """Softcaps logits via `cap * tanh(x / cap)`."""
-    return ops.elemwise.mul_scalar(cap, ops.elemwise.mul_scalar(1.0 / cap, x).tanh())
+    return ops.elemwise.scale(cap, ops.elemwise.scale(1.0 / cap, x).tanh())
 
 def mla_latents(kv_a, norm, eps, kv_lora_rank):
     """Splits `kv_a` into RMS-normed compressed latent `kv_c` and `k_pe`."""
-    kv_c_raw, k_pe = ops.gather.split_rows(kv_a, kv_lora_rank)
+    kv_c_raw, k_pe = ops.gather.split_cols(kv_a, kv_lora_rank)
     kv_c = rmsnorm(kv_c_raw, norm, eps)
     return (kv_c, k_pe)
 
 def mla_latents_rope(kv_a, positions, norm, eps, kv_lora_rank, rope_dim, theta):
     """Splits `kv_a` into RMS-normed `kv_c` and partial-RoPE-rotated `k_pe`."""
-    kv_c_raw, k_pe_raw = ops.gather.split_rows(kv_a, kv_lora_rank)
+    kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, kv_lora_rank)
     kv_c = rmsnorm(kv_c_raw, norm, eps)
     k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, theta, rotary.partial(rope_dim))
     return (kv_c, k_pe)
 
 def index_rope(q, positions, heads, head_dim, rope_dim, theta):
     """Interleaved RoPE over leading `rope_dim` channels of `heads` indexer heads."""
-    cols = q.iota(heads * head_dim)
+    cols = iota_like(q, heads * head_dim)
     in_head = cols % head_dim
     pair = in_head // 2.0
     odd = in_head % 2.0
     neg_scale = (-2.0 / rope_dim) if rope_dim != 0 else float("-inf")
-    inv_freq = q.fill(theta).pow(pair * neg_scale)
+    inv_freq = fill_like(q, theta).pow(pair * neg_scale)
     ang = positions.cast(dtype.f32) * inv_freq
     mate_col = odd.select(cols - 1.0, cols + 1.0)
     qf = q.cast(dtype.f32)
-    qc, ms = qf * ang.cos(), qf.peer(mate_col) * ang.sin()
+    qc, ms = qf * ang.cos(), qf.gather_cols(mate_col) * ang.sin()
     turned = odd.select(qc + ms, qc - ms)
-    return in_head.lt(rope_dim).select(turned, qf).cast(q.dtype())
+    return in_head.lt(rope_dim).select(turned, qf).cast(q.dtype)
 
 def index_layernorm_rope(k, positions, norm, eps, bias, rope_dim, theta):
     """LayerNorm followed by single-head interleaved indexer RoPE."""
     normed = layernorm(k, norm, bias, eps)
-    return index_rope(normed, positions, 1, k.width(), rope_dim, theta)
+    return index_rope(normed, positions, 1, k.width, rope_dim, theta)
 
 def _paged_sunk(q, p, pages, window, head_dim, kv_heads, sm_scale, sinks, mask, causal, selection, ratio, per_head):
     use_lse = sinks != None and selection == None

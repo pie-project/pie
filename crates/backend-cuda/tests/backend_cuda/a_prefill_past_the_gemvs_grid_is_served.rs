@@ -8,7 +8,7 @@ use backend_cuda::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{ParamSource, Trace};
+use poem_ir::Trace;
 
 const TOP_K: u32 = 4;
 const WIDE: u32 = 16_400;
@@ -63,11 +63,7 @@ fn bf16_bits(value: f32) -> u16 {
 fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut writer =
         ztensor::Writer::create(path).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         let count: usize = param.shape.iter().product::<u64>() as usize;

@@ -161,7 +161,7 @@ impl Pass {
             ins.clear();
             node.op.inputs(&mut ins);
             match &node.op {
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     x: input,
                     bank,
                     bias,

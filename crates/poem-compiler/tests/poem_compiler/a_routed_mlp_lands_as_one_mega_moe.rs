@@ -29,7 +29,7 @@ fn folds(trace: &poem_ir::Trace) -> Vec<Fold> {
             match (glu.weights, &slice[1 + glu_len + 1].op) {
                 (
                     Some(_),
-                    Operation::Linear(Linear::MoeCombine {
+                    Operation::Linear(Linear::WeightedSum {
                         weights: None,
                         shared,
                         ..
@@ -39,7 +39,7 @@ fn folds(trace: &poem_ir::Trace) -> Vec<Fold> {
                 },
                 (
                     None,
-                    Operation::Linear(Linear::MoeCombine {
+                    Operation::Linear(Linear::WeightedSum {
                         weights: Some(_),
                         shared: None,
                         ..
@@ -78,7 +78,7 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
         let layers = trace
             .nodes
             .iter()
-            .filter(|node| matches!(node.op, Operation::Linear(Linear::MoeCombine { .. })))
+            .filter(|node| matches!(node.op, Operation::Linear(Linear::WeightedSum { .. })))
             .count();
         let fused = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
         assert!(layers > 0, "{deployment}: a routed MLP");

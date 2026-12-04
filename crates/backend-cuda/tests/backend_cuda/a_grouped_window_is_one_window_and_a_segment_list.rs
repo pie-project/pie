@@ -11,7 +11,7 @@ fn test_slots() -> backend_cuda::window::Slots {
 
 const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";
 
-const CORRECTION: &str = "linear.lora_correct";
+const CORRECTION: &str = "fused.lora_shrink_expand";
 
 fn budget() -> Budget {
     Budget {
@@ -46,6 +46,13 @@ fn deployment() -> (Trace, CompiledModel, CompiledModel) {
         .trace(Platform::Cuda);
     poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
         .expect("regime desugar restores the decode/prefill axis");
+    let catalog =
+        poem_compiler::kernels::builtin_catalog("cuda").filtered(|spec| spec.symbol == CORRECTION);
+    let trace = poem_compiler::fuse::select::annotate_specs(
+        trace,
+        &catalog,
+        &std::collections::BTreeMap::new(),
+    );
     let (split, grouped) = arms();
     let split = compile(&trace, &budget(), &split).expect("the split arm bakes");
     let grouped = compile(&trace, &budget(), &grouped).expect("the grouped arm bakes");

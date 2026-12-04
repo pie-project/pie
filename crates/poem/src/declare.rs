@@ -1,7 +1,42 @@
 use poem_ir::{
-    ActQuant, BIASES, Dtype, GLOBAL_SCALES, INPUT_SCALES, Param, ParamLayout, ParamSource,
-    Platform, SCALES, Split, TILED_BAND, TILED_STEP,
+    ActQuant, BIASES, Dtype, GLOBAL_SCALES, INPUT_SCALES, Param, ParamLayout, Platform, SCALES,
+    Split, TILED_BAND, TILED_STEP,
 };
+
+#[derive(Clone, Debug)]
+pub struct AdapterWeight {
+    pub name: String,
+    pub shape: Vec<u64>,
+    pub dtype: Dtype,
+    pub shard: Split,
+}
+
+impl AdapterWeight {
+    #[must_use]
+    pub fn sym(
+        name: impl Into<String>,
+        shape: impl IntoIterator<Item = u64>,
+        dtype: Dtype,
+    ) -> AdapterWeight {
+        AdapterWeight {
+            name: name.into(),
+            shape: shape.into_iter().collect(),
+            dtype,
+            shard: Split::Inferred,
+        }
+    }
+
+    #[must_use]
+    pub fn shard(mut self, shard: Split) -> Self {
+        self.shard = shard;
+        self
+    }
+
+    #[must_use]
+    pub fn dim(&self, axis: usize) -> u64 {
+        self.shape[axis]
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Weight {
@@ -12,7 +47,6 @@ pub struct Weight {
     /// this weight, or `None` for one that reads them as they are.
     pub act: Option<ActQuant>,
     pub shard: Split,
-    pub source: ParamSource,
     pub layout: ParamLayout,
     /// The values, row-major, the layout states this weight holds: the
     /// importer lands them, whatever the checkpoint holds, and no format
@@ -143,7 +177,6 @@ impl Weight {
             dtype,
             act: None,
             shard: Split::Replicated,
-            source: ParamSource::Checkpoint,
             layout: ParamLayout::Natural,
             values: None,
             turn: None,
@@ -188,7 +221,6 @@ impl Weight {
                 leg.shard == Split::Replicated
                     && leg.dtype == first.dtype
                     && leg.act == first.act
-                    && leg.source == first.source
                     && leg.layout == first.layout
                     && leg.values.is_none()
                     && leg.shape.len() == first.shape.len()
@@ -219,7 +251,6 @@ impl Weight {
         for leg in legs {
             let alike = leg.dtype == first.dtype
                 && leg.act == first.act
-                && leg.source == first.source
                 && leg.layout == first.layout
                 && leg.values.is_none()
                 && leg.shape.len() == first.shape.len()
@@ -282,12 +313,6 @@ impl Weight {
             u64::from(c_in) * u64::from(taps)
         );
         self.layout = ParamLayout::ConvTapsMajor { c_in, taps };
-        self
-    }
-
-    #[must_use]
-    pub fn registered(mut self) -> Weight {
-        self.source = ParamSource::Registered;
         self
     }
 
@@ -779,7 +804,6 @@ impl Weight {
             dtype: p.dtype,
             act: None,
             shard,
-            source: p.source,
             layout: p.layout,
             values: None,
             turn: None,

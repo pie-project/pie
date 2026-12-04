@@ -77,27 +77,33 @@ impl<'v> StarlarkValue<'v> for TokensAxis {
 
 /// A block-scaled row format a per-token state's rows are stored in: the
 /// dtype of a state whose every row is one such row, a u8 plane of its
-/// bytes (`kv_rows.v4`).
+/// bytes (`kv_rows.fp8_mla576`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ProvidesStaticType, NoSerialize, Allocative)]
 pub enum RowFormat {
-    /// V4's rows: 512 dims in 584 bytes.
-    V4,
+    /// FlashMLA `fp8_ds_mla` rows: 512 dims in 584 bytes.
+    Fp8Mla576,
     /// MXFP8 rows: 512 dims in 528 bytes.
     Mx8,
-    /// V4.1's compressed rows: 512 dims in 288 bytes.
+    /// NVFP4 compressed rows: 512 dims in 288 bytes.
     Nv4,
-    /// V4.1's FP4 index keys: 128 dims in 68 bytes.
+    /// FP4 index keys: 128 dims in 68 bytes.
     Fp4Keys,
-    /// vLLM's standard fp8 rows: a byte a dim, of any width.
+    /// Standard FP8 rows: a byte a dim, of any width.
     Fp8,
 }
 
 impl RowFormat {
-    const ALL: [RowFormat; 5] = [Self::V4, Self::Mx8, Self::Nv4, Self::Fp4Keys, Self::Fp8];
+    const ALL: [RowFormat; 5] = [
+        Self::Fp8Mla576,
+        Self::Mx8,
+        Self::Nv4,
+        Self::Fp4Keys,
+        Self::Fp8,
+    ];
 
     fn word(self) -> &'static str {
         match self {
-            Self::V4 => "v4",
+            Self::Fp8Mla576 => "fp8_mla576",
             Self::Mx8 => "mx8",
             Self::Nv4 => "nv4",
             Self::Fp4Keys => "fp4_keys",
@@ -108,7 +114,7 @@ impl RowFormat {
     /// The dims a row encodes, where the format fixes them.
     fn dims(self) -> Option<u64> {
         match self {
-            Self::V4 | Self::Mx8 | Self::Nv4 => Some(512),
+            Self::Fp8Mla576 | Self::Mx8 | Self::Nv4 => Some(512),
             Self::Fp4Keys => Some(128),
             Self::Fp8 => None,
         }
@@ -117,7 +123,7 @@ impl RowFormat {
     /// The format of a row of `dims`.
     fn rows(self, dims: u64) -> anyhow::Result<poem_ir::KvRows> {
         Ok(match self {
-            Self::V4 => poem_ir::KvRows::V4,
+            Self::Fp8Mla576 => poem_ir::KvRows::Fp8Mla576,
             Self::Mx8 => poem_ir::KvRows::Mx8,
             Self::Nv4 => poem_ir::KvRows::Nv4,
             Self::Fp4Keys => poem_ir::KvRows::Fp4Keys,

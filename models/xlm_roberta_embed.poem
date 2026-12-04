@@ -1,0 +1,272 @@
+# XLM-RoBERTa Multilingual Embeddings & Reranker (`BAAI/bge-m3`,
+# `intfloat/multilingual-e5-large`, `BAAI/bge-reranker-v2-m3`): 24-layer
+# bidirectional post-LayerNorm XLM-RoBERTa encoder with unmasked paged
+# self-attention, exact GELU FFN, RoBERTa position offset (`padding_idx + 1 = 2`),
+# optional BGE-M3 `colbert` / `sparse` projection parts, and sequence-classification
+# reranker head (`dense -> tanh -> out_proj`).
+
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/nn.poem", "layernorm")
+
+TEMPLATE = template("raw", stop = ["</s>"])
+TOKENIZER = tokenizer(markers = [["<s>"], ["</s>"]])
+
+SPECS = [
+    spec(
+        "bge-m3",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "xlm_roberta_embed",
+        layers = 24,
+        vocab = 250002,
+        parts = ["colbert", "sparse"],
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 8194,
+        pos_offset = 2,
+        eps = 1e-5,
+        reranker = False,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["colbert", "sparse"]),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "multilingual-e5-large",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "xlm_roberta_embed",
+        layers = 24,
+        vocab = 250002,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 514,
+        pos_offset = 2,
+        eps = 1e-5,
+        reranker = False,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "bge-reranker-v2-m3",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "xlm_roberta_embed",
+        layers = 24,
+        vocab = 250002,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 8194,
+        pos_offset = 2,
+        eps = 1e-5,
+        reranker = True,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "xlm-roberta-embed-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "xlm_roberta_embed",
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        max_pos = 514,
+        pos_offset = 2,
+        eps = 1e-5,
+        reranker = False,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+]
+
+# Submodules: L2 row normalization, bidirectional paged self-attention, post-LN
+# XLM-RoBERTa encoder layer, and sequence-classification reranker head.
+
+def l2_normalize(x):
+    """Row-wise L2 normalization in F32 with epsilon guard."""
+    xf = x.cast(dtype.f32)
+    inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
+    return (xf * inv).cast(x.dtype)
+
+def bidirectional_attention(c, proj, kv):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q = linear(c.hidden, c.hidden, proj, bias = True),
+        k = linear(c.hidden, c.hidden, proj, bias = True),
+        v = linear(c.hidden, c.hidden, proj, bias = True),
+        o = linear(c.hidden, c.hidden, proj, bias = True),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs):
+        plan = ops.attn.plan(inputs, c.heads, c.heads, hd, None)
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        pages = inputs.kv(s.kv)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        a = ops.attn.paged(q, plan, pages, None, hd, c.heads, sm_scale, causal = False)
+        return s.o(a)
+
+    return module(s, forward)
+
+def encoder_layer(c, proj, kv):
+    s = struct(
+        attn = bidirectional_attention(c, proj, kv),
+        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        fc1 = linear(c.hidden, c.inter, proj, bias = True),
+        fc2 = linear(c.inter, c.hidden, proj, bias = True),
+        ffn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+    )
+
+    def forward(s, y, inputs):
+        y = s.attn_norm(residual_add(s.attn(y, inputs), y))
+        h = s.fc2(ops.elemwise.gelu(s.fc1(y), False))
+        return s.ffn_norm(residual_add(h, y))
+
+    return module(s, forward)
+
+def classification_head(hidden, dt):
+    s = struct(
+        dense = linear(hidden, hidden, dt, bias = True),
+        out_proj = linear(hidden, 1, dt, bias = True),
+    )
+
+    def forward(s, x):
+        h = s.dense(x).cast(dtype.f32).tanh().cast(x.dtype)
+        return s.out_proj(h)
+
+    return module(s, forward)
+
+# Root model: XLM-RoBERTa Embeddings & Reranker.
+
+def model(c, deploy):
+    if deploy.drafter != None:
+        fail("{} ships no drafter".format(c.id))
+    for part in deploy.parts:
+        if part != "colbert" and part != "sparse":
+            fail("{} ships no part `{}`".format(c.id, part))
+    proj = roles(deploy, "proj", exact = True).proj
+    dense_dt = dtype.bf16 if (proj == dtype.u8g64 or proj == dtype.u4g64) else proj
+    pos_len = c.max_pos - c.pos_offset
+    n_layers = deploy.layers or c.layers
+    kv = lambda: state([tokens, 2, c.heads, c.head_dim], deploy.kv)
+    use_colbert = (not c.reranker) and ("colbert" in deploy.parts)
+    use_sparse = (not c.reranker) and ("sparse" in deploy.parts)
+
+    s = struct(
+        word_embed = embed(c.vocab, c.hidden, dense_dt),
+        pos_embed = weight([pos_len, c.hidden], dense_dt),
+        tok_type_bias = weight([c.hidden], dense_dt),
+        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        layers = [encoder_layer(c, proj, kv()) for _ in range(n_layers)],
+        classifier = classification_head(c.hidden, dense_dt) if c.reranker else None,
+        colbert = linear(c.hidden, c.hidden, dense_dt, bias = True) if use_colbert else None,
+        sparse = linear(c.hidden, 1, dense_dt, bias = True) if use_sparse else None,
+    )
+
+    def forward(s, inputs):
+        y = residual_add(
+            s.word_embed(inputs.tokens()),
+            ops.gather.embed(inputs.positions(), s.pos_embed, pos_len),
+        )
+        y = s.emb_norm(add_bias(s.tok_type_bias, y))
+        for layer in s.layers:
+            y = layer(y, inputs)
+        x = ops.gather.rows(y, inputs.readout_rows())
+        if s.classifier != None:
+            output("logits", s.classifier(x))
+        else:
+            if s.colbert != None:
+                output("colbert", l2_normalize(s.colbert(y)))
+            if s.sparse != None:
+                sp = s.sparse(y)
+                output("lexical_weights", sp.cast(dtype.f32).max(fill_like(sp, 0.0)).cast(sp.dtype))
+            output("embeddings", l2_normalize(x))
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face XLMRobertaModel (bare `embeddings.*` / `encoder.layer.*`
+# on `BAAI/bge-m3` and `intfloat/multilingual-e5-large`) and
+# XLMRobertaForSequenceClassification (`roberta.*` + `classifier.*` on
+# `BAAI/bge-reranker-v2-m3`).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read(reads, m):
+        p = "roberta." if has("roberta.embeddings.word_embeddings.weight") else ""
+        reads.read(m.word_embed, p + "embeddings.word_embeddings.weight")
+        pos_key = p + "embeddings.position_embeddings.weight"
+        reads.read_expr(m.pos_embed, src(pos_key).slice(0, c.pos_offset, c.max_pos - c.pos_offset))
+        tt_key = p + "embeddings.token_type_embeddings.weight"
+        tt_src = src(tt_key) if shape(tt_key)[0] == 1 else src(tt_key).slice(0, 0, 1)
+        reads.read_expr(m.tok_type_bias, tt_src.transmute([c.hidden], stored(tt_key)))
+        reads.read(m.emb_norm.w, p + "embeddings.LayerNorm.weight")
+        reads.read(m.emb_norm.bias, p + "embeddings.LayerNorm.bias")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
+            reads.read(w.attn.q.w, n("attention.self.query.weight"))
+            reads.read(w.attn.q.bias, n("attention.self.query.bias"))
+            reads.read(w.attn.k.w, n("attention.self.key.weight"))
+            reads.read(w.attn.k.bias, n("attention.self.key.bias"))
+            reads.read(w.attn.v.w, n("attention.self.value.weight"))
+            reads.read(w.attn.v.bias, n("attention.self.value.bias"))
+            reads.read(w.attn.o.w, n("attention.output.dense.weight"))
+            reads.read(w.attn.o.bias, n("attention.output.dense.bias"))
+            reads.read(w.attn_norm.w, n("attention.output.LayerNorm.weight"))
+            reads.read(w.attn_norm.bias, n("attention.output.LayerNorm.bias"))
+            reads.read(w.fc1.w, n("intermediate.dense.weight"))
+            reads.read(w.fc1.bias, n("intermediate.dense.bias"))
+            reads.read(w.fc2.w, n("output.dense.weight"))
+            reads.read(w.fc2.bias, n("output.dense.bias"))
+            reads.read(w.ffn_norm.w, n("output.LayerNorm.weight"))
+            reads.read(w.ffn_norm.bias, n("output.LayerNorm.bias"))
+        if m.classifier != None:
+            reads.read(m.classifier.dense.w, "classifier.dense.weight")
+            reads.read(m.classifier.dense.bias, "classifier.dense.bias")
+            reads.read(m.classifier.out_proj.w, "classifier.out_proj.weight")
+            reads.read(m.classifier.out_proj.bias, "classifier.out_proj.bias")
+        if m.colbert != None:
+            reads.read(m.colbert.w, "colbert_linear.weight")
+            reads.read(m.colbert.bias, "colbert_linear.bias")
+        if m.sparse != None:
+            reads.read(m.sparse.w, "sparse_linear.weight")
+            reads.read(m.sparse.bias, "sparse_linear.bias")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                (has("embeddings.word_embeddings.weight") and has("encoder.layer.0.attention.self.query.weight"))
+                or (has("roberta.embeddings.word_embeddings.weight") and has("roberta.encoder.layer.0.attention.self.query.weight"))
+            ),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.heads,
+                "num_hidden_layers": len(m.layers),
+                "intermediate_size": c.inter,
+                "max_position_embeddings": c.max_pos,
+                "layer_norm_eps": c.eps,
+            },
+            extra = read,
+        ),
+    ]

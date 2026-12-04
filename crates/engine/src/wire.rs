@@ -435,8 +435,8 @@ pub fn shard_layout_from_trace(
                     }
                 };
                 let encoding = match rows {
-                    Some(poem_ir::KvRows::V4) => {
-                        state::ElementEncoding::BlockScaled(state::BlockScaleFormat::V4)
+                    Some(poem_ir::KvRows::Fp8Mla576) => {
+                        state::ElementEncoding::BlockScaled(state::BlockScaleFormat::Fp8Mla576)
                     }
                     Some(poem_ir::KvRows::Mx8) => {
                         state::ElementEncoding::BlockScaled(state::BlockScaleFormat::Mx8)

@@ -30,7 +30,6 @@ const KV_ROW: &str = "kv";
 const PAGE: u32 = 16;
 const PROMPT: u32 = 24;
 const STEPS: u32 = 4;
-const SLOTS: u64 = 4;
 const RANK: u64 = 16;
 const BANK_A: &str = "layer.0.lora_a";
 const BANK_B: &str = "layer.0.lora_b";
@@ -66,16 +65,13 @@ impl ForwardHybrid for Micro {
             None, false, false,
         );
         let o = ops::linear::matmul(&a, &w("o", WIDTH, plane));
-        let bank_a = Weight::sym(BANK_A, [SLOTS, RANK, WIDTH], Dtype::Bf16).registered();
-        let bank_b = Weight::sym(BANK_B, [SLOTS, WIDTH, RANK], Dtype::Bf16).registered();
+        let bank_a = poem::AdapterWeight::sym(BANK_A, [RANK, WIDTH], Dtype::Bf16);
+        let bank_b = poem::AdapterWeight::sym(BANK_B, [WIDTH, RANK], Dtype::Bf16);
         let adapted = fact::has(Builtin::Adapted);
-        let o = ops::linear::lora_correct(
-            &x.on(adapted.clone()),
-            &bank_a,
-            &bank_b,
-            &inputs.adapter_routes(),
-            &o.on(adapted),
-        );
+        let h_adp = ops::linear::adapter_matmul(&x.on(adapted.clone()), &bank_a);
+        let delta = ops::linear::adapter_matmul(&h_adp, &bank_b);
+        let o_adp = ops::elemwise::residual_add(&delta, &o.on(adapted.clone()));
+        let o = poem::Value::merge(vec![o_adp, o.on(!adapted)]);
         let h = ops::elemwise::residual_add(&o, &x);
         let logits = ops::linear::lm_head(&h, &table);
         poem::output("logits", &logits, None);

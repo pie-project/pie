@@ -368,7 +368,7 @@ fn routing(trace: &Trace) -> Option<(u32, u32)> {
         None => None,
     };
     trace.nodes.iter().find_map(|node| match &node.op {
-        Operation::Linear(poem_ir::Linear::MoeSelect { bank, routes, .. }) => {
+        Operation::Linear(poem_ir::Linear::IndexedMatmul { bank, routes, .. }) => {
             let e = *shape(*bank)?.first()?;
             let k = *shape(*routes)?.get(1)?;
             Some((u32::try_from(k).ok()?, u32::try_from(e).ok()?))

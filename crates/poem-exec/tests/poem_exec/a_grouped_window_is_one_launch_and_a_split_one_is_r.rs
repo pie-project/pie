@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use poem::Platform;
 use poem_compiler::{Budget, CompiledModel, DeviceProfile, FamilyCosts, Lowering, Region, compile};
@@ -14,7 +14,7 @@ use poem_ir::{
 
 const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";
 
-const CORRECTION: &str = "linear.lora_correct";
+const CORRECTION: &str = "fused.lora_shrink_expand";
 
 fn budget() -> Budget {
     Budget {
@@ -34,7 +34,9 @@ fn trace() -> Trace {
         .trace(Platform::Cuda);
     poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
         .expect("regime desugar restores the decode/prefill axis");
-    trace
+    let catalog =
+        poem_compiler::kernels::builtin_catalog("cuda").filtered(|spec| spec.symbol == CORRECTION);
+    poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new())
 }
 
 fn bake(trace: &Trace, profile: &DeviceProfile) -> CompiledModel {
@@ -61,11 +63,15 @@ fn grouped_arm() -> DeviceProfile {
 
 fn corrections(trace: &Trace) -> Vec<u32> {
     trace
-        .nodes
+        .covers
         .iter()
-        .enumerate()
-        .filter(|(_, node)| node.op.name() == CORRECTION)
-        .map(|(at, _)| at as u32)
+        .filter(|cover| {
+            cover
+                .candidates
+                .iter()
+                .any(|cand| cand.call.as_ref().is_some_and(|c| c.symbol == CORRECTION))
+        })
+        .map(|cover| cover.span.start)
         .collect()
 }
 
@@ -178,7 +184,24 @@ impl DispatchCollective for MockDispatch {
         self.note(op)
     }
 }
-impl DispatchFused for MockDispatch {}
+impl DispatchFused for MockDispatch {
+    fn cover(
+        &mut self,
+        _trace: &Trace,
+        cover: &poem_ir::Cover,
+        _rows: u32,
+    ) -> Result<bool, KernelError> {
+        if cover
+            .candidates
+            .iter()
+            .any(|cand| cand.call.as_ref().is_some_and(|c| c.symbol == CORRECTION))
+        {
+            self.seen.push(cover.span.start);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
 
 impl DispatchConv for MockDispatch {
     fn dispatch(&mut self, op: &Conv) -> Result<(), KernelError> {

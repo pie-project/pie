@@ -582,7 +582,7 @@ fn experts_cut_by_their_experts_reduce_once_after_the_combine() {
         shard_of(&split, "shared.down"),
         poem_ir::Split::Cut { axis: 1, .. }
     ));
-    assert_eq!(collected(&split), ["linear.moe_combine"]);
+    assert_eq!(collected(&split), ["linear.weighted_sum"]);
     assert!(super::infer::uncut_banks(&split).is_empty());
 }
 
@@ -595,7 +595,7 @@ fn an_op_that_moves_zero_reads_the_rows_reduced() {
         let split = moe::split(moe::toy(between, false), 2, super::infer::Experts::Cut);
         assert_eq!(
             collected(&split),
-            ["elemwise.binary", "linear.moe_combine"],
+            ["elemwise.binary", "linear.weighted_sum"],
             "the weighed rows, then the combine"
         );
     }
@@ -613,7 +613,7 @@ fn a_product_of_two_routes_reads_them_reduced() {
     let collected = collected(&split);
     assert_eq!(
         collected.last(),
-        Some(&"linear.moe_combine"),
+        Some(&"linear.weighted_sum"),
         "{collected:?}"
     );
     assert_eq!(
@@ -688,7 +688,7 @@ fn deepseek_v4_cut_by_its_experts_reduces_each_moe_once() {
         assert!(
             !cut_reduced
                 .iter()
-                .any(|by| matches!(*by, "linear.moe_select" | "elemwise.unary")),
+                .any(|by| matches!(*by, "linear.indexed_matmul" | "elemwise.unary")),
             "nothing on the routed path is reduced: {cut_reduced:?}"
         );
 
@@ -727,7 +727,7 @@ fn without_the_policy_the_banks_are_cut_as_products() {
         shard_of(&split, "experts.down"),
         poem_ir::Split::Cut { axis: 2, .. }
     ));
-    assert_eq!(collected(&split), ["linear.moe_combine"]);
+    assert_eq!(collected(&split), ["linear.weighted_sum"]);
 }
 
 /// A count of heads the ranks cannot split leaves its attention whole on

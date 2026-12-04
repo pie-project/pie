@@ -4,11 +4,14 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 
 TEMPLATE = template("chatml", stop = ["<|end_of_text|>", "<|im_end|>"])
-TOKENIZER = tokenizer(markers = [["<|end_of_text|>", "<|im_end|>"]])
+TOKENIZER = tokenizer(
+    markers = [["<|end_of_text|>", "<|im_end|>"]],
+    parts = {"vision": [["<fake_token_around_image>", "<image>"]]},
+)
 
 SPECS = [
     spec(
@@ -189,22 +192,20 @@ def attention(c, proj_dt, kv_dt):
     return module(s, forward)
 
 def decoder_layer(c, proj_dt, kv_dt):
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
         attn = attention(c, proj_dt, kv_dt),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = swiglu(c.hidden, c.inter, proj_dt),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = residual_lora(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, routes):
+    def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = apply_lora(x, s.attn(x, inputs, positions), s, routes)
-        y = residual_add(ops.elemwise.mul_scalar(c.residual_scale, o), y)
+        o = s.lora(x, s.attn(x, inputs, positions))
+        y = residual_add(ops.elemwise.scale(c.residual_scale, o), y)
         m = s.mlp(s.mlp_norm(y))
-        return residual_add(ops.elemwise.mul_scalar(c.residual_scale, m), y)
+        return residual_add(ops.elemwise.scale(c.residual_scale, m), y)
 
     return module(s, forward)
 
@@ -223,9 +224,9 @@ def mtp_layer(c, proj_dt, kv_dt):
     def forward(s, prev_h, emb, inputs, positions):
         h = s.eh_proj(ops.gather.concat_cols([s.enorm(emb), s.hnorm(prev_h)]))
         o = s.attn(s.attn_norm(h), inputs, positions)
-        h = residual_add(ops.elemwise.mul_scalar(c.residual_scale, o), h)
+        h = residual_add(ops.elemwise.scale(c.residual_scale, o), h)
         m = s.mlp(s.mlp_norm(h))
-        h = residual_add(ops.elemwise.mul_scalar(c.residual_scale, m), h)
+        h = residual_add(ops.elemwise.scale(c.residual_scale, m), h)
         return s.post_norm(h)
 
     return module(s, forward)
@@ -250,27 +251,62 @@ def model(c, deploy):
 
     def forward(s, inputs):
         towered = s.tower(inputs) if s.tower != None else None
-        emb = ops.elemwise.mul_scalar(c.embed_scale, s.embed(inputs.tokens()))
+        emb = ops.elemwise.scale(c.embed_scale, s.embed(inputs.tokens()))
         y = emb
         if towered != None:
-            imaged = y.on(fact.has(fact.Media))
+            imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         positions = inputs.positions()
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, routes)
+            y = layer(y, inputs, positions)
         normed = s.final_norm(y)
-        x = ops.gather.gather_rows(normed, inputs.readout_rows())
+        x = ops.gather.rows(normed, inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.embed)
-        output("logits", ops.elemwise.mul_scalar(1.0 / c.logits_scaling, logits))
+        output("logits", ops.elemwise.scale(1.0 / c.logits_scaling, logits))
         if s.mtp != None:
             mh = normed
             for ml in s.mtp:
                 mh = ml(mh, emb, inputs, positions)
-            mx = ops.gather.gather_rows(mh, inputs.readout_rows())
-            output("draft_logits", ops.elemwise.mul_scalar(1.0 / c.logits_scaling, ops.linear.lm_head(mx, s.embed)))
+            mx = ops.gather.rows(mh, inputs.readout_rows())
+            output("draft_logits", ops.elemwise.scale(1.0 / c.logits_scaling, ops.linear.lm_head(mx, s.embed)))
 
     return module(s, forward)
+
+# Domain metadata: vision framing and resize bounds.
+
+def media(c, deploy):
+    """How a still is spoken: framed to multiples of `patch * merge`, cut into
+    16x16 patches in 2x2 merge blocks, framed with `<fake_token_around_image>`
+    around `<image>` placeholders."""
+    if "vision" not in deploy.parts or c.vision == None:
+        return None
+    patch, merge = c.vision.patch, c.vision.merge
+
+    def smart_resize(h, w, factor, min_pixels, max_pixels):
+        long, short = max(h, w), min(h, w)
+        if short <= 0 or long > 200 * short:
+            fail("a {} x {} image has an aspect ratio past 200".format(h, w))
+        round_f = lambda x: int(x / factor + 0.5) * factor
+        floor_f = lambda x: int(x / factor) * factor
+        ceil_f = lambda x: (int(x / factor) + (1 if x > int(x / factor) * factor else 0)) * factor
+        h_bar, w_bar = round_f(h), round_f(w)
+        if h_bar * w_bar > max_pixels:
+            beta = sqrt(h * w / max_pixels)
+            h_bar, w_bar = max(floor_f(h / beta), factor), max(floor_f(w / beta), factor)
+        elif h_bar * w_bar < min_pixels:
+            beta = sqrt(min_pixels / (h * w))
+            h_bar, w_bar = ceil_f(h * beta), ceil_f(w * beta)
+        return (h_bar, w_bar)
+
+    return struct(image = struct(
+        patch = patch,
+        block = merge,
+        mrope = False,
+        prefix = "<fake_token_around_image>",
+        placeholder = "<image>",
+        suffix = "<fake_token_around_image>",
+        frame = lambda h, w, budget: smart_resize(h, w, patch * merge, 65536, 8388608),
+    ))
 
 # How a Granite-Docling-v2 checkpoint is laid out (Hugging Face).
 

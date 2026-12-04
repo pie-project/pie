@@ -828,20 +828,19 @@ fn a_shared_adapter_parks_only_once_every_holder_has() {
     assert_eq!(held(&host), INSTANCE_BYTES);
     assert_eq!(roles.lock().unwrap().slots(Owner::Adapter(7)), was);
 
-    // The second parks too: the adapter goes with it, copied, not dropped.
+    // The second parks too: the reloadable adapter drops its device slots
+    // immediately with zero D2H writeback and zero host-tier slot usage.
     let park = roles.lock().unwrap().prepare_park(holder(2)).unwrap();
-    let copy = park
-        .copies()
-        .iter()
-        .find(|copy| copy.shape == ADAPTER)
-        .cloned()
-        .expect("the last holder takes the adapter along");
-    assert_eq!(copy.device, was);
+    assert!(
+        park.copies().iter().all(|copy| copy.shape != ADAPTER),
+        "reloadable adapter drops device slots without D2H copy"
+    );
     roles.lock().unwrap().commit(park);
     assert_eq!(held(&device), before, "parked whole");
-    assert_eq!(held(&host), 2 * INSTANCE_BYTES + ADAPTER_BYTES);
+    assert_eq!(held(&host), 2 * INSTANCE_BYTES);
 
-    // The first unparks: the adapter comes back with it, elsewhere, and only
+    // The first unparks: the adapter takes fresh device slots elsewhere, with
+    // zero pool copy (re-uploaded from clean host blob on rebind), and only
     // the holder on the device is rebound now.
     let adapter_pool = device.lock().unwrap().roles().adapter.unwrap().pool;
     let squatter = device.lock().unwrap().take_refs(adapter_pool, 4).unwrap();
@@ -851,8 +850,13 @@ fn a_shared_adapter_parks_only_once_every_holder_has() {
         .prepare_unpark(holder(1))
         .unwrap()
         .unwrap();
+    assert!(
+        unpark.copies().iter().all(|copy| copy.shape != ADAPTER),
+        "reloadable adapter re-uploads on rebind without pool H2D copy"
+    );
     roles.lock().unwrap().commit(unpark);
     let now = roles.lock().unwrap().slots(Owner::Adapter(7));
+    assert_eq!(now.len(), 4);
     assert!(now.iter().all(|slot| !was.contains(slot)));
     let stale = roles.lock().unwrap().stale(holder(1));
     assert_eq!(stale.len(), 1);
@@ -884,6 +888,80 @@ fn a_shared_adapter_parks_only_once_every_holder_has() {
     ));
     device.lock().unwrap().give_refs(adapter_pool, &squatter);
     for id in [first, second] {
+        roles.lock().unwrap().close_instance(id);
+    }
+    assert_eq!(held(&device), before);
+    assert_eq!(held(&host), 0);
+}
+
+#[test]
+fn more_than_eight_distinct_adapters_share_clean_evict_and_reseat_without_d2h() {
+    let Pools {
+        device,
+        host,
+        roles,
+    } = pools();
+    let before = held(&device);
+
+    // Seat 16 distinct concurrent adapters (>8!), plus a second holder sharing
+    // adapter #0 (M:1 content-addressed deduplication).
+    let mut engine = adapting(100);
+    let mut instances = Vec::new();
+    let mut first_slots = Vec::new();
+    for k in 0..16u128 {
+        engine.key = Some(100 + k);
+        let id = bind(&roles, &mut engine, Vec::new(), k + 1);
+        first_slots.push(engine.bindings.last().unwrap().adapter_slots.clone());
+        instances.push((id, (k + 1) as u64, 100 + k));
+    }
+    engine.key = Some(100);
+    let shared_id = bind(&roles, &mut engine, Vec::new(), 99);
+    assert_eq!(
+        engine.bindings.last().unwrap().adapter_slots,
+        first_slots[0],
+        "M:1 sharing: identical digest reuses exact same device slots"
+    );
+
+    // Park both holders of adapter 100 -> clean drop-eviction with zero D2H copy.
+    let p1 = roles.lock().unwrap().prepare_park(holder(1)).unwrap();
+    roles.lock().unwrap().commit(p1);
+    let p2 = roles.lock().unwrap().prepare_park(holder(99)).unwrap();
+    assert!(
+        p2.copies().iter().all(|c| c.shape != ADAPTER),
+        "clean drop-eviction performs zero D2H adapter copies"
+    );
+    roles.lock().unwrap().commit(p2);
+    assert!(
+        roles.lock().unwrap().slots(Owner::Adapter(100)).is_empty(),
+        "evicted reloadable adapter frees device slots immediately"
+    );
+
+    // A new bind arriving while adapter 100 is evicted cleanly re-seats it
+    // without failing with AdapterParked.
+    engine.key = Some(100);
+    let reseat_id = bind(&roles, &mut engine, Vec::new(), 100);
+    let reseated = engine.bindings.last().unwrap().adapter_slots.clone();
+    assert_eq!(reseated.len(), 4);
+    assert_eq!(roles.lock().unwrap().slots(Owner::Adapter(100)), reseated);
+
+    // Unpark holder(1): rebound to the re-seated slots cleanly.
+    let u1 = roles
+        .lock()
+        .unwrap()
+        .prepare_unpark(holder(1))
+        .unwrap()
+        .unwrap();
+    roles.lock().unwrap().commit(u1);
+    let stale = roles.lock().unwrap().stale(holder(1));
+    assert!(matches!(
+        &stale[..],
+        [Rebind::Instance { adapter, .. }] if *adapter == reseated
+    ));
+
+    // Close everything and verify zero leaked device or host slots.
+    roles.lock().unwrap().close_instance(reseat_id);
+    roles.lock().unwrap().close_instance(shared_id);
+    for (id, _, _) in instances {
         roles.lock().unwrap().close_instance(id);
     }
     assert_eq!(held(&device), before);

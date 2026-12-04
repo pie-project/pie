@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use crate::{Dtype, Precision, Predicate, Weight};
+use crate::{AdapterWeight, Dtype, Precision, Predicate, Weight};
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{Methods, MethodsBuilder};
@@ -12,7 +12,8 @@ use starlark::starlark_simple_value;
 use starlark::values::ValueLike;
 use starlark::values::list::UnpackList;
 use starlark::values::none::NoneOr;
-use starlark::values::{Heap, NoSerialize, StarlarkValue, Value};
+use starlark::values::structs::StructRef;
+use starlark::values::{Heap, NoSerialize, StarlarkValue, Value, ValueError};
 use starlark_derive::{starlark_module, starlark_value};
 
 /// A dtype, spelled as the catalog's names spell it (`bf16`, `u4g64`).
@@ -122,6 +123,36 @@ impl<'v> StarlarkValue<'v> for WeightValue {
             starlark::Error::new_other(anyhow::anyhow!("weight dim {n} overflows i32"))
         })
     }
+
+    fn minus(&self, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        crate::star::forward::weight_neg(&self.0, heap)
+    }
+
+    fn add(&self, rhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+        crate::star::forward::weight_bin_op(&self.0, rhs, "add", crate::ops::elemwise::add, heap)
+    }
+
+    fn radd(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+        crate::star::forward::weight_rbin_op(lhs, &self.0, "add", crate::ops::elemwise::add, heap)
+    }
+
+    fn sub(&self, rhs: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        crate::star::forward::weight_bin_op(&self.0, rhs, "sub", crate::ops::elemwise::sub, heap)
+            .unwrap_or_else(|| ValueError::unsupported_with(self, "-", rhs))
+    }
+
+    fn mul(&self, rhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+        crate::star::forward::weight_bin_op(&self.0, rhs, "mul", crate::ops::elemwise::mul, heap)
+    }
+
+    fn rmul(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+        crate::star::forward::weight_rbin_op(lhs, &self.0, "mul", crate::ops::elemwise::mul, heap)
+    }
+
+    fn div(&self, rhs: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        crate::star::forward::weight_bin_op(&self.0, rhs, "div", crate::ops::elemwise::div, heap)
+            .unwrap_or_else(|| ValueError::unsupported_with(self, "/", rhs))
+    }
 }
 
 #[starlark_module]
@@ -166,11 +197,6 @@ fn weight_methods(builder: &mut MethodsBuilder) {
     /// The weight is cut along its last axis between ranks.
     fn rows(this: &WeightValue) -> anyhow::Result<WeightValue> {
         crate::star::forward::dsl("rows", || WeightValue(this.0.clone().rows()))
-    }
-
-    /// The weight is a bank the host registers, not one a checkpoint holds.
-    fn registered(this: &WeightValue) -> anyhow::Result<WeightValue> {
-        Ok(WeightValue(this.0.clone().registered()))
     }
 
     /// The weight is stored against inputs turned by `H·S`, the blockwise
@@ -228,6 +254,14 @@ fn weight_methods(builder: &mut MethodsBuilder) {
             },
         ))
     }
+    /// Cast this weight into a trace value of `dtype` during forward tracing.
+    fn cast(
+        this: &WeightValue,
+        #[starlark(require = pos)] to: &DtypeValue,
+    ) -> anyhow::Result<crate::star::forward::ValueHandle> {
+        crate::star::forward::weight_cast(&this.0, to.0)
+    }
+
     /// Reuse this weight as a callable linear projection (`matmul`) sharing
     /// the exact same underlying object and canonical path.
     fn as_linear<'v>(this: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
@@ -235,7 +269,48 @@ fn weight_methods(builder: &mut MethodsBuilder) {
             state: this,
             forward: heap.alloc(crate::star::module::BuiltinForward::Linear),
             spec: Value::new_none(),
+            primary: Value::new_none(),
         }))
+    }
+}
+
+/// A per-request adapter weight bank declared via `adapter_weight(shape, dtype)`
+/// (`Def::Bank`, `BankKind::Adapter`, reloadable).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct AdapterWeightValue(#[allocative(skip)] pub AdapterWeight);
+
+starlark_simple_value!(AdapterWeightValue);
+
+impl fmt::Display for AdapterWeightValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "adapter_weight({:?}, {:?}, {:?})",
+            self.0.name, self.0.shape, self.0.dtype
+        )
+    }
+}
+
+#[starlark_value(type = "adapter_weight")]
+impl<'v> StarlarkValue<'v> for AdapterWeightValue {
+    fn get_methods() -> Option<&'static Methods> {
+        Some(ADAPTER_WEIGHT_METHODS_STATICS.methods())
+    }
+}
+
+#[starlark_module]
+fn adapter_weight_methods(builder: &mut MethodsBuilder) {
+    #[starlark(attribute)]
+    fn name(this: &AdapterWeightValue) -> anyhow::Result<String> {
+        Ok(this.0.name.clone())
+    }
+    #[starlark(attribute)]
+    fn shape(this: &AdapterWeightValue) -> anyhow::Result<Vec<u64>> {
+        Ok(this.0.shape.clone())
+    }
+    #[starlark(attribute)]
+    fn dtype(this: &AdapterWeightValue) -> anyhow::Result<DtypeValue> {
+        Ok(DtypeValue(this.0.dtype))
     }
 }
 
@@ -277,15 +352,21 @@ pub fn predicate<'v>(value: Value<'v>) -> anyhow::Result<Predicate> {
 }
 
 /// The weight `value` is (either a plain [`WeightValue`] or a weight-backed
-/// Stage-0 [`Module`]).
+/// Stage-0 [`Module`], unwrapping `primary` wrappers transparently).
 pub fn weight<'v>(value: Value<'v>) -> anyhow::Result<Weight> {
     if let Some(w) = value.downcast_ref::<WeightValue>() {
         return Ok(w.0.clone());
     }
-    if let Some(m) = crate::star::module::Module::from_value(value)
-        && let Some(w) = m.state.downcast_ref::<WeightValue>()
-    {
-        return Ok(w.0.clone());
+    if let Some(m) = crate::star::module::Module::from_value(value) {
+        if let Some(w) = m.state.downcast_ref::<WeightValue>() {
+            return Ok(w.0.clone());
+        }
+        if let Some(p) = m.primary.unpack_str()
+            && let Some(s) = StructRef::from_value(m.state)
+            && let Some((_, inner)) = s.iter().find(|(k, _)| k.as_str() == p)
+        {
+            return weight(inner);
+        }
     }
     anyhow::bail!("a weight was wanted, not {}", value.get_type())
 }

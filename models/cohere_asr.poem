@@ -81,13 +81,13 @@ def subsampler(c):
         grid = arm.grid()
         x = arm.input("mel", dtype.bf16, "voxel", 1)
         x, grid = s.conv0(x, grid, s_strided)
-        x = x.cast(dtype.f32).max(x.fill(0.0)).cast(dtype.bf16)
+        x = x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
         x, grid = s.conv2(x, grid, s_dw)
         x, grid = s.conv3(x, grid, s_pw)
-        x = x.cast(dtype.f32).max(x.fill(0.0)).cast(dtype.bf16)
+        x = x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
         x, grid = s.conv5(x, grid, s_dw)
         x, grid = s.conv6(x, grid, s_pw)
-        x = x.cast(dtype.f32).max(x.fill(0.0)).cast(dtype.bf16)
+        x = x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
         x, grid = ops.conv.pixel_unshuffle(x, grid, [1, c.sub_bands, 1])
         y = s.out(x)
         output("features", y, grid = grid)
@@ -121,11 +121,11 @@ def conformer_conv(dim, kernel, dt, eps):
     )
 
     def forward(s, x, grid):
-        a, b = ops.gather.split_rows(s.pw1(s.norm(x)), dim)
-        g = (a.cast(dtype.f32) * b.cast(dtype.f32).sigmoid()).cast(a.dtype())
+        a, b = ops.gather.split_cols(s.pw1(s.norm(x)), dim)
+        g = (a.cast(dtype.f32) * b.cast(dtype.f32).sigmoid()).cast(a.dtype)
         h = s.dw(g, grid, shape_dw)[0]
-        hf = (h.cast(dtype.f32) - h.weight(s.bn_mean)) * h.weight(s.bn_rstd) * h.weight(s.bn_weight) + h.weight(s.bn_bias)
-        return s.pw2(ops.elemwise.silu(hf.cast(h.dtype())))
+        hf = (h.cast(dtype.f32) - s.bn_mean) * s.bn_rstd * s.bn_weight + s.bn_bias
+        return s.pw2(ops.elemwise.silu(hf.cast(h.dtype)))
 
     return module(s, forward)
 
@@ -149,19 +149,19 @@ def conformer_layer(c, dt):
     def split_heads(x):
         out = []
         for _ in range(n_heads - 1):
-            head, x = ops.gather.split_rows(x, hd)
+            head, x = ops.gather.split_cols(x, hd)
             out.append(head)
         out.append(x)
         return out
 
     def forward(s, y, grid):
-        y = residual_add(ops.elemwise.mul_scalar(0.5, s.ff1(y)), y)
+        y = residual_add(ops.elemwise.scale(0.5, s.ff1(y)), y)
         n = s.norm_attn(y)
         q, k, v = split_heads(s.q(n)), split_heads(s.k(n)), split_heads(s.v(n))
         outs = [ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), sm_scale) for h in range(n_heads)]
         y = residual_add(s.out(ops.gather.concat_cols(outs)), y)
         y = residual_add(s.conv(y, grid), y)
-        y = residual_add(ops.elemwise.mul_scalar(0.5, s.ff2(y)), y)
+        y = residual_add(ops.elemwise.scale(0.5, s.ff2(y)), y)
         return s.norm_out(y)
 
     return module(s, forward)
@@ -228,7 +228,7 @@ def seq2seq_decoder_layer(c, dt, kv_dt):
         y = residual_add(s.cross_o(ops.gather.unpack_rows(co, dec_g.perm)), y)
 
         f = s.ff1(s.ln3(y))
-        return residual_add(s.ff2(f.cast(dtype.f32).max(f.fill(0.0)).cast(f.dtype())), y)
+        return residual_add(s.ff2(f.cast(dtype.f32).max(fill_like(f, 0.0)).cast(f.dtype)), y)
 
     return module(s, forward)
 
@@ -244,7 +244,7 @@ def decoder(c, dt, kv_dt):
     )
 
     def forward(s, arm):
-        is_mem = switch_is("stream", "memory")
+        is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
         mem = mem_arm.input("memory", dtype.bf16, "row", dim)
         mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
@@ -255,7 +255,7 @@ def decoder(c, dt, kv_dt):
         y = s.emb_norm(residual_add(y, pos))
         for layer in s.layers:
             y = layer(y, dec_arm, mem, dec_g, mem_g)
-        x = ops.gather.gather_rows(s.final_norm(y), dec_arm.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
         output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
 
     return module(s, forward)
@@ -273,7 +273,7 @@ def model(c, deploy):
     def forward(s, inputs):
         switch("reading", ["audio.conv", "audio.encode", "decode"])
         switch("stream", ["tokens", "memory"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.conv(reading("audio.conv"))
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))

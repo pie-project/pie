@@ -25,7 +25,7 @@ use cudarc::driver::sys as dr;
 use cudarc::runtime::sys as rt;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{BoundAttr, KernelImpl, ParamSource, PassOp, Trace};
+use poem_ir::{BoundAttr, KernelImpl, PassOp, Trace};
 
 use crate::common::fnv;
 
@@ -72,11 +72,7 @@ fn bf16_bits_to_f32(b: u16) -> f32 {
 
 fn write_checkpoint(path: &Path, trace: &Trace) -> std::collections::HashMap<String, Vec<f32>> {
     let mut writer = ztensor::Writer::create(path).expect("checkpoint writer");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     let mut host_map = std::collections::HashMap::with_capacity(planes.len());
     for param in planes {

@@ -5,7 +5,7 @@
 
 load("//lib/attn.poem", "attend_mla", "index_rope", "logit_softcap")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "causal_conv", "rmsnorm")
 load("//lib/norm.poem", "rmsnorm_per_head")
@@ -154,7 +154,7 @@ def gated_norm(dim, w_dt, eps, gate_weight):
     def forward(s, x):
         h = s.norm(x)
         g = s.gate_down(ops.elemwise.silu(s.gate_up(h)))
-        return (h.cast(dtype.f32) * (g.cast(dtype.f32).sigmoid() * gate_weight)).cast(x.dtype())
+        return (h.cast(dtype.f32) * (g.cast(dtype.f32).sigmoid() * gate_weight)).cast(x.dtype)
 
     return module(s, forward)
 
@@ -184,7 +184,7 @@ def gdn_mixer(c, proj_dt, dense_dt):
         core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.k_heads, c.v_heads, c.k_dim, c.v_dim)
         # GigaChat-4 uses `rmsnorm(core) * (2.0 * sigmoid(z))`
         normed = rmsnorm_per_head(core, s.norm, c.v_dim, c.eps)
-        o = (normed.cast(dtype.f32) * (z.cast(dtype.f32).sigmoid() * c.gate_weight)).cast(x.dtype())
+        o = (normed.cast(dtype.f32) * (z.cast(dtype.f32).sigmoid() * c.gate_weight)).cast(x.dtype)
         return s.out_proj(o)
 
     return module(s, forward)
@@ -238,7 +238,7 @@ def mla_mixer(c, proj_dt, dense_dt, kv, ix):
         q_a = s.q_a_norm(s.q_a_proj(x))
         selection = s.indexer(x, inputs, positions, q_a = q_a, cached = cached)
         kv_a = s.kv_a_proj(x)
-        kv_c_raw, k_pe_raw = ops.gather.split_rows(kv_a, c.kv_lora_rank)
+        kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
         kv_c = s.kv_a_norm(kv_c_raw)
         k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
         ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
@@ -282,17 +282,16 @@ def moe_mlp(c, n_experts, top_k, router_dt, proj_dt, experts_dt):
             routing.sigmoid(renormalize = True, scaling = c.scaling),
             bias = s.bias,
         )
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        up = ops.linear.moe_matmul_select(x, s.up, routes, top_k)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        up = ops.linear.indexed_matmul(x, s.up, routes, top_k)
         act = glu(gate, gating.swiglu(), up = up, limit = c.swiglu_limit)
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         return residual_add(routed, s.shared(x))
 
     return module(s, forward)
 
 def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
     is_mla = (l + 1) % c.mla_every == 0
-    lora_a, lora_b = lora_banks(c.hidden)
     mixer = (
         mla_mixer(
             c, proj_dt, dense_dt,
@@ -313,14 +312,13 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
             if l < c.dense_layers
             else moe_mlp(c, n_experts, top_k, dense_dt, dense_dt, experts_dt)
         ),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = residual_lora(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, routes):
+    def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
         o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "q_a_proj") else s.mixer(x, inputs)
-        o = apply_lora(x, o, s, routes)
+        o = s.lora(x, o)
         y = residual_add(s.post_attn_norm(o), y)
         m = s.mlp(s.mlp_norm(y))
         return residual_add(s.post_mlp_norm(m), y)
@@ -349,10 +347,9 @@ def model(c, deploy):
     def forward(s, inputs):
         y = s.embed(inputs.tokens())
         positions = inputs.positions()
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, routes)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
 
     return module(s, forward)

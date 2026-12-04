@@ -1,4 +1,4 @@
-use crate::declare::Weight;
+use crate::declare::{AdapterWeight, Weight};
 use crate::record::{Recorder, Value};
 use poem_ir::{
     ActQuant, Attn, Collective, ConvOut, Dim, Dtype, Elemwise, Gather, IndexScore, Linear,

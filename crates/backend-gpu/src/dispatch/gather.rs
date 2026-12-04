@@ -682,6 +682,21 @@ impl<B: GpuApi> Run<'_, B> {
                 )
             }
             Gather::Rows { x, rows, y } => {
+                if self.is_adapter_bank(*x) {
+                    let t = self.tensor(*x);
+                    let bank_t = crate::kernels_slang::Tensor::new(
+                        t.buf,
+                        crate::weights::ADAPTER_IDS,
+                        t.width,
+                        t.dtype,
+                    );
+                    return crate::kernels_slang::gather::rows::gather_rows(
+                        self.ctx,
+                        bank_t,
+                        self.tensor(*rows),
+                        self.tensor(*y),
+                    );
+                }
                 if self.try_gather_primitive(
                     "gather.rows",
                     vec![Some(*x), Some(*rows)],

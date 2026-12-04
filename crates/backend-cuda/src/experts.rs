@@ -1,7 +1,7 @@
 #![allow(unsafe_code)]
 use std::collections::{BTreeMap, BTreeSet};
 
-use poem_ir::{Def, Linear, Operation, ParamSource, Trace, ValueId};
+use poem_ir::{Def, Linear, Operation, Trace, ValueId};
 
 use crate::device::Pinned;
 use crate::error::{Fault, Result};
@@ -191,7 +191,7 @@ pub fn serving_order(trace: &Trace, planes: &Attachments) -> Result<Vec<usize>> 
         .map(|(at, param)| (param, at))
         .collect();
     let mut dense: Vec<usize> = (0..trace.params.len())
-        .filter(|at| !routed.contains(at) && trace.params[*at].source != ParamSource::Registered)
+        .filter(|at| !routed.contains(at))
         .collect();
     dense.sort_by_key(|at| (rank.get(at).copied().unwrap_or(usize::MAX), *at));
     Ok(dense
@@ -234,10 +234,7 @@ impl Plan {
         let bytes = crate::weights::plane_bytes(trace)?;
         let mut freed = 0u64;
         for (at, param) in trace.params.iter().enumerate() {
-            if param.placement != poem_ir::ParamPlacement::Host
-                || param.source != ParamSource::Checkpoint
-                || self.streamed_whole(at)
-            {
+            if param.placement != poem_ir::ParamPlacement::Host || self.streamed_whole(at) {
                 continue;
             }
             let reserved = bytes[at].next_multiple_of(crate::weights::ALIGN);
@@ -276,7 +273,7 @@ impl Plan {
         let mut freed = 0u64;
         for &at in params {
             let param = &trace.params[at];
-            if param.source != ParamSource::Checkpoint || self.streamed_whole(at) {
+            if self.streamed_whole(at) {
                 continue;
             }
             let reserved = bytes[at]
@@ -345,7 +342,7 @@ impl Plan {
         let mut freed = 0u64;
         for &at in params {
             let param = &trace.params[at];
-            if param.source != ParamSource::Checkpoint || self.streamed_whole(at) {
+            if self.streamed_whole(at) {
                 continue;
             }
             let reserved = bytes[at].next_multiple_of(crate::weights::ALIGN);
@@ -504,28 +501,28 @@ fn routed(
     });
     for op in selects {
         let (bank, dense) = match op {
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 bank,
                 bias: None,
                 quantized: false,
                 quant: None,
                 ..
             } => (*bank, true),
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 bank,
                 bias: Some(_),
                 quantized: false,
                 quant: None,
                 ..
             }
-            | Linear::MoeSelect {
+            | Linear::IndexedMatmul {
                 bank,
                 bias: None,
                 quantized: true,
                 quant: None,
                 ..
             }
-            | Linear::MoeSelect {
+            | Linear::IndexedMatmul {
                 bank,
                 bias: None,
                 quantized: true,
@@ -534,6 +531,12 @@ fn routed(
             } => (*bank, false),
             _ => continue,
         };
+        if matches!(
+            trace.values.get(bank.0 as usize).map(|decl| &decl.def),
+            Some(Def::Bank(_))
+        ) {
+            continue;
+        }
         let at = weight_of(trace, bank)?;
         if !seen.insert(at) {
             continue;
@@ -889,9 +892,7 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), order.len(), "no plane twice");
-        let wanted: Vec<usize> = (0..trace.params.len())
-            .filter(|at| trace.params[*at].source != ParamSource::Registered)
-            .collect();
+        let wanted: Vec<usize> = (0..trace.params.len()).collect();
         assert_eq!(seen, wanted, "every plane the file holds");
         let routed = routed(
             &trace,

@@ -26,7 +26,7 @@ use poem_compiler::Budget;
 use poem_exec::sanitize::{POISON_F32_BITS, SanitizerWindow, poison_f32_buffer, verify_f32_output};
 use poem_ir::{
     Binding, BindingAbi, BindingId, BucketRows, Cover, DeviceWindowPtr, ExecCapability,
-    HostLiveRows, KernelSpec, ParamSource, Realization, RealizeGuard, RowSource, Trace,
+    HostLiveRows, KernelSpec, Realization, RealizeGuard, RowSource, Trace,
 };
 
 const CEILING: u32 = 256;
@@ -42,11 +42,7 @@ impl Drop for Scratch {
 
 fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("checkpoint writer");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         let wide = match param.dtype {

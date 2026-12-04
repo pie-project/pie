@@ -52,7 +52,7 @@ use backend_cuda::{Boot, Lane, Seated, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{ParamSource, Trace};
+use poem_ir::Trace;
 
 const PAGE: u32 = 16;
 
@@ -149,11 +149,7 @@ type Seeded = (String, Vec<u64>, ztensor::Leaf, Vec<u8>);
 /// `trace`'s checkpoint planes seeded by name, in name order.
 fn seeded_planes(trace: &Trace) -> Vec<Seeded> {
     let mut out = Vec::new();
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     // A packed plane's scales, biases and tensor scales are made with it
     // when the load quantizes it: the container holds none of their own.
     // (Its input scales are its activations' calibration, seeded below.)
@@ -357,11 +353,7 @@ impl Drop for Fixture {
 /// disk usage from peaking above `PIE_GOLDEN_MAX_GB`.
 fn estimate_fixture_bytes(trace: &Trace, encoded: bool) -> u64 {
     let mut plane_bytes: u64 = 0;
-    for param in trace
-        .params
-        .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
-    {
+    for param in trace.params.iter() {
         let elems: u64 = param
             .shape
             .iter()
@@ -487,11 +479,10 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
     // (packed codes, fp8) loads from a serving artifact alone: a load
     // converts nothing. Its artifact is imported from the seeded floats.
     let encoded = trace.params.iter().any(|param| {
-        param.source == ParamSource::Checkpoint
-            && !matches!(
-                param.dtype,
-                Dtype::Bf16 | Dtype::F32 | Dtype::I64 | Dtype::I32
-            )
+        true && !matches!(
+            param.dtype,
+            Dtype::Bf16 | Dtype::F32 | Dtype::I64 | Dtype::I32
+        )
     });
     let serving = serving || encoded;
     let suffix = if serving { "serving.zt" } else { "zt" };
@@ -626,11 +617,7 @@ const SEEDING: u32 = 1;
 fn fixture_key(trace: &Trace, serving: bool) -> u64 {
     let mut key = fnv_bytes(FNV, &SEEDING.to_le_bytes());
     key = fnv_bytes(key, &[u8::from(serving)]);
-    for param in trace
-        .params
-        .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
-    {
+    for param in trace.params.iter() {
         key = fnv_bytes(key, param.name.as_bytes());
         key = fnv_bytes(key, &[0]);
         for &extent in &param.shape {

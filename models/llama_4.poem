@@ -1,0 +1,520 @@
+# Llama 4 (`meta-llama/Llama-4-Scout-17B-16E-Instruct`,
+# `meta-llama/Llama-4-Maverick-17B-128E-Instruct`): interleaved RoPE / NoPE
+# (iRoPE) GQA with per-head QK L2 RMSNorm on RoPE layers (Scout) and
+# position-dependent attention temperature tuning on NoPE layers, SwiGLU routed
+# MoE (16 or 128 experts, top-1 sigmoid routing) beside a shared expert (every
+# layer on Scout, alternating dense/MoE on Maverick), and optional Llama-4 ViT
+# vision tower with 2x2 pixel-shuffle adapter.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/peft.poem", "residual_lora")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
+load("//lib/norm.poem", "rmsnorm_no_scale")
+load("//pie/codec.poem", read_fused = "fused")
+
+TEMPLATE = template(
+    "lines",
+    bos = "<|begin_of_text|>",
+    eos = "<|eot|>",
+    stop = ["<|eot|>", "<|eom|>", "<|end_of_text|>"],
+)
+TOKENIZER = tokenizer(
+    markers = [["<|eot|>", "<|eom|>", "<|end_of_text|>"], ["<|begin_of_text|>"]],
+    parts = {"vision": [["<|image_start|>", "<|patch|>", "<|image_end|>"]]},
+)
+
+SPECS = [
+    spec(
+        "llama4-scout-17b-16e",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        arch = "llama4",
+        layers = 48,
+        vocab = 202048,
+        hidden = 5120,
+        q_heads = 40,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 16384,
+        moe_inter = 8192,
+        shared_inter = 8192,
+        experts = 16,
+        top_k = 1,
+        moe_step = 1,
+        no_rope_every = 4,
+        use_qk_norm = True,
+        chunk_size = 8192,
+        attn_scale = 0.1,
+        floor_scale = 8192.0,
+        theta = 500000.0,
+        rope_factor = 16.0,
+        rope_low_freq_factor = 1.0,
+        rope_high_freq_factor = 1.0,
+        rope_original_max_position = 8192,
+        norm_eps = 1e-5,
+        vision = struct(
+            depth = 34,
+            hidden = 1408,
+            heads = 16,
+            inter = 5632,
+            patch = 14,
+            image_size = 336,
+            merge = 2,
+            adapter_dim = 4096,
+            theta = 10000.0,
+            norm_eps = 1e-5,
+        ),
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16, parts = ["vision"]),
+        ],
+    ),
+    spec(
+        "llama4-maverick-17b-128e",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        arch = "llama4",
+        layers = 48,
+        vocab = 202048,
+        hidden = 5120,
+        q_heads = 40,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 16384,
+        moe_inter = 8192,
+        shared_inter = 8192,
+        experts = 128,
+        top_k = 1,
+        moe_step = 2,
+        no_rope_every = 4,
+        use_qk_norm = False,
+        chunk_size = 8192,
+        attn_scale = 0.1,
+        floor_scale = 8192.0,
+        theta = 500000.0,
+        rope_factor = None,
+        rope_low_freq_factor = None,
+        rope_high_freq_factor = None,
+        rope_original_max_position = None,
+        norm_eps = 1e-5,
+        vision = struct(
+            depth = 34,
+            hidden = 1408,
+            heads = 16,
+            inter = 5632,
+            patch = 14,
+            image_size = 336,
+            merge = 2,
+            adapter_dim = 4096,
+            theta = 10000.0,
+            norm_eps = 1e-5,
+        ),
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16, parts = ["vision"]),
+        ],
+    ),
+    spec(
+        "llama4-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        arch = "llama4",
+        layers = 4,
+        vocab = 32768,
+        hidden = 1024,
+        q_heads = 8,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 2048,
+        moe_inter = 1024,
+        shared_inter = 1024,
+        experts = 8,
+        top_k = 1,
+        moe_step = 2,
+        no_rope_every = 4,
+        use_qk_norm = True,
+        chunk_size = 512,
+        attn_scale = 0.1,
+        floor_scale = 512.0,
+        theta = 500000.0,
+        rope_factor = 16.0,
+        rope_low_freq_factor = 1.0,
+        rope_high_freq_factor = 1.0,
+        rope_original_max_position = 8192,
+        norm_eps = 1e-5,
+        vision = struct(
+            depth = 2,
+            hidden = 512,
+            heads = 8,
+            inter = 1024,
+            patch = 14,
+            image_size = 224,
+            merge = 2,
+            adapter_dim = 512,
+            theta = 10000.0,
+            norm_eps = 1e-5,
+        ),
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+        ],
+    ),
+]
+
+# Submodules: Llama-4 iRoPE/NoPE attention (with QK L2 norm and temperature
+# tuning), routed SwiGLU MoE + shared expert, decoder layer, and vision tower.
+
+def attention(c, is_nope, proj, kv):
+    """Llama 4 iRoPE/NoPE grouped-query attention: interleaved RoPE + optional
+    QK L2 norm on local chunked layers, temperature-tuned global NoPE every
+    `no_rope_every`-th layer."""
+    hd = c.head_dim
+    q_w = c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    win = None if is_nope else c.chunk_size
+    s = struct(
+        q = linear(c.hidden, q_w, proj),
+        k = linear(c.hidden, kv_w, proj),
+        v = linear(c.hidden, kv_w, proj),
+        o = linear(q_w, c.hidden, proj),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions, scaling):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        if not is_nope:
+            q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(interleaved = True), k = k, scaling = scaling)
+            if c.use_qk_norm:
+                q = rmsnorm_no_scale(q, hd, c.norm_eps)
+                k = rmsnorm_no_scale(k, hd, c.norm_eps)
+        else:
+            pos_f = positions.cast(dtype.f32)
+            bucket = ((pos_f + 1.0) * (1.0 / c.floor_scale)).floor()
+            temp = (bucket + 1.0).log() * c.attn_scale + 1.0
+            q = (q.cast(dtype.f32) * temp).cast(q.dtype)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(
+            q,
+            inputs,
+            s.kv,
+            c.q_heads,
+            c.kv_heads,
+            hd,
+            sm_scale,
+            window = win,
+            mask = True,
+            scores = is_nope,
+        )
+        return s.o(o)
+
+    return module(s, forward)
+
+def moe(c, experts, top_k, proj, experts_dt):
+    """Sigmoid-routed SwiGLU experts beside a shared SwiGLU expert."""
+    mi = c.moe_inter
+    s = struct(
+        router = linear(c.hidden, experts, dtype.bf16),
+        gate = expert_bank(experts, mi, c.hidden, experts_dt),
+        up = expert_bank(experts, mi, c.hidden, experts_dt),
+        down = expert_bank(experts, c.hidden, mi, experts_dt),
+        shared = swiglu(c.hidden, c.shared_inter, proj),
+    )
+
+    def forward(s, x):
+        routes, scores = ops.linear.moe_route(
+            s.router(x),
+            experts,
+            top_k,
+            routing.sigmoid(renormalize = False, scaling = 1.0),
+        )
+        shared = s.shared(x)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
+        return residual_add(shared, routed)
+
+    return module(s, forward)
+
+def decoder_layer(l, c, experts, top_k, proj, experts_dt, kv):
+    """Pre-norm Llama 4 decoder layer: iRoPE/NoPE attention + LoRA + dense or MoE FFN."""
+    is_nope = (l + 1) % c.no_rope_every == 0
+    is_moe = (l + 1) % c.moe_step == 0
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(c, is_nope, proj, kv),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = moe(c, experts, top_k, proj, experts_dt) if is_moe else swiglu(c.hidden, c.inter, proj),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs, positions, scaling):
+        x = s.attn_norm(y)
+        o = s.lora(x, s.attn(x, inputs, positions, scaling))
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def vision_block(t):
+    """One Llama 4 vision encoder block: pre-LN 2D-RoPE attention + GELU MLP."""
+    th, ti = t.hidden, t.inter
+    hd = th // t.heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(th, eps = t.norm_eps),
+        q_proj = linear(th, th, bias = True),
+        k_proj = linear(th, th, bias = True),
+        v_proj = linear(th, th, bias = True),
+        o_proj = linear(th, th, bias = True),
+        norm2 = layernorm(th, eps = t.norm_eps),
+        fc1 = linear(th, ti, bias = True),
+        fc2 = linear(ti, th, bias = True),
+    )
+
+    def forward(s, y, segments, grid):
+        n = s.norm1(y)
+        q, k, v = s.q_proj(n), s.k_proj(n), s.v_proj(n)
+        q, k = ops.elemwise.rope(q, grid, hd, t.theta, rotary.mrope([0, hd // 4, hd // 4], "interleaved", hd), k = k)
+        o = ops.attn.dense(q, k, v, segments, hd, sm_scale)
+        y = residual_add(s.o_proj(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def vision_tower(c, t):
+    """Llama 4 ViT encoder, 2x2 pixel-shuffle adapter, and linear projector."""
+    th = t.hidden
+    patch_width = 3 * t.patch * t.patch
+    grid_side = t.image_size // t.patch
+    positions = grid_side * grid_side
+    merged = t.merge * t.merge * th
+    s = struct(
+        patch_embed = linear(patch_width, th),
+        pos_embed = weight([positions, th]),
+        ln_pre = layernorm(th, eps = t.norm_eps),
+        blocks = [vision_block(t) for _ in range(t.depth)],
+        ln_post = layernorm(th, eps = t.norm_eps),
+        adapter_fc1 = linear(merged, t.adapter_dim),
+        adapter_fc2 = linear(t.adapter_dim, t.adapter_dim),
+        mm_proj = linear(t.adapter_dim, c.hidden),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(patch_width), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", grid_side)
+        y = s.ln_pre(residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y))
+        for blk in s.blocks:
+            y = blk(y, segments, grid)
+        y = s.ln_post(y)
+        folded = ops.gather.merge_rows(y, t.merge)
+        h = ops.elemwise.gelu(s.adapter_fc1(folded), False)
+        h = ops.elemwise.gelu(s.adapter_fc2(h), False)
+        return s.mm_proj(h)
+
+    return module(s, forward)
+
+# Root model: Llama 4 Scout / Maverick language model (with optional vision tower).
+
+def model(c, deploy):
+    vision = "vision" in deploy.parts
+    for part in deploy.parts:
+        if part != "vision":
+            fail("{} does not ship {}".format(c.id, deploy))
+    if vision and c.vision == None:
+        fail("{} does not ship vision".format(c.id))
+    if deploy.drafter != None:
+        fail("{} ships no drafter".format(c.id))
+
+    r = roles(deploy, "proj", "experts")
+    proj, experts_dt = r.proj, r.experts
+    n_layers = deploy.layers or c.layers
+    experts = deploy.experts or c.experts
+    top_k = min(c.top_k, experts)
+    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab),
+        tower = vision_tower(c, c.vision) if vision else None,
+        layers = [decoder_layer(l, c, experts, top_k, proj, experts_dt, kv()) for l in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        scaling = rope_scaling({
+            "rope_type": "llama3",
+            "factor": c.rope_factor,
+            "low_freq_factor": c.rope_low_freq_factor,
+            "high_freq_factor": c.rope_high_freq_factor,
+            "original_max_position_embeddings": c.rope_original_max_position,
+        }) if c.rope_factor != None else None
+
+        towered = s.tower(inputs) if s.tower != None else None
+        y = s.embed(inputs.tokens())
+        if towered != None:
+            imaged = y.on(fact.media)
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+        for layer in s.layers:
+            y = layer(y, inputs, positions, scaling)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
+
+# Domain metadata: Llama 4 336x336 tile framing (`patch = 14`, `block = 2`).
+
+def media(c, deploy):
+    """How a still is framed for Llama 4's ViT encoder."""
+    if "vision" not in deploy.parts or c.vision == None:
+        return None
+    t = c.vision
+    return struct(image = struct(
+        patch = t.patch,
+        block = t.merge,
+        mrope = False,
+        prefix = "<|image_start|>",
+        placeholder = "<|patch|>",
+        suffix = "<|image_end|>",
+        frame = lambda _h, _w, _budget: (t.image_size, t.image_size),
+    ))
+
+# How a Llama 4 checkpoint is laid out: Hugging Face safetensors under
+# `language_model.model.` + `vision_model.` + `multi_modal_projector.` (or
+# text-only `model.`), with stacked `feed_forward.experts.{gate_up_proj,down_proj}`.
+
+def checkpoints(m):
+    c = m.spec
+    multimodal = has("language_model.model.embed_tokens.weight")
+    trunk = "language_model.model." if multimodal else "model."
+    head_name = "language_model.lm_head.weight" if multimodal else "lm_head.weight"
+    cfg_prefix = "text_config." if multimodal else ""
+
+    def read_moe(reads, f, n):
+        reads.read(f.router, n("feed_forward.router.weight"))
+        reads.read(f.shared.gate, n("feed_forward.shared_expert.gate_proj.weight"))
+        reads.read(f.shared.up, n("feed_forward.shared_expert.up_proj.weight"))
+        reads.read(f.shared.down, n("feed_forward.shared_expert.down_proj.weight"))
+        gu_name = n("feed_forward.experts.gate_up_proj")
+        dn_name = n("feed_forward.experts.down_proj")
+        if has(gu_name):
+            gu_shape = shape(gu_name)
+            if gu_shape[1] == 2 * c.moe_inter and gu_shape[2] == c.hidden:
+                read_fused(reads, [f.gate, f.up], gu_name, axis = 1)
+                reads.read(f.down, dn_name)
+            else:
+                gu_enc = stored(gu_name)
+                dn_enc = stored(dn_name)
+                n_exp = f.gate.shape[0]
+                gates, ups, downs = [], [], []
+                for e in range(n_exp):
+                    gates.append(src(gu_name).slice(0, e, 1).slice(2, 0, c.moe_inter).permute([1, c.hidden, c.moe_inter], [0, 2, 1], gu_enc))
+                    ups.append(src(gu_name).slice(0, e, 1).slice(2, c.moe_inter, c.moe_inter).permute([1, c.hidden, c.moe_inter], [0, 2, 1], gu_enc))
+                    downs.append(src(dn_name).slice(0, e, 1).permute([1, c.moe_inter, c.hidden], [0, 2, 1], dn_enc))
+                reads.read_expr(f.gate, concat(0, gates))
+                reads.read_expr(f.up, concat(0, ups))
+                reads.read_expr(f.down, concat(0, downs))
+        else:
+            n_exp = f.gate.shape[0]
+            reads.read_stack(f.gate, [[n("feed_forward.experts.{}.gate_proj.weight".format(e))] for e in range(n_exp)])
+            reads.read_stack(f.up, [[n("feed_forward.experts.{}.up_proj.weight".format(e))] for e in range(n_exp)])
+            reads.read_stack(f.down, [[n("feed_forward.experts.{}.down_proj.weight".format(e))] for e in range(n_exp)])
+
+    def read(reads, m):
+        reads.read(m.embed, trunk + "embed_tokens.weight")
+        reads.read(m.final_norm.w, trunk + "norm.weight")
+        reads.read(m.head, head_name)
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
+            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(w.attn.q, n("self_attn.q_proj.weight"))
+            reads.read(w.attn.k, n("self_attn.k_proj.weight"))
+            reads.read(w.attn.v, n("self_attn.v_proj.weight"))
+            reads.read(w.attn.o, n("self_attn.o_proj.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            f = w.mlp
+            if hasattr(f, "router"):
+                read_moe(reads, f, n)
+            else:
+                reads.read(f.gate, n("feed_forward.gate_proj.weight"))
+                reads.read(f.up, n("feed_forward.up_proj.weight"))
+                reads.read(f.down, n("feed_forward.down_proj.weight"))
+
+        if m.tower != None:
+            t = m.tower
+            reads.read(t.patch_embed, "vision_model.patch_embedding.linear.weight")
+            pos_name = "vision_model.positional_embedding_vlm"
+            pos_rows = t.pos_embed.shape[0]
+            if shape(pos_name)[0] == pos_rows + 1:
+                reads.read_expr(t.pos_embed, src(pos_name).slice(0, 1, pos_rows))
+            else:
+                reads.read(t.pos_embed, pos_name)
+            reads.read(t.ln_pre.w, "vision_model.layernorm_pre.weight")
+            reads.read(t.ln_pre.bias, "vision_model.layernorm_pre.bias")
+            reads.read(t.ln_post.w, "vision_model.layernorm_post.weight")
+            reads.read(t.ln_post.bias, "vision_model.layernorm_post.bias")
+            reads.read(t.adapter_fc1, "vision_model.vision_adapter.mlp.fc1.weight")
+            reads.read(t.adapter_fc2, "vision_model.vision_adapter.mlp.fc2.weight")
+            reads.read(t.mm_proj, "multi_modal_projector.linear_1.weight")
+            for l, blk in enumerate(t.blocks):
+                n = lambda leaf: "vision_model.model.layers.{}.{}".format(l, leaf)
+                reads.read(blk.norm1.w, n("input_layernorm.weight"))
+                reads.read(blk.norm1.bias, n("input_layernorm.bias"))
+                reads.read(blk.q_proj.w, n("self_attn.q_proj.weight"))
+                reads.read(blk.q_proj.bias, n("self_attn.q_proj.bias"))
+                reads.read(blk.k_proj.w, n("self_attn.k_proj.weight"))
+                reads.read(blk.k_proj.bias, n("self_attn.k_proj.bias"))
+                reads.read(blk.v_proj.w, n("self_attn.v_proj.weight"))
+                reads.read(blk.v_proj.bias, n("self_attn.v_proj.bias"))
+                reads.read(blk.o_proj.w, n("self_attn.o_proj.weight"))
+                reads.read(blk.o_proj.bias, n("self_attn.o_proj.bias"))
+                reads.read(blk.norm2.w, n("post_attention_layernorm.weight"))
+                reads.read(blk.norm2.bias, n("post_attention_layernorm.bias"))
+                reads.read(blk.fc1.w, n("mlp.fc1.weight"))
+                reads.read(blk.fc1.bias, n("mlp.fc1.bias"))
+                reads.read(blk.fc2.w, n("mlp.fc2.weight"))
+                reads.read(blk.fc2.bias, n("mlp.fc2.bias"))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: (
+                has("language_model.model.layers.0.feed_forward.router.weight")
+                or has("language_model.model.layers.1.feed_forward.router.weight")
+                or has("model.layers.0.feed_forward.router.weight")
+                or has("model.layers.1.feed_forward.router.weight")
+            ),
+            states = {
+                cfg_prefix + "hidden_size": c.hidden,
+                cfg_prefix + "vocab_size": c.vocab,
+                cfg_prefix + "num_attention_heads": c.q_heads,
+                cfg_prefix + "num_key_value_heads": c.kv_heads,
+                cfg_prefix + "head_dim": c.head_dim,
+                cfg_prefix + "num_hidden_layers": len(m.layers),
+                cfg_prefix + "intermediate_size": c.moe_inter,
+                cfg_prefix + "rms_norm_eps": c.norm_eps,
+                cfg_prefix + "rope_theta": c.theta,
+            },
+            extra = read,
+        ),
+    ]

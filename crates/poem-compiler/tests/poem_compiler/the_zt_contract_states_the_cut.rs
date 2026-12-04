@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint::contract::{Expr, ModelContract, TensorContract, Visibility};
-use poem::{Dtype, Param, ParamSource, Platform, Split};
+use poem::{Dtype, Param, Platform, Split};
 
 const GROUP: u64 = 32;
 
@@ -228,12 +228,7 @@ fn one_entry_per_plan_param_under_the_plans_own_names() {
 
     for one in stated() {
         let supply = published(&one.contract);
-        let demand: BTreeSet<&str> = one
-            .params
-            .iter()
-            .filter(|p| p.source == ParamSource::Checkpoint)
-            .map(|p| p.name.as_str())
-            .collect();
+        let demand: BTreeSet<&str> = one.params.iter().map(|p| p.name.as_str()).collect();
         let named: BTreeSet<&str> = supply.keys().copied().collect();
         for name in demand.symmetric_difference(&named) {
             faults.push(format!(
@@ -411,9 +406,7 @@ fn a_bank_the_checkpoint_ships_unquantized_is_cast_on_the_way_in() {
 
         let supply = published(&contract);
         for param in &trace.params {
-            if param.source != ParamSource::Checkpoint {
-                continue;
-            }
+            let _ = &param.name;
             let Some(stem) = param.name.strip_suffix(".scales") else {
                 if !supply.contains_key(param.name.as_str()) {
                     faults.push(format!(

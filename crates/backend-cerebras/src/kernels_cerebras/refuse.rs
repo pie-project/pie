@@ -56,8 +56,8 @@ fn unpacks(dtype: Dtype) -> bool {
 pub fn admit(trace: &Trace) -> Result<(), Refusal> {
     if let Some(bank) = trace.banks.first() {
         return Err(match bank.kind {
-            BankKind::AdapterBundle => Refusal::Adapters(format!("bank {}", bank.name)),
-            BankKind::MoeExperts => Refusal::StreamedBank(bank.name.clone()),
+            BankKind::Adapter => Refusal::Adapters(format!("bank {}", bank.name)),
+            BankKind::Experts => Refusal::StreamedBank(bank.name.clone()),
         });
     }
     match trace.params.iter().find(|p| !unpacks(p.dtype)) {

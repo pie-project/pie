@@ -703,6 +703,14 @@ impl Run<'_> {
                 )
             }
             Gather::Rows { x, rows, y } => {
+                if self.is_adapter_bank(*x) {
+                    return crate::kernels_metal::linear::lora::bank_gather(
+                        self.ctx(),
+                        self.tensor(*x)?,
+                        self.tensor(*rows)?,
+                        self.tensor(*y)?,
+                    );
+                }
                 if self.try_gather_primitive(
                     "gather.rows",
                     vec![Some(*x), Some(*rows)],

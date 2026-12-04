@@ -142,11 +142,11 @@ def denoiser(c, banks):
     )
 
     def forward(s, arm):
-        text = switch_is("stream", "context")
+        text = fact.switch("stream", "context")
         txt_in, img_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
-        given = switch_is("positions", "given")
-        cells, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
+        given = fact.switch("positions", "given")
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
@@ -167,9 +167,9 @@ def denoiser(c, banks):
         t = arm.input("timestep", dtype.f32, "lane", 1)
         stemb = ops.elemwise.silu(s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0)))
         mods = s.modulation(stemb)
-        a_scale, rem = ops.gather.split_rows(mods, dim)
-        a_gate, rem = ops.gather.split_rows(rem, dim)
-        m_scale, m_gate = ops.gather.split_rows(rem, dim)
+        a_scale, rem = ops.gather.split_cols(mods, dim)
+        a_gate, rem = ops.gather.split_cols(rem, dim)
+        m_scale, m_gate = ops.gather.split_cols(rem, dim)
         out_scale = s.norm_out(stemb).on(~text)
 
         txt = s.txt_in_2(ops.elemwise.silu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in)))))
@@ -332,7 +332,7 @@ def vae(c):
             if dnc != None:
                 eh, egrid = dnc(eh, egrid, shape_down)
         eh = s.enc_out(ops.elemwise.silu(s.enc_norm(s.enc_mid(eh, egrid))), egrid, shape3)[0]
-        mean, _ = ops.gather.split_rows(eh, c.in_ch)
+        mean, _ = ops.gather.split_cols(eh, c.in_ch)
         output("pixels", mean, grid = egrid)
 
     return module(s, forward)
@@ -353,7 +353,7 @@ def model(c, deploy):
         switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))

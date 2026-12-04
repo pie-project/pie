@@ -175,23 +175,23 @@ def denoiser(c, banks):
     )
 
     def forward(s, arm):
-        text, image = switch_is("stream", "context"), switch_is("stream", "latents")
-        reference = switch_is("stream", "reference")
+        text, image = fact.switch("stream", "context"), fact.switch("stream", "latents")
+        reference = fact.switch("stream", "reference")
         txt_in = arm.on(text)
         vis_in = arm.on(~text)
         img_in, cond_in = vis_in.on(image), vis_in.on(~image)
 
         lanes = arm.request_of_token()
-        given = switch_is("positions", "given")
-        cells, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch), arm.positions(), rope_axes - 1), rope_axes)
+        given = fact.switch("positions", "given")
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), rope_axes - 1), rope_axes)
         ref = arm.on(reference)
         k_ref = ref.input("reference", dtype.f32, "lane", 1)
         shift = add_bias(
             s.reference_shift,
-            ops.elemwise.mul_scalar(f32(ref_stride / 2.0), ops.elemwise.add(k_ref, k_ref)),
+            ops.elemwise.scale(f32(ref_stride / 2.0), ops.elemwise.add(k_ref, k_ref)),
         )
-        t_ref, rest_ref = ops.gather.split_rows(cells.on(reference), 1)
-        t_ref = ops.elemwise.add(t_ref, ops.gather.gather_rows(shift, ref.request_of_token()))
+        t_ref, rest_ref = ops.gather.split_cols(cells.on(reference), 1)
+        t_ref = ops.elemwise.add(t_ref, ops.gather.rows(shift, ref.request_of_token()))
         computed = merge([cells.on(~reference), ops.gather.concat_cols([t_ref, rest_ref])])
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
 
@@ -211,7 +211,7 @@ def denoiser(c, banks):
             return ops.gather.unpack_rows(o, joint.perm)
 
         def split_mod(m):
-            ss, g = ops.gather.split_rows(m, 2 * dim)
+            ss, g = ops.gather.split_cols(m, 2 * dim)
             return struct(scale_shift = ss, gate = g)
 
         t = arm.input("timestep", dtype.f32, "lane", 1)
@@ -482,7 +482,7 @@ def model(c, deploy):
         switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))

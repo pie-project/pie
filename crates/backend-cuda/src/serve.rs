@@ -183,6 +183,15 @@ pub struct Shell {
     /// a fire of two or more of them is stated eager at load.
     grouped: poem_ir::ClassSet,
     adapters: crate::blob::Adapters,
+    /// Adapters landed in `SlotRole::Adapter` pool slots, keyed by a monotonic
+    /// landing id so parked/reused slot refs can never alias a different adapter.
+    landings: std::collections::BTreeMap<u64, AdapterLanding>,
+    /// Active `slots[0] -> landing_key` lookup for resident `SlotRole::Adapter`
+    /// items (cleared on park/evict so freed slot refs never alias).
+    active_landings: std::collections::BTreeMap<u32, u64>,
+    /// Which landing each bound instance holds.
+    held_landing: std::collections::BTreeMap<engine::InstanceId, u64>,
+    next_landing: u64,
     held: Vec<u32>,
     readout_rows: crate::device::Buffer,
     /// Token-declared values on a purely readout-rowed path (e.g. MoE inside MTP).
@@ -1015,6 +1024,225 @@ impl Shell {
         crate::adapter::sink_of(&program.plan.package)
     }
 
+    /// The banks the adapter a program's `lora` sink lands fills, in
+    /// bank-name order: one `Adapter` slot each. None: it lands none.
+    pub fn adapter_banks(
+        &self,
+        program_id: engine::ProgramId,
+    ) -> Result<Option<Vec<crate::weights::BankSeat>>> {
+        let Some(sink) = self.program_adapter_sink(program_id)? else {
+            return Ok(None);
+        };
+        let seats = self.weights.seats();
+        let site = sink.site()?;
+        let mut banks: Vec<crate::weights::BankSeat> = Vec::new();
+        for (role, _) in &sink.planes {
+            for bank in crate::adapter::banks_for(*role, site, &seats)? {
+                if !banks.iter().any(|seen| seen.name == bank.name) {
+                    banks.push(bank.clone());
+                }
+            }
+        }
+        banks.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Some(banks))
+    }
+
+    /// Lands the adapter `instance` carries (`planes`, one per bank) in the
+    /// `SlotRole::Adapter` pool slots `slots` (in bank-name order). Keeps a
+    /// clean host copy of the planes so reloadable eviction can re-upload
+    /// on unpark without D2H writeback.
+    pub fn land_adapter(
+        &mut self,
+        instance: engine::InstanceId,
+        slots: &[u32],
+        mut planes: Vec<(String, Vec<u8>)>,
+    ) -> Result<u32> {
+        planes.sort_by(|a, b| a.0.cmp(&b.0));
+        if slots.len() != planes.len() || slots.is_empty() {
+            return Err(Fault::Adapter {
+                bank: planes
+                    .first()
+                    .map_or_else(String::new, |(name, _)| name.clone()),
+                why: format!(
+                    "lands {} planes and the runtime took {} `Adapter` slots for it; the \
+                     facts state one slot a bank",
+                    planes.len(),
+                    slots.len()
+                ),
+            });
+        }
+        if let Some(&key) = self.active_landings.get(&slots[0])
+            && let Some(landing) = self.landings.get_mut(&key)
+            && landing.refs == slots
+        {
+            landing.holders.insert(instance);
+            landing.active_holders.insert(instance);
+            self.held_landing.insert(instance, key);
+            return Ok(landing.id);
+        }
+        let id = (0..crate::weights::ADAPTER_IDS)
+            .find(|id| !self.landings.values().any(|landing| landing.id == *id))
+            .ok_or(Fault::Ceiling {
+                what: "adapter ids a bank's table holds",
+                need: u64::from(crate::weights::ADAPTER_IDS) + 1,
+                have: u64::from(crate::weights::ADAPTER_IDS),
+            })?;
+        self.upload_adapter_planes(slots, &planes)?;
+        let landing = AdapterLanding {
+            id,
+            refs: slots.to_vec(),
+            planes,
+            holders: std::iter::once(instance).collect(),
+            active_holders: std::iter::once(instance).collect(),
+        };
+        self.point_landing(&landing)?;
+        let key = self.next_landing;
+        self.next_landing += 1;
+        self.active_landings.insert(slots[0], key);
+        self.landings.insert(key, landing);
+        self.held_landing.insert(instance, key);
+        Ok(id)
+    }
+
+    fn upload_adapter_planes(&mut self, slots: &[u32], planes: &[(String, Vec<u8>)]) -> Result<()> {
+        let slot_bytes = self
+            .pools
+            .layout()
+            .shape(crate::store::layout::Kind::Adapter)
+            .map_or(0, |s| s.slot_bytes);
+        crate::device::ctx::sync(self.device.stream())?;
+        for ((bank, bytes), &slot) in planes.iter().zip(slots) {
+            if bytes.len() as u64 > slot_bytes {
+                return Err(Fault::Adapter {
+                    bank: bank.clone(),
+                    why: format!(
+                        "a plane of {} bytes past an `Adapter` slot of {slot_bytes}",
+                        bytes.len()
+                    ),
+                });
+            }
+            let addr = self.pools.slot_span(crate::store::layout::ADAPTER, slot)?;
+            crate::device::alloc::zero_span(addr, usize::try_from(slot_bytes).unwrap_or(0))?;
+            crate::device::alloc::write_span(addr, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn point_landing(&mut self, landing: &AdapterLanding) -> Result<()> {
+        for ((bank, _), &slot) in landing.planes.iter().zip(&landing.refs) {
+            let addr = self.pools.slot_span(crate::store::layout::ADAPTER, slot)?;
+            self.weights.point_adapter(bank, landing.id, Some(addr))?;
+        }
+        Ok(())
+    }
+
+    /// Marks `instance` as parked on its adapter landing: when the last active
+    /// holder parks, releases the active slot mapping and points the adapter id
+    /// back at the zero plane so freed reloadable slots can be reused safely.
+    pub fn park_adapter(&mut self, instance: engine::InstanceId) {
+        let Some(&key) = self.held_landing.get(&instance) else {
+            return;
+        };
+        let Some(landing) = self.landings.get_mut(&key) else {
+            return;
+        };
+        landing.active_holders.remove(&instance);
+        if landing.active_holders.is_empty() {
+            if let Some(&first) = landing.refs.first()
+                && self.active_landings.get(&first) == Some(&key)
+            {
+                self.active_landings.remove(&first);
+            }
+            landing.refs.clear();
+            for (bank, _) in &landing.planes {
+                let _ = self.weights.point_adapter(bank, landing.id, None);
+            }
+        }
+    }
+
+    /// Re-seats `instance`'s adapter at `slots` (after unpark from reloadable
+    /// eviction or chunk compaction), re-uploading from the clean host copy if
+    /// those slots are not already live, and updating the bank pointer tables.
+    pub fn rebind_adapter(&mut self, instance: engine::InstanceId, slots: &[u32]) -> Result<()> {
+        let Some(&key) = self.held_landing.get(&instance) else {
+            return Ok(());
+        };
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let Some(landing) = self.landings.get(&key) else {
+            return Ok(());
+        };
+        if landing.refs == slots && !landing.active_holders.is_empty() {
+            if let Some(landing) = self.landings.get_mut(&key) {
+                landing.active_holders.insert(instance);
+            }
+            return Ok(());
+        }
+        let already_live = self
+            .active_landings
+            .get(&slots[0])
+            .and_then(|k| self.landings.get(k))
+            .is_some_and(|other| other.refs == slots && !other.active_holders.is_empty());
+        let old_first = landing.refs.first().copied();
+        let planes = landing.planes.clone();
+        if !already_live {
+            self.upload_adapter_planes(slots, &planes)?;
+        }
+        if let Some(old_first) = old_first
+            && self.active_landings.get(&old_first) == Some(&key)
+        {
+            self.active_landings.remove(&old_first);
+        }
+        let Some(landing) = self.landings.get_mut(&key) else {
+            return Ok(());
+        };
+        landing.refs = slots.to_vec();
+        landing.active_holders.insert(instance);
+        let id = landing.id;
+        self.active_landings.entry(slots[0]).or_insert(key);
+        for ((bank, _), &slot) in planes.iter().zip(slots) {
+            let addr = self.pools.slot_span(crate::store::layout::ADAPTER, slot)?;
+            self.weights.point_adapter(bank, id, Some(addr))?;
+        }
+        Ok(())
+    }
+
+    /// Detaches `instance` from its landed adapter; when the last holder closes,
+    /// frees the host copy and resets the pointer table entry to the zero plane.
+    pub fn detach_adapter(&mut self, instance: engine::InstanceId) {
+        let Some(key) = self.held_landing.remove(&instance) else {
+            return;
+        };
+        let Some(landing) = self.landings.get_mut(&key) else {
+            return;
+        };
+        landing.holders.remove(&instance);
+        landing.active_holders.remove(&instance);
+        if landing.holders.is_empty() {
+            if let Some(landing) = self.landings.remove(&key) {
+                if let Some(&first) = landing.refs.first()
+                    && self.active_landings.get(&first) == Some(&key)
+                {
+                    self.active_landings.remove(&first);
+                }
+                for (bank, _) in &landing.planes {
+                    let _ = self.weights.point_adapter(bank, landing.id, None);
+                }
+            }
+        } else if landing.active_holders.is_empty() {
+            if let Some(&first) = landing.refs.first()
+                && self.active_landings.get(&first) == Some(&key)
+            {
+                self.active_landings.remove(&first);
+            }
+            landing.refs.clear();
+            for (bank, _) in &landing.planes {
+                let _ = self.weights.point_adapter(bank, landing.id, None);
+            }
+        }
+    }
+
     #[must_use]
     pub fn adapted_word(&self, word: u64) -> Option<u64> {
         let bit = self.adapter_fact?;
@@ -1231,6 +1459,14 @@ impl Shell {
             .programs
             .program(program)
             .map(|program| &program.plan.package.channels);
+        let adapter = match self.adapter_banks(program)? {
+            Some(banks) if !banks.is_empty() => engine::program::Footprint {
+                bytes: banks.iter().map(|bank| bank.slot).sum(),
+                slots: u32::try_from(banks.len()).unwrap_or(u32::MAX),
+                contiguous: false,
+            },
+            _ => engine::program::Footprint::default(),
+        };
         Ok(engine::program::ProgramFacts {
             instance: footprint(SlotRole::Instance, held.instance_bytes),
             rings: held
@@ -1249,7 +1485,7 @@ impl Shell {
                     })
                 })
                 .collect(),
-            adapter: engine::program::Footprint::default(),
+            adapter,
         })
     }
 
@@ -1298,6 +1534,7 @@ impl Shell {
 
     /// Instance `id`'s process parked (`engine::Rebind::Parked`).
     pub fn park_program(&mut self, id: engine::InstanceId, kept: bool) -> Result<()> {
+        self.park_adapter(id);
         let pools = &self.pools;
         self.programs
             .park(id, kept, &|item, bytes| pools.guest_item(item, bytes))
@@ -1859,4 +2096,14 @@ impl EnqueuedPhase for Enqueued<'_> {
     fn launches(&self) -> u32 {
         self.launches
     }
+}
+
+/// An adapter landed in `SlotRole::Adapter` pool slots, keeping its clean host
+/// planes copy so reloadable eviction can re-upload on unpark without D2H.
+struct AdapterLanding {
+    id: u32,
+    refs: Vec<u32>,
+    planes: Vec<(String, Vec<u8>)>,
+    holders: std::collections::BTreeSet<engine::InstanceId>,
+    active_holders: std::collections::BTreeSet<engine::InstanceId>,
 }

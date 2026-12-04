@@ -28,7 +28,7 @@ pub fn weighted_sum(
     weights: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_combine";
+    const OP: &str = "linear.weighted_sum";
     let entry =
         dtype_dispatch!(OP, routed.dtype, { Bf16 => "linear_moe_combine_weighted_sum_bf16" });
     debug_assert_eq!(weights.dtype, Dtype::F32, "`{OP}` reads f32 route weights");

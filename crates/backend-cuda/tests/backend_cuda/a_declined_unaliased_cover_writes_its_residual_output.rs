@@ -14,9 +14,7 @@ use crate::common::fnv;
 use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{
-    Binding, BindingId, Cover, ExecCapability, ParamSource, Realization, RealizeGuard, Trace,
-};
+use poem_ir::{Binding, BindingId, Cover, ExecCapability, Realization, RealizeGuard, Trace};
 
 const CEILING: u32 = 256;
 const OPS_ONLY: &str = "[compiler]\nsynth_regions = false\nsynth_anchors = false\n[fuse]\nresidual_add_rmsnorm = false\n";
@@ -31,11 +29,7 @@ impl Drop for Scratch {
 
 fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("checkpoint writer");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         let wide = match param.dtype {

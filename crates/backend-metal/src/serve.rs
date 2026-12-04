@@ -425,11 +425,12 @@ pub struct Shell {
     wide: poem_ir::ClassSet,
     corrected: poem_ir::ClassSet,
     adapter_fact: Option<u32>,
-    /// The adapters instances landed in `Adapter` slots, by the first slot
-    /// ref of their item (one landing a content key, the runtime's), and
-    /// which landing each instance holds.
-    landings: BTreeMap<u32, Landing>,
-    held_landing: BTreeMap<engine::InstanceId, u32>,
+    /// The adapters instances landed in `Adapter` slots, keyed by monotonic id
+    /// so freed reloadable slots can never alias another adapter.
+    landings: BTreeMap<u64, Landing>,
+    active_landings: BTreeMap<u32, u64>,
+    held_landing: BTreeMap<engine::InstanceId, u64>,
+    next_landing: u64,
     held: Vec<u32>,
     programs: crate::program::Plane,
     /// Each set's written end as far as the fires admitted carried it,
@@ -666,7 +667,7 @@ impl Shell {
             .ok_or_else(|| missing("scales"))?;
             let biases = at(named(format!("{name}{}", poem_ir::BIASES)), "zero points")?;
             let bias = trace.nodes.iter().find_map(|node| match &node.op {
-                Operation::Linear(poem_ir::Linear::MoeSelect {
+                Operation::Linear(poem_ir::Linear::IndexedMatmul {
                     bank,
                     bias: Some(bias),
                     ..
@@ -922,7 +923,18 @@ impl Classes {
             )));
         }
         let corrected = classes_running(trace, compiled, |op| {
-            matches!(op, Operation::Linear(poem_ir::Linear::LoraCorrect { .. }))
+            use poem_ir::{BankKind, Def, Operands, RuntimeInput};
+            let mut ins = Vec::new();
+            op.inputs(&mut ins);
+            ins.iter()
+                .any(|v| match trace.values.get(v.0 as usize).map(|d| &d.def) {
+                    Some(Def::Input(RuntimeInput::AdapterRoutes)) => true,
+                    Some(Def::Bank(b)) => trace
+                        .banks
+                        .get(*b as usize)
+                        .is_some_and(|bank| bank.kind == BankKind::Adapter),
+                    _ => false,
+                })
         });
         Ok(Classes {
             masked,
@@ -2277,7 +2289,9 @@ impl PreparedLoad<'_> {
             wide,
             adapter_fact,
             landings: BTreeMap::new(),
+            active_landings: BTreeMap::new(),
             held_landing: BTreeMap::new(),
+            next_landing: 1,
             corrected,
             held: vec![0; paging.slots as usize],
             programs: {
@@ -3993,14 +4007,15 @@ fn span_host(pools: &Pools, at: u64, bytes: u64) -> Result<Vec<(u64, u64, std::p
     pools.host_runs(pools.span().0 + (at - span_at), bytes)
 }
 
-/// An adapter landed in `Adapter` slots: its id, its slot refs and the bank
-/// each holds (bank-name order), and the instances holding it.
+/// An adapter landed in `Adapter` slots: its id, its slot refs, its clean host
+/// planes copy (for reloadable re-upload on unpark), and the instances holding it.
 #[derive(Debug, Clone)]
 struct Landing {
     id: u32,
     refs: Vec<u32>,
-    banks: Vec<String>,
+    planes: Vec<(String, Vec<u8>)>,
     holders: std::collections::BTreeSet<engine::InstanceId>,
+    active_holders: std::collections::BTreeSet<engine::InstanceId>,
 }
 
 fn host_rung(

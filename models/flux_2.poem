@@ -1,5 +1,5 @@
-# FLUX.2 [klein] 4B, with its Qwen3 text encoder and its VAE, and a miniature
-# of its transformer alone.
+# FLUX.2 ([klein] 4B / 9B with Qwen3 text encoders, and FLUX.2 [dev] with
+# Mistral-Small-3.1 text encoder), their shared 2D VAE, and miniatures.
 
 load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
@@ -7,7 +7,9 @@ load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "layernorm_no_scale", "standardize")
 
 TEMPLATE = template("chatml", thinking = True, generation_suffix = "<think>\n\n</think>\n\n", stop = ["<|im_end|>", "<|endoftext|>"])
+TEMPLATE_MISTRAL = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+TOKENIZER_MISTRAL = tokenizer(markers = [["</s>", "<s>"]])
 
 SPECS = [
     spec(
@@ -29,6 +31,7 @@ SPECS = [
         double_blocks = 5,
         single_blocks = 20,
         guidance_embeds = False,
+        steps = 4,
         te_hidden = 2560,
         te_vocab = 151936,
         te_q_heads = 32,
@@ -37,7 +40,78 @@ SPECS = [
         te_inter = 9728,
         te_theta = 1000000.0,
         te_eps = 1e-6,
+        te_qk_norm = True,
         te_taps = [9, 18, 27],
+        te_project = True,
+        vae_blocks = [128, 256, 512, 512],
+        vae_layers_per_block = 2,
+        vae_groups = 32,
+    ),
+    spec(
+        "flux2-klein-9b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "flux_2",
+        layers = 27,
+        vocab = 151936,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        dim = 4096,
+        heads = 32,
+        head_dim = 128,
+        inter = 12288,
+        context_in = 12288,
+        double_blocks = 8,
+        single_blocks = 24,
+        guidance_embeds = False,
+        steps = 4,
+        te_hidden = 4096,
+        te_vocab = 151936,
+        te_q_heads = 32,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 12288,
+        te_theta = 1000000.0,
+        te_eps = 1e-6,
+        te_qk_norm = True,
+        te_taps = [9, 18, 27],
+        te_project = True,
+        vae_blocks = [128, 256, 512, 512],
+        vae_layers_per_block = 2,
+        vae_groups = 32,
+    ),
+    spec(
+        "flux2-dev",
+        template = TEMPLATE_MISTRAL,
+        tokenizer = TOKENIZER_MISTRAL,
+        arch = "flux_2",
+        layers = 30,
+        vocab = 131072,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        dim = 6144,
+        heads = 48,
+        head_dim = 128,
+        inter = 18432,
+        context_in = 15360,
+        double_blocks = 8,
+        single_blocks = 48,
+        guidance_embeds = True,
+        steps = 50,
+        te_hidden = 5120,
+        te_vocab = 131072,
+        te_q_heads = 32,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 32768,
+        te_theta = 1000000000.0,
+        te_eps = 1e-5,
+        te_qk_norm = False,
+        te_taps = [10, 20, 30],
         te_project = True,
         vae_blocks = [128, 256, 512, 512],
         vae_layers_per_block = 2,
@@ -59,6 +133,7 @@ SPECS = [
         double_blocks = 2,
         single_blocks = 2,
         guidance_embeds = True,
+        steps = 4,
         te_hidden = 192,
         te_vocab = 151936,
         te_q_heads = 2,
@@ -67,6 +142,7 @@ SPECS = [
         te_inter = 384,
         te_theta = 1000000.0,
         te_eps = 1e-6,
+        te_qk_norm = True,
         te_taps = [2],
         te_project = False,
         vae_blocks = [32, 32, 32, 32],
@@ -89,6 +165,7 @@ SPECS = [
         double_blocks = 2,
         single_blocks = 2,
         guidance_embeds = True,
+        steps = 4,
         te_hidden = 256,
         te_vocab = 151936,
         te_q_heads = 4,
@@ -97,6 +174,7 @@ SPECS = [
         te_inter = 384,
         te_theta = 1000000.0,
         te_eps = 1e-6,
+        te_qk_norm = True,
         te_taps = [1, 2, 3],
         te_project = True,
         vae_blocks = [32, 32, 32, 32],
@@ -208,7 +286,7 @@ def single_block(c, banks):
 
     def forward(s, x, mod_single, lanes, positions, attention):
         h = modulate(layernorm_no_scale(x, eps), mod_single.scale_shift, lanes, "scale_shift")
-        qkv, mlp = ops.gather.split_rows(s.in_proj(h), 3 * dim)
+        qkv, mlp = ops.gather.split_cols(s.in_proj(h), 3 * dim)
         q, k, v = ops.gather.split_qkv(qkv, dim, dim)
         q = ops.elemwise.rope_axes(s.q_norm(q), positions, rope_dims, thetas, "interleaved", hd, hd)
         k = ops.elemwise.rope_axes(s.k_norm(k), positions, rope_dims, thetas, "interleaved", hd, hd)
@@ -248,22 +326,22 @@ def denoiser(c, banks):
     )
 
     def forward(s, arm):
-        text, image = switch_is("stream", "context"), switch_is("stream", "latents")
+        text, image = fact.switch("stream", "context"), fact.switch("stream", "latents")
         txt_in, img_in = arm.on(text), arm.on(~text)
 
         lanes = arm.request_of_token()
-        given = switch_is("positions", "given")
-        reference = switch_is("stream", "reference")
-        cells, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch), arm.positions(), rope_axes - 1), rope_axes)
+        given = fact.switch("positions", "given")
+        reference = fact.switch("stream", "reference")
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), rope_axes - 1), rope_axes)
         ref = arm.on(reference)
         k_ref = ref.input("reference", dtype.f32, "lane", 1)
         # 10 · (k + 1): `k + k` makes the value the scale owns.
         shift = add_bias(
             s.reference_shift,
-            ops.elemwise.mul_scalar(f32(ref_stride / 2.0), ops.elemwise.add(k_ref, k_ref)),
+            ops.elemwise.scale(f32(ref_stride / 2.0), ops.elemwise.add(k_ref, k_ref)),
         )
-        t_ref, rest_ref = ops.gather.split_rows(cells.on(reference), 1)
-        t_ref = ops.elemwise.add(t_ref, ops.gather.gather_rows(shift, ref.request_of_token()))
+        t_ref, rest_ref = ops.gather.split_cols(cells.on(reference), 1)
+        t_ref = ops.elemwise.add(t_ref, ops.gather.rows(shift, ref.request_of_token()))
         computed = merge([cells.on(~reference), ops.gather.concat_cols([t_ref, rest_ref])])
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
 
@@ -283,9 +361,9 @@ def denoiser(c, banks):
             return ops.gather.unpack_rows(o, joint.perm)
 
         def adaln_double(mods):
-            a_ss, rem = ops.gather.split_rows(mods, 2 * dim)
-            a_gate, rem = ops.gather.split_rows(rem, dim)
-            m_ss, m_gate = ops.gather.split_rows(rem, 2 * dim)
+            a_ss, rem = ops.gather.split_cols(mods, 2 * dim)
+            a_gate, rem = ops.gather.split_cols(rem, dim)
+            m_ss, m_gate = ops.gather.split_cols(rem, 2 * dim)
             return struct(attn_ss = a_ss, attn_gate = a_gate, mlp_ss = m_ss, mlp_gate = m_gate)
 
         t = arm.input("timestep", dtype.f32, "lane", 1)
@@ -297,7 +375,7 @@ def denoiser(c, banks):
         stemb = ops.elemwise.silu(temb)
         mod_txt = adaln_double(s.mod_txt(stemb).on(text))
         mod_img = adaln_double(s.mod_img(stemb).on(~text))
-        s_ss, s_gate = ops.gather.split_rows(s.mod_single(stemb), 2 * dim)
+        s_ss, s_gate = ops.gather.split_cols(s.mod_single(stemb), 2 * dim)
         mod_single = struct(scale_shift = s_ss, gate = s_gate)
         mod_out = s.norm_out(stemb)
         lanes_txt, lanes_img = lanes.on(text), lanes.on(~text)
@@ -338,7 +416,7 @@ def denoiser(c, banks):
     return module(s, forward)
 
 def qwen3_layer(c, banks, kv):
-    """Qwen3 transformer layer with per-head Q/K RMSNorm and SwiGLU MLP."""
+    """Text-encoder transformer layer (Qwen3 with per-head Q/K RMSNorm, or Mistral3 without)."""
     hidden = c.te_hidden
     hd = c.te_head_dim
     inter = c.te_inter
@@ -353,8 +431,8 @@ def qwen3_layer(c, banks, kv):
         k = linear(hidden, kv_w, banks),
         v = linear(hidden, kv_w, banks),
         o = linear(q_w, hidden, banks),
-        q_norm = rmsnorm_head(hd, eps = eps),
-        k_norm = rmsnorm_head(hd, eps = eps),
+        q_norm = rmsnorm_head(hd, eps = eps) if c.te_qk_norm else None,
+        k_norm = rmsnorm_head(hd, eps = eps) if c.te_qk_norm else None,
         mlp_norm = rmsnorm(hidden, eps = eps),
         mlp = swiglu(hidden, inter, banks),
         kv = state([tokens, 2, c.te_kv_heads, hd], kv),
@@ -363,8 +441,8 @@ def qwen3_layer(c, banks, kv):
     def forward(s, y, arm, plan, positions):
         pages = arm.kv(s.kv)
         x = s.attn_norm(y)
-        q = s.q_norm(s.q(x))
-        k = s.k_norm(s.k(x))
+        q = s.q_norm(s.q(x)) if s.q_norm != None else s.q(x)
+        k = s.k_norm(s.k(x)) if s.k_norm != None else s.k(x)
         v = s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
@@ -641,7 +719,7 @@ def model(c, deploy):
         switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
@@ -651,6 +729,8 @@ def model(c, deploy):
 # Domain metadata: latent geometry and empirical flow-matching schedule.
 
 def generative(m):
+    c = m.spec
+
     def empirical_mu(image_rows, steps):
         a1, b1 = 8.73809524e-5, 1.89833333
         a2, b2 = 0.00016927, 0.45666666
@@ -682,9 +762,9 @@ def generative(m):
         ),
         schedule = schedule(
             "flow",
-            shift = expf(empirical_mu(4096, 4)),
+            shift = expf(empirical_mu(4096, c.steps)),
             train_steps = 1000,
-            pinned_sigmas = sigmas(4096, 4),
+            pinned_sigmas = sigmas(4096, c.steps),
         ),
     )
 
@@ -776,7 +856,7 @@ def checkpoints(m):
         reads.read(dit.proj_out, w("proj_out"))
 
     def read_te(reads, te):
-        prefix = "te.model."
+        prefix = "te.language_model.model." if has("te.language_model.model.embed_tokens.weight") else "te.model."
         reads.read(te.embed, prefix + "embed_tokens.weight")
         for l, w in enumerate(te.layers):
             n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
@@ -785,8 +865,9 @@ def checkpoints(m):
             reads.read(w.k, n("self_attn.k_proj.weight"))
             reads.read(w.v, n("self_attn.v_proj.weight"))
             reads.read(w.o, n("self_attn.o_proj.weight"))
-            reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
-            reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
+            if w.q_norm != None:
+                reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
+                reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
             reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
             reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))

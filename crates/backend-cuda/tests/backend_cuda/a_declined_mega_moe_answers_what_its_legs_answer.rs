@@ -10,7 +10,7 @@ use backend_cuda::{Lane, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{Binding, ParamSource, Trace};
+use poem_ir::{Binding, Trace};
 
 /// Rows whose routed MLPs the mega-MoE forms: GLM's bf16 banks under the
 /// weighted sum.
@@ -40,11 +40,7 @@ fn values(name: &str, count: usize) -> Vec<u16> {
 
 fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("the checkpoint opens");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         let plane = values(&param.name, param.shape.iter().product::<u64>() as usize);

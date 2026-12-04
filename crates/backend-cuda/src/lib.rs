@@ -60,7 +60,7 @@ pub mod window;
 
 pub const EXCLUSIVE: [&str; 0] = [];
 
-pub const GROUPED: [&str; 1] = ["linear.lora_correct"];
+pub const GROUPED: [&str; 1] = ["fused.lora_shrink_expand"];
 
 /// Kernel catalog target name for this build (`"cuda"` or `"rocm"`).
 #[cfg(not(feature = "rocm"))]
@@ -109,8 +109,8 @@ fn reads(op: &poem_ir::Operation) -> Reads {
                 score: poem_ir::RouteScore::Predict,
                 ..
             }
-            | poem_ir::Linear::MoeSelect { quant: Some(_), .. }
-            | poem_ir::Linear::MoeCombine {
+            | poem_ir::Linear::IndexedMatmul { quant: Some(_), .. }
+            | poem_ir::Linear::WeightedSum {
                 shared: Some(_), ..
             },
         ) => Reads::Nothing,
@@ -164,16 +164,20 @@ mod tests {
     /// back without a word.
     #[test]
     fn every_name_keyed_entry_names_an_op() {
+        let specs = super::specs();
+        let names_known = |name: &&str| {
+            Operation::names_an_op(name) || specs.iter().any(|spec| spec.symbol == *name)
+        };
         let stale: Vec<&str> = crate::kernels_cuda::seat::ENTRIES
             .iter()
             .map(|entry| entry.name)
             .chain(super::GROUPED)
             .chain(super::PLANNED)
             .chain(super::EXCLUSIVE)
-            .filter(|name| !Operation::names_an_op(name))
+            .filter(|name| !names_known(name))
             .collect();
         assert!(stale.is_empty(), "named by no op: {stale:?}");
-        let unhandled: Vec<&str> = super::specs()
+        let unhandled: Vec<&str> = specs
             .iter()
             .map(|spec| spec.symbol.as_str())
             .filter(|sym| super::dispatch::refuses_symbol(sym))

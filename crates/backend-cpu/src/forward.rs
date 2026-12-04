@@ -32,8 +32,7 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::{
     Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, Guard, Linear, Operands,
-    Operation, ParamSource, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty,
-    ValueId,
+    Operation, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty, ValueId,
 };
 
 pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
@@ -537,15 +536,24 @@ impl Forward {
         }
         let mut weights = vec![None; trace.values.len()];
         for (id, decl) in trace.values.iter().enumerate() {
+            if let Def::Bank(b) = decl.def {
+                let bank = &trace.banks[b as usize];
+                let each: usize = bank.shape.iter().product::<u64>() as usize;
+                weights[id] = Some(Held::Floats {
+                    rows: 1,
+                    width: each,
+                    v: std::sync::Arc::new(vec![0.0; each]),
+                });
+                continue;
+            }
             let Def::Weight(p) = decl.def else {
                 continue;
             };
             let param = &trace.params[p as usize];
             let rows = *param.shape.first().unwrap_or(&1) as usize;
             let each: usize = param.shape.iter().skip(1).product::<u64>() as usize;
-            let v = match (param.source, param.experts) {
-                (ParamSource::Registered, _) => vec![0.0; rows * each],
-                (ParamSource::Checkpoint, None) => match &param.shard {
+            let v = match param.experts {
+                None => match &param.shard {
                     Split::Cut {
                         axis,
                         segments,
@@ -565,7 +573,7 @@ impl Forward {
                     }
                     _ => plane(&param.name, rows * each),
                 },
-                (ParamSource::Checkpoint, Some(cut)) => {
+                Some(cut) => {
                     // Support BOTH EP-only and simultaneous EP + TP on expert banks!
                     let expert_slice_vals: Vec<f32> = match &param.shard {
                         Split::Cut {
@@ -624,25 +632,11 @@ impl Forward {
                 *slot = true;
             }
         }
-        // Propagate backwards across passthrough nodes (`LoraCorrect`, `Merge`)
-        // so the matmul feeding an AllReduce keeps full f32 partial sums until
-        // after the reduction.
+        // Propagate backwards across passthrough nodes (`Merge`) so the matmul
+        // feeding an AllReduce keeps full f32 partial sums until after the reduction.
         let mut changed = true;
         while changed {
             changed = false;
-            for node in &trace.nodes {
-                if let Operation::Linear(Linear::LoraCorrect { y, y_out, .. }) = node.op
-                    && pre_allreduce
-                        .get(y_out.0 as usize)
-                        .copied()
-                        .unwrap_or(false)
-                    && let Some(slot) = pre_allreduce.get_mut(y.0 as usize)
-                    && !*slot
-                {
-                    *slot = true;
-                    changed = true;
-                }
-            }
             for (id, decl) in trace.values.iter().enumerate() {
                 if pre_allreduce[id]
                     && let Def::Merge(arms) = &decl.def
@@ -725,11 +719,112 @@ impl Forward {
         })
     }
 
+    /// Bind adapter planes (by logical bank name, full unsharded `f32` values)
+    /// into adapter slot `slot`, automatically applying this rank's TP slice.
+    pub fn bind_adapter(
+        &mut self,
+        slot: usize,
+        planes: &std::collections::BTreeMap<String, Vec<f32>>,
+    ) -> Result<(), String> {
+        let (tp_rank, tp_world) = match (&self.mesh, &self.group) {
+            (Some(mesh), _) => (mesh.tp_rank, mesh.tp_world),
+            (None, Some(group)) => (group.rank, group.exchange.world()),
+            (None, None) => (0, 1),
+        };
+        for (id, decl) in self.trace.values.iter().enumerate() {
+            let Def::Bank(b) = decl.def else {
+                continue;
+            };
+            let bank = &self.trace.banks[b as usize];
+            let Some(raw) = planes.get(&bank.name) else {
+                continue;
+            };
+            let local: Vec<f32> = match &bank.shard {
+                Split::Cut {
+                    axis,
+                    segments,
+                    heads,
+                } if tp_world > 1 => {
+                    let parts = (0..segments.len())
+                        .map(|i| Split::parts(heads.get(i).copied(), tp_world as u64))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|why| format!("`{}`: {why}", bank.name))?;
+                    let cut = Cut {
+                        shape: &bank.shape,
+                        axis: *axis as usize,
+                        segments,
+                        parts: &parts,
+                    };
+                    if raw.len() != cut.whole() {
+                        return Err(format!(
+                            "adapter bank `{}` expects {} values, got {}",
+                            bank.name,
+                            cut.whole(),
+                            raw.len()
+                        ));
+                    }
+                    cut.share(raw, tp_rank, tp_world)
+                }
+                _ => {
+                    let want: usize = bank.shape.iter().product::<u64>() as usize;
+                    if raw.len() != want {
+                        return Err(format!(
+                            "adapter bank `{}` expects {want} values, got {}",
+                            bank.name,
+                            raw.len()
+                        ));
+                    }
+                    raw.clone()
+                }
+            };
+            let width: usize = bank.shape.iter().product::<u64>() as usize;
+            let quantized: Vec<f32> = if bank.dtype == Dtype::Bf16 {
+                local.into_iter().map(bf16).collect()
+            } else {
+                local
+            };
+            let (cur_rows, mut buf) = match self.weights[id].take() {
+                Some(Held::Floats { rows, v, .. }) => (rows, (*v).clone()),
+                _ => (0, Vec::new()),
+            };
+            let new_rows = cur_rows.max(slot + 1);
+            if buf.len() < new_rows * width {
+                buf.resize(new_rows * width, 0.0);
+            }
+            buf[slot * width..(slot + 1) * width].copy_from_slice(&quantized);
+            self.weights[id] = Some(Held::Floats {
+                rows: new_rows,
+                width,
+                v: std::sync::Arc::new(buf),
+            });
+        }
+        Ok(())
+    }
+
     /// One step of this rank's lane: `tokens` at positions from `start`,
     /// the trace's arms chosen by `word`. Returns every output the word's
     /// arms write, in the order the trace first names them.
     pub fn step(&mut self, tokens: &[u32], start: u32, word: u64) -> Result<Vec<Output>, String> {
+        let routes = vec![-1i32; tokens.len()];
+        self.step_adapted(tokens, start, word, &routes)
+    }
+
+    /// Like [`Forward::step`], with explicit per-token adapter slot routes
+    /// (`-1` for unadapted rows).
+    pub fn step_adapted(
+        &mut self,
+        tokens: &[u32],
+        start: u32,
+        word: u64,
+        adapter_routes: &[i32],
+    ) -> Result<Vec<Output>, String> {
         let n = tokens.len();
+        if adapter_routes.len() != n {
+            return Err(format!(
+                "adapter_routes length {} != token count {n}",
+                adapter_routes.len()
+            ));
+        }
         let positions: Vec<i32> = (0..n).map(|t| (start as usize + t) as i32).collect();
         let mut vals: Vec<Option<Held>> = self.weights.clone();
         for (id, decl) in self.trace.values.iter().enumerate() {
@@ -747,7 +842,7 @@ impl Forward {
                 Def::Input(RuntimeInput::AdapterRoutes) => Held::Ints {
                     rows: n,
                     width: 1,
-                    v: vec![-1; n],
+                    v: adapter_routes.to_vec(),
                 },
                 Def::Input(RuntimeInput::ReadoutRows) => Held::Ints {
                     rows: usize::from(n > 0),
@@ -1062,7 +1157,10 @@ impl Run<'_> {
                     return None;
                 }
                 let resolved = self.resolve(v).ok()?;
-                if matches!(self.trace.values[resolved.0 as usize].def, Def::Weight(_)) {
+                if matches!(
+                    self.trace.values[resolved.0 as usize].def,
+                    Def::Weight(_) | Def::Bank(_)
+                ) {
                     return None;
                 }
                 match self.held(v).ok()? {
@@ -1742,7 +1840,11 @@ impl Run<'_> {
                 let (xs, picks) = (self.floats(x)?, self.ints(rows)?);
                 let mut out = Vec::with_capacity(picks.rows * xs.width);
                 for &r in picks.v {
-                    out.extend_from_slice(xs.row(r as usize));
+                    if let Ok(idx) = usize::try_from(r) {
+                        out.extend_from_slice(xs.row(idx));
+                    } else {
+                        out.extend(std::iter::repeat_n(0.0, xs.width));
+                    }
                 }
                 let rows = picks.rows;
                 self.put(y, rows, out)
@@ -1864,20 +1966,6 @@ impl Run<'_> {
                 }
                 let rows = a.rows;
                 self.put(y, rows, out)
-            }
-            Linear::LoraCorrect {
-                routes, y, y_out, ..
-            } => {
-                if self.ints(routes)?.v.iter().any(|&r| r >= 0) {
-                    return Err("an adapter's correction, which this forward does not run".into());
-                }
-                let resolved = self.resolve(y)?;
-                if let Some(p) = self.f64_partials.get(&resolved).cloned() {
-                    self.f64_partials.insert(y_out, p);
-                }
-                let ys = self.floats(y)?;
-                let (rows, v) = (ys.rows, ys.v.to_vec());
-                self.put(y_out, rows, v)
             }
             Linear::MoeRoute {
                 ids: None,
@@ -2029,7 +2117,7 @@ impl Run<'_> {
                 self.put_ints(routes, rows, k + s, picks);
                 self.put(weights, rows, ws)
             }
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 bias: None,
@@ -2090,7 +2178,7 @@ impl Run<'_> {
                 }
                 self.put(y, count, out)
             }
-            Linear::MoeCombine {
+            Linear::WeightedSum {
                 routed,
                 weights: Some(weights),
                 shared: None,
@@ -2422,7 +2510,6 @@ mod tests {
             name: "embed".into(),
             shape: vec![4, w],
             dtype: Dtype::Bf16,
-            source: ParamSource::Checkpoint,
             shard: Split::Replicated,
             layout: ParamLayout::Natural,
             placement: ParamPlacement::Device,

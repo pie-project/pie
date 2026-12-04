@@ -9,7 +9,7 @@ use checkpoint::contract::ModelContract;
 use engine::Engine;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use poem::{Dtype, Platform};
-use poem_ir::{ParamSource, Trace};
+use poem_ir::Trace;
 
 pub const MICRO: &str = "qwen3-a3b-micro";
 
@@ -121,11 +121,7 @@ pub fn values(name: &str, count: usize) -> Vec<u16> {
 /// reads its own slots from.
 pub fn write_checkpoint(path: &Path, whole: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("the checkpoint opens");
-    let mut planes: Vec<_> = whole
-        .params
-        .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
-        .collect();
+    let mut planes: Vec<_> = whole.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         assert_eq!(param.dtype, Dtype::Bf16, "`{}` is not bf16", param.name);

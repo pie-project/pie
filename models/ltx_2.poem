@@ -162,14 +162,14 @@ def stream_side(width, heads, head_dim, ctx_dim, bias, rope_dims, banks):
 
     def forward(s, x, ctx, mods, prompt, g, cg):
         e = add_bias(s.table, copy(mods.proj9))
-        msa_ss, rem = ops.gather.split_rows(e, 2 * width)
-        msa_gate, rem = ops.gather.split_rows(rem, width)
-        mlp_ss, rem = ops.gather.split_rows(rem, 2 * width)
-        mlp_gate, rem = ops.gather.split_rows(rem, width)
-        q_ss, q_gate = ops.gather.split_rows(rem, 2 * width)
+        msa_ss, rem = ops.gather.split_cols(e, 2 * width)
+        msa_gate, rem = ops.gather.split_cols(rem, width)
+        mlp_ss, rem = ops.gather.split_cols(rem, 2 * width)
+        mlp_gate, rem = ops.gather.split_cols(rem, width)
+        q_ss, q_gate = ops.gather.split_cols(rem, 2 * width)
 
         av_e = add_bias(s.av_ss_table, copy(mods.av_ss))
-        a2v_ss, v2a_ss = ops.gather.split_rows(av_e, 2 * width)
+        a2v_ss, v2a_ss = ops.gather.split_cols(av_e, 2 * width)
         av_gate = add_bias(s.av_gate_table, copy(mods.av_gate))
         prompt_ss = add_bias(s.prompt_table, copy(prompt))
 
@@ -283,20 +283,20 @@ def connector(dim, heads, layers, cross_dim, audio_cross_dim, side, banks):
     )
 
     def forward(s, arm, minus_half_pi, one):
-        j, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 1)
-        given = switch_is("positions", "given")
+        j, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 1)
+        given = fact.switch("positions", "given")
         stated = arm.on(given).input("text_positions", dtype.f32, "row", 1)
-        t = ops.elemwise.mul_scalar(f32(half_pi * 2.0 / conn_rope_base), copy(j).on(~given))
+        t = ops.elemwise.scale(f32(half_pi * 2.0 / conn_rope_base), copy(j).on(~given))
         positions = merge([stated, add_bias(minus_half_pi, t)])
         g = struct(
             positions = positions,
             perm = arm.row_permutation(),
             csr = arm.lane_indptr(),
         )
-        length = ops.gather.gather_rows(arm.input("length", dtype.f32, "lane", 1), arm.request_of_token())
-        pad = clamp(add_bias(one, ops.elemwise.add(j, ops.elemwise.mul_scalar(-1.0, length))), 0.0, 1.0)
+        length = ops.gather.rows(arm.input("length", dtype.f32, "lane", 1), arm.request_of_token())
+        pad = clamp(add_bias(one, ops.elemwise.add(j, ops.elemwise.scale(-1.0, length))), 0.0, 1.0)
         x = arm.input("context", dtype.bf16, "row", cross_dim + audio_cross_dim, rows = text_len)
-        x = ops.gather.split_rows(x, cross_dim)[side]
+        x = ops.gather.split_cols(x, cross_dim)[side]
         h = residual_add(ops.gather.embed_weighted(arm.positions(), pad, s.registers, text_len), x)
         for b in s.blocks:
             h = b(h, g)
@@ -337,41 +337,41 @@ def denoiser(c, banks):
     )
 
     def forward(s, arm):
-        stream = lambda name: switch_is("stream", name)
+        stream = lambda name: fact.switch("stream", name)
         ctx, rest = arm.on(stream("context")), arm.on(~stream("context"))
         actx, media = rest.on(stream("audio_context")), rest.on(~stream("audio_context"))
         vid, aud = media.on(stream("latents")), media.on(~stream("latents"))
 
         def causal_mid(index, k, start, end):
-            first = clamp(add_bias(start, ops.elemwise.mul_scalar(float(k), copy(index))), 0.0, 3.0e38)
-            last = add_bias(end, ops.elemwise.mul_scalar(float(k), copy(index)))
+            first = clamp(add_bias(start, ops.elemwise.scale(float(k), copy(index))), 0.0, 3.0e38)
+            last = add_bias(end, ops.elemwise.scale(float(k), copy(index)))
             return ops.elemwise.add(first, last)
 
-        given = switch_is("positions", "given")
+        given = fact.switch("positions", "given")
 
         # Video positions: pixel-space midpoint (time in seconds) scaled to [-pi/2, pi/2].
         v_stated = vid.on(given).input("positions", dtype.f32, "row", 3)
         v_rows = vid.on(~given)
-        v_cells, _ = ops.gather.split_rows(ops.conv.cells(v_rows.token_grid(patch), v_rows.positions(), 0), 3)
-        v_t, v_hw = ops.gather.split_rows(v_cells, 1)
+        v_cells, _ = ops.gather.split_cols(ops.conv.cells(v_rows.token_grid(patch), v_rows.positions(), 0), 3)
+        v_t, v_hw = ops.gather.split_cols(v_cells, 1)
         v_span = causal_mid(v_t, video_t, s.video_start, s.video_end)
-        fps = ops.gather.gather_rows(v_rows.input("fps", dtype.f32, "lane", 1), v_rows.request_of_token())
-        v_t = add_bias(s.minus_half_pi, ops.elemwise.mul_scalar(f32(0.5 * half_pi * 2.0 / rope_base_t), ops.elemwise.div(v_span, fps)))
-        v_hw = add_bias(s.hw_bias, ops.elemwise.mul_scalar(f32(half_pi * 2.0 * float(video_s) / rope_base_hw), v_hw))
+        fps = ops.gather.rows(v_rows.input("fps", dtype.f32, "lane", 1), v_rows.request_of_token())
+        v_t = add_bias(s.minus_half_pi, ops.elemwise.scale(f32(0.5 * half_pi * 2.0 / rope_base_t), ops.elemwise.div(v_span, fps)))
+        v_hw = add_bias(s.hw_bias, ops.elemwise.scale(f32(half_pi * 2.0 * float(video_s) / rope_base_hw), v_hw))
         v_pos = merge([v_stated, ops.gather.concat_cols([v_t, v_hw])])
 
         # Audio positions: latent frame midpoint in seconds scaled to [-pi/2, pi/2].
         a_stated = aud.on(given).input("audio_positions", dtype.f32, "row", 1)
         a_rows = aud.on(~given)
-        a_f, _ = ops.gather.split_rows(ops.conv.cells(a_rows.token_grid(patch), a_rows.positions(), 0), 1)
+        a_f, _ = ops.gather.split_cols(ops.conv.cells(a_rows.token_grid(patch), a_rows.positions(), 0), 1)
         a_span = causal_mid(a_f, audio_comp, s.audio_start, s.audio_end)
-        a_pos = merge([a_stated, add_bias(s.minus_half_pi, ops.elemwise.mul_scalar(f32(0.5 * audio_hop * half_pi * 2.0 / rope_base_t), a_span))])
+        a_pos = merge([a_stated, add_bias(s.minus_half_pi, ops.elemwise.scale(f32(0.5 * audio_hop * half_pi * 2.0 / rope_base_t), a_span))])
 
         vg = struct(lanes = vid.request_of_token(), positions = v_pos, perm = vid.row_permutation(), csr = vid.group_indptr())
         ag = struct(lanes = aud.request_of_token(), positions = a_pos, perm = aud.row_permutation(), csr = aud.group_indptr())
         cg = struct(lanes = ctx.request_of_token(), perm = ctx.row_permutation(), csr = ctx.group_indptr())
         acg = struct(lanes = actx.request_of_token(), perm = actx.row_permutation(), csr = actx.group_indptr())
-        v_time, _ = ops.gather.split_rows(vg.positions, 1)
+        v_time, _ = ops.gather.split_cols(vg.positions, 1)
 
         mods_v = s.video(vid.input("timestep", dtype.f32, "lane", 1))
         mods_a = s.audio(aud.input("timestep", dtype.f32, "lane", 1))
@@ -461,7 +461,7 @@ def text_proj(in_dim, out_dim, hidden, banks):
     )
 
     def forward(s, x):
-        return add_bias(s.bias, ops.elemwise.mul_scalar(rescale, s.w(x)))
+        return add_bias(s.bias, ops.elemwise.scale(rescale, s.w(x)))
 
     return module(s, forward)
 
@@ -593,7 +593,7 @@ def model(c, deploy):
         switch("reading", (["text"] if s.te != None else []) + ["denoise"] + (["vae.decode"] if s.vae != None else []))
         switch("stream", ["latents", "audio", "context", "audio_context"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))

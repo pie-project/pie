@@ -5,7 +5,7 @@
 
 load("//lib/attn.poem", "attend_mla", "mla_latents")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add", _res_blend = "res_blend")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "causal_conv", "layernorm", "rmsnorm")
 load("//lib/norm.poem", "rmsnorm_gated_by")
@@ -522,11 +522,11 @@ def moe_mlp(c, num_experts, top_k, weights, experts):
             )
 
         def run_routed(z):
-            gate = ops.linear.moe_matmul_select(z, s.gate, routes, top_k)
-            up = ops.linear.moe_matmul_select(z, s.up, routes, top_k)
+            gate = ops.linear.indexed_matmul(z, s.gate, routes, top_k)
+            up = ops.linear.indexed_matmul(z, s.up, routes, top_k)
             act = glu(gate, gating.situ(c.situ_beta, up_cap = c.situ_cap), up = up)
-            return ops.linear.moe_weighted_sum(
-                ops.linear.moe_matmul_select(act, s.down, routes, top_k),
+            return ops.linear.weighted_sum(
+                ops.linear.indexed_matmul(act, s.down, routes, top_k),
                 scores,
             )
 
@@ -554,7 +554,6 @@ def decoder_layer(l, c, is_mla, num_experts, top_k, weights, experts, kv_dt):
         if l >= c.dense_layers
         else situ_mlp(c.hidden, c.dense_inter, weights, c.situ_beta, c.situ_cap)
     )
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         res_blend = res_blend(c.hidden, weights, c.norm_eps) if blend_at else None,
         mlp_res = res_blend(c.hidden, weights, c.norm_eps) if every else None,
@@ -562,11 +561,10 @@ def decoder_layer(l, c, is_mla, num_experts, top_k, weights, experts, kv_dt):
         mixer_norm = rmsnorm(c.hidden, weights, eps = c.norm_eps),
         mlp_norm = rmsnorm(c.hidden, weights, eps = c.norm_eps),
         mlp = mlp,
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = residual_lora(c.hidden),
     )
 
-    def forward(s, carried, inputs, routes):
+    def forward(s, carried, inputs):
         y, blocks = carried
 
         # The sublayer input: under `every`, a blend of the closed blocks and
@@ -591,7 +589,7 @@ def decoder_layer(l, c, is_mla, num_experts, top_k, weights, experts, kv_dt):
 
         x = s.mixer_norm(h)
         o = s.mixer(x, inputs)
-        o = apply_lora(x, o, s, routes)
+        o = s.lora(x, o)
         y = o if fresh else residual_add(o, y)
 
         h = s.mlp_res(y, blocks) if s.mlp_res != None and blocks else y
@@ -638,15 +636,14 @@ def model(c, deploy):
         if has_mla:
             ops.attn.mla_plan(inputs, c.mla_heads, c.kv_lora_rank)
         y = s.embed(inputs.tokens())
-        routes = inputs.adapter_routes()
 
         blocks = []
         for layer in s.layers:
-            y, blocks = layer((y, blocks), inputs, routes)
+            y, blocks = layer((y, blocks), inputs)
         if s.output_res != None and blocks:
             y = s.output_res(y, blocks)
         x = s.final_norm(y)
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

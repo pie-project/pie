@@ -154,7 +154,7 @@ impl Shape {
             .values
             .iter()
             .map(|decl| match decl.def {
-                Def::Op(UNCLAIMED) => Kind::Any,
+                Def::Op(UNCLAIMED) | Def::Input(poem_ir::RuntimeInput::AdapterRoutes) => Kind::Any,
                 Def::Op(_) => Kind::Computed,
                 Def::Weight(_) | Def::Bank(_) => Kind::Weight,
                 Def::Cache(_) => Kind::Cache,

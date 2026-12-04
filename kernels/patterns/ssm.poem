@@ -30,7 +30,7 @@ def _pat_gdn_step(p):
     p.free("width")
     p.free("widths")
     qkvz = p.rows("qkvz", 4 * W)
-    qkv, z = ops.gather.split_rows(qkvz, W)
+    qkv, z = ops.gather.split_cols(qkvz, W)
     p.export("qkv", qkv)
     p.export("z", z)
     conv = ops.ssm.causal_conv1d_dilated(

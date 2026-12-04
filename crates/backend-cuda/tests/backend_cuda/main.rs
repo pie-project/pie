@@ -68,6 +68,8 @@ mod a_no_kernels_floor_matches_cpu_oracle_gate_b;
 mod a_nucleus_cut_agrees_with_the_host_interpreter;
 mod a_padded_row_writes_nothing;
 #[cfg(feature = "cuda")]
+mod a_peft_cover_and_many_adapters_match_cpu;
+#[cfg(feature = "cuda")]
 mod a_pie_kernels_pack_and_no_kernels_floor_match_on_gpu;
 mod a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate;
 #[cfg(feature = "cuda")]

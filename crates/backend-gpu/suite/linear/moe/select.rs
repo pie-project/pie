@@ -392,7 +392,7 @@ mod batched {
                     g.run(|c| {
                         let ran = select::matmul_select_batched(
                             c,
-                            "linear.moe_select",
+                            "linear.indexed_matmul",
                             xt,
                             bank,
                             bias,

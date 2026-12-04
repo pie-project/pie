@@ -17,7 +17,7 @@ impl DispatchLinear for Run<'_> {
         // leading layers in a miniature that keeps a few experts): every
         // select skips that route, and its row lands zero, as on CUDA, so
         // DeepSeek's plain sum of the routes adds nothing for it.
-        if let Linear::MoeSelect { routes, y, .. } = op
+        if let Linear::IndexedMatmul { routes, y, .. } = op
             && let Some(experts) = self.hash_experts(*routes)
         {
             let routes = self.tensor(*routes);
@@ -80,16 +80,14 @@ impl Run<'_> {
 
     fn linear(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
-            Linear::Matmul { .. } | Linear::RelBias { .. } | Linear::LoraCorrect { .. } => {
-                self.linear_matmul(op)
-            }
+            Linear::Matmul { .. } | Linear::RelBias { .. } => self.linear_matmul(op),
             Linear::BatchedMatmul { .. } => {
                 Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
             }
             Linear::MoeRoute { .. } | Linear::GroupRoutes { .. } => self.linear_moe_route(op),
-            Linear::MoeSelect { .. } => self.linear_moe_select(op),
+            Linear::IndexedMatmul { .. } => self.linear_moe_select(op),
             Linear::MatmulGrouped { .. } => self.linear_moe_grouped(op),
-            Linear::MoeCombine { .. } => self.linear_moe_combine(op),
+            Linear::WeightedSum { .. } => self.linear_moe_combine(op),
         }
     }
 
@@ -304,22 +302,6 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::LoraCorrect {
-                x,
-                bank_a,
-                bank_b,
-                routes,
-                y: _,
-                y_out,
-            } => linear::lora::correct(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*bank_a),
-                self.tensor(*bank_b),
-                self.tensor(*routes),
-                &mut self.tensor(*y_out),
-                self.segments(),
-            ),
             _ => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }
@@ -640,7 +622,7 @@ impl Run<'_> {
     /// The selected experts' product over their routes.
     fn linear_moe_select(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -651,7 +633,7 @@ impl Run<'_> {
                 quantized: true,
                 ..
             } => {
-                const OP: &str = "linear.moe_select";
+                const OP: &str = "linear.indexed_matmul";
                 // The routes' rows read x's rows, so x's rows are what quantize.
                 // An fp8 bank (f32 factors) reads e4m3 rows under f32 scales
                 // a 1x128 block; any other bank, ue8m0 ones.
@@ -681,7 +663,7 @@ impl Run<'_> {
             }
             // Legs the pack left apart: the packed forms over a gate and an
             // up plane, an unclamped SwiGLU clamped at the largest finite f32.
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -691,6 +673,15 @@ impl Run<'_> {
                 quant: None,
                 ..
             } => {
+                if self.is_adapter_bank(*bank) {
+                    return linear::lora::bank_select(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*bank),
+                        self.tensor(*routes),
+                        &mut self.tensor(*y),
+                    );
+                }
                 let (bank, experts) = self.expert_bank(*bank);
                 linear::moe::matmul_select(
                     self.ctx(),
@@ -701,7 +692,7 @@ impl Run<'_> {
                     experts,
                 )
             }
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 bias: Some(bias),
@@ -731,7 +722,7 @@ impl Run<'_> {
                     experts,
                 )
             }
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -745,7 +736,7 @@ impl Run<'_> {
                 self.select_quant(x, *bank, *routes, *y)
             }
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => {
+            Linear::IndexedMatmul { .. } => {
                 Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
             }
             _ => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
@@ -841,7 +832,7 @@ impl Run<'_> {
     /// expert's sigmoid gate.
     fn linear_moe_combine(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
-            Linear::MoeCombine {
+            Linear::WeightedSum {
                 routed,
                 shared: Some(shared),
                 y,
@@ -852,7 +843,7 @@ impl Run<'_> {
                     && (self.tensor(*shared).ptr & 15) == 0
                     && (self.tensor(*y).ptr & 15) == 0;
                 if self.try_linear_primitive(
-                    "linear.moe_combine",
+                    "linear.weighted_sum",
                     vec![Some(*routed), None, Some(*shared)],
                     vec![Some(*y)],
                     vec![poem_ir::BoundAttr::Bool(aligned16)],
@@ -867,7 +858,7 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::MoeCombine {
+            Linear::WeightedSum {
                 routed,
                 weights: Some(weights),
                 y,
@@ -877,7 +868,7 @@ impl Run<'_> {
                 let aligned16 =
                     (self.tensor(*routed).ptr & 15) == 0 && (self.tensor(*y).ptr & 15) == 0;
                 if self.try_linear_primitive(
-                    "linear.moe_combine",
+                    "linear.weighted_sum",
                     vec![Some(*routed), Some(*weights), None],
                     vec![Some(*y)],
                     vec![poem_ir::BoundAttr::Bool(aligned16)],
@@ -893,7 +884,7 @@ impl Run<'_> {
                 )
             }
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => {
+            Linear::WeightedSum { .. } => {
                 Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
             }
             _ => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
@@ -1012,7 +1003,7 @@ impl Run<'_> {
         routes: ValueId,
         y: ValueId,
     ) -> Result<(), crate::kernels_cuda::Error> {
-        let (q, act_scales) = self.fp8_quantized("linear.moe_select", x, false)?;
+        let (q, act_scales) = self.fp8_quantized("linear.indexed_matmul", x, false)?;
         let x = self.tensor(x);
         let (codes, scales, biases) = self.planes(bank);
         let routes = self.tensor(routes);
@@ -1214,7 +1205,7 @@ impl Run<'_> {
         biases: Option<Tensor>,
         routes: Tensor,
     ) -> Result<Option<StagedExperts>, crate::kernels_cuda::Error> {
-        const OP: &str = "linear.moe_select";
+        const OP: &str = "linear.indexed_matmul";
         if routes.rows == 0 || !crate::device::alloc::is_host_pointer(codes.ptr) {
             return Ok(None);
         }

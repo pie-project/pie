@@ -41,7 +41,7 @@ use crate::kernels_slang::Tensor;
 use crate::kernels_slang::linear::moe::select::ExpertTable;
 use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
-use poem_ir::{Def, Dtype, Linear, Operands, Operation, ParamSource, Trace};
+use poem_ir::{Def, Dtype, Linear, Operands, Operation, Trace};
 
 use crate::backend::{Buffer as _, Context as _, Frame as _, GpuApi};
 use crate::error::{Fault, Result};
@@ -74,7 +74,7 @@ pub fn streamed(trace: &Trace) -> Vec<usize> {
         inputs.clear();
         node.op.inputs(&mut inputs);
         let tabled: Vec<poem_ir::ValueId> = match &node.op {
-            Operation::Linear(Linear::MoeSelect {
+            Operation::Linear(Linear::IndexedMatmul {
                 bank,
                 bias,
                 quant: None,
@@ -115,7 +115,7 @@ pub fn streamed(trace: &Trace) -> Vec<usize> {
         .filter(|&at| {
             let p = lead[at];
             matches!(classes[at], Residency::Expert(_))
-                && trace.params[at].source == ParamSource::Checkpoint
+                && true
                 && trace.params[at].shape.len() >= 2
                 && leads_read[p]
                 && !refused[p]

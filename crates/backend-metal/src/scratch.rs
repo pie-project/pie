@@ -206,7 +206,7 @@ impl Scratch {
                 continue;
             };
             match op {
-                Linear::MoeSelect {
+                Linear::IndexedMatmul {
                     x,
                     routes,
                     y,
@@ -215,7 +215,7 @@ impl Scratch {
                     quant: None,
                     ..
                 }
-                | Linear::MoeSelect {
+                | Linear::IndexedMatmul {
                     x,
                     routes,
                     y,
@@ -234,7 +234,7 @@ impl Scratch {
                     if tuning.moe_register()
                         && matches!(
                             op,
-                            Linear::MoeSelect {
+                            Linear::IndexedMatmul {
                                 quantized: true,
                                 ..
                             }

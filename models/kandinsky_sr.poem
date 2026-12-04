@@ -85,17 +85,17 @@ def sr_block(c, banks):
 
     def forward(s, x, step_id, lanes, positions, attention):
         mods = ops.gather.embed(step_id, s.mod_table, c.n_baked)
-        a_ss, rem = ops.gather.split_rows(mods, 2 * dim)
-        a_gate, rem = ops.gather.split_rows(rem, dim)
-        m_ss, m_gate = ops.gather.split_rows(rem, 2 * dim)
-        xb = ops.gather.embed(step_id, s.xattn_bias, c.n_baked).cast(x.dtype())
+        a_ss, rem = ops.gather.split_cols(mods, 2 * dim)
+        a_gate, rem = ops.gather.split_cols(rem, dim)
+        m_ss, m_gate = ops.gather.split_cols(rem, 2 * dim)
+        xb = ops.gather.embed(step_id, s.xattn_bias, c.n_baked).cast(x.dtype)
 
         h = modulate(layernorm_no_scale(x, c.eps), a_ss, lanes, "scale_shift")
         q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
         k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
         o = attention(q, k, s.v(h))
         x = gated_residual_add(x, a_gate, s.out(o), lanes)
-        x = residual_add(x, ops.gather.gather_rows(xb, lanes))
+        x = residual_add(x, ops.gather.rows(xb, lanes))
 
         mh = modulate(layernorm_no_scale(x, c.eps), m_ss, lanes, "scale_shift")
         ff = s.ff_out(ops.elemwise.gelu(s.ff_in(mh), True))
@@ -120,7 +120,7 @@ def denoiser(c, banks):
     def forward(s, arm):
         lanes = arm.request_of_token()
         grid, tgrid = arm.grid(), arm.token_grid(patch)
-        positions, _ = ops.gather.split_rows(ops.conv.cells(tgrid, arm.positions(), 2), 3)
+        positions, _ = ops.gather.split_cols(ops.conv.cells(tgrid, arm.positions(), 2), 3)
         step_id = arm.input("step_id", dtype.i32, "lane", 1)
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
@@ -143,7 +143,7 @@ def denoiser(c, banks):
         for b in s.blocks:
             x = b(x, step_id, lanes, positions, attention)
         temb = ops.gather.embed(step_id, s.time_table, c.n_baked)
-        mod_out = s.out_mod(ops.elemwise.silu(temb)).cast(x.dtype())
+        mod_out = s.out_mod(ops.elemwise.silu(temb)).cast(x.dtype)
         h = modulate(layernorm_no_scale(x, c.eps), mod_out, lanes, "scale_shift")
         velocity = ops.conv.unpatchify(s.out_proj(h), tgrid, patch, grid)
         output("velocity", velocity)
@@ -238,7 +238,7 @@ def vae(c):
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
         z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch)
-        z = (z.cast(dtype.f32) * (1.0 / c.vae_scale) + c.vae_shift).cast(z.dtype())
+        z = (z.cast(dtype.f32) * (1.0 / c.vae_scale) + c.vae_shift).cast(z.dtype)
         h = s.dec_mid(s.dec_in(z, dgrid, shape3)[0], dgrid)
         for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
             for res in stage:
@@ -256,8 +256,8 @@ def vae(c):
             if dnc != None:
                 eh, egrid = dnc(eh, egrid, shape_down)
         eh = s.enc_out(s.enc_norm(s.enc_mid(eh, egrid), egrid, True), egrid, shape3)[0]
-        mean, _ = ops.gather.split_rows(eh, c.latent_ch)
-        ez = ((mean.cast(dtype.f32) - c.vae_shift) * c.vae_scale).cast(mean.dtype())
+        mean, _ = ops.gather.split_cols(eh, c.latent_ch)
+        ez = ((mean.cast(dtype.f32) - c.vae_shift) * c.vae_scale).cast(mean.dtype)
         output("pixels", ez, grid = egrid)
 
     return module(s, forward)
@@ -275,7 +275,7 @@ def model(c, deploy):
 
     def forward(s, inputs):
         switch("reading", ["denoise", "vae.decode", "vae.encode"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 

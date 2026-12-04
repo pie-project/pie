@@ -45,7 +45,7 @@ use poem::{
 };
 use poem_compiler::Budget;
 use poem_compiler::project::{MeshPlan, StageCut, project_all_stages};
-use poem_ir::{CommId, ParamSource};
+use poem_ir::CommId;
 
 const VOCAB: u32 = 64;
 const WIDTH: u64 = 128;
@@ -134,11 +134,7 @@ fn fnv(name: &str) -> u64 {
 
 fn write_micro_checkpoint(path: &Path, trace: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("create score-micro .zt");
-    let mut params: Vec<_> = trace
-        .params
-        .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
-        .collect();
+    let mut params: Vec<_> = trace.params.iter().collect();
     params.sort_by(|a, b| a.name.cmp(&b.name));
     for param in params {
         let count: usize = param.shape.iter().product::<u64>() as usize;

@@ -249,7 +249,7 @@ pub fn matmul_grouped(x: &Value, w: &Weight, routes: &Value, groups: u32) -> Val
 /// A routed bank's select, as the bank is stored: a bf16, f16 or f32 bank's
 /// plain, any other through its codes and factors; `bias` (a row per expert)
 /// added to each routed row where given.
-pub fn moe_matmul_select(
+pub fn indexed_matmul(
     x: &Value,
     bank: &Weight,
     routes: &Value,
@@ -266,11 +266,11 @@ pub fn moe_matmul_select(
     }
 }
 
-pub fn moe_weighted_sum(routed: &Value, weights: &Value) -> Value {
+pub fn weighted_sum(routed: &Value, weights: &Value) -> Value {
     let r = routed.rec();
     let y = r.fresh(tensor(Dim::Tokens, routed.width(), routed.dtype()));
     r.push(
-        Linear::MoeCombine {
+        Linear::WeightedSum {
             routed: routed.id(),
             weights: Some(weights.id()),
             y: y.id(),
@@ -283,11 +283,11 @@ pub fn moe_weighted_sum(routed: &Value, weights: &Value) -> Value {
 
 /// Each token's weighted routed rows summed, plus its `shared` row, rounded
 /// once.
-pub fn moe_sum_add(routed: &Value, shared: &Value) -> Value {
+pub fn sum_add(routed: &Value, shared: &Value) -> Value {
     let r = routed.rec();
     let y = r.fresh(tensor(Dim::Tokens, routed.width(), routed.dtype()));
     r.push(
-        Linear::MoeCombine {
+        Linear::WeightedSum {
             routed: routed.id(),
             shared: Some(shared.id()),
             y: y.id(),
@@ -298,27 +298,42 @@ pub fn moe_sum_add(routed: &Value, shared: &Value) -> Value {
     y
 }
 
-pub fn lora_correct(
-    x: &Value,
-    bank_a: &Weight,
-    bank_b: &Weight,
-    routes: &Value,
-    y: &Value,
-) -> Value {
-    let r = x.rec();
-    let y_out = r.fresh(y.ty().clone());
+/// `act . bank^T` over a per-request adapter weight bank (`Def::Bank`),
+/// indexed by the trace's implicit `RuntimeInput::AdapterRoutes` refined to
+/// `act`'s guard.
+pub fn adapter_matmul(act: &Value, bank: &AdapterWeight) -> Value {
+    assert_eq!(
+        bank.shape.len(),
+        2,
+        "`{}` is {:?}; `ops.linear.matmul` reads a 2D `[out_dim, in_dim]` adapter bank",
+        bank.name,
+        bank.shape,
+    );
+    assert_eq!(
+        bank.shape[1],
+        act.width(),
+        "`{}` contracts over {} and the input is {}-wide",
+        bank.name,
+        bank.shape[1],
+        act.width(),
+    );
+    let r = act.rec();
+    let routes = r.adapter_routes_for(act);
+    let y = r.fresh(tensor(act.rows(), bank.shape[0], act.dtype()));
     r.push(
-        Linear::LoraCorrect {
-            x: x.id(),
-            bank_a: r.weight(bank_a),
-            bank_b: r.weight(bank_b),
+        Linear::IndexedMatmul {
+            x: act.id(),
+            bank: r.adapter_bank(bank),
             routes: routes.id(),
             y: y.id(),
-            y_out: y_out.id(),
+            bias: None,
+            input_scales: None,
+            quantized: false,
+            quant: None,
         },
-        &[x, routes, y],
+        &[act, &routes],
     );
-    y_out.everywhere()
+    y
 }
 
 /// A select's two lowerings, for a pattern that names the one it matches.
@@ -330,7 +345,7 @@ pub mod select {
         let r = x.rec();
         let y = r.fresh(tensor(Dim::TokensTimes(top_k), bank.dim(1), x.dtype()));
         r.push(
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x: x.id(),
                 bank: r.weight(bank),
                 routes: routes.id(),
@@ -352,7 +367,7 @@ pub mod select {
         let y = r.fresh(tensor(Dim::TokensTimes(top_k), bank.dim(1), x.dtype()));
         match bank.act {
             None => r.push(
-                Linear::MoeSelect {
+                Linear::IndexedMatmul {
                     x: x.id(),
                     bank: r.weight(bank),
                     routes: routes.id(),
@@ -365,7 +380,7 @@ pub mod select {
                 &[x, routes],
             ),
             Some(quant) => r.push(
-                Linear::MoeSelect {
+                Linear::IndexedMatmul {
                     x: x.id(),
                     bank: r.weight(bank),
                     routes: routes.id(),
@@ -386,7 +401,7 @@ pub mod select {
         let r = x.rec();
         let y = r.fresh(tensor(Dim::TokensTimes(top_k), bank.dim(1), x.dtype()));
         r.push(
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x: x.id(),
                 bank: r.weight(bank),
                 bias: Some(r.weight(bias)),

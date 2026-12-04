@@ -17,7 +17,7 @@ use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{LoadPlan, StorageTarget, compile, compile_streaming};
 use checkpoint::types::{ScaleForm, TensorId};
-use poem_ir::{Dtype, ParamSource, Trace};
+use poem_ir::{Dtype, Trace};
 
 use crate::device::Buffer;
 use crate::error::{Fault, Result};
@@ -32,11 +32,18 @@ pub struct AdapterPlane<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Maximum concurrent active adapter ids addressed by each bank's device
+/// pointer table (`u64[ADAPTER_IDS]`, one pointer per adapter id into dynamic
+/// `SlotRole::Adapter` slab slots or owned adapter buffers).
+pub const ADAPTER_IDS: u32 = 256;
+
 #[derive(Debug)]
 pub struct Weights {
     store: Buffer,
     table: WeightTable,
     banks: BTreeMap<String, Bank>,
+    adapter_banks: BTreeMap<String, AdapterBank>,
+    adapter_zero: Option<Buffer>,
     experts: Option<crate::experts::Tier>,
     from_cache: bool,
     decoded: Vec<Buffer>,
@@ -44,6 +51,20 @@ pub struct Weights {
     /// device's profile, so a later load measures nothing.
     landing: Option<profile::rates::Landing>,
     places: Vec<Place>,
+}
+
+#[derive(Debug)]
+struct AdapterBank {
+    /// Device buffer holding `ADAPTER_IDS` `u64` pointers (one per active
+    /// adapter id), initialized to `adapter_zero.ptr()`.
+    table_buf: Buffer,
+    /// Owned per-adapter plane buffers allocated via `register_adapter` (when
+    /// not backed by `SlotRole::Adapter` pool chunks).
+    owned_slots: BTreeMap<u32, Buffer>,
+    slot: u64,
+    rows: u64,
+    cols: u64,
+    elem: u64,
 }
 
 pub(crate) fn decodes_at_load(param: &poem_ir::Param) -> bool {
@@ -75,34 +96,61 @@ struct Bank {
 
 pub use poem_exec::adapter::BankSeat;
 
-fn banks(trace: &Trace, places: &[Place]) -> BTreeMap<String, Bank> {
-    trace
-        .params
-        .iter()
-        .zip(places)
-        .filter(|(param, _)| param.source == ParamSource::Registered)
-        .map(|(param, place)| {
-            let adapters =
-                u32::try_from(param.shape.first().copied().unwrap_or(0)).unwrap_or(u32::MAX);
-            let slot = if adapters == 0 {
-                0
-            } else {
-                place.bytes / u64::from(adapters)
-            };
-            let (rows, cols) = rectangle(param.shape.get(1..).unwrap_or(&[]));
-            (
-                param.name.clone(),
-                Bank {
-                    offset: place.offset,
-                    adapters,
-                    slot,
-                    rows,
-                    cols,
-                    elem: poem_compiler::arena::elem_bytes(param.dtype).unwrap_or(0),
-                },
-            )
-        })
-        .collect()
+type BuiltAdapterBanks = (BTreeMap<String, AdapterBank>, Option<Buffer>, Vec<Tensor>);
+
+fn build_adapter_banks(trace: &Trace, stream: *mut core::ffi::c_void) -> Result<BuiltAdapterBanks> {
+    if trace.banks.is_empty() {
+        return Ok((BTreeMap::new(), None, Vec::new()));
+    }
+    let mut max_slot = 0u64;
+    let mut meta: Vec<(String, u64, u64, u64, u64, Dtype)> = Vec::with_capacity(trace.banks.len());
+    for bank in &trace.banks {
+        let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
+        let (rows, cols) = match bank.shape.as_slice() {
+            [dim] => (1, *dim),
+            [r, c] => (*r, *c),
+            [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
+            [] => (0, 0),
+        };
+        let slot = rows.saturating_mul(cols).saturating_mul(elem);
+        max_slot = max_slot.max(slot);
+        meta.push((bank.name.clone(), slot, rows, cols, elem, bank.dtype));
+    }
+    let zero_buf = Buffer::zeroed_on(stream, usize::try_from(max_slot.max(256)).unwrap_or(256))?;
+    let zero_ptr = zero_buf.ptr();
+    let mut init_ptrs = Vec::with_capacity(ADAPTER_IDS as usize * 8);
+    for _ in 0..ADAPTER_IDS {
+        init_ptrs.extend_from_slice(&zero_ptr.to_le_bytes());
+    }
+    let mut map = BTreeMap::new();
+    let mut tables = Vec::with_capacity(trace.banks.len());
+    for (name, slot, rows, cols, elem, dtype) in meta {
+        let mut table_buf = Buffer::zeroed_on(stream, init_ptrs.len())?;
+        table_buf.write(0, &init_ptrs)?;
+        let handle = Tensor::new(
+            table_buf.ptr(),
+            u32::try_from(rows).unwrap_or(u32::MAX),
+            u32::try_from(cols).unwrap_or(u32::MAX),
+            dtype,
+        );
+        tables.push(handle);
+        map.insert(
+            name,
+            AdapterBank {
+                table_buf,
+                owned_slots: BTreeMap::new(),
+                slot,
+                rows,
+                cols,
+                elem,
+            },
+        );
+    }
+    Ok((map, Some(zero_buf), tables))
+}
+
+fn banks(_trace: &Trace, _places: &[Place]) -> BTreeMap<String, Bank> {
+    BTreeMap::new()
 }
 
 pub fn device_demand(trace: &Trace) -> Result<u64> {
@@ -216,9 +264,7 @@ fn restore_from_checkpoint(
     let mut transfers = Vec::with_capacity(places.len());
     let mut device_params = Vec::with_capacity(places.len());
     for (param, place) in places.iter().enumerate() {
-        if place.reserved == 0
-            || trace.params.get(param).map(|p| p.source) != Some(ParamSource::Checkpoint)
-        {
+        if place.reserved == 0 || trace.params.get(param).is_none() {
             continue;
         }
         let id = u32::try_from(param).unwrap_or(u32::MAX);
@@ -766,7 +812,7 @@ impl Weights {
         let mut table = Vec::with_capacity(places.len());
         let mut decoded: Vec<Buffer> = Vec::new();
         for (at, place) in places.iter().enumerate() {
-            if !landed[at] && trace.params[at].source == ParamSource::Checkpoint {
+            if !landed[at] {
                 return Err(Fault::Param {
                     name: trace.params[at].name.clone(),
                     why: "is a plan param the load contract never published",
@@ -847,6 +893,7 @@ impl Weights {
         }
         #[cfg(feature = "cuda")]
         lay_tile_banks(trace, &mut table, &mut decoded, stream)?;
+        let (adapter_banks, adapter_zero, adapter_tables) = build_adapter_banks(trace, stream)?;
         Ok(Weights {
             store,
             table: WeightTable(
@@ -855,8 +902,11 @@ impl Weights {
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
+                adapter_tables,
             ),
             banks: banks(trace, &places),
+            adapter_banks,
+            adapter_zero,
             experts,
             from_cache,
             decoded,
@@ -1207,7 +1257,7 @@ impl Weights {
         // (the copy's) or 1x32 (MXFP8, which the copy's selects read at 1x128).
         use poem_ir::{ActQuant, Def, Linear, Operation};
         let w128 = |op: &Linear| match op {
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 bank,
                 quant: Some(ActQuant::E4m3 { gran: 32 | 128 }),
                 ..
@@ -1313,7 +1363,7 @@ impl Weights {
         // A bf16-activation select's bank, or one whose release quantizes its rows: Hopper has no
         // tcgen05 GEMM, and reads those against bf16 rows too (`select_a16`).
         let a16 = |op: &Linear| match op {
-            Linear::MoeSelect { bank, .. } => Some(*bank),
+            Linear::IndexedMatmul { bank, .. } => Some(*bank),
             _ => None,
         };
         // A select whose product a GLU reads is a gate-up leg; the rest are
@@ -1325,7 +1375,7 @@ impl Weights {
             })
             .collect();
         let gate_up = |op: &Linear| match op {
-            Linear::MoeSelect { y, .. } => down_too || glu_in.contains(y),
+            Linear::IndexedMatmul { y, .. } => down_too || glu_in.contains(y),
             _ => false,
         };
         let mut read = std::collections::BTreeSet::new();
@@ -1468,6 +1518,52 @@ impl Weights {
         id: u32,
         planes: &[AdapterPlane<'_>],
     ) -> Result<()> {
+        if !self.adapter_banks.is_empty() {
+            for plane in planes {
+                let bank = self
+                    .adapter_banks
+                    .get(plane.bank)
+                    .ok_or_else(|| Fault::Adapter {
+                        bank: plane.bank.to_string(),
+                        why: "is not an adapter bank this plan declares".to_string(),
+                    })?;
+                if id >= ADAPTER_IDS {
+                    return Err(Fault::Adapter {
+                        bank: plane.bank.to_string(),
+                        why: format!(
+                            "adapter pointer table seats {ADAPTER_IDS} active ids and this \
+                             registration is id {id}"
+                        ),
+                    });
+                }
+                if plane.bytes.len() as u64 != bank.slot {
+                    return Err(Fault::Adapter {
+                        bank: plane.bank.to_string(),
+                        why: format!(
+                            "seats {} bytes per adapter and this plane carries {}",
+                            bank.slot,
+                            plane.bytes.len()
+                        ),
+                    });
+                }
+            }
+            crate::device::ctx::sync(stream)?;
+            for plane in planes {
+                let bank = self.adapter_banks.get_mut(plane.bank).expect("checked");
+                let slot_bytes = usize::try_from(bank.slot).unwrap_or(0).max(1);
+                let buf = match bank.owned_slots.entry(id) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert(Buffer::zeroed_on(stream, slot_bytes)?)
+                    }
+                };
+                buf.write(0, plane.bytes)?;
+                let ptr = buf.ptr();
+                bank.table_buf
+                    .write(u64::from(id) * 8, &ptr.to_le_bytes())?;
+            }
+            return Ok(());
+        }
         for plane in planes {
             let bank = self.banks.get(plane.bank).ok_or_else(|| Fault::Adapter {
                 bank: plane.bank.to_string(),
@@ -1509,6 +1605,35 @@ impl Weights {
         Ok(())
     }
 
+    /// Points adapter `id` in `bank_name`'s device pointer table at `device_ptr`
+    /// (a `SlotRole::Adapter` pool slot address), or back at the zero plane when
+    /// `None`.
+    pub fn point_adapter(
+        &mut self,
+        bank_name: &str,
+        id: u32,
+        device_ptr: Option<u64>,
+    ) -> Result<()> {
+        if id >= ADAPTER_IDS {
+            return Err(Fault::Adapter {
+                bank: bank_name.to_string(),
+                why: format!("adapter id {id} past table ceiling {ADAPTER_IDS}"),
+            });
+        }
+        let zero_ptr = self.adapter_zero.as_ref().map_or(0, Buffer::ptr);
+        let bank = self
+            .adapter_banks
+            .get_mut(bank_name)
+            .ok_or_else(|| Fault::Adapter {
+                bank: bank_name.to_string(),
+                why: "is not an adapter bank this plan declares".to_string(),
+            })?;
+        let ptr = device_ptr.unwrap_or(zero_ptr);
+        bank.table_buf
+            .write(u64::from(id) * 8, &ptr.to_le_bytes())?;
+        Ok(())
+    }
+
     pub fn unreloadable(&self, trace: &Trace) -> Option<&'static str> {
         let table = &self.table;
         if self.experts.is_some() {
@@ -1542,10 +1667,10 @@ impl Weights {
             return Some("lays quantized scales in its products' own order at load");
         }
         if cfg!(feature = "rocm")
-            && trace.params.iter().any(|param| {
-                param.source == ParamSource::Checkpoint
-                    && !matches!(param.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
-            })
+            && trace
+                .params
+                .iter()
+                .any(|param| true && !matches!(param.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32))
         {
             return Some("serves quantized planes, which the HIP build reorders at load");
         }
@@ -1572,7 +1697,7 @@ impl Weights {
             .iter()
             .zip(&self.places)
             .map(|(param, place)| {
-                (param.source == ParamSource::Checkpoint && place.reserved > 0).then_some(Held {
+                (place.reserved > 0).then_some(Held {
                     name: &param.name,
                     shape: &param.shape,
                     bytes: place.bytes,
@@ -1599,6 +1724,13 @@ impl Weights {
 
     #[must_use]
     pub fn banks(&self) -> Vec<(&str, u32, u64)> {
+        if !self.adapter_banks.is_empty() {
+            return self
+                .adapter_banks
+                .iter()
+                .map(|(name, bank)| (name.as_str(), ADAPTER_IDS, bank.slot))
+                .collect();
+        }
         self.banks
             .iter()
             .map(|(name, bank)| (name.as_str(), bank.adapters, bank.slot))
@@ -1607,6 +1739,20 @@ impl Weights {
 
     #[must_use]
     pub fn seats(&self) -> Vec<BankSeat> {
+        if !self.adapter_banks.is_empty() {
+            return self
+                .adapter_banks
+                .iter()
+                .map(|(name, bank)| BankSeat {
+                    name: name.clone(),
+                    adapters: ADAPTER_IDS,
+                    slot: bank.slot,
+                    rows: bank.rows,
+                    cols: bank.cols,
+                    elem: bank.elem,
+                })
+                .collect();
+        }
         self.banks
             .iter()
             .map(|(name, bank)| BankSeat {
@@ -1622,6 +1768,9 @@ impl Weights {
 
     #[must_use]
     pub fn adapter_seats(&self) -> u32 {
+        if !self.adapter_banks.is_empty() {
+            return ADAPTER_IDS;
+        }
         self.banks
             .values()
             .map(|bank| bank.adapters)
@@ -1801,7 +1950,7 @@ fn act_quant_banks(trace: &Trace) -> BTreeMap<usize, u32> {
             logits: false,
             ..
         }
-        | Linear::MoeSelect {
+        | Linear::IndexedMatmul {
             bank: w,
             bias: None,
             quantized: true,
@@ -1860,7 +2009,7 @@ fn share_input_scales(
 ) -> Result<()> {
     use poem_ir::{ActQuant, Def, Linear, Operation};
     let scales_of = |op: &Linear| match op {
-        Linear::MoeSelect {
+        Linear::IndexedMatmul {
             quant: Some(ActQuant::Nvfp4),
             input_scales: Some(s),
             bias: None,

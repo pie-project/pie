@@ -5,20 +5,20 @@
 # desugaring.
 
 def _fill_inv(like, denom):
-    return like.fill_any() if like.is_pattern() else like.fill(1.0 / denom)
+    return pattern.fill_any(like) if pattern.is_pattern(like) else fill_like(like, 1.0 / denom)
 
 def _rmsnorm_inner(x, weight, plus_one, head_dim, eps):
     xf = x.cast(dtype.f32)
     sq = xf * xf
     if head_dim == None:
-        ss, denom = sq.sum_row(), x.width()
+        ss, denom = sq.sum_row(), x.width
     else:
         ss, denom = sq.sum_head(head_dim), head_dim
     out = xf * (ss * _fill_inv(ss, denom) + eps).rsqrt()
     if weight != None:
-        scaled = out * x.weight(weight)
+        scaled = out * weight
         out = (out + scaled) if plus_one else scaled
-    return out.cast(x.dtype())
+    return out.cast(x.dtype)
 
 def rmsnorm(x, weight, eps):
     """Row-wise RMSNorm with multiplicative gain `weight`."""
@@ -46,13 +46,13 @@ def rmsnorm_grouped_plus_one(x, weight, group, eps):
 
 def rmsnorm_gated(x, gate, weight, head_dim, eps, act):
     """Per-head/row RMSNorm gated by `act(gate)` (`"silu"` or `"sigmoid"`)."""
-    d = x.width() if head_dim == 0 else head_dim
+    d = x.width if head_dim == 0 else head_dim
     xf = x.cast(dtype.f32)
     ss = (xf * xf).sum_head(d)
     n = xf * (ss * _fill_inv(ss, d) + eps).rsqrt()
     if weight != None:
-        wv = x.weight(weight)
-        wf = wv if wv.dtype() == dtype.f32 else wv.cast(dtype.f32)
+        wv = weight
+        wf = wv if wv.dtype == dtype.f32 else wv.cast(dtype.f32)
         n = n * wf
     gf = gate.cast(dtype.f32)
     if act == "silu":
@@ -61,23 +61,23 @@ def rmsnorm_gated(x, gate, weight, head_dim, eps, act):
         g = gf.sigmoid()
     else:
         fail("rmsnorm_gated: unknown gate activation `{}`".format(act))
-    return (n * g).cast(gate.dtype())
+    return (n * g).cast(gate.dtype)
 
 def rmsnorm_gated_by(x, gate, weight, heads, eps):
     """Per-head RMSNorm gated by `sigmoid(gate)` over `heads`."""
-    return rmsnorm_gated(x, gate, weight, x.width() // heads, eps, "sigmoid")
+    return rmsnorm_gated(x, gate, weight, x.width // heads, eps, "sigmoid")
 
 def _layernorm_inner(x, weight, bias, eps):
     xf = x.cast(dtype.f32)
-    inv_w = _fill_inv(xf, x.width())
+    inv_w = _fill_inv(xf, x.width)
     d = xf - xf.sum_row() * inv_w
     var = (d * d).sum_row() * inv_w
     out = d * (var + eps).rsqrt()
     if weight != None:
-        out = out * x.weight(weight).cast(dtype.f32)
+        out = out * weight.cast(dtype.f32)
     if bias != None:
-        out = out + x.weight(bias).cast(dtype.f32)
-    return out.cast(x.dtype())
+        out = out + bias.cast(dtype.f32)
+    return out.cast(x.dtype)
 
 def layernorm_no_scale(x, eps):
     """Row-wise LayerNorm without affine weight or bias."""
@@ -89,23 +89,23 @@ def layernorm(x, weight, bias, eps):
 
 def standardize(x, bias, scale):
     """Affine standardization `(x - bias) * scale` in F32."""
-    return ((x.cast(dtype.f32) - x.weight(bias)) * x.weight(scale)).cast(x.dtype())
+    return ((x.cast(dtype.f32) - bias) * scale).cast(x.dtype)
 
 def norm_gate(x, scale, res, gate, eps, temperature, next = None, next_plus_one = True):
     """Post-norm and residual gate (`Muse Spark`), with optional fused next pre-norm."""
-    u = (x.cast(dtype.f32) * x.weight(scale).cast(dtype.f32)).cast(x.dtype()) if scale != None else x
+    u = (x.cast(dtype.f32) * scale.cast(dtype.f32)).cast(x.dtype) if scale != None else x
     uf = u.cast(dtype.f32)
     ss = (uf * uf).sum_row()
-    n = (uf * (ss * ss.fill(1.0 / x.width()) + eps).rsqrt()).cast(x.dtype())
+    n = (uf * (ss * fill_like(ss, 1.0 / x.width) + eps).rsqrt()).cast(x.dtype)
     if res == None and gate == None:
         y = n
     elif res != None and gate != None:
         nf, rf = n.cast(dtype.f32), res.cast(dtype.f32)
-        w = x.weight(gate) / nf.fill(temperature)
+        w = gate / fill_like(nf, temperature)
         beta = w.sigmoid()
         a2 = ((-w).sigmoid() * (1.0 + beta)).max(1e-3)
         alpha = a2 * a2.rsqrt()
-        y = (alpha * rf + beta * nf).cast(x.dtype())
+        y = (alpha * rf + beta * nf).cast(x.dtype)
     else:
         fail("norm_gate: `res` and `gate` must be given together")
     if next != None:
@@ -120,7 +120,7 @@ def l2_clip(x, head_dim, threshold, scale = None):
     in F32 (Inkling 2's query, key and relative-feature clips)."""
     xf = x.cast(dtype.f32)
     if scale != None:
-        xf = xf * x.weight(scale)
+        xf = xf * scale
     n = (xf * xf).sum_head(head_dim).sqrt()
     f = ((n + 1e-6).recip() * threshold).min(1.0)
-    return (xf * f).cast(x.dtype())
+    return (xf * f).cast(x.dtype)

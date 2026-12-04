@@ -61,6 +61,8 @@ const GUEST: u32 = 1 << 17;
 pub const INSTANCE: ShapeId = ShapeId(GUEST);
 /// A ring only the device reads and writes (`SlotRole::Channel`).
 pub const CHANNEL: ShapeId = ShapeId(GUEST + 1);
+/// One plane of a landed adapter (`SlotRole::Adapter`): one slot per bank.
+pub const ADAPTER: ShapeId = ShapeId(GUEST + 2);
 /// An `Instance` slot's bytes.
 pub const INSTANCE_SLOT: u64 = 4 << 10;
 /// A `Channel` slot's bytes.
@@ -106,6 +108,8 @@ pub enum Kind {
     Instance,
     /// A slot of a ring only the device reads and writes ([`CHANNEL`]).
     Channel,
+    /// A slot holding one plane of a landed adapter ([`ADAPTER`]).
+    Adapter,
     /// A piece of a record's windowed rings, a chunk's one slot ([`RING`]).
     Ring,
 }
@@ -122,6 +126,7 @@ impl Kind {
         Kind::Window(3),
         Kind::Instance,
         Kind::Channel,
+        Kind::Adapter,
         Kind::Ring,
     ];
 
@@ -143,6 +148,7 @@ impl Kind {
         match role {
             engine::chunk::SlotRole::Instance => Some(Kind::Instance),
             engine::chunk::SlotRole::Channel => Some(Kind::Channel),
+            engine::chunk::SlotRole::Adapter => Some(Kind::Adapter),
             _ => None,
         }
     }
@@ -151,7 +157,7 @@ impl Kind {
     /// by slot ref, never seated by the pool.
     #[must_use]
     pub const fn is_guest(self) -> bool {
-        matches!(self, Kind::Instance | Kind::Channel)
+        matches!(self, Kind::Instance | Kind::Channel | Kind::Adapter)
     }
 
     /// A place of its own among the kinds, for a table a kind.
@@ -164,12 +170,13 @@ impl Kind {
             Kind::Window(at) => 3 + at as usize,
             Kind::Instance => 3 + MOST_WINDOWS,
             Kind::Channel => 4 + MOST_WINDOWS,
-            Kind::Ring => 5 + MOST_WINDOWS,
+            Kind::Adapter => 5 + MOST_WINDOWS,
+            Kind::Ring => 6 + MOST_WINDOWS,
         }
     }
 
     /// The kinds [`Kind::index`] numbers.
-    pub const COUNT: usize = 6 + MOST_WINDOWS;
+    pub const COUNT: usize = 7 + MOST_WINDOWS;
 
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -180,6 +187,7 @@ impl Kind {
             Kind::Rs => "rs buffer page",
             Kind::Instance => "guest instance slot",
             Kind::Channel => "guest channel slot",
+            Kind::Adapter => "adapter plane slot",
             Kind::Ring => "ring slot",
         }
     }
@@ -335,9 +343,11 @@ pub struct Layout {
     /// its windowed rows as ring + buffer.
     pub ring: Option<RingShape>,
     pub rs: Option<RsShape>,
-    /// The guest shapes: an instance's tables, a device ring.
+    /// The guest shapes: an instance's tables, a device ring, and (when the
+    /// model declares adapter banks) adapter plane slots.
     pub instance: SlotShape,
     pub channel: SlotShape,
+    pub adapter: Option<SlotShape>,
     /// The tables the weight cache streams by their rows, a shape each.
     pub rows: Vec<RowsShape>,
     /// The routed experts the weight cache streams, a shape a layer size.
@@ -493,7 +503,7 @@ pub fn lane_ordered(trace: &poem_ir::Trace, codes: usize) -> bool {
         };
         for leg in legs {
             let x = match leg {
-                Linear::MoeSelect {
+                Linear::IndexedMatmul {
                     x,
                     bank,
                     bias: None,
@@ -604,7 +614,7 @@ fn select_bias(trace: &poem_ir::Trace, codes: usize) -> Option<Option<u32>> {
     });
     let mut found: Option<Option<u32>> = None;
     for select in selects {
-        let Linear::MoeSelect { bank, bias, .. } = select else {
+        let Linear::IndexedMatmul { bank, bias, .. } = select else {
             continue;
         };
         let (bank, bias) = (*bank, *bias);
@@ -670,7 +680,6 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
         // through the single-rank host-tier expert cache.
         if !matches!(classes[at], Residency::Expert(_))
             || param.shape.len() < 2
-            || param.source != poem_ir::ParamSource::Checkpoint
             || param.experts.is_some()
         {
             continue;
@@ -688,7 +697,7 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 continue;
             }
             match &node.op {
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     bank,
                     bias: None,
                     quantized: false,
@@ -721,7 +730,7 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 }
                 // An MXFP4 bank's biased select: its bias is the third plane
                 // its table lists.
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     bank,
                     bias: Some(_),
                     quantized: false,
@@ -735,7 +744,7 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 {
                     read = true;
                 }
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     bank,
                     bias: None,
                     quantized: true,
@@ -752,7 +761,7 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 // tcgen05 GEMMs its block-scaled mma.sync reads a held table and
                 // its bf16-activation arm a streamed one, both in the bank's
                 // row-major planes.
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     bank,
                     bias: None,
                     quantized: true,
@@ -789,10 +798,9 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 && !beside.contains(&(plane as u32))
         });
         if !unlisted
-            && companions.iter().all(|plane| {
-                matches!(classes[*plane], Residency::Expert(_))
-                    && trace.params[*plane].source == poem_ir::ParamSource::Checkpoint
-            })
+            && companions
+                .iter()
+                .all(|plane| matches!(classes[*plane], Residency::Expert(_)) && true)
         {
             out.push(at);
             out.extend(companions);
@@ -916,7 +924,6 @@ pub fn mxfp8_rows(trace: &poem_ir::Trace) -> Vec<usize> {
         if !matches!(classes[at], Residency::Rows(_))
             || param.dtype != Dtype::E4m3
             || param.shape.len() != 2
-            || param.source != poem_ir::ParamSource::Checkpoint
         {
             continue;
         }
@@ -924,7 +931,7 @@ pub fn mxfp8_rows(trace: &poem_ir::Trace) -> Vec<usize> {
             q != at
                 && lead[q] == at
                 && trace.params[q].dtype == Dtype::E8m0
-                && trace.params[q].source == poem_ir::ParamSource::Checkpoint
+                && true
                 && trace.params[q].shape.first() == param.shape.first()
         }) else {
             continue;
@@ -961,7 +968,6 @@ fn token_rows(trace: &poem_ir::Trace) -> Vec<usize> {
             matches!(classes[at], Residency::Rows(_))
                 && param.dtype == Dtype::Bf16
                 && param.shape.len() == 2
-                && param.source == poem_ir::ParamSource::Checkpoint
                 && read_only_by(trace, at, |op| {
                     matches!(op, Operation::Gather(Gather::Embed {
                         weights: None,
@@ -1464,6 +1470,23 @@ impl Layout {
                 floor: u32::try_from(slot.floor).unwrap_or(u32::MAX),
             });
         }
+        let adapter_bytes = trace
+            .banks
+            .iter()
+            .filter(|b| b.kind == poem_ir::BankKind::Adapter)
+            .map(|b| {
+                let elem = poem_compiler::arena::elem_bytes(b.dtype).unwrap_or(0);
+                let numel: u64 = b.shape.iter().copied().product();
+                numel.saturating_mul(elem)
+            })
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(256);
+        let adapter = if adapter_bytes > 0 && adapter_bytes <= chunk_bytes {
+            Some(SlotShape::guest(ADAPTER, adapter_bytes, chunk_bytes))
+        } else {
+            None
+        };
         Ok(Layout {
             chunk_bytes,
             segment_chunks: u32::try_from(segment_chunks).unwrap_or(u32::MAX).max(1),
@@ -1474,6 +1497,7 @@ impl Layout {
             rs,
             instance: SlotShape::guest(INSTANCE, INSTANCE_SLOT, chunk_bytes),
             channel: SlotShape::guest(CHANNEL, CHANNEL_SLOT, chunk_bytes),
+            adapter,
             rows,
             experts,
         })
@@ -1489,6 +1513,7 @@ impl Layout {
             Kind::Rs => self.rs.as_ref().map(|rs| &rs.slot),
             Kind::Instance => Some(&self.instance),
             Kind::Channel => Some(&self.channel),
+            Kind::Adapter => self.adapter.as_ref(),
         }
     }
 
@@ -1502,6 +1527,7 @@ impl Layout {
             .chain(self.ring.as_ref().map(|ring| &ring.slot))
             .chain(self.fixed.as_ref().map(|fixed| &fixed.slot))
             .chain([&self.instance, &self.channel])
+            .chain(self.adapter.as_ref())
     }
 
     /// The guest shape of `role`; `None` for a role that is not a guest's.

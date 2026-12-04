@@ -5,7 +5,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gating", "gelu_tanh", "glu", "moe_sigmoid_gate_add")
 load("//lib/nn.poem", "causal_conv", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")
@@ -1146,16 +1146,15 @@ def routed_moe(c, experts, top_k, experts_dt, proj_dt, gate_dt):
 
     def forward(s, x):
         routes, weights = ops.linear.moe_route(s.router(x), experts, top_k, routing.softmax())
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, routes, top_k), weights)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, top_k), weights)
         return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
 
     return module(s, forward)
 
 def decoder_layer(l, c, experts, top_k, proj, ba, experts_dt, mlp_dt, gate_dt, kv_dt, scaling, vision = False):
     """Pre-norm hybrid layer: GDN or gated attention (LoRA-adapted) + dense or routed MLP."""
-    lora_a, lora_b = lora_banks(c.hidden)
     is_attn = l % c.attn_every == c.attn_every - 1
     qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim
     s = struct(
@@ -1170,14 +1169,13 @@ def decoder_layer(l, c, experts, top_k, proj, ba, experts_dt, mlp_dt, gate_dt, k
         mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         mlp = routed_moe(c, experts, top_k, experts_dt, mlp_dt, gate_dt) if c.routed else swiglu(c.hidden, c.inter, mlp_dt),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = residual_lora(c.hidden),
     )
 
-    def forward(s, y, inputs, trunk_inputs, routes):
+    def forward(s, y, inputs, trunk_inputs):
         x = s.mixer_norm(y)
         o = s.attn(x, inputs, lanes = trunk_inputs) if s.attn != None else s.gdn(x, inputs)
-        o = apply_lora(x, o, s, routes)
+        o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -1200,10 +1198,10 @@ def mtp_drafter(c, w, kv, is_mtp, scaling):
     )
 
     def forward(s, inputs, x, logits, embed, head):
-        input_draft = inputs.on(fact.drafts())
+        input_draft = inputs.on(fact.drafts)
         plan = ops.attn.plan(input_draft, c.q_heads, c.kv_heads, c.head_dim, None)
-        hidden = x.on(fact.drafts())
-        chosen = ops.sampling.argmax([logits.on(fact.drafts())])
+        hidden = x.on(fact.drafts)
+        chosen = ops.sampling.argmax([logits.on(fact.drafts)])
         e = embed(chosen)
         if s.pre_fc != None:
             e = s.pre_fc.embedding(e)
@@ -1312,7 +1310,7 @@ def dflash_selector(hidden, vocab, readout, w):
         unary, cand = ops.sampling.top_k(dlogits, readout.top_k)
         hb = read.on(block_draft)
         hp = s.hidden_projection(hb) if s.hidden_projection != None else None
-        toks = ops.gather.gather_rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
+        toks = ops.gather.rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
         return ops.sampling.selector_walk(cand, unary, hp, toks, s.pred, s.succ, proposals_from)
 
     return module(s, forward)
@@ -1414,14 +1412,14 @@ def model(c, deploy):
         block_draft = None
         if dr != None:
             switch("block_draft", ["off", "on"])
-            block_draft = switch_is("block_draft", "on")
+            block_draft = fact.switch("block_draft", "on")
         trunk_inputs = inputs.on(~block_draft) if dr != None else inputs
 
         towered = s.tower(inputs) if s.tower != None else None
 
         y = s.embed(inputs.tokens())
         if towered != None:
-            imaged = y.on(fact.has(fact.Media))
+            imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
 
         h_block = None
@@ -1429,11 +1427,9 @@ def model(c, deploy):
             h_block = y.on(block_draft)
             y = y.on(~block_draft)
 
-        routes = inputs.adapter_routes()
-
         fused = None
         for l, layer in enumerate(s.layers):
-            y = layer(y, inputs, trunk_inputs, routes)
+            y = layer(y, inputs, trunk_inputs)
             if dr != None and l in dflash_cfg.taps:
                 part = dr.fc[dflash_cfg.taps.index(l)](y)
                 fused = part if fused == None else residual_add(part, fused)
@@ -1443,7 +1439,7 @@ def model(c, deploy):
         if dr != None:
             hb = dr(inputs, fused, h_block, block_draft)
             x = merge([hb, x])
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         logits = ops.linear.lm_head(x, head)
         if dr != None:
             block_drafter(
@@ -1459,7 +1455,7 @@ def model(c, deploy):
         if s.mtp != None:
             s.mtp(inputs, x, logits, s.embed, head)
         elif dr == None and s.layers[-1].attn != None and not c.routed:
-            proposal = logits.on(fact.drafts())
+            proposal = logits.on(fact.drafts)
             output("mtp.logits", proposal)
             output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
             draft_depth(1)

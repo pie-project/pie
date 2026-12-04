@@ -5,12 +5,15 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 
 TEMPLATE = template("chatml", stop = ["<|end_of_sentence|>", "<|im_end|>"])
-TOKENIZER = tokenizer(markers = [["<|end_of_sentence|>", "<|im_end|>"]])
+TOKENIZER = tokenizer(
+    markers = [["<|end_of_sentence|>", "<|im_end|>"]],
+    parts = {"vision": [["<image>"]]},
+)
 
 SPECS = [
     spec(
@@ -182,21 +185,20 @@ def moe_mlp(c, n_experts, top_k, dense_dt, experts_dt):
 
     def forward(s, x):
         routes, scores = ops.linear.moe_route(
-            ops.linear.matmul_f32(x, s.router),
+            s.router(x),
             n_experts,
             top_k,
             routing.softmax(),
         )
-        g = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        u = ops.linear.moe_matmul_select(x, s.up, routes, top_k)
+        g = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        u = ops.linear.indexed_matmul(x, s.up, routes, top_k)
         act = glu(g, gating.swiglu(), up = u)
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         return residual_add(routed, s.shared(x))
 
     return module(s, forward)
 
 def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
         attn = attention(c, proj_dt, kv_dt),
@@ -206,13 +208,12 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
             if l < c.dense_layers
             else moe_mlp(c, n_experts, top_k, dense_dt, experts_dt)
         ),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = residual_lora(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, routes):
+    def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = apply_lora(x, s.attn(x, inputs, positions), s, routes)
+        o = s.lora(x, s.attn(x, inputs, positions))
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -243,16 +244,50 @@ def model(c, deploy):
         towered = s.tower(inputs) if s.tower != None else None
         y = s.embed(inputs.tokens())
         if towered != None:
-            imaged = y.on(fact.has(fact.Media))
+            imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         positions = inputs.positions()
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, routes)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)
+
+# Domain metadata: vision framing and resize bounds.
+
+def media(c, deploy):
+    """How a still is spoken: framed to multiples of `clip_patch`, cut into
+    14x14 patches (1x1 block), spelled as `<image>` placeholder runs."""
+    if "vision" not in deploy.parts or c.vision == None:
+        return None
+    patch = c.vision.clip_patch
+
+    def smart_resize(h, w, factor, min_pixels, max_pixels):
+        long, short = max(h, w), min(h, w)
+        if short <= 0 or long > 200 * short:
+            fail("a {} x {} image has an aspect ratio past 200".format(h, w))
+        round_f = lambda x: int(x / factor + 0.5) * factor
+        floor_f = lambda x: int(x / factor) * factor
+        ceil_f = lambda x: (int(x / factor) + (1 if x > int(x / factor) * factor else 0)) * factor
+        h_bar, w_bar = round_f(h), round_f(w)
+        if h_bar * w_bar > max_pixels:
+            beta = sqrt(h * w / max_pixels)
+            h_bar, w_bar = max(floor_f(h / beta), factor), max(floor_f(w / beta), factor)
+        elif h_bar * w_bar < min_pixels:
+            beta = sqrt(min_pixels / (h * w))
+            h_bar, w_bar = ceil_f(h * beta), ceil_f(w * beta)
+        return (h_bar, w_bar)
+
+    return struct(image = struct(
+        patch = patch,
+        block = 1,
+        mrope = False,
+        prefix = "",
+        placeholder = "<image>",
+        suffix = "",
+        frame = lambda h, w, budget: smart_resize(h, w, patch, 50176, 1048576),
+    ))
 
 # How an Unlimited-SVG checkpoint is laid out (Hugging Face).
 

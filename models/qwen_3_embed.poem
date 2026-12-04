@@ -1,0 +1,298 @@
+# Qwen 3 Embedding & Reranker (`Qwen/Qwen3-Embedding-{0.6B,4B,8B}` and
+# `Qwen/Qwen3-Reranker-{0.6B,4B,8B}`): causal Qwen3 dense Transformer backbone
+# with per-head Q/K RMSNorm, full NeoX RoPE, and SwiGLU MLP. Embedding specs
+# emit L2-normalized last-token hidden states as `"embeddings"`; reranker specs
+# project readout states through `lm_head` as `"logits"`.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/peft.poem", "residual_lora")
+load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
+load("//lib/rope.poem", "yarn")
+
+TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "qwen3-embedding-0.6b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_embed",
+        layers = 28,
+        vocab = 151669,
+        hidden = 1024,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 3072,
+        tied = True,
+        reranker = False,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-embedding-4b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_embed",
+        layers = 36,
+        vocab = 151665,
+        hidden = 2560,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 9728,
+        tied = True,
+        reranker = False,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-embedding-8b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_embed",
+        layers = 36,
+        vocab = 151665,
+        hidden = 4096,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 12288,
+        tied = False,
+        reranker = False,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-reranker-0.6b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_embed",
+        layers = 28,
+        vocab = 151669,
+        hidden = 1024,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 3072,
+        tied = True,
+        reranker = True,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-reranker-4b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_embed",
+        layers = 36,
+        vocab = 151669,
+        hidden = 2560,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 9728,
+        tied = True,
+        reranker = True,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-reranker-8b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_embed",
+        layers = 36,
+        vocab = 151669,
+        hidden = 4096,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 12288,
+        tied = False,
+        reranker = True,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen3-embed-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_embed",
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        q_heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        inter = 512,
+        tied = True,
+        reranker = False,
+        theta = 1000000.0,
+        norm_eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+]
+
+# Submodules: L2 row normalization and Qwen3 pre-norm causal decoder layer.
+
+def l2_normalize(x):
+    """Row-wise L2 normalization in F32 with epsilon guard."""
+    xf = x.cast(dtype.f32)
+    inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
+    return (xf * inv).cast(x.dtype)
+
+def decoder_layer(c, proj, kv):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(
+            c.hidden,
+            c.q_heads,
+            c.kv_heads,
+            c.head_dim,
+            proj,
+            kv,
+            c.theta,
+            eps = c.norm_eps,
+            qk_norm = "head",
+        ),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = swiglu(c.hidden, c.inter, proj),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs, positions, scaling):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions, scaling = scaling)
+        y = residual_add(s.lora(x, o), y)
+        x = s.mlp_norm(y)
+        return residual_add(s.mlp(x), y)
+
+    return module(s, forward)
+
+# Root model: Qwen 3 Embedding & Reranker.
+
+def model(c, deploy):
+    if deploy.drafter != None or deploy.parts:
+        fail("{} ships no drafter and no parts".format(c.id))
+    proj = roles(deploy, "proj", exact = True).proj
+    rope_cfg = yarn(deploy, 32768)
+    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
+    n_layers = deploy.layers or c.layers
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        head = linear(c.hidden, c.vocab) if (c.reranker and not c.tied) else None,
+        layers = [decoder_layer(c, proj, kv()) for _ in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        scaling = rope_scaling(rope_cfg)
+
+        for layer in s.layers:
+            y = layer(y, inputs, positions, scaling)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        if c.reranker:
+            logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
+            output("logits", logits)
+        else:
+            output("embeddings", l2_normalize(x))
+
+    return module(s, forward)
+
+# Checkpoints: Qwen3-Embedding releases drop the `model.` prefix (`embed_tokens.weight`,
+# `layers.{l}.*`, `norm.weight`), while Qwen3-Reranker releases keep `model.` (plus
+# `lm_head.weight` on the untied 8B checkpoint).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read(reads, m):
+        p = "model." if has("model.embed_tokens.weight") else ""
+        reads.read(m.embed, p + "embed_tokens.weight")
+        reads.read(m.final_norm.w, p + "norm.weight")
+        if m.head != None:
+            reads.read(m.head, "lm_head.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "{}layers.{}.{}".format(p, l, leaf)
+            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(w.attn.q, n("self_attn.q_proj.weight"))
+            reads.read(w.attn.k, n("self_attn.k_proj.weight"))
+            reads.read(w.attn.v, n("self_attn.v_proj.weight"))
+            reads.read(w.attn.o, n("self_attn.o_proj.weight"))
+            reads.read(w.attn.q_norm.w, n("self_attn.q_norm.weight"))
+            reads.read(w.attn.k_norm.w, n("self_attn.k_norm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
+            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
+            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                (has("embed_tokens.weight") and has("layers.0.self_attn.q_norm.weight"))
+                or (
+                    has("model.embed_tokens.weight")
+                    and has("model.layers.0.self_attn.q_norm.weight")
+                    and not has("model.layers.0.mlp.experts.0.down_proj.weight")
+                )
+            ),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.q_heads,
+                "num_key_value_heads": c.kv_heads,
+                "head_dim": c.head_dim,
+                "num_hidden_layers": len(m.layers),
+                "intermediate_size": c.inter,
+                "rms_norm_eps": c.norm_eps,
+                "rope_theta": c.theta,
+            },
+            extra = read,
+        ),
+    ]

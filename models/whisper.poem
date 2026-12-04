@@ -1,0 +1,349 @@
+# Whisper (`openai/whisper-{large-v3-turbo,large-v3,small,base}`):
+# 2-layer Conv1d log-mel stem (stride 1 + stride 2, GELU) + learned/sinusoidal
+# positional embeddings + bidirectional pre-LN Transformer encoder + causal
+# pre-LN Transformer decoder with cross-attention and tied LM head.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+
+TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|endoftext|>", "<|startoftranscript|>"]])
+
+SPECS = [
+    spec(
+        "whisper-large-v3-turbo",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "whisper",
+        layers = 32,
+        vocab = 51866,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        d_model = 1280,
+        heads = 20,
+        ffn = 5120,
+        enc_layers = 32,
+        dec_layers = 4,
+        mel_bins = 128,
+        max_src = 1500,
+        max_tgt = 448,
+        eps = 1e-5,
+    ),
+    spec(
+        "whisper-large-v3",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "whisper",
+        layers = 32,
+        vocab = 51866,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        d_model = 1280,
+        heads = 20,
+        ffn = 5120,
+        enc_layers = 32,
+        dec_layers = 32,
+        mel_bins = 128,
+        max_src = 1500,
+        max_tgt = 448,
+        eps = 1e-5,
+    ),
+    spec(
+        "whisper-small",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "whisper",
+        layers = 12,
+        vocab = 51865,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        d_model = 768,
+        heads = 12,
+        ffn = 3072,
+        enc_layers = 12,
+        dec_layers = 12,
+        mel_bins = 80,
+        max_src = 1500,
+        max_tgt = 448,
+        eps = 1e-5,
+    ),
+    spec(
+        "whisper-base",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "whisper",
+        layers = 6,
+        vocab = 51865,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        d_model = 512,
+        heads = 8,
+        ffn = 2048,
+        enc_layers = 6,
+        dec_layers = 6,
+        mel_bins = 80,
+        max_src = 1500,
+        max_tgt = 448,
+        eps = 1e-5,
+    ),
+    spec(
+        "whisper-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "whisper",
+        layers = 2,
+        vocab = 4096,
+        d_model = 256,
+        heads = 4,
+        ffn = 512,
+        enc_layers = 2,
+        dec_layers = 2,
+        mel_bins = 80,
+        max_src = 1500,
+        max_tgt = 448,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: 2-layer Conv1d mel stem, bidirectional pre-LN Transformer encoder,
+# and causal pre-LN Transformer decoder with cross-attention.
+
+def mel_stem(c):
+    s_conv1 = conv([1, 3], [1, 1], [0, 1])
+    s_conv2 = conv([1, 3], [1, 2], [0, 1])
+    s = struct(
+        conv1 = conv3d(c.mel_bins, c.d_model, 3, dtype.bf16, bias = dtype.f32),
+        conv2 = conv3d(c.d_model, c.d_model, 3, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("mel", dtype.bf16, "voxel", c.mel_bins)
+        x, grid = s.conv1(x, grid, s_conv1)
+        x = ops.elemwise.gelu(x, False)
+        x, grid = s.conv2(x, grid, s_conv2)
+        x = ops.elemwise.gelu(x, False)
+        output("features", x, grid = grid)
+        return x
+
+    return module(s, forward)
+
+def encoder_layer(c, dt):
+    dim = c.d_model
+    n_heads = c.heads
+    hd = dim // n_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ln1 = layernorm(dim, dtype.bf16, eps = c.eps),
+        q = linear(dim, dim, dt, bias = True),
+        k = linear(dim, dim, dt),
+        v = linear(dim, dim, dt, bias = True),
+        out = linear(dim, dim, dt, bias = True),
+        ln2 = layernorm(dim, dtype.bf16, eps = c.eps),
+        fc1 = linear(dim, c.ffn, dt, bias = True),
+        fc2 = linear(c.ffn, dim, dt, bias = True),
+    )
+
+    def forward(s, y, g):
+        n = s.ln1(y)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(s.q(n), g.perm),
+            ops.gather.pack_rows(s.k(n), g.perm),
+            ops.gather.pack_rows(s.v(n), g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            unmasked(),
+        )
+        y = residual_add(s.out(ops.gather.unpack_rows(o, g.perm)), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ln2(y)), False)), y)
+
+    return module(s, forward)
+
+def whisper_encoder(c, dt):
+    s = struct(
+        pos_embed = weight([c.max_src, c.d_model], dtype.bf16),
+        layers = [encoder_layer(c, dt) for _ in range(c.enc_layers)],
+        final_norm = layernorm(c.d_model, dtype.bf16, eps = c.eps),
+    )
+
+    def forward(s, arm):
+        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
+        y = arm.input("rows", dtype.bf16, "row", c.d_model)
+        y = residual_add(y, ops.gather.embed(arm.positions(), s.pos_embed, c.max_src))
+        for layer in s.layers:
+            y = layer(y, g)
+        h = s.final_norm(y)
+        output("hidden", h)
+        return h
+
+    return module(s, forward)
+
+def decoder_layer(c, dt, kv_dt):
+    dim = c.d_model
+    hd = dim // c.heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ln1 = layernorm(dim, dtype.bf16, eps = c.eps),
+        self_q = linear(dim, dim, dt, bias = True),
+        self_k = linear(dim, dim, dt),
+        self_v = linear(dim, dim, dt, bias = True),
+        self_o = linear(dim, dim, dt, bias = True),
+        kv = state([tokens, 2, c.heads, hd], kv_dt),
+        ln2 = layernorm(dim, dtype.bf16, eps = c.eps),
+        cross_q = linear(dim, dim, dt, bias = True),
+        cross_k = linear(dim, dim, dt),
+        cross_v = linear(dim, dim, dt, bias = True),
+        cross_o = linear(dim, dim, dt, bias = True),
+        ln3 = layernorm(dim, dtype.bf16, eps = c.eps),
+        fc1 = linear(dim, c.ffn, dt, bias = True),
+        fc2 = linear(c.ffn, dim, dt, bias = True),
+    )
+
+    def forward(s, y, dec_arm, mem, dec_g, mem_g):
+        n1 = s.ln1(y)
+        pages = dec_arm.kv(s.kv)
+        ops.attn.kv_append(s.self_k(n1), s.self_v(n1), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
+        so = attend(s.self_q(n1), dec_arm, s.kv, c.heads, c.heads, hd, sm_scale, mask = True)
+        y = residual_add(s.self_o(so), y)
+
+        n2 = s.ln2(y)
+        cq = s.cross_q(n2)
+        ck = s.cross_k(mem)
+        cv = s.cross_v(mem)
+        co = ops.attn.ragged(
+            ops.gather.pack_rows(cq, dec_g.perm),
+            ops.gather.pack_rows(ck, mem_g.perm),
+            ops.gather.pack_rows(cv, mem_g.perm),
+            dec_g.csr,
+            mem_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.cross_o(ops.gather.unpack_rows(co, dec_g.perm)), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ln3(y)), False)), y)
+
+    return module(s, forward)
+
+def whisper_decoder(c, dt, kv_dt):
+    dim = c.d_model
+    s = struct(
+        tok_embed = embed(c.vocab, dim, dtype.bf16),
+        pos_embed = weight([c.max_tgt, dim], dtype.bf16),
+        layers = [decoder_layer(c, dt, kv_dt) for _ in range(c.dec_layers)],
+        final_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+    )
+
+    def forward(s, arm):
+        is_mem = fact.switch("stream", "memory")
+        mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
+        mem = mem_arm.input("memory", dtype.bf16, "row", dim)
+        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
+        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+
+        y = s.tok_embed(dec_arm.tokens())
+        pos = ops.gather.embed(dec_arm.positions(), s.pos_embed, c.max_tgt)
+        y = residual_add(y, pos)
+        for layer in s.layers:
+            y = layer(y, dec_arm, mem, dec_g, mem_g)
+        x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.tok_embed))
+
+    return module(s, forward)
+
+# Root model: Whisper.
+
+def model(c, deploy):
+    dt = roles(deploy, "banks", exact = True).banks
+    s = struct(
+        conv = mel_stem(c),
+        encoder = whisper_encoder(c, dt),
+        decoder = whisper_decoder(c, dt, deploy.kv),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["audio.conv", "audio.encode", "decode"])
+        switch("stream", ["tokens", "memory"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.conv(reading("audio.conv"))
+        s.encoder(reading("audio.encode"))
+        s.decoder(reading("decode"))
+
+    return module(s, forward)
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read(reads, m):
+        read_conv(reads, m.conv.conv1, "model.encoder.conv1")
+        read_conv(reads, m.conv.conv2, "model.encoder.conv2")
+        reads.read(m.encoder.pos_embed, "model.encoder.embed_positions.weight")
+        for l, layer in enumerate(m.encoder.layers):
+            p = lambda leaf: "model.encoder.layers.{}.{}".format(l, leaf)
+            read_ln(reads, layer.ln1, p("self_attn_layer_norm"))
+            read_b(reads, layer.q, p("self_attn.q_proj"))
+            reads.read(layer.k, p("self_attn.k_proj.weight"))
+            read_b(reads, layer.v, p("self_attn.v_proj"))
+            read_b(reads, layer.out, p("self_attn.out_proj"))
+            read_ln(reads, layer.ln2, p("final_layer_norm"))
+            read_b(reads, layer.fc1, p("fc1"))
+            read_b(reads, layer.fc2, p("fc2"))
+        read_ln(reads, m.encoder.final_norm, "model.encoder.layer_norm")
+
+        reads.read(m.decoder.tok_embed, "model.decoder.embed_tokens.weight")
+        reads.read(m.decoder.pos_embed, "model.decoder.embed_positions.weight")
+        for l, layer in enumerate(m.decoder.layers):
+            p = lambda leaf: "model.decoder.layers.{}.{}".format(l, leaf)
+            read_ln(reads, layer.ln1, p("self_attn_layer_norm"))
+            read_b(reads, layer.self_q, p("self_attn.q_proj"))
+            reads.read(layer.self_k, p("self_attn.k_proj.weight"))
+            read_b(reads, layer.self_v, p("self_attn.v_proj"))
+            read_b(reads, layer.self_o, p("self_attn.out_proj"))
+            read_ln(reads, layer.ln2, p("encoder_attn_layer_norm"))
+            read_b(reads, layer.cross_q, p("encoder_attn.q_proj"))
+            reads.read(layer.cross_k, p("encoder_attn.k_proj.weight"))
+            read_b(reads, layer.cross_v, p("encoder_attn.v_proj"))
+            read_b(reads, layer.cross_o, p("encoder_attn.out_proj"))
+            read_ln(reads, layer.ln3, p("final_layer_norm"))
+            read_b(reads, layer.fc1, p("fc1"))
+            read_b(reads, layer.fc2, p("fc2"))
+        read_ln(reads, m.decoder.final_norm, "model.decoder.layer_norm")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("model.encoder.conv1.weight") and has("model.decoder.embed_positions.weight"),
+            states = {
+                "d_model": c.d_model,
+                "encoder_layers": c.enc_layers,
+                "decoder_layers": c.dec_layers,
+                "num_mel_bins": c.mel_bins,
+            },
+            extra = read,
+        ),
+    ]

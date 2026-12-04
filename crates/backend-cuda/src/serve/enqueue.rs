@@ -673,11 +673,12 @@ impl FireCtx<'_> {
             p.composition.bucket(),
         ));
         let carve_lanes = u64::from(p.lane_carve).max(u64::from(lane_count));
+        let lane_value_rows = carve_lanes.min(u64::from(self.budget.max_lanes));
         // A guest input's rows past the fire's own are read by its padded
         // rows: they hold zeros, not what an earlier fire fed.
         for seat in self.inputs.guest_seats() {
             let (fed, carved) = if seat.per_lane() {
-                (u64::from(lane_count), carve_lanes)
+                (u64::from(lane_count), lane_value_rows)
             } else {
                 (u64::from(rows), carve_rows)
             };
@@ -704,7 +705,7 @@ impl FireCtx<'_> {
             .into_iter()
             .filter_map(|seat| {
                 let rows = if seat.per_lane() {
-                    carve_lanes
+                    lane_value_rows
                 } else {
                     carve_rows
                 };

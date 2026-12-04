@@ -191,9 +191,9 @@ def moe(c, experts, top_k, mix):
             routing.sigmoid(renormalize = True, scaling = c.routed_scaling),
             bias = s.bias,
         )
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        act = glu(gate, gating.swiglu_alpha(c.swiglu_alpha), up = ops.linear.moe_matmul_select(x, s.up, routes, top_k), limit = c.swiglu_limit)
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), weights)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        act = glu(gate, gating.swiglu_alpha(c.swiglu_alpha), up = ops.linear.indexed_matmul(x, s.up, routes, top_k), limit = c.swiglu_limit)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), weights)
         return residual_add(s.shared(x), routed)
 
     return module(s, forward)
@@ -317,7 +317,7 @@ def model(c, deploy):
         y = s.embed(inputs.tokens())
         for layer in s.layers:
             y = layer(y, inputs)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

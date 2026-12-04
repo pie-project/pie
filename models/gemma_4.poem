@@ -4,7 +4,7 @@
 
 load("//lib/attn.poem", "logit_softcap", _attend = "attend")
 load("//lib/elemwise.poem", "clamp_learned", "copy", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_no_scale", _standardize = "standardize")
@@ -653,11 +653,11 @@ def moe(c, experts, router_dt, experts_dt):
             scale = s.per_expert_scale,
         )
         moe_in = s.pre_ffw_norm_2(y)
-        gate = ops.linear.moe_matmul_select(moe_in, s.gate, picked, c.moe.top_k)
-        up = ops.linear.moe_matmul_select(moe_in, s.up, picked, c.moe.top_k)
+        gate = ops.linear.indexed_matmul(moe_in, s.gate, picked, c.moe.top_k)
+        up = ops.linear.indexed_matmul(moe_in, s.up, picked, c.moe.top_k)
         hidden = glu(gate, gating.geglu_tanh(), up = up)
-        routed = ops.linear.moe_weighted_sum(
-            ops.linear.moe_matmul_select(hidden, s.down, picked, c.moe.top_k),
+        routed = ops.linear.weighted_sum(
+            ops.linear.indexed_matmul(hidden, s.down, picked, c.moe.top_k),
             scores,
         )
         h2 = s.post_ffw_norm_2(routed)
@@ -704,7 +704,6 @@ def ple_relay(c, layers, weights):
 def decoder_layer(c, is_global, shared, iw, experts, proj, mlp_at, router_dt, experts_dt, kv):
     """Gemma 4 decoder layer: sliding or global attention (optionally shared KV),
     LoRA, GeGLU MLP, optional routed experts, and optional layer scalar."""
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         attn = attention(c, is_global, shared, proj, kv),
@@ -714,14 +713,13 @@ def decoder_layer(c, is_global, shared, iw, experts, proj, mlp_at, router_dt, ex
         moe = moe(c, experts, router_dt, experts_dt) if c.moe != None else None,
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         scalar = weight([1]) if c.ple_dim == None else None,
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = residual_lora(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, routes, lanes = None, plan = None, ple_step = None, layer_ids = None, layer_relay = None):
+    def forward(s, y, inputs, positions, lanes = None, plan = None, ple_step = None, layer_ids = None, layer_relay = None):
         normed = s.attn_norm(y)
         o = s.attn(normed, inputs, positions, lanes = lanes, plan = plan)
-        o = apply_lora(normed, o, s, routes)
+        o = s.lora(normed, o)
         y = residual_add(s.post_attn_norm(o), y)
         f = s.mlp(s.pre_ffw_norm(y))
         if s.moe != None:
@@ -839,10 +837,10 @@ def eagle_drafter(c, weights, kv):
     )
 
     def forward(s, trunk_embed, final_norm, inputs, x, logits):
-        input_draft = inputs.on(fact.drafts())
+        input_draft = inputs.on(fact.drafts)
         plan_draft = ops.attn.plan(input_draft, c.q_heads, c.global_kv_heads, c.global_head_dim, None)
-        dx = x.on(fact.drafts())
-        dlogits = logits.on(fact.drafts())
+        dx = x.on(fact.drafts)
+        dlogits = logits.on(fact.drafts)
         chosen = ops.sampling.argmax([dlogits])
         e = trunk_embed(chosen) * root
         dy = residual_add(s.fc_embed(e), s.fc_hidden(dx))
@@ -897,12 +895,12 @@ def assistant_drafter(c, a, weights, sliding_kv, global_kv):
     )
 
     def forward(s, trunk_embed, inputs, positions, x, logits):
-        input_draft = inputs.on(fact.drafts())
-        dpos = positions.on(fact.drafts())
+        input_draft = inputs.on(fact.drafts)
+        dpos = positions.on(fact.drafts)
         plan_sliding = ops.attn.plan(input_draft, c.q_heads, c.kv_heads, c.head_dim, c.window)
         plan_global = ops.attn.plan(input_draft, c.q_heads, c.global_kv_heads, c.global_head_dim, None)
-        dx = x.on(fact.drafts())
-        dlogits = logits.on(fact.drafts())
+        dx = x.on(fact.drafts)
+        dlogits = logits.on(fact.drafts)
         token = ops.sampling.argmax([dlogits])
         e = trunk_embed(token) * root
         y = s.pre(ops.gather.concat_cols([e, dx]))
@@ -1089,7 +1087,7 @@ def model(c, deploy):
         dr = s.dflash
         if dr != None:
             switch("block_draft", ["off", "on"])
-            block_draft = switch_is("block_draft", "on")
+            block_draft = fact.switch("block_draft", "on")
             trunk_inputs = inputs.on(~block_draft)
         else:
             block_draft = None
@@ -1102,7 +1100,7 @@ def model(c, deploy):
         y = s.embed(ids) * root
 
         if towered != None:
-            imaged = y.on(fact.has(fact.Media))
+            imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
 
         h_block = None
@@ -1111,7 +1109,6 @@ def model(c, deploy):
             y = y.on(~block_draft)
 
         relay = s.ple(y) if s.ple != None else None
-        routes = inputs.adapter_routes()
 
         # The shared tail writes no kv, so past its first layer only the rows a
         # lane reads out still matter: a lane that masks its attention or
@@ -1122,20 +1119,18 @@ def model(c, deploy):
             if tail_start < layers:
                 tail = tail_start
         if tail != None:
-            read = ~fact.has(fact.Mask) & ~fact.scores()
+            read = ~fact.mask & ~fact.scores
             input_r = trunk_inputs.on(read)
             rows_r = input_r.readout_rows()
             plan_r = [
                 ops.attn.plan(input_r, c.q_heads, c.kv_heads, c.head_dim, c.window),
                 ops.attn.plan(input_r, c.q_heads, c.global_kv_heads, c.global_head_dim, None),
             ]
-            gathered = lambda v: ops.gather.gather_rows(v.on(read), rows_r)
-            adapted_r = read & fact.has(fact.Adapter)
+            gathered = lambda v: ops.gather.rows(v.on(read), rows_r)
             ro = struct(
                 positions = gathered(positions),
                 ids = gathered(ids),
                 relay = gathered(relay) if relay != None else None,
-                routes = ops.gather.gather_rows(routes.on(adapted_r), input_r.on(fact.has(fact.Adapter)).readout_rows()),
                 plans = plan_r,
             )
 
@@ -1152,7 +1147,6 @@ def model(c, deploy):
                             y.all_rows,
                             inputs,
                             positions,
-                            routes,
                             lanes = trunk_inputs.on(~read),
                             ple_step = ple_step,
                             layer_ids = ids,
@@ -1162,7 +1156,6 @@ def model(c, deploy):
                             y.readouts,
                             inputs,
                             ro.positions,
-                            ro.routes,
                             plan = plan,
                             ple_step = ple_step,
                             layer_ids = ro.ids,
@@ -1175,7 +1168,6 @@ def model(c, deploy):
                 y,
                 inputs,
                 positions,
-                routes,
                 lanes = trunk_inputs,
                 ple_step = ple_step,
                 layer_ids = ids,
@@ -1194,13 +1186,13 @@ def model(c, deploy):
         # never split its rows: it reads them out as one without a tail does.
         split = tail != None and hasattr(y, "all_rows")
         if split:
-            y = merge([ops.gather.gather_rows(y.all_rows, trunk_inputs.on(~read).readout_rows()), y.readouts])
+            y = merge([ops.gather.rows(y.all_rows, trunk_inputs.on(~read).readout_rows()), y.readouts])
         x = s.final_norm(y)
         if dr != None:
             hb = dr(inputs, tapped, h_block, block_draft)
             x = merge([hb, x])
         if not split:
-            x = ops.gather.gather_rows(x, inputs.readout_rows())
+            x = ops.gather.rows(x, inputs.readout_rows())
         logits = logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap)
         if dr != None:
             block_drafter(

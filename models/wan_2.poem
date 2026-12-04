@@ -1,5 +1,6 @@
-# Wan 2.2 TI2V 5B (its UMT5 text encoder and its VAE with it), and two
-# miniatures of its denoiser alone.
+# Wan 2.1 / 2.2 (TI2V-5B with Wan 2.2 residual 48-ch VAE, T2V-A14B and
+# Wan 2.1 T2V-1.3B with Wan 2.1 16-ch VAE, each paired with UMT5-XXL), and
+# two miniatures of the denoiser alone.
 
 load(
     "//lib/elemwise.poem",
@@ -39,6 +40,53 @@ SPECS = [
         text_dim = 4096,
         freq_dim = 256,
         shift = 5.0,
+        spatial_compression = 16,
+        whole = True,
+    ),
+    spec(
+        "wan22-t2v-a14b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "wan_2",
+        layers = 24,
+        vocab = 256384,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        dim = 5120,
+        heads = 40,
+        head_dim = 128,
+        ffn = 13824,
+        dit_layers = 40,
+        channels = 16,
+        text_dim = 4096,
+        freq_dim = 256,
+        shift = 3.0,
+        spatial_compression = 8,
+        whole = True,
+    ),
+    spec(
+        "wan21-t2v-1.3b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "wan_2",
+        layers = 24,
+        vocab = 256384,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        dim = 1536,
+        heads = 12,
+        head_dim = 128,
+        ffn = 8960,
+        dit_layers = 30,
+        channels = 16,
+        text_dim = 4096,
+        freq_dim = 256,
+        shift = 3.0,
+        spatial_compression = 8,
         whole = True,
     ),
     spec(
@@ -58,6 +106,7 @@ SPECS = [
         text_dim = 64,
         freq_dim = 256,
         shift = 5.0,
+        spatial_compression = 16,
         whole = False,
     ),
     spec(
@@ -77,6 +126,7 @@ SPECS = [
         text_dim = 64,
         freq_dim = 32,
         shift = 5.0,
+        spatial_compression = 16,
         whole = False,
     ),
 ]
@@ -191,9 +241,9 @@ def block(c, banks):
 
     def forward(s, x, ctx, proj, vg, cg):
         e = add_bias(s.table, copy(proj))
-        attn_ss, rem = ops.gather.split_rows(e, 2 * dim)
-        attn_gate, rem = ops.gather.split_rows(rem, dim)
-        ffn_ss, ffn_gate = ops.gather.split_rows(rem, 2 * dim)
+        attn_ss, rem = ops.gather.split_cols(e, 2 * dim)
+        attn_gate, rem = ops.gather.split_cols(rem, dim)
+        ffn_ss, ffn_gate = ops.gather.split_cols(rem, 2 * dim)
 
         h = modulate(layernorm_no_scale(x, eps), attn_ss, vg.lanes, "scale_shift")
         x = gated_residual_add(x, attn_gate, s.self_attn(h, vg), vg.lanes)
@@ -224,16 +274,16 @@ def denoiser(c, banks):
     )
 
     def forward(s, arm):
-        ctx_arm = arm.on(switch_is("stream", "context"))
-        vid_arm = arm.on(~switch_is("stream", "context"))
+        ctx_arm = arm.on(fact.switch("stream", "context"))
+        vid_arm = arm.on(~fact.switch("stream", "context"))
 
-        given = switch_is("positions", "given")
-        computed, _ = ops.gather.split_rows(ops.conv.cells(arm.token_grid(patch_dims), arm.positions(), 0), 3)
+        given = fact.switch("positions", "given")
+        computed, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch_dims), arm.positions(), 0), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), computed.on(~given)])
 
         vg = struct(
             lanes = vid_arm.request_of_token(),
-            positions = positions.on(~switch_is("stream", "context")),
+            positions = positions.on(~fact.switch("stream", "context")),
             perm = vid_arm.row_permutation(),
             csr = vid_arm.group_indptr(),
         )
@@ -364,9 +414,9 @@ def vae_mid_attention(top, banks):
 
     return module(s, forward)
 
-def vae_up_block(c_in, c_out, plane, up_flag, temporal, banks):
-    """VAE decoder upsampling stage with DupUp3D residual shortcut."""
-    if up_flag:
+def vae_up_block(c_in, c_out, resample_out, plane, up_flag, temporal, residual, banks):
+    """VAE decoder upsampling stage with optional DupUp3D residual shortcut (Wan 2.2)."""
+    if residual and up_flag:
         if temporal and c_in != c_out:
             fail("a (2, 2, 2) DupUp3D keeps the width")
         if not temporal and c_in != 2 * c_out:
@@ -374,7 +424,7 @@ def vae_up_block(c_in, c_out, plane, up_flag, temporal, banks):
     s = struct(
         resnets = [vae_resnet(c_in if r == 0 else c_out, c_out, plane, banks) for r in range(3)],
         time_conv = conv_3d(c_out, 2 * c_out, 3, banks, bias = dtype.f32, cache = state([2 * plane, c_out], dtype.bf16)) if (up_flag and temporal) else None,
-        resample = conv_3d(c_out, c_out, 9, banks, bias = dtype.f32) if up_flag else None,
+        resample = conv_3d(c_out, resample_out, 9, banks, bias = dtype.f32) if up_flag else None,
     )
 
     def forward(s, x, g, first):
@@ -387,27 +437,28 @@ def vae_up_block(c_in, c_out, plane, up_flag, temporal, banks):
                 x, g = ops.conv.pixel_shuffle(y, gy, [2, 1, 1])
             y, gy = ops.conv.upsample_nearest(x, g, [1, 2, 2], False)
             x, g = s.resample(y, gy, conv([1, 3, 3], [1, 1, 1], [0, 1, 1]))
-            if temporal:
-                factor = [1, 2, 2] if first else [2, 2, 2]
-                skip = ops.conv.upsample_nearest(x_in, g_in, factor, False)[0]
-                x = ops.elemwise.add(x, skip)
-            else:
-                skip, gs = ops.conv.pixel_shuffle(x_in, g_in, [1, 2, 1])
-                skip = ops.conv.upsample_nearest(skip, gs, [1, 1, 2], False)[0]
-                x = ops.elemwise.add(x, skip)
+            if residual:
+                if temporal:
+                    factor = [1, 2, 2] if first else [2, 2, 2]
+                    skip = ops.conv.upsample_nearest(x_in, g_in, factor, False)[0]
+                    x = ops.elemwise.add(x, skip)
+                else:
+                    skip, gs = ops.conv.pixel_shuffle(x_in, g_in, [1, 2, 1])
+                    skip = ops.conv.upsample_nearest(skip, gs, [1, 1, 2], False)[0]
+                    x = ops.elemwise.add(x, skip)
         return (x, g)
 
     return module(s, forward)
 
-def vae_down_block(c_in, c_out, plane, down_flag, temporal, banks):
-    """VAE encoder downsampling stage with AvgDown3D residual shortcut."""
+def vae_down_block(c_in, c_out, plane, down_flag, temporal, residual, banks):
+    """VAE encoder downsampling stage with optional AvgDown3D residual shortcut (Wan 2.2)."""
     factor_t = 2 if temporal else 1
     factor_s = 2 if down_flag else 1
     volume = factor_t * factor_s * factor_s
-    if c_in * volume % c_out != 0:
+    if residual and c_in * volume % c_out != 0:
         fail("an AvgDown3D's widened channels must fold into whole groups")
     factor = [factor_t, factor_s, factor_s]
-    group = c_in * volume // c_out
+    group = (c_in * volume // c_out) if residual else 1
     s = struct(
         resnets = [vae_resnet(c_in if r == 0 else c_out, c_out, plane, banks) for r in range(2)],
         resample = conv_3d(c_out, c_out, 9, banks, bias = dtype.f32) if down_flag else None,
@@ -425,29 +476,35 @@ def vae_down_block(c_in, c_out, plane, down_flag, temporal, banks):
                     x = ops.conv.store_frames(x, g, s.time_conv.cache, 1)
                 else:
                     x, g = s.time_conv(x, g, conv3d(k = [3, 1, 1], stride = [2, 1, 1], pad = [1, 0, 0], pad_back = [0, 0, 0], causal_t = True))
-        skip, _ = ops.conv.avg_down(x_in, g_in, factor, group)
-        return (ops.elemwise.add(x, skip), g)
+        if residual:
+            skip, _ = ops.conv.avg_down(x_in, g_in, factor, group)
+            return (ops.elemwise.add(x, skip), g)
+        return (x, g)
 
     return module(s, forward)
 
-def vae_decoder(banks, latents_mean, latents_std):
+def vae_decoder(banks, latents_mean, latents_std, residual):
     """Causal 3D VAE decoder from standardized latents to clamped RGB pixels."""
-    z_ch = 48
-    pix_ch = 12
-    patch = 2
+    z_ch = 48 if residual else 16
+    pix_ch = 12 if residual else 3
+    patch = 2 if residual else 1
     eps = 1e-12
-    dims = [1024, 1024, 1024, 512, 256]
+    stages = (
+        [(1024, 1024, 1024), (1024, 1024, 1024), (1024, 512, 512), (512, 256, 256)]
+        if residual
+        else [(384, 384, 192), (192, 384, 192), (192, 192, 96), (96, 96, 96)]
+    )
     temporal_up = [True, True, False, False]
     p0 = 44 * 80
     plane = p0
     up = []
-    for i in range(4):
+    for i, (c_in, c_out, res_out) in enumerate(stages):
         up_flag = i != 3
-        up.append(vae_up_block(dims[i], dims[i + 1], plane, up_flag, temporal_up[i], banks))
+        up.append(vae_up_block(c_in, c_out, res_out, plane, up_flag, temporal_up[i], residual, banks))
         if up_flag:
             plane *= 4
-    top = dims[0]
-    last = dims[4]
+    top = stages[0][0]
+    last = stages[3][1]
     shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "zero")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
@@ -479,28 +536,28 @@ def vae_decoder(banks, latents_mean, latents_std):
 
         x = ops.elemwise.silu(s.norm_out(x))
         y, gy = s.conv_out(x, g, shape3)
-        pixels, gp = ops.conv.pixel_shuffle(y, gy, [1, patch, patch])
+        pixels, gp = ops.conv.pixel_shuffle(y, gy, [1, patch, patch]) if patch > 1 else (y, gy)
         pixels = clamp(pixels, -1.0, 1.0)
         output("pixels", pixels, grid = gp)
         return pixels
 
     return module(s, forward)
 
-def vae_encoder(banks, latents_mean, latents_std):
+def vae_encoder(banks, latents_mean, latents_std, residual):
     """Causal 3D VAE encoder from RGB pixels to standardized latents."""
-    z_ch = 48
-    pix_ch = 12
+    z_ch = 48 if residual else 16
+    pix_ch = 12 if residual else 3
     rgb = 3
-    patch = 2
+    patch = 2 if residual else 1
     eps = 1e-12
-    dims = [160, 160, 320, 640, 640]
+    dims = [160, 160, 320, 640, 640] if residual else [96, 96, 192, 384, 384]
     temporal_down = [False, True, True, False]
     p0 = 44 * 80
     plane = 64 * p0
     down = []
     for i in range(4):
         down_flag = i != 3
-        down.append(vae_down_block(dims[i], dims[i + 1], plane, down_flag, temporal_down[i], banks))
+        down.append(vae_down_block(dims[i], dims[i + 1], plane, down_flag, temporal_down[i], residual, banks))
         if down_flag:
             plane //= 4
     top = dims[4]
@@ -522,7 +579,7 @@ def vae_encoder(banks, latents_mean, latents_std):
     def forward(s, arm, first):
         g0 = arm.grid()
         px = arm.input("pixels", dtype.bf16, "voxel", rgb)
-        x, g = ops.conv.pixel_unshuffle(px, g0, [1, patch, patch])
+        x, g = ops.conv.pixel_unshuffle(px, g0, [1, patch, patch]) if patch > 1 else (px, g0)
         x, g = s.conv_in(x, g, shape3)
 
         for b in s.down:
@@ -541,31 +598,42 @@ def vae_encoder(banks, latents_mean, latents_std):
 
     return module(s, forward)
 
-def vae(banks):
-    """Wan 2.2 causal 3D VAE: streaming chunked decode and encode passes."""
+def vae(c, banks):
+    """Wan 2.1/2.2 causal 3D VAE: streaming chunked decode and encode passes."""
+    residual = c.spatial_compression == 16
     # The latent's per-channel statistics the VAE's diffusers config states and
     # no checkpoint tensor holds: the encoder standardizes by them, the decoder
     # undoes it.
-    latents_mean = [
-        -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557, -0.1382, 0.0542, 0.2813,
-        0.0891, 0.157, -0.0098, 0.0375, -0.1825, -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108,
-        -0.2158, 0.2502, -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.123, -0.0313,
-        -0.1649, 0.0117, 0.0723, -0.2839, -0.2083, -0.052, 0.3748, 0.0152, 0.1957, 0.1433, -0.2944,
-        0.3573, -0.0548, -0.1681, -0.0667,
-    ]
-    latents_std = [
-        0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.499, 0.4818, 0.5013, 0.8158, 1.0344, 0.5894, 1.0901,
-        0.6885, 0.6165, 0.8454, 0.4978, 0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
-        0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093, 0.5709, 0.6065, 0.6415, 0.4944,
-        0.5726, 1.2042, 0.5458, 1.6887, 0.3971, 1.06, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
-    ]
+    if residual:
+        latents_mean = [
+            -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557, -0.1382, 0.0542, 0.2813,
+            0.0891, 0.157, -0.0098, 0.0375, -0.1825, -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108,
+            -0.2158, 0.2502, -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.123, -0.0313,
+            -0.1649, 0.0117, 0.0723, -0.2839, -0.2083, -0.052, 0.3748, 0.0152, 0.1957, 0.1433, -0.2944,
+            0.3573, -0.0548, -0.1681, -0.0667,
+        ]
+        latents_std = [
+            0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.499, 0.4818, 0.5013, 0.8158, 1.0344, 0.5894, 1.0901,
+            0.6885, 0.6165, 0.8454, 0.4978, 0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
+            0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093, 0.5709, 0.6065, 0.6415, 0.4944,
+            0.5726, 1.2042, 0.5458, 1.6887, 0.3971, 1.06, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
+        ]
+    else:
+        latents_mean = [
+            -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
+            0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+        ]
+        latents_std = [
+            2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
+            3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.916,
+        ]
     s = struct(
-        dec = vae_decoder(banks, latents_mean, latents_std),
-        enc = vae_encoder(banks, latents_mean, latents_std),
+        dec = vae_decoder(banks, latents_mean, latents_std, residual),
+        enc = vae_encoder(banks, latents_mean, latents_std, residual),
     )
 
     def forward(s, decode_arm, encode_arm):
-        head = fact.fresh()
+        head = fact.fresh
         s.dec(decode_arm.on(head), True)
         s.dec(decode_arm.on(~head), False)
         s.enc(encode_arm.on(head), True)
@@ -573,8 +641,8 @@ def vae(banks):
 
     return module(s, forward)
 
-# Root model: Wan 2.2 denoiser, with its UMT5 text encoder and causal 3D VAE
-# for the full 5B model.
+# Root model: Wan 2.1/2.2 denoiser, with its UMT5 text encoder and causal 3D
+# VAE for the whole models.
 
 def model(c, deploy):
     banks = roles(deploy, "banks", exact = True).banks
@@ -583,7 +651,7 @@ def model(c, deploy):
     s = struct(
         dit = denoiser(c, banks),
         te = text_encoder(banks) if c.whole else None,
-        vae = vae(dtype.bf16) if c.whole else None,
+        vae = vae(c, dtype.bf16) if c.whole else None,
     )
 
     def forward(s, inputs):
@@ -591,7 +659,7 @@ def model(c, deploy):
         switch("reading", (["text"] if s.te != None else []) + ["denoise"] + vae_readings)
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(switch_is("reading", name))
+        reading = lambda name: inputs.on(fact.switch("reading", name))
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))
@@ -607,7 +675,7 @@ def generative(m):
     return generation(
         latent = latent_space(
             channels = c.channels,
-            spatial_compression = 16,
+            spatial_compression = c.spatial_compression,
             temporal_compression = 4,
             first_frames = 1,
         ),
@@ -766,8 +834,9 @@ def checkpoints(m):
         at = lambda tail: "vae." + tail
         dec = v.dec
         enc = v.enc
-        decoder_dims = [1024, 1024, 1024, 512, 256]
-        z_ch = 48
+        residual = c.spatial_compression == 16
+        up_time_ch = [1024, 1024, 512, 256] if residual else [384, 384, 192, 96]
+        z_ch = c.channels
 
         read_conv(reads, dec.post_quant, at("post_quant_conv"))
         read_conv(reads, dec.conv_in, at("decoder.conv_in"))
@@ -780,28 +849,41 @@ def checkpoints(m):
             for r, b in enumerate(up.resnets):
                 read_resnet(reads, b, at("decoder.up_blocks.{}.resnets.{}".format(i, r)))
             if up.resample != None:
-                stem = at("decoder.up_blocks.{}.upsampler".format(i))
+                stem = at("decoder.up_blocks.{}.{}".format(i, "upsampler" if residual else "upsamplers.0"))
                 if up.time_conv != None:
-                    read_conv(reads, up.time_conv, stem + ".time_conv", time_conv_rows(decoder_dims[i + 1]))
+                    read_conv(reads, up.time_conv, stem + ".time_conv", time_conv_rows(up_time_ch[i]))
                 read_conv(reads, up.resample, stem + ".resample.1")
 
         transmuted(reads, dec.norm_out.w, at("decoder.norm_out.gamma"))
-        read_conv(reads, dec.conv_out, at("decoder.conv_out"), conv_out_rows())
-
-        name = at("encoder.conv_in.weight")
-        held = stored(name)
-        cols = conv_out_rows()
-        reads.read_over(enc.conv_in.w, name, lambda x: x.gather(1, cols).transmute(enc.conv_in.w.shape, held))
-        reads.read(enc.conv_in.bias, at("encoder.conv_in.bias"))
-
-        for i, b in enumerate(enc.down):
-            for r, res in enumerate(b.resnets):
-                read_resnet(reads, res, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
-            if b.resample != None:
-                stem = at("encoder.down_blocks.{}.downsampler".format(i))
-                read_conv(reads, b.resample, stem + ".resample.1")
-                if b.time_conv != None:
-                    read_conv(reads, b.time_conv, stem + ".time_conv")
+        if residual:
+            read_conv(reads, dec.conv_out, at("decoder.conv_out"), conv_out_rows())
+            name = at("encoder.conv_in.weight")
+            held = stored(name)
+            cols = conv_out_rows()
+            reads.read_over(enc.conv_in.w, name, lambda x: x.gather(1, cols).transmute(enc.conv_in.w.shape, held))
+            reads.read(enc.conv_in.bias, at("encoder.conv_in.bias"))
+            for i, b in enumerate(enc.down):
+                for r, res in enumerate(b.resnets):
+                    read_resnet(reads, res, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
+                if b.resample != None:
+                    stem = at("encoder.down_blocks.{}.downsampler".format(i))
+                    read_conv(reads, b.resample, stem + ".resample.1")
+                    if b.time_conv != None:
+                        read_conv(reads, b.time_conv, stem + ".time_conv")
+        else:
+            read_conv(reads, dec.conv_out, at("decoder.conv_out"))
+            read_conv(reads, enc.conv_in, at("encoder.conv_in"))
+            idx = 0
+            for b in enc.down:
+                for res in b.resnets:
+                    read_resnet(reads, res, at("encoder.down_blocks.{}".format(idx)))
+                    idx += 1
+                if b.resample != None:
+                    stem = at("encoder.down_blocks.{}".format(idx))
+                    read_conv(reads, b.resample, stem + ".resample.1")
+                    if b.time_conv != None:
+                        read_conv(reads, b.time_conv, stem + ".time_conv")
+                    idx += 1
 
         read_resnet(reads, enc.mid_res0, at("encoder.mid_block.resnets.0"))
         read_mid_attention(reads, enc.mid_attn, at("encoder.mid_block.attentions.0"))

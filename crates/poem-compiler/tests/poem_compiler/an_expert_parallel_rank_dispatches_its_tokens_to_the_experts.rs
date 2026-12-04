@@ -68,7 +68,7 @@ fn an_expert_parallel_rank_dispatches_its_tokens_to_the_experts() {
                     // Every select after the dispatch reads its local slots
                     // and the received rows' routes.
                     let reads_local = trace.nodes[at..].iter().any(|n| {
-                        matches!(&n.op, Operation::Linear(Linear::MoeSelect { routes, y, .. })
+                        matches!(&n.op, Operation::Linear(Linear::IndexedMatmul { routes, y, .. })
                             if routes == local && rows(&trace, *y) == Dim::TokensTimes(EP * top_k))
                     });
                     assert!(
@@ -80,7 +80,10 @@ fn an_expert_parallel_rank_dispatches_its_tokens_to_the_experts() {
                     combines += 1;
                     assert_eq!(rows(&trace, *routed), Dim::TokensTimes(*top_k));
                 }
-                Operation::Linear(Linear::MoeSelect { bank, .. }) => {
+                Operation::Linear(Linear::IndexedMatmul { bank, .. }) => {
+                    if matches!(trace.values[bank.0 as usize].def, Def::Bank(_)) {
+                        continue;
+                    }
                     let Def::Weight(p) = trace.values[bank.0 as usize].def else {
                         panic!("`{row}`: a bank is a weight");
                     };

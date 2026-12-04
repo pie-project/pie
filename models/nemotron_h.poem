@@ -293,8 +293,8 @@ def mamba_mixer(c, in_dt, out_dt, conv_dt):
     )
 
     def forward(s, x):
-        z, rest = ops.gather.split_rows(s.in_proj(x), inner)
-        xbc, dt = ops.gather.split_rows(rest, conv_dim)
+        z, rest = ops.gather.split_cols(s.in_proj(x), inner)
+        xbc, dt = ops.gather.split_cols(rest, conv_dim)
         o = ops.ssm.mamba2(
             s.conv(xbc, s.conv_state),
             dt,
@@ -358,8 +358,8 @@ def moe_mixer(c, n_experts, top_k, router_dt, experts_dt, shared_up_dt, shared_d
         # Super's and Ultra's experts read the residual squeezed to the latent
         # width; Nano's read it whole.
         z = s.down_latent(x) if s.down_latent != None else x
-        hidden = relu2(ops.linear.moe_matmul_select(z, s.up, routes, top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, routes, top_k), weights)
+        hidden = relu2(ops.linear.indexed_matmul(z, s.up, routes, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, top_k), weights)
         shared = s.shared_down(relu2(s.shared_up(x)))
         if s.up_latent != None:
             routed = s.up_latent(routed)
@@ -506,7 +506,7 @@ def model(c, deploy):
         for layer in s.layers:
             y = layer(y, inputs)
         x = s.final_norm(y)
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
     return module(s, forward)

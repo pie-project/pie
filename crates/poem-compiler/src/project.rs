@@ -1836,8 +1836,7 @@ mod tests {
             shape: vec![4, 4],
             dtype: poem_ir::Dtype::Bf16,
             shard: Split::Replicated,
-            kind: poem_ir::BankKind::MoeExperts,
-            unpin: poem_ir::UnpinMode::CleanBacked,
+            kind: poem_ir::BankKind::Experts,
         });
 
         let stages = project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).expect("project PP=2");

@@ -361,7 +361,7 @@ def qsa_indexer(c, proj, keys):
         write_offset = inputs.write_offset(s.keys)
         pos = inputs.positions()
 
-        q, k = ops.gather.split_rows(s.qk_proj(x), q_width)
+        q, k = ops.gather.split_cols(s.qk_proj(x), q_width)
 
         ops.attn.index_kv_append(k, kv_keys, write_page, write_offset)
         bpos, breq, brope = ops.attn.pool_boundary(pos, inputs.row_valid(), c.index_ratio)
@@ -475,9 +475,9 @@ def routed_mlp(c, num_experts, top_k, experts_dt, proj, gate_dt):
             top_k,
             routing.softmax(),
         )
-        gate = ops.linear.moe_matmul_select(x, s.gate, experts, top_k)
-        hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, experts, top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, experts, top_k), weights)
+        gate = ops.linear.indexed_matmul(x, s.gate, experts, top_k)
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, experts, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, experts, top_k), weights)
         return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
 
     return module(s, forward)
@@ -623,12 +623,12 @@ def mtp_head(c, num_experts, top_k, proj, inject_dt, dense, kv, rope_cfg, vision
     )
 
     def forward(s, embed_mod, head_mod, inputs, y, logits):
-        input_mtp = inputs.on(fact.drafts())
+        input_mtp = inputs.on(fact.drafts)
         plan_mtp = ops.attn.plan(input_mtp, c.q_heads, c.kv_heads, c.head_dim, None)
-        dy = ops.gather.gather_rows(y, inputs.readout_rows()).on(fact.drafts())
+        dy = ops.gather.rows(y, inputs.readout_rows()).on(fact.drafts)
         pos = inputs.mrope_positions() if vision else inputs.positions()
-        dpos = pos.on(fact.drafts())
-        dlogits = logits.on(fact.drafts())
+        dpos = pos.on(fact.drafts)
+        dlogits = logits.on(fact.drafts)
 
         token = ops.sampling.argmax([dlogits])
         hidden = dy
@@ -882,7 +882,7 @@ def model(c, deploy):
         ids = inputs.tokens()
         narrow = s.embed(ids)
         if towered != None:
-            imaged = narrow.on(fact.has(fact.Media))
+            imaged = narrow.on(fact.media)
             narrow = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         y = hc_expand(narrow, c.streams)
 
@@ -892,7 +892,7 @@ def model(c, deploy):
             y = layer(y, inputs)
 
         x = s.mixer(y)
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.head)
 
         if s.mtp != None:

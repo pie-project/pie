@@ -886,7 +886,7 @@ _case("act_relu2", lambda p: p.export("out", relu2(p.rows("x", 128))))
 _case("act_sigmoid", lambda p: p.export("out", p.rows("x", 128).cast(dtype.f32).sigmoid().cast(dtype.bf16)))
 _case("act_tanh", lambda p: p.export("out", ops.elemwise.tanh(p.rows("x", 128))))
 _case("act_softplus", lambda p: (
-    lambda z: p.export("out", z.gt(20.0).select(z, (z.exp() + z.fill(1.0)).log()))
+    lambda z: p.export("out", z.gt(20.0).select(z, (z.exp() + fill_like(z, 1.0)).log()))
 )(p.tensor("x", ["tokens", 128], dtype.f32)))
 
 # Sinusoid, sink, merge_lse, hadamard, l2_clip, gdn_gates

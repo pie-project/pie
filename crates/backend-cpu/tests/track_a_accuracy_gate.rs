@@ -19,9 +19,7 @@ use common::{
     w_cut,
 };
 use engine::wire::{ShardCoord, ShardHandshake, ShardLoadPlan};
-use poem::{
-    Dtype, ForwardHybrid, Input, ParamSource, Platform, Split, StateRows, Trace, Weight, ops,
-};
+use poem::{Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weight, ops};
 use poem_compiler::project::{MeshPlan, find_cut_forbidden_intervals, project_all_stages};
 use poem_ir::{GluAct, Turn};
 use shard::Shard;
@@ -82,11 +80,7 @@ fn write_canonical_zt(
 ) -> (std::path::PathBuf, u64) {
     let zt_path = dir.join(format!("{}.zt", whole_trace.name));
     let mut writer = ztensor::Writer::create(&zt_path).expect("create canonical .zt");
-    let mut params: Vec<_> = whole_trace
-        .params
-        .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
-        .collect();
+    let mut params: Vec<_> = whole_trace.params.iter().collect();
     params.sort_by(|a, b| a.name.cmp(&b.name));
     for param in params {
         let count: usize = param.shape.iter().copied().product::<u64>() as usize;
@@ -106,11 +100,7 @@ fn zt_recipe_weights(zt_path: &Path, whole_trace: &Trace, tp_rank: u32, tp_world
     let raw = Arc::new(fs::read(zt_path).expect("read .zt"));
     let src = ztensor::Source::open(zt_path).expect("open .zt");
     let mut locations: BTreeMap<String, (u64, Vec<u64>)> = BTreeMap::new();
-    for param in whole_trace
-        .params
-        .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
-    {
+    for param in whole_trace.params.iter() {
         let loc = src.tensor(&param.name).unwrap().locate().unwrap();
         let cut = match &param.shard {
             Split::Cut {

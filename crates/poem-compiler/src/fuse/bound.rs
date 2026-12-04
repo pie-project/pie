@@ -329,7 +329,7 @@ fn matmul_opt_scales(op: &Operation) -> (Option<ValueId>, Option<ValueId>, Optio
 
 fn select_info(op: &Operation) -> (Option<ValueId>, Option<ValueId>, bool, Option<ActQuant>) {
     match op {
-        Operation::Linear(Linear::MoeSelect {
+        Operation::Linear(Linear::IndexedMatmul {
             bias,
             input_scales,
             quantized,
@@ -1075,6 +1075,78 @@ fn try_bind_builtin(
         }
 
         // -----------------------------------------------------------------
+        "fused.lora_shrink_expand" => {
+            let x = m.value("x");
+            let bank_a = m.value("bank_a");
+            let bank_b = m.value("bank_b");
+            let y = m.value("y");
+            let y_out = m.value("y_out");
+            let Operation::Linear(Linear::IndexedMatmul {
+                routes: routes_a, ..
+            }) = *m.op("h")
+            else {
+                return None;
+            };
+            let Operation::Linear(Linear::IndexedMatmul {
+                routes: routes_b, ..
+            }) = *m.op("delta")
+            else {
+                return None;
+            };
+            if routes_a != routes_b {
+                return None;
+            }
+            let routes = routes_a;
+            let is_adapter_bank = |v: ValueId| {
+                matches!(
+                    values.get(v.0 as usize).map(|d| &d.def),
+                    Some(poem_ir::Def::Bank(b))
+                        if m.trace
+                            .banks
+                            .get(*b as usize)
+                            .is_some_and(|decl| decl.kind == poem_ir::BankKind::Adapter)
+                )
+            };
+            if !is_adapter_bank(bank_a) || !is_adapter_bank(bank_b) {
+                return None;
+            }
+            let is_adapter_routes = |v: ValueId| match values.get(v.0 as usize).map(|d| &d.def) {
+                Some(poem_ir::Def::Input(poem_ir::RuntimeInput::AdapterRoutes)) => true,
+                Some(poem_ir::Def::Op(n)) => matches!(
+                    m.trace.nodes.get(*n as usize).map(|node| &node.op),
+                    Some(Operation::Gather(poem_ir::Gather::Rows { x, .. }))
+                        if matches!(
+                            values.get(x.0 as usize).map(|d| &d.def),
+                            Some(poem_ir::Def::Input(poem_ir::RuntimeInput::AdapterRoutes))
+                        )
+                ),
+                _ => false,
+            };
+            if !is_adapter_routes(routes) {
+                return None;
+            }
+            let (ba_bias, ba_in_s, ba_q, ba_aq) = select_info(m.op("h"));
+            let (bb_bias, bb_in_s, bb_q, bb_aq) = select_info(m.op("delta"));
+            if ba_bias.is_some()
+                || ba_in_s.is_some()
+                || ba_q
+                || ba_aq.is_some()
+                || bb_bias.is_some()
+                || bb_in_s.is_some()
+                || bb_q
+                || bb_aq.is_some()
+            {
+                return None;
+            }
+            let scaling = m.get_f32("scaling").unwrap_or(1.0);
+            build(
+                sym,
+                alt,
+                vec![Some(x), Some(bank_a), Some(bank_b), Some(routes), Some(y)],
+                vec![Some(y_out)],
+                vec![BoundAttr::F32(scaling)],
+            )
+        }
         "fused.matmul_bias" => {
             let (in_s, sc, quant) = matmul_opt_scales(m.op("y"));
             build(

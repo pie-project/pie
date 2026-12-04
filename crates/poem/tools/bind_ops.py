@@ -85,7 +85,8 @@ BY_HAND = {
     "attn::kv_append",
     "conv::conv3d",
     "conv::upsample_nearest",
-    "gather::gather_rows",
+    "elemwise::mul",
+    "elemwise::scale",
     "gather::reshape",
     "gather::slice",
     "gather::split_qkv_padded",
@@ -93,8 +94,18 @@ BY_HAND = {
     "inputs::readout_attention",
     "inputs::route_hints",
     "linear::einsum",
+    "linear::matmul",
     "ssm::causal_conv1d",
     "ssm::causal_conv1d_dilated",
+}
+
+# Superseded in Starlark by unified / canonical spellings (`pattern.fill_any`,
+# `ops.elemwise.scale`, `ops.gather.rows`, `ops.gather.split_cols`).
+NOT_BOUND = {
+    "elemwise::fill_any",
+    "elemwise::mul_scalar",
+    "gather::gather_rows",
+    "gather::split_rows",
 }
 
 # The `Input` methods this does not bind: `on` and `partition` are bound by
@@ -183,6 +194,9 @@ def table(rows, skipped, call, receiver=False):
     out = []
     for module, name, generic, params, result in rows:
         if receiver and name in NOT_GENERATED:
+            continue
+        if f"{module}::{name}" in NOT_BOUND:
+            skipped.append(f"{module}::{name}")
             continue
         if generic or any(t not in PARAMS for _, t in params) or result not in RESULTS:
             skipped.append(f"{module}::{name}")

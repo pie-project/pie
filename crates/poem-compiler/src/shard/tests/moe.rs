@@ -65,7 +65,7 @@ pub(super) fn toy(between: Between, other_route: bool) -> Trace {
     let sa = t.cast(sa, Dtype::Bf16);
     let shared = t.matmul(sa, s_down, HIDDEN);
     let y = t.node(Dim::Tokens, HIDDEN, Dtype::Bf16, |y| {
-        Linear::MoeCombine {
+        Linear::WeightedSum {
             routed,
             weights: None,
             shared: Some(shared),
@@ -95,7 +95,6 @@ impl Toy {
             shape: shape.to_vec(),
             shard: Split::Inferred,
             dtype: Dtype::Bf16,
-            source: Default::default(),
             layout: Default::default(),
             placement: Default::default(),
             experts: None,
@@ -177,7 +176,7 @@ impl Toy {
 
     fn select(&mut self, x: ValueId, bank: ValueId, routes: ValueId, width: u64) -> ValueId {
         self.node(Dim::TokensTimes(TOP_K), width, Dtype::Bf16, |y| {
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 bias: None,

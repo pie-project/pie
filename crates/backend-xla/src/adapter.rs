@@ -53,7 +53,15 @@ impl Site {
 
     #[must_use]
     pub fn parse(word: &str) -> Option<Site> {
-        Site::ALL.into_iter().find(|site| site.spelled() == word)
+        match word {
+            "q" | "q_proj" => Some(Site::Q),
+            "k" | "k_proj" => Some(Site::K),
+            "v" | "v_proj" => Some(Site::V),
+            "o" | "o_proj" => Some(Site::O),
+            "gate_up" => Some(Site::GateUp),
+            "down" | "down_proj" => Some(Site::Down),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -97,10 +105,19 @@ fn parsed(bank: &str) -> Option<(u64, Option<Site>, &str)> {
         return Some((layer, None, role));
     }
 
-    let site = Site::parse(last)?;
-    let (rest, _) = head.rsplit_once('.')?;
-    let layer = numbered(rest.rsplit('.').next()?)?;
-    Some((layer, Some(site), role))
+    if let Some(site) = Site::parse(last) {
+        let (rest, _) = head.rsplit_once('.')?;
+        let layer = rest.rsplit('.').find_map(numbered)?;
+        return Some((layer, Some(site), role));
+    }
+
+    if last == "lora" {
+        let (rest, _) = head.rsplit_once('.')?;
+        let layer = rest.rsplit('.').find_map(numbered)?;
+        return Some((layer, None, role));
+    }
+
+    None
 }
 
 fn numbered(part: &str) -> Option<u64> {
@@ -115,6 +132,8 @@ pub enum Role {
     A,
 
     B,
+
+    Scale,
 }
 
 impl Role {
@@ -123,6 +142,7 @@ impl Role {
         match self {
             Role::A => "lora_a",
             Role::B => "lora_b",
+            Role::Scale => "scale",
         }
     }
 }
@@ -195,16 +215,7 @@ pub fn sink_of(package: &LaunchPackage) -> Result<Option<Sink>> {
 
     let (weights, sites_arg) = match call.args.as_slice() {
         [a, b, sites] => (vec![(Role::A, *a), (Role::B, *b)], *sites),
-        [_, _] => {
-            return Err(refuse(
-                "is the SCALE form (`adapter_scale`, two arguments): IA3 and DoRA's \
-                 second half multiply an already-materialised output by a per-channel \
-                 vector, and `poem-ir` declares no `AdapterScale` op for a bank to be \
-                 read by. This shell seats the low-rank form only, so accepting the \
-                 scale would land weights nothing reads — refused rather than ignored"
-                    .to_string(),
-            ));
-        }
+        [scale, sites] => (vec![(Role::Scale, *scale)], *sites),
         args => {
             return Err(refuse(format!(
                 "takes {} arguments and the closed language has two spellings: \
@@ -418,18 +429,27 @@ pub fn planes_of(
 
         let mut plane = vec![0u8; slot];
         match role {
-            Role::A => {
+            Role::A | Role::Scale => {
                 for at in 0..stride {
                     let value = f32_at(source, at);
-                    plane[at * 2..at * 2 + 2].copy_from_slice(&bf16_bits(value).to_le_bytes());
+                    if seat.elem == 4 {
+                        plane[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                    } else {
+                        plane[at * 2..at * 2 + 2].copy_from_slice(&bf16_bits(value).to_le_bytes());
+                    }
                 }
             }
             Role::B => {
                 for row in 0..hidden {
                     for at in 0..rank {
                         let value = f32_at(source, row * rank + at);
-                        let to = (row * bank_rank + at) * 2;
-                        plane[to..to + 2].copy_from_slice(&bf16_bits(value).to_le_bytes());
+                        if seat.elem == 4 {
+                            let to = (row * bank_rank + at) * 4;
+                            plane[to..to + 4].copy_from_slice(&value.to_le_bytes());
+                        } else {
+                            let to = (row * bank_rank + at) * 2;
+                            plane[to..to + 2].copy_from_slice(&bf16_bits(value).to_le_bytes());
+                        }
                     }
                 }
             }

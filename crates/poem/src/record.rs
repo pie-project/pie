@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, InputAxis, Node, Operands, Operation, Output, Param,
-    ParamLayout, ParamSource, Platform, RuntimeInput, Split, Trace, Ty, ValueDecl, ValueId,
+    ParamLayout, Platform, RuntimeInput, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
-use crate::declare::Weight;
+use crate::declare::{AdapterWeight, Weight};
 use crate::fact::Predicate;
 
 const UNCLAIMED: u32 = u32::MAX;
@@ -251,15 +251,7 @@ impl Recorder {
         for plane in w.planes() {
             let name = format!("{}{}", w.name, plane.suffix);
             let shard = restated(&w.shard, &w.shape, &plane.shape, &name);
-            let index = intern(
-                &mut p,
-                name,
-                plane.shape,
-                shard,
-                plane.dtype,
-                w.source,
-                w.layout,
-            );
+            let index = intern(&mut p, name, plane.shape, shard, plane.dtype, w.layout);
             first.get_or_insert(index);
         }
         let first = first.expect("a weight stores at least one plane");
@@ -274,6 +266,81 @@ impl Recorder {
             },
         });
         ValueId((p.values.len() - 1) as u32)
+    }
+
+    /// Intern a declared [`AdapterWeight`] into `Trace::banks` (`BankKind::Adapter`)
+    /// and return its `Def::Bank` value id.
+    pub fn adapter_bank(&self, w: &AdapterWeight) -> ValueId {
+        let mut p = self.inner.borrow_mut();
+        let index = match p.banks.iter().position(|b| b.name == w.name) {
+            Some(seen) => {
+                let b = &p.banks[seen];
+                assert!(
+                    b.shape == w.shape && b.dtype == w.dtype && b.shard == w.shard,
+                    "`{}` is declared twice as an adapter bank with two shapes",
+                    w.name,
+                );
+                seen as u32
+            }
+            None => {
+                p.banks.push(poem_ir::BankDecl {
+                    name: w.name.clone(),
+                    kind: poem_ir::BankKind::Adapter,
+                    shape: w.shape.clone(),
+                    dtype: w.dtype,
+                    shard: w.shard.clone(),
+                });
+                (p.banks.len() - 1) as u32
+            }
+        };
+        if let Some(seen) = p.values.iter().position(|v| v.def == Def::Bank(index)) {
+            return ValueId(seen as u32);
+        }
+        p.values.push(ValueDecl {
+            def: Def::Bank(index),
+            ty: Ty::Tensor {
+                shape: w.shape.iter().copied().map(Dim::Const).collect(),
+                dtype: w.dtype,
+            },
+        });
+        ValueId((p.values.len() - 1) as u32)
+    }
+
+    /// The trace's implicit `RuntimeInput::AdapterRoutes`, refined to `anchor`'s
+    /// guard when `anchor` is guarded.
+    pub(crate) fn adapter_routes_for(&self, anchor: &Value) -> Value {
+        let routes = self.input(
+            RuntimeInput::AdapterRoutes,
+            Ty::Tensor {
+                shape: vec![Dim::Tokens],
+                dtype: Dtype::I32,
+            },
+        );
+        let cond = anchor.cond();
+        let refined = if matches!(cond, Guard::Always) {
+            routes
+        } else {
+            routes.refined(cond.clone())
+        };
+        if matches!(anchor.shape().first(), Some(Dim::Readouts)) {
+            let key = format!("adapter_routes.readouts.{cond:?}");
+            return self.once(key, || {
+                let readout_rows = self.input(
+                    RuntimeInput::ReadoutRows,
+                    Ty::Tensor {
+                        shape: vec![Dim::Readouts],
+                        dtype: Dtype::I32,
+                    },
+                );
+                let rr = if matches!(cond, Guard::Always) {
+                    readout_rows
+                } else {
+                    readout_rows.refined(cond)
+                };
+                crate::ops::gather::gather_rows(&refined, &rr)
+            });
+        }
+        refined
     }
 
     /// Lift a declared weight into a [`Value`] so broadcasting ops (`add`, `mul`,
@@ -504,7 +571,7 @@ fn unguarded_read(plan: &Trace) -> Option<String> {
             // any rows read them.)
             let (builtin, what) = match &plan.values[id.0 as usize].def {
                 Def::Input(RuntimeInput::AdapterRoutes) => {
-                    (poem_ir::Builtin::Adapted, "fact.has(fact.Adapter)")
+                    (poem_ir::Builtin::Adapted, "fact.adapter")
                 }
                 _ => continue,
             };
@@ -526,7 +593,6 @@ fn intern(
     shape: Vec<u64>,
     shard: Split,
     dtype: Dtype,
-    source: ParamSource,
     layout: ParamLayout,
 ) -> u32 {
     if let Some(i) = p.params.iter().position(|q| q.name == name) {
@@ -534,11 +600,6 @@ fn intern(
         assert!(
             seen.shape == shape && seen.shard == shard && seen.dtype == dtype,
             "`{name}` is declared twice with two shapes"
-        );
-        assert!(
-            seen.source == source,
-            "`{name}` is declared twice, once from the checkpoint and once as \
-             a registered bank"
         );
         assert!(
             seen.layout == layout,
@@ -551,7 +612,6 @@ fn intern(
         shape,
         shard,
         dtype,
-        source,
         layout,
         placement: poem_ir::ParamPlacement::Device,
         experts: None,

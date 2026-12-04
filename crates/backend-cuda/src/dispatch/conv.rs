@@ -313,6 +313,9 @@ impl Run<'_> {
                 silu,
                 y,
             } => {
+                if self.tensor(*grid).rows == 0 || self.tensor(*y).rows == 0 {
+                    return Ok(());
+                }
                 let base = self.grid_base(*grid, *x);
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.group_norm")
@@ -378,6 +381,12 @@ impl Run<'_> {
                 y_grid,
                 y,
             } => {
+                if self.tensor(*grid).rows == 0
+                    || self.tensor(*y_grid).rows == 0
+                    || self.tensor(*y).rows == 0
+                {
+                    return Ok(());
+                }
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.upsample")
@@ -442,6 +451,12 @@ impl Run<'_> {
                 y_grid,
                 y,
             } => {
+                if self.tensor(*grid).rows == 0
+                    || self.tensor(*y_grid).rows == 0
+                    || self.tensor(*y).rows == 0
+                {
+                    return Ok(());
+                }
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.pixel_shuffle")
@@ -505,6 +520,12 @@ impl Run<'_> {
                 y_grid,
                 y,
             } => {
+                if self.tensor(*grid).rows == 0
+                    || self.tensor(*y_grid).rows == 0
+                    || self.tensor(*y).rows == 0
+                {
+                    return Ok(());
+                }
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.pixel_unshuffle")
@@ -567,6 +588,12 @@ impl Run<'_> {
                 y_grid,
                 y,
             } => {
+                if self.tensor(*grid).rows == 0
+                    || self.tensor(*y_grid).rows == 0
+                    || self.tensor(*y).rows == 0
+                {
+                    return Ok(());
+                }
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.avg_down")
@@ -703,6 +730,12 @@ impl Run<'_> {
                 tgrid,
                 y,
             } => {
+                if self.tensor(*grid).rows == 0
+                    || self.tensor(*tgrid).rows == 0
+                    || self.tensor(*y).rows == 0
+                {
+                    return Ok(());
+                }
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*tgrid, *y)];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.patchify")
@@ -764,6 +797,12 @@ impl Run<'_> {
                 grid,
                 y,
             } => {
+                if self.tensor(*grid).rows == 0
+                    || self.tensor(*tgrid).rows == 0
+                    || self.tensor(*y).rows == 0
+                {
+                    return Ok(());
+                }
                 let bases = [self.grid_base(*tgrid, *x), self.grid_base(*grid, *y)];
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.unpatchify")

@@ -16,7 +16,7 @@ use checkpoint::contract::ModelContract;
 use engine::live::Tally;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
-use poem_ir::{ActQuant, ParamSource, RouteScore, Trace};
+use poem_ir::{ActQuant, RouteScore, Trace};
 
 const VOCAB: u32 = 64;
 const HIDDEN: u64 = 256;
@@ -108,11 +108,11 @@ impl ForwardHybrid for MoeW4a8 {
             None,
         );
         // `by_token = true`: [T, HIDDEN] -> [T * TOP_K, INTER]
-        let up = ops::linear::moe_matmul_select(&h, &self.up, &routes, TOP_K, None);
+        let up = ops::linear::indexed_matmul(&h, &self.up, &routes, TOP_K, None);
         let act = ops::elemwise::gelu(&up, true);
         // `by_token = false`: [T * TOP_K, INTER] -> [T * TOP_K, HIDDEN]
-        let down = ops::linear::moe_matmul_select(&act, &self.down, &routes, TOP_K, None);
-        let combined = ops::linear::moe_weighted_sum(&down, &weights);
+        let down = ops::linear::indexed_matmul(&act, &self.down, &routes, TOP_K, None);
+        let combined = ops::linear::weighted_sum(&down, &weights);
         let logits = ops::linear::lm_head(&combined, &self.head);
         poem::output("logits", &logits, None);
     }
@@ -121,11 +121,7 @@ impl ForwardHybrid for MoeW4a8 {
 fn write_serving_artifact(path: &Path, trace: &Trace, model_name: &str) {
     let floats = path.with_extension("floats.zt");
     let mut writer = ztensor::Writer::create(&floats).expect("floats checkpoint opens");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     let made: BTreeSet<String> = planes
         .iter()
         .filter(|p| matches!(p.dtype, Dtype::Mxfp4))

@@ -56,7 +56,7 @@ def _vk_moe_combine(call, dev):
     )
 
 kernel(
-    "linear.moe_combine",
+    "linear.weighted_sum",
     target = "vulkan",
     stage = "pre",
     ins = ["routed", "weights", "shared"],
@@ -188,25 +188,24 @@ kernel(
     variants = [variant(when = {"logits.dtype": dtype.bf16}, configure = _vk_moe_route)],
 )
 
-# P4. linear.lora_correct (Vulkan subgroup or baseline)
-def _vk_lora_correct(call, dev):
-    if call.dtype("x") != dtype.bf16 or call.dtype("y_out") != dtype.bf16 or call.dtype("routes") != dtype.i32:
+# P4. fused.lora_shrink_expand (Vulkan subgroup or baseline)
+def _vk_lora_shrink_expand(call, dev):
+    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16 or call.dtype("y_out") != dtype.bf16 or call.dtype("routes") != dtype.i32:
         return None
     if call.dtype("bank_a") != dtype.bf16 or call.dtype("bank_b") != dtype.bf16:
         return None
     rows = call.rows("x")
     in_w = call.cols("x")
     out_w = call.cols("y_out")
-    ba_w = call.cols("bank_a")
-    bb_w = call.cols("bank_b")
-    if rows <= 0 or in_w <= 0 or out_w <= 0 or ba_w % in_w != 0:
+    rank = call.rows("bank_a")
+    if rows <= 0 or in_w <= 0 or out_w <= 0 or call.rows("y") != rows or call.cols("y") != out_w:
         return None
-    rank = ba_w // in_w
-    if rank <= 0 or rank > 128 or bb_w != out_w * rank or call.rows("bank_a") != call.rows("bank_b"):
+    if rank <= 0 or rank > 128 or call.cols("bank_a") != in_w or call.rows("bank_b") != out_w or call.cols("bank_b") != rank:
         return None
     use_sub = call.tuning("lora_subgroup", call.tuning("has_subgroup", True))
     if not use_sub and out_w % 2 != 0:
         return None
+    scaling = call.attr("scaling", 1.0)
     return launch(
         source = "../../include/slang_common/linear/lora.slang",
         entry = "linear_lora_correct_bf16",
@@ -214,17 +213,18 @@ def _vk_lora_correct(call, dev):
         grid = [1, rows, 1],
         block = [256, 1, 1],
         smem = 4096,
-        args = [IN("x"), IN("bank_a", offset = False), IN("bank_b", offset = False), IN("routes"), OUT("y_out"), i32_val(in_w), i32_val(out_w), i32_val(rank)],
+        args = [IN("x"), IN("bank_a", offset = False), IN("bank_b", offset = False), IN("routes"), OUT("y_out"), i32_val(in_w), i32_val(out_w), i32_val(rank), f32_val(scaling)],
     )
 
 kernel(
-    "linear.lora_correct",
+    "fused.lora_shrink_expand",
     target = "vulkan",
     stage = "pre",
-    ins = ["x", "bank_a", "bank_b", "routes"],
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
     outs = ["y_out"],
-    attrs = ["seg_count", "seg_cap", "seg_max_rows"],
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_lora_correct)],
+    attrs = ["scaling"],
+    inplace = {"y_out": "y"},
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_lora_shrink_expand)],
 )
 
 # P5. linear.matmul (dense gemm / gemm_register / gemm_lane / hc_project + affine qmv/qmv_row/qmm_tiled + kquant)

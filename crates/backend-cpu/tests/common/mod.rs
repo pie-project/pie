@@ -166,8 +166,8 @@ pub fn moe_routed_block(
         2,
         Vec::new(),
     );
-    let eg = ops::linear::moe_matmul_select(n, &w_gate, &routes, top_k, None);
-    let eu = ops::linear::moe_matmul_select(n, &w_up, &routes, top_k, None);
+    let eg = ops::linear::indexed_matmul(n, &w_gate, &routes, top_k, None);
+    let eu = ops::linear::indexed_matmul(n, &w_up, &routes, top_k, None);
     let eact = ops::linear::glu(
         &eg,
         GluAct::Swiglu,
@@ -176,8 +176,8 @@ pub fn moe_routed_block(
         None,
         None,
     );
-    let edown = ops::linear::moe_matmul_select(&eact, &w_down, &routes, top_k, None);
-    ops::linear::moe_weighted_sum(&edown, &weights)
+    let edown = ops::linear::indexed_matmul(&eact, &w_down, &routes, top_k, None);
+    ops::linear::weighted_sum(&edown, &weights)
 }
 
 pub fn three_stage_trace(name: &str, emit_voxels: bool) -> Trace {

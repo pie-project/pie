@@ -1268,7 +1268,7 @@ pub fn select_nvfp4(
     seat: GroupSeat,
     table: ExpertTable,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
     let fan = selected(OP, x, routes, y)?;
     let Planes { n, k } = planes(OP, codes, scales, tensor_scales, y.width, x.width)?;

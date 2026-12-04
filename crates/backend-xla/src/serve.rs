@@ -823,9 +823,19 @@ impl Shell {
             )));
         }
         let corrected = classes_running(&boot.trace, &compiled, |op| {
-            matches!(
-                op,
-                poem_ir::Operation::Linear(poem_ir::Linear::LoraCorrect { .. })
+            use poem_ir::{BankKind, Def, Operands, RuntimeInput};
+            let mut ins = Vec::new();
+            op.inputs(&mut ins);
+            ins.iter().any(
+                |v| match boot.trace.values.get(v.0 as usize).map(|d| &d.def) {
+                    Some(Def::Input(RuntimeInput::AdapterRoutes)) => true,
+                    Some(Def::Bank(b)) => boot
+                        .trace
+                        .banks
+                        .get(*b as usize)
+                        .is_some_and(|bank| bank.kind == BankKind::Adapter),
+                    _ => false,
+                },
             )
         });
 
@@ -1952,18 +1962,22 @@ impl Shell {
         let pool = self.pools.root();
         let k = adapters.len().max(1).next_power_of_two();
         let mut banks = Vec::new();
-        for (param, p) in self.trace.params.iter().enumerate() {
-            if p.source != poem_ir::ParamSource::Registered {
-                continue;
-            }
-            let plane: u64 = p.shape.get(1..).unwrap_or(&[]).iter().product();
+        let specs: Vec<(usize, &str, u64)> = self
+            .trace
+            .banks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.kind == poem_ir::BankKind::Adapter)
+            .map(|(idx, b)| (idx, b.name.as_str(), b.shape.iter().product::<u64>()))
+            .collect();
+        for (bank_id, name, plane) in specs {
             let mut starts = Vec::with_capacity(k);
             for &id in adapters {
                 let slot = self
                     .adapters
-                    .slot_of(id, &p.name)
+                    .slot_of(id, name)
                     .ok_or_else(|| Fault::Adapter {
-                        bank: p.name.clone(),
+                        bank: name.to_string(),
                         why: format!(
                             "a lane routes to adapter {id}, which landed no plane of this bank"
                         ),
@@ -1980,7 +1994,7 @@ impl Shell {
             let first = starts.first().copied().unwrap_or(0);
             starts.resize(k, first);
             banks.push((
-                param,
+                bank_id,
                 u32::try_from(plane).unwrap_or(u32::MAX),
                 inputs.i32s(handles, &starts, 1),
             ));

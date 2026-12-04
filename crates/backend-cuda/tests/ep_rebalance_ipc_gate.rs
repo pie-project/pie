@@ -36,7 +36,7 @@ use comm::{
 use engine::placement::{Placement, SPARE};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{CommId, ParamSource, Trace};
+use poem_ir::{CommId, Trace};
 
 const MICRO: &str = "qwen3-a3b-micro";
 const CEILING: u32 = 256;
@@ -90,11 +90,7 @@ fn synth_values(name: &str, count: usize) -> Vec<u16> {
 
 fn write_micro_checkpoint(path: &Path, whole: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("create micro .zt");
-    let mut planes: Vec<_> = whole
-        .params
-        .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
-        .collect();
+    let mut planes: Vec<_> = whole.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         let count: usize = param.shape.iter().product::<u64>() as usize;

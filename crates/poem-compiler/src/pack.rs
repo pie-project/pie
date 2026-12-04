@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use poem::Join;
 use poem_ir::{
     Def, Dim, Elemwise, Gather, Linear, Node, Operands, Operation, Param, ParamLayout,
-    ParamPlacement, ParamSource, Split, Trace, Ty, ValueDecl, ValueId,
+    ParamPlacement, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
 /// The joins [`pack`] makes of `trace`, in the order it makes them.
@@ -173,8 +173,7 @@ fn leg(param: &Param) -> bool {
 /// A checkpoint weight on the device in its natural order, its dataflow
 /// cutting it along `along` (a routed bank's rows are its axis 1).
 fn leg_along(param: &Param, along: u32) -> bool {
-    param.source == ParamSource::Checkpoint
-        && param.placement == ParamPlacement::Device
+    param.placement == ParamPlacement::Device
         && param.layout == ParamLayout::Natural
         && param.experts.is_none()
         && matches!(&param.shard, Split::Cut { axis, .. } if *axis == along)
@@ -402,7 +401,7 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
     // (a gate's and an up's), joined along the banks' rows, each one's bias
     // (a bank of rows an expert) with it.
     for (at, node) in trace.nodes.iter().enumerate() {
-        let Operation::Linear(Linear::MoeSelect {
+        let Operation::Linear(Linear::IndexedMatmul {
             x,
             bank,
             bias,
@@ -469,11 +468,13 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
         }
         let selects = matches!(
             trace.nodes[nodes[0]].op,
-            Operation::Linear(Linear::MoeSelect { .. })
+            Operation::Linear(Linear::IndexedMatmul { .. })
         );
         if selects {
             let at = |i: usize| match &trace.nodes[nodes[i]].op {
-                Operation::Linear(Linear::MoeSelect { bank, bias, y, .. }) => (*bank, *bias, *y),
+                Operation::Linear(Linear::IndexedMatmul { bank, bias, y, .. }) => {
+                    (*bank, *bias, *y)
+                }
                 _ => unreachable!("grouped nodes are selects"),
             };
             if nodes.len() != 2 {
@@ -841,7 +842,9 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
                 .nodes
                 .iter()
                 .map(|&at| match &trace.nodes[at].op {
-                    Operation::Linear(Linear::Matmul { y, .. } | Linear::MoeSelect { y, .. }) => *y,
+                    Operation::Linear(
+                        Linear::Matmul { y, .. } | Linear::IndexedMatmul { y, .. },
+                    ) => *y,
                     _ => unreachable!("grouped nodes are products"),
                 })
                 .collect(),
@@ -875,7 +878,7 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
             .iter()
             .map(|&at| match &trace.nodes[at].op {
                 Operation::Linear(Linear::Matmul { w, scales, .. }) => (*w, *scales),
-                Operation::Linear(Linear::MoeSelect { bank, .. }) => (*bank, None),
+                Operation::Linear(Linear::IndexedMatmul { bank, .. }) => (*bank, None),
                 _ => unreachable!("grouped nodes are products"),
             })
             .collect();
@@ -920,7 +923,7 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
             }) => {
                 (*w, *scales, *out) = (legs[0].0, legs[0].1, y);
             }
-            Operation::Linear(Linear::MoeSelect {
+            Operation::Linear(Linear::IndexedMatmul {
                 bank, bias, y: out, ..
             }) => {
                 (*bank, *out) = (legs[0].0, y);

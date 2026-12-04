@@ -25,6 +25,7 @@ impl Roles {
             chunks: 0,
             run: 0,
             held: false,
+            clean_slots: if role == SlotRole::Adapter { slots } else { 0 },
         };
         if slots == 0 {
             return Ok(part(Vec::new()));
@@ -85,6 +86,7 @@ impl Roles {
             chunks: if pieces > 0 { run } else { 0 },
             run: slots,
             held: false,
+            clean_slots: 0,
         })
     }
 
@@ -696,7 +698,14 @@ impl Roles {
                         room: room.with_committable(committable),
                     }
                 })
-            } else if part.dead() {
+            } else if device && part.clean_backed() {
+                let count = if part.clean_slots > 0 {
+                    part.clean_slots
+                } else {
+                    part.refs.len() as u32
+                };
+                self.take(on, SlotRole::Adapter, count, part.contiguous)
+            } else if part.drop_on_park() {
                 Ok(Part {
                     refs: Vec::new(),
                     ..part.clone()

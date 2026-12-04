@@ -14,7 +14,7 @@ load(
     "hc_project",
     "hc_rmsnorm_f32",
 )
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
@@ -465,7 +465,7 @@ def hc_mix(c, dynamic = True):
         if s.dynamic != None:
             mixed = hc_project(normed, s.dynamic, c.streams)
         else:
-            mixed, _ = ops.gather.split_rows(normed, width)
+            mixed, _ = ops.gather.split_cols(normed, width)
         if not single_pass:
             x, post_mix, comb_mix = hc_gates(
                 mixed,
@@ -500,7 +500,7 @@ def hc_mix(c, dynamic = True):
                 c.sinkhorn,
             )
         else:
-            x, _ = ops.gather.split_rows(streams, c.hidden)
+            x, _ = ops.gather.split_cols(streams, c.hidden)
         return x, post_mix, comb_mix, struct(mixes = mixed, scale = s.scale, base = s.base)
 
     return module(s, forward)
@@ -716,7 +716,7 @@ def attention(
             write_pool_sources(x, bpos, breq, brope)
             # Every later op of the decoder reads x or what it leads to: the
             # rows of encoder-only lanes go no further.
-            x = x.on(~fact.encode())
+            x = x.on(~fact.encode)
 
         q_a = s.q_norm(s.q_down(x))
         q = s.q_up(q_a)
@@ -871,7 +871,7 @@ def engram_memory(c, layer_idx, table_dt, proj_dt):
         )
         fetched = ops.gather.embed_concat(grams, s.table, table_rows)
         kv = s.wkv(fetched)
-        key, value = ops.gather.split_rows(kv, c.streams * c.hidden)
+        key, value = ops.gather.split_cols(kv, c.streams * c.hidden)
         key = rmsnorm_grouped_plus_one(key, s.k_weight, c.hidden, c.norm_eps)
         query = rmsnorm_grouped_plus_one(streams, s.q_weight, c.hidden, c.norm_eps)
         gated = ple_gate(key, query, value, c.streams)
@@ -910,10 +910,10 @@ def routed_mlp(c, w_dt):
             routing.sqrt_softplus(renormalize = c.renorm, scaling = c.scaling),
             bias = s.bias,
         )
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, c.top_k)
-        up = ops.linear.moe_matmul_select(x, s.up, routes, c.top_k)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, c.top_k)
+        up = ops.linear.indexed_matmul(x, s.up, routes, c.top_k)
         act = glu(gate, gating.swiglu(), up = up, limit = c.swiglu_limit)
-        return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, c.top_k), weights)
+        return ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, c.top_k), weights)
 
     return module(s, forward)
 
@@ -967,20 +967,20 @@ def moe_flash(c, experts, top_k, is_hash, gate_dt, up_dt, down_dt, shared_dt, si
             # DeepSeek's expert weighs its activations before its down leg
             # quantizes them, and sums its routes and the shared expert in f32.
             act = glu(
-                ops.linear.moe_matmul_select(x, s.gate_up.gate, routes, top_k),
+                ops.linear.indexed_matmul(x, s.gate_up.gate, routes, top_k),
                 gating.swiglu(),
-                up = ops.linear.moe_matmul_select(x, s.gate_up.up, routes, top_k),
+                up = ops.linear.indexed_matmul(x, s.gate_up.up, routes, top_k),
                 weights = weights,
                 limit = c.swiglu_limit,
             )
-            return ops.linear.moe_sum_add(ops.linear.moe_matmul_select(act, s.down, routes, top_k), shared)
+            return ops.linear.sum_add(ops.linear.indexed_matmul(act, s.down, routes, top_k), shared)
         act = glu(
-            ops.linear.moe_matmul_select(x, s.gate_up.gate, routes, top_k),
+            ops.linear.indexed_matmul(x, s.gate_up.gate, routes, top_k),
             gating.swiglu(),
-            up = ops.linear.moe_matmul_select(x, s.gate_up.up, routes, top_k),
+            up = ops.linear.indexed_matmul(x, s.gate_up.up, routes, top_k),
             limit = c.swiglu_limit,
         )
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), weights)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), weights)
         return residual_add(shared, routed)
 
     return module(s, forward)
@@ -996,7 +996,6 @@ def decoder_layer(
         has_dspark = False,
         engram_mod = None):
     """Hyper-connected decoder layer: attention (LoRA-adapted), MLP, optional Engram."""
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_mix = hc_mix(c, dynamic = dynamic_mix),
         attn_norm = rmsnorm(c.hidden, norm_dt, eps = c.norm_eps) if has_norms else None,
@@ -1004,8 +1003,7 @@ def decoder_layer(
         attn = attn_mod,
         mlp_mix = hc_mix(c, dynamic = dynamic_mix),
         mlp = mlp_mod,
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = residual_lora(c.hidden),
         engram = engram_mod,
     )
 
@@ -1017,19 +1015,19 @@ def decoder_layer(
         if narrow and has_dspark:
             # The streams are the trunk's lanes', not every lane's: they
             # narrow with the rows explicitly.
-            replayed = ~fact.encode()
+            replayed = ~fact.encode
             streams = streams.on(replayed)
             post_mix = post_mix.on(replayed)
             comb_mix = comb_mix.on(replayed)
             if mix != None:
                 mix = struct(mixes = mix.mixes.on(replayed), scale = mix.scale, base = mix.base)
-        o = apply_lora(x, o, s, rows.adapters)
+        o = s.lora(x, o)
         if replays:
             # The correction lands on every row it is read for: a replaying
             # layer's, the decoder's (a DSpark deployment's trunk's).
             if has_dspark:
-                o = o.on(~switch_is("block_draft", "on"))
-            o = o.on(~fact.encode())
+                o = o.on(~fact.switch("block_draft", "on"))
+            o = o.on(~fact.encode)
         streams = hc_fold(o, streams, post_mix, comb_mix)
 
         x, post_mix, comb_mix, mix = s.mlp_mix(streams, single_pass = single_pass, prev = mix)
@@ -1087,11 +1085,11 @@ def mtp_head(c, window_dt):
 
     def forward(s, embed_mod, head_mod, rows, streams, logits):
         inputs = rows.inputs
-        drafted = inputs.on(fact.drafts())
+        drafted = inputs.on(fact.drafts)
         plan = ops.attn.plan(drafted, c.heads, rows.kv_heads, c.head_dim, c.window)
-        hidden = ops.gather.gather_rows(streams, inputs.readout_rows()).on(fact.drafts())
-        positions = rows.positions.on(fact.drafts())
-        token = ops.sampling.argmax([logits.on(fact.drafts())])
+        hidden = ops.gather.rows(streams, inputs.readout_rows()).on(fact.drafts)
+        positions = rows.positions.on(fact.drafts)
+        token = ops.sampling.argmax([logits.on(fact.drafts)])
 
         e = hc_expand(s.e_proj(s.enorm(embed_mod(token))), c.streams)
         h = s.hnorm(hidden)
@@ -1104,14 +1102,13 @@ def mtp_head(c, window_dt):
             plan = plan,
             positions = positions,
             ids = token,
-            adapters = rows.adapters,
             kv_heads = rows.kv_heads,
             floor = None,
             replay_plan = None,
         )
         out, _ = s.block(draft_rows, fused, struct(mix = None, selection = None))
         y = s.norm(s.hc_head(out))
-        proposal = ops.linear.lm_head(ops.gather.gather_rows(y, drafted.readout_rows()), head_mod)
+        proposal = ops.linear.lm_head(ops.gather.rows(y, drafted.readout_rows()), head_mod)
         output("mtp.logits", proposal)
         output("mtp.drafts", ops.sampling.argmax([proposal]))
         draft_depth(1)
@@ -1177,7 +1174,7 @@ def dspark_head(c, w_dt, q_dt, banks_dt, window_dt):
         # that ends at the block's last, however its rows are laid out.
         ends = ops.attn.kv_ends(inputs.request_of_token(), inputs.kv(s.stages[0].attn.kv))
 
-        drafting = switch_is("block_draft", "on")
+        drafting = fact.switch("block_draft", "on")
         drafted = inputs.on(drafting)
         d_ids = drafted.tokens()
         d_streams = hc_expand(embed_mod(d_ids), c.streams)
@@ -1186,7 +1183,6 @@ def dspark_head(c, w_dt, q_dt, banks_dt, window_dt):
             plan = None,
             positions = drafted.positions(),
             ids = d_ids,
-            adapters = rows.adapters,
             kv_heads = rows.kv_heads,
             floor = None,
             replay_plan = None,
@@ -1207,10 +1203,10 @@ def dspark_head(c, w_dt, q_dt, banks_dt, window_dt):
                 c.sinkhorn,
             )
         else:
-            dy, _ = ops.gather.split_rows(d_streams, c.hidden)
+            dy, _ = ops.gather.split_cols(d_streams, c.hidden)
 
         x = merge([s.norm(dy), trunk_x])
-        x = ops.gather.gather_rows(x, inputs.readout_rows())
+        x = ops.gather.rows(x, inputs.readout_rows())
         logits = ops.linear.lm_head(x, head_mod)
 
         block_drafter(
@@ -1219,7 +1215,7 @@ def dspark_head(c, w_dt, q_dt, banks_dt, window_dt):
             mask_token = c.dspark_noise,
             proposals_from = 0,
         )
-        read = lambda v: ops.gather.gather_rows(v, inputs.readout_rows()).on(drafting)
+        read = lambda v: ops.gather.rows(v, inputs.readout_rows()).on(drafting)
         biased, picks = ops.sampling.markov_walk(
             logits.on(drafting),
             read(inputs.tokens()),
@@ -1240,7 +1236,7 @@ def dspark_head(c, w_dt, q_dt, banks_dt, window_dt):
 
 def model(c, deploy):
     if deploy.kv == dtype.e4m3:
-        kv_cfg = struct(window = kv_rows.v4, pool = kv_rows.v4, keys = dtype.bf16)
+        kv_cfg = struct(window = kv_rows.fp8_mla576, pool = kv_rows.fp8_mla576, keys = dtype.bf16)
     elif deploy.kv == dtype.nvfp4:
         kv_cfg = struct(window = kv_rows.mx8, pool = kv_rows.nv4, keys = kv_rows.fp4_keys)
     else:
@@ -1532,9 +1528,9 @@ def model(c, deploy):
 
     def forward(s, inputs):
         def summed(streams):
-            y, rest = ops.gather.split_rows(streams, c.hidden)
+            y, rest = ops.gather.split_cols(streams, c.hidden)
             for _ in range(1, c.streams - 1):
-                stream, rest = ops.gather.split_rows(rest, c.hidden)
+                stream, rest = ops.gather.split_cols(rest, c.hidden)
                 y = residual_add(stream, y)
             return residual_add(rest, y)
 
@@ -1542,30 +1538,28 @@ def model(c, deploy):
         # runs every other lane, its plans and tokens theirs.
         if s.dspark != None:
             switch("block_draft", ["off", "on"])
-        trunk = inputs.on(~switch_is("block_draft", "on")) if s.dspark != None else inputs
+        trunk = inputs.on(~fact.switch("block_draft", "on")) if s.dspark != None else inputs
         positions = inputs.positions()
         plan = ops.attn.plan(trunk, c.heads, kvh, c.head_dim, c.window)
         ids = inputs.tokens()
         if s.dspark != None:
-            ids = ids.on(~switch_is("block_draft", "on"))
+            ids = ids.on(~fact.switch("block_draft", "on"))
         streams = hc_expand(s.embed(ids), c.streams)
-        adapters = inputs.adapter_routes()
         floor = None
         replay_plan = None
         if decoder != None:
-            skipped = fact.encode()
-            enc_pos = positions.on(~switch_is("block_draft", "on")) if s.dspark != None else positions
+            skipped = fact.encode
+            enc_pos = positions.on(~fact.switch("block_draft", "on")) if s.dspark != None else positions
             ops.attn.replay_floor(enc_pos.on(skipped), s.replay, True)
             floor = ops.attn.replay_floor(enc_pos.on(~skipped), s.replay, False)
             # The decoder's rows are its own classes': a plan of their own.
-            replayed = trunk.on(~fact.encode())
+            replayed = trunk.on(~fact.encode)
             replay_plan = ops.attn.plan(replayed, c.heads, kvh, c.head_dim, c.window)
         rows = struct(
             inputs = inputs,
             plan = plan,
             positions = positions,
             ids = ids,
-            adapters = adapters,
             kv_heads = kvh,
             floor = floor,
             replay_plan = replay_plan,
@@ -1610,14 +1604,14 @@ def model(c, deploy):
                     c.sinkhorn,
                 )
             else:
-                y, _ = ops.gather.split_rows(streams, c.hidden)
+                y, _ = ops.gather.split_cols(streams, c.hidden)
         else:
             y = summed(streams)
         x = s.final_norm(y)
         if s.dspark != None:
             logits = s.dspark(s.embed, s.head, inputs, rows, taps, x)
         else:
-            x = ops.gather.gather_rows(x, inputs.readout_rows())
+            x = ops.gather.rows(x, inputs.readout_rows())
             logits = ops.linear.lm_head(x, s.head if s.head != None else s.embed)
             if s.mtp != None:
                 s.mtp(s.embed, s.head, rows, streams, logits)

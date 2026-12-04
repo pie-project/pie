@@ -220,6 +220,19 @@ impl Pattern {
         w
     }
 
+    /// A hole that matches only a per-request adapter bank (`Def::Bank`).
+    pub fn adapter_weight(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        shape: impl IntoIterator<Item = u64>,
+    ) -> crate::AdapterWeight {
+        let name = name.into();
+        let w = crate::AdapterWeight::sym(format!("pattern.{name}"), shape, Dtype::Bf16);
+        let id = self.rec.adapter_bank(&w);
+        self.named(name, id);
+        w
+    }
+
     /// A hole that matches only a weight stored at `precision`, whose
     /// products quantize their activations as it says (its planes, an
     /// input scale's among them, holes too).

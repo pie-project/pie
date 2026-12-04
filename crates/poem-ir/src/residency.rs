@@ -2,7 +2,7 @@
 //! the ops that read each param.
 //!
 //! A param is **expert-streamable** when every op that reads it is a
-//! router-selected MoE op ([`Linear::MoeSelect`]'s bank, bias and input
+//! router-selected MoE op ([`Linear::IndexedMatmul`]'s bank, bias and input
 //! scales, [`Linear::MoeBiasSum`]'s bias, and the selects inside
 //! [`Fused::MoeSelectGlu`], [`Fused::MoeExperts`] and [`Fused::MoeMega`]):
 //! a fire reads only the experts its routes pick, so the atom is one expert
@@ -310,7 +310,7 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
         }
     };
     let linear = |sink: &mut Vec<(ValueId, Role)>, op: &Linear| {
-        if let Linear::MoeSelect {
+        if let Linear::IndexedMatmul {
             bank,
             bias,
             routes,
@@ -318,6 +318,12 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
             ..
         } = op
         {
+            if matches!(
+                trace.values.get(bank.0 as usize).map(|d| &d.def),
+                Some(Def::Bank(_))
+            ) {
+                return;
+            }
             let role = Role::Expert {
                 top_k: width(trace, *routes),
                 routes: *routes,

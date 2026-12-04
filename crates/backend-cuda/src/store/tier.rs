@@ -419,6 +419,7 @@ impl Pools {
             layout::RS => Kind::Rs,
             layout::INSTANCE => Kind::Instance,
             layout::CHANNEL => Kind::Channel,
+            layout::ADAPTER => Kind::Adapter,
             other => {
                 return Err(Fault::program(
                     "store::chunks",

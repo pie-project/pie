@@ -128,26 +128,15 @@ fn accept(trace: &Trace, budgets: &Budgets, profile: &DeviceProfile) -> Result<(
     }
 
     if budget.max_adapters > 0 {
-        let seats = trace
-            .params
+        let has_dynamic_banks = trace
+            .banks
             .iter()
-            .filter(|param| param.source == poem_ir::ParamSource::Registered)
-            .map(|param| param.shape.first().copied().unwrap_or(0))
-            .min();
-        match seats {
-            None => {
-                return Err(Error::AdapterCapacity {
-                    asked: budget.max_adapters,
-                    seated: 0,
-                });
-            }
-            Some(seated) if seated < u64::from(budget.max_adapters) => {
-                return Err(Error::AdapterCapacity {
-                    asked: budget.max_adapters,
-                    seated,
-                });
-            }
-            Some(_) => {}
+            .any(|bank| bank.kind == poem_ir::BankKind::Adapter);
+        if !has_dynamic_banks {
+            return Err(Error::AdapterCapacity {
+                asked: budget.max_adapters,
+                seated: 0,
+            });
         }
     }
 

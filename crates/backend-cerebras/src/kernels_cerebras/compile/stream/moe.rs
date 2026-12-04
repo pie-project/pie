@@ -134,13 +134,13 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
             .find(|&n| n > node && pick(&trace.nodes[n as usize].op))
     };
     let plain = |op: &Operation, r: ValueId| {
-        matches!(op, Operation::Linear(Linear::MoeSelect {
+        matches!(op, Operation::Linear(Linear::IndexedMatmul {
             routes, bias: None, input_scales: None, quantized: false, quant: None, ..
         }) if *routes == r)
     };
     let s1 = after(&|op| plain(op, *routes)).ok_or_else(|| refuse("selects no plain bank"))?;
     let select = |n: u32| match &trace.nodes[n as usize].op {
-        Operation::Linear(Linear::MoeSelect { x, bank, y, .. }) => (*x, *bank, *y),
+        Operation::Linear(Linear::IndexedMatmul { x, bank, y, .. }) => (*x, *bank, *y),
         _ => unreachable!(),
     };
     let (x, b1, y1) = select(s1);
@@ -211,7 +211,7 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
                 let u = m.up.ok_or_else(|| refuse("activates no up"))?;
                 let su = after(&|op| {
                     plain(op, *routes)
-                        && matches!(op, Operation::Linear(Linear::MoeSelect { x: sx, y, .. })
+                        && matches!(op, Operation::Linear(Linear::IndexedMatmul { x: sx, y, .. })
                         if *y == u && *sx == x)
                 })
                 .ok_or_else(|| refuse("selects its up apart from its input"))?;
@@ -228,10 +228,10 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
         };
     let s2 = after(&|op| {
         plain(op, *routes)
-            && matches!(op, Operation::Linear(Linear::MoeSelect { x, .. }) if *x == a)
+            && matches!(op, Operation::Linear(Linear::IndexedMatmul { x, .. }) if *x == a)
     })
     .ok_or_else(|| refuse("projects its experts down by no plain bank"))?;
-    let Operation::Linear(Linear::MoeSelect {
+    let Operation::Linear(Linear::IndexedMatmul {
         bank: down, y: dn, ..
     }) = &trace.nodes[s2 as usize].op
     else {
@@ -242,11 +242,11 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
         up_half = (b1, i, 0);
     }
     let comb = after(&|op| {
-        matches!(op, Operation::Linear(Linear::MoeCombine { routed, weights: Some(w),
+        matches!(op, Operation::Linear(Linear::WeightedSum { routed, weights: Some(w),
             shared: None, .. }) if routed == dn && w == weights)
     })
     .ok_or_else(|| refuse("combines its experts other than by its weights alone"))?;
-    let Operation::Linear(Linear::MoeCombine { y, .. }) = &trace.nodes[comb as usize].op else {
+    let Operation::Linear(Linear::WeightedSum { y, .. }) = &trace.nodes[comb as usize].op else {
         unreachable!()
     };
     let mut nodes = vec![node, s1];

@@ -12,7 +12,7 @@ use checkpoint::contract::ModelContract;
 use engine::chunk::Evacuation;
 use poem::{Dtype, Request};
 use poem_compiler::Budget;
-use poem_ir::{ParamSource, Trace};
+use poem_ir::Trace;
 
 pub const PAGE: u32 = 16;
 pub const CONTEXT: u32 = 256;
@@ -63,11 +63,7 @@ pub fn seeded_bf16(name: &str, count: usize) -> Vec<f32> {
 /// stored); a plain fp8, block-exponent or byte plane as the bytes served.
 fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut writer = ztensor::Writer::create(path).expect("the fixture writes");
-    let mut planes: Vec<_> = trace
-        .params
-        .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
-        .collect();
+    let mut planes: Vec<_> = trace.params.iter().collect();
     let made: std::collections::BTreeSet<String> = planes
         .iter()
         .filter(|param| packed(param.dtype))
@@ -204,11 +200,10 @@ pub fn fixture_deployed(
     );
     std::fs::create_dir_all(&dir).expect("the fixture dir");
     let encoded = trace.params.iter().any(|param| {
-        param.source == ParamSource::Checkpoint
-            && !matches!(
-                param.dtype,
-                Dtype::Bf16 | Dtype::F32 | Dtype::I64 | Dtype::I32
-            )
+        true && !matches!(
+            param.dtype,
+            Dtype::Bf16 | Dtype::F32 | Dtype::I64 | Dtype::I32
+        )
     });
     let stem = format!("{model}{variant}-{}", deploy.layers.unwrap_or(0));
     let container = dir.join(if encoded {

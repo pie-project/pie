@@ -1,0 +1,612 @@
+# Chatterbox (`ResembleAI/chatterbox`): 30-layer Llama T3 speech-token backbone
+# (`t3_cfg.safetensors`, with speaker/emotion Perceiver conditioning) + S3Gen
+# flow-matching acoustic decoder (`s3gen.safetensors`: 6+4-layer upsampling
+# Conformer encoder, 14-stage 1D UNet-Transformer CFM estimator, and HiFiGAN
+# Snake-dilated vocoder).
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add", "sinusoid")
+load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "swiglu")
+
+TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "chatterbox",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "chatterbox",
+        layers = 30,
+        vocab = 8194,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        hidden = 1024,
+        q_heads = 16,
+        kv_heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        text_vocab = 704,
+        text_max_pos = 2050,
+        speech_max_pos = 4100,
+        t3_spk_dim = 256,
+        perceiver_queries = 32,
+        theta = 500000.0,
+        eps = 1e-5,
+        s3_vocab = 6561,
+        mel_bins = 80,
+        flow_spk_dim = 192,
+        flow_enc_dim = 512,
+        flow_enc_heads = 8,
+        flow_enc_ffn = 2048,
+        flow_enc_layers = 6,
+        flow_up_layers = 4,
+        cfm_dim = 256,
+        cfm_heads = 8,
+        cfm_head_dim = 64,
+        cfm_ffn = 1024,
+        cfm_time_in = 320,
+        cfm_time_dim = 1024,
+        cfm_mid_blocks = 12,
+        cfm_tf_layers = 4,
+        cfm_groups = 8,
+        hifi_ch = 512,
+        hifi_rates = [8, 5, 3],
+        hifi_kernels = [16, 11, 7],
+        hifi_res_kernels = [3, 7, 11],
+        hifi_res_dilations = [1, 3, 5],
+        hifi_out = 18,
+    ),
+    spec(
+        "chatterbox-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "chatterbox",
+        layers = 2,
+        vocab = 8194,
+        hidden = 256,
+        q_heads = 4,
+        kv_heads = 4,
+        head_dim = 64,
+        inter = 512,
+        text_vocab = 704,
+        text_max_pos = 2050,
+        speech_max_pos = 4100,
+        t3_spk_dim = 256,
+        perceiver_queries = 32,
+        theta = 500000.0,
+        eps = 1e-5,
+        s3_vocab = 6561,
+        mel_bins = 80,
+        flow_spk_dim = 192,
+        flow_enc_dim = 128,
+        flow_enc_heads = 4,
+        flow_enc_ffn = 256,
+        flow_enc_layers = 1,
+        flow_up_layers = 1,
+        cfm_dim = 128,
+        cfm_heads = 4,
+        cfm_head_dim = 32,
+        cfm_ffn = 256,
+        cfm_time_in = 128,
+        cfm_time_dim = 256,
+        cfm_mid_blocks = 1,
+        cfm_tf_layers = 1,
+        cfm_groups = 8,
+        hifi_ch = 128,
+        hifi_rates = [4, 2],
+        hifi_kernels = [8, 5],
+        hifi_res_kernels = [3, 7],
+        hifi_res_dilations = [1, 3],
+        hifi_out = 18,
+    ),
+]
+
+# Submodules: S3Gen Conformer token encoder, 1D UNet-Transformer flow-matching
+# estimator, HiFiGAN vocoder (all on Voxel axis), plus T3 conditioning Perceiver
+# and 30-layer Llama speech-token LM (on Token axis).
+
+def snake1d(ch):
+    s = struct(alpha = weight([ch], dtype.f32))
+
+    def forward(s, x):
+        xf = x.cast(dtype.f32)
+        a = s.alpha
+        sn = (xf * a).sin()
+        return (xf + (sn * sn) / (a + 1e-9)).cast(x.dtype)
+
+    return module(s, forward)
+
+def flow_enc_layer(dim, n_heads, ffn, eps):
+    hd = dim // n_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm_mha = layernorm(dim, dtype.bf16, eps = eps),
+        q = linear(dim, dim, dtype.bf16, bias = True),
+        k = linear(dim, dim, dtype.bf16, bias = True),
+        v = linear(dim, dim, dtype.bf16, bias = True),
+        out = linear(dim, dim, dtype.bf16, bias = True),
+        norm_ff = layernorm(dim, dtype.bf16, eps = eps),
+        w1 = linear(dim, ffn, dtype.bf16, bias = True),
+        w2 = linear(ffn, dim, dtype.bf16, bias = True),
+    )
+
+    def split_heads(x):
+        out = []
+        for _ in range(n_heads - 1):
+            head, x = ops.gather.split_cols(x, hd)
+            out.append(head)
+        out.append(x)
+        return out
+
+    def forward(s, y, grid):
+        n = s.norm_mha(y)
+        q, k, v = split_heads(s.q(n)), split_heads(s.k(n)), split_heads(s.v(n))
+        outs = [ops.attn.voxel(q[h], k[h], v[h], grid, sm_scale) for h in range(n_heads)]
+        y = residual_add(s.out(ops.gather.concat_cols(outs)), y)
+        return residual_add(s.w2(ops.elemwise.silu(s.w1(s.norm_ff(y)))), y)
+
+    return module(s, forward)
+
+def s3gen_encoder(c):
+    dim = c.flow_enc_dim
+    k4 = conv([4, 1, 1], [1, 1, 1], [2, 0, 0], pad_back = [1, 0, 0])
+    k3 = conv([3, 1, 1], [1, 1, 1], [1, 0, 0])
+    k5 = conv([5, 1, 1], [1, 1, 1], [2, 0, 0])
+    s = struct(
+        input_embed = embed(c.s3_vocab, dim, dtype.bf16),
+        embed_lin = linear(dim, dim, dtype.bf16, bias = True),
+        embed_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        pre_conv1 = conv3d(dim, dim, 4, dtype.bf16, bias = dtype.f32),
+        pre_conv2 = conv3d(dim, dim, 3, dtype.bf16, bias = dtype.f32),
+        encoders = [flow_enc_layer(dim, c.flow_enc_heads, c.flow_enc_ffn, c.eps) for _ in range(c.flow_enc_layers)],
+        up_conv = conv3d(dim, dim, 5, dtype.bf16, bias = dtype.f32),
+        up_lin = linear(dim, dim, dtype.bf16, bias = True),
+        up_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        up_encoders = [flow_enc_layer(dim, c.flow_enc_heads, c.flow_enc_ffn, c.eps) for _ in range(c.flow_up_layers)],
+        after_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        encoder_proj = linear(dim, c.mel_bins, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
+        x = ops.conv.unpatchify(s.embed_norm(s.embed_lin(s.input_embed(arm.tokens()))), tgrid, [1, 1, 1], grid)
+        h = ops.elemwise.scale(1.0, s.pre_conv1(x, grid, k4)[0])
+        h = h.cast(dtype.f32).max(fill_like(h, 0.0)).cast(dtype.bf16)
+        x = residual_add(s.pre_conv2(h, grid, k3)[0], x)
+        for layer in s.encoders:
+            x = layer(x, grid)
+        x, grid = ops.conv.upsample_nearest(x, grid, [2, 1, 1], False)
+        x = s.up_conv(x, grid, k5)[0]
+        x = s.up_norm(s.up_lin(x))
+        for layer in s.up_encoders:
+            x = layer(x, grid)
+        output("mu", s.encoder_proj(s.after_norm(x)), grid = grid)
+
+    return module(s, forward)
+
+def cfm_resblock(in_ch, out_ch, time_dim, groups, eps):
+    k3 = conv([3, 1, 1], [1, 1, 1], [1, 0, 0])
+    k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    s = struct(
+        conv1 = conv3d(in_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
+        gn1_w = weight([out_ch], dtype.f32),
+        gn1_b = weight([out_ch], dtype.f32),
+        time_mlp = linear(time_dim, out_ch, dtype.bf16, bias = True),
+        conv2 = conv3d(out_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
+        gn2_w = weight([out_ch], dtype.f32),
+        gn2_b = weight([out_ch], dtype.f32),
+        res_conv = conv3d(in_ch, out_ch, 1, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, x, temb, grid):
+        h = ops.conv.group_norm(s.conv1(x, grid, k3)[0], grid, groups, s.gn1_w, s.gn1_b, eps, True)
+        h = residual_add(s.time_mlp(ops.elemwise.silu(temb)), h)
+        h = ops.conv.group_norm(s.conv2(h, grid, k3)[0], grid, groups, s.gn2_w, s.gn2_b, eps, True)
+        return residual_add(h, s.res_conv(x, grid, k1)[0])
+
+    return module(s, forward)
+
+def cfm_tf_block(dim, n_heads, hd, ffn, eps):
+    attn_dim = n_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(dim, dtype.bf16, eps = eps),
+        q = linear(dim, attn_dim, dtype.bf16),
+        k = linear(dim, attn_dim, dtype.bf16),
+        v = linear(dim, attn_dim, dtype.bf16),
+        out = linear(attn_dim, dim, dtype.bf16, bias = True),
+        norm3 = layernorm(dim, dtype.bf16, eps = eps),
+        ff1 = linear(dim, ffn, dtype.bf16, bias = True),
+        ff2 = linear(ffn, dim, dtype.bf16, bias = True),
+    )
+
+    def split_heads(x):
+        out = []
+        for _ in range(n_heads - 1):
+            head, x = ops.gather.split_cols(x, hd)
+            out.append(head)
+        out.append(x)
+        return out
+
+    def forward(s, y, grid):
+        n = s.norm1(y)
+        q, k, v = split_heads(s.q(n)), split_heads(s.k(n)), split_heads(s.v(n))
+        outs = [ops.attn.voxel(q[h], k[h], v[h], grid, sm_scale) for h in range(n_heads)]
+        y = residual_add(s.out(ops.gather.concat_cols(outs)), y)
+        return residual_add(s.ff2(ops.elemwise.gelu(s.ff1(s.norm3(y)), True)), y)
+
+    return module(s, forward)
+
+def cfm_stage(in_ch, out_ch, c):
+    s = struct(
+        res = cfm_resblock(in_ch, out_ch, c.cfm_time_dim, c.cfm_groups, c.eps),
+        tfs = [cfm_tf_block(out_ch, c.cfm_heads, c.cfm_head_dim, c.cfm_ffn, c.eps) for _ in range(c.cfm_tf_layers)],
+    )
+
+    def forward(s, x, temb, grid):
+        x = s.res(x, temb, grid)
+        for tf in s.tfs:
+            x = tf(x, grid)
+        return x
+
+    return module(s, forward)
+
+def s3gen_cfm(c):
+    k3 = conv([3, 1, 1], [1, 1, 1], [1, 0, 0])
+    k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    s = struct(
+        spk_affine = linear(c.flow_spk_dim, c.mel_bins, dtype.bf16, bias = True),
+        time_fc1 = linear(c.cfm_time_in, c.cfm_time_dim, dtype.bf16, bias = True),
+        time_fc2 = linear(c.cfm_time_dim, c.cfm_time_dim, dtype.bf16, bias = True),
+        down = cfm_stage(4 * c.mel_bins, c.cfm_dim, c),
+        down_conv = conv3d(c.cfm_dim, c.cfm_dim, 3, dtype.bf16, bias = dtype.f32),
+        mids = [cfm_stage(c.cfm_dim, c.cfm_dim, c) for _ in range(c.cfm_mid_blocks)],
+        up = cfm_stage(2 * c.cfm_dim, c.cfm_dim, c),
+        up_conv = conv3d(c.cfm_dim, c.cfm_dim, 3, dtype.bf16, bias = dtype.f32),
+        final_conv = conv3d(c.cfm_dim, c.cfm_dim, 3, dtype.bf16, bias = dtype.f32),
+        final_proj = conv3d(c.cfm_dim, c.mel_bins, 1, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        packed = arm.input("features", dtype.bf16, "voxel", 3 * c.mel_bins + c.flow_spk_dim + 1)
+        mels, rest = ops.gather.split_cols(packed, 3 * c.mel_bins)
+        spk_in, t_bf16 = ops.gather.split_cols(rest, c.flow_spk_dim)
+        spk = s.spk_affine(spk_in)
+        temb = s.time_fc2(ops.elemwise.silu(s.time_fc1(sinusoid(t_bf16.cast(dtype.f32), c.cfm_time_in, 10000.0, False, 1000.0).cast(dtype.bf16))))
+
+        x = ops.gather.concat_cols([mels, spk])
+        skip = s.down(x, temb, grid)
+        x = s.down_conv(skip, grid, k3)[0]
+        for mid in s.mids:
+            x = mid(x, temb, grid)
+        x = s.up(ops.gather.concat_cols([x, skip]), temb, grid)
+        x = s.up_conv(x, grid, k3)[0]
+        x = ops.elemwise.silu(s.final_conv(x, grid, k3)[0])
+        output("velocity", s.final_proj(x, grid, k1)[0], grid = grid)
+
+    return module(s, forward)
+
+def hifi_resblock(ch, kernel, dilations):
+    s = struct(
+        act1 = [snake1d(ch) for _ in dilations],
+        convs1 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+        act2 = [snake1d(ch) for _ in dilations],
+        convs2 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+    )
+
+    def forward(s, x, grid):
+        for i, d in enumerate(dilations):
+            pad1 = (kernel * d - d) // 2
+            pad2 = (kernel - 1) // 2
+            h = s.convs1[i](s.act1[i](x), grid, conv([kernel, 1, 1], [1, 1, 1], [pad1, 0, 0], dilation = d))[0]
+            h = s.convs2[i](s.act2[i](h), grid, conv([kernel, 1, 1], [1, 1, 1], [pad2, 0, 0]))[0]
+            x = residual_add(h, x)
+        return x
+
+    return module(s, forward)
+
+def hifigan_vocoder(c):
+    k7 = conv([7, 1, 1], [1, 1, 1], [3, 0, 0])
+    ups = []
+    resblocks = []
+    ch = c.hifi_ch
+    for k in c.hifi_kernels:
+        c_out = ch // 2
+        ups.append(conv3d(ch, c_out, k, dtype.bf16, bias = dtype.f32))
+        resblocks.append([hifi_resblock(c_out, rk, c.hifi_res_dilations) for rk in c.hifi_res_kernels])
+        ch = c_out
+
+    s = struct(
+        conv_pre = conv3d(c.mel_bins, c.hifi_ch, 7, dtype.bf16, bias = dtype.f32),
+        ups = ups,
+        resblocks = resblocks,
+        conv_post = conv3d(ch, c.hifi_out, 7, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = s.conv_pre(arm.input("mel", dtype.bf16, "voxel", c.mel_bins), grid, k7)[0]
+        for i, (r, k) in enumerate(zip(c.hifi_rates, c.hifi_kernels)):
+            xf = x.cast(dtype.f32)
+            x = xf.max(xf * 0.1).cast(dtype.bf16)
+            x, grid = ops.conv.upsample_nearest(x, grid, [r, 1, 1], False)
+            p_back = (k - 1) // 2
+            p_front = k - 1 - p_back
+            x = s.ups[i](x, grid, conv([k, 1, 1], [1, 1, 1], [p_front, 0, 0], pad_back = [p_back, 0, 0]))[0]
+            acc = None
+            for rb in s.resblocks[i]:
+                part = rb(x, grid)
+                acc = part if acc == None else residual_add(part, acc)
+            x = ops.elemwise.scale(f32(1.0 / len(s.resblocks[i])), acc)
+        xf = x.cast(dtype.f32)
+        x = xf.max(xf * 0.1).cast(dtype.bf16)
+        output("stft", s.conv_post(x, grid, k7)[0], grid = grid)
+
+    return module(s, forward)
+
+def t3_cond_enc(c):
+    dim = c.hidden
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        spkr_enc = linear(c.t3_spk_dim, dim, dtype.bf16, bias = True),
+        emotion_adv = linear(1, dim, dtype.bf16),
+        pre_query = weight([c.perceiver_queries, dim], dtype.bf16),
+        norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        to_q = linear(dim, dim, dtype.bf16, bias = True),
+        to_k = linear(dim, dim, dtype.bf16, bias = True),
+        to_v = linear(dim, dim, dtype.bf16, bias = True),
+        proj_out = linear(dim, dim, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        is_ctx = fact.switch("stream", "context")
+        ctx_arm, q_arm = arm.on(is_ctx), arm.on(~is_ctx)
+        ctx = s.norm(ctx_arm.input("prompt_speech", dtype.bf16, "row", dim))
+        q_in = ops.gather.embed(q_arm.positions(), s.pre_query, c.perceiver_queries)
+        ctx_g = struct(perm = ctx_arm.row_permutation(), csr = ctx_arm.group_indptr())
+        q_g = struct(perm = q_arm.row_permutation(), csr = q_arm.group_indptr())
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(s.to_q(s.norm(q_in)), q_g.perm),
+            ops.gather.pack_rows(s.to_k(ctx), ctx_g.perm),
+            ops.gather.pack_rows(s.to_v(ctx), ctx_g.perm),
+            q_g.csr,
+            ctx_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        perc = residual_add(s.proj_out(ops.gather.unpack_rows(o, q_g.perm)), q_in)
+        spk = s.spkr_enc(q_arm.input("speaker", dtype.bf16, "row", c.t3_spk_dim))
+        emo = s.emotion_adv(q_arm.input("emotion", dtype.bf16, "row", 1))
+        output("cond_embed", residual_add(perc, residual_add(spk, emo)))
+
+    return module(s, forward)
+
+def llama_layer(c, dt, kv_dt):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        q = linear(c.hidden, c.q_heads * hd, dt),
+        k = linear(c.hidden, c.kv_heads * hd, dt),
+        v = linear(c.hidden, c.kv_heads * hd, dt),
+        o = linear(c.q_heads * hd, c.hidden, dt),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter, dt),
+        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+    )
+
+    def forward(s, y, arm, positions):
+        x = s.attn_norm(y)
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = attend(q, arm, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def t3_backbone(c, dt, kv_dt):
+    s = struct(
+        text_emb = embed(c.text_vocab, c.hidden, dtype.bf16),
+        text_pos = weight([c.text_max_pos, c.hidden], dtype.bf16),
+        speech_emb = embed(c.vocab, c.hidden, dtype.bf16),
+        speech_pos = weight([c.speech_max_pos, c.hidden], dtype.bf16),
+        layers = [llama_layer(c, dt, kv_dt) for _ in range(c.layers)],
+        norm = rmsnorm(c.hidden, eps = c.eps),
+        speech_head = linear(c.hidden, c.vocab, dtype.bf16),
+        text_head = linear(c.hidden, c.text_vocab, dtype.bf16),
+    )
+
+    def forward(s, arm):
+        is_text = fact.switch("stream", "text")
+        positions = arm.positions()
+        txt_arm, sp_arm = arm.on(is_text), arm.on(~is_text)
+        t_y = residual_add(
+            s.text_emb(txt_arm.tokens()),
+            ops.gather.embed(txt_arm.positions(), s.text_pos, c.text_max_pos),
+        )
+        s_y = residual_add(
+            s.speech_emb(sp_arm.tokens()),
+            ops.gather.embed(sp_arm.positions(), s.speech_pos, c.speech_max_pos),
+        )
+        y = merge([t_y, s_y])
+        for layer in s.layers:
+            y = layer(y, arm, positions)
+        x = ops.gather.rows(s.norm(y), arm.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.speech_head))
+        output("text_logits", ops.linear.lm_head(x, s.text_head))
+
+    return module(s, forward)
+
+# Root model: Chatterbox.
+
+def model(c, deploy):
+    dt = roles(deploy, "banks", exact = True).banks
+    s = struct(
+        s3_enc = s3gen_encoder(c),
+        s3_cfm = s3gen_cfm(c),
+        vocoder = hifigan_vocoder(c),
+        cond_enc = t3_cond_enc(c),
+        t3 = t3_backbone(c, dt, deploy.kv),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["s3gen.encode", "s3gen.cfm", "s3gen.vocoder", "t3.cond", "t3"])
+        switch("stream", ["speech", "text", "context"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.cond_enc(reading("t3.cond"))
+        s.t3(reading("t3"))
+        s.s3_enc(reading("s3gen.encode"))
+        s.s3_cfm(reading("s3gen.cfm"))
+        s.vocoder(reading("s3gen.vocoder"))
+
+    return module(s, forward)
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read_wn_conv(reads, cv, stem):
+        name = stem + ".weight" if has(stem + ".weight") else stem + ".parametrizations.weight.original1"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read_flow_enc_layer(reads, layer, pfx):
+        read_ln(reads, layer.norm_mha, pfx + ".norm_mha")
+        read_b(reads, layer.q, pfx + ".self_attn.linear_q")
+        read_b(reads, layer.k, pfx + ".self_attn.linear_k")
+        read_b(reads, layer.v, pfx + ".self_attn.linear_v")
+        read_b(reads, layer.out, pfx + ".self_attn.linear_out")
+        read_ln(reads, layer.norm_ff, pfx + ".norm_ff")
+        read_b(reads, layer.w1, pfx + ".feed_forward.w_1")
+        read_b(reads, layer.w2, pfx + ".feed_forward.w_2")
+
+    def read_cfm_stage(reads, st, pfx):
+        read_conv(reads, st.res.conv1, pfx + ".0.block1.block.0")
+        reads.read(st.res.gn1_w, pfx + ".0.block1.block.2.weight")
+        reads.read(st.res.gn1_b, pfx + ".0.block1.block.2.bias")
+        read_b(reads, st.res.time_mlp, pfx + ".0.mlp.1")
+        read_conv(reads, st.res.conv2, pfx + ".0.block2.block.0")
+        reads.read(st.res.gn2_w, pfx + ".0.block2.block.2.weight")
+        reads.read(st.res.gn2_b, pfx + ".0.block2.block.2.bias")
+        read_conv(reads, st.res.res_conv, pfx + ".0.res_conv")
+        for j, tf in enumerate(st.tfs):
+            tp = "{}.1.{}.".format(pfx, j)
+            read_ln(reads, tf.norm1, tp + "norm1")
+            reads.read(tf.q, tp + "attn1.to_q.weight")
+            reads.read(tf.k, tp + "attn1.to_k.weight")
+            reads.read(tf.v, tp + "attn1.to_v.weight")
+            read_b(reads, tf.out, tp + "attn1.to_out.0")
+            read_ln(reads, tf.norm3, tp + "norm3")
+            read_b(reads, tf.ff1, tp + "ff.net.0.proj")
+            read_b(reads, tf.ff2, tp + "ff.net.2")
+
+    def read(reads, m):
+        ce = m.cond_enc
+        read_b(reads, ce.spkr_enc, "cond_enc.spkr_enc")
+        reads.read(ce.emotion_adv, "cond_enc.emotion_adv_fc.weight")
+        pq = "cond_enc.perceiver.pre_attention_query"
+        reads.read_expr(ce.pre_query, src(pq).transmute([c.perceiver_queries, c.hidden], stored(pq)))
+        read_ln(reads, ce.norm, "cond_enc.perceiver.attn.norm")
+        read_b(reads, ce.to_q, "cond_enc.perceiver.attn.to_q")
+        read_b(reads, ce.to_k, "cond_enc.perceiver.attn.to_k")
+        read_b(reads, ce.to_v, "cond_enc.perceiver.attn.to_v")
+        read_b(reads, ce.proj_out, "cond_enc.perceiver.attn.proj_out")
+
+        t3 = m.t3
+        reads.read(t3.text_emb, "text_emb.weight")
+        reads.read(t3.text_pos, "text_pos_emb.emb.weight")
+        reads.read(t3.speech_emb, "speech_emb.weight")
+        reads.read(t3.speech_pos, "speech_pos_emb.emb.weight")
+        for l, layer in enumerate(t3.layers):
+            p = lambda leaf: "tfmr.layers.{}.{}".format(l, leaf)
+            reads.read(layer.attn_norm.w, p("input_layernorm.weight"))
+            reads.read(layer.q, p("self_attn.q_proj.weight"))
+            reads.read(layer.k, p("self_attn.k_proj.weight"))
+            reads.read(layer.v, p("self_attn.v_proj.weight"))
+            reads.read(layer.o, p("self_attn.o_proj.weight"))
+            reads.read(layer.mlp_norm.w, p("post_attention_layernorm.weight"))
+            reads.read(layer.mlp.gate, p("mlp.gate_proj.weight"))
+            reads.read(layer.mlp.up, p("mlp.up_proj.weight"))
+            reads.read(layer.mlp.down, p("mlp.down_proj.weight"))
+        reads.read(t3.norm.w, "tfmr.norm.weight")
+        reads.read(t3.speech_head, "speech_head.weight")
+        reads.read(t3.text_head, "text_head.weight")
+
+        se = m.s3_enc
+        reads.read(se.input_embed, "flow.input_embedding.weight")
+        read_b(reads, se.embed_lin, "flow.encoder.embed.out.0")
+        read_ln(reads, se.embed_norm, "flow.encoder.embed.out.1")
+        read_conv(reads, se.pre_conv1, "flow.encoder.pre_lookahead_layer.conv1")
+        read_conv(reads, se.pre_conv2, "flow.encoder.pre_lookahead_layer.conv2")
+        for i, layer in enumerate(se.encoders):
+            read_flow_enc_layer(reads, layer, "flow.encoder.encoders.{}".format(i))
+        read_conv(reads, se.up_conv, "flow.encoder.up_layer.conv")
+        read_b(reads, se.up_lin, "flow.encoder.up_embed.out.0")
+        read_ln(reads, se.up_norm, "flow.encoder.up_embed.out.1")
+        for i, layer in enumerate(se.up_encoders):
+            read_flow_enc_layer(reads, layer, "flow.encoder.up_encoders.{}".format(i))
+        read_ln(reads, se.after_norm, "flow.encoder.after_norm")
+        read_b(reads, se.encoder_proj, "flow.encoder_proj")
+
+        cf = m.s3_cfm
+        read_b(reads, cf.spk_affine, "flow.spk_embed_affine_layer")
+        read_b(reads, cf.time_fc1, "flow.decoder.estimator.time_mlp.linear_1")
+        read_b(reads, cf.time_fc2, "flow.decoder.estimator.time_mlp.linear_2")
+        read_cfm_stage(reads, cf.down, "flow.decoder.estimator.down_blocks.0")
+        read_conv(reads, cf.down_conv, "flow.decoder.estimator.down_blocks.0.2")
+        for i, mid in enumerate(cf.mids):
+            read_cfm_stage(reads, mid, "flow.decoder.estimator.mid_blocks.{}".format(i))
+        read_cfm_stage(reads, cf.up, "flow.decoder.estimator.up_blocks.0")
+        read_conv(reads, cf.up_conv, "flow.decoder.estimator.up_blocks.0.2")
+        read_conv(reads, cf.final_conv, "flow.decoder.estimator.final_block.block.0")
+        read_conv(reads, cf.final_proj, "flow.decoder.estimator.final_proj")
+
+        vc = m.vocoder
+        read_wn_conv(reads, vc.conv_pre, "mel2wav.conv_pre")
+        ch = c.hifi_ch
+        rb_idx = 0
+        for i, k in enumerate(c.hifi_kernels):
+            c_out = ch // 2
+            up_stem = "mel2wav.ups.{}".format(i)
+            up_w = up_stem + ".weight" if has(up_stem + ".weight") else up_stem + ".parametrizations.weight.original1"
+            reads.read_expr(vc.ups[i].w, src(up_w).permute([ch, c_out, k], [1, 0, 2], stored(up_w)).transmute([c_out, ch * k], stored(up_w)))
+            reads.read(vc.ups[i].bias, up_stem + ".bias")
+            for rb in vc.resblocks[i]:
+                rp = "mel2wav.resblocks.{}.".format(rb_idx)
+                for j in range(len(c.hifi_res_dilations)):
+                    reads.read(rb.act1[j].alpha, rp + "activations1.{}.alpha".format(j))
+                    read_wn_conv(reads, rb.convs1[j], rp + "convs1.{}".format(j))
+                    reads.read(rb.act2[j].alpha, rp + "activations2.{}.alpha".format(j))
+                    read_wn_conv(reads, rb.convs2[j], rp + "convs2.{}".format(j))
+                rb_idx += 1
+            ch = c_out
+        read_wn_conv(reads, vc.conv_post, "mel2wav.conv_post")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("speech_emb.weight") and has("tfmr.layers.0.self_attn.q_proj.weight") and has("flow.input_embedding.weight"),
+            extra = read,
+        ),
+    ]
