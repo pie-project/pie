@@ -668,7 +668,7 @@ impl Elastic {
     /// # Errors
     ///
     /// [`Fault::Ceiling`] past the arena's headroom or outside the top;
-    /// [`Fault::Device`] when a heap or the mapping queue refuses.
+    /// [`Fault::Refused`] for a declined heap; [`Fault::Device`] for other mapping failures.
     pub fn map_top(&mut self, at: u64) -> Result<()> {
         if at < self.top_from || self.top.is_empty() {
             return Err(Fault::Ceiling {
@@ -1525,7 +1525,7 @@ pub struct Target<'a> {
 /// # Errors
 ///
 /// [`Fault::Ceiling`] when the batch exceeds the arena's headroom, or names
-/// bytes past a buffer's length; [`Fault::Device`] when a heap or the
+/// bytes past a buffer's length; [`Fault::Refused`] for a declined heap; [`Fault::Device`] when the
 /// mapping queue refuses, or when the batch spans two arenas -- two budgets
 /// cannot be priced as one.
 #[cfg(target_vendor = "apple")]
