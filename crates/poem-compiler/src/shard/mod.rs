@@ -4,7 +4,10 @@
 //! value needs where an op wants it whole.
 //!
 //! Every value is replicated, split across the ranks along its last axis, or
-//! a partial sum each rank holds a term of. A block of heads fewer than the
+//! a partial sum each rank holds a term of: any sum, or one whose terms do
+//! not overlap, each routed row held by the rank holding its expert and zero
+//! on the others (a select over a bank the ranks cut by its experts). A
+//! block of heads fewer than the
 //! ranks is cut once per head, each head then held by a group of ranks in a
 //! row (the kv heads of grouped-query attention, whose query heads the ranks
 //! split one more level). An op's rule (`rules.rs`) says which of these it
@@ -40,6 +43,13 @@ enum Dist {
     Split(Vec<Block>),
     /// Each rank holds one term of a sum.
     Partial,
+    /// A partial sum whose terms do not overlap: each row is one of
+    /// `routes`' picks, held by the rank holding its expert and zero on the
+    /// others. Reduced as a partial sum is; an op that maps zero to zero
+    /// keeps it so.
+    Disjoint {
+        routes: ValueId,
+    },
 }
 
 /// A block of a split value's last axis: its whole width, and how many ways
@@ -64,6 +74,19 @@ impl Dist {
         match self {
             Dist::Split(blocks) => blocks.iter().all(|b| b.parts == u64::from(world)),
             _ => true,
+        }
+    }
+
+    /// Whether each rank holds a term of a sum, its terms disjoint or not.
+    fn sums(&self) -> bool {
+        matches!(self, Dist::Partial | Dist::Disjoint { .. })
+    }
+
+    /// Held as a sum reads it: a disjoint sum is the partial sum it is.
+    fn summed(self) -> Dist {
+        match self {
+            Dist::Disjoint { .. } => Dist::Partial,
+            other => other,
         }
     }
 }
@@ -132,7 +155,7 @@ pub fn distribution(trace: Trace, world: u32) -> Result<Distribution, Unshardabl
         .iter()
         .map(|d| match d {
             None | Some(Dist::Whole) => Held::Whole,
-            Some(Dist::Partial) => Held::Partial,
+            Some(Dist::Partial | Dist::Disjoint { .. }) => Held::Partial,
             Some(Dist::Split(blocks)) => {
                 Held::Split(blocks.iter().map(|b| (b.width, b.parts)).collect())
             }
@@ -234,6 +257,18 @@ impl Pass {
                 });
             }
             self.nodes[at] = Some(Node { op, ..node });
+        }
+        // A plan's head counts follow the attention that reads it, held only
+        // now.
+        for at in 0..self.nodes.len() {
+            let Some(node) = &self.nodes[at] else {
+                continue;
+            };
+            if let Some(op) = rules::scale_plan(self, &node.op)?
+                && let Some(node) = &mut self.nodes[at]
+            {
+                node.op = op;
+            }
         }
         // Every rank holds every output whole.
         for o in 0..self.trace.outputs.len() {
@@ -342,6 +377,20 @@ impl Pass {
         })
     }
 
+    /// Whether an op reading `plan` reads a share the ranks split: an
+    /// attention holding a rank's share of its heads.
+    fn planned_heads_split(&self, plan: ValueId) -> bool {
+        let mut ins = Vec::new();
+        self.trace.nodes.iter().any(|node| {
+            ins.clear();
+            node.op.inputs(&mut ins);
+            ins.contains(&plan)
+                && ins
+                    .iter()
+                    .any(|v| matches!(self.dists[v.0 as usize], Some(Dist::Split(_))))
+        })
+    }
+
     /// Whether a grouped matmul reading `routes` groups a row the ranks split.
     fn grouped_row_split(&self, routes: ValueId) -> bool {
         self.trace.nodes.iter().any(|node| match &node.op {
@@ -434,7 +483,7 @@ impl Pass {
         // (e.g. `Cast(o: Bf16 -> F32)` inside `residual_add`), reduce the
         // narrower source *before* the cast so NVLink moves half the bytes and
         // `residual_add_rmsnorm` stays contiguous for fusion.
-        if dist == Dist::Partial
+        if dist.sums()
             && self.readers.get(v.0 as usize).copied() == Some(1)
             && let Some(Node {
                 op: Operation::Elemwise(poem_ir::Elemwise::Cast { x: raw, y }),
@@ -447,7 +496,7 @@ impl Pass {
                 Ty::Tensor { dtype, .. } => Some(dtype.bits()),
                 Ty::Struct(_) => None,
             };
-            if self.dist(raw) == Ok(Dist::Partial)
+            if self.dist(raw).is_ok_and(|d| d.sums())
                 && matches!((bits(raw), bits(v)), (Some(a), Some(b)) if a < b)
             {
                 let raw_whole = self.whole(raw)?;
@@ -470,7 +519,7 @@ impl Pass {
         });
         self.dists.push(Some(Dist::Whole));
         let op = match dist {
-            Dist::Partial => Collective::AllReduce {
+            Dist::Partial | Dist::Disjoint { .. } => Collective::AllReduce {
                 buf: v,
                 buf_out: out,
                 comm: self.comm,

@@ -4,7 +4,7 @@
 
 use poem_ir::{
     Attn, BinaryOp, Dim, Elemwise, Gather, Linear, Operands, Operation, RaggedMask, ReduceAxis,
-    ReduceOp, Split, Ty, UnaryOp, ValueId,
+    ReduceOp, Split, Trace, Ty, UnaryOp, ValueId,
 };
 
 use super::{Block, Dist, Pass};
@@ -18,12 +18,16 @@ pub(super) enum Rule {
     /// Split by head or channel with the values it follows.
     Heads(Heads),
     /// `act · w`: a weight split along its `out` axis splits the output, one
-    /// split along its `in` axis leaves each rank a partial sum.
+    /// split along its `in` axis leaves each rank a partial sum. A routed
+    /// bank's axis 0 is its experts, which `experts` picks each row's from:
+    /// one split along it leaves each rank the rows of the experts it holds
+    /// and zeros elsewhere, a disjoint sum ([`At::select_by_experts`]).
     Contract {
         act: &'static str,
         w: &'static str,
         out: u32,
         input: u32,
+        experts: Option<&'static str>,
     },
     /// Linear in `follow` jointly, so partial sums stay one.
     Linear { follow: &'static [&'static str] },
@@ -306,6 +310,7 @@ pub(super) fn rule(op: &Operation) -> Rule {
             w: "w",
             out: 0,
             input: 1,
+            experts: None,
         };
     }
     // A plain or concatenated lookup reads the rows each rank holds of a
@@ -365,13 +370,15 @@ pub(super) fn rule(op: &Operation) -> Rule {
             _ => Rule::Whole,
         };
     }
-    // An expert product contracts with its bank's split, as a product does.
+    // An expert product contracts with its bank's split, as a product does,
+    // or holds the rows of the experts a rank holds of it.
     if let Operation::Linear(Linear::MoeSelect { .. }) = op {
         return Rule::Contract {
             act: "x",
             w: "bank",
             out: 1,
             input: 2,
+            experts: Some("routes"),
         };
     }
     // A weighted sum of routed rows is linear in them, and in a shared row
@@ -422,6 +429,37 @@ pub(super) fn rule(op: &Operation) -> Rule {
     }
 }
 
+/// An attention plan `op` as one rank runs it, once every op is held: its
+/// head counts a rank's share where the attention reading it holds a share
+/// of the heads, as they are where the ranks split them; the model's own
+/// where every rank holds the heads whole (a count of heads the ranks
+/// cannot split, its attention copied to each). `None` for any other op, or
+/// a plan left as it is.
+pub(super) fn scale_plan(pass: &Pass, op: &Operation) -> Result<Option<Operation>, String> {
+    let Rule::Plan { scale } = rule_of(op, &pass.trace) else {
+        return Ok(None);
+    };
+    let mut outs = Vec::new();
+    op.outputs(&mut outs);
+    let split_kv = outs.iter().any(|plan| pass.planned_kv_split(*plan));
+    if !outs.iter().any(|plan| pass.planned_heads_split(*plan)) {
+        if split_kv {
+            return Err(format!(
+                "`{}` plans an attention whose cache the ranks split and whose heads they hold whole",
+                op.name()
+            ));
+        }
+        return Ok(None);
+    }
+    let mut at = At {
+        tree: tree::of(op),
+        name: op.name(),
+        ins: Vec::new(),
+    };
+    at.scale(pass, scale, split_kv)?;
+    Ok(Some(tree::op(at.tree)))
+}
+
 /// `op` as one rank runs it, and how the ranks hold each of its outputs.
 pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<Dist>), String> {
     let mut ins = Vec::new();
@@ -433,17 +471,21 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
     };
     let mut outs = Vec::new();
     op.outputs(&mut outs);
-    let dists = match rule_of(op, &pass.trace) {
+    let rule = rule_of(op, &pass.trace);
+    if let Some(dists) = at.disjoint(pass, op, rule, outs.len())? {
+        return Ok((tree::op(at.tree), dists));
+    }
+    let dists = match rule {
         Rule::Whole => {
             at.whole_except(pass, &[])?;
             at.check_state(pass, false, Cache::Whole)?;
             vec![Dist::Whole; outs.len()]
         }
-        Rule::Plan { scale } => {
+        // Its head counts are its attention's, scaled once the attention
+        // reading it is held ([`scale_plan`]).
+        Rule::Plan { .. } => {
             at.whole_except(pass, &[])?;
             at.check_state(pass, false, Cache::Whole)?;
-            let split_kv = outs.iter().any(|plan| pass.planned_kv_split(*plan));
-            at.scale(pass, scale, split_kv)?;
             vec![Dist::Whole; outs.len()]
         }
         Rule::Lookup { table } => {
@@ -489,7 +531,7 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
             let followed = at.all_of(follow);
             let held: Vec<Dist> = followed
                 .iter()
-                .map(|v| pass.dist(*v))
+                .map(|v| pass.dist(*v).map(Dist::summed))
                 .collect::<Result<_, _>>()?;
             if held.iter().all(|d| *d == held[0]) {
                 vec![held[0].clone(); outs.len()]
@@ -500,7 +542,9 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
                 vec![Dist::Whole; outs.len()]
             }
         }
-        Rule::Contract { act, w, out, input } => {
+        Rule::Contract {
+            act, w, out, input, ..
+        } => {
             at.whole_except(pass, &[act, w])?;
             let a = at.one(act).expect("a contraction reads an activation");
             let weight = at.one(w).expect("a contraction reads a weight");
@@ -580,7 +624,7 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
             let world = u64::from(pass.world);
             match pass.dist(x)? {
                 Dist::Whole => vec![Dist::Whole; outs.len()],
-                Dist::Partial => {
+                Dist::Partial | Dist::Disjoint { .. } => {
                     at.make_whole(pass, x)?;
                     vec![Dist::Whole; outs.len()]
                 }
@@ -734,6 +778,113 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
     Ok((tree::op(at.tree), dists))
 }
 
+/// How an operand stands to the disjoint sums an op may keep.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Term {
+    /// Held whole on every rank.
+    Whole,
+    /// A disjoint sum by these routes.
+    Disjoint(ValueId),
+    /// Held another way.
+    Other,
+}
+
+/// The routes of the disjoint sum `op` makes of operands held as `term`
+/// says, where it keeps one: an op that maps each row on its own and maps a
+/// row zero to zero, given its other operands. A rank's zero rows stay
+/// zero and the rows it holds are the select's own, so the ranks' rows
+/// still sum to the op's. Unary ops that fix zero, casts, columns taken
+/// apart or put side by side, keep it; a product keeps it beside a whole
+/// factor, a quotient over a whole divisor, a sum, a pick or a clamp
+/// between two disjoint sums by the same routes; a clamp against a
+/// constant keeps it where the bound holds zero (`min` by one at least
+/// zero, `max` by one at most). Two sums by other routes are not one:
+/// `Σ a_r · b_r` is not `(Σ a_r)(Σ b_r)`.
+pub(super) fn kept_disjoint(
+    op: &Operation,
+    trace: &Trace,
+    term: impl Fn(ValueId) -> Term,
+) -> Option<ValueId> {
+    let mut ins = Vec::new();
+    op.inputs(&mut ins);
+    let routes = ins.iter().find_map(|v| match term(*v) {
+        Term::Disjoint(routes) => Some(routes),
+        _ => None,
+    })?;
+    let disjoint = |v: ValueId| term(v) == Term::Disjoint(routes);
+    let whole = |v: ValueId| term(v) == Term::Whole;
+    let keeps = match op {
+        Operation::Elemwise(Elemwise::Cast { .. }) => true,
+        Operation::Elemwise(Elemwise::Unary { op, .. }) => fixes_zero(*op),
+        Operation::Elemwise(Elemwise::Binary { x, y, op, .. }) => match op {
+            BinaryOp::Mul => [*x, *y].into_iter().all(|v| disjoint(v) || whole(v)),
+            BinaryOp::Div => disjoint(*x) && whole(*y),
+            BinaryOp::Add | BinaryOp::Sub => disjoint(*x) && disjoint(*y),
+            BinaryOp::Min | BinaryOp::Max => {
+                let bound = match (disjoint(*x), disjoint(*y)) {
+                    (true, true) => return Some(routes),
+                    (true, false) => constant(trace, *y),
+                    (false, true) => constant(trace, *x),
+                    (false, false) => None,
+                };
+                bound.is_some_and(|c| match op {
+                    BinaryOp::Min => c >= 0.0,
+                    _ => c <= 0.0,
+                })
+            }
+            BinaryOp::Mod
+            | BinaryOp::Pow
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le => false,
+        },
+        Operation::Elemwise(Elemwise::Select { cond, a, b, .. }) => {
+            whole(*cond) && disjoint(*a) && disjoint(*b)
+        }
+        Operation::Gather(Gather::SplitCols { .. } | Gather::ConcatCols { .. }) => {
+            ins.iter().all(|v| disjoint(*v))
+        }
+        _ => false,
+    };
+    keeps.then_some(routes)
+}
+
+/// Whether `op` maps zero to zero.
+fn fixes_zero(op: UnaryOp) -> bool {
+    match op {
+        UnaryOp::Neg
+        | UnaryOp::Abs
+        | UnaryOp::Sign
+        | UnaryOp::Floor
+        | UnaryOp::Sqrt
+        | UnaryOp::Sin
+        | UnaryOp::Tanh
+        | UnaryOp::Erf
+        | UnaryOp::Silu
+        | UnaryOp::Gelu { .. } => true,
+        UnaryOp::Exp
+        | UnaryOp::Log
+        | UnaryOp::Recip
+        | UnaryOp::Cos
+        | UnaryOp::Rsqrt
+        | UnaryOp::Sigmoid => false,
+    }
+}
+
+/// The value of `v` where a fill makes it, the same in every element.
+fn constant(trace: &Trace, v: ValueId) -> Option<f32> {
+    let poem_ir::Def::Op(at) = trace.values.get(v.0 as usize)?.def else {
+        return None;
+    };
+    match trace.nodes.get(at as usize)?.op {
+        Operation::Elemwise(Elemwise::Fill { value, .. }) => Some(value),
+        _ => None,
+    }
+}
+
 /// An op being rewritten for one rank, and the values it reads.
 struct At {
     tree: Tree,
@@ -754,6 +905,89 @@ impl At {
 
     fn one(&self, name: &str) -> Option<ValueId> {
         self.all(name).first().copied()
+    }
+
+    /// The disjoint sums `op` makes, if it makes any: a select over a bank
+    /// the ranks cut by its experts ([`At::select_by_experts`]), or an op
+    /// that keeps the disjoint sums it reads ([`kept_disjoint`]). An op that
+    /// reads one and keeps it not reads it as the partial sum it is: a sum
+    /// ([`Rule::Linear`]) adds it so, a fill reads only its rows, and any
+    /// other op reads it whole.
+    fn disjoint(
+        &mut self,
+        pass: &mut Pass,
+        op: &Operation,
+        rule: Rule,
+        outs: usize,
+    ) -> Result<Option<Vec<Dist>>, String> {
+        if let Rule::Contract {
+            act,
+            w,
+            experts: Some(experts),
+            ..
+        } = rule
+            && let Some(bank) = self.one(w)
+            && matches!(pass.weight_cut(bank)?, Some((0, _)))
+        {
+            return self
+                .select_by_experts(pass, act, w, experts, outs)
+                .map(Some);
+        }
+        let term = |v: ValueId| match pass.dist(v) {
+            Ok(Dist::Whole) => Term::Whole,
+            Ok(Dist::Disjoint { routes }) => Term::Disjoint(routes),
+            _ => Term::Other,
+        };
+        if !self
+            .ins
+            .iter()
+            .any(|v| matches!(term(*v), Term::Disjoint(_)))
+        {
+            return Ok(None);
+        }
+        if let Some(routes) = kept_disjoint(op, &pass.trace, term) {
+            return Ok(Some(vec![Dist::Disjoint { routes }; outs]));
+        }
+        if !matches!(rule, Rule::Linear { .. } | Rule::Fill) {
+            for v in self.ins.clone() {
+                if matches!(pass.dist(v)?, Dist::Disjoint { .. }) {
+                    self.make_whole(pass, v)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// A select over a bank the ranks cut along axis 0, its experts: each
+    /// rank holds the whole experts of one even block of them, rank `r` the
+    /// `r`-th, and makes the rows routed to those, zeros for the rest; the
+    /// ranks' rows summed are the select's, a disjoint sum by its routes.
+    /// Its `act` is read whole, or as the disjoint sum by the same routes it
+    /// is: a row whose expert a rank holds is whole there, and a row whose
+    /// expert it holds not it reads not.
+    ///
+    /// What a backend meets: in a rank's trace the bank is `[E / world, ..]`,
+    /// its param and each of its planes cut `Split::Cut { axis: 0, .. }`;
+    /// the select and the route feeding it are the one-rank trace's, its
+    /// routes the global expert ids `0..E`; a route outside the rank's block
+    /// yields a row of zeros.
+    fn select_by_experts(
+        &mut self,
+        pass: &mut Pass,
+        act: &str,
+        w: &str,
+        experts: &str,
+        outs: usize,
+    ) -> Result<Vec<Dist>, String> {
+        self.whole_except(pass, &[act, w])?;
+        let x = self.one(act).expect("a select reads its rows");
+        let routes = self.one(experts).expect("a select reads its routes");
+        match pass.dist(x)? {
+            Dist::Whole => {}
+            Dist::Disjoint { routes: by } if by == routes => {}
+            _ => self.make_whole(pass, x)?,
+        }
+        Ok(vec![Dist::Disjoint { routes }; outs])
     }
 
     /// Every activation outside `keep` made whole.

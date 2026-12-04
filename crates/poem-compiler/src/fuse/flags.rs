@@ -109,6 +109,8 @@ flags! {
     Rmsnorm = "fuse.rmsnorm" => "fused.rmsnorm",
     HcFoldPre = "fuse.hc_fold_pre" => "fused.hc_fold_pre",
     HcPre = "fuse.hc_pre" => "fused.hc_pre",
+    HcFoldPreShifted = "fuse.hc_fold_pre_shifted" => "fused.hc_fold_pre_shifted",
+    HcPreShifted = "fuse.hc_pre_shifted" => "fused.hc_pre_shifted",
 }
 
 /// Filters `catalog` to specs whose `fuse.*` flag is enabled in `profile`

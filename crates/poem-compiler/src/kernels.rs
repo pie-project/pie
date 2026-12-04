@@ -498,11 +498,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_catalog_loads_all_68_symbols_and_all_backends_with_zero_star_files() {
+    fn builtin_catalog_loads_all_70_symbols_and_all_backends_with_zero_star_files() {
         let pats = builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 68, "expected 68 unique symbols");
+        assert_eq!(unique_syms.len(), 70, "expected 70 unique symbols");
         assert!(builtin_specs("cuda").len() >= 25);
         assert!(builtin_specs("rocm").len() >= 4);
         assert!(builtin_specs("metal").len() >= 5);
@@ -1738,6 +1738,37 @@ mod tests {
                             .insert("hc_mega_from".into(), BoundAttr::U32(43));
                         call.tuning
                             .insert("hc_mega_until".into(), BoundAttr::U32(1120));
+                    }
+                    "fused.hc_fold_pre_shifted" | "fused.hc_pre_shifted" => {
+                        let streams = if spec.symbol == "fused.hc_fold_pre_shifted" {
+                            set_slot(&mut call, "x", Dtype::Bf16, 16, 256);
+                            set_slot(&mut call, "post_in", Dtype::F32, 16, 4);
+                            set_slot(&mut call, "comb_in", Dtype::F32, 16, 16);
+                            set_slot(&mut call, "folded", Dtype::Bf16, 16, 4 * 256);
+                            "residual"
+                        } else {
+                            "streams"
+                        };
+                        set_slot(&mut call, streams, Dtype::Bf16, 16, 4 * 256);
+                        set_slot(&mut call, "plane", Dtype::F32, 24, 4 * 256);
+                        set_slot(&mut call, "scale", Dtype::F32, 1, 3);
+                        set_slot(&mut call, "base", Dtype::F32, 1, 24);
+                        set_slot(&mut call, "prev", Dtype::F32, 16, 24);
+                        set_slot(&mut call, "prev_scale", Dtype::F32, 1, 3);
+                        set_slot(&mut call, "prev_base", Dtype::F32, 1, 24);
+                        set_slot(&mut call, "weight", Dtype::Bf16, 1, 256);
+                        set_slot(&mut call, "mixes", Dtype::F32, 16, 24);
+                        set_slot(&mut call, "post", Dtype::F32, 16, 4);
+                        set_slot(&mut call, "comb", Dtype::F32, 16, 16);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 256);
+                        call.attrs.insert("mix_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("streams".into(), BoundAttr::U32(4));
+                        call.attrs.insert("gate_eps".into(), BoundAttr::F32(1e-6));
+                        call.attrs.insert("alpha".into(), BoundAttr::F32(2.0));
+                        call.attrs.insert("sinkhorn".into(), BoundAttr::U32(20));
+                        call.attrs.insert("norm_eps".into(), BoundAttr::F32(1e-5));
+                        call.attrs
+                            .insert("prev_gate_eps".into(), BoundAttr::F32(1e-6));
                     }
                     "fused.pool_attention" => {
                         call.bucket_rows = 16;

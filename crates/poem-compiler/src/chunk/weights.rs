@@ -395,6 +395,7 @@ pub(super) fn layout(
     chunk: u64,
     align: u64,
     cut: bool,
+    layer_floor: bool,
 ) -> Option<Vec<WeightSlot>> {
     groups
         .iter()
@@ -419,6 +420,12 @@ pub(super) fn layout(
                         return None;
                     };
                     let staged = u64::try_from(group.banks.len().min(2)).unwrap_or(2);
+                    let decode = staged * group.top_k.max(1) * u64::from(pieces);
+                    // A backend that fills a layer's routed experts before
+                    // its select reads them holds one whole layer at least
+                    // ([`super::ChunkProfile::layer_floor`]).
+                    let layer =
+                        group.banks.iter().map(|b| b.atoms).max().unwrap_or(0) * u64::from(pieces);
                     Some(WeightSlot {
                         kind: WeightKind::Expert,
                         atom_bytes: group.atom_bytes,
@@ -426,7 +433,11 @@ pub(super) fn layout(
                         pieces,
                         bytes,
                         slots: atoms * u64::from(pieces),
-                        floor: staged * group.top_k.max(1) * u64::from(pieces),
+                        floor: if layer_floor {
+                            decode.max(layer)
+                        } else {
+                            decode
+                        },
                         banks: group.banks.clone(),
                     })
                 }

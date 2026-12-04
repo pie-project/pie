@@ -35,6 +35,13 @@ pub struct ChunkProfile {
     /// along its banks' output axis ([`super::weights`]); otherwise the
     /// chunk is never smaller than an expert.
     pub cut_experts: bool,
+    /// Whether the backend fills a layer's routed experts into the floor's
+    /// slots from the serving file before the layer's select reads them,
+    /// where the pool does not seat every expert (Metal: a GPU reads no
+    /// window over the file past memory). The floor of a routed shape then
+    /// holds one whole layer, so a fire routing to every expert of a layer
+    /// is served in one fill. Else the floor is sized for decode.
+    pub layer_floor: bool,
     /// Whether an expert slot lays each plane on a whole number of the rows
     /// a TMA map of its table's window indexes it by ([`super::weights::tma_rows`]),
     /// the slot and the chunk on a whole number of those boundaries, so every
@@ -94,6 +101,7 @@ impl ChunkProfile {
         concurrency: 128,
         context: 32 * 1024,
         cut_experts: false,
+        layer_floor: false,
         tma_rows: false,
         state_f32: false,
         rs_mamba2: true,
@@ -115,6 +123,7 @@ impl ChunkProfile {
         concurrency: 4,
         context: 8 * 1024,
         cut_experts: true,
+        layer_floor: true,
         tma_rows: false,
         state_f32: true,
         rs_mamba2: false,
@@ -135,6 +144,7 @@ impl ChunkProfile {
         concurrency: 128,
         context: 32 * 1024,
         cut_experts: false,
+        layer_floor: false,
         tma_rows: false,
         state_f32: false,
         rs_mamba2: false,

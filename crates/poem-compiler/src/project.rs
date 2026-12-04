@@ -23,6 +23,7 @@ use poem_ir::{
     Trace, Ty, ValueDecl, ValueId,
 };
 
+use crate::shard::infer::{Experts, Policy};
 use crate::tree;
 
 /// Default intra-stage tensor-parallel communicator ID.
@@ -64,6 +65,10 @@ pub struct MeshPlan {
     /// non-uniform `TP x PP` meshes (e.g. `[1, 2]` for a 64 GiB TP=1 Stage 0 +
     /// 2x 128 GiB TP=2 Stage 1). When empty, every stage uses uniform `tp`.
     pub tp_per_stage: Vec<u32>,
+    /// Optional per-stage cut of the routed experts (`len == pp`): a stage
+    /// at [`Experts::Cut`] holds whole experts a rank. When empty, every
+    /// stage cuts them as products ([`Experts::Contract`]).
+    pub experts_per_stage: Vec<Experts>,
     /// Optional expected trunk block count (`deploy.layers` / `num_hidden_layers`).
     /// When `pp > 1`, `project_all_stages` verifies the recovered block count
     /// matches this value (or the catalog deployment's declared layer count)
@@ -81,6 +86,7 @@ impl MeshPlan {
             extra_experts: 0,
             stage_cuts: StageCut::Balanced,
             tp_per_stage: Vec::new(),
+            experts_per_stage: Vec::new(),
             expected_layers: None,
         }
     }
@@ -94,6 +100,12 @@ impl MeshPlan {
     #[must_use]
     pub fn with_tp_per_stage(mut self, tp_per_stage: Vec<u32>) -> Self {
         self.tp_per_stage = tp_per_stage;
+        self
+    }
+
+    #[must_use]
+    pub fn with_experts_per_stage(mut self, experts_per_stage: Vec<Experts>) -> Self {
+        self.experts_per_stage = experts_per_stage;
         self
     }
 
@@ -125,6 +137,21 @@ impl MeshPlan {
             return Err(format!("tp_per_stage[{idx}] must be >= 1, got {w}"));
         }
         Ok(self.tp_per_stage.clone())
+    }
+
+    /// Resolves the per-stage cut of the routed experts (length `pp`).
+    pub fn effective_experts_per_stage(&self) -> Result<Vec<Experts>, String> {
+        if self.experts_per_stage.is_empty() {
+            return Ok(vec![Experts::default(); self.pp as usize]);
+        }
+        if self.experts_per_stage.len() != self.pp as usize {
+            return Err(format!(
+                "experts_per_stage has {} entries, expected pp={}",
+                self.experts_per_stage.len(),
+                self.pp
+            ));
+        }
+        Ok(self.experts_per_stage.clone())
     }
 }
 
@@ -727,11 +754,12 @@ fn partition_stages_inner(
 fn lower_tp_ep_trace(
     mut trace: Trace,
     tp: u32,
+    experts: Experts,
     ep: u32,
     extra_experts: u32,
 ) -> Result<Trace, String> {
     let shape = crate::pack::shape(&trace);
-    crate::shard::infer::resolve(&mut trace, tp);
+    crate::shard::infer::resolve_with(&mut trace, tp, Policy { experts });
     let trace = crate::pack::pack_as(trace, &shape);
     let trace = crate::shard::shard_with_comm(trace, tp, COMM_TP).map_err(|why| why.to_string())?;
     let trace = crate::tile::tile(trace);
@@ -746,7 +774,9 @@ pub fn project_all_stages(
     mesh: &MeshPlan,
 ) -> Result<Vec<RankProjection>, String> {
     let stage_tps = mesh.effective_tp_per_stage()?;
-    let uniform_tp = stage_tps.iter().all(|&t| t == stage_tps[0]);
+    let stage_experts = mesh.effective_experts_per_stage()?;
+    let uniform = stage_tps.iter().all(|&t| t == stage_tps[0])
+        && stage_experts.iter().all(|&e| e == stage_experts[0]);
 
     // 1. Freeze global whole-model analysis BEFORE any rank/stage projection.
     let mut global = GlobalAnalysis::from_trace(whole_trace)
@@ -831,6 +861,7 @@ pub fn project_all_stages(
         let mut lowered = lower_tp_ep_trace(
             whole_trace.clone(),
             stage_tps[0],
+            stage_experts[0],
             mesh.ep,
             mesh.extra_experts,
         )?;
@@ -842,6 +873,11 @@ pub fn project_all_stages(
             .map_err(|e| format!("P=1 lowered covers failed verify_laminar: {e:?}"))?;
         poem_ir::check(&lowered)
             .map_err(|faults| format!("P=1 lowered trace failed check: {faults:?}"))?;
+        // Named as any stage is, its place and its ranks: the name is what a
+        // load reads its ranks' cut by (`Catalog::contract_for`).
+        if stage_tps[0] > 1 {
+            lowered.name = format!("{}-pp0of1-tp{}", lowered.name, stage_tps[0]);
+        }
         return Ok(vec![RankProjection {
             trace: lowered,
             global,
@@ -854,14 +890,15 @@ pub fn project_all_stages(
         }]);
     }
 
-    // 3. For uniform TP across all stages, lower TP+EP once before PP extraction.
-    //    For heterogeneous per-stage TP (`tp_per_stage`), extract PP stages first
+    // 3. For one TP width and expert cut across all stages, lower TP+EP once before PP extraction.
+    //    For heterogeneous stages (`tp_per_stage`, `experts_per_stage`), extract PP stages first
     //    on the canonical trace so `Collective::Send`/`Recv` act as `Rule::Whole`
     //    replicated boundaries, then lower each stage with its own `tp_s` width.
-    let pp_source = if uniform_tp {
+    let pp_source = if uniform {
         lower_tp_ep_trace(
             whole_trace.clone(),
             stage_tps[0],
+            stage_experts[0],
             mesh.ep,
             mesh.extra_experts,
         )?
@@ -939,12 +976,18 @@ pub fn project_all_stages(
             &cut_edges,
             s,
             mesh.pp,
-            uniform_tp && (had_covers || !pp_source.covers.is_empty()),
+            uniform && (had_covers || !pp_source.covers.is_empty()),
         )?;
-        if !uniform_tp {
+        if !uniform {
             let tp_s = stage_tps[s as usize];
-            stage_trace = lower_tp_ep_trace(stage_trace, tp_s, mesh.ep, mesh.extra_experts)
-                .map_err(|e| format!("stage {s} (tp={tp_s}) TP/EP lowering failed: {e}"))?;
+            stage_trace = lower_tp_ep_trace(
+                stage_trace,
+                tp_s,
+                stage_experts[s as usize],
+                mesh.ep,
+                mesh.extra_experts,
+            )
+            .map_err(|e| format!("stage {s} (tp={tp_s}) TP/EP lowering failed: {e}"))?;
             if had_covers && stage_trace.covers.is_empty() {
                 let catalog = crate::kernels::load_catalog(platform_target(stage_trace.platform));
                 stage_trace =

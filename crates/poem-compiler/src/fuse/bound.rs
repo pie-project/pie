@@ -66,20 +66,26 @@ fn push_yarn(attrs: &mut Vec<BoundAttr>, yarn: Option<Yarn>) {
     }
 }
 
+/// The first RMSNorm in `nodes`, its axis read with the weight's shape: a
+/// per-head reduction under a weight wider than a head (a `[G, D]` gain, one
+/// row a group) is `NormAxis::Group`, which a per-head launch would read as
+/// the first group's row for every group.
 fn find_rmsnorm(nodes: &[Node], values: &[poem_ir::ValueDecl]) -> Option<poem_ir::RmsnormMatch> {
     for i in 0..nodes.len() {
-        if let Some((_, rm)) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[i..]) {
+        if let Some((_, rm)) = poem_ir::decode_rmsnorm_prefix(&nodes[i..], values) {
             return Some(rm);
         }
     }
-    poem_ir::decode_rmsnorm(nodes, values)
+    None
 }
 
-fn all_rmsnorms(nodes: &[Node]) -> Vec<poem_ir::RmsnormMatch> {
+/// Every RMSNorm in `nodes`, in order, each axis read as [`find_rmsnorm`]
+/// reads it.
+fn all_rmsnorms(nodes: &[Node], values: &[poem_ir::ValueDecl]) -> Vec<poem_ir::RmsnormMatch> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < nodes.len() {
-        if let Some((len, rm)) = poem_ir::decode_rmsnorm_ops_prefix(&nodes[i..]) {
+        if let Some((len, rm)) = poem_ir::decode_rmsnorm_prefix(&nodes[i..], values) {
             out.push(rm);
             i += len;
         } else {
@@ -205,6 +211,65 @@ fn find_hc_gates_attrs(nodes: &[Node]) -> (u32, f32, f32, u32, bool) {
         return (stream_count, gate_eps, alpha, sinkhorn, true);
     }
     (stream_count, gate_eps, alpha, 20, true)
+}
+
+/// A Single-Pass mHC pre-mix's attrs, `[mix_eps, streams, gate_eps, alpha,
+/// sinkhorn, norm_eps, prev_gate_eps]`, read off its nodes: past the
+/// projection, the streams' own gates and then the previous mixes' gates,
+/// each opening on its `iota(streams)` pre index; the last norm is the
+/// sublayer input's.
+fn shifted_pre_attrs(nodes: &[Node], values: &[poem_ir::ValueDecl]) -> Option<Vec<BoundAttr>> {
+    let project = nodes
+        .iter()
+        .position(|n| matches!(n.op, Operation::Linear(Linear::Matmul { .. })))?;
+    let gates = &nodes[project + 1..];
+    let (streams, gate_eps, alpha, _, comb) = find_hc_gates_attrs(gates);
+    if !comb || streams == 0 {
+        return None;
+    }
+    let pre_idx: Vec<usize> = gates
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            matches!(n.op, Operation::Elemwise(Elemwise::Iota { width, .. }) if width == streams)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let [own, prev] = pre_idx[..] else {
+        return None;
+    };
+    let divs = gates[own..prev]
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.op,
+                Operation::Elemwise(Elemwise::Binary {
+                    op: poem_ir::BinaryOp::Div,
+                    ..
+                })
+            )
+        })
+        .count();
+    // One softmax div and one column norm, then a row and a column norm a
+    // further iteration (`find_hc_gates_attrs`).
+    let sinkhorn = u32::try_from(divs / 2).ok().filter(|&s| s > 0)?;
+    let (prev_streams, prev_gate_eps, _, _, _) = find_hc_gates_attrs(&gates[prev..]);
+    if prev_streams != streams {
+        return None;
+    }
+    let rm = all_rmsnorms(gates, values).pop()?;
+    if !matches!(rm.weight, NormWeight::Scale(_)) || !matches!(rm.axis, NormAxis::Row) {
+        return None;
+    }
+    Some(vec![
+        BoundAttr::F32(find_hc_rmsnorm_eps(nodes)),
+        BoundAttr::U32(streams),
+        BoundAttr::F32(gate_eps),
+        BoundAttr::F32(alpha),
+        BoundAttr::U32(sinkhorn),
+        BoundAttr::F32(rm.eps),
+        BoundAttr::F32(prev_gate_eps),
+    ])
 }
 
 fn find_index_rope_attrs(nodes: &[Node]) -> (u32, u32, f32) {
@@ -458,7 +523,7 @@ fn try_bind_builtin(
             )
         }
         "fused.rmsnorm_residual_add" => {
-            let rms = all_rmsnorms(&nodes);
+            let rms = all_rmsnorms(&nodes, values);
             let first_eps = rms.first()?.eps;
             let (post_eps, post_plus_one) = if let Some(post) = rms.get(1) {
                 (
@@ -860,7 +925,7 @@ fn try_bind_builtin(
         }
         "fused.hc_gates_norm" => {
             let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes);
-            let rm = all_rmsnorms(&nodes).pop()?;
+            let rm = all_rmsnorms(&nodes, values).pop()?;
             build(
                 sym,
                 alt,
@@ -906,7 +971,7 @@ fn try_bind_builtin(
         }
         "fused.hc_pre" => {
             let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes);
-            let rm = all_rmsnorms(&nodes).pop()?;
+            let rm = all_rmsnorms(&nodes, values).pop()?;
             build(
                 sym,
                 alt,
@@ -937,7 +1002,7 @@ fn try_bind_builtin(
         }
         "fused.hc_fold_pre" => {
             let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes);
-            let rm = all_rmsnorms(&nodes).pop()?;
+            let rm = all_rmsnorms(&nodes, values).pop()?;
             build(
                 sym,
                 alt,
@@ -973,6 +1038,42 @@ fn try_bind_builtin(
 
         // -----------------------------------------------------------------
         // 4. GEMM Epilogues & Multi-GEMM
+        "fused.hc_fold_pre_shifted" | "fused.hc_pre_shifted" => {
+            let attrs = shifted_pre_attrs(&nodes, values)?;
+            let folds = sym == "fused.hc_fold_pre_shifted";
+            let mut ins = if folds {
+                vec![
+                    Some(m.value("x")),
+                    Some(m.value("residual")),
+                    Some(m.value("post_in")),
+                    Some(m.value("comb_in")),
+                ]
+            } else {
+                vec![Some(m.value("streams"))]
+            };
+            ins.extend([
+                Some(m.value("plane")),
+                Some(m.value("scale")),
+                Some(m.value("base")),
+                Some(m.value("prev")),
+                Some(m.value("prev_scale")),
+                Some(m.value("prev_base")),
+                Some(m.value("weight")),
+            ]);
+            let mut outs = if folds {
+                vec![Some(m.value("folded"))]
+            } else {
+                vec![]
+            };
+            outs.extend([
+                Some(m.value("mixes")),
+                Some(m.value("post")),
+                Some(m.value("comb")),
+                Some(m.value("y")),
+            ]);
+            build(sym, alt, ins, outs, attrs)
+        }
+
         // -----------------------------------------------------------------
         "fused.matmul_bias" => {
             let (in_s, sc, quant) = matmul_opt_scales(m.op("y"));
@@ -1180,7 +1281,7 @@ fn try_bind_builtin(
         }
 
         "fused.rmsnorm_residual_add_rmsnorm_matmul_glu_matmul" => {
-            let rms = all_rmsnorms(&nodes);
+            let rms = all_rmsnorms(&nodes, values);
             let (pre, post) = (rms.first()?, rms.get(1)?);
             let plus_one = matches!(post.weight, NormWeight::PlusOne(_));
             let gm = find_glu(&nodes, values)?;
@@ -1541,7 +1642,7 @@ fn try_bind_builtin(
             )
         }
         "fused.qkv_fused_qknorm_rope_vnorm_write" => {
-            let rms = all_rmsnorms(&nodes);
+            let rms = all_rmsnorms(&nodes, values);
             let eps = rms.first().map(|r| r.eps);
             let is_padded = m.get_u32("q_heads").is_some();
             let v_scale = m.get_f32("v_scale");
@@ -1613,7 +1714,7 @@ fn try_bind_builtin(
         }
         "fused.q_gate_norm_rope_append" => {
             let written = form == "written";
-            let rms = all_rmsnorms(&nodes);
+            let rms = all_rmsnorms(&nodes, values);
             let q_eps = rms.first().map_or(1e-6, |r| r.eps);
             let k_eps = rms.get(1).map_or(q_eps, |r| r.eps);
             build(
@@ -1714,7 +1815,7 @@ fn try_bind_builtin(
             )
         }
         "fused.norm_rope_pair" => {
-            let rms = all_rmsnorms(&nodes);
+            let rms = all_rmsnorms(&nodes, values);
             let q_eps = rms.first().map_or(1e-6, |r| r.eps);
             let kv_eps = rms.get(1).map_or(q_eps, |r| r.eps);
             let (hd, rot, theta, interleaved, inverse, yarn) = rope_last_attrs(m.op("q_out"))?;
