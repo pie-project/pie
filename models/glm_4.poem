@@ -11,7 +11,7 @@
 
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
+load("//lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
 
 TEMPLATE_GLM45 = template("glm45")
 TEMPLATE_GLM47 = template("glm47")
@@ -229,33 +229,6 @@ def dense_mlp(c, mlp_w):
         return module(s, forward)
     return swiglu(c.hidden, iw, mlp_w)
 
-def moe_mlp(c, mlp_w, experts):
-    iw, sw = c.inter, c.shared_inter
-    s = struct(
-        router = linear(c.hidden, c.experts),
-        bias = weight([c.experts], dtype.f32),
-        gate = expert_bank(c.experts, iw, c.hidden, experts),
-        up = expert_bank(c.experts, iw, c.hidden, experts),
-        down = expert_bank(c.experts, c.hidden, iw, experts),
-        shared = swiglu(c.hidden, sw, mlp_w),
-    )
-
-    def forward(s, x):
-        routes, weights = ops.linear.moe_route(
-            s.router(x),
-            c.experts,
-            c.top_k,
-            routing.sigmoid(renormalize = True, scaling = c.scaling),
-            bias = s.bias,
-        )
-        shared = s.shared(x)
-        gate = ops.linear.indexed_matmul(x, s.gate, routes, c.top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, c.top_k))
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, c.top_k), weights)
-        return residual_add(shared, routed)
-
-    return module(s, forward)
-
 def decoder_layer(l, c, proj, experts, mlp_w, kv):
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
@@ -274,7 +247,16 @@ def decoder_layer(l, c, proj, experts, mlp_w, kv):
             adapted = True,
         ),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = dense_mlp(c, mlp_w) if l < c.dense_layers else moe_mlp(c, mlp_w, experts),
+        mlp = (
+            dense_mlp(c, mlp_w)
+            if l < c.dense_layers
+            else moe(
+                c.hidden, c.inter, c.experts, c.top_k, experts,
+                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+                bias = True,
+                shared = swiglu(c.hidden, c.shared_inter, mlp_w),
+            )
+        ),
     )
 
     def forward(s, y, inputs, positions):
@@ -305,8 +287,6 @@ def model(c, deploy):
         proj, experts, mlp_w = ws
     else:
         fail("{} stores its weights at one dtype, or its attention, experts and MLPs at a dtype each; not {}".format(c.id, ws))
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(c.id))
     # A release whose planes a deployment keeps as released, its tables bf16.
     released = [dtype.e4m3tile128a8, dtype.e4m3g128a8, dtype.nvfp4, dtype.nvfp4a4]
     table = dtype.bf16 if proj in released else proj

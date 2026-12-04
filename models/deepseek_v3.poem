@@ -8,8 +8,7 @@
 load("//lib/attn.poem", "attend_mla", "index_rope")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/peft.poem", "residual_lora")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
+load("//lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
 
 TEMPLATE = template("deepseek")
@@ -288,39 +287,20 @@ def attention(c, proj, kv, ix = None):
 
     return module(s, forward)
 
-def moe(c, experts, top_k, proj, banks_dt):
-    """Sigmoid-routed SwiGLU experts with correction bias beside a shared expert."""
-    iw = c.moe_inter
-    s = struct(
-        router = linear(c.hidden, experts, dtype.bf16),
-        bias = weight([experts], dtype.f32),
-        gate = expert_bank(experts, iw, c.hidden, banks_dt),
-        up = expert_bank(experts, iw, c.hidden, banks_dt),
-        down = expert_bank(experts, c.hidden, iw, banks_dt),
-        shared = swiglu(c.hidden, c.shared_inter, proj),
-    )
-
-    def forward(s, x):
-        logits = s.router(x)
-        routes, scores = ops.linear.moe_route(
-            logits,
-            experts,
-            top_k,
-            routing.sigmoid(renormalize = True, scaling = c.scaling),
-            bias = s.bias,
-        )
-        shared = s.shared(x)
-        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, top_k))
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
-        return residual_add(shared, routed)
-
-    return module(s, forward)
-
 def decoder_layer(l, c, experts, top_k, proj, experts_dt, kv, keys):
     """Pre-norm MLA decoder layer with LoRA and dense or routed SwiGLU MLP."""
     ix = indexer(c, proj, keys) if keys != None else None
-    mlp = swiglu(c.hidden, c.dense_inter, proj) if l < c.dense_layers else moe(c, experts, top_k, proj, experts_dt)
+    mlp = (
+        swiglu(c.hidden, c.dense_inter, proj)
+        if l < c.dense_layers
+        else moe(
+            c.hidden, c.moe_inter, experts, top_k, experts_dt,
+            router_dt = dtype.bf16,
+            score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+            bias = True,
+            shared = swiglu(c.hidden, c.shared_inter, proj),
+        )
+    )
     s = struct(
         attn_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
         attn = attention(c, proj, kv, ix = ix),
@@ -340,8 +320,6 @@ def decoder_layer(l, c, experts, top_k, proj, experts_dt, kv, keys):
 # Root model: DeepSeek-V3 / R1 / V3.2 language model.
 
 def model(c, deploy):
-    if deploy.parts or deploy.drafter != None:
-        fail("{} ships no drafter and no parts".format(c.id))
     r = roles(deploy, "proj", "experts")
     proj, experts_dt = r.proj, r.experts
     layers = deploy.layers or c.layers

@@ -264,8 +264,6 @@ def decoder_layer(c, proj_dt, dense_dt, kv_dt, vision):
 # Root model: Qwen2.5-VL.
 
 def model(c, deploy):
-    if deploy.drafter != None:
-        fail("{} ships no drafter".format(c.id))
     r = roles(deploy, "proj", exact = True)
     proj_dt = r.proj
     dense_dt = compute(proj_dt)

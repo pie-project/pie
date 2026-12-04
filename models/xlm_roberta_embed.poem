@@ -158,11 +158,6 @@ def classification_head(hidden, dt):
 # Root model: XLM-RoBERTa Embeddings & Reranker.
 
 def model(c, deploy):
-    if deploy.drafter != None:
-        fail("{} ships no drafter".format(c.id))
-    for part in deploy.parts:
-        if part != "colbert" and part != "sparse":
-            fail("{} ships no part `{}`".format(c.id, part))
     proj = roles(deploy, "proj", exact = True).proj
     dense_dt = dtype.bf16 if (proj == dtype.u8g64 or proj == dtype.u4g64) else proj
     pos_len = c.max_pos - c.pos_offset

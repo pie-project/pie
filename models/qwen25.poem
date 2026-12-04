@@ -224,8 +224,6 @@ def decoder_layer(c, proj, kv):
 # Root model: Qwen 2.5 dense language model.
 
 def model(c, deploy):
-    if deploy.parts or deploy.drafter != None:
-        fail("{} ships no drafter and no parts".format(c.id))
     proj = roles(deploy, "proj", exact = True).proj
     rope_cfg = yarn(deploy, 32768)
     kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)

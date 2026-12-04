@@ -4,8 +4,7 @@
 load("//lib/attn.poem", "attend_mla", "index_rope")
 load("//lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
 load("//lib/peft.poem", "residual_lora")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
+load("//lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 
 TEMPLATE = template("dots")
 TOKENIZER = tokenizer(markers = [
@@ -193,33 +192,6 @@ def attention(c, a, weights, kv_dt, window = None, ix = None):
 
     return module(s, forward)
 
-def moe(c, weights, experts_dt):
-    """Routed SwiGLU experts behind a biased sigmoid router, beside a shared expert."""
-    iw = c.moe_inter
-    s = struct(
-        router = linear(c.hidden, c.experts),
-        bias = weight([c.experts], dtype.f32),
-        gate = expert_bank(c.experts, iw, c.hidden, experts_dt),
-        up = expert_bank(c.experts, iw, c.hidden, experts_dt),
-        down = expert_bank(c.experts, c.hidden, iw, experts_dt),
-        shared = swiglu(c.hidden, c.shared_inter, weights),
-    )
-
-    def forward(s, x):
-        routes, scores = ops.linear.moe_route(
-            s.router(x),
-            c.experts,
-            c.top_k,
-            routing.sigmoid(renormalize = True, scaling = c.scaling),
-            bias = s.bias,
-        )
-        gate = ops.linear.indexed_matmul(x, s.gate, routes, c.top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, c.top_k))
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, c.top_k), scores)
-        return residual_add(s.shared(x), routed)
-
-    return module(s, forward)
-
 def decoder_layer(l, c, weights, experts_dt, kv_dt):
     """Pre-norm MLA decoder layer: indexed full attention or windowed sliding
     attention, LoRA-adapted, followed by a dense or routed SwiGLU MLP."""
@@ -227,7 +199,16 @@ def decoder_layer(l, c, weights, experts_dt, kv_dt):
         attn = attention(c, c.full, weights, kv_dt, ix = indexer(c, c.full, weights, kv_dt))
     else:
         attn = attention(c, c.sliding, weights, kv_dt, window = c.window)
-    mlp = swiglu(c.hidden, c.dense_inter, weights) if l < c.dense_layers else moe(c, weights, experts_dt)
+    mlp = (
+        swiglu(c.hidden, c.dense_inter, weights)
+        if l < c.dense_layers
+        else moe(
+            c.hidden, c.moe_inter, c.experts, c.top_k, experts_dt,
+            score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+            bias = True,
+            shared = swiglu(c.hidden, c.shared_inter, weights),
+        )
+    )
     s = struct(
         attn = attn,
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),

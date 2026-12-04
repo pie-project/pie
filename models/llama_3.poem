@@ -215,8 +215,6 @@ def drafter(c, table, kv):
     return module(s, forward)
 
 def model(c, deploy):
-    if deploy.parts or (deploy.drafter != None and (c.id != "llama31-8b" or deploy.drafter != "mtp")):
-        fail("{} ships no drafter and no parts".format(c.id))
     proj = roles(deploy, "proj", exact = True).proj
     released = [dtype.e4m3tile128a8, dtype.nvfp4]
     table = dtype.bf16 if proj in released else proj

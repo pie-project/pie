@@ -298,8 +298,6 @@ def mtp_drafter(c, w, kv):
 # compute dtype, as an AWQ or GPTQ export keeps them.
 
 def model(c, deploy):
-    if deploy.parts or (deploy.drafter != None and (c.id != "qwen3-8b" or deploy.drafter != "mtp")):
-        fail("{} ships no drafter and no parts".format(c.id))
     proj = roles(deploy, "proj", exact = True).proj
     # A release whose projections a deployment keeps as released (Qwen's block
     # FP8, compressed-tensors' per-channel FP8 as RedHatAI's *-FP8-dynamic store

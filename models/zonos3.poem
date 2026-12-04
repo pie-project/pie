@@ -155,7 +155,7 @@ def gdn_mixer(c, proj_dt, dense_dt):
         delta_state = state([c.gdn_heads, c.gdn_dim, c.gdn_dim], dtype.bf16),
     )
 
-    def forward(s, x, inputs):
+    def forward(s, x, inputs, _positions = None):
         raw = s.gdn_in(x)
         qkv_raw, rem = ops.gather.split_cols(raw, qkv)
         z, ba = ops.gather.split_cols(rem, h_w)
@@ -242,7 +242,7 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt, 
     def forward(s, history, inputs, positions):
         h_in = attn_res(history, s.attn_q, c.eps)
         x = s.attn_norm(h_in)
-        o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "q_proj") else s.mixer(x, inputs)
+        o = s.mixer(x, inputs, positions)
         if s.lora != None:
             o = s.lora(x, o)
         history = history + [o]
@@ -255,8 +255,6 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt, 
 # Root model: ZONOS3-Mini.
 
 def model(c, deploy):
-    if deploy.drafter != None:
-        fail("{} ships no drafter".format(c.id))
     r = roles(deploy, "proj", "experts")
     proj_dt, experts_dt = r.proj, r.experts
     dense_dt = dtype.bf16 if proj_dt == dtype.u4g64 else proj_dt

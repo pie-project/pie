@@ -204,11 +204,6 @@ def decoder_layer(c, is_global, experts, proj, router_dt, experts_dt, kv):
 # Root model: DiffusionGemma block-diffusion language model.
 
 def model(c, deploy):
-    if deploy.drafter != None:
-        fail("{} does not ship {}".format(c.id, deploy))
-    for part in deploy.parts:
-        if part != "selfcond":
-            fail("{} does not ship {}".format(c.id, deploy))
     weights = deploy.weights
     if len(weights) not in ([3] if "selfcond" in deploy.parts else [1, 2]):
         fail("{} does not ship {}".format(c.id, deploy))

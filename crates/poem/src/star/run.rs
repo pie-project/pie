@@ -135,11 +135,14 @@ fn error(e: starlark::Error) -> anyhow::Error {
 }
 
 impl Package {
-    /// The spec config `c` for `id`, if declared via `SPECS = [spec(...)]`.
-    fn spec_arg<'v>(&self, id: &str, heap: Heap<'v>) -> anyhow::Result<Star<'v>> {
+    /// The spec config `c` for `id`, if declared via `SPECS = [spec(...)]`,
+    /// after verifying the spec admits `deploy` (its parts, drafter, taps,
+    /// rank split, and weight precisions).
+    fn spec_arg<'v>(&self, id: &str, deploy: &Deploy, heap: Heap<'v>) -> anyhow::Result<Star<'v>> {
         if let Some(spec) = self.manifest().model(id)
             && let Some(cfg) = &spec.spec_config
         {
+            spec.admits(deploy)?;
             return Ok(heap.access_owned_frozen_value(cfg));
         }
         anyhow::bail!(
@@ -158,7 +161,7 @@ impl Package {
     ) -> anyhow::Result<Star<'v>> {
         let heap = module.heap();
         let model_fn = self.required("model")?;
-        let c = self.spec_arg(id, heap)?;
+        let c = self.spec_arg(id, deploy, heap)?;
         let layout = heap.access_owned_frozen_value(&model_fn);
         let compute = deploy
             .weights
@@ -278,7 +281,7 @@ impl Package {
             let mut eval = Evaluator::new(&module);
             let heap = module.heap();
             let media = heap.access_owned_frozen_value(&media);
-            let c = self.spec_arg(id, heap)?;
+            let c = self.spec_arg(id, deploy, heap)?;
             let stated = eval
                 .eval_function(media, &[c, deploy.alloc(heap)], &[])
                 .map_err(error)?;

@@ -214,8 +214,6 @@ def decoder_layer(c, proj, kv):
 # Root model: Qwen 3 Embedding & Reranker.
 
 def model(c, deploy):
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(c.id))
     proj = roles(deploy, "proj", exact = True).proj
     rope_cfg = yarn(deploy, 32768)
     kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)

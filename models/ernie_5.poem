@@ -276,7 +276,7 @@ def mla_attention(c, q_dt, w_dt, kv_dt):
         indexer = dsa_indexer(c, q_dt, w_dt, state([tokens, c.index_head_dim], kv_dt)),
     )
 
-    def forward(s, x, inputs, positions):
+    def forward(s, x, inputs, positions, _plan = None):
         cached = s.indexer(x, inputs, positions)
         pages = inputs.kv(s.kv)
         wp = inputs.write_page(s.kv)
@@ -359,7 +359,7 @@ def decoder_layer(l, c, n_experts, top_k, q_dt, w_dt, experts_dt, kv_dt):
     def forward(s, streams, inputs, positions, plan):
         x, post_mix, comb_mix = s.attn_hc(streams)
         hx = s.attn_norm(x)
-        o = s.attn(hx, inputs, positions) if hasattr(s.attn, "q_a_proj") else s.attn(hx, inputs, positions, plan)
+        o = s.attn(hx, inputs, positions, plan)
         o = s.lora(hx, o)
         streams = hc_fold(o, streams, post_mix, comb_mix)
         x, post_mix, comb_mix = s.mlp_hc(streams)
@@ -371,8 +371,6 @@ def decoder_layer(l, c, n_experts, top_k, q_dt, w_dt, experts_dt, kv_dt):
 # Root model: ERNIE-5.5 Flash.
 
 def model(c, deploy):
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(c.id))
     r = roles(deploy, "proj", "experts")
     q_dt, experts_dt = r.proj, r.experts
     w_dt = dtype.bf16 if q_dt in [dtype.fp8b128a8, dtype.e4m3tile128a8, dtype.e4m3tile128] else q_dt

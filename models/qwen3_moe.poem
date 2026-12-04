@@ -292,8 +292,6 @@ def layer(c, n_experts, proj, experts_dt, kv):
 def model(c, deploy):
     r = roles(deploy, "proj", "experts")
     proj, experts_dt = r.proj, r.experts
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(c.id))
     # A release whose planes a deployment keeps as released, its tables bf16.
     released = [dtype.e4m3tile128a8, dtype.nvfp4, dtype.nvfp4a4]
     table = dtype.bf16 if proj in released else proj

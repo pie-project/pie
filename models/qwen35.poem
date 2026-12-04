@@ -6,8 +6,8 @@
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("//lib/peft.poem", "residual_lora")
-load("//lib/mlp.poem", "gating", "gelu_tanh", "glu", "moe_sigmoid_gate_add")
-load("//lib/nn.poem", "causal_conv", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/mlp.poem", "gelu_tanh")
+load("//lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")
 load("//lib/reads.poem", "flattened", "squeezed")
 load("//lib/rope.poem", "yarn")
@@ -1133,26 +1133,6 @@ def gdn(c, proj, ba, conv_state, delta_state):
 
     return module(s, forward)
 
-def routed_moe(c, experts, top_k, experts_dt, proj_dt, gate_dt):
-    """Softmax-routed SwiGLU experts beside a sigmoid-gated shared expert."""
-    s = struct(
-        router = linear(c.hidden, experts, gate_dt),
-        gate = expert_bank(experts, c.inter, c.hidden, experts_dt),
-        up = expert_bank(experts, c.inter, c.hidden, experts_dt),
-        down = expert_bank(experts, c.hidden, c.inter, experts_dt),
-        shared = swiglu(c.hidden, c.shared_inter, proj_dt),
-        shared_gate = linear(c.hidden, 1, gate_dt),
-    )
-
-    def forward(s, x):
-        routes, weights = ops.linear.moe_route(s.router(x), experts, top_k, routing.softmax())
-        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
-        hidden = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, top_k))
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, top_k), weights)
-        return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
-
-    return module(s, forward)
-
 def decoder_layer(l, c, experts, top_k, proj, ba, experts_dt, mlp_dt, gate_dt, kv_dt, scaling, vision = False):
     """Pre-norm hybrid layer: GDN or gated attention (LoRA-adapted) + dense or routed MLP."""
     is_attn = l % c.attn_every == c.attn_every - 1
@@ -1168,7 +1148,16 @@ def decoder_layer(l, c, experts, top_k, proj, ba, experts_dt, mlp_dt, gate_dt, k
         ),
         mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = routed_moe(c, experts, top_k, experts_dt, mlp_dt, gate_dt) if c.routed else swiglu(c.hidden, c.inter, mlp_dt),
+        mlp = (
+            moe(
+                c.hidden, c.inter, experts, top_k, experts_dt,
+                router_dt = gate_dt,
+                shared = swiglu(c.hidden, c.shared_inter, mlp_dt),
+                shared_gate = gate_dt,
+            )
+            if c.routed
+            else swiglu(c.hidden, c.inter, mlp_dt)
+        ),
         lora = residual_lora(c.hidden),
     )
 
@@ -1353,11 +1342,8 @@ def model(c, deploy):
     elif len(ws) != 1:
         fail("{} stores its weights at one dtype, or as modelopt's mix [bf16, nvfp4, e4m3tile128a8], not {}".format(c.id, ws))
 
-    if deploy.drafter != None and deploy.drafter not in c.drafters:
+    if "vision" in deploy.parts and deploy.drafter in c.dflash:
         fail("{} does not ship {}".format(c.id, deploy))
-    for p in deploy.parts:
-        if p != "vision" or c.vision == None or deploy.drafter in c.dflash:
-            fail("{} does not ship {}".format(c.id, deploy))
     if mix != None and deploy.drafter != None:
         fail("{}: modelopt's export ships no draft head".format(c.id))
 

@@ -405,9 +405,6 @@ def hybrid_layer(c, mamba = None, attn = None, moe = None, mlp = None):
 # norm, and the language-model head.
 
 def model(c, deploy):
-    if deploy.drafter != None or deploy.parts:
-        fail("{} has no draft head or parts here; not {}".format(c.id, deploy))
-
     n_layers = deploy.layers or c.layers
     n_experts = deploy.experts or c.experts
     top_k = min(c.top_k, n_experts)

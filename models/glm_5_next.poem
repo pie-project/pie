@@ -12,7 +12,7 @@ load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/hyper.poem", "hc_expand", "hc_fold", "hc_gates", "hc_project", "hc_rmsnorm_f32")
 load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gating", "gelu_tanh", "glu")
-load("//lib/nn.poem", "causal_conv", "layernorm", "rmsnorm", "rmsnorm_head")
+load("//lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_gated_by")
 load("//lib/reads.poem", "flattened", "product", "squeezed")
 load("//pie/codec.poem", "bank", "dequantized", "kept", landed = "land", read_weight = "weight")
@@ -350,32 +350,14 @@ def clamped_swiglu(hidden, inter, weights, limit):
 
 def moe_mlp(c, num_experts, top_k, weights, banks_dtype):
     """Routed clamped-SwiGLU MoE (routed in f32) beside a shared clamped-SwiGLU expert."""
-    s = struct(
-        router = linear(c.hidden, num_experts),
-        bias = weight([num_experts], dtype.f32),
-        gate = expert_bank(num_experts, c.moe_inter, c.hidden, banks_dtype),
-        up = expert_bank(num_experts, c.moe_inter, c.hidden, banks_dtype),
-        down = expert_bank(num_experts, c.hidden, c.moe_inter, banks_dtype),
+    return moe(
+        c.hidden, c.moe_inter, num_experts, top_k, banks_dtype,
+        router_f32 = True,
+        score = routing.sigmoid(renormalize = c.moe_renorm, scaling = c.moe_scaling),
+        bias = True,
+        limit = c.swiglu_limit,
         shared = clamped_swiglu(c.hidden, c.shared_inter, weights, c.swiglu_limit),
     )
-
-    def forward(s, x, hint = None):
-        # The release routes at f32: its logits are never rounded to bf16.
-        routes, scores = ops.linear.moe_route(
-            ops.linear.matmul_f32(x, s.router),
-            num_experts,
-            top_k,
-            routing.sigmoid(renormalize = c.moe_renorm, scaling = c.moe_scaling),
-            bias = s.bias,
-            hint = hint,
-        )
-        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
-        up = ops.linear.indexed_matmul(x, s.up, routes, top_k)
-        act = glu(gate, gating.swiglu(), up = up, limit = c.swiglu_limit)
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
-        return residual_add(s.shared(x), routed)
-
-    return module(s, forward)
 
 def decoder_layer(l, c, num_experts, top_k, weights, side, dense, experts, latent_fn, index_keys_fn):
     """Hyper-connected decoder layer: KDA or DSA mixer (LoRA-adapted) + dense or routed MLP."""

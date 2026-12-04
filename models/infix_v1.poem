@@ -7,8 +7,7 @@
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/peft.poem", "residual_lora")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/nn.poem", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 
 TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>"]])
@@ -152,32 +151,6 @@ def swa_attention(c, proj, kv):
 
     return module(s, forward)
 
-def moe_mlp(c, n_experts, top_k, limit, router_dt, proj_dt, experts_dt):
-    s = struct(
-        router = linear(c.hidden, n_experts, router_dt),
-        bias = weight([n_experts], dtype.f32),
-        gate = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
-        up = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
-        down = expert_bank(n_experts, c.hidden, c.moe_inter, experts_dt),
-        shared = swiglu(c.hidden, c.shared_inter, proj_dt),
-    )
-
-    def forward(s, x):
-        routes, scores = ops.linear.moe_route(
-            ops.linear.matmul_f32(x, s.router),
-            n_experts,
-            top_k,
-            routing.sigmoid(renormalize = True, scaling = c.scaling),
-            bias = s.bias,
-        )
-        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
-        up = ops.linear.indexed_matmul(x, s.up, routes, top_k)
-        act = glu(gate, gating.swiglu(), up = up, limit = limit)
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
-        return residual_add(routed, s.shared(x))
-
-    return module(s, forward)
-
 def decoder_layer(l, c, n_experts, top_k, router_dt, proj_dt, experts_dt, kv_dt):
     is_full = l in c.full_layers
     limit = c.swiglu_limit if l >= c.limit_from_layer else None
@@ -192,7 +165,15 @@ def decoder_layer(l, c, n_experts, top_k, router_dt, proj_dt, experts_dt, kv_dt)
         mlp = (
             swiglu(c.hidden, c.dense_inter, proj_dt)
             if l < c.dense_layers
-            else moe_mlp(c, n_experts, top_k, limit, router_dt, proj_dt, experts_dt)
+            else moe(
+                c.hidden, c.moe_inter, n_experts, top_k, experts_dt,
+                router_dt = router_dt,
+                router_f32 = True,
+                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+                bias = True,
+                limit = limit,
+                shared = swiglu(c.hidden, c.shared_inter, proj_dt),
+            )
         ),
         lora = residual_lora(c.hidden),
     )
@@ -208,8 +189,6 @@ def decoder_layer(l, c, n_experts, top_k, router_dt, proj_dt, experts_dt, kv_dt)
 # Root model: InfiX-V1.
 
 def model(c, deploy):
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(c.id))
     r = roles(deploy, "proj", "experts")
     proj, experts_dt = r.proj, r.experts
     router_dt = dtype.bf16 if proj == dtype.u4g64 else proj

@@ -178,8 +178,6 @@ def decoder_layer(c, proj, kv):
 # Root model: Phi-4 / Phi-4-mini dense language model.
 
 def model(c, deploy):
-    if deploy.parts or deploy.drafter != None:
-        fail("{} ships no drafter and no parts".format(c.id))
     proj = roles(deploy, "proj", exact = True).proj
     kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
     n_layers = deploy.layers or c.layers

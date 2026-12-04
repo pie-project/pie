@@ -334,14 +334,6 @@ def vision_tower(c, t):
 
 def model(c, deploy):
     vision = "vision" in deploy.parts
-    for part in deploy.parts:
-        if part != "vision":
-            fail("{} does not ship {}".format(c.id, deploy))
-    if vision and c.vision == None:
-        fail("{} does not ship vision".format(c.id))
-    if deploy.drafter != None:
-        fail("{} ships no drafter".format(c.id))
-
     proj = roles(deploy, "proj", exact = True).proj
     n_layers = deploy.layers or c.layers
     full_at = lambda l: l % c.full_every == c.full_every - 1

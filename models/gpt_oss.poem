@@ -326,8 +326,6 @@ def dflash_drafter(c, d, weights, kv_dt):
 # Root model: gpt-oss language model (with optional DFlash drafter).
 
 def model(c, deploy):
-    if deploy.drafter != None and (deploy.drafter != "dflash" or c.dflash == None):
-        fail("{} drafts with dflash or nothing, not {}".format(c.id, deploy.drafter))
     layers = deploy.layers or c.layers
     experts = deploy.experts or c.experts
     r = roles(deploy, "weights", "experts", exact = True)

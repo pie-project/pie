@@ -10,8 +10,8 @@
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "ple_gate", "residual_add")
 load("//lib/hyper.poem", "hc_expand", "hc_inject", "hc_mix")
-load("//lib/mlp.poem", "gating", "gelu_tanh", "glu", "moe_sigmoid_gate_add")
-load("//lib/nn.poem", "causal_conv", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/mlp.poem", "gelu_tanh")
+load("//lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated", "rmsnorm_grouped_plus_one")
 load("//lib/reads.poem", "flattened", "product", "squeezed")
 load("//lib/rope.poem", "yarn")
@@ -457,31 +457,6 @@ def gdn_mixer(c, proj, ba, conv_state, delta_state):
 
     return module(s, forward)
 
-def routed_mlp(c, num_experts, top_k, experts_dt, proj, gate_dt):
-    """Routed MoE banks (`top_k` of `num_experts`) plus gated shared SwiGLU expert."""
-    s = struct(
-        router = linear(c.hidden, num_experts, gate_dt),
-        gate = expert_bank(num_experts, c.inter, c.hidden, experts_dt),
-        up = expert_bank(num_experts, c.inter, c.hidden, experts_dt),
-        down = expert_bank(num_experts, c.hidden, c.inter, experts_dt),
-        shared = swiglu(c.hidden, c.shared_inter, proj),
-        shared_gate = linear(c.hidden, 1, gate_dt),
-    )
-
-    def forward(s, x):
-        experts, weights = ops.linear.moe_route(
-            s.router(x),
-            num_experts,
-            top_k,
-            routing.softmax(),
-        )
-        gate = ops.linear.indexed_matmul(x, s.gate, experts, top_k)
-        hidden = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, experts, top_k))
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, experts, top_k), weights)
-        return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
-
-    return module(s, forward)
-
 def decoder_block(c, attn, indexer, gdn, num_experts, top_k, experts_dt, proj, inject_dt, gate_dt):
     """Hyper-connected decoder layer: attention (with optional indexer) or GDN, plus routed MoE."""
     s = struct(
@@ -490,7 +465,12 @@ def decoder_block(c, attn, indexer, gdn, num_experts, top_k, experts_dt, proj, i
         gdn = gdn,
         attn_res = hc_mixer(c, proj, inject_dt),
         mlp_res = hc_mixer(c, proj, inject_dt),
-        mlp = routed_mlp(c, num_experts, top_k, experts_dt, proj, gate_dt),
+        mlp = moe(
+            c.hidden, c.inter, num_experts, top_k, experts_dt,
+            router_dt = gate_dt,
+            shared = swiglu(c.hidden, c.shared_inter, proj),
+            shared_gate = gate_dt,
+        ),
     )
 
     def forward(s, y, inputs, plan = None, pos = None, append = True):

@@ -312,8 +312,6 @@ def bart_decoder(c, n_layers, proj_dt, dense_dt, kv_dt):
 # Root model: Florence-2.
 
 def model(c, deploy):
-    if deploy.drafter != None:
-        fail("{} ships no drafter".format(c.id))
     proj_dt = roles(deploy, "proj", exact = True).proj
     dense_dt = compute(proj_dt)
     enc_layers = deploy.layers or c.enc_layers

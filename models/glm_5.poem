@@ -6,8 +6,7 @@
 load("//lib/attn.poem", "attend_mla", "index_rope")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/peft.poem", "lora")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
+load("//lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
 
 TEMPLATE_CHATML = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>", "<|user|>", "<|assistant|>"])
@@ -264,49 +263,20 @@ def attention(c, proj, latent_dt, kv, ix = None, adapted = False):
 
     return module(s, forward)
 
-def moe(c, experts, top_k, w, proj, banks_dt):
-    """Routed SwiGLU experts behind a sigmoid router (with optional correction
-    bias), beside a shared expert."""
-    iw = c.moe_inter
-    s = struct(
-        router = linear(c.hidden, experts, w),
-        bias = weight([experts], dtype.f32) if c.router_bias else None,
-        gate = expert_bank(experts, iw, c.hidden, banks_dt),
-        up = expert_bank(experts, iw, c.hidden, banks_dt),
-        down = expert_bank(experts, c.hidden, iw, banks_dt),
+def glm5_moe(c, experts, top_k, w, proj, banks_dt):
+    return moe(
+        c.hidden, c.moe_inter, experts, top_k, banks_dt,
+        router_dt = w,
+        score = routing.sigmoid(renormalize = c.norm_weights, scaling = c.scaling),
+        bias = c.router_bias,
         shared = swiglu(c.hidden, c.shared_inter, proj),
     )
-
-    def forward(s, x):
-        logits = s.router(x)
-        if s.bias != None:
-            routes, scores = ops.linear.moe_route(
-                logits,
-                experts,
-                top_k,
-                routing.sigmoid(renormalize = c.norm_weights, scaling = c.scaling),
-                bias = s.bias,
-            )
-        else:
-            routes, scores = ops.linear.moe_route(
-                logits,
-                experts,
-                top_k,
-                routing.sigmoid(renormalize = c.norm_weights, scaling = c.scaling),
-            )
-        shared = s.shared(x)
-        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, top_k))
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
-        return residual_add(shared, routed)
-
-    return module(s, forward)
 
 def decoder_layer(l, c, experts, top_k, w, proj, dense_dt, experts_dt, kv, keys):
     """Pre-norm MLA decoder layer: indexed or shared-selection latent attention
     (LoRA-adapted) and dense or routed SwiGLU MLP."""
     ix = indexer(c, proj, w, keys) if keys != None else None
-    mlp = swiglu(c.hidden, c.dense_inter, dense_dt) if l < c.dense_layers else moe(c, experts, top_k, w, proj, experts_dt)
+    mlp = swiglu(c.hidden, c.dense_inter, dense_dt) if l < c.dense_layers else glm5_moe(c, experts, top_k, w, proj, experts_dt)
     s = struct(
         attn = attention(c, proj, w, kv, ix = ix, adapted = True),
         attn_norm = rmsnorm(c.hidden, w, eps = c.norm_eps),
@@ -333,7 +303,7 @@ def mtp_drafter(c, experts, top_k, w, proj, draft_dt, kv, keys):
         attn_norm = rmsnorm(c.hidden, w, eps = c.norm_eps),
         attn = attention(c, proj, w, kv, ix = indexer(c, proj, w, keys)),
         mlp_norm = rmsnorm(c.hidden, w, eps = c.norm_eps),
-        mlp = moe(c, experts, top_k, w, proj, draft_dt),
+        mlp = glm5_moe(c, experts, top_k, w, proj, draft_dt),
         norm = rmsnorm(c.hidden, w, eps = c.norm_eps),
     )
 

@@ -993,24 +993,9 @@ def dflash_drafter(c, d, weights, kv_dt):
 
 def model(c, deploy):
     vision = "vision" in deploy.parts
-    for part in deploy.parts:
-        if part != "vision":
-            fail("{} does not ship {}".format(c.id, deploy))
-    if vision and c.vision == None:
-        fail("{} does not ship {}".format(c.id, deploy))
-
     drafter = deploy.drafter
     if vision and drafter != None:
         fail("{} does not ship {}".format(c.id, deploy))
-    if drafter != None:
-        if drafter == "eagle" and c.id != "gemma4-e4b":
-            fail("{} does not ship {}".format(c.id, deploy))
-        if drafter == "mtp" and c.assistant == None:
-            fail("{} does not ship {}".format(c.id, deploy))
-        if drafter == "dflash" and c.dflash == None:
-            fail("{} does not ship {}".format(c.id, deploy))
-        if drafter not in ["eagle", "mtp", "dflash"]:
-            fail("{} does not ship {}".format(c.id, deploy))
 
     def is_modelopt(weights):
         """Whether `weights` is modelopt's NVFP4 export as nvidia ships it and

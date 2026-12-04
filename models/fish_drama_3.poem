@@ -6,8 +6,7 @@
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("//lib/peft.poem", "residual_lora")
-load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
-load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/nn.poem", "causal_conv", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")
 load("//lib/ssm.poem", "gdn_gates")
 load("//pie/codec.poem", "bank", "dequantized", "kept", "land")
@@ -143,7 +142,7 @@ def gdn(c, proj_dt, dense_dt):
         delta_state = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
     )
 
-    def forward(s, x, inputs):
+    def forward(s, x, inputs, _positions = None):
         qkv_v = s.conv(s.in_qkv(x), inputs.state(s.conv_state))
         z = s.in_z(x)
         ba = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
@@ -153,44 +152,25 @@ def gdn(c, proj_dt, dense_dt):
 
     return module(s, forward)
 
-def moe_mlp(c, n_experts, top_k, dense_dt, experts_dt):
-    s = struct(
-        router = linear(c.hidden, n_experts, dense_dt),
-        gate = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
-        up = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
-        down = expert_bank(n_experts, c.hidden, c.moe_inter, experts_dt),
-        shared = swiglu(c.hidden, c.shared_inter, dense_dt),
-        shared_gate = linear(c.hidden, 1, dense_dt),
-    )
-
-    def forward(s, x):
-        routes, scores = ops.linear.moe_route(
-            ops.linear.matmul_f32(x, s.router),
-            n_experts,
-            top_k,
-            routing.softmax(),
-        )
-        g = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
-        u = ops.linear.indexed_matmul(x, s.up, routes, top_k)
-        act = glu(g, gating.swiglu(), up = u)
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
-        return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
-
-    return module(s, forward)
-
 def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt, with_adapter):
     is_attn = (l + 1) % c.attn_every == 0
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         mixer = gated_attn(c, proj_dt, kv_dt) if is_attn else gdn(c, proj_dt, dense_dt),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
-        mlp = moe_mlp(c, n_experts, top_k, dense_dt, experts_dt),
+        mlp = moe(
+            c.hidden, c.moe_inter, n_experts, top_k, experts_dt,
+            router_dt = dense_dt,
+            router_f32 = True,
+            shared = swiglu(c.hidden, c.shared_inter, dense_dt),
+            shared_gate = dense_dt,
+        ),
         lora = residual_lora(c.hidden) if with_adapter else None,
     )
 
     def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "qg_proj") else s.mixer(x, inputs)
+        o = s.mixer(x, inputs, positions)
         if s.lora != None:
             o = s.lora(x, o)
         y = residual_add(o, y)
@@ -260,8 +240,6 @@ def audio_decoder(c, kv_dt):
 # Root model: Fish Drama-3.
 
 def model(c, deploy):
-    if deploy.drafter != None:
-        fail("{} ships no drafter".format(c.id))
     r = roles(deploy, "proj", "experts")
     proj_dt, experts_dt = r.proj, r.experts
     dense_dt = dtype.bf16 if proj_dt in [dtype.u4g64, dtype.e4m3tile128a8, dtype.e4m3tile128] else proj_dt

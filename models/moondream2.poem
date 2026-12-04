@@ -172,8 +172,6 @@ def phi_layer(c, proj_dt, dense_dt, kv_dt):
 # Root model: Moondream 2.
 
 def model(c, deploy):
-    if deploy.drafter != None:
-        fail("{} ships no drafter".format(c.id))
     proj_dt = roles(deploy, "proj", exact = True).proj
     dense_dt = compute(proj_dt)
     n_layers = deploy.layers or c.layers
