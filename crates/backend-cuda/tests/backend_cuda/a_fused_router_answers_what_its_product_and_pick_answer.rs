@@ -2,8 +2,8 @@
 //! `fused.matmul_moe_route` answers what the row answers with the rule off.
 //! Off a tcgen05 chip (an L40S, an sm_120) the fused kernel declines every
 //! fire and the op runs the unfused pair: the product into its logits and the
-//! pick over them. On a tcgen05 chip one launch sums the product in its own
-//! order. Either way the row is held to a tolerance, not to the bit: no logit
+//! pick over them, as every fire the tcgen05 gate declines does. Where the
+//! gate takes a fire, one launch sums the product in its own order. Either way the row is held to a tolerance, not to the bit: no logit
 //! moves past 1% of the apart logits' spread, nor the top token.
 
 use std::path::{Path, PathBuf};
@@ -213,9 +213,7 @@ fn check(name: &str) {
             .zip(&apart)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        eprintln!(
-            "{name}: {formed} routers fold, {count} rows, spread {spread}, max |d| {far}"
-        );
+        eprintln!("{name}: {formed} routers fold, {count} rows, spread {spread}, max |d| {far}");
         let bound = SPREAD_SHARE * spread;
         assert!(
             far <= bound,

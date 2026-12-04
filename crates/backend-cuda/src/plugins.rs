@@ -3241,17 +3241,15 @@ impl LoadedPacks {
                                 | LaunchArg::TmaNull
                         )
                     });
-                    if capturing
+                    let patches_struct = capturing
                         && !lane_shaped
                         && !uses_device_window
                         && has_struct_arg
-                        && pass.args.iter().any(LaunchArg::needs_graph_patch)
-                    {
-                        return false;
-                    }
+                        && pass.args.iter().any(LaunchArg::needs_graph_patch);
+                    // Every TMA map's target resolves (only a CUDA build lays one).
                     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-                    for arg in &pass.args {
-                        if let LaunchArg::TmaMap {
+                    let maps_resolve = pass.args.iter().all(|arg| match arg {
+                        LaunchArg::TmaMap {
                             slot,
                             plane,
                             dims,
@@ -3259,27 +3257,26 @@ impl LoadedPacks {
                             byte_offset,
                             from_expert_window,
                             ..
-                        } = arg
-                            && resolve_tma_map_target(
-                                run,
-                                call,
-                                slots,
-                                slot,
-                                *plane,
-                                *dims,
-                                *strides,
-                                *byte_offset,
-                                *from_expert_window,
-                                eff_scratch_ptr,
-                                eff_zeroed_ptr,
-                                meta,
-                            )
-                            .is_none()
-                        {
-                            return false;
-                        }
-                    }
-                    true
+                        } => resolve_tma_map_target(
+                            run,
+                            call,
+                            slots,
+                            slot,
+                            *plane,
+                            *dims,
+                            *strides,
+                            *byte_offset,
+                            *from_expert_window,
+                            eff_scratch_ptr,
+                            eff_zeroed_ptr,
+                            meta,
+                        )
+                        .is_some(),
+                        _ => true,
+                    });
+                    #[cfg(not(all(feature = "cuda", not(feature = "rocm"))))]
+                    let maps_resolve = true;
+                    !patches_struct && maps_resolve
                 };
                 if let Some(prep) = &plan.step_prepare
                     && !validate_launch(&prep.pass)
