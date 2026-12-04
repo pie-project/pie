@@ -1337,7 +1337,12 @@ fn place_chunk(sparse: &Sparse, bytes: u64) -> Result<Chunk> {
     let heap = sparse
         .device()
         .newHeapWithDescriptor(&descriptor)
-        .ok_or(Fault::Refused { bytes })?;
+        .ok_or_else(|| Fault::Refused {
+            bytes,
+            why: format!(
+                "Metal `newHeapWithDescriptor:` returned nil for {bytes} bytes. The cause is unknown."
+            ),
+        })?;
     // SAFETY: the offset is zero and the length is the heap's own size, so
     // the placement is in bounds by construction; the descriptor above
     // declared the heap compatible with this storage mode.

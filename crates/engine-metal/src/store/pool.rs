@@ -721,7 +721,10 @@ impl Pool {
                 .expect("a pool has one buffer at least");
             let need = part.store.top_mapped_from().saturating_sub(want);
             part.store.map_top(want).map_err(|fault| match fault {
-                Fault::Ceiling { .. } => Fault::Refused { bytes: need },
+                ceiling @ Fault::Ceiling { .. } => Fault::Refused {
+                    bytes: need,
+                    why: ceiling.to_string(),
+                },
                 other => other,
             })?;
         }
