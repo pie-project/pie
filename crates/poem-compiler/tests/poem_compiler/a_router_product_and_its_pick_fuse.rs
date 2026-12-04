@@ -49,7 +49,7 @@ fn a_router_product_and_its_pick_fuse() {
     let catalog = poem_compiler::kernels::catalog_for_symbols(&["fused.matmul_moe_route"]);
     let mut hashed_kept = 0;
     let mut widest = 0;
-    for package in ["deepseek_v4", "qwen_3_moe", "kimi_k3"] {
+    for package in ["deepseek4", "qwen3_moe", "kimi_k3"] {
         let mut rows = 0;
         for d in poem_compiler::catalog::deployments().filter(|d| d.package.name() == package) {
             let Ok(trace) = d.try_trace(Platform::Cuda) else {

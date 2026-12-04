@@ -5,9 +5,8 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "residual_lora")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
+load("//lib/peft.poem", "lora")
+load("//lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 
 TEMPLATE = template("chatml", stop = ["<|end_of_sentence|>", "<|im_end|>"])
 TOKENIZER = tokenizer(
@@ -161,7 +160,7 @@ def attention(c, proj_dt, kv_dt):
         q_proj = linear(c.hidden, c.q_heads * hd, proj_dt),
         k_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
         v_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
-        o_proj = linear(c.q_heads * hd, c.hidden, proj_dt),
+        o_proj = lora(linear(c.q_heads * hd, c.hidden, proj_dt)),
         kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
     )
 
@@ -174,30 +173,6 @@ def attention(c, proj_dt, kv_dt):
 
     return module(s, forward)
 
-def moe_mlp(c, n_experts, top_k, dense_dt, experts_dt):
-    s = struct(
-        router = linear(c.hidden, n_experts, dense_dt),
-        gate = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
-        up = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
-        down = expert_bank(n_experts, c.hidden, c.moe_inter, experts_dt),
-        shared = swiglu(c.hidden, c.shared_inter, dense_dt),
-    )
-
-    def forward(s, x):
-        routes, scores = ops.linear.moe_route(
-            s.router(x),
-            n_experts,
-            top_k,
-            routing.softmax(),
-        )
-        g = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
-        u = ops.linear.indexed_matmul(x, s.up, routes, top_k)
-        act = glu(g, gating.swiglu(), up = u)
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
-        return residual_add(routed, s.shared(x))
-
-    return module(s, forward)
-
 def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
@@ -206,14 +181,17 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
         mlp = (
             swiglu(c.hidden, c.dense_inter, proj_dt)
             if l < c.dense_layers
-            else moe_mlp(c, n_experts, top_k, dense_dt, experts_dt)
+            else moe(
+                c.hidden, c.moe_inter, n_experts, top_k, experts_dt,
+                router_dt = dense_dt,
+                shared = swiglu(c.hidden, c.shared_inter, dense_dt),
+            )
         ),
-        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = s.lora(x, s.attn(x, inputs, positions))
+        o = s.attn(x, inputs, positions)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -222,8 +200,6 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
 # Root model: Unlimited-SVG.
 
 def model(c, deploy):
-    if deploy.drafter != None:
-        fail("{} ships no drafter".format(c.id))
     r = roles(deploy, "proj", "experts")
     proj_dt, experts_dt = r.proj, r.experts
     dense_dt = dtype.bf16 if proj_dt == dtype.u4g64 else proj_dt

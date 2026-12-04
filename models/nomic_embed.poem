@@ -213,8 +213,6 @@ def encoder_layer(c, proj, kv):
 # Root model: Modern bidirectional embedding encoders.
 
 def model(c, deploy):
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(c.id))
     proj = roles(deploy, "proj", exact = True).proj
     dense_dt = dtype.bf16 if (proj == dtype.u8g64 or proj == dtype.u4g64) else proj
     pos_len = c.max_pos - c.pos_offset

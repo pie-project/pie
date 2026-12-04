@@ -6,7 +6,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "residual_lora")
+load("//lib/peft.poem", "lora")
 load("//lib/mlp.poem", "relu2")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_no_scale")
@@ -92,7 +92,7 @@ def ergo_attention(c, is_global, proj, kv):
         q = linear(c.hidden, c.q_heads * hd, proj),
         k = linear(c.hidden, c.kv_heads * hd, proj),
         v = linear(c.hidden, c.kv_heads * hd, proj),
-        o = linear(c.q_heads * hd, c.hidden, proj),
+        o = lora(linear(c.q_heads * hd, c.hidden, proj)),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
         kv = kv,
@@ -173,12 +173,11 @@ def decoder_layer(l, c, n_experts, top_k, weights_dt, experts_dt, kv_dt):
         mlp = ergo_dense_mlp(c, weights_dt) if l < c.dense_layers else ergo_moe(c, n_experts, top_k, weights_dt, experts_dt),
         post_ffn_norm = rmsnorm(c.hidden, eps = c.eps),
         ffn_res_scale = weight([c.hidden], dtype.f32),
-        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = s.lora(x, s.attn(x, inputs, positions))
+        o = s.attn(x, inputs, positions)
         y = residual_gate(s.post_attn_norm(o), s.attn_res_scale, y)
         m = s.mlp(s.ffn_norm(y))
         return residual_gate(s.post_ffn_norm(m), s.ffn_res_scale, y)
@@ -188,8 +187,6 @@ def decoder_layer(l, c, n_experts, top_k, weights_dt, experts_dt, kv_dt):
 # Root model: Amazon Ergo.
 
 def model(c, deploy):
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(c.id))
     r = roles(deploy, "weights", "experts")
     weights_dt, experts_dt = r.weights, r.experts
     n_layers = deploy.layers or c.layers

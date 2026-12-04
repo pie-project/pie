@@ -35,3 +35,39 @@ All packages are embedded at build time and seeded into `$PIE_HOME/models/` on
 startup. Unmodified files update automatically when the binary changes;
 hand-edited or newly added `.poem` files are preserved and served without
 rebuilding Pie.
+
+## Package naming
+
+1. **Flat namespace**: Do not group packages into modality/task subdirectories
+   (`llm/`, `vlm/`, `audio/`); express multimodality through package
+   declarations (`parts`, `generative`, etc.). Only `lib/` is a subdirectory
+   under `models/`.
+2. **Topology over marketing**: A package name identifies a shared
+   architecture lineage (`model`/`checkpoints`), not a model size or release
+   edition (which live in `SPECS` `id`s). Treat package names as stable keys
+   used by `.zt` artifact stamps and `$PIE_HOME/models/` seeding.
+3. **Grammar — `{family}{gen}[_{qualifier}].poem`** (lowercase `a-z`, `0-9`,
+   `_` only):
+   - **Tight binding (family + generation)**: Attach generation digits directly
+     with no `_`, `.`, or `v` (`llama4`, `gemma4`, `deepseek4`, `qwen25`,
+     `qwen35`, `flux2`, `glm5`, `mimo2`, `infix1`).
+   - **Loose binding (`_`)**: Reserve `_` for compound proper nouns
+     (`gpt_oss`, `fish_drama3`, `cohere_transcribe`), letter+digit sub-series
+     (`kimi_k3`, `minimax_m3`, `f5_tts`), and trailing variant/role qualifiers
+     (`_moe`, `_vl`, `_next`).
+   - **Consistent lineage stem**: Siblings in one family share the same stem
+     (`hunyuan4` + `hunyuan3_image`, never `hy4` + `hunyuan_image3`).
+4. **Word order & minimal disambiguation**:
+   - **Family+generation before qualifier**: Always lead with lineage so `ls`
+     groups siblings together (`gemma4_diffusion`, `hunyuan3_image`,
+     `qwen25_vl`, `glm5_next`).
+   - **Zero-suffix default**: Omit `_dense`, `_base`, `_llm` on the default
+     architecture of a generation (`qwen3`, not `qwen3_dense`). Omit `1` on
+     single-generation models (`whisper`, `kokoro`, `inkling`); include `1`
+     only when numbered from release (`flux1`, `infix1`).
+   - **Disambiguate, don't tag**: Never add `_vl`, `_asr`, `_tts`, `_embed`,
+     `_image` as category tags on standalone models (`bert`, `xlm_roberta`,
+     `whisper`, `sdxl`, `gemma4`). Use them only when part of the proper name
+     (`f5_tts`, `nomic_embed`, `z_image`, `paddleocr_vl`) or to separate
+     distinct graphs within the same family/generation (`qwen3` vs `qwen3_vl`
+     vs `qwen3_asr` vs `qwen3_embed`).

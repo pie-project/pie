@@ -4,7 +4,7 @@
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
+load("//lib/nn.poem", "moe", "rmsnorm", "rmsnorm_head")
 load(
     "//pie/codec.poem",
     "bank",
@@ -171,33 +171,6 @@ def swiglu_oai(hidden, inter, proj, alpha, limit):
 
     return module(s, forward)
 
-def moe(c, experts, top_k, mix):
-    """`top_k` of `experts` experts, sigmoid-routed with a correction
-    bias, beside the one shared expert."""
-    s = struct(
-        router = linear(c.hidden, experts),
-        bias = weight([experts], dtype.f32),
-        gate = expert_bank(experts, c.inter, c.hidden, mix.experts),
-        up = expert_bank(experts, c.inter, c.hidden, mix.experts),
-        down = expert_bank(experts, c.hidden, c.inter, mix.experts),
-        shared = swiglu_oai(c.hidden, c.shared_inter, mix.proj, c.swiglu_alpha, c.swiglu_limit),
-    )
-
-    def forward(s, x):
-        routes, weights = ops.linear.moe_route(
-            ops.linear.matmul_f32(x, s.router),
-            experts,
-            top_k,
-            routing.sigmoid(renormalize = True, scaling = c.routed_scaling),
-            bias = s.bias,
-        )
-        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
-        act = glu(gate, gating.swiglu_alpha(c.swiglu_alpha), up = ops.linear.indexed_matmul(x, s.up, routes, top_k), limit = c.swiglu_limit)
-        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), weights)
-        return residual_add(s.shared(x), routed)
-
-    return module(s, forward)
-
 def indexer(c, proj, keys, theta):
     """Block indexer: `index_heads` queries, one per kv head, and one key a token,
     the state `keys`; its projections at `proj`."""
@@ -266,7 +239,19 @@ def decoder_layer(l, c, experts, top_k, mix, theta, kv_dt):
         attn = attention(c, mix.proj, kv, theta, ratio = c.index_block if sparse else None),
         indexer = indexer(c, index_proj, index_keys, theta) if sparse else None,
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = moe(c, experts, top_k, mix) if sparse else None,
+        mlp = (
+            moe(
+                c.hidden, c.inter, experts, top_k, mix.experts,
+                router_f32 = True,
+                score = routing.sigmoid(renormalize = True, scaling = c.routed_scaling),
+                bias = True,
+                act = gating.swiglu_alpha(c.swiglu_alpha),
+                limit = c.swiglu_limit,
+                shared = swiglu_oai(c.hidden, c.shared_inter, mix.proj, c.swiglu_alpha, c.swiglu_limit),
+            )
+            if sparse
+            else None
+        ),
         dense = None if sparse else swiglu_oai(c.hidden, c.dense_inter, mix.proj, c.swiglu_alpha, c.swiglu_limit),
     )
 
@@ -287,7 +272,7 @@ def model(c, deploy):
     mx8 = dtype.mxfp8a8g32
     nv4 = dtype.nvfp4a4
     mixed = deploy.weights == [mx8, nv4]
-    if not mixed and (len(deploy.weights) != 1 or deploy.weights[0] not in [dtype.bf16, dtype.u4g64, mx8]) or deploy.parts or deploy.drafter != None:
+    if not mixed and (len(deploy.weights) != 1 or deploy.weights[0] not in [dtype.bf16, dtype.u4g64, mx8]):
         fail("{} does not ship {}".format(c.id, deploy))
     layers = deploy.layers or c.layers
     experts = deploy.experts or c.experts

@@ -4,7 +4,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "residual_lora")
+load("//lib/peft.poem", "lora")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 
 TEMPLATE = template("chatml", stop = ["<|end_of_text|>", "<|im_end|>"])
@@ -171,14 +171,15 @@ def vision_tower(v, out, dt):
 
     return module(s, forward)
 
-def attention(c, proj_dt, kv_dt):
+def attention(c, proj_dt, kv_dt, adapted = False):
     hd = c.head_dim
     sm_scale = f32(c.attn_scale)
+    o_proj = linear(c.q_heads * hd, c.hidden, proj_dt)
     s = struct(
         q_proj = linear(c.hidden, c.q_heads * hd, proj_dt),
         k_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
         v_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
-        o_proj = linear(c.q_heads * hd, c.hidden, proj_dt),
+        o_proj = lora(o_proj) if adapted else o_proj,
         kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
     )
 
@@ -194,15 +195,14 @@ def attention(c, proj_dt, kv_dt):
 def decoder_layer(c, proj_dt, kv_dt):
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = attention(c, proj_dt, kv_dt),
+        attn = attention(c, proj_dt, kv_dt, adapted = True),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = swiglu(c.hidden, c.inter, proj_dt),
-        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = s.lora(x, s.attn(x, inputs, positions))
+        o = s.attn(x, inputs, positions)
         y = residual_add(ops.elemwise.scale(c.residual_scale, o), y)
         m = s.mlp(s.mlp_norm(y))
         return residual_add(ops.elemwise.scale(c.residual_scale, m), y)

@@ -1,6 +1,6 @@
 //! Phase 2 — Track A Self-Contained CPU Accuracy & Zero-Cache Verification Gate.
 //!
-//! Verifies `gemma_4` (tied embeddings + `shared_tail`), `qwen_4` (MoE + shared expert + MTP),
+//! Verifies `gemma4` (tied embeddings + `shared_tail`), `qwen4` (MoE + shared expert + MTP),
 //! and `kimi_k3` (3-stage AttnRes + MoE): bitwise equality at TP=1, `rel_rmse < 1e-5` & bitwise
 //! tail-peer equality at TP=2, and 0 extra disk cache bytes.
 
@@ -579,7 +579,7 @@ fn track_a_gemma4_tied_shared_tail_pp_bitwise_tp_rel_rmse_and_zero_cache_bytes()
     let forbidden = find_cut_forbidden_intervals(&whole);
     assert!(
         forbidden.iter().any(|&(lo, hi)| lo <= 1 && hi >= 2),
-        "gemma_4 shared_tail must produce cut-forbidden interval, got {forbidden:?}"
+        "gemma4 shared_tail must produce cut-forbidden interval, got {forbidden:?}"
     );
     let stages = project_all_stages(&whole, &MeshPlan::new(2, 2, 1)).expect("project gemma4");
     assert_eq!(

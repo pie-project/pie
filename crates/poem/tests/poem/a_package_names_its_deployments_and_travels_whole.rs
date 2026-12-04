@@ -128,6 +128,64 @@ SPECS = [spec("toy-1b", template = TEMPLATE, tokenizer = TOKENIZER, schema = [sc
 }
 
 #[test]
+fn tracing_refuses_a_deployment_outside_the_spec_automatically() {
+    let package = toy();
+    let base = Deploy {
+        weights: vec![poem::Precision::of(poem::Dtype::Bf16)],
+        kv: poem::Dtype::Bf16,
+        tp: 1,
+        ep: 1,
+        parts: Vec::new(),
+        drafter: None,
+        yarn: None,
+        tap: None,
+        layers: None,
+        experts: None,
+    };
+    let why = package
+        .trace(
+            "toy-1b-mini-l2",
+            &Deploy {
+                drafter: Some("mtp".into()),
+                ..base.clone()
+            },
+            "toy-1b-mini-l2-mtp-bf16-kv-bf16",
+            poem::Platform::Cuda,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("pairs with no mtp drafter"), "{why}");
+
+    let why = package
+        .trace(
+            "toy-1b-mini-l2",
+            &Deploy {
+                parts: vec!["vision".into()],
+                ..base.clone()
+            },
+            "toy-1b-mini-l2-vision-bf16-kv-bf16",
+            poem::Platform::Cuda,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("carries no vision part"), "{why}");
+
+    // The spec that does declare parts/drafters still traces cleanly.
+    package
+        .trace(
+            "toy-1b",
+            &Deploy {
+                parts: vec!["vision".into()],
+                drafter: Some("mtp".into()),
+                ..base
+            },
+            "toy-1b-vision-mtp-bf16-kv-bf16",
+            poem::Platform::Cuda,
+        )
+        .expect("declared part and drafter trace");
+}
+
+#[test]
 fn a_package_digest_follows_its_files() {
     let package = toy();
     let same = toy();

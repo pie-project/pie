@@ -1129,7 +1129,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let canonical = tmp.path().join("canonical.serving.zt");
         let stamp = crate::serving::Stamp::of("cuda", "qwen3-0.6b-bf16-kv-bf16")
-            .with_package("qwen3_dense", "sha256:abc123");
+            .with_package("qwen3", "sha256:abc123");
         let meta_cfg = br#"{"architectures":["Qwen3ForCausalLM"]}"#;
         let layer_w = vec![0x3cu8; 4096];
         let mut provenance = BTreeMap::new();
@@ -1189,7 +1189,7 @@ mod tests {
             .expect("decode stamp")
             .expect("streamed .zt must carry pie.serving/1 stamp");
         assert_eq!(got_stamp.backend, "metal");
-        assert_eq!(got_stamp.package, "qwen3_dense");
+        assert_eq!(got_stamp.package, "qwen3");
         assert_eq!(got_stamp.package_digest, "sha256:abc123");
         got_stamp
             .check(&crate::serving::Stamp::of(

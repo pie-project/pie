@@ -2,8 +2,9 @@
 # norms, gated MLPs, and convolutions over the pure primitives in `//lib/*.poem`.
 
 load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "residual_add")
 load("//lib/peft.poem", "lora")
-load("//lib/mlp.poem", "gating", "glu")
+load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
 load(
     "//lib/norm.poem",
     "layernorm_no_scale",
@@ -76,6 +77,96 @@ def swiglu(hidden, inter, dtype = None, bias = False, turn_in = None, turn_out =
 
     return module(s, forward)
 
+def geglu(hidden, inter, dtype = None, bias = False):
+    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+    s = struct(
+        gate = linear(hidden, inter, dtype, bias = bias),
+        up = linear(hidden, inter, dtype, bias = bias),
+        down = linear(inter, hidden, dtype, bias = bias),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
+
+    return module(s, forward)
+
+def moe(
+        hidden,
+        inter,
+        experts,
+        top_k,
+        experts_dt,
+        router_dt = None,
+        router_f32 = False,
+        score = None,
+        bias = False,
+        packed = False,
+        act = None,
+        limit = None,
+        shared = None,
+        shared_gate = None):
+    """Routed gated-MLP mixture of experts (`module(s, forward)`).
+
+    `experts_dt`: dtype of the routed expert banks (`s.gate`, `s.up`, `s.down`,
+        or `s.gate_up` + `s.down` when `packed = True`).
+    `router_dt`: router linear weight dtype (default: model compute dtype).
+    `router_f32`: compute router logits via `ops.linear.matmul_f32` instead of
+        `s.router(x)` (for releases that never round router logits to bf16).
+    `score`: routing rule (`routing.softmax()`, `routing.sigmoid(...)`, ...);
+        defaults to `routing.softmax()`.
+    `bias`: declare f32 routing correction bias `s.bias` (`weight([experts], dtype.f32)`).
+    `packed`: pack gate and up banks into a single `s.gate_up` bank of width `2 * inter`.
+    `act`: GLU activation (default: `gating.swiglu()`).
+    `limit`: optional clamp passed through to `glu(..., limit = limit)`.
+    `shared`: optional dense shared-expert module (`s.shared`, called as `s.shared(x)`).
+    `shared_gate`: optional dtype (or `True` to reuse `router_dt`) for a scalar
+        sigmoid gate `s.shared_gate = linear(hidden, 1, ...)` blended via
+        `moe_sigmoid_gate_add`.
+    """
+    rule = routing.softmax() if score == None else score
+    gating_act = gating.swiglu() if act == None else act
+    fields = dict(
+        router = linear(hidden, experts, router_dt),
+        bias = weight([experts], dtype.f32) if bias else None,
+    )
+    if packed:
+        fields["gate_up"] = expert_bank(experts, 2 * inter, hidden, experts_dt)
+    else:
+        fields["gate"] = expert_bank(experts, inter, hidden, experts_dt)
+        fields["up"] = expert_bank(experts, inter, hidden, experts_dt)
+    fields["down"] = expert_bank(experts, hidden, inter, experts_dt)
+    if shared != None:
+        fields["shared"] = shared
+    if shared_gate:
+        gate_dt = router_dt if shared_gate == True else shared_gate
+        fields["shared_gate"] = linear(hidden, 1, gate_dt)
+    s = struct(**fields)
+
+    def forward(s, x, hint = None):
+        logits = ops.linear.matmul_f32(x, s.router) if router_f32 else s.router(x)
+        routes, weights = ops.linear.moe_route(
+            logits,
+            experts,
+            top_k,
+            rule,
+            bias = s.bias,
+            hint = hint,
+        )
+        if packed:
+            act_h = glu(ops.linear.indexed_matmul(x, s.gate_up, routes, top_k), gating_act, inter, limit = limit)
+        else:
+            gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+            up = ops.linear.indexed_matmul(x, s.up, routes, top_k)
+            act_h = glu(gate, gating_act, up = up, limit = limit)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act_h, s.down, routes, top_k), weights)
+        if shared == None:
+            return routed
+        if shared_gate:
+            return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
+        return residual_add(s.shared(x), routed)
+
+    return module(s, forward)
+
 def attention(
         hidden,
         q_heads,
@@ -88,7 +179,8 @@ def attention(
         rotary_dim = None,
         qk_norm = None,
         biased = False,
-        adapted = False):
+        adapted = False,
+        scores = True):
     """Grouped-query attention over paged `kv` (`module(s, forward)`).
 
     `biased`: enables linear bias on `q`, `k`, `v` (`s.q.w`, `s.q.bias`, …).
@@ -124,7 +216,7 @@ def attention(
             q, k = s.q_norm(q), s.k_norm(k)
         q, k = ops.elemwise.rope(q, positions, head_dim, theta, rotation, k = k, scaling = scaling)
         ops.attn.kv_append(k, v, s.kv)
-        o = attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = True)
+        o = attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = scores)
         return s.o(o)
 
     return module(s, forward)

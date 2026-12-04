@@ -1,0 +1,674 @@
+# VGGT (`facebook/VGGT-1B`): Visual Geometry Grounded Transformer for feed-forward
+# 3D scene reconstruction. Combines a DINOv2 ViT-L/14 patch backbone, 24-layer
+# alternating frame/global self-attention aggregator with 2D RoPE and per-head
+# QK LayerNorm, 4-block iterative AdaLN camera pose head, DPT depth and 3D point
+# heads, and a DPT + CoTracker UpdateFormer point tracking head.
+
+load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "relu", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+load("//lib/reads.poem", "flattened")
+
+TEMPLATE = template("raw", stop = ["</s>"])
+TOKENIZER = tokenizer(markers = [["</s>"]])
+
+SPECS = [
+    spec(
+        "vggt-1b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "vggt",
+        layers = 24,
+        vocab = 64,
+        embed_dim = 1024,
+        heads = 16,
+        head_dim = 64,
+        patch_layers = 24,
+        agg_layers = 24,
+        cam_layers = 4,
+        cam_heads = 16,
+        cam_head_dim = 128,
+        img_size = 518,
+        patch_size = 14,
+        grid_side = 37,
+        dpt_dims = [256, 512, 1024, 1024],
+        dpt_feat = 256,
+        dpt_mid1 = 128,
+        dpt_mid2 = 32,
+        track_feat = 128,
+        track_dim = 384,
+        track_heads = 8,
+        track_layers = 6,
+        track_in = 388,
+        track_corr_in = 567,
+        track_flow_out = 130,
+        track_virtual = 64,
+        rope_theta = 100.0,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "vggt-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "vggt",
+        layers = 2,
+        vocab = 16,
+        embed_dim = 256,
+        heads = 4,
+        head_dim = 64,
+        patch_layers = 2,
+        agg_layers = 2,
+        cam_layers = 2,
+        cam_heads = 4,
+        cam_head_dim = 128,
+        img_size = 112,
+        patch_size = 14,
+        grid_side = 8,
+        dpt_dims = [64, 128, 256, 256],
+        dpt_feat = 64,
+        dpt_mid1 = 32,
+        dpt_mid2 = 16,
+        track_feat = 64,
+        track_dim = 128,
+        track_heads = 4,
+        track_layers = 2,
+        track_in = 132,
+        track_corr_in = 192,
+        track_flow_out = 66,
+        track_virtual = 16,
+        rope_theta = 100.0,
+        eps = 1e-6,
+    ),
+]
+
+# Submodules: per-head LayerNorm, LayerScale ViT block (DINOv2 / alternating
+# frame-global / camera trunk), aggregator, camera pose head, DPT pyramid head,
+# and CoTracker UpdateFormer point tracker.
+
+def layernorm_head(head_dim, dt = None, eps = 1e-6):
+    """Per-head affine LayerNorm (`s.w`, `s.bias` of `[head_dim]`)."""
+    s = struct(
+        w = weight([head_dim], dt),
+        bias = weight([head_dim], dt),
+    )
+
+    def forward(s, x):
+        xf = x.cast(dtype.f32)
+        inv = fill_like(xf, 1.0 / head_dim)
+        d = xf - xf.sum_head(head_dim) * inv
+        var = (d * d).sum_head(head_dim) * inv
+        out = d * (var + eps).rsqrt()
+        return (out * s.w.cast(dtype.f32) + s.bias.cast(dtype.f32)).cast(x.dtype)
+
+    return module(s, forward)
+
+def agg_block(dim, heads, qk_norm, use_rope, theta, eps, proj_dt, dense_dt):
+    """Pre-LN ViT block with LayerScale, optional per-head QK LayerNorm, and optional 2D RoPE."""
+    hd = dim // heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    rope_dims = [hd // 2, hd // 2, 0, 0]
+    thetas = [theta] * 4
+    s = struct(
+        norm1 = layernorm(dim, dense_dt, eps = eps),
+        qkv = linear(dim, 3 * dim, proj_dt, bias = dense_dt),
+        q_norm = layernorm_head(hd, dense_dt, eps = eps) if qk_norm else None,
+        k_norm = layernorm_head(hd, dense_dt, eps = eps) if qk_norm else None,
+        proj = linear(dim, dim, proj_dt, bias = dense_dt),
+        ls1 = weight([dim], dense_dt),
+        norm2 = layernorm(dim, dense_dt, eps = eps),
+        fc1 = linear(dim, 4 * dim, proj_dt, bias = dense_dt),
+        fc2 = linear(4 * dim, dim, proj_dt, bias = dense_dt),
+        ls2 = weight([dim], dense_dt),
+    )
+
+    def forward(s, y, g, pos2d = None):
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), dim, dim)
+        if s.q_norm != None:
+            q = s.q_norm(q)
+            k = s.k_norm(k)
+        if use_rope:
+            q = ops.elemwise.rope_axes(q, pos2d, rope_dims, thetas, "neox", hd, hd)
+            k = ops.elemwise.rope_axes(k, pos2d, rope_dims, thetas, "neox", hd, hd)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(q, g.perm),
+            ops.gather.pack_rows(k, g.perm),
+            ops.gather.pack_rows(v, g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        attn_out = (s.proj(ops.gather.unpack_rows(o, g.perm)).cast(dtype.f32) * s.ls1.cast(dtype.f32)).cast(y.dtype)
+        y = residual_add(attn_out, y)
+        mlp_out = (s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)).cast(dtype.f32) * s.ls2.cast(dtype.f32)).cast(y.dtype)
+        return residual_add(mlp_out, y)
+
+    return module(s, forward)
+
+def aggregator(c, patch_layers, agg_layers, proj_dt, dense_dt):
+    """DINOv2 patch encoder followed by alternating frame and global self-attention blocks."""
+    dim = c.embed_dim
+    patch = [1, c.patch_size, c.patch_size]
+    patch_w = 3 * c.patch_size * c.patch_size
+    n_patches = c.grid_side * c.grid_side
+    s = struct(
+        patch_proj = linear(patch_w, dim, dense_dt, bias = dense_dt),
+        cls_token = weight([dim], dense_dt),
+        mask_token = weight([dim], dense_dt),
+        patch_reg_tokens = weight([4, dim], dense_dt),
+        cls_pos_embed = weight([dim], dense_dt),
+        pos_embed = weight([n_patches, dim], dense_dt),
+        patch_blocks = [
+            agg_block(dim, c.heads, False, False, c.rope_theta, c.eps, proj_dt, dense_dt)
+            for _ in range(patch_layers)
+        ],
+        patch_norm = layernorm(dim, dense_dt, eps = c.eps),
+        camera_token = weight([2, dim], dense_dt),
+        register_token = weight([8, dim], dense_dt),
+        frame_blocks = [
+            agg_block(dim, c.heads, True, True, c.rope_theta, c.eps, proj_dt, dense_dt)
+            for _ in range(agg_layers)
+        ],
+        global_blocks = [
+            agg_block(dim, c.heads, True, True, c.rope_theta, c.eps, proj_dt, dense_dt)
+            for _ in range(agg_layers)
+        ],
+    )
+
+    def forward(s, arm):
+        grid, tgrid = arm.grid(), arm.token_grid(patch)
+        _, pos2d, _ = ops.gather.split_cols(ops.conv.cells(tgrid, arm.positions(), 2), [1, 2, 3])
+        lanes = arm.request_of_token()
+        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+
+        pixels = arm.input("pixels", dtype.bf16, "voxel", 3)
+        y = s.patch_proj(ops.conv.patchify(pixels, grid, patch, tgrid))
+        is_masked = arm.input("is_masked", dtype.f32, "row", 1)
+        y = is_masked.select(fill_like(y, 0.0) + s.mask_token.cast(dtype.f32), y.cast(dtype.f32)).cast(dense_dt)
+        pos = ops.gather.embed(arm.positions(), s.pos_embed, n_patches)
+        y = residual_add(y, pos)
+        reg_id = arm.input("reg_id", dtype.i32, "lane", 1)
+        frame_kind = arm.input("frame_kind", dtype.i32, "lane", 1)
+        cls_bias = (fill_like(y, 0.0) + s.cls_token.cast(dtype.f32) + s.cls_pos_embed.cast(dtype.f32)).cast(dense_dt)
+        y = residual_add(y, ops.gather.rows(ops.gather.embed(reg_id, s.patch_reg_tokens, 4), lanes))
+        y = residual_add(y, cls_bias)
+
+        for blk in s.patch_blocks:
+            y = blk(y, g)
+        y = s.patch_norm(y)
+
+        cam_tok = ops.gather.rows(ops.gather.embed(frame_kind, s.camera_token, 2), lanes)
+        reg_tok = ops.gather.rows(ops.gather.embed(reg_id, s.register_token, 8), lanes)
+        y = residual_add(y, residual_add(cam_tok, reg_tok))
+
+        frame_out = y
+        for f_blk, g_blk in zip(s.frame_blocks, s.global_blocks):
+            frame_out = f_blk(y, g, pos2d)
+            y = g_blk(frame_out, g, pos2d)
+        output("features", ops.gather.concat_cols([frame_out, y]))
+
+    return module(s, forward)
+
+def camera_head(c, cam_layers, proj_dt, dense_dt):
+    """Iterative AdaLN DiT head predicting 9D camera pose (translation, quaternion, FoV)."""
+    dim = 2 * c.embed_dim
+    s = struct(
+        token_norm = layernorm(dim, dense_dt, eps = c.eps),
+        empty_pose = weight([9], dense_dt),
+        embed_pose = linear(9, dim, dense_dt, bias = dense_dt),
+        pose_mod = linear(dim, 3 * dim, dense_dt, bias = dense_dt),
+        trunk = [
+            agg_block(dim, c.cam_heads, False, False, c.rope_theta, c.eps, proj_dt, dense_dt)
+            for _ in range(cam_layers)
+        ],
+        trunk_norm = layernorm(dim, dense_dt, eps = c.eps),
+        pose_fc1 = linear(dim, c.embed_dim, dense_dt, bias = dense_dt),
+        pose_fc2 = linear(c.embed_dim, 9, dense_dt, bias = dense_dt),
+    )
+
+    def forward(s, arm):
+        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        x = s.token_norm(arm.input("camera_tokens", dense_dt, "row", dim))
+        pose = add_bias(s.empty_pose, arm.input("pose", dense_dt, "row", 9))
+        mod = s.pose_mod(ops.elemwise.silu(s.embed_pose(pose)))
+        sh, sc, gt = ops.gather.split_cols(mod, [dim, dim, dim])
+        h = modulate(x, ops.gather.concat_cols([sc, sh]), None, "scale_shift")
+        for blk in s.trunk:
+            h = blk(h, g)
+        h = s.trunk_norm(h)
+        delta = s.pose_fc2(ops.elemwise.gelu(s.pose_fc1(gated_residual_add(x, gt, h, None)), False))
+        out = ops.gather.rows(residual_add(pose, delta), arm.readout_rows())
+        output("pose", out)
+
+    return module(s, forward)
+
+def rcu(ch):
+    """DPT ResidualConvUnit: ReLU -> 3x3 conv -> ReLU -> 3x3 conv + residual."""
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    s = struct(
+        conv1 = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32),
+        conv2 = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        h = s.conv1(relu(x), grid, shape3)[0]
+        h = s.conv2(relu(h), grid, shape3)[0]
+        return residual_add(h, x)
+
+    return module(s, forward)
+
+def refinenet(ch, has_rcu1):
+    """DPT FeatureFusionBlock: optional skip RCU1, fusion RCU2, 2x upsample, 1x1 out_conv."""
+    shape1 = conv([1, 1], [1, 1], [0, 0])
+    s = struct(
+        rcu1 = rcu(ch) if has_rcu1 else None,
+        rcu2 = rcu(ch),
+        out_conv = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, x, grid, skip = None):
+        if s.rcu1 != None and skip != None:
+            x = residual_add(x, s.rcu1(skip, grid))
+        h = s.rcu2(x, grid)
+        h, grid = ops.conv.upsample_nearest(h, grid, [1, 2, 2], False)
+        return (s.out_conv(h, grid, shape1)[0], grid)
+
+    return module(s, forward)
+
+def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, has_out_conv2, eps, dense_dt, out_name):
+    """DPT multi-scale dense prediction head (depth, 3D point map, or tracker feature map)."""
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    shape1 = conv([1, 1], [1, 1], [0, 0])
+    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
+    s = struct(
+        norm = layernorm(in_dim, dense_dt, eps = eps),
+        proj0 = linear(in_dim, stage_dims[0], dense_dt, bias = dense_dt),
+        proj1 = linear(in_dim, stage_dims[1], dense_dt, bias = dense_dt),
+        proj2 = linear(in_dim, stage_dims[2], dense_dt, bias = dense_dt),
+        proj3 = linear(in_dim, stage_dims[3], dense_dt, bias = dense_dt),
+        up0 = linear(stage_dims[0], stage_dims[0] * 16, dense_dt),
+        up0_bias = weight([stage_dims[0]], dense_dt),
+        up1 = linear(stage_dims[1], stage_dims[1] * 4, dense_dt),
+        up1_bias = weight([stage_dims[1]], dense_dt),
+        down3 = conv3d(stage_dims[3], stage_dims[3], 9, dtype.bf16, bias = dtype.f32),
+        rn1 = conv3d(stage_dims[0], feat_dim, 9, dtype.bf16, bias = False),
+        rn2 = conv3d(stage_dims[1], feat_dim, 9, dtype.bf16, bias = False),
+        rn3 = conv3d(stage_dims[2], feat_dim, 9, dtype.bf16, bias = False),
+        rn4 = conv3d(stage_dims[3], feat_dim, 9, dtype.bf16, bias = False),
+        ref4 = refinenet(feat_dim, False),
+        ref3 = refinenet(feat_dim, True),
+        ref2 = refinenet(feat_dim, True),
+        ref1 = refinenet(feat_dim, True),
+        out_conv1 = conv3d(feat_dim, mid1, 9, dtype.bf16, bias = dtype.f32),
+        out_conv2_0 = conv3d(mid1, mid2, 9, dtype.bf16, bias = dtype.f32) if has_out_conv2 else None,
+        out_conv2_2 = conv3d(mid2, out_ch, 1, dtype.bf16, bias = dtype.f32) if has_out_conv2 else None,
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        pyr = arm.input("pyramid", dtype.bf16, "voxel", 4 * in_dim)
+        f0, f1, f2, f3 = ops.gather.split_cols(pyr, [in_dim, in_dim, in_dim, in_dim])
+
+        p0 = s.proj0(s.norm(f0))
+        p0, g0 = ops.conv.pixel_shuffle(s.up0(p0), grid, [1, 4, 4])
+        l1 = s.rn1(add_bias(s.up0_bias, p0), g0, shape3)[0]
+
+        p1 = s.proj1(s.norm(f1))
+        p1, g1 = ops.conv.pixel_shuffle(s.up1(p1), grid, [1, 2, 2])
+        l2 = s.rn2(add_bias(s.up1_bias, p1), g1, shape3)[0]
+
+        l3 = s.rn3(s.proj2(s.norm(f2)), grid, shape3)[0]
+
+        p3, g3 = s.down3(s.proj3(s.norm(f3)), grid, shape_down)
+        l4 = s.rn4(p3, g3, shape3)[0]
+
+        h, hg = s.ref4(l4, g3)
+        h, hg = s.ref3(h, hg, l3)
+        h, hg = s.ref2(h, hg, l2)
+        h, hg = s.ref1(h, hg, l1)
+
+        h = s.out_conv1(h, hg, shape3)[0]
+        if s.out_conv2_0 != None:
+            h = relu(s.out_conv2_0(h, hg, shape3)[0])
+            h = s.out_conv2_2(h, hg, shape1)[0]
+        output(out_name, h, grid = hg)
+
+    return module(s, forward)
+
+def tracker_self_block(dim, heads, eps, dense_dt):
+    """CoTracker UpdateFormer self-attention block (time or virtual-track attention)."""
+    hd = dim // heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(dim, dense_dt, eps = eps),
+        qkv = linear(dim, 3 * dim, dense_dt, bias = dense_dt),
+        out = linear(dim, dim, dense_dt, bias = dense_dt),
+        norm2 = layernorm(dim, dense_dt, eps = eps),
+        fc1 = linear(dim, 4 * dim, dense_dt, bias = dense_dt),
+        fc2 = linear(4 * dim, dim, dense_dt, bias = dense_dt),
+    )
+
+    def forward(s, y, g):
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), dim, dim)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(q, g.perm),
+            ops.gather.pack_rows(k, g.perm),
+            ops.gather.pack_rows(v, g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.out(ops.gather.unpack_rows(o, g.perm)), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def tracker_cross_block(dim, heads, eps, dense_dt):
+    """CoTracker UpdateFormer cross-attention block (point <-> virtual track exchange)."""
+    hd = dim // heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(dim, dense_dt, eps = eps),
+        norm_ctx = layernorm(dim, dense_dt, eps = eps),
+        q = linear(dim, dim, dense_dt, bias = dense_dt),
+        kv = linear(dim, 2 * dim, dense_dt, bias = dense_dt),
+        out = linear(dim, dim, dense_dt, bias = dense_dt),
+        norm2 = layernorm(dim, dense_dt, eps = eps),
+        fc1 = linear(dim, 4 * dim, dense_dt, bias = dense_dt),
+        fc2 = linear(4 * dim, dim, dense_dt, bias = dense_dt),
+    )
+
+    def forward(s, y, ctx, q_g, kv_g):
+        q = s.q(s.norm1(y))
+        k, v = ops.gather.split_cols(s.kv(s.norm_ctx(ctx)), dim)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(q, q_g.perm),
+            ops.gather.pack_rows(k, kv_g.perm),
+            ops.gather.pack_rows(v, kv_g.perm),
+            q_g.csr,
+            kv_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.out(ops.gather.unpack_rows(o, q_g.perm)), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def point_tracker(c, track_layers, dense_dt):
+    """CoTracker UpdateFormer iterative point-track refiner with virtual tracks."""
+    td = c.track_dim
+    tf = c.track_feat
+    s = struct(
+        fmap_norm = layernorm(tf, dense_dt, eps = c.eps),
+        ffeat_norm = layernorm(tf, dense_dt, eps = c.eps),
+        ffeat_updater = linear(tf, tf, dense_dt, bias = dense_dt),
+        corr_fc1 = linear(c.track_corr_in, td, dense_dt, bias = dense_dt),
+        corr_fc2 = linear(td, tf, dense_dt, bias = dense_dt),
+        conf_pred = linear(tf, 1, dense_dt, bias = dense_dt),
+        vis_pred = linear(tf, 1, dense_dt, bias = dense_dt),
+        query_ref_token = weight([2, c.track_in], dense_dt),
+        virtual_tracks = weight([c.track_virtual, td], dense_dt),
+        input_norm = layernorm(c.track_in, dense_dt, eps = c.eps),
+        input_transform = linear(c.track_in, td, dense_dt, bias = dense_dt),
+        time_blocks = [tracker_self_block(td, c.track_heads, c.eps, dense_dt) for _ in range(track_layers)],
+        p2v_blocks = [tracker_cross_block(td, c.track_heads, c.eps, dense_dt) for _ in range(track_layers)],
+        sv_blocks = [tracker_self_block(td, c.track_heads, c.eps, dense_dt) for _ in range(track_layers)],
+        v2p_blocks = [tracker_cross_block(td, c.track_heads, c.eps, dense_dt) for _ in range(track_layers)],
+        output_norm = layernorm(td, dense_dt, eps = c.eps),
+        flow_head = linear(td, c.track_flow_out, dense_dt, bias = dense_dt),
+    )
+
+    def forward(s, arm):
+        is_virt = fact.switch("stream", "virtual")
+        pt_arm, vt_arm = arm.on(~is_virt), arm.on(is_virt)
+        pt_g = struct(perm = pt_arm.row_permutation(), csr = pt_arm.group_indptr())
+        vt_g = struct(perm = vt_arm.row_permutation(), csr = vt_arm.group_indptr())
+
+        corr_h = s.corr_fc2(ops.elemwise.gelu(s.corr_fc1(pt_arm.input("corr", dense_dt, "row", c.track_corr_in)), False))
+        fmap_h = s.fmap_norm(pt_arm.input("fmap", dense_dt, "row", tf))
+        ffeat = s.ffeat_updater(s.ffeat_norm(residual_add(fmap_h, corr_h)))
+        raw_in = pt_arm.input("track_in", dense_dt, "row", c.track_in)
+        pt_h = s.input_transform(s.input_norm(residual_add(raw_in, ops.gather.embed(pt_arm.tokens(), s.query_ref_token, 2))))
+        vt_h = ops.gather.embed(vt_arm.tokens(), s.virtual_tracks, c.track_virtual)
+
+        for i in range(track_layers):
+            pt_h = s.time_blocks[i](pt_h, pt_g)
+            vt_h = s.p2v_blocks[i](vt_h, pt_h, vt_g, pt_g)
+            vt_h = s.sv_blocks[i](vt_h, vt_g)
+            pt_h = s.v2p_blocks[i](pt_h, vt_h, pt_g, vt_g)
+
+        flow = s.flow_head(s.output_norm(pt_h))
+        packed = ops.gather.concat_cols([flow, s.conf_pred(ffeat), s.vis_pred(ffeat)])
+        output("tracks", ops.gather.rows(packed, pt_arm.readout_rows()))
+
+    return module(s, forward)
+
+# Root model: VGGT-1B 3D scene reconstruction model.
+
+def model(c, deploy):
+    proj_dt = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj_dt)
+    patch_layers = min(deploy.layers, c.patch_layers) if deploy.layers else c.patch_layers
+    agg_layers = deploy.layers or c.agg_layers
+    cam_layers = min(deploy.layers, c.cam_layers) if deploy.layers else c.cam_layers
+    track_layers = min(deploy.layers, c.track_layers) if deploy.layers else c.track_layers
+    dpt_in = 2 * c.embed_dim
+
+    s = struct(
+        aggregator = aggregator(c, patch_layers, agg_layers, proj_dt, dense_dt),
+        camera = camera_head(c, cam_layers, proj_dt, dense_dt),
+        depth = dpt_head(dpt_in, c.dpt_dims, c.dpt_feat, c.dpt_mid1, c.dpt_mid2, 2, True, c.eps, dense_dt, "depth"),
+        point = dpt_head(dpt_in, c.dpt_dims, c.dpt_feat, c.dpt_mid1, c.dpt_mid2, 4, True, c.eps, dense_dt, "points"),
+        track_feat = dpt_head(dpt_in, c.dpt_dims, c.track_feat, c.track_feat, 0, 0, False, c.eps, dense_dt, "track_fmap"),
+        tracker = point_tracker(c, track_layers, dense_dt),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["encode", "camera", "depth", "point", "track_feat", "track"])
+        switch("stream", ["points", "virtual"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        # State voxel arms contiguously before token arms (one capture unit per axis).
+        s.depth(reading("depth"))
+        s.point(reading("point"))
+        s.track_feat(reading("track_feat"))
+        s.aggregator(reading("encode"))
+        s.camera(reading("camera"))
+        s.tracker(reading("track"))
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face `facebook/VGGT-1B` (`aggregator.*`, `camera_head.*`,
+# `depth_head.*`, `point_head.*`, `track_head.*`).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem, has_bias = True):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        if has_bias:
+            reads.read(cv.bias, stem + ".bias")
+
+    def read_agg_block(reads, blk, stem):
+        read_ln(reads, blk.norm1, stem + ".norm1")
+        read_b(reads, blk.qkv, stem + ".attn.qkv")
+        if blk.q_norm != None:
+            read_ln(reads, blk.q_norm, stem + ".attn.q_norm")
+            read_ln(reads, blk.k_norm, stem + ".attn.k_norm")
+        read_b(reads, blk.proj, stem + ".attn.proj")
+        reads.read(blk.ls1, stem + ".ls1.gamma")
+        read_ln(reads, blk.norm2, stem + ".norm2")
+        read_b(reads, blk.fc1, stem + ".mlp.fc1")
+        read_b(reads, blk.fc2, stem + ".mlp.fc2")
+        reads.read(blk.ls2, stem + ".ls2.gamma")
+
+    def read_rcu(reads, unit, stem):
+        read_conv(reads, unit.conv1, stem + ".conv1")
+        read_conv(reads, unit.conv2, stem + ".conv2")
+
+    def read_refine(reads, ref, stem):
+        if ref.rcu1 != None:
+            read_rcu(reads, ref.rcu1, stem + ".resConfUnit1")
+        read_rcu(reads, ref.rcu2, stem + ".resConfUnit2")
+        read_conv(reads, ref.out_conv, stem + ".out_conv")
+
+    def read_dpt(reads, head, prefix):
+        read_ln(reads, head.norm, prefix + ".norm")
+        for i, pr in enumerate([head.proj0, head.proj1, head.proj2, head.proj3]):
+            reads.read_expr(pr.w, flattened("{}.projects.{}.weight".format(prefix, i), pr.w.shape))
+            reads.read(pr.bias, "{}.projects.{}.bias".format(prefix, i))
+
+        u0_w = prefix + ".resize_layers.0.weight"
+        c0 = c.dpt_dims[0]
+        reads.read_expr(
+            head.up0,
+            src(u0_w).permute([c0, c0, 4, 4], [2, 3, 1, 0], stored(u0_w)).transmute([c0 * 16, c0], stored(u0_w)),
+        )
+        reads.read(head.up0_bias, prefix + ".resize_layers.0.bias")
+
+        u1_w = prefix + ".resize_layers.1.weight"
+        c1 = c.dpt_dims[1]
+        reads.read_expr(
+            head.up1,
+            src(u1_w).permute([c1, c1, 2, 2], [2, 3, 1, 0], stored(u1_w)).transmute([c1 * 4, c1], stored(u1_w)),
+        )
+        reads.read(head.up1_bias, prefix + ".resize_layers.1.bias")
+
+        read_conv(reads, head.down3, prefix + ".resize_layers.3")
+        read_conv(reads, head.rn1, prefix + ".scratch.layer1_rn", has_bias = False)
+        read_conv(reads, head.rn2, prefix + ".scratch.layer2_rn", has_bias = False)
+        read_conv(reads, head.rn3, prefix + ".scratch.layer3_rn", has_bias = False)
+        read_conv(reads, head.rn4, prefix + ".scratch.layer4_rn", has_bias = False)
+        read_refine(reads, head.ref4, prefix + ".scratch.refinenet4")
+        read_refine(reads, head.ref3, prefix + ".scratch.refinenet3")
+        read_refine(reads, head.ref2, prefix + ".scratch.refinenet2")
+        read_refine(reads, head.ref1, prefix + ".scratch.refinenet1")
+        read_conv(reads, head.out_conv1, prefix + ".scratch.output_conv1")
+        if head.out_conv2_0 != None:
+            read_conv(reads, head.out_conv2_0, prefix + ".scratch.output_conv2.0")
+            read_conv(reads, head.out_conv2_2, prefix + ".scratch.output_conv2.2")
+
+    def read_tracker_self(reads, blk, stem):
+        read_ln(reads, blk.norm1, stem + ".norm1")
+        reads.read(blk.qkv.w, stem + ".attn.in_proj_weight")
+        reads.read(blk.qkv.bias, stem + ".attn.in_proj_bias")
+        read_b(reads, blk.out, stem + ".attn.out_proj")
+        read_ln(reads, blk.norm2, stem + ".norm2")
+        read_b(reads, blk.fc1, stem + ".mlp.fc1")
+        read_b(reads, blk.fc2, stem + ".mlp.fc2")
+
+    def read_tracker_cross(reads, blk, stem):
+        td = c.track_dim
+        read_ln(reads, blk.norm1, stem + ".norm1")
+        read_ln(reads, blk.norm_ctx, stem + ".norm_context")
+        w_name = stem + ".cross_attn.in_proj_weight"
+        b_name = stem + ".cross_attn.in_proj_bias"
+        reads.read_expr(blk.q.w, src(w_name).slice(0, 0, td))
+        reads.read_expr(blk.q.bias, src(b_name).slice(0, 0, td))
+        reads.read_expr(blk.kv.w, src(w_name).slice(0, td, 2 * td))
+        reads.read_expr(blk.kv.bias, src(b_name).slice(0, td, 2 * td))
+        read_b(reads, blk.out, stem + ".cross_attn.out_proj")
+        read_ln(reads, blk.norm2, stem + ".norm2")
+        read_b(reads, blk.fc1, stem + ".mlp.fc1")
+        read_b(reads, blk.fc2, stem + ".mlp.fc2")
+
+    def read(reads, m):
+        a = m.aggregator
+        pw = "aggregator.patch_embed.patch_embed.proj.weight"
+        reads.read_expr(
+            a.patch_proj.w,
+            src(pw)
+                .permute([c.embed_dim, 3, c.patch_size, c.patch_size], [0, 2, 3, 1], stored(pw))
+                .transmute([c.embed_dim, 3 * c.patch_size * c.patch_size], stored(pw)),
+        )
+        reads.read(a.patch_proj.bias, "aggregator.patch_embed.patch_embed.proj.bias")
+        reads.read_expr(a.cls_token, flattened("aggregator.patch_embed.cls_token", [c.embed_dim]))
+        reads.read_expr(a.mask_token, flattened("aggregator.patch_embed.mask_token", [c.embed_dim]))
+        reads.read_expr(a.patch_reg_tokens, flattened("aggregator.patch_embed.register_tokens", [4, c.embed_dim]))
+        pos_w = "aggregator.patch_embed.pos_embed"
+        n_patches = c.grid_side * c.grid_side
+        reads.read_expr(a.cls_pos_embed, src(pos_w).slice(1, 0, 1).transmute([c.embed_dim], stored(pos_w)))
+        reads.read_expr(a.pos_embed, src(pos_w).slice(1, 1, n_patches).transmute([n_patches, c.embed_dim], stored(pos_w)))
+        for l, blk in enumerate(a.patch_blocks):
+            read_agg_block(reads, blk, "aggregator.patch_embed.blocks.{}".format(l))
+        read_ln(reads, a.patch_norm, "aggregator.patch_embed.norm")
+        reads.read_expr(a.camera_token, flattened("aggregator.camera_token", [2, c.embed_dim]))
+        reads.read_expr(a.register_token, flattened("aggregator.register_token", [8, c.embed_dim]))
+        for l, blk in enumerate(a.frame_blocks):
+            read_agg_block(reads, blk, "aggregator.frame_blocks.{}".format(l))
+        for l, blk in enumerate(a.global_blocks):
+            read_agg_block(reads, blk, "aggregator.global_blocks.{}".format(l))
+
+        cam = m.camera
+        read_ln(reads, cam.token_norm, "camera_head.token_norm")
+        reads.read_expr(cam.empty_pose, flattened("camera_head.empty_pose_tokens", [9]))
+        read_b(reads, cam.embed_pose, "camera_head.embed_pose")
+        read_b(reads, cam.pose_mod, "camera_head.poseLN_modulation.1")
+        for l, blk in enumerate(cam.trunk):
+            read_agg_block(reads, blk, "camera_head.trunk.{}".format(l))
+        read_ln(reads, cam.trunk_norm, "camera_head.trunk_norm")
+        read_b(reads, cam.pose_fc1, "camera_head.pose_branch.fc1")
+        read_b(reads, cam.pose_fc2, "camera_head.pose_branch.fc2")
+
+        read_dpt(reads, m.depth, "depth_head")
+        read_dpt(reads, m.point, "point_head")
+        read_dpt(reads, m.track_feat, "track_head.feature_extractor")
+
+        tr = m.tracker
+        read_ln(reads, tr.fmap_norm, "track_head.tracker.fmap_norm")
+        read_ln(reads, tr.ffeat_norm, "track_head.tracker.ffeat_norm")
+        read_b(reads, tr.ffeat_updater, "track_head.tracker.ffeat_updater.0")
+        read_b(reads, tr.corr_fc1, "track_head.tracker.corr_mlp.fc1")
+        read_b(reads, tr.corr_fc2, "track_head.tracker.corr_mlp.fc2")
+        read_b(reads, tr.conf_pred, "track_head.tracker.conf_predictor.0")
+        read_b(reads, tr.vis_pred, "track_head.tracker.vis_predictor.0")
+        reads.read_expr(tr.query_ref_token, flattened("track_head.tracker.query_ref_token", [2, c.track_in]))
+        # Upstream VGGT checkpoint preserves the exact typo `virual_tracks`.
+        reads.read_expr(
+            tr.virtual_tracks,
+            flattened("track_head.tracker.updateformer.virual_tracks", [c.track_virtual, c.track_dim]),
+        )
+        read_ln(reads, tr.input_norm, "track_head.tracker.updateformer.input_norm")
+        read_b(reads, tr.input_transform, "track_head.tracker.updateformer.input_transform")
+        for l in range(len(tr.time_blocks)):
+            up = "track_head.tracker.updateformer."
+            read_tracker_self(reads, tr.time_blocks[l], up + "time_blocks.{}".format(l))
+            read_tracker_cross(reads, tr.p2v_blocks[l], up + "space_point2virtual_blocks.{}".format(l))
+            read_tracker_self(reads, tr.sv_blocks[l], up + "space_virtual_blocks.{}".format(l))
+            read_tracker_cross(reads, tr.v2p_blocks[l], up + "space_virtual2point_blocks.{}".format(l))
+        read_ln(reads, tr.output_norm, "track_head.tracker.updateformer.output_norm")
+        read_b(reads, tr.flow_head, "track_head.tracker.updateformer.flow_head")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: (
+                has("aggregator.camera_token")
+                and has("camera_head.empty_pose_tokens")
+                and has("depth_head.norm.weight")
+            ),
+            states = {
+                "embed_dim": c.embed_dim,
+                "img_size": c.img_size,
+                "patch_size": c.patch_size,
+            },
+            extra = read,
+        ),
+    ]

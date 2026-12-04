@@ -1,0 +1,610 @@
+# Sesame CSM-1B (`unsloth/csm-1b`, `sesame/csm-1b`): 16-layer Llama-3.2-1B
+# multimodal backbone (text + 32-codebook audio embeddings, predicting codebook
+# 0) + 4-layer Llama depth decoder (predicting codebooks 1..31 via a 31-book
+# head bank) + bundled 12.5 Hz Mimi neural audio codec (`codec_model.*`).
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "elu", "residual_add")
+load("//lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "swiglu")
+
+TEMPLATE = template("chatml", stop = ["<|end_of_text|>", "<|eot_id|>"])
+TOKENIZER = tokenizer(markers = [["<|begin_of_text|>", "<|end_of_text|>"]])
+
+SPECS = [
+    spec(
+        "csm-1b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "csm",
+        layers = 16,
+        vocab = 2051,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        text_vocab = 128256,
+        hidden = 2048,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 64,
+        inter = 8192,
+        theta = 500000.0,
+        eps = 1e-5,
+        rope_factor = 32.0,
+        rope_low_freq_factor = 0.125,
+        rope_high_freq_factor = 0.5,
+        rope_orig_max_pos = 1024,
+        num_codebooks = 32,
+        depth_layers = 4,
+        depth_hidden = 1024,
+        depth_q_heads = 8,
+        depth_kv_heads = 2,
+        depth_head_dim = 128,
+        depth_inter = 8192,
+        depth_theta = 500000.0,
+        depth_eps = 1e-5,
+        depth_rope_factor = 32.0,
+        depth_rope_low_freq_factor = 0.001953125,
+        depth_rope_high_freq_factor = 0.0078125,
+        depth_rope_orig_max_pos = 16,
+        depth_books = 31,
+        depth_heads = 32,
+        codec_layers = 8,
+        codec_hidden = 512,
+        codec_heads = 8,
+        codec_kv_heads = 8,
+        codec_head_dim = 64,
+        codec_inter = 2048,
+        codec_window = 250,
+        codec_theta = 10000.0,
+        codec_eps = 1e-5,
+        codec_audio_ch = 1,
+        codec_filters = 64,
+        codec_ratios = [8, 6, 5, 4],
+        codec_compress = 2,
+        codec_kernel = 7,
+        codec_last_kernel = 3,
+        codec_res_kernel = 3,
+        codec_codebook_dim = 256,
+        codec_codebook_size = 2048,
+        codec_semantic_books = 1,
+        codec_acoustic_books = 31,
+        codec_down_stride = 2,
+    ),
+    spec(
+        "csm-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "csm",
+        layers = 2,
+        vocab = 256,
+        text_vocab = 4096,
+        hidden = 256,
+        q_heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        inter = 512,
+        theta = 500000.0,
+        eps = 1e-5,
+        rope_factor = 32.0,
+        rope_low_freq_factor = 0.125,
+        rope_high_freq_factor = 0.5,
+        rope_orig_max_pos = 1024,
+        num_codebooks = 4,
+        depth_layers = 2,
+        depth_hidden = 128,
+        depth_q_heads = 2,
+        depth_kv_heads = 1,
+        depth_head_dim = 64,
+        depth_inter = 256,
+        depth_theta = 500000.0,
+        depth_eps = 1e-5,
+        depth_rope_factor = 32.0,
+        depth_rope_low_freq_factor = 0.001953125,
+        depth_rope_high_freq_factor = 0.0078125,
+        depth_rope_orig_max_pos = 16,
+        depth_books = 3,
+        depth_heads = 4,
+        codec_layers = 2,
+        codec_hidden = 128,
+        codec_heads = 2,
+        codec_kv_heads = 2,
+        codec_head_dim = 64,
+        codec_inter = 256,
+        codec_window = 64,
+        codec_theta = 10000.0,
+        codec_eps = 1e-5,
+        codec_audio_ch = 1,
+        codec_filters = 32,
+        codec_ratios = [4, 2],
+        codec_compress = 2,
+        codec_kernel = 7,
+        codec_last_kernel = 3,
+        codec_res_kernel = 3,
+        codec_codebook_dim = 64,
+        codec_codebook_size = 256,
+        codec_semantic_books = 1,
+        codec_acoustic_books = 3,
+        codec_down_stride = 2,
+    ),
+]
+
+# Submodules: Llama-3.2 GQA stack for backbone & depth decoder, plus bundled
+# Mimi neural audio codec (SEANet encoder/decoder, 2x down/upsamplers, causal
+# sliding-window transformers, and split RVQ quantizer).
+
+def llama_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, dt, kv_dt):
+    kv = state([tokens, 2, kv_heads, head_dim], kv_dt)
+    s = struct(
+        attn_norm = rmsnorm(hidden, eps = eps),
+        attn = attention(hidden, q_heads, kv_heads, head_dim, dt, kv, theta, eps = eps, scores = False),
+        mlp_norm = rmsnorm(hidden, eps = eps),
+        mlp = swiglu(hidden, inter, dt),
+    )
+
+    def forward(s, y, arm, positions, scaling):
+        y = residual_add(s.attn(s.attn_norm(y), arm, positions, scaling = scaling), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def llama_stack(n_layers, hidden, q_heads, kv_heads, head_dim, inter, theta, eps, dt, kv_dt, rope_cfg):
+    s = struct(
+        layers = [llama_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, dt, kv_dt) for _ in range(n_layers)],
+        norm = rmsnorm(hidden, eps = eps),
+    )
+
+    def forward(s, arm, y):
+        positions = arm.positions()
+        scaling = rope_scaling(rope_cfg)
+        for layer in s.layers:
+            y = layer(y, arm, positions, scaling)
+        return s.norm(y)
+
+    return module(s, forward)
+
+def seanet_resblock(ch, compress, kernel):
+    mid = ch // compress
+    s_k = conv([kernel, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    s_1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    s = struct(
+        conv1 = conv3d(ch, mid, kernel, dtype.bf16, bias = dtype.f32),
+        conv2 = conv3d(mid, ch, 1, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        h = s.conv1(elu(x), grid, s_k)[0]
+        h = s.conv2(elu(h), grid, s_1)[0]
+        return residual_add(h, x)
+
+    return module(s, forward)
+
+def mimi_encoder(c):
+    enc_ratios = list(reversed(c.codec_ratios))
+    s_first = conv([c.codec_kernel, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    s_last = conv([c.codec_last_kernel, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    blocks = []
+    downs = []
+    ch = c.codec_filters
+    for r in enc_ratios:
+        blocks.append(seanet_resblock(ch, c.codec_compress, c.codec_res_kernel))
+        downs.append(conv3d(ch, 2 * ch, 2 * r, dtype.bf16, bias = dtype.f32))
+        ch = 2 * ch
+
+    s = struct(
+        first = conv3d(c.codec_audio_ch, c.codec_filters, c.codec_kernel, dtype.bf16, bias = dtype.f32),
+        blocks = blocks,
+        downs = downs,
+        last = conv3d(ch, c.codec_hidden, c.codec_last_kernel, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("audio", dtype.bf16, "voxel", c.codec_audio_ch)
+        x = s.first(x, grid, s_first)[0]
+        for blk, down, r in zip(s.blocks, s.downs, enc_ratios):
+            x = elu(blk(x, grid))
+            x, grid = down(x, grid, conv([2 * r, 1, 1], [r, 1, 1], [0, 0, 0], causal = "zero"))
+        x = s.last(elu(x), grid, s_last)[0]
+        output("features", x, grid = grid)
+        return x
+
+    return module(s, forward)
+
+def mimi_decoder(c):
+    s_first = conv([c.codec_kernel, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    s_last = conv([c.codec_last_kernel, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    k2_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    ch = c.codec_filters
+    for _ in c.codec_ratios:
+        ch = 2 * ch
+    init_ch = ch
+    ups = []
+    blocks = []
+    for r in c.codec_ratios:
+        c_out = ch // 2
+        ups.append(conv3d(ch, r * c_out, 2, dtype.bf16, bias = dtype.f32))
+        blocks.append(seanet_resblock(c_out, c.codec_compress, c.codec_res_kernel))
+        ch = c_out
+
+    s = struct(
+        first = conv3d(c.codec_hidden, init_ch, c.codec_kernel, dtype.bf16, bias = dtype.f32),
+        ups = ups,
+        blocks = blocks,
+        last = conv3d(ch, c.codec_audio_ch, c.codec_last_kernel, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("frames", dtype.bf16, "voxel", c.codec_hidden)
+        x = s.first(x, grid, s_first)[0]
+        for up, blk, r in zip(s.ups, s.blocks, c.codec_ratios):
+            x = up(elu(x), grid, k2_up)[0]
+            x, grid = ops.conv.pixel_shuffle(x, grid, [r, 1, 1])
+            x = blk(x, grid)
+        x = s.last(elu(x), grid, s_last)[0]
+        output("audio", x, grid = grid)
+        return x
+
+    return module(s, forward)
+
+def mimi_downsample(c):
+    k = 2 * c.codec_down_stride
+    s_down = conv([k, 1, 1], [c.codec_down_stride, 1, 1], [0, 0, 0], causal = "zero")
+    s = struct(conv = conv3d(c.codec_hidden, c.codec_hidden, k, dtype.bf16))
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("frames", dtype.bf16, "voxel", c.codec_hidden)
+        x, grid = s.conv(x, grid, s_down)
+        output("features", x, grid = grid)
+        return x
+
+    return module(s, forward)
+
+def mimi_upsample(c):
+    r = c.codec_down_stride
+    k2_dw = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", depthwise = True)
+    s = struct(phases = [conv3d(1, c.codec_hidden, 2, dtype.bf16) for _ in range(r)])
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("frames", dtype.bf16, "voxel", c.codec_hidden)
+        parts = [p(x, grid, k2_dw)[0] for p in s.phases]
+        packed = ops.gather.concat_cols(parts)
+        cols = iota_like(packed, r * c.codec_hidden)
+        at = (cols % r) * c.codec_hidden + (cols // r)
+        y, grid = ops.conv.pixel_shuffle(packed.gather_cols(at), grid, [r, 1, 1])
+        output("features", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def mimi_tf_layer(c):
+    dim = c.codec_hidden
+    hd = c.codec_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    dense = dtype.bf16
+    s = struct(
+        attn_norm = layernorm(dim, dense, eps = c.codec_eps),
+        q = linear(dim, c.codec_heads * hd, dense),
+        k = linear(dim, c.codec_kv_heads * hd, dense),
+        v = linear(dim, c.codec_kv_heads * hd, dense),
+        o = linear(c.codec_heads * hd, dim, dense),
+        attn_scale = weight([dim], dtype.f32),
+        mlp_norm = layernorm(dim, dense, eps = c.codec_eps),
+        fc1 = linear(dim, c.codec_inter, dense),
+        fc2 = linear(c.codec_inter, dim, dense),
+        mlp_scale = weight([dim], dtype.f32),
+        kv = state([tokens, 2, c.codec_kv_heads, hd], dense),
+    )
+
+    def forward(s, y, arm, positions):
+        x = s.attn_norm(y)
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.codec_theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, arm, s.kv, c.codec_heads, c.codec_kv_heads, hd, sm_scale, window = c.codec_window)
+        y = residual_add((s.o(o).cast(dtype.f32) * s.attn_scale).cast(y.dtype), y)
+        m = s.fc2(ops.elemwise.gelu(s.fc1(s.mlp_norm(y)), False))
+        return residual_add((m.cast(dtype.f32) * s.mlp_scale).cast(y.dtype), y)
+
+    return module(s, forward)
+
+def mimi_transformer(c):
+    s = struct(layers = [mimi_tf_layer(c) for _ in range(c.codec_layers)])
+
+    def forward(s, arm):
+        positions = arm.positions()
+        y = arm.input("frames", dtype.bf16, "row", c.codec_hidden)
+        for layer in s.layers:
+            y = layer(y, arm, positions)
+        y = ops.gather.rows(y, arm.readout_rows())
+        output("hidden", y)
+        return y
+
+    return module(s, forward)
+
+def mimi_quantizer(c):
+    n_books = c.codec_semantic_books + c.codec_acoustic_books
+    s = struct(
+        sem_in = linear(c.codec_hidden, c.codec_codebook_dim, dtype.bf16),
+        ac_in = linear(c.codec_hidden, c.codec_codebook_dim, dtype.bf16),
+        codes = embed(n_books * c.codec_codebook_size, c.codec_codebook_dim, dtype.bf16),
+        out_proj = linear(c.codec_codebook_dim, 2 * c.codec_hidden, dtype.bf16),
+    )
+
+    def forward(s, enc_arm, dec_arm):
+        e = enc_arm.input("frames", dtype.bf16, "row", c.codec_hidden)
+        proj = ops.gather.concat_cols([s.sem_in(e), s.ac_in(e)])
+        output("codes_proj", ops.gather.rows(proj, enc_arm.readout_rows()))
+        d = s.out_proj(s.codes(dec_arm.tokens()))
+        output("hidden", ops.gather.rows(d, dec_arm.readout_rows()))
+
+    return module(s, forward)
+
+def mimi_codec(c):
+    s = struct(
+        encoder = mimi_encoder(c),
+        enc_tf = mimi_transformer(c),
+        downsample = mimi_downsample(c),
+        quantizer = mimi_quantizer(c),
+        upsample = mimi_upsample(c),
+        dec_tf = mimi_transformer(c),
+        decoder = mimi_decoder(c),
+    )
+
+    def forward(s, enc_arm, enc_tf_arm, down_arm, q_enc_arm, q_dec_arm, up_arm, dec_tf_arm, dec_arm):
+        # State voxel arms contiguously before token arms (one capture unit per axis).
+        s.encoder(enc_arm)
+        s.downsample(down_arm)
+        s.upsample(up_arm)
+        s.decoder(dec_arm)
+        s.enc_tf(enc_tf_arm)
+        s.quantizer(q_enc_arm, q_dec_arm)
+        s.dec_tf(dec_tf_arm)
+
+    return module(s, forward)
+
+# Root model: CSM-1B (backbone + depth decoder + bundled Mimi codec).
+
+def model(c, deploy):
+    dt = roles(deploy, "banks", exact = True).banks
+    n_audio_codes = c.num_codebooks * c.vocab + 1
+
+    # Route codebook b (0..depth_books-1) to depth head b; last codebook and
+    # the seed zero row route to head 0.
+    book_of = []
+    for b in range(c.depth_books):
+        book_of += [b] * c.vocab
+    book_of += [0] * (n_audio_codes - len(book_of))
+    route_values = []
+    for b in book_of:
+        route_values += [1.0 if j == b else 0.0 for j in range(c.depth_heads)]
+
+    back_rope = {
+        "rope_type": "llama3",
+        "factor": c.rope_factor,
+        "low_freq_factor": c.rope_low_freq_factor,
+        "high_freq_factor": c.rope_high_freq_factor,
+        "original_max_position_embeddings": c.rope_orig_max_pos,
+    }
+    depth_rope = {
+        "rope_type": "llama3",
+        "factor": c.depth_rope_factor,
+        "low_freq_factor": c.depth_rope_low_freq_factor,
+        "high_freq_factor": c.depth_rope_high_freq_factor,
+        "original_max_position_embeddings": c.depth_rope_orig_max_pos,
+    }
+
+    s = struct(
+        text_embed = embed(c.text_vocab, c.hidden, dtype.bf16),
+        audio_embed = embed(n_audio_codes, c.hidden, dtype.bf16),
+        backbone = llama_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, dt, deploy.kv, back_rope),
+        lm_head = linear(c.hidden, c.vocab, dtype.bf16),
+        depth_proj = linear(c.hidden, c.depth_hidden, dtype.bf16),
+        depth = llama_stack(c.depth_layers, c.depth_hidden, c.depth_q_heads, c.depth_kv_heads, c.depth_head_dim, c.depth_inter, c.depth_theta, c.depth_eps, dt, deploy.kv, depth_rope),
+        books_head = expert_bank(c.depth_heads, c.vocab, c.depth_hidden, dtype.bf16),
+        route = embed(n_audio_codes, c.depth_heads, values = route_values),
+        codec = mimi_codec(c),
+    )
+
+    def forward(s, inputs):
+        switch("reading", [
+            "backbone",
+            "depth",
+            "codec.encode",
+            "codec.enc_tf",
+            "codec.downsample",
+            "codec.quantize_enc",
+            "codec.quantize_dec",
+            "codec.upsample",
+            "codec.dec_tf",
+            "codec.decode",
+        ])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+
+        # Codec runs first so all voxel arms precede token arms in one capture unit per axis.
+        s.codec(
+            reading("codec.encode"),
+            reading("codec.enc_tf"),
+            reading("codec.downsample"),
+            reading("codec.quantize_enc"),
+            reading("codec.quantize_dec"),
+            reading("codec.upsample"),
+            reading("codec.dec_tf"),
+            reading("codec.decode"),
+        )
+
+        # Backbone: sum text token embedding + weighted 32-codebook audio frame,
+        # predict codebook 0 logits and export backbone hidden state for depth.
+        back_arm = reading("backbone")
+        text = s.text_embed(back_arm.tokens())
+        codes = back_arm.input("codes", dtype.i32, "row", c.num_codebooks)
+        weights = back_arm.input("code_weights", dtype.f32, "row", c.num_codebooks)
+        by = residual_add(text, ops.gather.embed_weighted(codes, weights, s.audio_embed, n_audio_codes))
+        by = s.backbone(back_arm, by)
+        by = ops.gather.rows(by, back_arm.readout_rows())
+        output("logits", ops.linear.lm_head(by, s.lm_head))
+        output("hidden", by)
+
+        # Depth decoder: seed with backbone hidden on the zero row, then emit
+        # codebooks 1..31 routed through the 31-book head bank.
+        depth_arm = reading("depth")
+        dy = ops.elemwise.add(s.audio_embed(depth_arm.tokens()), depth_arm.input("seed", dtype.bf16, "row", c.hidden))
+        dy = s.depth_proj(dy)
+        r = s.route(depth_arm.tokens())
+        dy = s.depth(depth_arm, dy)
+        head, _ = ops.linear.moe_route(r, c.depth_heads, 1, routing.softmax())
+        dlogits = ops.linear.indexed_matmul(dy, s.books_head, head, 1)
+        dlogits = ops.gather.rows(dlogits, depth_arm.readout_rows())
+        output("depth_logits", dlogits)
+
+    return module(s, forward)
+
+def checkpoints(m):
+    c = m.spec
+
+    def as_plane(name, shape):
+        return src(name).transmute(shape, stored(name))
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem, biased = True):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, as_plane(name, cv.w.shape))
+        if biased:
+            reads.read(cv.bias, stem + ".bias")
+
+    def read_llama(reads, stack, pfx):
+        for l, layer in enumerate(stack.layers):
+            lp = "{}layers.{}.".format(pfx, l)
+            reads.read(layer.attn_norm.w, lp + "input_layernorm.weight")
+            reads.read(layer.attn.q, lp + "self_attn.q_proj.weight")
+            reads.read(layer.attn.k, lp + "self_attn.k_proj.weight")
+            reads.read(layer.attn.v, lp + "self_attn.v_proj.weight")
+            reads.read(layer.attn.o, lp + "self_attn.o_proj.weight")
+            reads.read(layer.mlp_norm.w, lp + "post_attention_layernorm.weight")
+            reads.read(layer.mlp.gate, lp + "mlp.gate_proj.weight")
+            reads.read(layer.mlp.up, lp + "mlp.up_proj.weight")
+            reads.read(layer.mlp.down, lp + "mlp.down_proj.weight")
+        reads.read(stack.norm.w, pfx + "norm.weight")
+
+    def read_mimi_tf(reads, tf, pfx):
+        for l, layer in enumerate(tf.layers):
+            lp = "{}layers.{}.".format(pfx, l)
+            read_ln(reads, layer.attn_norm, lp + "input_layernorm")
+            reads.read(layer.attn.q, lp + "self_attn.q_proj.weight")
+            reads.read(layer.attn.k, lp + "self_attn.k_proj.weight")
+            reads.read(layer.attn.v, lp + "self_attn.v_proj.weight")
+            reads.read(layer.attn.o, lp + "self_attn.o_proj.weight")
+            reads.read(layer.attn_scale, lp + "self_attn_layer_scale.scale")
+            read_ln(reads, layer.mlp_norm, lp + "post_attention_layernorm")
+            reads.read(layer.fc1, lp + "mlp.fc1.weight")
+            reads.read(layer.fc2, lp + "mlp.fc2.weight")
+            reads.read(layer.mlp_scale, lp + "mlp_layer_scale.scale")
+
+    def read_codec(reads, cm):
+        cp = "codec_model."
+        enc_ratios = list(reversed(c.codec_ratios))
+        read_conv(reads, cm.encoder.first, cp + "encoder.layers.0.conv")
+        for i in range(len(enc_ratios)):
+            rb = 3 * i + 1
+            read_conv(reads, cm.encoder.blocks[i].conv1, "{}encoder.layers.{}.block.1.conv".format(cp, rb))
+            read_conv(reads, cm.encoder.blocks[i].conv2, "{}encoder.layers.{}.block.3.conv".format(cp, rb))
+            read_conv(reads, cm.encoder.downs[i], "{}encoder.layers.{}.conv".format(cp, 3 * i + 3))
+        read_conv(reads, cm.encoder.last, "{}encoder.layers.{}.conv".format(cp, 3 * len(enc_ratios) + 2))
+
+        read_mimi_tf(reads, cm.enc_tf, cp + "encoder_transformer.")
+        read_conv(reads, cm.downsample.conv, cp + "downsample.conv", biased = False)
+
+        sem = cp + "quantizer.semantic_residual_vector_quantizer."
+        ac = cp + "quantizer.acoustic_residual_vector_quantizer."
+        reads.read_expr(cm.quantizer.sem_in, as_plane(sem + "input_proj.weight", [c.codec_codebook_dim, c.codec_hidden]))
+        reads.read_expr(cm.quantizer.ac_in, as_plane(ac + "input_proj.weight", [c.codec_codebook_dim, c.codec_hidden]))
+        reads.read_expr(
+            cm.quantizer.out_proj,
+            concat(0, [
+                as_plane(sem + "output_proj.weight", [c.codec_hidden, c.codec_codebook_dim]),
+                as_plane(ac + "output_proj.weight", [c.codec_hidden, c.codec_codebook_dim]),
+            ]),
+        )
+        books = [sem + "layers.{}.codebook".format(k) for k in range(c.codec_semantic_books)]
+        books += [ac + "layers.{}.codebook".format(k) for k in range(c.codec_acoustic_books)]
+        parts = []
+        for k, stem in enumerate(books):
+            usage = stem + ".cluster_usage"
+            inv_name = "csm.mimi.usage.{}".format(k)
+            code_name = "csm.mimi.codes.{}".format(k)
+            reads.push(tensor(inv_name, src(usage).transmute([c.codec_codebook_size, 1], stored(usage)).unary("recip"), stored(usage), shape = [c.codec_codebook_size, 1], internal = True))
+            reads.push(tensor(code_name, src(stem + ".embed_sum").scale_by(out(inv_name)), stored(usage), shape = [c.codec_codebook_size, c.codec_codebook_dim], internal = True))
+            parts.append(out(code_name))
+        want = encoding(cm.quantizer.codes.dtype)
+        reads.push(tensor(cm.quantizer.codes.name, concat(0, parts).cast(want), want, shape = cm.quantizer.codes.shape))
+
+        up_w = cp + "upsample.conv.weight"
+        r = c.codec_down_stride
+        for p_idx, phase_cv in enumerate(cm.upsample.phases):
+            reads.read_expr(
+                phase_cv.w,
+                src(up_w).permute([c.codec_hidden, 2, r], [2, 0, 1], stored(up_w), flip = [2]).slice(0, p_idx, 1).transmute([c.codec_hidden, 2], stored(up_w)),
+            )
+
+        read_mimi_tf(reads, cm.dec_tf, cp + "decoder_transformer.")
+
+        read_conv(reads, cm.decoder.first, cp + "decoder.layers.0.conv")
+        ch = c.codec_filters
+        for _ in c.codec_ratios:
+            ch = 2 * ch
+        for i, ratio in enumerate(c.codec_ratios):
+            c_out = ch // 2
+            up_stem = "{}decoder.layers.{}.conv".format(cp, 3 * i + 2)
+            up_name = up_stem + ".weight"
+            reads.read_expr(
+                cm.decoder.ups[i].w,
+                src(up_name).permute([ch, c_out, 2, ratio], [1, 3, 0, 2], stored(up_name), flip = [3]).transmute([c_out * ratio, 2 * ch], stored(up_name)),
+            )
+            reads.read_expr(cm.decoder.ups[i].bias, src(up_stem + ".bias").gather(0, [o // ratio for o in range(ratio * c_out)]))
+            rb = 3 * i + 3
+            read_conv(reads, cm.decoder.blocks[i].conv1, "{}decoder.layers.{}.block.1.conv".format(cp, rb))
+            read_conv(reads, cm.decoder.blocks[i].conv2, "{}decoder.layers.{}.block.3.conv".format(cp, rb))
+            ch = c_out
+        read_conv(reads, cm.decoder.last, "{}decoder.layers.{}.conv".format(cp, 3 * len(c.codec_ratios) + 2))
+
+    def read(reads, m):
+        reads.read(m.text_embed, "embed_text_tokens.weight")
+        ae = "depth_decoder.model.embed_tokens.weight"
+        reads.read_expr(m.audio_embed, concat(0, [src(ae), fill(0.0, [1, c.hidden], stored(ae))]))
+        read_llama(reads, m.backbone, "backbone_model.")
+        reads.read(m.lm_head, "lm_head.weight")
+        reads.read(m.depth_proj, "depth_decoder.model.inputs_embeds_projector.weight")
+        read_llama(reads, m.depth, "depth_decoder.model.")
+        # HF stores codebooks_head as [31, depth_hidden, vocab]; transpose to
+        # [31, vocab, depth_hidden] and pad 1 zero head for even Vulkan routing.
+        cb = "depth_decoder.codebooks_head.weight"
+        cb_enc = stored(cb)
+        reads.read_expr(
+            m.books_head,
+            concat(0, [
+                src(cb).slice(0, b, 1).permute([1, c.depth_hidden, c.vocab], [0, 2, 1], cb_enc)
+                for b in range(c.depth_books)
+            ] + [fill(0.0, [1, c.vocab, c.depth_hidden], cb_enc)]),
+        )
+        read_codec(reads, m.codec)
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("backbone_model.layers.0.self_attn.q_proj.weight") and has("depth_decoder.codebooks_head.weight") and has("codec_model.upsample.conv.weight"),
+            states = {
+                "hidden_size": c.hidden,
+                "num_hidden_layers": c.layers,
+                "num_codebooks": c.num_codebooks,
+                "vocab_size": c.vocab,
+            },
+            extra = read,
+        ),
+    ]

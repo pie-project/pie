@@ -23,8 +23,8 @@ struct HfTokenizerJson {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HfModel {
-    #[serde(rename = "type")]
-    model_type: String,
+    #[serde(default, rename = "type")]
+    model_type: Option<String>,
     vocab: HashMap<String, u32>,
     #[serde(default)]
     merges: Vec<serde_json::Value>,
@@ -294,11 +294,12 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
 }
 
 fn validate_model_basics(model: &HfModel) -> Result<()> {
-    ensure!(
-        model.model_type == "BPE",
-        "unsupported model type: {}",
-        model.model_type
-    );
+    let model_type = match model.model_type.as_deref() {
+        Some(ty) => ty,
+        None if !model.merges.is_empty() => "BPE",
+        None => bail!("missing model type"),
+    };
+    ensure!(model_type == "BPE", "unsupported model type: {model_type}");
     ensure!(!model.vocab.is_empty(), "BPE vocabulary is empty");
     ensure!(model.dropout.is_none(), "BPE dropout is unsupported");
     ensure!(
@@ -398,7 +399,7 @@ fn compile_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
     let Some(pre_tokenizer) = hf.pre_tokenizer.as_ref() else {
         return compile_sentencepiece_profile(hf);
     };
-    if is_byte_level_sequence(pre_tokenizer) {
+    if is_byte_level_sequence(pre_tokenizer) || node_type(pre_tokenizer) == "ByteLevel" {
         compile_byte_level_profile(hf)
     } else if node_type(pre_tokenizer) == "Split" {
         compile_byte_fallback_profile(hf)
@@ -568,54 +569,81 @@ fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
     };
 
     let pre_tokenizer = hf.pre_tokenizer.as_ref().context("missing pre_tokenizer")?;
-    let nodes = sequence_children(pre_tokenizer, "pretokenizers")?;
-    ensure!(
-        nodes.len() >= 2,
-        "byte-level profile requires Split + ByteLevel"
-    );
-    let byte_level = nodes
-        .last()
-        .context("missing final ByteLevel pre-tokenizer")?;
-    ensure!(
-        node_type(byte_level) == "ByteLevel",
-        "ByteLevel must be the final pre-tokenizer"
-    );
-    ensure!(
-        byte_level
-            .get("use_regex")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false),
-        "ByteLevel.use_regex must be false"
-    );
-    ensure!(
-        byte_level
-            .get("add_prefix_space")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false),
-        "ByteLevel.add_prefix_space must be false"
-    );
-
-    let mut splitters = Vec::with_capacity(nodes.len() - 1);
-    for node in &nodes[..nodes.len() - 1] {
+    let splitters = if node_type(pre_tokenizer) == "ByteLevel" {
+        // Standalone ByteLevel pre-tokenizer (GPT-2, Pythia, GPT-NeoX, BART, Phi-2).
+        // HF `tokenizers` defaults `use_regex` to `true` with the canonical GPT-2 regex.
         ensure!(
-            node_type(node) == "Split",
-            "unsupported pre-tokenizer: {}",
-            node_type(node)
+            pre_tokenizer
+                .get("use_regex")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            "standalone ByteLevel pre-tokenizer requires use_regex=true"
         );
-        let behavior = node.get("behavior").and_then(serde_json::Value::as_str);
-        let invert = node.get("invert").and_then(serde_json::Value::as_bool) == Some(true);
-        let keep_gaps = match (behavior, invert) {
-            (Some("Isolated"), false) => true,
-            (Some("Removed"), true) => false,
-            _ => bail!("unsupported Split profile: behavior={behavior:?} invert={invert}"),
-        };
-        let pattern = regex_pattern(node).context("Split must contain a Regex pattern")?;
-        splitters.push(Splitter {
-            regex: fancy_regex::Regex::new(pattern)
-                .with_context(|| format!("compiling Split regex: {pattern}"))?,
-            keep_gaps,
-        });
-    }
+        ensure!(
+            pre_tokenizer
+                .get("add_prefix_space")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false),
+            "ByteLevel.add_prefix_space must be false"
+        );
+        const GPT2_BYTE_LEVEL_PATTERN: &str =
+            r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+        vec![Splitter {
+            regex: fancy_regex::Regex::new(GPT2_BYTE_LEVEL_PATTERN)
+                .context("compiling GPT-2 ByteLevel regex")?,
+            keep_gaps: true,
+        }]
+    } else {
+        let nodes = sequence_children(pre_tokenizer, "pretokenizers")?;
+        ensure!(
+            nodes.len() >= 2,
+            "byte-level profile requires Split + ByteLevel"
+        );
+        let byte_level = nodes
+            .last()
+            .context("missing final ByteLevel pre-tokenizer")?;
+        ensure!(
+            node_type(byte_level) == "ByteLevel",
+            "ByteLevel must be the final pre-tokenizer"
+        );
+        ensure!(
+            byte_level
+                .get("use_regex")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false),
+            "ByteLevel.use_regex must be false"
+        );
+        ensure!(
+            byte_level
+                .get("add_prefix_space")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false),
+            "ByteLevel.add_prefix_space must be false"
+        );
+
+        let mut splitters = Vec::with_capacity(nodes.len() - 1);
+        for node in &nodes[..nodes.len() - 1] {
+            ensure!(
+                node_type(node) == "Split",
+                "unsupported pre-tokenizer: {}",
+                node_type(node)
+            );
+            let behavior = node.get("behavior").and_then(serde_json::Value::as_str);
+            let invert = node.get("invert").and_then(serde_json::Value::as_bool) == Some(true);
+            let keep_gaps = match (behavior, invert) {
+                (Some("Isolated"), false) => true,
+                (Some("Removed"), true) => false,
+                _ => bail!("unsupported Split profile: behavior={behavior:?} invert={invert}"),
+            };
+            let pattern = regex_pattern(node).context("Split must contain a Regex pattern")?;
+            splitters.push(Splitter {
+                regex: fancy_regex::Regex::new(pattern)
+                    .with_context(|| format!("compiling Split regex: {pattern}"))?,
+                keep_gaps,
+            });
+        }
+        splitters
+    };
 
     let decoder = hf.decoder.as_ref().context("missing byte-level decoder")?;
     ensure!(

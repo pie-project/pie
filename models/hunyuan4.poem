@@ -1,0 +1,526 @@
+# Tencent Hy4-preview, with its multi-token draft head or without, and its
+# six-layer, sixteen-expert miniature.
+
+load("//lib/attn.poem", "attend_mla", "index_rope")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load(
+    "//lib/hyper.poem",
+    "hc_collapse",
+    "hc_expand",
+    "hc_fold",
+    "hc_gates_independent",
+    "hc_project",
+    "hc_rmsnorm_f32",
+)
+load("//lib/peft.poem", "lora")
+load("//lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("//pie/codec.poem", "kept", "stacked_bank", read_weight = "weight")
+
+TEMPLATE = template("hy", thinking = True)
+
+TOKENIZER = tokenizer(
+    markers = [
+        ["<｜hy_end:opensource｜>"],
+        [
+            "<｜hy_start:opensource｜>",
+            "<｜hy_middle:opensource｜>",
+            "<｜reasoning_mode:opensource｜>",
+            "<think:opensource>",
+            "</think:opensource>",
+            "<tool_calls:opensource>",
+            "</tool_calls:opensource>",
+            "<tool_call:opensource>",
+            "</tool_call:opensource>",
+            "<arg_key:opensource>",
+            "</arg_key:opensource>",
+            "<arg_value:opensource>",
+            "</arg_value:opensource>",
+            "<tool_response:opensource>",
+            "</tool_response:opensource>",
+        ],
+    ],
+)
+
+SPECS = [
+    spec(
+        "hy4-preview",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        drafters = ["mtp"],
+        arch = "hy_v4",
+        layers = 78,
+        vocab = 120832,
+        hidden = 6144,
+        dense_layers = 1,
+        heads = 64,
+        q_lora_rank = 2048,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 192,
+        qk_rope_head_dim = 64,
+        v_head_dim = 256,
+        theta = 10000000.0,
+        index_heads = 32,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        index_norm_eps = 1e-6,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        dense_inter = 18432,
+        experts = 256,
+        top_k = 8,
+        moe_inter = 2048,
+        shared_inter = 2048,
+        renorm = True,
+        scaling = 2.827,
+        swiglu_limit = 10.0,
+        norm_eps = 1e-5,
+        schema = [
+            # Hy4-preview-FP8 as it ships (modelopt's MXFP8, whatever its name says):
+            # projections and experts e4m3 under one e8m0 exponent a 1x32 block of each
+            # row, against e4m3 activations in 1x32 blocks (W8A8; W8A16 where there are
+            # no tcgen05 GEMMs); the tables, gates and latent up-projection bf16.
+            schema(weights = dtype.mxfp8a8g32, kv = dtype.bf16),
+            schema(weights = [dtype.mxfp8a8g32, dtype.mxfp8a8g32, dtype.mxfp8a8g32], kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = [dtype.u4g64, dtype.u2g64], kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.u2g64, dtype.u4g64], kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            # The latent rows as vLLM's standard fp8 rows, read by B200's sparse pass.
+            schema(weights = [dtype.u4g64, dtype.u2g64], kv = dtype.e4m3),
+        ],
+    ),
+    # The first six layers with the first sixteen routed experts: the dense
+    # layer, the ranking layers 0, 1 and 5 and the reading layers 2-4; its
+    # indexer keeps sixteen keys, so the ranking is read at probe lengths.
+    spec(
+        "hy4-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "hy_v4",
+        layers = 6,
+        vocab = 120832,
+        hidden = 6144,
+        dense_layers = 1,
+        heads = 64,
+        q_lora_rank = 2048,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 192,
+        qk_rope_head_dim = 64,
+        v_head_dim = 256,
+        theta = 10000000.0,
+        index_heads = 32,
+        index_head_dim = 128,
+        index_top_k = 16,
+        index_norm_eps = 1e-6,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        dense_inter = 18432,
+        experts = 16,
+        top_k = 8,
+        moe_inter = 2048,
+        shared_inter = 2048,
+        renorm = True,
+        scaling = 2.827,
+        swiglu_limit = 10.0,
+        norm_eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.u4g64], kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.mxfp8a8g32, kv = dtype.bf16),
+        ],
+    ),
+]
+
+# Submodules: hyper-connection stream gates and collapse, lightning indexer,
+# gated latent attention with per-head sinks, routed SwiGLU MoE, decoder layer,
+# and optional MTP draft head.
+
+def hc_mix(c):
+    """A sublayer's mix over `streams` streams `hidden` wide: the pre and post
+    logits a projection of the normed streams scores, scaled and biased; no
+    combine."""
+    width = 2 * c.streams
+    s = struct(
+        scale = weight([2], dtype.f32),
+        base = weight([width], dtype.f32),
+        dynamic = linear(c.streams * c.hidden, width, dtype.f32),
+    )
+
+    def forward(s, streams):
+        normed = hc_rmsnorm_f32(streams, c.norm_eps)
+        return hc_gates_independent(
+            hc_project(normed, s.dynamic, c.streams),
+            streams,
+            s.scale,
+            s.base,
+            c.streams,
+            c.gate_eps,
+            c.alpha,
+        )
+
+    return module(s, forward)
+
+def hc_head(c):
+    """The trunk's collapse of its streams into one row."""
+    s = struct(
+        scale = weight([1], dtype.f32),
+        base = weight([c.streams], dtype.f32),
+        dynamic = linear(c.streams * c.hidden, c.streams, dtype.f32),
+    )
+
+    def forward(s, streams):
+        normed = hc_rmsnorm_f32(streams, c.norm_eps)
+        mixed = hc_project(normed, s.dynamic, c.streams)
+        return hc_collapse(mixed, streams, s.scale, s.base, c.streams, c.gate_eps)
+
+    return module(s, forward)
+
+def indexer(c, proj, weights, keys):
+    """Lightning indexer picking the `index_top_k` keys each query reads. The
+    checkpoint turns the last `rope_dim` of each head; the reader moves them
+    first."""
+    index_width = c.index_heads * c.index_head_dim
+    rope_dim = c.qk_rope_head_dim
+    s = struct(
+        wq_b = linear(c.q_lora_rank, index_width, proj),
+        wk = linear(c.hidden, c.index_head_dim, proj),
+        weights_proj = linear(c.hidden, c.index_heads, weights),
+        k_norm = layernorm(c.index_head_dim, eps = c.index_norm_eps),
+        keys = keys,
+    )
+
+    def forward(s, x, q_a, inputs, positions):
+        cached = inputs.kv(s.keys)
+        k = index_rope(s.k_norm(s.wk(x)), positions, 1, c.index_head_dim, rope_dim, c.theta)
+        ops.attn.index_kv_append(k, cached, inputs.write_page(s.keys), inputs.write_offset(s.keys))
+        q = index_rope(s.wq_b(q_a), positions, c.index_heads, c.index_head_dim, rope_dim, c.theta)
+        scores = s.weights_proj(x)
+        return ops.attn.index_topk(q, scores, cached, c.index_heads, c.index_head_dim, c.index_top_k, 1)
+
+    return module(s, forward)
+
+def attention(c, proj, kv, ix = None, kept_dt = None, adapted = False):
+    """Gated latent attention, its projections in `proj`, its latent rows the
+    state `kv`; `ix` ranks its keys, or with none it reads the last ranking.
+    Its latent up-projection and gate are at `kept_dt`, or `proj`."""
+    kept_dt = kept_dt or proj
+    qk_head_dim = c.qk_nope_head_dim + c.qk_rope_head_dim
+    v_width = c.heads * c.v_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
+    rope_dim = c.qk_rope_head_dim
+    o_proj = linear(v_width, c.hidden, proj)
+    s = struct(
+        q_a_proj = linear(c.hidden, c.q_lora_rank, proj),
+        q_a_norm = rmsnorm(c.q_lora_rank, eps = c.norm_eps),
+        q_b_proj = linear(c.q_lora_rank, c.heads * qk_head_dim, proj),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, proj),
+        kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
+        kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), kept_dt),
+        gate = linear(c.hidden, v_width, kept_dt),
+        sink = weight([c.heads], dtype.f32),
+        o_proj = lora(o_proj) if adapted else o_proj,
+        kv = kv,
+        indexer = ix,
+    )
+
+    def forward(s, x, inputs, positions, selection = None, prefill_only = False):
+        pages = inputs.kv(s.kv)
+        write_page = inputs.write_page(s.kv)
+        write_offset = inputs.write_offset(s.kv)
+
+        q_a = s.q_a_norm(s.q_a_proj(x))
+        q_b = s.q_b_proj(q_a)
+        kv_a = s.kv_a_proj(x)
+
+        if s.indexer != None:
+            selection = s.indexer(x, q_a, inputs, positions)
+        elif selection == None:
+            fail("a layer reading the last ranking follows no layer that ranked")
+
+        kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
+        kv_c = s.kv_a_norm(kv_c_raw)
+        k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.partial(rope_dim))
+        ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
+
+        q_nope, q_pe = ops.attn.mla_split_q_b(q_b, c.heads, c.qk_nope_head_dim, rope_dim)
+        q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.partial(rope_dim))
+        q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+
+        # The picked keys, the sinks folded in once over both kinds of lane.
+        scored = attend_mla(
+            q, q_pe, inputs, s.kv, c.heads, c.kv_lora_rank, sm_scale,
+            selection = selection, sinks = s.sink, prefill_only = prefill_only,
+        )
+
+        o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+        o = gate_sigmoid_mul(o, s.gate(x))
+        return s.o_proj(o), selection
+
+    return module(s, forward)
+
+def hy4_moe(c, proj, banks_dt):
+    """Routed clamped-SwiGLU experts (stacked `gate_up`) behind a biased sigmoid
+    router, beside a shared expert."""
+    return moe(
+        c.hidden, c.moe_inter, c.experts, c.top_k, banks_dt,
+        score = routing.sigmoid(renormalize = c.renorm, scaling = c.scaling),
+        bias = True,
+        packed = True,
+        limit = c.swiglu_limit,
+        shared = swiglu(c.hidden, c.shared_inter, proj),
+    )
+
+def decoder_layer(l, c, proj, weights, experts_dt, kv, keys):
+    """Hyper-connected MLA decoder layer: gated latent attention (LoRA-adapted)
+    and dense or routed SwiGLU MLP folded across four residual streams."""
+    ix = indexer(c, proj, weights, keys) if keys != None else None
+    mlp = swiglu(c.hidden, c.dense_inter, proj) if l < c.dense_layers else hy4_moe(c, proj, experts_dt)
+    s = struct(
+        attn_mix = hc_mix(c),
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(c, proj, kv, ix = ix, kept_dt = weights, adapted = True),
+        mlp_mix = hc_mix(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = mlp,
+    )
+
+    def forward(s, carried, inputs, positions):
+        streams, selection = carried
+        x, post_mix, comb_mix = s.attn_mix(streams)
+        x = s.attn_norm(x)
+        o, selection = s.attn(x, inputs, positions, selection)
+        streams = hc_fold(o, streams, post_mix, comb_mix)
+
+        x, post_mix, comb_mix = s.mlp_mix(streams)
+        x = s.mlp_norm(x)
+        streams = hc_fold(s.mlp(x), streams, post_mix, comb_mix)
+        return streams, selection
+
+    return module(s, forward)
+
+def mtp_drafter(c, proj, weights, draft_dt, kv, keys):
+    """Multi-token prediction draft head over trunk hidden states and logits."""
+    s = struct(
+        enorm = rmsnorm(c.hidden, eps = c.norm_eps),
+        hnorm = rmsnorm(c.hidden, eps = c.norm_eps),
+        e_proj = linear(c.hidden, c.hidden),
+        h_proj = linear(c.hidden, c.hidden),
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(c, proj, kv, ix = indexer(c, proj, weights, keys), kept_dt = weights),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = hy4_moe(c, proj, draft_dt),
+        norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, inputs, hidden, positions, logits, embed, head):
+        drafted = inputs.on(fact.drafts)
+        hidden = hidden.on(fact.drafts)
+        positions = positions.on(fact.drafts)
+        token = ops.sampling.argmax([logits.on(fact.drafts)])
+
+        e = s.enorm(embed(token))
+        h = s.hnorm(hidden)
+        fused = residual_add(s.e_proj(e), s.h_proj(h))
+        o, _ = s.attn(s.attn_norm(fused), drafted, positions, prefill_only = True)
+        r = residual_add(o, fused)
+        r = residual_add(s.mlp(s.mlp_norm(r)), r)
+        proposal = ops.linear.lm_head(s.norm(r), head)
+        output("mtp.logits", proposal)
+        output("mtp.drafts", ops.sampling.argmax([proposal]))
+        draft_depth(1)
+
+    return module(s, forward)
+
+# Root model: Hy4-preview language model.
+
+def model(c, deploy):
+    if deploy.drafter == "mtp":
+        if len(deploy.weights) != 3:
+            fail("{} with its draft head stores its weights, experts and draft experts at a dtype each, not {}".format(c.id, deploy.weights))
+        weights, experts_dt, draft = deploy.weights
+    elif len(deploy.weights) == 1:
+        weights, experts_dt = deploy.weights[0], deploy.weights[0]
+        draft = None
+    else:
+        if len(deploy.weights) != 2:
+            fail("{} stores its weights and its experts at one dtype or a dtype each, not {}".format(c.id, deploy.weights))
+        weights, experts_dt = deploy.weights
+        draft = None
+
+    # The FP8 release as it ships (modelopt's MXFP8): projections and experts
+    # e4m3 under one e8m0 a 1x32 block of each row, against e4m3 activations
+    # in 1x32 blocks; what it keeps bf16 (tables, gate, the indexer's weights)
+    # and the latent's up-projection (the absorbs read it as bf16) at bf16.
+    proj = weights
+    if weights == dtype.mxfp8a8g32:
+        weights = dtype.bf16
+
+    # An attention's latent rows: the latent and its rotated dims a token, as
+    # vLLM's standard fp8 rows (a byte a dim, one plane) on an e4m3 kv. The
+    # index keys stay at bf16 there.
+    fp8 = deploy.kv == dtype.e4m3
+    latent = lambda: (state([tokens, c.kv_lora_rank + c.qk_rope_head_dim], kv_rows.fp8) if fp8
+                      else state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], deploy.kv))
+    index_keys = lambda: state([tokens, c.index_head_dim], dtype.bf16 if fp8 else deploy.kv)
+    # Whether layer `l` ranks its own keys ("full") or reads the last ranking
+    # ("shared"): the first, then every fourth from the second.
+    ranks = lambda l: l == 0 or (l - 1) % 4 == 0
+
+    n_layers = deploy.layers or c.layers
+    s = struct(
+        embed = embed(c.vocab, c.hidden, weights),
+        head = linear(c.hidden, c.vocab, weights),
+        hc_head = hc_head(c),
+        layers = [
+            decoder_layer(l, c, proj, weights, experts_dt, latent(), index_keys() if ranks(l) else None)
+            for l in range(n_layers)
+        ],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mtp = mtp_drafter(c, proj, weights, draft, latent(), index_keys()) if draft != None else None,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        streams = hc_expand(s.embed(inputs.tokens()), c.streams)
+
+        carried = (streams, None)
+        for layer in s.layers:
+            carried = layer(carried, inputs, positions)
+        streams, _ = carried
+
+        y = s.hc_head(streams)
+        y = ops.gather.rows(y, inputs.readout_rows())
+        x = s.final_norm(y)
+        logits = ops.linear.lm_head(x, s.head)
+
+        if s.mtp != None:
+            s.mtp(inputs, x, positions, logits, s.embed, s.head)
+        output("logits", logits)
+
+    return module(s, forward)
+
+# How a Hy4-preview checkpoint is laid out: transformers' names, the routed
+# bank stacked on dim 0, the MTP head as `model.mtp_layers.0`. The checkpoint
+# turns its rope dims in interleaved pairs: the reader moves each pair's
+# halves apart so the attention turns them as halves, and moves the indexer's
+# rope dims (the last of each head) first, where its kernels turn them.
+# Hy4-preview-FP8 (modelopt's MXFP8) stores its projections and experts e4m3
+# beside `*.weight_scale` (`*_scale` beside a stacked bank), one e8m0 a 1x32
+# block of each row; a row gather takes each row's exponents with it.
+
+def checkpoints(m):
+    c = m.spec
+
+    def halved(width):
+        """The interleaved pairs of a `width`-wide rope part, as halves."""
+        return [2 * i for i in range(width // 2)] + [2 * i + 1 for i in range(width // 2)]
+
+    def q_b_rows():
+        """`q_b_proj`'s rows with each head's rope part as halves."""
+        per = c.qk_nope_head_dim + c.qk_rope_head_dim
+        rows = []
+        for h in range(c.heads):
+            base = h * per
+            rows += [base + i for i in range(c.qk_nope_head_dim)]
+            rows += [base + c.qk_nope_head_dim + j for j in halved(c.qk_rope_head_dim)]
+        return rows
+
+    def kv_a_rows():
+        """`kv_a_proj_with_mqa`'s rows with the rope part as halves."""
+        return list(range(c.kv_lora_rank)) + [c.kv_lora_rank + j for j in halved(c.qk_rope_head_dim)]
+
+    def rope_first(heads, head_dim, rope_dim):
+        """An indexer projection's rows with each head's rope dims first."""
+        rows = []
+        for h in range(heads):
+            base = h * head_dim
+            rows += [base + head_dim - rope_dim + i for i in range(rope_dim)]
+            rows += [base + i for i in range(head_dim - rope_dim)]
+        return rows
+
+    def read_attention(reads, a, at):
+        read_weight(reads, a.q_a_proj, [at("self_attn.q_a_proj.weight")], quantized = "read")
+        reads.read(a.q_a_norm.w, at("self_attn.q_a_layernorm.weight"))
+        read_weight(reads, a.q_b_proj, [at("self_attn.q_b_proj.weight")], rows = q_b_rows(), quantized = "read")
+        read_weight(
+            reads,
+            a.kv_a_proj,
+            [at("self_attn.kv_a_proj_with_mqa.weight")],
+            rows = kv_a_rows(),
+            quantized = "read",
+        )
+        reads.read(a.kv_a_norm.w, at("self_attn.kv_a_layernorm.weight"))
+        read_weight(reads, a.kv_b_proj, at("self_attn.kv_b_proj.weight"), quantized = "widen")
+        reads.read(a.gate, at("self_attn.linear_gate.weight"))
+        read_weight(reads, a.o_proj, [at("self_attn.o_proj.weight")], quantized = "read")
+        reads.read(a.sink, at("self_attn.learnable_sink_param"))
+        ix = a.indexer
+        if ix == None:
+            return
+        one = rope_first(1, c.index_head_dim, c.qk_rope_head_dim)
+        read_weight(
+            reads,
+            ix.wq_b,
+            [at("self_attn.indexer.wq_b.weight")],
+            rows = rope_first(c.index_heads, c.index_head_dim, c.qk_rope_head_dim),
+            quantized = "read",
+        )
+        read_weight(reads, ix.wk, [at("self_attn.indexer.wk.weight")], rows = one, quantized = "read")
+        reads.read(ix.weights_proj, at("self_attn.indexer.weights_proj.weight"))
+        reads.read_expr(ix.k_norm.w, src(at("self_attn.indexer.k_norm.weight")).gather(0, one))
+        reads.read_expr(ix.k_norm.bias, src(at("self_attn.indexer.k_norm.bias")).gather(0, one))
+
+    def read_moe(reads, f, at):
+        reads.read(f.router, at("mlp.gate.weight"))
+        reads.read(f.bias, at("mlp.gate.e_score_correction_bias"))
+        for w, name in [(f.gate_up, at("mlp.experts.gate_up_proj")), (f.down, at("mlp.experts.down_proj"))]:
+            if kept(w):
+                stacked_bank(reads, w, name)
+            else:
+                reads.read(w, name)
+        read_weight(reads, f.shared.gate, [at("mlp.shared_experts.gate_proj.weight")], quantized = "read")
+        read_weight(reads, f.shared.up, [at("mlp.shared_experts.up_proj.weight")], quantized = "read")
+        read_weight(reads, f.shared.down, [at("mlp.shared_experts.down_proj.weight")], quantized = "read")
+
+    def read(reads, m):
+        reads.read(m.embed, "model.embed_tokens.weight")
+        reads.read(m.final_norm.w, "model.norm.weight")
+        reads.read(m.head, "lm_head.weight")
+        reads.read(m.hc_head.dynamic, "model.hc_head.hc_head_fn")
+        reads.read(m.hc_head.scale, "model.hc_head.hc_head_scale")
+        reads.read(m.hc_head.base, "model.hc_head.hc_head_base")
+        for l, layer in enumerate(m.layers):
+            at = lambda tail: "model.layers.{}.{}".format(l, tail)
+            for x, hc in [(layer.attn_mix, "hc_attn_layer"), (layer.mlp_mix, "hc_mlp_layer")]:
+                reads.read(x.dynamic, at(hc + ".hc_pre.hc_fn"))
+                reads.read(x.scale, at(hc + ".hc_pre.hc_scale"))
+                reads.read(x.base, at(hc + ".hc_pre.hc_base"))
+            reads.read(layer.attn_norm.w, at("input_layernorm.weight"))
+            reads.read(layer.mlp_norm.w, at("post_attention_layernorm.weight"))
+            read_attention(reads, layer.attn, at)
+            f = layer.mlp
+            if hasattr(f, "router"):
+                read_moe(reads, f, at)
+            else:
+                read_weight(reads, f.gate, [at("mlp.gate_proj.weight")], quantized = "read")
+                read_weight(reads, f.up, [at("mlp.up_proj.weight")], quantized = "read")
+                read_weight(reads, f.down, [at("mlp.down_proj.weight")], quantized = "read")
+
+        mtp = m.mtp
+        if mtp == None:
+            return
+        at = lambda tail: "model.mtp_layers.0." + tail
+        reads.read(mtp.enorm.w, at("enorm.weight"))
+        reads.read(mtp.hnorm.w, at("hnorm.weight"))
+        reads.read_expr(mtp.e_proj, src(at("eh_proj.weight")).slice(1, 0, c.hidden))
+        reads.read_expr(mtp.h_proj, src(at("eh_proj.weight")).slice(1, c.hidden, c.hidden))
+        reads.read(mtp.attn_norm.w, at("input_layernorm.weight"))
+        reads.read(mtp.mlp_norm.w, at("post_attention_layernorm.weight"))
+        reads.read(mtp.norm.w, at("final_layernorm.weight"))
+        read_attention(reads, mtp.attn, at)
+        read_moe(reads, mtp.mlp, at)
+
+    return [checkpoint("hf", extra = read)]

@@ -140,8 +140,6 @@ def layer(c, proj, experts_dt, kv):
 
 def model(c, deploy):
     r = roles(deploy, "proj", "experts")
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(c.id))
     n_layers = deploy.layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden),

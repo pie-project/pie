@@ -1,0 +1,313 @@
+# GPT-NeoX / Pythia (`EleutherAI/pythia-70m`, `-410m`, `-1b`, `-2.8b`, `-6.9b`,
+# `-12b`, `EleutherAI/gpt-neox-20b`): pre-LayerNorm parallel attention + exact
+# GELU MLP residual blocks (`y + attn(ln1(y)) + mlp(ln2(y))`), partial RoPE
+# (`rotary_pct = 0.25`, `theta = 10000.0`), untied `embed_out`, and per-head
+# interleaved HF QKV weights (`[heads, 3, head_dim, hidden]`) un-interleaved at
+# import time.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "pad_heads", "residual_add")
+load("//lib/nn.poem", "layernorm")
+
+TEMPLATE = template("raw", stop = ["<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "pythia-70m",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt_neox",
+        layers = 6,
+        vocab = 50304,
+        hidden = 512,
+        heads = 8,
+        head_dim = 64,
+        rotary_dim = 16,
+        inter = 2048,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "pythia-410m",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt_neox",
+        layers = 24,
+        vocab = 50304,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        rotary_dim = 16,
+        inter = 4096,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "pythia-1b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt_neox",
+        layers = 16,
+        vocab = 50304,
+        hidden = 2048,
+        heads = 8,
+        head_dim = 256,
+        rotary_dim = 64,
+        inter = 8192,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "pythia-2.8b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt_neox",
+        layers = 32,
+        vocab = 50304,
+        hidden = 2560,
+        heads = 32,
+        head_dim = 80,
+        rotary_dim = 20,
+        inter = 10240,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "pythia-6.9b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt_neox",
+        layers = 32,
+        vocab = 50304,
+        hidden = 4096,
+        heads = 32,
+        head_dim = 128,
+        rotary_dim = 32,
+        inter = 16384,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "pythia-12b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt_neox",
+        layers = 36,
+        vocab = 50304,
+        hidden = 5120,
+        heads = 40,
+        head_dim = 128,
+        rotary_dim = 32,
+        inter = 20480,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "gpt-neox-20b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt_neox",
+        layers = 44,
+        vocab = 50432,
+        hidden = 6144,
+        heads = 64,
+        head_dim = 96,
+        rotary_dim = 24,
+        inter = 24576,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "gpt-neox-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gpt_neox",
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        rotary_dim = 16,
+        inter = 1024,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: GPT-NeoX partial-RoPE attention (with head padding when head_dim
+# is not in {64, 128, 256}), exact GELU MLP, and parallel-residual layer.
+
+def padded_head_dim(hd):
+    for target in (64, 128, 256):
+        if hd <= target:
+            return target
+    return hd
+
+def neox_attention(c, proj, dense_dt, kv):
+    hd = c.head_dim
+    phd = padded_head_dim(hd)
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qkv = linear(c.hidden, 3 * c.hidden, proj, bias = dense_dt),
+        dense = linear(c.hidden, c.hidden, proj, bias = dense_dt),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions):
+        q, k, v = ops.gather.split_qkv(s.qkv(x), c.hidden, c.hidden)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        if phd != hd:
+            q = pad_heads(q, c.heads, hd, phd)
+            k = pad_heads(k, c.heads, hd, phd)
+            v = pad_heads(v, c.heads, hd, phd)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.heads, c.heads, phd, sm_scale, mask = True)
+        if phd != hd:
+            o, _ = ops.gather.split_heads(o, c.heads, hd, phd - hd)
+        return s.dense(o)
+
+    return module(s, forward)
+
+def neox_mlp(c, proj, dense_dt):
+    s = struct(
+        dense_h_to_4h = linear(c.hidden, c.inter, proj, bias = dense_dt),
+        dense_4h_to_h = linear(c.inter, c.hidden, proj, bias = dense_dt),
+    )
+
+    def forward(s, x):
+        return s.dense_4h_to_h(ops.elemwise.gelu(s.dense_h_to_4h(x), False))
+
+    return module(s, forward)
+
+def decoder_layer(c, proj, dense_dt, kv):
+    s = struct(
+        input_layernorm = layernorm(c.hidden, dense_dt, eps = c.eps),
+        post_attention_layernorm = layernorm(c.hidden, dense_dt, eps = c.eps),
+        attn = neox_attention(c, proj, dense_dt, kv),
+        mlp = neox_mlp(c, proj, dense_dt),
+    )
+
+    def forward(s, y, inputs, positions):
+        a = s.attn(s.input_layernorm(y), inputs, positions)
+        m = s.mlp(s.post_attention_layernorm(y))
+        return residual_add(m, residual_add(a, y))
+
+    return module(s, forward)
+
+# Root model: GPT-NeoX / Pythia causal language model.
+
+def model(c, deploy):
+    proj = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj)
+    phd = padded_head_dim(c.head_dim)
+    kv = lambda: state([tokens, 2, c.heads, phd], deploy.kv)
+    n_layers = deploy.layers or c.layers
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden),
+        layers = [decoder_layer(c, proj, dense_dt, kv()) for _ in range(n_layers)],
+        final_layer_norm = layernorm(c.hidden, dense_dt, eps = c.eps),
+        head = linear(c.hidden, c.vocab),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_layer_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face GPT-NeoX safetensors under `gpt_neox.*` and
+# `embed_out.weight`, un-interleaving per-head `[heads, 3, head_dim]` QKV
+# weights and biases into contiguous `[Q | K | V]`.
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def uninterleave(name):
+        hd = c.head_dim
+        return concat(0, [src(name).slice(0, (h * 3 + slot) * hd, hd) for slot in range(3) for h in range(c.heads)])
+
+    def read(reads, m):
+        reads.read(m.embed, "gpt_neox.embed_in.weight")
+        read_ln(reads, m.final_layer_norm, "gpt_neox.final_layer_norm")
+        reads.read(m.head, "embed_out.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "gpt_neox.layers.{}.{}".format(l, leaf)
+            read_ln(reads, w.input_layernorm, n("input_layernorm"))
+            read_ln(reads, w.post_attention_layernorm, n("post_attention_layernorm"))
+            reads.read_expr(w.attn.qkv.w, uninterleave(n("attention.query_key_value.weight")))
+            reads.read_expr(w.attn.qkv.bias, uninterleave(n("attention.query_key_value.bias")))
+            read_b(reads, w.attn.dense, n("attention.dense"))
+            read_b(reads, w.mlp.dense_h_to_4h, n("mlp.dense_h_to_4h"))
+            read_b(reads, w.mlp.dense_4h_to_h, n("mlp.dense_4h_to_h"))
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: (
+                has("gpt_neox.embed_in.weight")
+                and has("gpt_neox.layers.0.attention.query_key_value.weight")
+                and has("embed_out.weight")
+            ),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.heads,
+                "num_hidden_layers": len(m.layers),
+                "intermediate_size": c.inter,
+                "layer_norm_eps": c.eps,
+                "rotary_emb_base": c.theta,
+            },
+            extra = read,
+        ),
+    ]

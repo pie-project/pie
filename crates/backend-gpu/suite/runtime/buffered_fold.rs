@@ -4,7 +4,7 @@
 //! rows it would have folded in the lane's rs buffer; a later fold replaying
 //! them, truncated at any length, leaves the state a plain fold of as many
 //! leaves. Every state a fire advances takes part: the gated-delta layers'
-//! convs and scans, a conv no recurrence reads (the PLE conv of the qwen_4
+//! convs and scans, a conv no recurrence reads (the PLE conv of the qwen4
 //! package, `poem_compiler::rs::Feeds::Alone`), whose state a buffered fire
 //! would otherwise advance past rows a partial fold never takes, and the
 //! PLE's n-gram id window. qwen38-flash-next-micro (gated delta and the PLE)

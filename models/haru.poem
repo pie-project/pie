@@ -139,7 +139,7 @@ def gdn(c, proj_dt, dense_dt):
         delta_state = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
     )
 
-    def forward(s, x, inputs):
+    def forward(s, x, inputs, _positions = None):
         qkv_v = s.conv(s.in_qkv(x), inputs.state(s.conv_state))
         z = s.in_z(x)
         ba = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
@@ -161,7 +161,7 @@ def decoder_layer(l, c, proj_dt, dense_dt, kv_dt, with_adapter):
 
     def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "qg_proj") else s.mixer(x, inputs)
+        o = s.mixer(x, inputs, positions)
         if s.lora != None:
             o = s.lora(x, o)
         y = residual_add(o, y)
@@ -313,8 +313,6 @@ def audio_codec(c):
 # Root model: Haru-4B.
 
 def model(c, deploy):
-    if deploy.drafter != None:
-        fail("{} ships no drafter".format(c.id))
     r = roles(deploy, "proj")
     proj_dt = r.proj
     dense_dt = dtype.bf16 if proj_dt == dtype.u4g64 else proj_dt

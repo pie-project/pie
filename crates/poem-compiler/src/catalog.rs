@@ -781,7 +781,7 @@ impl Tree {
     }
 
     /// This tree with `files` written over it, each named by its path under a
-    /// models directory: `qwen_3_5.poem`, `mimo_v2/model.poem` or `lib/nn.poem`.
+    /// models directory: `qwen35.poem`, `mimo2/model.poem` or `lib/nn.poem`.
     pub fn overlay(
         mut self,
         files: impl IntoIterator<Item = (String, String)>,
@@ -1064,7 +1064,7 @@ mod lb1_tests {
         }
         assert!(
             checked >= 8,
-            "expected both deepseek_v4 and glm_5_next mini deployments across 4 platforms, got {checked}"
+            "expected both deepseek4 and glm5_next mini deployments across 4 platforms, got {checked}"
         );
     }
 
@@ -1072,27 +1072,27 @@ mod lb1_tests {
     fn n2_n4_all_31_packages_trace_desugar_and_check_clean() {
         let deployments_list: &[(&str, &str)] = &[
             (
-                "deepseek_v4",
+                "deepseek4",
                 "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
             ),
             (
-                "diffusion_gemma",
+                "gemma4_diffusion",
                 "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
             ),
-            ("dots_3_note", "dots3-note-mini-bf16-kv-bf16"),
-            ("flux_2", "flux2-mini-bf16-kv-bf16"),
-            ("gemma_4", "gemma4-sim-bf16-kv-bf16"),
-            ("glm_4", "glm47-mini-bf16-kv-bf16"),
-            ("glm_5", "glm53-mini-bf16-kv-bf16"),
-            ("glm_5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
+            ("dots3_note", "dots3-note-mini-bf16-kv-bf16"),
+            ("flux2", "flux2-mini-bf16-kv-bf16"),
+            ("gemma4", "gemma4-sim-bf16-kv-bf16"),
+            ("glm4", "glm47-mini-bf16-kv-bf16"),
+            ("glm5", "glm53-mini-bf16-kv-bf16"),
+            ("glm5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
             ("gpt_oss", "gptoss-20b-mini-bf16-mxfp4-kv-bf16"),
-            ("hunyuan_image_3", "hunyuanimage3-mini-bf16-kv-bf16"),
-            ("hy_4", "hy4-mini-bf16-kv-bf16"),
+            ("hunyuan3_image", "hunyuanimage3-mini-bf16-kv-bf16"),
+            ("hunyuan4", "hy4-mini-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
-            ("llama_3", "llama33-70b-mini-l4-bf16-kv-bf16"),
-            ("ltx_2", "ltx25-mini-bf16-kv-bf16"),
-            ("mimo_v2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
+            ("llama3", "llama33-70b-mini-l4-bf16-kv-bf16"),
+            ("ltx2", "ltx25-mini-bf16-kv-bf16"),
+            ("mimo2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
             ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
             ("minimax_m2", "minimax-m25-e4m3tile128a8-kv-e4m3"),
             ("minimax_m3", "minimax-m3-mxfp8a8g32-kv-bf16"),
@@ -1102,56 +1102,93 @@ mod lb1_tests {
                 "nemotron_h",
                 "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
             ),
-            ("qwen_3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
-            ("qwen_3_dense", "qwen3-sim-bf16-kv-bf16"),
-            ("qwen_3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
-            ("qwen_3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
-            ("qwen_3_5", "qwen35-122b-a10b-mini-bf16-kv-bf16"),
-            ("qwen_4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
-            ("wan_2", "wan22-mini-d128-bf16-kv-bf16"),
+            ("qwen3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
+            ("qwen3", "qwen3-sim-bf16-kv-bf16"),
+            ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
+            ("qwen3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
+            ("qwen35", "qwen35-122b-a10b-mini-bf16-kv-bf16"),
+            ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
+            ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
             ("z_image", "z-image-mini-bf16-kv-bf16"),
             ("ergo", "ergo-mini-bf16-kv-bf16"),
-            ("minicpm_5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
-            ("infix_v1", "infix-v1-mini-bf16-kv-bf16"),
-            ("gigachat_4", "gigachat4-mini-bf16-kv-bf16"),
-            ("ernie_5", "ernie55-flash-mini-bf16-kv-bf16"),
+            ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
+            ("infix1", "infix-v1-mini-bf16-kv-bf16"),
+            ("gigachat4", "gigachat4-mini-bf16-kv-bf16"),
+            ("ernie5", "ernie55-flash-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
             ("haru", "haru-4b-mini-bf16-kv-bf16"),
-            ("fish_drama_3", "fish-drama3-mini-bf16-kv-bf16"),
-            ("flux_3", "flux3-klein-mini-bf16-kv-bf16"),
+            ("fish_drama3", "fish-drama3-mini-bf16-kv-bf16"),
+            ("flux3", "flux3-klein-mini-bf16-kv-bf16"),
             ("qwen_image", "qwen-image-2.1-mini-bf16-kv-bf16"),
             ("kandinsky_sr", "kandinsky-imagesr-2.0-mini-bf16-kv-bf16"),
-            ("cohere_asr", "cohere-transcribe-mini-bf16-kv-bf16"),
+            ("cohere_transcribe", "cohere-transcribe-mini-bf16-kv-bf16"),
             ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
-            ("zonos_3", "zonos3-sim-bf16-kv-bf16"),
-            ("bert_embed", "bert-embed-mini-bf16-kv-bf16"),
+            ("zonos3", "zonos3-sim-bf16-kv-bf16"),
+            ("bert", "bert-embed-mini-bf16-kv-bf16"),
             ("chatterbox", "chatterbox-mini-bf16-kv-bf16"),
-            ("deepseek_v3", "deepseek-v3-mini-bf16-kv-bf16"),
+            ("deepseek3", "deepseek-v3-mini-bf16-kv-bf16"),
             ("f5_tts", "f5-tts-mini-bf16-kv-bf16"),
-            ("florence_2", "florence2-mini-bf16-kv-bf16"),
-            ("flux_1", "flux1-mini-bf16-kv-bf16"),
-            ("gemma_3", "gemma3-mini-bf16-kv-bf16"),
+            ("florence2", "florence2-mini-bf16-kv-bf16"),
+            ("flux1", "flux1-mini-bf16-kv-bf16"),
+            ("gemma3", "gemma3-mini-bf16-kv-bf16"),
             ("kokoro", "kokoro-mini-bf16-kv-bf16"),
-            ("krea_2", "krea2-mini-bf16-kv-bf16"),
-            ("llama_4", "llama4-mini-bf16-kv-bf16"),
-            ("mistral_3", "mistral3-mini-bf16-kv-bf16"),
-            ("moondream_2", "moondream2-mini-bf16-kv-bf16"),
+            ("krea2", "krea2-mini-bf16-kv-bf16"),
+            ("llama4", "llama4-mini-bf16-kv-bf16"),
+            ("mistral3", "mistral3-mini-bf16-kv-bf16"),
+            ("moondream2", "moondream2-mini-bf16-kv-bf16"),
             ("nomic_embed", "nomic-embed-mini-bf16-kv-bf16"),
             ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
             ("p_image", "p-image-mini-bf16-kv-bf16"),
             ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
             ("parakeet", "parakeet-mini-bf16-kv-bf16"),
-            ("phi_4", "phi4-mini-sim-bf16-kv-bf16"),
-            ("qwen_2_5_vl", "qwen25-vl-mini-bf16-kv-bf16"),
-            ("qwen_3_embed", "qwen3-embed-mini-bf16-kv-bf16"),
-            ("qwen_3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
-            ("qwen_2_5", "qwen25-mini-bf16-kv-bf16"),
+            ("phi4", "phi4-mini-sim-bf16-kv-bf16"),
+            ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
+            ("qwen3_embed", "qwen3-embed-mini-bf16-kv-bf16"),
+            ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
+            ("qwen25", "qwen25-mini-bf16-kv-bf16"),
             ("sdxl", "sdxl-mini-bf16-kv-bf16"),
             ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
-            ("voxcpm_2", "voxcpm2-mini-bf16-kv-bf16"),
+            ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
-            ("xlm_roberta_embed", "xlm-roberta-embed-mini-bf16-kv-bf16"),
+            ("xlm_roberta", "xlm-roberta-embed-mini-bf16-kv-bf16"),
+            ("chronos", "chronos-mini-bf16-kv-bf16"),
+            ("clip", "clip-mini-bf16-kv-bf16"),
+            ("csm", "csm-mini-bf16-kv-bf16"),
+            ("depth_anything2", "depth-anything2-mini-bf16-kv-bf16"),
+            ("dino2", "dino2-mini-bf16-kv-bf16"),
+            ("dino3", "dino3-mini-bf16-kv-bf16"),
+            ("esm2", "esm2-mini-bf16-kv-bf16"),
+            ("esm_c", "esm-c-mini-bf16-kv-bf16"),
+            ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
+            ("mimi", "mimi-mini-bf16-kv-bf16"),
+            ("modernbert", "modernbert-mini-bf16-kv-bf16"),
+            ("moonshine", "moonshine-mini-bf16-kv-bf16"),
+            ("owl2", "owl2-mini-bf16-kv-bf16"),
+            ("pi0", "pi0-mini-bf16-kv-bf16"),
+            ("sam2", "sam2-mini-bf16-kv-bf16"),
+            ("sd35", "sd35-mini-bf16-kv-bf16"),
+            ("siglip2", "siglip2-mini-bf16-kv-bf16"),
+            ("smolvla", "smolvla-mini-bf16-kv-bf16"),
+            ("stable_audio", "stable-audio-mini-bf16-kv-bf16"),
+            ("t5", "t5-mini-bf16-kv-bf16"),
+            ("timesfm2", "timesfm2-mini-bf16-kv-bf16"),
+            ("vggt", "vggt-mini-bf16-kv-bf16"),
+            ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
+            ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
+            ("bart", "bart-mini-bf16-kv-bf16"),
+            ("convnext", "convnext-mini-bf16-kv-bf16"),
+            ("falcon1", "falcon1-mini-bf16-kv-bf16"),
+            ("gemma2", "gemma2-mini-bf16-kv-bf16"),
+            ("gpt2", "gpt2-mini-bf16-kv-bf16"),
+            ("gpt_neox", "gpt-neox-mini-bf16-kv-bf16"),
+            ("llama1", "llama1-mini-bf16-kv-bf16"),
+            ("llama2", "llama2-mini-bf16-kv-bf16"),
+            ("mistral1", "mistral1-mini-bf16-kv-bf16"),
+            ("mixtral", "mixtral-mini-bf16-kv-bf16"),
+            ("phi2", "phi2-mini-bf16-kv-bf16"),
+            ("sd15", "sd15-mini-bf16-kv-bf16"),
+            ("vit", "vit-mini-bf16-kv-bf16"),
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
         let mut w = ztensor::Writer::create(&tmp_zt).expect("create dummy ztensor");
@@ -1182,17 +1219,17 @@ mod lb1_tests {
                 );
             }
         }
-        // Also verify `qwen_3_6_bonsai` (schema = []).
+        // Also verify `qwen36_bonsai` (schema = []).
         let mut bonsai_trace = trace_of(
             "qwen36-27b-bonsai",
             Dtype::Bf16,
             Dtype::Bf16,
             Platform::Cuda,
         );
-        poem_ir::check(&bonsai_trace).expect("raw trace check qwen_3_6_bonsai");
+        poem_ir::check(&bonsai_trace).expect("raw trace check qwen36_bonsai");
         crate::regime::desugar_with_defaults(&mut bonsai_trace, &[])
-            .expect("desugar qwen_3_6_bonsai");
-        poem_ir::check(&bonsai_trace).expect("desugared trace check qwen_3_6_bonsai");
+            .expect("desugar qwen36_bonsai");
+        poem_ir::check(&bonsai_trace).expect("desugared trace check qwen36_bonsai");
         if let Err(poem::import::Error::Illegible { detail, .. }) = import_of(
             "qwen36-27b-bonsai",
             Dtype::Bf16,
@@ -1204,7 +1241,7 @@ mod lb1_tests {
                 !detail.contains("Traceback")
                     && !detail.contains("has no attribute")
                     && !detail.contains("not found"),
-                "checkpoints(m) Starlark error in `qwen_3_6_bonsai`: {detail}"
+                "checkpoints(m) Starlark error in `qwen36_bonsai`: {detail}"
             );
         }
         let _ = std::fs::remove_file(&tmp_zt);
@@ -1231,29 +1268,41 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            74,
-            "expected 74 single-file model packages in models/"
+            111,
+            "expected 111 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
         for path in &files {
             let name = path.file_name().unwrap().to_str().unwrap();
             let stem = name.strip_suffix(".poem").unwrap();
-            // Article 1.1b: canonical lowercase snake_case `<family>[_<version>][_<variant>].poem`;
-            // version digits must be underscore-separated from multi-letter words (no `qwen3`, `dots3`).
+            // Article 1.1b: unified `{family}{gen}[_{qualifier}].poem` grammar:
+            // lowercase ASCII, digits, and `_` only (no dots, no empty segments);
+            // generation numbers attach directly to their family without `_`, `.`, or `v`
+            // (no bare-digit `_` segments like `gemma_3`, no `_v\d+` segments like
+            // `deepseek_v4`/`mimo_v2`, and no zero-suffix-default tags `_dense`/`_base`/`_llm`),
+            // while `_` separates compound proper names (`gpt_oss`, `fish_drama3`),
+            // letter+digit sub-series (`kimi_k3`, `minimax_m3`, `f5_tts`), and
+            // trailing disambiguating qualifiers (`qwen3_vl`, `glm5_next`, `gemma4_diffusion`).
+            let tokens: Vec<&str> = stem.split('_').collect();
+            let has_v_gen = |tok: &str| {
+                let prefix = tok.trim_end_matches(|c: char| c.is_ascii_digit());
+                prefix.len() < tok.len() && prefix.ends_with('v')
+            };
             let canonical_tokens = !stem.is_empty()
-                && stem.split('_').all(|tok| {
+                && !stem.contains('.')
+                && tokens.iter().all(|tok| {
                     !tok.is_empty()
                         && tok
                             .bytes()
                             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                        && !(tok.len() > 2
-                            && tok.bytes().take_while(u8::is_ascii_lowercase).count() >= 2
-                            && tok.bytes().last().is_some_and(|b| b.is_ascii_digit()))
+                        && !tok.bytes().all(|b| b.is_ascii_digit())
+                        && !has_v_gen(tok)
+                        && !matches!(*tok, "dense" | "base" | "llm")
                 });
             if !canonical_tokens {
                 violations.push(format!(
-                    "{name}: non-canonical package filename (use underscore-separated snake_case, e.g. `qwen_3_dense.poem`)"
+                    "{name}: invalid package filename (use `{{family}}{{gen}}[_qualifier].poem`, e.g. `deepseek4.poem`, `dino2.poem`, `qwen3.poem`, `gemma4_diffusion.poem`; no `_vN`/`vN`, bare-digit segments, dots, or `_dense`/`_base`/`_llm` suffixes)"
                 ));
             }
             let text = std::fs::read_to_string(path).expect("read model file");

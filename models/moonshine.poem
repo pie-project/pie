@@ -1,0 +1,328 @@
+# Moonshine (`UsefulSensors/moonshine-base`, `UsefulSensors/moonshine-tiny`):
+# 3-layer strided Conv1d raw-waveform stem (k=127/s=64 + tanh + GroupNorm(1) +
+# k=7/s=3 + GELU + k=3/s=2 + GELU) + bidirectional pre-LN Transformer encoder
+# with partial RoPE & GELU FFN + causal pre-LN Transformer decoder with partial
+# RoPE self-attention, encoder cross-attention, SwiGLU FFN, and tied LM head.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "pad_heads", "residual_add")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "conv3d", "layernorm")
+
+TEMPLATE = template("chatml", stop = ["</s>"])
+TOKENIZER = tokenizer(markers = [["<s>", "</s>"]])
+
+SPECS = [
+    spec(
+        "moonshine-base",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "moonshine",
+        layers = 8,
+        vocab = 32768,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+        ],
+        d_model = 416,
+        heads = 8,
+        head_dim = 52,
+        pad_head_dim = 64,
+        rotary_dim = 32,
+        ffn = 1664,
+        enc_layers = 8,
+        dec_layers = 8,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    spec(
+        "moonshine-tiny",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "moonshine",
+        layers = 6,
+        vocab = 32768,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+        ],
+        d_model = 288,
+        heads = 8,
+        head_dim = 36,
+        pad_head_dim = 64,
+        rotary_dim = 32,
+        ffn = 1152,
+        enc_layers = 6,
+        dec_layers = 6,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    spec(
+        "moonshine-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "moonshine",
+        layers = 2,
+        vocab = 4096,
+        d_model = 208,
+        heads = 4,
+        head_dim = 52,
+        pad_head_dim = 64,
+        rotary_dim = 32,
+        ffn = 416,
+        enc_layers = 2,
+        dec_layers = 2,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: 3-layer raw-audio Conv1d stem (Voxel), partial-RoPE bidirectional
+# Transformer encoder (Token), and partial-RoPE causal + cross-attention SwiGLU
+# Transformer decoder (Token).
+
+def audio_stem(c):
+    s_conv1 = conv([127, 1, 1], [64, 1, 1], [0, 0, 0])
+    s_conv2 = conv([7, 1, 1], [3, 1, 1], [0, 0, 0])
+    s_conv3 = conv([3, 1, 1], [2, 1, 1], [0, 0, 0])
+    s = struct(
+        conv1 = conv3d(1, c.d_model, 127, dtype.bf16),
+        gn_w = weight([c.d_model], dtype.f32),
+        gn_b = weight([c.d_model], dtype.f32),
+        conv2 = conv3d(c.d_model, 2 * c.d_model, 7, dtype.bf16, bias = dtype.f32),
+        conv3 = conv3d(2 * c.d_model, c.d_model, 3, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("audio", dtype.bf16, "voxel", 1)
+        x, grid = s.conv1(x, grid, s_conv1)
+        x = x.cast(dtype.f32).tanh().cast(dtype.bf16)
+        x = ops.conv.group_norm(x, grid, 1, s.gn_w, s.gn_b, c.eps, False)
+        x, grid = s.conv2(x, grid, s_conv2)
+        x = ops.elemwise.gelu(x, False)
+        x, grid = s.conv3(x, grid, s_conv3)
+        x = ops.elemwise.gelu(x, False)
+        output("features", x, grid = grid)
+        return x
+
+    return module(s, forward)
+
+def encoder_layer(c, dt):
+    dim = c.d_model
+    hd = c.head_dim
+    phd = c.pad_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ln1 = layernorm(dim, dtype.bf16, eps = c.eps, bias = False),
+        q = linear(dim, dim, dt),
+        k = linear(dim, dim, dt),
+        v = linear(dim, dim, dt),
+        out = linear(dim, dim, dt),
+        ln2 = layernorm(dim, dtype.bf16, eps = c.eps, bias = False),
+        fc1 = linear(dim, c.ffn, dt, bias = True),
+        fc2 = linear(c.ffn, dim, dt, bias = True),
+    )
+
+    def forward(s, y, positions, g):
+        n = s.ln1(y)
+        q = pad_heads(s.q(n), c.heads, hd, phd)
+        k = pad_heads(s.k(n), c.heads, hd, phd)
+        v = pad_heads(s.v(n), c.heads, hd, phd)
+        q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        o_pad = ops.attn.ragged(
+            ops.gather.pack_rows(q, g.perm),
+            ops.gather.pack_rows(k, g.perm),
+            ops.gather.pack_rows(v, g.perm),
+            g.csr,
+            g.csr,
+            phd,
+            sm_scale,
+            unmasked(),
+        )
+        o, _ = ops.gather.split_heads(ops.gather.unpack_rows(o_pad, g.perm), c.heads, hd, phd - hd)
+        y = residual_add(s.out(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ln2(y)), False)), y)
+
+    return module(s, forward)
+
+def moonshine_encoder(c, dt):
+    s = struct(
+        layers = [encoder_layer(c, dt) for _ in range(c.enc_layers)],
+        final_norm = layernorm(c.d_model, dtype.bf16, eps = c.eps, bias = False),
+    )
+
+    def forward(s, arm):
+        positions = arm.positions()
+        g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
+        y = arm.input("features", dtype.bf16, "row", c.d_model)
+        for layer in s.layers:
+            y = layer(y, positions, g)
+        h = s.final_norm(y)
+        output("hidden", h)
+        return h
+
+    return module(s, forward)
+
+def decoder_layer(c, dt, kv_dt):
+    dim = c.d_model
+    hd = c.head_dim
+    phd = c.pad_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ln1 = layernorm(dim, dtype.bf16, eps = c.eps, bias = False),
+        self_q = linear(dim, dim, dt),
+        self_k = linear(dim, dim, dt),
+        self_v = linear(dim, dim, dt),
+        self_o = linear(dim, dim, dt),
+        kv = state([tokens, 2, c.heads, phd], kv_dt),
+        ln2 = layernorm(dim, dtype.bf16, eps = c.eps, bias = False),
+        cross_q = linear(dim, dim, dt),
+        cross_k = linear(dim, dim, dt),
+        cross_v = linear(dim, dim, dt),
+        cross_o = linear(dim, dim, dt),
+        ln3 = layernorm(dim, dtype.bf16, eps = c.eps, bias = False),
+        fc1 = linear(dim, 2 * c.ffn, dt, bias = True),
+        fc2 = linear(c.ffn, dim, dt, bias = True),
+    )
+
+    def forward(s, y, dec_arm, positions, mem, dec_g, mem_g):
+        n1 = s.ln1(y)
+        q = pad_heads(s.self_q(n1), c.heads, hd, phd)
+        k = pad_heads(s.self_k(n1), c.heads, hd, phd)
+        v = pad_heads(s.self_v(n1), c.heads, hd, phd)
+        q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        so_pad = attend(q, dec_arm, s.kv, c.heads, c.heads, phd, sm_scale, mask = True)
+        so, _ = ops.gather.split_heads(so_pad, c.heads, hd, phd - hd)
+        y = residual_add(s.self_o(so), y)
+
+        n2 = s.ln2(y)
+        cq = pad_heads(s.cross_q(n2), c.heads, hd, phd)
+        ck = pad_heads(s.cross_k(mem), c.heads, hd, phd)
+        cv = pad_heads(s.cross_v(mem), c.heads, hd, phd)
+        co_pad = ops.attn.ragged(
+            ops.gather.pack_rows(cq, dec_g.perm),
+            ops.gather.pack_rows(ck, mem_g.perm),
+            ops.gather.pack_rows(cv, mem_g.perm),
+            dec_g.csr,
+            mem_g.csr,
+            phd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        co, _ = ops.gather.split_heads(ops.gather.unpack_rows(co_pad, dec_g.perm), c.heads, hd, phd - hd)
+        y = residual_add(s.cross_o(co), y)
+
+        # Moonshine decoder MLP splits fc1 output into [value, gate] (gate is second half).
+        up, gate = ops.gather.split_cols(s.fc1(s.ln3(y)), c.ffn)
+        return residual_add(s.fc2(glu(gate, gating.swiglu(), up = up)), y)
+
+    return module(s, forward)
+
+def moonshine_decoder(c, dt, kv_dt):
+    dim = c.d_model
+    s = struct(
+        tok_embed = embed(c.vocab, dim, dtype.bf16),
+        layers = [decoder_layer(c, dt, kv_dt) for _ in range(c.dec_layers)],
+        final_norm = layernorm(dim, dtype.bf16, eps = c.eps, bias = False),
+    )
+
+    def forward(s, arm):
+        is_mem = fact.switch("stream", "memory")
+        mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
+        mem = mem_arm.input("memory", dtype.bf16, "row", dim)
+        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
+        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+        positions = dec_arm.positions()
+
+        y = s.tok_embed(dec_arm.tokens())
+        for layer in s.layers:
+            y = layer(y, dec_arm, positions, mem, dec_g, mem_g)
+        x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.tok_embed))
+
+    return module(s, forward)
+
+# Root model: Moonshine.
+
+def model(c, deploy):
+    dt = roles(deploy, "banks", exact = True).banks
+    s = struct(
+        conv = audio_stem(c),
+        encoder = moonshine_encoder(c, dt),
+        decoder = moonshine_decoder(c, dt, deploy.kv),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["audio.conv", "audio.encode", "decode"])
+        switch("stream", ["tokens", "memory"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.conv(reading("audio.conv"))
+        s.encoder(reading("audio.encode"))
+        s.decoder(reading("decode"))
+
+    return module(s, forward)
+
+def checkpoints(m):
+    c = m.spec
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem, biased = True):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        if biased:
+            reads.read(cv.bias, stem + ".bias")
+
+    def read(reads, m):
+        read_conv(reads, m.conv.conv1, "model.encoder.conv1", biased = False)
+        reads.read(m.conv.gn_w, "model.encoder.groupnorm.weight")
+        reads.read(m.conv.gn_b, "model.encoder.groupnorm.bias")
+        read_conv(reads, m.conv.conv2, "model.encoder.conv2")
+        read_conv(reads, m.conv.conv3, "model.encoder.conv3")
+
+        for l, layer in enumerate(m.encoder.layers):
+            p = lambda leaf: "model.encoder.layers.{}.{}".format(l, leaf)
+            reads.read(layer.ln1.w, p("input_layernorm.weight"))
+            reads.read(layer.q, p("self_attn.q_proj.weight"))
+            reads.read(layer.k, p("self_attn.k_proj.weight"))
+            reads.read(layer.v, p("self_attn.v_proj.weight"))
+            reads.read(layer.out, p("self_attn.o_proj.weight"))
+            reads.read(layer.ln2.w, p("post_attention_layernorm.weight"))
+            read_b(reads, layer.fc1, p("mlp.fc1"))
+            read_b(reads, layer.fc2, p("mlp.fc2"))
+        reads.read(m.encoder.final_norm.w, "model.encoder.layer_norm.weight")
+
+        reads.read(m.decoder.tok_embed, "model.decoder.embed_tokens.weight")
+        for l, layer in enumerate(m.decoder.layers):
+            p = lambda leaf: "model.decoder.layers.{}.{}".format(l, leaf)
+            reads.read(layer.ln1.w, p("input_layernorm.weight"))
+            reads.read(layer.self_q, p("self_attn.q_proj.weight"))
+            reads.read(layer.self_k, p("self_attn.k_proj.weight"))
+            reads.read(layer.self_v, p("self_attn.v_proj.weight"))
+            reads.read(layer.self_o, p("self_attn.o_proj.weight"))
+            reads.read(layer.ln2.w, p("post_attention_layernorm.weight"))
+            reads.read(layer.cross_q, p("encoder_attn.q_proj.weight"))
+            reads.read(layer.cross_k, p("encoder_attn.k_proj.weight"))
+            reads.read(layer.cross_v, p("encoder_attn.v_proj.weight"))
+            reads.read(layer.cross_o, p("encoder_attn.o_proj.weight"))
+            reads.read(layer.ln3.w, p("final_layernorm.weight"))
+            read_b(reads, layer.fc1, p("mlp.fc1"))
+            read_b(reads, layer.fc2, p("mlp.fc2"))
+        reads.read(m.decoder.final_norm.w, "model.decoder.norm.weight")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("model.encoder.groupnorm.weight") and has("model.encoder.conv3.weight") and has("model.decoder.norm.weight"),
+            states = {
+                "hidden_size": c.d_model,
+                "encoder_num_hidden_layers": c.enc_layers,
+                "decoder_num_hidden_layers": c.dec_layers,
+                "vocab_size": c.vocab,
+            },
+            extra = read,
+        ),
+    ]
