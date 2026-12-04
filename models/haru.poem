@@ -1,12 +1,13 @@
 # Haru-4B: Higurashi-AI's full-duplex audio-text model (`higurashi-ai/Haru-4B`).
-# 32-layer 3:1 Gated DeltaNet + gated GQA Qwen3.5-4B trunk (`lm.*`) with tied
-# embeddings, plus 24kHz/7.5Hz 64-dim continuous audio latent projections.
+# 32-layer 3:1 Gated DeltaNet + gated GQA Qwen3.5-4B trunk (`lm.*`),
+# user/model continuous audio projectors, 4-layer AdaLN flow-matching audio head,
+# and 24kHz/7.5Hz 7-stage ConvNeXt audio codec (`codec.{encoder,decoder}.*`).
 
 load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/lora.poem", "apply_lora", "lora_banks")
-load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
-load("//lib/norm.poem", "rmsnorm_gated")
+load("//lib/nn.poem", "causal_conv", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/norm.poem", "layernorm_no_scale", "rmsnorm_gated")
 load("//lib/ssm.poem", "gdn_gates")
 
 TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
@@ -24,6 +25,7 @@ SPECS = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
+        parts = ["audio"],
         hidden = 2560,
         inter = 9216,
         attn_every = 4,
@@ -38,6 +40,16 @@ SPECS = [
         conv_kernel = 4,
         theta = 10000000.0,
         eps = 1e-6,
+        audio = struct(
+            latent_dim = 64,
+            head_layers = 4,
+            head_inter = 7680,
+            codec_dims = [2048, 1024, 512, 256, 128, 64, 32],
+            dec_depths = [8, 3, 3, 3, 3, 3, 3],
+            enc_depths = [3, 3, 3, 3, 3, 3, 8],
+            strides = [8, 5, 5, 4, 2, 2],
+            kernels = [16, 10, 10, 8, 4, 4],
+        ),
     ),
     spec(
         "haru-4b-mini",
@@ -65,11 +77,12 @@ SPECS = [
         conv_kernel = 4,
         theta = 10000000.0,
         eps = 1e-6,
+        audio = None,
     ),
 ]
 
-# Submodules: Qwen3.5-style gated GQA attention, GDN recurrence, and hybrid
-# 3:1 decoder layer.
+# Submodules: Qwen3.5-style gated GQA, GDN recurrence, hybrid decoder layer,
+# audio latent projectors, 4-layer flow-matching audio head, and ConvNeXt codec.
 
 def gated_attn(c, proj_dt, kv_dt):
     hd = c.head_dim
@@ -145,34 +158,186 @@ def decoder_layer(l, c, proj_dt, dense_dt, kv_dt):
 
     return module(s, forward)
 
+def audio_proj(latent_dim, hidden, eps):
+    s = struct(
+        fc1 = linear(latent_dim, hidden, dtype.bf16, bias = True),
+        fc2 = linear(hidden, hidden, dtype.bf16, bias = True),
+        norm = rmsnorm(hidden, eps = eps),
+    )
+
+    def forward(s, x):
+        return s.norm(s.fc2(ops.elemwise.silu(s.fc1(x))))
+
+    return module(s, forward)
+
+def time_embed(dim):
+    s = struct(
+        fc1 = linear(256, dim, dtype.bf16),
+        fc2 = linear(dim, dim, dtype.bf16),
+    )
+
+    def forward(s, t):
+        return s.fc2(ops.elemwise.silu(s.fc1(sinusoid(t, 256, 10000.0, True, 1.0))))
+
+    return module(s, forward)
+
+def flow_head_layer(dim, inter, eps):
+    s = struct(
+        norm = rmsnorm(dim, eps = eps),
+        ada = linear(dim, 3 * dim, dtype.bf16),
+        ffn = swiglu(dim, inter, dtype.bf16),
+    )
+
+    def forward(s, x, cond, lanes):
+        ss, gate = ops.gather.split_rows(s.ada(ops.elemwise.silu(cond)), 2 * dim)
+        h = modulate(s.norm(x), ss, lanes, "scale_shift")
+        return gated_residual_add(x, gate, s.ffn(h), lanes)
+
+    return module(s, forward)
+
+def flow_head(c):
+    a = c.audio
+    dim = c.hidden
+    s = struct(
+        user_proj = audio_proj(a.latent_dim, dim, c.eps),
+        model_proj = audio_proj(a.latent_dim, dim, c.eps),
+        latent_proj = linear(a.latent_dim, dim, dtype.bf16),
+        cond_proj = linear(dim, dim, dtype.bf16),
+        t_embed = time_embed(dim),
+        dt_embed = time_embed(dim),
+        h_embed = time_embed(dim),
+        omega_embed = time_embed(dim),
+        layers = [flow_head_layer(dim, a.head_inter, c.eps) for _ in range(a.head_layers)],
+        final_ada = linear(dim, 2 * dim, dtype.bf16),
+        final_proj = linear(dim, a.latent_dim, dtype.bf16),
+    )
+
+    def forward(s, proj_arm, head_arm):
+        u_lat = proj_arm.input("user_latent", dtype.bf16, "row", a.latent_dim)
+        m_lat = proj_arm.input("model_latent", dtype.bf16, "row", a.latent_dim)
+        output("audio_embed", residual_add(s.user_proj(u_lat), s.model_proj(m_lat)))
+
+        lanes = head_arm.request_of_token()
+        x = s.latent_proj(head_arm.input("noisy_latent", dtype.bf16, "row", a.latent_dim))
+        cond = s.cond_proj(head_arm.input("lm_hidden", dtype.bf16, "row", dim))
+        t = s.t_embed(head_arm.input("t", dtype.f32, "lane", 1))
+        dt = s.dt_embed(head_arm.input("dt", dtype.f32, "lane", 1))
+        hv = s.h_embed(head_arm.input("h", dtype.f32, "lane", 1))
+        om = s.omega_embed(head_arm.input("omega", dtype.f32, "lane", 1))
+        c_all = residual_add(cond, ops.gather.gather_rows(residual_add(residual_add(t, dt), residual_add(hv, om)), lanes))
+        for layer in s.layers:
+            x = layer(x, c_all, lanes)
+        f_ss = s.final_ada(ops.elemwise.silu(c_all))
+        output("velocity", s.final_proj(modulate(layernorm_no_scale(x, c.eps), f_ss, lanes, "scale_shift")))
+
+    return module(s, forward)
+
+def convnext_block(dim, eps):
+    shape_dw = conv([1, 7], [1, 1], [0, 3], depthwise = True)
+    s = struct(
+        conv = conv3d(1, dim, 7, dtype.bf16, bias = dtype.f32),
+        norm = rmsnorm(dim, eps = eps),
+        gamma = weight([dim], dtype.bf16),
+        ffn_norm = rmsnorm(dim, eps = eps),
+        fc1 = linear(dim, 4 * dim, dtype.bf16, bias = True),
+        fc2 = linear(4 * dim, dim, dtype.bf16, bias = True),
+        ffn_gamma = weight([dim], dtype.bf16),
+    )
+
+    def forward(s, x, grid):
+        h = s.conv(s.norm(x), grid, shape_dw)[0]
+        x = residual_add((h.cast(dtype.f32) * h.weight(s.gamma).cast(dtype.f32)).cast(x.dtype()), x)
+        f = s.fc2(ops.elemwise.gelu(s.fc1(s.ffn_norm(x)), True))
+        return residual_add((f.cast(dtype.f32) * f.weight(s.ffn_gamma).cast(dtype.f32)).cast(x.dtype()), x)
+
+    return module(s, forward)
+
+def audio_codec(c):
+    a = c.audio
+    shape7 = conv([1, 7], [1, 1], [0, 3])
+    dec_stages = [[convnext_block(d, c.eps) for _ in range(n)] for d, n in zip(a.codec_dims, a.dec_depths)]
+    dec_ups = [conv3d(a.codec_dims[i], a.codec_dims[i + 1], a.kernels[i], dtype.bf16, bias = dtype.f32) for i in range(len(a.strides))]
+    enc_dims = list(reversed(a.codec_dims))
+    enc_strides = list(reversed(a.strides))
+    enc_kernels = list(reversed(a.kernels))
+    enc_stages = [[convnext_block(d, c.eps) for _ in range(n)] for d, n in zip(enc_dims, a.enc_depths)]
+    enc_dns = [conv3d(enc_dims[i], enc_dims[i + 1], enc_kernels[i], dtype.bf16, bias = dtype.f32) for i in range(len(enc_strides))]
+    s = struct(
+        dec_stem = conv3d(a.latent_dim, a.codec_dims[0], 7, dtype.bf16, bias = dtype.f32),
+        dec_stages = dec_stages,
+        dec_ups = dec_ups,
+        dec_head = conv3d(a.codec_dims[-1], 1, 7, dtype.bf16, bias = dtype.f32),
+        enc_stem = conv3d(1, enc_dims[0], 7, dtype.bf16, bias = dtype.f32),
+        enc_stages = enc_stages,
+        enc_dns = enc_dns,
+        enc_head = conv3d(enc_dims[-1], a.latent_dim, 7, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, dec_arm, enc_arm):
+        dgrid = dec_arm.grid()
+        h = s.dec_stem(dec_arm.input("latents", dtype.bf16, "voxel", a.latent_dim), dgrid, shape7)[0]
+        for i, stage in enumerate(s.dec_stages):
+            for blk in stage:
+                h = blk(h, dgrid)
+            if i < len(s.dec_ups):
+                st = a.strides[i]
+                k = a.kernels[i]
+                h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 1, st], False)
+                h = s.dec_ups[i](h, dgrid, conv([1, k], [1, 1], [0, k // 2]))[0]
+        output("waveform", s.dec_head(h, dgrid, shape7)[0], grid = dgrid)
+
+        egrid = enc_arm.grid()
+        eh = s.enc_stem(enc_arm.input("waveform", dtype.bf16, "voxel", 1), egrid, shape7)[0]
+        for i, stage in enumerate(s.enc_stages):
+            for blk in stage:
+                eh = blk(eh, egrid)
+            if i < len(s.enc_dns):
+                st = enc_strides[i]
+                k = enc_kernels[i]
+                eh, egrid = s.enc_dns[i](eh, egrid, conv([1, k], [1, st], [0, k // 2]))
+        output("latents", s.enc_head(eh, egrid, shape7)[0], grid = egrid)
+
+    return module(s, forward)
+
 # Root model: Haru-4B.
 
 def model(c, deploy):
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(c.id))
+    if deploy.drafter != None:
+        fail("{} ships no drafter".format(c.id))
     r = roles(deploy, "proj")
     proj_dt = r.proj
     dense_dt = dtype.bf16 if proj_dt == dtype.u4g64 else proj_dt
     n_layers = deploy.layers or c.layers
+    has_audio = ("audio" in deploy.parts) and c.audio != None
 
     s = struct(
         embed = embed(c.vocab, c.hidden, dense_dt),
         layers = [decoder_layer(l, c, proj_dt, dense_dt, deploy.kv) for l in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        head = flow_head(c) if has_audio else None,
+        codec = audio_codec(c) if has_audio else None,
     )
 
     def forward(s, inputs):
-        y = s.embed(inputs.tokens())
-        positions = inputs.positions()
-        routes = inputs.adapter_routes()
+        if s.head != None:
+            switch("reading", ["lm", "audio.project", "audio.head", "audio.decode", "audio.encode"])
+            reading = lambda name: inputs.on(switch_is("reading", name))
+            lm_in = reading("lm")
+            s.head(reading("audio.project"), reading("audio.head"))
+            s.codec(reading("audio.decode"), reading("audio.encode"))
+        else:
+            lm_in = inputs
+        y = s.embed(lm_in.tokens())
+        positions = lm_in.positions()
+        routes = lm_in.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, routes)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+            y = layer(y, lm_in, positions, routes)
+        x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
     return module(s, forward)
 
-# How a Haru-4B checkpoint is laid out (Hugging Face `lm.*`).
+# How a Haru-4B checkpoint is laid out (Hugging Face `lm.*`, `head.*`, `codec.*`).
 
 def checkpoints(m):
     c = m.spec
@@ -182,6 +347,24 @@ def checkpoints(m):
         "num_attention_heads": c.q_heads,
         "num_key_value_heads": c.kv_heads,
     }
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read_cn(reads, blk, stem):
+        read_conv(reads, blk.conv, stem + ".conv")
+        reads.read(blk.norm.w, stem + ".norm.weight")
+        reads.read(blk.gamma, stem + ".gamma")
+        reads.read(blk.ffn_norm.w, stem + ".ffn_norm.weight")
+        read_b(reads, blk.fc1, stem + ".fc1")
+        read_b(reads, blk.fc2, stem + ".fc2")
+        reads.read(blk.ffn_gamma, stem + ".ffn_gamma")
 
     def read(reads, m):
         reads.read(m.embed, "lm.embed_tokens.weight")
@@ -211,6 +394,42 @@ def checkpoints(m):
             reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))
             reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+        if m.head != None:
+            h = m.head
+            for ap, pfx in [(h.user_proj, "user_audio_proj"), (h.model_proj, "model_audio_proj")]:
+                read_b(reads, ap.fc1, pfx + ".fc1")
+                read_b(reads, ap.fc2, pfx + ".fc2")
+                reads.read(ap.norm.w, pfx + ".norm.weight")
+            reads.read(h.latent_proj, "head.latent_proj.weight")
+            reads.read(h.cond_proj, "head.cond_proj.weight")
+            for te, nm in [(h.t_embed, "t_embed"), (h.dt_embed, "dt_embed"), (h.h_embed, "h_embed"), (h.omega_embed, "omega_embed")]:
+                reads.read(te.fc1, "head.{}.fc1.weight".format(nm))
+                reads.read(te.fc2, "head.{}.fc2.weight".format(nm))
+            for i, fl in enumerate(h.layers):
+                p = lambda leaf: "head.layers.{}.{}".format(i, leaf)
+                reads.read(fl.norm.w, p("norm.weight"))
+                reads.read(fl.ada, p("ada.weight"))
+                reads.read(fl.ffn.gate, p("ffn.gate_proj.weight"))
+                reads.read(fl.ffn.up, p("ffn.up_proj.weight"))
+                reads.read(fl.ffn.down, p("ffn.down_proj.weight"))
+            reads.read(h.final_ada, "head.final.ada.weight")
+            reads.read(h.final_proj, "head.final.proj.weight")
+        if m.codec != None:
+            cd = m.codec
+            read_conv(reads, cd.dec_stem, "codec.decoder.stem")
+            for si, st in enumerate(cd.dec_stages):
+                for bi, blk in enumerate(st):
+                    read_cn(reads, blk, "codec.decoder.stages.{}.{}".format(si, bi))
+            for ui, up in enumerate(cd.dec_ups):
+                read_conv(reads, up, "codec.decoder.up.{}".format(ui))
+            read_conv(reads, cd.dec_head, "codec.decoder.head")
+            read_conv(reads, cd.enc_stem, "codec.encoder.stem")
+            for si, st in enumerate(cd.enc_stages):
+                for bi, blk in enumerate(st):
+                    read_cn(reads, blk, "codec.encoder.stages.{}.{}".format(si, bi))
+            for di, dn in enumerate(cd.enc_dns):
+                read_conv(reads, dn, "codec.encoder.down.{}".format(di))
+            read_conv(reads, cd.enc_head, "codec.encoder.head")
 
     return [
         checkpoint(

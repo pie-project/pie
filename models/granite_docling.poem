@@ -1,5 +1,6 @@
 # Granite-Docling-v2 2B: IBM's scaled GQA document VLM (`ibm-granite/granite-docling-v2-2b`)
-# with embedding/residual/attention/logit multipliers and SigLIP-27L vision tower.
+# with embedding/residual/attention/logit multipliers, SigLIP-27L vision tower
+# with 3 DeepStack mergers (`[8, 16, 24]`), and 3-layer MTP speculative drafter.
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
@@ -22,6 +23,7 @@ SPECS = [
             schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
         parts = ["vision"],
+        drafters = ["mtp"],
         hidden = 2048,
         inter = 8192,
         q_heads = 16,
@@ -34,6 +36,7 @@ SPECS = [
         attn_scale = 0.0078125,
         logits_scaling = 8.0,
         tied = True,
+        mtp_layers = 3,
         vision = struct(
             hidden = 1152,
             inter = 4304,
@@ -42,6 +45,7 @@ SPECS = [
             patch = 16,
             grid_side = 32,
             merge = 2,
+            deepstack = [8, 16, 24],
             eps = 1e-6,
         ),
     ),
@@ -69,12 +73,13 @@ SPECS = [
         attn_scale = 0.0078125,
         logits_scaling = 8.0,
         tied = True,
+        mtp_layers = 0,
         vision = None,
     ),
 ]
 
-# Submodules: SigLIP vision block and pixel-unshuffle connector, scaled GQA
-# attention, SwiGLU MLP, and scaled-residual Granite decoder layer.
+# Submodules: SigLIP vision block, DeepStack merger, pixel-unshuffle connector,
+# scaled GQA attention, SwiGLU MLP, Granite decoder layer, and MTP drafter.
 
 def vision_block(th, ti, heads, eps, dt):
     head_dim = th // heads
@@ -98,6 +103,18 @@ def vision_block(th, ti, heads, eps, dt):
 
     return module(s, forward)
 
+def deepstack_merger(merged, out, eps, dt):
+    s = struct(
+        norm = layernorm(merged, dt, eps = eps),
+        linear_1 = linear(merged, out, dt, bias = dt),
+        linear_2 = linear(out, out, dt, bias = dt),
+    )
+
+    def forward(s, folded):
+        return s.linear_2(ops.elemwise.gelu(s.linear_1(s.norm(folded)), True))
+
+    return module(s, forward)
+
 def vision_tower(v, out, dt):
     th = v.hidden
     patch_width = 3 * v.patch * v.patch
@@ -107,6 +124,7 @@ def vision_tower(v, out, dt):
         patch_embed = linear(patch_width, th, dt, bias = dt),
         pos_embed = weight([positions, th], dt),
         blocks = [vision_block(th, v.inter, v.heads, v.eps, dt) for _ in range(v.depth)],
+        deepstack = [deepstack_merger(merged, out, v.eps, dt) for _ in range(len(v.deepstack))],
         post_norm = layernorm(th, dt, eps = v.eps),
         ln_in = layernorm(th, dt, eps = v.eps),
         coarse_proj = linear(merged, out, dt),
@@ -122,12 +140,18 @@ def vision_tower(v, out, dt):
         y = s.patch_embed(x)
         ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", v.grid_side)
         y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
-        for b in s.blocks:
+        ds_sum = None
+        for idx, b in enumerate(s.blocks):
             y = b(y, segments)
+            if idx + 1 in v.deepstack:
+                mi = v.deepstack.index(idx + 1)
+                feat = s.deepstack[mi](ops.gather.merge_rows(y, v.merge))
+                ds_sum = feat if ds_sum == None else residual_add(feat, ds_sum)
         y = s.ln_in(s.post_norm(y))
         folded = ops.gather.merge_rows(y, v.merge)
         h = s.ln_mid(s.coarse_proj(folded))
-        return s.ln_out(s.mlp_fc2(ops.elemwise.gelu(h, True)))
+        out_v = s.ln_out(s.mlp_fc2(ops.elemwise.gelu(h, True)))
+        return residual_add(out_v, ds_sum) if ds_sum != None else out_v
 
     return module(s, forward)
 
@@ -171,27 +195,50 @@ def decoder_layer(c, proj_dt, kv_dt):
 
     return module(s, forward)
 
+def mtp_layer(c, proj_dt, kv_dt):
+    s = struct(
+        enorm = rmsnorm(c.hidden, eps = c.eps),
+        hnorm = rmsnorm(c.hidden, eps = c.eps),
+        eh_proj = linear(2 * c.hidden, c.hidden, proj_dt),
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = attention(c, proj_dt, kv_dt),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter, proj_dt),
+        post_norm = rmsnorm(c.hidden, eps = c.eps),
+    )
+
+    def forward(s, prev_h, emb, inputs, positions):
+        h = s.eh_proj(ops.gather.concat_cols([s.enorm(emb), s.hnorm(prev_h)]))
+        o = s.attn(s.attn_norm(h), inputs, positions)
+        h = residual_add(ops.elemwise.mul_scalar(c.residual_scale, o), h)
+        m = s.mlp(s.mlp_norm(h))
+        h = residual_add(ops.elemwise.mul_scalar(c.residual_scale, m), h)
+        return s.post_norm(h)
+
+    return module(s, forward)
+
 # Root model: Granite-Docling-v2.
 
 def model(c, deploy):
-    if deploy.drafter != None:
-        fail("{} ships no drafter".format(c.id))
     r = roles(deploy, "proj")
     proj_dt = r.proj
     dense_dt = dtype.bf16 if proj_dt == dtype.u4g64 else proj_dt
     n_layers = deploy.layers or c.layers
     build_tower = ("vision" in deploy.parts) and c.vision != None
+    has_mtp = deploy.drafter == "mtp" and c.mtp_layers > 0
 
     s = struct(
         embed = embed(c.vocab, c.hidden, dense_dt),
         layers = [decoder_layer(c, proj_dt, deploy.kv) for _ in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tower = vision_tower(c.vision, c.hidden, dense_dt) if build_tower else None,
+        mtp = [mtp_layer(c, dense_dt, deploy.kv) for _ in range(c.mtp_layers)] if has_mtp else None,
     )
 
     def forward(s, inputs):
         towered = s.tower(inputs) if s.tower != None else None
-        y = ops.elemwise.mul_scalar(c.embed_scale, s.embed(inputs.tokens()))
+        emb = ops.elemwise.mul_scalar(c.embed_scale, s.embed(inputs.tokens()))
+        y = emb
         if towered != None:
             imaged = y.on(fact.has(fact.Media))
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
@@ -199,9 +246,16 @@ def model(c, deploy):
         routes = inputs.adapter_routes()
         for layer in s.layers:
             y = layer(y, inputs, positions, routes)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        normed = s.final_norm(y)
+        x = ops.gather.gather_rows(normed, inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.embed)
         output("logits", ops.elemwise.mul_scalar(1.0 / c.logits_scaling, logits))
+        if s.mtp != None:
+            mh = normed
+            for ml in s.mtp:
+                mh = ml(mh, emb, inputs, positions)
+            mx = ops.gather.gather_rows(mh, inputs.readout_rows())
+            output("draft_logits", ops.elemwise.mul_scalar(1.0 / c.logits_scaling, ops.linear.lm_head(mx, s.embed)))
 
     return module(s, forward)
 
@@ -215,6 +269,14 @@ def checkpoints(m):
         "num_attention_heads": c.q_heads,
         "num_key_value_heads": c.kv_heads,
     }
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
 
     def read(reads, m):
         reads.read(m.embed, "model.text_model.embed_tokens.weight")
@@ -238,32 +300,41 @@ def checkpoints(m):
             reads.read(t.pos_embed, p("embeddings.position_embedding.weight"))
             for i, b in enumerate(t.blocks):
                 bn = lambda leaf: p("encoder.layers.{}.{}".format(i, leaf))
-                reads.read(b.norm1.w, bn("layer_norm1.weight"))
-                reads.read(b.norm1.bias, bn("layer_norm1.bias"))
-                reads.read(b.q_proj.w, bn("self_attn.q_proj.weight"))
-                reads.read(b.q_proj.bias, bn("self_attn.q_proj.bias"))
-                reads.read(b.k_proj.w, bn("self_attn.k_proj.weight"))
-                reads.read(b.k_proj.bias, bn("self_attn.k_proj.bias"))
-                reads.read(b.v_proj.w, bn("self_attn.v_proj.weight"))
-                reads.read(b.v_proj.bias, bn("self_attn.v_proj.bias"))
-                reads.read(b.out_proj.w, bn("self_attn.out_proj.weight"))
-                reads.read(b.out_proj.bias, bn("self_attn.out_proj.bias"))
-                reads.read(b.norm2.w, bn("layer_norm2.weight"))
-                reads.read(b.norm2.bias, bn("layer_norm2.bias"))
-                reads.read(b.fc1.w, bn("mlp.fc1.weight"))
-                reads.read(b.fc1.bias, bn("mlp.fc1.bias"))
-                reads.read(b.fc2.w, bn("mlp.fc2.weight"))
-                reads.read(b.fc2.bias, bn("mlp.fc2.bias"))
-            reads.read(t.post_norm.w, p("post_layernorm.weight"))
-            reads.read(t.post_norm.bias, p("post_layernorm.bias"))
-            reads.read(t.ln_in.w, p("connector.ln_in.weight"))
-            reads.read(t.ln_in.bias, p("connector.ln_in.bias"))
+                read_ln(reads, b.norm1, bn("layer_norm1"))
+                read_b(reads, b.q_proj, bn("self_attn.q_proj"))
+                read_b(reads, b.k_proj, bn("self_attn.k_proj"))
+                read_b(reads, b.v_proj, bn("self_attn.v_proj"))
+                read_b(reads, b.out_proj, bn("self_attn.out_proj"))
+                read_ln(reads, b.norm2, bn("layer_norm2"))
+                read_b(reads, b.fc1, bn("mlp.fc1"))
+                read_b(reads, b.fc2, bn("mlp.fc2"))
+            for i, dm in enumerate(t.deepstack):
+                dn = lambda leaf: p("connector.coarse.deepstack_mergers.{}.{}".format(i, leaf))
+                read_ln(reads, dm.norm, dn("layer_norm"))
+                read_b(reads, dm.linear_1, dn("linear_1"))
+                read_b(reads, dm.linear_2, dn("linear_2"))
+            read_ln(reads, t.post_norm, p("post_layernorm"))
+            read_ln(reads, t.ln_in, p("connector.ln_in"))
             reads.read(t.coarse_proj, p("connector.coarse.projection.weight"))
-            reads.read(t.ln_mid.w, p("connector.ln_mid.weight"))
-            reads.read(t.ln_mid.bias, p("connector.ln_mid.bias"))
+            read_ln(reads, t.ln_mid, p("connector.ln_mid"))
             reads.read(t.mlp_fc2, p("connector.mlp_fc2.weight"))
-            reads.read(t.ln_out.w, p("connector.ln_out.weight"))
-            reads.read(t.ln_out.bias, p("connector.ln_out.bias"))
+            read_ln(reads, t.ln_out, p("connector.ln_out"))
+        if m.mtp != None:
+            for i, ml in enumerate(m.mtp):
+                mn = lambda leaf: "mtp.layers.{}.{}".format(i, leaf)
+                reads.read(ml.enorm.w, mn("enorm.weight"))
+                reads.read(ml.hnorm.w, mn("hnorm.weight"))
+                reads.read(ml.eh_proj, mn("eh_proj.weight"))
+                reads.read(ml.attn_norm.w, mn("input_layernorm.weight"))
+                reads.read(ml.attn.q_proj, mn("self_attn.q_proj.weight"))
+                reads.read(ml.attn.k_proj, mn("self_attn.k_proj.weight"))
+                reads.read(ml.attn.v_proj, mn("self_attn.v_proj.weight"))
+                reads.read(ml.attn.o_proj, mn("self_attn.o_proj.weight"))
+                reads.read(ml.mlp_norm.w, mn("post_attention_layernorm.weight"))
+                reads.read(ml.mlp.gate, mn("mlp.gate_proj.weight"))
+                reads.read(ml.mlp.up, mn("mlp.up_proj.weight"))
+                reads.read(ml.mlp.down, mn("mlp.down_proj.weight"))
+                reads.read(ml.post_norm.w, mn("post_norm.weight"))
 
     return [
         checkpoint(

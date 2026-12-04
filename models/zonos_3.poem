@@ -1,5 +1,6 @@
-# ZONOS3-Mini (`Zyphra/ZONOS3-Mini`): Zyphra's 11-layer GDN 3:1 + gated GQA
-# + 64-expert latent SwiGLU MoE + Full AttnRes TTS backbone with logit softcap.
+# ZONOS3-Mini (`Zyphra/ZONOS3-Mini`): Zyphra's 11-layer GDN 3:1 + head-gated GQA
+# + 64-expert latent SwiGLU MoE + Full AttnRes TTS backbone with logit softcap,
+# 10 audio codebook embeddings, speaker projector, and 3 conditioning embeddings.
 
 load("//lib/attn.poem", "attend", "logit_softcap")
 load("//lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
@@ -24,6 +25,7 @@ SPECS = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u4g64, kv = dtype.bf16),
         ],
+        parts = ["audio"],
         hidden = 1024,
         attn_every = 4,
         q_heads = 16,
@@ -43,6 +45,12 @@ SPECS = [
         theta = 10000.0,
         softcap = 15.0,
         eps = 1e-5,
+        audio = struct(
+            n_codebooks = 10,
+            audio_vocab = 4098,
+            speaker_dim = 192,
+            cond_buckets = [11, 11, 31],
+        ),
     ),
     spec(
         "zonos3-sim",
@@ -75,11 +83,13 @@ SPECS = [
         theta = 10000.0,
         softcap = 15.0,
         eps = 1e-5,
+        audio = None,
     ),
 ]
 
-# Submodules: AttnRes blend, fused-projection GDN mixer, head-gated GQA padded
-# 32->64 for native paged kernels, latent SwiGLU MoE, and hybrid decoder layer.
+# Submodules: AttnRes blend, audio/speaker/condition embedder, fused-projection
+# GDN mixer, head-gated GQA padded 32->64 with per-head temperature scaling,
+# latent SwiGLU MoE, and hybrid decoder layer.
 
 def attn_res(history, query, eps):
     """Full AttnRes softmax blend over all previous sublayer outputs."""
@@ -102,6 +112,25 @@ def attn_res(history, query, eps):
         term = (e / denom) * xf
         blend = term if blend == None else blend + term
     return blend.cast(last.dtype())
+
+def audio_frontend(c):
+    a = c.audio
+    s = struct(
+        audio_embd = [embed(a.audio_vocab, c.hidden, dtype.bf16) for _ in range(a.n_codebooks)],
+        speaker_proj = linear(a.speaker_dim, c.hidden, dtype.bf16, bias = True),
+        cond_embd = [embed(b, c.hidden, dtype.bf16) for b in a.cond_buckets],
+    )
+
+    def forward(s, arm):
+        sp = s.speaker_proj(arm.input("speaker", dtype.bf16, "row", a.speaker_dim))
+        total = sp
+        for i, ce in enumerate(s.cond_embd):
+            total = residual_add(total, ce(arm.input("cond{}".format(i), dtype.i32, "row", 1)))
+        for i, ae in enumerate(s.audio_embd):
+            total = residual_add(total, ae(arm.input("cb{}".format(i), dtype.i32, "row", 1)))
+        output("audio_embed", total)
+
+    return module(s, forward)
 
 def gdn_mixer(c, proj_dt, dense_dt):
     h_w = c.gdn_heads * c.gdn_dim
@@ -137,13 +166,16 @@ def gated_gqa(c, proj_dt, dense_dt, kv_dt):
         q_proj = linear(c.hidden, c.q_heads * hd, proj_dt),
         k_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
         v_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
+        temp = weight([c.q_heads], dtype.f32),
         gate = linear(c.hidden, c.q_heads, dense_dt),
         o_proj = linear(c.q_heads * hd, c.hidden, proj_dt),
         kv = state([tokens, 2, c.kv_heads, phd], kv_dt),
     )
 
     def forward(s, x, inputs, positions):
-        qkv = ops.gather.concat_cols([s.q_proj(x), s.k_proj(x), s.v_proj(x)])
+        q_raw = s.q_proj(x)
+        q_scaled = (q_raw.cast(dtype.f32) * q_raw.weight(s.temp)).cast(q_raw.dtype())
+        qkv = ops.gather.concat_cols([q_scaled, s.k_proj(x), s.v_proj(x)])
         q, k, v = ops.gather.split_qkv_padded(qkv, c.q_heads, c.kv_heads, hd, hd, phd)
         q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(hd), k = k)
         pages = inputs.kv(s.kv)
@@ -216,14 +248,15 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
 # Root model: ZONOS3-Mini.
 
 def model(c, deploy):
-    if deploy.drafter != None or deploy.parts:
-        fail("{} ships no drafter and no parts".format(c.id))
+    if deploy.drafter != None:
+        fail("{} ships no drafter".format(c.id))
     r = roles(deploy, "proj", "experts")
     proj_dt, experts_dt = r.proj, r.experts
     dense_dt = dtype.bf16 if proj_dt == dtype.u4g64 else proj_dt
     n_layers = deploy.layers or c.layers
     n_experts = deploy.experts or c.experts
     top_k = min(c.top_k, n_experts)
+    has_audio = ("audio" in deploy.parts) and c.audio != None
 
     s = struct(
         embed = embed(c.vocab, c.hidden, dense_dt),
@@ -231,16 +264,24 @@ def model(c, deploy):
         layers = [decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv) for l in range(n_layers)],
         final_q = weight([c.hidden], dtype.f32),
         final_norm = rmsnorm(c.hidden, eps = c.eps),
+        audio_in = audio_frontend(c) if has_audio else None,
     )
 
     def forward(s, inputs):
-        history = [s.embed(inputs.tokens())]
-        positions = inputs.positions()
-        routes = inputs.adapter_routes()
+        if s.audio_in != None:
+            switch("reading", ["lm", "audio.embed"])
+            reading = lambda name: inputs.on(switch_is("reading", name))
+            lm_in = reading("lm")
+            s.audio_in(reading("audio.embed"))
+        else:
+            lm_in = inputs
+        history = [s.embed(lm_in.tokens())]
+        positions = lm_in.positions()
+        routes = lm_in.adapter_routes()
         for layer in s.layers:
-            history = layer(history, inputs, positions, routes)
+            history = layer(history, lm_in, positions, routes)
         y = attn_res(history, s.final_q, c.eps)
-        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
 
     return module(s, forward)
@@ -248,12 +289,17 @@ def model(c, deploy):
 # How a ZONOS3-Mini GGUF checkpoint is laid out (`general.architecture=zonos3`).
 
 def checkpoints(m):
+    def read_q(reads, w, row):
+        reads.read_expr(w, src("attnres_q.weight").slice(0, row, 1).transmute(w.shape, stored("attnres_q.weight")))
+
     def read_gguf(reads, m):
         reads.read(m.embed, "text_embd.weight")
         reads.read(m.final_norm.w, "output_norm.weight")
         reads.read(m.head, "output.weight")
         for l, w in enumerate(m.layers):
             n = lambda leaf: "blk.{}.{}".format(l, leaf)
+            read_q(reads, w.attn_q, 2 * l)
+            read_q(reads, w.mlp_q, 2 * l + 1)
             reads.read(w.attn_norm.w, n("attn_norm.weight"))
             reads.read(w.mlp_norm.w, n("ffn_norm.weight"))
             mx = w.mixer
@@ -261,6 +307,7 @@ def checkpoints(m):
                 reads.read(mx.q_proj, n("attn_q.weight"))
                 reads.read(mx.k_proj, n("attn_k.weight"))
                 reads.read(mx.v_proj, n("attn_v.weight"))
+                reads.read(mx.temp, n("attn_temp"))
                 reads.read(mx.gate, n("attn_gate.weight"))
                 reads.read(mx.o_proj, n("attn_output.weight"))
             else:
@@ -284,6 +331,15 @@ def checkpoints(m):
                 reads.read(f.gate, n("ffn_gate_exps.weight"))
                 reads.read(f.up, n("ffn_up_exps.weight"))
                 reads.read(f.down, n("ffn_down_exps.weight"))
+        read_q(reads, m.final_q, 2 * len(m.layers))
+        if m.audio_in != None:
+            ai = m.audio_in
+            for i, ae in enumerate(ai.audio_embd):
+                reads.read(ae, "audio_embd.{}.weight".format(i))
+            reads.read(ai.speaker_proj.w, "speaker_proj.weight")
+            reads.read(ai.speaker_proj.bias, "speaker_proj.bias")
+            for i, ce in enumerate(ai.cond_embd):
+                reads.read(ce, "cond_embd.{}.weight".format(i))
 
     return [
         checkpoint(
