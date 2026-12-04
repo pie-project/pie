@@ -1074,9 +1074,42 @@ fn computed(src: &ztensor::Source, w: &Weight, expr: Expr) -> Result<Vec<TensorC
         Ok::<bool, Error>(all && stored_block(src, part)? && stored_encoding(src, part)? != want)
     })?;
     if !blocks || !matches!(want, Encoding::Quant(_)) {
-        return Ok(vec![declare(src, w, expr)?]);
+        let mut out = Vec::new();
+        let mut contract = declare(src, w, expr)?;
+        contract.expr = hoist_repacks(w, &contract.encoding, contract.expr, &mut out);
+        out.push(contract);
+        return Ok(out);
     }
     reencoded_from_block(src, w, expr)
+}
+
+/// Hoists `Expr::Repack` nodes into internal tensors whenever they are not
+/// already the outermost expression of `contract`: `checkpoint::plan` executes
+/// `Repack` as a kernel step and cannot lower a nested `Repack` inside
+/// `Concat`, `Transmute`, `Slice`, or `Cast`.
+fn hoist_repacks(
+    w: &Weight,
+    want: &Encoding,
+    expr: Expr,
+    tensors: &mut Vec<TensorContract>,
+) -> Expr {
+    if matches!(&expr, Expr::Repack { to, .. } if &to.encoding == want) {
+        return expr;
+    }
+    let mut repacked = 0usize;
+    rebuilt(expr, &mut |node| match node {
+        repack @ Expr::Repack { .. } => {
+            let Expr::Repack { ref to, .. } = repack else {
+                unreachable!()
+            };
+            let name = format!("{}.repack{repacked}", w.name);
+            repacked += 1;
+            let enc = to.encoding.clone();
+            tensors.push(TensorContract::inferred(name.clone(), repack, enc).internal());
+            Expr::out(name)
+        }
+        other => other,
+    })
 }
 
 /// `expr` with each checkpoint tensor it reads replaced by that tensor

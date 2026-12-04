@@ -24,7 +24,7 @@ use starlark_derive::{starlark_module, starlark_value};
 
 use crate::star::values::DtypeValue;
 use checkpoint::contract::{Expr, TensorContract, TensorType};
-use checkpoint::types::Encoding;
+use checkpoint::types::{Encoding, RepackLayout};
 
 /// One read a format states.
 pub(crate) enum Read {
@@ -262,7 +262,52 @@ fn expr_methods(builder: &mut MethodsBuilder) {
             strides[k] = strides[k + 1] * shape[k + 1];
         }
         let out: Vec<i64> = axes.iter().map(|&a| shape[a as usize]).collect();
+        // Fast O(1)-AST path for memory-order-preserving axis shuffles (e.g.
+        // `[C, 3, 3, 1]` -> `[C, 1, 3, 3]`): only size-1 axes move, no flip.
+        if flip.is_empty() {
+            let non_unit_order = axes.iter().map(|&a| a as usize).filter(|&a| shape[a] > 1);
+            let is_identity = non_unit_order
+                .clone()
+                .zip(non_unit_order.skip(1))
+                .all(|(a, b)| a < b);
+            if is_identity {
+                if out == shape {
+                    return Ok(this.clone());
+                }
+                return Ok(ExprValue(
+                    this.0
+                        .clone()
+                        .transmute(TensorType::new(out, encoding.0.clone())),
+                ));
+            }
+        }
         let total: i64 = shape.iter().product();
+        // Fast O(1)-AST path for large 2D matrix transposes (and `[1, R, C] -> [1, C, R]`)
+        // on dense raw encodings: uses `RepackLayout::Transposed` instead of
+        // materializing a huge `R * C` element-index gather table. Small transposes
+        // stay byte-run `Gather` so raw HF checkpoints boot directly without requiring
+        // an offline `.zt` repack.
+        if flip.is_empty() && matches!(encoding.0, Encoding::Raw(_)) && total > 1_048_576 {
+            if rank == 2 && axes == [1, 0] {
+                return Ok(ExprValue(this.0.clone().repack(
+                    RepackLayout::Transposed,
+                    TensorType::new(vec![shape[1], shape[0]], encoding.0.clone()),
+                )));
+            }
+            if rank == 3 && shape[0] == 1 && axes == [0, 2, 1] {
+                let enc = encoding.0.clone();
+                return Ok(ExprValue(
+                    this.0
+                        .clone()
+                        .transmute(TensorType::new(vec![shape[1], shape[2]], enc.clone()))
+                        .repack(
+                            RepackLayout::Transposed,
+                            TensorType::new(vec![shape[2], shape[1]], enc.clone()),
+                        )
+                        .transmute(TensorType::new(vec![1, shape[2], shape[1]], enc)),
+                ));
+            }
+        }
         let mut indices = Vec::with_capacity(usize::try_from(total)?);
         let mut at = vec![0i64; rank];
         for _ in 0..total {

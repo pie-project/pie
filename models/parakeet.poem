@@ -353,7 +353,8 @@ def checkpoints(m):
             reads.read(cell.ih.w, stem + ".Wx")
             reads.read(cell.ih.bias, stem + ".bias")
             reads.read(cell.hh.w, stem + ".Wh")
-            reads.read_expr(cell.hh.bias, fill(0.0, cell.hh.bias.shape, stored(stem + ".bias")))
+            hh_want = encoding(cell.hh.bias.dtype)
+            reads.push(tensor(cell.hh.bias.name, fill(0.0, cell.hh.bias.shape, raw(hh_want.raw)), hh_want, shape = cell.hh.bias.shape))
         read_b(reads, m.decoder.dec_proj, "joint.pred")
         read_b(reads, m.decoder.joint_head, "joint.joint_net.2")
 

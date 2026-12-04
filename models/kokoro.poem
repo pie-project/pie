@@ -424,7 +424,7 @@ def checkpoints(m):
         reads.read(ln.bias, stem + ".bias")
 
     def read_conv(reads, cv, stem, biased = True):
-        name = stem + ".weight"
+        name = stem + ".weight" if has(stem + ".weight") else stem + ".weight_v"
         reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
         if biased:
             reads.read(cv.bias, stem + ".bias")
@@ -498,7 +498,7 @@ def checkpoints(m):
         for i, r in enumerate(c.up_rates):
             c_out = ch // 2
             up_stem = "decoder.generator.ups.{}".format(i)
-            up_w = up_stem + ".weight"
+            up_w = up_stem + ".weight" if has(up_stem + ".weight") else up_stem + ".weight_v"
             reads.read_expr(
                 v.ups[i].w,
                 src(up_w).permute([ch, c_out, 2, r], [1, 3, 0, 2], stored(up_w), flip = [3]).transmute([c_out * r, 2 * ch], stored(up_w)),
@@ -522,7 +522,9 @@ def checkpoints(m):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda chk: has("bert.embeddings.word_embeddings.weight") and has("decoder.generator.conv_post.weight"),
+            recognizes = lambda chk: has("bert.embeddings.word_embeddings.weight") and (
+                has("decoder.generator.conv_post.weight") or has("decoder.generator.conv_post.weight_v")
+            ),
             states = {
                 "hidden_dim": c.hidden,
                 "style_dim": c.style_dim,

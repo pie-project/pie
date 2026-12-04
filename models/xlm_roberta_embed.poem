@@ -217,7 +217,8 @@ def checkpoints(m):
         pos_key = p + "embeddings.position_embeddings.weight"
         reads.read_expr(m.pos_embed, src(pos_key).slice(0, c.pos_offset, c.max_pos - c.pos_offset))
         tt_key = p + "embeddings.token_type_embeddings.weight"
-        reads.read_expr(m.tok_type_bias, src(tt_key).slice(0, 0, 1).transmute([c.hidden], stored(tt_key)))
+        tt_src = src(tt_key) if shape(tt_key)[0] == 1 else src(tt_key).slice(0, 0, 1)
+        reads.read_expr(m.tok_type_bias, tt_src.transmute([c.hidden], stored(tt_key)))
         reads.read(m.emb_norm.w, p + "embeddings.LayerNorm.weight")
         reads.read(m.emb_norm.bias, p + "embeddings.LayerNorm.bias")
         for l, w in enumerate(m.layers):

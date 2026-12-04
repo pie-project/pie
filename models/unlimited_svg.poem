@@ -185,7 +185,7 @@ def moe_mlp(c, n_experts, top_k, dense_dt, experts_dt):
 
     def forward(s, x):
         routes, scores = ops.linear.moe_route(
-            ops.linear.matmul_f32(x, s.router),
+            s.router(x),
             n_experts,
             top_k,
             routing.softmax(),
