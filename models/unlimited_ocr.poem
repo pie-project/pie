@@ -10,7 +10,7 @@ load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//lib/reads.poem", "flattened")
 
-TEMPLATE = template("deepseek", stop = ["<｜end▁of▁sentence｜>"])
+TEMPLATE = template("deepseek")
 TOKENIZER = tokenizer(
     markers = [["<｜end▁of▁sentence｜>"]],
     parts = {"vision": [["<image>"]]},
