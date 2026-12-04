@@ -356,7 +356,7 @@ mod tests {
     use super::*;
     use poem_ir::{
         Cover, CoverHint, Def, Dim, Dtype, Elemwise, Gather, Guard, Node, Operation, Param,
-        ParamLayout, ParamSource, Platform, Realization, Split, Trace, Ty, ValueDecl, ValueId,
+        ParamLayout, Platform, Realization, Split, Trace, Ty, ValueDecl, ValueId,
     };
 
     fn weight_unpack_trace(with_cover: bool, feed_embed: bool) -> Trace {
@@ -462,7 +462,6 @@ mod tests {
                 shape: vec![1024, 128],
                 dtype: Dtype::U8,
                 shard: Split::Replicated,
-                source: ParamSource::Checkpoint,
                 layout: ParamLayout::default(),
                 placement: poem_ir::ParamPlacement::default(),
                 experts: None,

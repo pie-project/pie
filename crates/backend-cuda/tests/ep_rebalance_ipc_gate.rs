@@ -36,7 +36,7 @@ use comm::{
 use engine::placement::{Placement, SPARE};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{CommId, ParamSource, Trace};
+use poem_ir::{CommId, Trace};
 
 const MICRO: &str = "qwen3-a3b-micro";
 const CEILING: u32 = 256;
@@ -93,7 +93,6 @@ fn write_micro_checkpoint(path: &Path, whole: &Trace) {
     let mut planes: Vec<_> = whole
         .params
         .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
         .collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {

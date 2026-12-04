@@ -833,7 +833,7 @@ impl Shell {
                         .trace
                         .banks
                         .get(*b as usize)
-                        .is_some_and(|bank| bank.kind == BankKind::AdapterBundle),
+                        .is_some_and(|bank| bank.kind == BankKind::Adapter),
                     _ => false,
                 }
             })
@@ -1962,29 +1962,14 @@ impl Shell {
         let pool = self.pools.root();
         let k = adapters.len().max(1).next_power_of_two();
         let mut banks = Vec::new();
-        let specs: Vec<(usize, &str, u64)> = if !self.trace.banks.is_empty() {
-            self.trace
-                .banks
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.kind == poem_ir::BankKind::AdapterBundle)
-                .map(|(idx, b)| (idx, b.name.as_str(), b.shape.iter().product::<u64>()))
-                .collect()
-        } else {
-            self.trace
-                .params
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| p.source == poem_ir::ParamSource::Registered)
-                .map(|(idx, p)| {
-                    (
-                        idx,
-                        p.name.as_str(),
-                        p.shape.get(1..).unwrap_or(&[]).iter().product::<u64>(),
-                    )
-                })
-                .collect()
-        };
+        let specs: Vec<(usize, &str, u64)> = self
+            .trace
+            .banks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.kind == poem_ir::BankKind::Adapter)
+            .map(|(idx, b)| (idx, b.name.as_str(), b.shape.iter().product::<u64>()))
+            .collect();
         for (bank_id, name, plane) in specs {
             let mut starts = Vec::with_capacity(k);
             for &id in adapters {

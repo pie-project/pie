@@ -82,13 +82,6 @@ impl Split {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum ParamSource {
-    #[default]
-    Checkpoint,
-    Registered,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ParamLayout {
     #[default]
     Natural,
@@ -116,8 +109,6 @@ pub struct Param {
     pub shape: Vec<u64>,
     pub shard: Split,
     pub dtype: Dtype,
-    #[serde(default)]
-    pub source: ParamSource,
     #[serde(default)]
     pub layout: ParamLayout,
     #[serde(default)]
@@ -267,26 +258,18 @@ pub struct Node {
     pub guard: Guard,
 }
 
-/// Semantic role of a multi-slot [`Def::Bank`] (Poem v3.5 §3).
+/// Semantic role of a multi-slot [`Def::Bank`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BankKind {
     /// Tier-2 streamed MoE expert collection.
-    MoeExperts,
-    /// Dynamic Multi-LoRA / DoRA / VeRA / IA3 / Steering adapter bundle.
-    AdapterBundle,
-}
-
-/// Chunk-pool residency / unpin policy for a [`BankDecl`] (`CleanBacked` pages
-/// are excluded from `RsStore` zeroing/CoW and reloadable from clean storage).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub enum UnpinMode {
-    Pinned,
-    #[default]
-    CleanBacked,
+    Experts,
+    /// Dynamic per-request PEFT adapter bank (LoRA / DoRA / IA3 / VeRA).
+    Adapter,
 }
 
 /// Multi-slot indexed weight bank declared in [`Trace::banks`] and referenced
-/// by [`Def::Bank`]. Static weights remain in [`Trace::params`] / [`Def::Weight`].
+/// by [`Def::Bank`]. Static checkpoint weights live in [`Trace::params`] /
+/// [`Def::Weight`]. All banks are read-only and reloadable from host/storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BankDecl {
     pub name: String,
@@ -294,7 +277,6 @@ pub struct BankDecl {
     pub dtype: Dtype,
     pub shard: Split,
     pub kind: BankKind,
-    pub unpin: UnpinMode,
 }
 
 /// Model-declared named ragged row axis (`0..MAX_RAGGED_AXES`).

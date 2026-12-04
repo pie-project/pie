@@ -9,7 +9,7 @@ use checkpoint::contract::ModelContract;
 use engine::Engine;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use poem::{Dtype, Platform};
-use poem_ir::{ParamSource, Trace};
+use poem_ir::{Trace};
 
 pub const MICRO: &str = "qwen3-a3b-micro";
 
@@ -124,7 +124,6 @@ pub fn write_checkpoint(path: &Path, whole: &Trace) {
     let mut planes: Vec<_> = whole
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {

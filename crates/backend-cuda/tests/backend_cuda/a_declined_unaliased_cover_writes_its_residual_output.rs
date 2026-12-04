@@ -15,7 +15,7 @@ use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{
-    Binding, BindingId, Cover, ExecCapability, ParamSource, Realization, RealizeGuard, Trace,
+    Binding, BindingId, Cover, ExecCapability, Realization, RealizeGuard, Trace,
 };
 
 const CEILING: u32 = 256;
@@ -34,7 +34,6 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {

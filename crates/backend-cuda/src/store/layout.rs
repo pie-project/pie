@@ -680,7 +680,6 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
         // through the single-rank host-tier expert cache.
         if !matches!(classes[at], Residency::Expert(_))
             || param.shape.len() < 2
-            || param.source != poem_ir::ParamSource::Checkpoint
             || param.experts.is_some()
         {
             continue;
@@ -801,7 +800,7 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
         if !unlisted
             && companions.iter().all(|plane| {
                 matches!(classes[*plane], Residency::Expert(_))
-                    && trace.params[*plane].source == poem_ir::ParamSource::Checkpoint
+                    && true
             })
         {
             out.push(at);
@@ -926,7 +925,6 @@ pub fn mxfp8_rows(trace: &poem_ir::Trace) -> Vec<usize> {
         if !matches!(classes[at], Residency::Rows(_))
             || param.dtype != Dtype::E4m3
             || param.shape.len() != 2
-            || param.source != poem_ir::ParamSource::Checkpoint
         {
             continue;
         }
@@ -934,7 +932,7 @@ pub fn mxfp8_rows(trace: &poem_ir::Trace) -> Vec<usize> {
             q != at
                 && lead[q] == at
                 && trace.params[q].dtype == Dtype::E8m0
-                && trace.params[q].source == poem_ir::ParamSource::Checkpoint
+                && true
                 && trace.params[q].shape.first() == param.shape.first()
         }) else {
             continue;
@@ -971,7 +969,6 @@ fn token_rows(trace: &poem_ir::Trace) -> Vec<usize> {
             matches!(classes[at], Residency::Rows(_))
                 && param.dtype == Dtype::Bf16
                 && param.shape.len() == 2
-                && param.source == poem_ir::ParamSource::Checkpoint
                 && read_only_by(trace, at, |op| {
                     matches!(op, Operation::Gather(Gather::Embed {
                         weights: None,
@@ -1474,35 +1471,18 @@ impl Layout {
                 floor: u32::try_from(slot.floor).unwrap_or(u32::MAX),
             });
         }
-        let adapter_bytes = {
-            let bank_max = trace
-                .banks
-                .iter()
-                .filter(|b| b.kind == poem_ir::BankKind::AdapterBundle)
-                .map(|b| {
-                    let elem = poem_compiler::arena::elem_bytes(b.dtype).unwrap_or(0);
-                    let numel: u64 = b.shape.iter().copied().product();
-                    numel.saturating_mul(elem)
-                })
-                .max()
-                .unwrap_or(0);
-            let reg_max = if bank_max == 0 {
-                trace
-                    .params
-                    .iter()
-                    .filter(|p| p.source == poem_ir::ParamSource::Registered && p.shape.len() >= 2)
-                    .map(|p| {
-                        let elem = poem_compiler::arena::elem_bytes(p.dtype).unwrap_or(0);
-                        let numel: u64 = p.shape[1..].iter().copied().product();
-                        numel.saturating_mul(elem)
-                    })
-                    .max()
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            bank_max.max(reg_max).next_multiple_of(256)
-        };
+        let adapter_bytes = trace
+            .banks
+            .iter()
+            .filter(|b| b.kind == poem_ir::BankKind::Adapter)
+            .map(|b| {
+                let elem = poem_compiler::arena::elem_bytes(b.dtype).unwrap_or(0);
+                let numel: u64 = b.shape.iter().copied().product();
+                numel.saturating_mul(elem)
+            })
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(256);
         let adapter = if adapter_bytes > 0 && adapter_bytes <= chunk_bytes {
             Some(SlotShape::guest(ADAPTER, adapter_bytes, chunk_bytes))
         } else {

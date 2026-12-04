@@ -77,7 +77,7 @@ impl ActiveSiteSegments {
 }
 
 /// A bank seat declared by a model's adapter banks (`Trace::banks` with
-/// `BankKind::AdapterBundle`, or legacy `ParamSource::Registered` params).
+/// `BankKind::Adapter`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BankSeat {
     pub name: String,
@@ -88,15 +88,14 @@ pub struct BankSeat {
     pub elem: u64,
 }
 
-/// Extract all adapter [`BankSeat`]s from `trace`, preferring `Trace::banks`
-/// (`BankKind::AdapterBundle`, dynamic capacity `u32::MAX`) and falling back to
-/// legacy `ParamSource::Registered` params when no `AdapterBundle` bank exists.
+/// Extract all adapter [`BankSeat`]s from `trace.banks` (`BankKind::Adapter`,
+/// dynamic capacity `u32::MAX`).
 #[must_use]
 pub fn bank_seats_of(trace: &poem_ir::Trace) -> Vec<BankSeat> {
-    let dynamic: Vec<BankSeat> = trace
+    trace
         .banks
         .iter()
-        .filter(|bank| bank.kind == poem_ir::BankKind::AdapterBundle)
+        .filter(|bank| bank.kind == poem_ir::BankKind::Adapter)
         .map(|bank| {
             let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
             let (rows, cols) = match bank.shape.as_slice() {
@@ -108,34 +107,6 @@ pub fn bank_seats_of(trace: &poem_ir::Trace) -> Vec<BankSeat> {
             BankSeat {
                 name: bank.name.clone(),
                 adapters: u32::MAX,
-                slot: rows.saturating_mul(cols).saturating_mul(elem),
-                rows,
-                cols,
-                elem,
-            }
-        })
-        .collect();
-    if !dynamic.is_empty() {
-        return dynamic;
-    }
-    trace
-        .params
-        .iter()
-        .filter(|param| param.source == poem_ir::ParamSource::Registered)
-        .map(|param| {
-            let elem = poem_compiler::arena::elem_bytes(param.dtype).unwrap_or(0);
-            let adapters =
-                u32::try_from(param.shape.first().copied().unwrap_or(0)).unwrap_or(u32::MAX);
-            let rest = param.shape.get(1..).unwrap_or(&[]);
-            let (rows, cols) = match rest {
-                [dim] => (1, *dim),
-                [r, c] => (*r, *c),
-                [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
-                [] => (0, 0),
-            };
-            BankSeat {
-                name: param.name.clone(),
-                adapters,
                 slot: rows.saturating_mul(cols).saturating_mul(elem),
                 rows,
                 cols,
@@ -282,7 +253,7 @@ impl Role {
         match self {
             Role::A => "lora_a",
             Role::B => "lora_b",
-            Role::Scale => "lora_scale",
+            Role::Scale => "scale",
         }
     }
 }

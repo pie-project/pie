@@ -63,7 +63,7 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
     }
 
     /// Declare a single-request adapter weight bank (`Def::Bank`,
-    /// `BankKind::AdapterBundle`, `UnpinMode::CleanBacked`) of logical shape
+    /// `BankKind::Adapter`, reloadable) of logical shape
     /// `[dim]` (1D scale vector) or `[out_dim, in_dim]` (2D projection), stored
     /// in `dtype` (or the deployment's compute dtype when omitted).
     fn adapter_weight<'v>(

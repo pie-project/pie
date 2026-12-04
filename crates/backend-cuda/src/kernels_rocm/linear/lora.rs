@@ -151,7 +151,7 @@ pub fn bank_select(
         OP,
         Fire::at(kernel(
             FILE,
-            &format!("::pie::linear::lora_bank_select<{t}>"),
+            &format!("::pie::linear::bank_select<{t}>"),
         ))
         .apply(Launch::grid(
             [out_width.div_ceil(BLOCK), rows, 1],
@@ -188,7 +188,7 @@ pub fn bank_gather(
         OP,
         Fire::at(kernel(
             FILE,
-            &format!("::pie::linear::lora_bank_gather<{t}>"),
+            &format!("::pie::linear::bank_gather<{t}>"),
         ))
         .apply(Launch::grid([width.div_ceil(BLOCK), rows, 1], [BLOCK, 1, 1])),
         &[routes.arg(), bank.arg(), y_out.arg(), width_i.arg(), ctx.stage()],

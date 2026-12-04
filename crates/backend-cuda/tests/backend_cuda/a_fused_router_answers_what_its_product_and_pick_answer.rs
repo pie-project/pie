@@ -13,7 +13,7 @@ use backend_cuda::{Knobs, Lane, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{Binding, Linear, Operation, ParamSource, Trace};
+use poem_ir::{Binding, Linear, Operation, Trace};
 
 const CEILING: u32 = 256;
 /// The share of the apart logits' spread the fused router may move a logit:
@@ -54,7 +54,6 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     // A hashed route's table names experts a token, each one of the

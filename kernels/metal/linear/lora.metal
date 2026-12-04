@@ -96,9 +96,9 @@ DEFINE_LORA_CORRECT(lora_correct_bf16, bfloat)
 DEFINE_LORA_CORRECT(lora_correct_f16, half)
 DEFINE_LORA_CORRECT(lora_correct_f32, float)
 
-// Uncovered fallback for `Linear::MoeSelect` over a 2D `Def::Bank(AdapterBundle)`.
+// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(Adapter)`.
 template <typename T>
-static inline void lora_bank_select_impl(
+static inline void bank_select_impl(
     const device T* x,
     const device PlaneAt<T>* table,
     const device int* routes,
@@ -129,7 +129,7 @@ static inline void lora_bank_select_impl(
   }
 }
 
-#define DEFINE_LORA_BANK_SELECT(NAME, T)                                    \
+#define DEFINE_BANK_SELECT(NAME, T)                                    \
   [[kernel]] void NAME(                                                     \
       const device T* x                 [[buffer(0)]],                      \
       const device PlaneAt<T>* table    [[buffer(1)]],                      \
@@ -140,17 +140,17 @@ static inline void lora_bank_select_impl(
       uint3 lid3    [[thread_position_in_threadgroup]],                     \
       uint3 tgsize  [[threads_per_threadgroup]],                            \
       uint3 tgid    [[threadgroup_position_in_grid]]) {                     \
-    lora_bank_select_impl<T>(                                               \
+    bank_select_impl<T>(                                               \
         x, table, routes, y, in_width, out_width, lid3, tgsize, tgid);      \
   }
 
-DEFINE_LORA_BANK_SELECT(lora_bank_select_bf16, bfloat)
-DEFINE_LORA_BANK_SELECT(lora_bank_select_f16, half)
-DEFINE_LORA_BANK_SELECT(lora_bank_select_f32, float)
+DEFINE_BANK_SELECT(bank_select_bf16, bfloat)
+DEFINE_BANK_SELECT(bank_select_f16, half)
+DEFINE_BANK_SELECT(bank_select_f32, float)
 
-// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(AdapterBundle)` (IA3/DoRA scale).
+// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(Adapter)` (IA3/DoRA scale).
 template <typename T>
-static inline void lora_bank_gather_impl(
+static inline void bank_gather_impl(
     const device PlaneAt<T>* table,
     const device int* routes,
     device T* y,
@@ -173,7 +173,7 @@ static inline void lora_bank_gather_impl(
   }
 }
 
-#define DEFINE_LORA_BANK_GATHER(NAME, T)                                    \
+#define DEFINE_BANK_GATHER(NAME, T)                                    \
   [[kernel]] void NAME(                                                     \
       const device PlaneAt<T>* table    [[buffer(0)]],                      \
       const device int* routes          [[buffer(1)]],                      \
@@ -182,9 +182,9 @@ static inline void lora_bank_gather_impl(
       uint3 lid3    [[thread_position_in_threadgroup]],                     \
       uint3 tgsize  [[threads_per_threadgroup]],                            \
       uint3 tgid    [[threadgroup_position_in_grid]]) {                     \
-    lora_bank_gather_impl<T>(table, routes, y, width, lid3, tgsize, tgid);  \
+    bank_gather_impl<T>(table, routes, y, width, lid3, tgsize, tgid);  \
   }
 
-DEFINE_LORA_BANK_GATHER(lora_bank_gather_bf16, bfloat)
-DEFINE_LORA_BANK_GATHER(lora_bank_gather_f16, half)
-DEFINE_LORA_BANK_GATHER(lora_bank_gather_f32, float)
+DEFINE_BANK_GATHER(bank_gather_bf16, bfloat)
+DEFINE_BANK_GATHER(bank_gather_f16, half)
+DEFINE_BANK_GATHER(bank_gather_f32, float)

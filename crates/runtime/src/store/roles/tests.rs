@@ -828,12 +828,12 @@ fn a_shared_adapter_parks_only_once_every_holder_has() {
     assert_eq!(held(&host), INSTANCE_BYTES);
     assert_eq!(roles.lock().unwrap().slots(Owner::Adapter(7)), was);
 
-    // The second parks too: the CleanBacked adapter drops its device slots
+    // The second parks too: the reloadable adapter drops its device slots
     // immediately with zero D2H writeback and zero host-tier slot usage.
     let park = roles.lock().unwrap().prepare_park(holder(2)).unwrap();
     assert!(
         park.copies().iter().all(|copy| copy.shape != ADAPTER),
-        "CleanBacked adapter drops device slots without D2H copy"
+        "reloadable adapter drops device slots without D2H copy"
     );
     roles.lock().unwrap().commit(park);
     assert_eq!(held(&device), before, "parked whole");
@@ -852,7 +852,7 @@ fn a_shared_adapter_parks_only_once_every_holder_has() {
         .unwrap();
     assert!(
         unpark.copies().iter().all(|copy| copy.shape != ADAPTER),
-        "CleanBacked adapter re-uploads on rebind without pool H2D copy"
+        "reloadable adapter re-uploads on rebind without pool H2D copy"
     );
     roles.lock().unwrap().commit(unpark);
     let now = roles.lock().unwrap().slots(Owner::Adapter(7));
@@ -933,7 +933,7 @@ fn more_than_eight_distinct_adapters_share_clean_evict_and_reseat_without_d2h() 
     roles.lock().unwrap().commit(p2);
     assert!(
         roles.lock().unwrap().slots(Owner::Adapter(100)).is_empty(),
-        "evicted CleanBacked adapter frees device slots immediately"
+        "evicted reloadable adapter frees device slots immediately"
     );
 
     // A new bind arriving while adapter 100 is evicted cleanly re-seats it

@@ -2952,7 +2952,7 @@ impl<B: Serve> Shell<B> {
                             .trace
                             .banks
                             .get(*b as usize)
-                            .is_some_and(|bank| bank.kind == BankKind::AdapterBundle),
+                            .is_some_and(|bank| bank.kind == BankKind::Adapter),
                         _ => false,
                     }
                 })

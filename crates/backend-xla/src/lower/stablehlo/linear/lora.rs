@@ -116,7 +116,7 @@ pub fn correct(
     Ok(Some(out))
 }
 
-/// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(AdapterBundle)`.
+/// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(Adapter)`.
 pub fn bank_select(
     f: &mut Func,
     x: Operand,
@@ -156,7 +156,7 @@ pub fn bank_select(
     Ok(Some(out))
 }
 
-/// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(AdapterBundle)` (IA3 / DoRA scale).
+/// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(Adapter)` (IA3 / DoRA scale).
 pub fn bank_gather(f: &mut Func, bank: Operand, routes: Operand) -> Result<Option<Val>, Error> {
     const OP: &str = "gather.rows";
     expect(OP, bank, &[Dtype::Bf16])?;

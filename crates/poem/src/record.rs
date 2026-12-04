@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, InputAxis, Node, Operands, Operation, Output, Param,
-    ParamLayout, ParamSource, Platform, RuntimeInput, Split, Trace, Ty, ValueDecl, ValueId,
+    ParamLayout, Platform, RuntimeInput, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
 use crate::declare::{AdapterWeight, Weight};
@@ -257,7 +257,6 @@ impl Recorder {
                 plane.shape,
                 shard,
                 plane.dtype,
-                w.source,
                 w.layout,
             );
             first.get_or_insert(index);
@@ -276,8 +275,8 @@ impl Recorder {
         ValueId((p.values.len() - 1) as u32)
     }
 
-    /// Intern a declared [`AdapterWeight`] into `Trace::banks` (`AdapterBundle`,
-    /// `CleanBacked`) and return its `Def::Bank` value id.
+    /// Intern a declared [`AdapterWeight`] into `Trace::banks` (`BankKind::Adapter`)
+    /// and return its `Def::Bank` value id.
     pub fn adapter_bank(&self, w: &AdapterWeight) -> ValueId {
         let mut p = self.inner.borrow_mut();
         let index = match p.banks.iter().position(|b| b.name == w.name) {
@@ -293,11 +292,10 @@ impl Recorder {
             None => {
                 p.banks.push(poem_ir::BankDecl {
                     name: w.name.clone(),
-                    kind: poem_ir::BankKind::AdapterBundle,
+                    kind: poem_ir::BankKind::Adapter,
                     shape: w.shape.clone(),
                     dtype: w.dtype,
                     shard: w.shard.clone(),
-                    unpin: poem_ir::UnpinMode::CleanBacked,
                 });
                 (p.banks.len() - 1) as u32
             }
@@ -602,7 +600,6 @@ fn intern(
     shape: Vec<u64>,
     shard: Split,
     dtype: Dtype,
-    source: ParamSource,
     layout: ParamLayout,
 ) -> u32 {
     if let Some(i) = p.params.iter().position(|q| q.name == name) {
@@ -610,11 +607,6 @@ fn intern(
         assert!(
             seen.shape == shape && seen.shard == shard && seen.dtype == dtype,
             "`{name}` is declared twice with two shapes"
-        );
-        assert!(
-            seen.source == source,
-            "`{name}` is declared twice, once from the checkpoint and once as \
-             a registered bank"
         );
         assert!(
             seen.layout == layout,
@@ -627,7 +619,6 @@ fn intern(
         shape,
         shard,
         dtype,
-        source,
         layout,
         placement: poem_ir::ParamPlacement::Device,
         experts: None,

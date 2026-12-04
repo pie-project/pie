@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
-use poem_ir::{Def, Dtype, Gather, Linear, Operands, Operation, ParamSource, Trace};
+use poem_ir::{Def, Dtype, Gather, Linear, Operands, Operation, Trace};
 
 use crate::error::{Fault, Result};
 use crate::store::layout::ROW_BYTES;
@@ -271,7 +271,6 @@ pub fn streamed_rows(trace: &Trace) -> Vec<usize> {
             ok && matches!(classes[p], Residency::Rows(_))
                 && param.dtype == Dtype::Bf16
                 && param.shape.len() == 2
-                && param.source == ParamSource::Checkpoint
         })
         .map(|(p, _)| p)
         .collect()
@@ -319,8 +318,7 @@ pub fn streamed_experts(trace: &Trace) -> Vec<(usize, u32, Option<u32>)> {
             (ok && param.dtype == Dtype::Bf16
                 && param.shape.len() == 3
                 && param.shape[0] == u64::from(atom.experts)
-                && param.experts.is_none()
-                && param.source == ParamSource::Checkpoint)
+                && param.experts.is_none())
                 .then_some((p, atom.experts, atom.layer))
         })
         .collect()

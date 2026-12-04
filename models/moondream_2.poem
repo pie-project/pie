@@ -4,7 +4,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "add_bias", "residual_add")
-load("//lib/peft.poem", "lora_residual")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gelu_tanh")
 load("//lib/nn.poem", "layernorm")
 load("//lib/reads.poem", "flattened")
@@ -158,7 +158,7 @@ def phi_layer(c, proj_dt, dense_dt, kv_dt):
         attn = phi_attention(c, proj_dt, dense_dt, kv_dt),
         fc1 = linear(c.hidden, c.inter, proj_dt, bias = dense_dt),
         fc2 = linear(c.inter, c.hidden, proj_dt, bias = dense_dt),
-        lora = lora_residual(c.hidden),
+        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions):

@@ -13,7 +13,7 @@ use crate::common::fnv;
 use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{Binding, ParamSource, Trace};
+use poem_ir::{Binding, Trace};
 
 const CEILING: u32 = 256;
 const CONTEXT: u32 = 128;
@@ -32,7 +32,6 @@ fn generate_weights(path: &Path, trace: &Trace) -> HashMap<String, Vec<f32>> {
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     let mut host_map = HashMap::with_capacity(planes.len());

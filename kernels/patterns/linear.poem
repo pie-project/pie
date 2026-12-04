@@ -203,7 +203,7 @@ pattern_def(
 # ---------------------------------------------------------------------------
 # 8. fused.lora_shrink_expand
 #    Matches per-request LoRA `IndexedMatmul(x, bank_a) -> IndexedMatmul(h, bank_b) ->
-#    [MulScalar(scaling)] -> residual_add/add(delta, y)` over AdapterBundle banks.
+#    [MulScalar(scaling)] -> residual_add/add(delta, y)` over Adapter banks.
 # ---------------------------------------------------------------------------
 def _pat_lora_shrink_expand(scaled, residual, flip_add):
     def trace(p):

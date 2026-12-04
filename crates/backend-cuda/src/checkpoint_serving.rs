@@ -395,7 +395,6 @@ mod tests {
                     shape: vec![4096],
                     shard: poem_ir::Split::Replicated,
                     dtype: poem_ir::Dtype::U8,
-                    source: poem_ir::ParamSource::default(),
                     layout: poem_ir::ParamLayout::default(),
                     placement: poem_ir::ParamPlacement::default(),
                     experts: None,

@@ -1265,7 +1265,7 @@ impl Run<'_> {
             }
             Gather::Rows { x, rows, y } => {
                 if self.is_adapter_bank(*x) {
-                    return crate::dispatch::linear_lora_bank_gather(
+                    return crate::dispatch::linear_bank_gather(
                         self.ctx(),
                         self.tensor(*x),
                         self.tensor(*rows),

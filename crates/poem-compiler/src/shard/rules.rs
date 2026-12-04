@@ -169,7 +169,7 @@ fn heads(name: &str) -> Option<Heads> {
 }
 
 /// If `v` is the output of `Gather::Rows` (optionally cast) reading a 1D
-/// `Def::Bank` (`AdapterBundle`), returns the underlying bank's `ValueId`.
+/// `Def::Bank` (`Adapter`), returns the underlying bank's `ValueId`.
 pub(super) fn gathered_1d_bank(trace: &poem_ir::Trace, v: ValueId) -> Option<ValueId> {
     let decl = trace.values.get(v.0 as usize)?;
     let poem_ir::Def::Op(node_idx) = decl.def else {

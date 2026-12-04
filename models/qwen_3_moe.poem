@@ -266,7 +266,7 @@ SPECS = [
 def layer(c, n_experts, proj, experts_dt, kv):
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, proj, kv, c.theta, eps = c.eps, qk_norm = "head", lora = True),
+        attn = attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, proj, kv, c.theta, eps = c.eps, qk_norm = "head", adapted = True),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         router = linear(c.hidden, n_experts),
         gate = expert_bank(n_experts, c.inter, c.hidden, experts_dt),

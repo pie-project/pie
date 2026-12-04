@@ -199,11 +199,6 @@ fn weight_methods(builder: &mut MethodsBuilder) {
         crate::star::forward::dsl("rows", || WeightValue(this.0.clone().rows()))
     }
 
-    /// The weight is a bank the host registers, not one a checkpoint holds.
-    fn registered(this: &WeightValue) -> anyhow::Result<WeightValue> {
-        Ok(WeightValue(this.0.clone().registered()))
-    }
-
     /// The weight is stored against inputs turned by `H·S`, the blockwise
     /// Hadamard of `block` over the layout's `[1, width]` sign diagonal
     /// `signs`: a product turns its input so first, a table's rows back.
@@ -280,7 +275,7 @@ fn weight_methods(builder: &mut MethodsBuilder) {
 }
 
 /// A per-request adapter weight bank declared via `adapter_weight(shape, dtype)`
-/// (`Def::Bank`, `BankKind::AdapterBundle`, `UnpinMode::CleanBacked`).
+/// (`Def::Bank`, `BankKind::Adapter`, reloadable).
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
 pub struct AdapterWeightValue(#[allocative(skip)] pub AdapterWeight);
 

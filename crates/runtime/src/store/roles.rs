@@ -564,7 +564,7 @@ struct Part {
     run: u32,
     held: bool,
     /// Number of `SlotRole::Adapter` slots to re-acquire on unpark after
-    /// clean drop-eviction (`CleanBacked`: immutable host copy is retained by
+    /// clean drop-eviction (reloadable: immutable host copy is retained by
     /// the engine, so zero D2H writeback happens on eviction).
     clean_slots: u32,
 }
@@ -594,7 +594,7 @@ impl Part {
         self.shaped() && !self.held
     }
 
-    /// Clean-backed adapter bundle (`SlotRole::Adapter`, `UnpinMode::CleanBacked`):
+    /// Reloadable adapter bundle (`SlotRole::Adapter`, reloadable):
     /// immutable host copy is held off-device, so eviction drops device slots
     /// immediately with zero D2H writeback and unpark/re-bind takes fresh
     /// device slots and re-uploads H2D.
@@ -603,7 +603,7 @@ impl Part {
     }
 
     /// True if parking drops device slots with zero D2H copy and zero host
-    /// pool reservation (dead guest scratch or `CleanBacked` adapter slots).
+    /// pool reservation (dead guest scratch or reloadable adapter slots).
     fn drop_on_park(&self) -> bool {
         self.dead() || self.clean_backed()
     }

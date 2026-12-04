@@ -15,7 +15,7 @@ load(
     "hc_project",
     "hc_rmsnorm_f32",
 )
-load("//lib/peft.poem", "lora_residual")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm")
 load("//lib/norm.poem", "rmsnorm_no_scale")
@@ -353,7 +353,7 @@ def decoder_layer(l, c, n_experts, top_k, q_dt, w_dt, experts_dt, kv_dt):
             if l < c.dense_layers
             else latent_moe(c, n_experts, top_k, q_dt, w_dt, experts_dt)
         ),
-        lora = lora_residual(c.hidden),
+        lora = residual_lora(c.hidden),
     )
 
     def forward(s, streams, inputs, positions, plan):

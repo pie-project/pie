@@ -19,7 +19,7 @@ use backend_cuda::{AdapterPlane, AdapterSource, Boot, Graphs, Lane, Seated, Shel
 use engine::fire::Readout;
 use poem::star::{Deploy, Package};
 use poem_compiler::Budget;
-use poem_ir::{Dtype, ParamSource, Platform, Request, Trace};
+use poem_ir::{Dtype, Platform, Request, Trace};
 
 const MODEL: &str = "peft-gpu-micro";
 const VOCAB: u32 = 64;
@@ -97,7 +97,6 @@ fn write_weights(path: &Path, trace: &Trace) -> HashMap<String, Vec<f32>> {
     let mut params: Vec<_> = trace
         .params
         .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
         .collect();
     params.sort_by(|a, b| a.name.cmp(&b.name));
     let mut host = HashMap::with_capacity(params.len());
@@ -173,7 +172,7 @@ fn make_adapter_planes(trace: &Trace, tag: u32, active_rank: u64) -> (GpuPlanes,
                     }
                 }
             }
-            &[d] if bank.name.ends_with(".lora_scale") => {
+            &[d] if bank.name.ends_with(".scale") => {
                 for _ in 0..d {
                     let (bits, f) = next_bf16(1.0, 0.35);
                     bytes.extend_from_slice(&bits.to_le_bytes());

@@ -1,17 +1,17 @@
-# Composable single-request PEFT modules over `adapter_weight` (`Def::Bank`, CleanBacked).
+# Composable single-request PEFT modules over `adapter_weight` (`Def::Bank`, reloadable).
 # Zero slot counts, page tables, or routing indices in model code.
 
 load("//lib/elemwise.poem", "residual_add")
 
-DEFAULT_LORA_RANK = 16
+DEFAULT_RANK = 16
 
-def _lora_wrap(proj, rank, alpha, scale_vec, dtype):
+def _lora_wrap(proj, rank, alpha, scaled, dtype):
     in_dim, out_dim = proj.in_dim, proj.out_dim
     s = struct(
         base = proj,
         lora_a = adapter_weight([rank, in_dim], dtype),
         lora_b = adapter_weight([out_dim, rank], dtype),
-        lora_scale = adapter_weight([out_dim], dtype) if scale_vec else None,
+        scale = adapter_weight([out_dim], dtype) if scaled else None,
     )
     scaling = f32(alpha) / f32(rank) if alpha != None else None
 
@@ -23,19 +23,19 @@ def _lora_wrap(proj, rank, alpha, scale_vec, dtype):
         if scaling != None:
             delta = ops.elemwise.scale(scaling, delta)
         y_adp = residual_add(delta, y.on(adp))
-        if s.lora_scale != None:
-            y_adp = ops.elemwise.mul(y_adp, s.lora_scale)
+        if s.scale != None:
+            y_adp = ops.elemwise.mul(y_adp, s.scale)
         return merge([y_adp, y.on(~adp)])
 
     return module(s, forward, primary = "base")
 
-def lora(proj, rank = DEFAULT_LORA_RANK, alpha = None, dtype = None):
+def lora(proj, rank = DEFAULT_RANK, alpha = None, dtype = None):
     """Wrap any `linear(in_dim, out_dim, ...)` leaf with single-request LoRA."""
     return _lora_wrap(proj, rank, alpha, False, dtype)
 
-def dora(proj, rank = DEFAULT_LORA_RANK, alpha = None, dtype = None):
+def dora(proj, rank = DEFAULT_RANK, alpha = None, dtype = None):
     """Wrap any `linear(in_dim, out_dim, ...)` leaf with single-request DoRA
-    (low-rank update plus per-channel magnitude post-scale `lora_scale`).
+    (low-rank update plus per-channel magnitude post-scale `scale`).
     """
     return _lora_wrap(proj, rank, alpha, True, dtype)
 
@@ -43,24 +43,21 @@ def ia3(proj, dtype = None):
     """Wrap any `linear(in_dim, out_dim, ...)` leaf with per-request IA3 channel scaling."""
     s = struct(
         base = proj,
-        lora_scale = adapter_weight([proj.out_dim], dtype),
+        scale = adapter_weight([proj.out_dim], dtype),
     )
 
     def forward(s, x):
         y = s.base(x)
         adp = fact.adapter
-        return merge([ops.elemwise.mul(y.on(adp), s.lora_scale), y.on(~adp)])
+        return merge([ops.elemwise.mul(y.on(adp), s.scale), y.on(~adp)])
 
     return module(s, forward, primary = "base")
 
-def lora_residual(hidden, rank = DEFAULT_LORA_RANK, alpha = None, scale_vec = False, dtype = None):
-    """Single-request residual LoRA adapter `o + B(A(x))` over a `hidden`-wide residual stream,
-    for hybrid or heterogeneous layers whose sub-mixers vary in inner width.
-    """
+def _residual_lora_wrap(hidden, rank, alpha, scaled, dtype):
     s = struct(
         lora_a = adapter_weight([rank, hidden], dtype),
         lora_b = adapter_weight([hidden, rank], dtype),
-        lora_scale = adapter_weight([hidden], dtype) if scale_vec else None,
+        scale = adapter_weight([hidden], dtype) if scaled else None,
     )
     scaling = f32(alpha) / f32(rank) if alpha != None else None
 
@@ -71,8 +68,18 @@ def lora_residual(hidden, rank = DEFAULT_LORA_RANK, alpha = None, scale_vec = Fa
         if scaling != None:
             delta = ops.elemwise.scale(scaling, delta)
         y_adp = residual_add(delta, o.on(adp))
-        if s.lora_scale != None:
-            y_adp = ops.elemwise.mul(y_adp, s.lora_scale)
+        if s.scale != None:
+            y_adp = ops.elemwise.mul(y_adp, s.scale)
         return merge([y_adp, o.on(~adp)])
 
     return module(s, forward)
+
+def residual_lora(hidden, rank = DEFAULT_RANK, alpha = None, dtype = None):
+    """Single-request residual LoRA adapter `o + B(A(x))` over a `hidden`-wide residual stream,
+    for hybrid or heterogeneous layers whose sub-mixers vary in inner width.
+    """
+    return _residual_lora_wrap(hidden, rank, alpha, False, dtype)
+
+def residual_dora(hidden, rank = DEFAULT_RANK, alpha = None, dtype = None):
+    """Single-request residual DoRA adapter `scale * (o + B(A(x)))` over a `hidden`-wide stream."""
+    return _residual_lora_wrap(hidden, rank, alpha, True, dtype)

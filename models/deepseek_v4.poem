@@ -14,7 +14,7 @@ load(
     "hc_project",
     "hc_rmsnorm_f32",
 )
-load("//lib/peft.poem", "lora_residual")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
@@ -1001,7 +1001,7 @@ def decoder_layer(
         attn = attn_mod,
         mlp_mix = hc_mix(c, dynamic = dynamic_mix),
         mlp = mlp_mod,
-        lora = lora_residual(c.hidden),
+        lora = residual_lora(c.hidden),
         engram = engram_mod,
     )
 

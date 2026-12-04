@@ -4,7 +4,7 @@
 # 0.5B/1.5B/3B and untied LM head on 7B/14B/32B/72B, plus a miniature slice.
 
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "lora_residual")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("//lib/rope.poem", "yarn")
 
@@ -209,7 +209,7 @@ def decoder_layer(c, proj, kv):
         ),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = swiglu(c.hidden, c.inter, proj),
-        lora = lora_residual(c.hidden),
+        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions, scaling):

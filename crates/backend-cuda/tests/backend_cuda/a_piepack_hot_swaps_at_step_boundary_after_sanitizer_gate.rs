@@ -28,7 +28,7 @@ use poem_exec::profile::profile_uncovered;
 use poem_exec::sanitize::{
     POISON_F32_BITS, SanitizerFailure, SanitizerWindow, poison_f32_buffer, verify_f32_output,
 };
-use poem_ir::{LayoutReq, ParamSource, Trace};
+use poem_ir::{LayoutReq, Trace};
 
 const PAGE: u32 = 16;
 const TOKENS: u32 = 256;
@@ -54,7 +54,6 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {

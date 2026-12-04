@@ -12,7 +12,7 @@ use checkpoint::plan::{LoadPlan, StorageInstr, StorageTarget, compile, compile_s
 use checkpoint::serving::Stamp;
 use checkpoint::types::{ScaleForm, TensorId};
 use engine::load::Tiers;
-use poem_ir::{Dtype, ParamSource, Trace};
+use poem_ir::{Dtype, Trace};
 
 use crate::backend::{Buffer as _, Context as _, GpuApi, Memory};
 use crate::error::{Fault, Result};
@@ -74,13 +74,13 @@ pub struct AdapterPlane<'a> {
     pub bytes: &'a [u8],
 }
 
-/// Concurrent adapter seats per dynamic `Def::Bank(AdapterBundle)` on Vulkan/WGPU.
+/// Concurrent adapter seats per dynamic `Def::Bank(Adapter)` on Vulkan/WGPU.
 pub const ADAPTER_IDS: u32 = 64;
 
 #[derive(Debug, Clone, Copy)]
 struct Bank {
     /// Dedicated buffer index in `Weights::adapter_bufs` (for `Def::Bank`), or
-    /// `None` for legacy `ParamSource::Registered` residing in `Weights::store`.
+    /// `None` when backed by `Weights::store`.
     buf_idx: Option<usize>,
     offset: u64,
 
@@ -94,35 +94,8 @@ struct Bank {
 
 pub use poem_exec::adapter::BankSeat;
 
-fn banks(trace: &Trace, places: &[Place]) -> BTreeMap<String, Bank> {
-    trace
-        .params
-        .iter()
-        .zip(places)
-        .filter(|(param, _)| param.source == ParamSource::Registered)
-        .map(|(param, place)| {
-            let adapters =
-                u32::try_from(param.shape.first().copied().unwrap_or(0)).unwrap_or(u32::MAX);
-            let slot = match adapters {
-                0 => 0,
-                seats => place.bytes / u64::from(seats),
-            };
-
-            let (rows, cols) = rectangle(param.shape.get(1..).unwrap_or(&[]));
-            (
-                param.name.clone(),
-                Bank {
-                    buf_idx: None,
-                    offset: place.offset,
-                    adapters,
-                    slot,
-                    rows,
-                    cols,
-                    elem: poem_compiler::arena::elem_bytes(param.dtype).unwrap_or(0),
-                },
-            )
-        })
-        .collect()
+fn banks(_trace: &Trace, _places: &[Place]) -> BTreeMap<String, Bank> {
+    BTreeMap::new()
 }
 
 #[derive(Debug)]
@@ -137,7 +110,7 @@ pub struct Weights<B: GpuApi> {
     table: WeightTable,
 
     banks: BTreeMap<String, Bank>,
-    /// Dedicated device buffers backing `Trace::banks` (`Def::Bank(AdapterBundle)`).
+    /// Dedicated device buffers backing `Trace::banks` (`Def::Bank(Adapter)`).
     adapter_bufs: Vec<B::Buffer>,
 
     decoded: Vec<B::Buffer>,
@@ -393,7 +366,7 @@ impl<B: GpuApi> Weights<B> {
 
         let mut weight_table = Vec::with_capacity(places.len());
         for (at, place) in places.iter().enumerate() {
-            if !landed[at] && trace.params[at].source == ParamSource::Checkpoint {
+            if !landed[at] {
                 return Err(Fault::Param {
                     name: trace.params[at].name.clone(),
                     why: "is a plan param the load contract never published",
@@ -468,7 +441,7 @@ impl<B: GpuApi> Weights<B> {
             BTreeMap::new()
         };
         for (idx, bank) in trace.banks.iter().enumerate() {
-            if bank.kind != poem_ir::BankKind::AdapterBundle {
+            if bank.kind != poem_ir::BankKind::Adapter {
                 continue;
             }
             let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);

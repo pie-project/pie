@@ -16,7 +16,7 @@ use checkpoint::contract::ModelContract;
 use engine::live::Tally;
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, ops, trace_hybrid};
 use poem_compiler::Budget;
-use poem_ir::{ActQuant, ParamSource, RouteScore, Trace};
+use poem_ir::{ActQuant, RouteScore, Trace};
 
 const VOCAB: u32 = 64;
 const HIDDEN: u64 = 256;
@@ -124,7 +124,6 @@ fn write_serving_artifact(path: &Path, trace: &Trace, model_name: &str) {
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
         .collect();
     let made: BTreeSet<String> = planes
         .iter()

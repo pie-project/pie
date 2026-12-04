@@ -1049,7 +1049,7 @@ impl Shell {
 
     /// Lands the adapter `instance` carries (`planes`, one per bank) in the
     /// `SlotRole::Adapter` pool slots `slots` (in bank-name order). Keeps a
-    /// clean host copy of the planes so `CleanBacked` eviction can re-upload
+    /// clean host copy of the planes so reloadable eviction can re-upload
     /// on unpark without D2H writeback.
     pub fn land_adapter(
         &mut self,
@@ -1142,7 +1142,7 @@ impl Shell {
 
     /// Marks `instance` as parked on its adapter landing: when the last active
     /// holder parks, releases the active slot mapping and points the adapter id
-    /// back at the zero plane so freed `CleanBacked` slots can be reused safely.
+    /// back at the zero plane so freed reloadable slots can be reused safely.
     pub fn park_adapter(&mut self, instance: engine::InstanceId) {
         let Some(&key) = self.held_landing.get(&instance) else {
             return;
@@ -1164,7 +1164,7 @@ impl Shell {
         }
     }
 
-    /// Re-seats `instance`'s adapter at `slots` (after unpark from `CleanBacked`
+    /// Re-seats `instance`'s adapter at `slots` (after unpark from reloadable
     /// eviction or chunk compaction), re-uploading from the clean host copy if
     /// those slots are not already live, and updating the bank pointer tables.
     pub fn rebind_adapter(&mut self, instance: engine::InstanceId, slots: &[u32]) -> Result<()> {
@@ -2105,7 +2105,7 @@ impl EnqueuedPhase for Enqueued<'_> {
 }
 
 /// An adapter landed in `SlotRole::Adapter` pool slots, keeping its clean host
-/// planes copy so `CleanBacked` eviction can re-upload on unpark without D2H.
+/// planes copy so reloadable eviction can re-upload on unpark without D2H.
 struct AdapterLanding {
     id: u32,
     refs: Vec<u32>,

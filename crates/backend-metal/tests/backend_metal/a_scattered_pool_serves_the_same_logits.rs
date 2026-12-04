@@ -18,7 +18,7 @@ use engine::chunk::{Evacuation, Growth};
 use engine::fire::{FoldLen, Lineage, WindowFold};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{ParamSource, Trace};
+use poem_ir::{Trace};
 
 const PAGE: u32 = 16;
 const CONTEXT: u32 = 256;
@@ -68,7 +68,6 @@ pub(super) fn seeded(trace: &Trace) -> Vec<(String, Vec<u64>, ztensor::Leaf, Vec
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     // A packed plane's scales and zero points are made with it when the
     // import quantizes it: the container holds none of their own.
@@ -196,7 +195,7 @@ pub(super) fn deployed_fixture(name: &str) -> Fixture {
     let encoded = trace
         .params
         .iter()
-        .any(|param| param.source == ParamSource::Checkpoint && packed(param.dtype));
+        .any(|param| packed(param.dtype));
     if !encoded {
         return fixture_from(trace, name);
     }

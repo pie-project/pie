@@ -4,7 +4,7 @@
 
 load("//lib/attn.poem", "logit_softcap", _attend = "attend")
 load("//lib/elemwise.poem", "clamp_learned", "copy", "residual_add")
-load("//lib/peft.poem", "lora_residual")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_no_scale", _standardize = "standardize")
@@ -713,7 +713,7 @@ def decoder_layer(c, is_global, shared, iw, experts, proj, mlp_at, router_dt, ex
         moe = moe(c, experts, router_dt, experts_dt) if c.moe != None else None,
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         scalar = weight([1]) if c.ple_dim == None else None,
-        lora = lora_residual(c.hidden),
+        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions, lanes = None, plan = None, ple_step = None, layer_ids = None, layer_relay = None):

@@ -5,7 +5,7 @@
 # plus a miniature simulation slice.
 
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "lora_residual")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("//pie/codec.poem", read_fused = "fused")
 
@@ -164,7 +164,7 @@ def decoder_layer(c, proj, kv):
         ),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = swiglu(c.hidden, c.inter, proj),
-        lora = lora_residual(c.hidden),
+        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs, positions, scaling):

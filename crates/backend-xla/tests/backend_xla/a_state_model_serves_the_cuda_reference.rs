@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 
-use poem_ir::{ParamSource, Trace};
+use poem_ir::{Trace};
 
 use crate::common_llm::{Model, Refs, Seq};
 
@@ -86,7 +86,6 @@ fn write_seeded(path: &std::path::Path, trace: &Trace) {
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     // A packed plane's scales are made with it when the artifact is
     // imported from these floats (`common_llm`): none of their own here.

@@ -171,7 +171,7 @@ impl Roles {
             let disk = *tier == Tier::Disk;
             let from = &self.items[owner].parts;
             for (from, to) in from.iter().zip(to) {
-                // Scratch and CleanBacked adapters: nothing to copy via pool SlotCopy.
+                // Scratch and reloadable adapters: nothing to copy via pool SlotCopy.
                 if from.drop_on_park() {
                     continue;
                 }
