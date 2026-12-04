@@ -5,7 +5,7 @@
 
 load("//lib/attn.poem", "attend_mla", "index_rope", "logit_softcap")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/lora.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "causal_conv", "rmsnorm")
 load("//lib/norm.poem", "rmsnorm_per_head")
@@ -292,7 +292,6 @@ def moe_mlp(c, n_experts, top_k, router_dt, proj_dt, experts_dt):
 
 def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
     is_mla = (l + 1) % c.mla_every == 0
-    lora_a, lora_b = lora_banks(c.hidden)
     mixer = (
         mla_mixer(
             c, proj_dt, dense_dt,
@@ -313,14 +312,13 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
             if l < c.dense_layers
             else moe_mlp(c, n_experts, top_k, dense_dt, dense_dt, experts_dt)
         ),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, routes):
+    def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
         o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "q_a_proj") else s.mixer(x, inputs)
-        o = apply_lora(x, o, s, routes)
+        o = s.lora(x, o)
         y = residual_add(s.post_attn_norm(o), y)
         m = s.mlp(s.mlp_norm(y))
         return residual_add(s.post_mlp_norm(m), y)
@@ -349,9 +347,8 @@ def model(c, deploy):
     def forward(s, inputs):
         y = s.embed(inputs.tokens())
         positions = inputs.positions()
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, routes)
+            y = layer(y, inputs, positions)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
 

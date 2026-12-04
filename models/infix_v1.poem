@@ -6,7 +6,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/lora.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 
@@ -181,7 +181,6 @@ def moe_mlp(c, n_experts, top_k, limit, router_dt, proj_dt, experts_dt):
 def decoder_layer(l, c, n_experts, top_k, router_dt, proj_dt, experts_dt, kv_dt):
     is_full = l in c.full_layers
     limit = c.swiglu_limit if l >= c.limit_from_layer else None
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
         attn = (
@@ -195,13 +194,12 @@ def decoder_layer(l, c, n_experts, top_k, router_dt, proj_dt, experts_dt, kv_dt)
             if l < c.dense_layers
             else moe_mlp(c, n_experts, top_k, limit, router_dt, proj_dt, experts_dt)
         ),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, positions, routes):
+    def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = apply_lora(x, s.attn(x, inputs, positions), s, routes)
+        o = s.lora(x, s.attn(x, inputs, positions))
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -229,9 +227,8 @@ def model(c, deploy):
     def forward(s, inputs):
         y = s.embed(inputs.tokens())
         positions = inputs.positions()
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, positions, routes)
+            y = layer(y, inputs, positions)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
