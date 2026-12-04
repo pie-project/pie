@@ -127,7 +127,7 @@ def _gate_smem(groups, bn, split, stages):
     return 1024 + gate_head + (ring if ring > recv else recv)
 
 def _matmul_moe_route_bf16(call, dev):
-    if dev.sm_major < 10:
+    if not dev.tcgen05:
         return None
     if call.has("hint"):
         return None
@@ -147,18 +147,15 @@ def _matmul_moe_route_bf16(call, dev):
         return None
     renorm = 1 if call.attr("renormalize", False) else 0
     scaling = call.attr("scaling", 1.0)
-    w_f32 = 1 if (call.has("w") and call.dtype("w") == dtype.f32) else 0
     has_bias = call.has("bias")
     bias_f32 = 1 if (has_bias and call.dtype("bias") == dtype.f32) else 0
     has_scale = call.has("scale")
-    scale_f32 = 1 if (has_scale and call.dtype("scale") == dtype.f32) else 0
 
     # SM100 tcgen05 2-TMA cluster gate (`route_sm100.cu::pie_moe_gate_tc5`).
     gate_until = call.tuning("gate_tc5_until", 0)
     logits_bf16 = call.attr("logits_bf16", True)
     if (
-        dev.tcgen05
-        and gate_until > 0
+        gate_until > 0
         and call.has("w")
         and call.dtype("w") == dtype.bf16
         and call.rows("w") == experts
@@ -246,32 +243,8 @@ def _matmul_moe_route_bf16(call, dev):
                 ],
             )
 
-    block_x = 64 if experts <= 64 else (128 if experts <= 128 else 256)
-    return launch(
-        source = "moe_k3.cu",
-        entry = "pie_matmul_moe_route_bf16",
-        grid = [call.bucket_rows, 1, 1],
-        block = [block_x, 1, 1],
-        args = [
-            IN("act"),
-            IN("w", offset = False),
-            IN("bias", offset = False) if has_bias else NULL_PTR,
-            IN("scale", offset = False) if has_scale else NULL_PTR,
-            OUT("routes"),
-            OUT("weights"),
-            WINDOW,
-            LIVE_ROWS,
-            hidden,
-            experts,
-            top_k,
-            sk,
-            renorm,
-            scaling,
-            w_f32,
-            bias_f32,
-            scale_f32,
-        ],
-    )
+    # Declined: the unfused product and pick run apart.
+    return None
 
 kernel(
     "fused.matmul_moe_route",

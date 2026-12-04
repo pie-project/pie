@@ -1,8 +1,10 @@
 //! A routed row whose router product and top-k the compiler folds into one
 //! `fused.matmul_moe_route` answers what the row answers with the rule off.
-//! Off a tcgen05 chip (an L40S) the fused kernel declines every fire, so the
-//! op runs the product into its logits and the pick over them: the same
-//! launches as the pair, the same logits to the bit.
+//! Off a tcgen05 chip (an L40S, an sm_120) the fused kernel declines every
+//! fire and the op runs the unfused pair: the product into its logits and the
+//! pick over them, as every fire the tcgen05 gate declines does. Where the
+//! gate takes a fire, one launch sums the product in its own order. Either way the row is held to a tolerance, not to the bit: no logit
+//! moves past 1% of the apart logits' spread, nor the top token.
 
 use std::path::{Path, PathBuf};
 
@@ -14,6 +16,9 @@ use poem_compiler::Budget;
 use poem_ir::{Binding, Linear, Operation, ParamSource, Trace};
 
 const CEILING: u32 = 256;
+/// The share of the apart logits' spread the fused router may move a logit:
+/// the kernels' own bf16 bound, carried through the row.
+const SPREAD_SHARE: f32 = 0.01;
 /// Routed rows of bf16 planes: Qwen3-MoE's softmax, GLM-4.5-Air's biased
 /// sigmoid and DeepSeek-V4's biased sqrt-softplus (its hashed layers apart).
 const ROWS: [&str; 3] = [
@@ -143,6 +148,15 @@ fn logits(trace: &Trace, container: &Path, fused: bool, prompt: &[u32]) -> Vec<f
     out.remove(0)
 }
 
+fn top(logits: &[f32]) -> usize {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .expect("a logit")
+}
+
 fn check(name: &str) {
     let row =
         poem_compiler::catalog::deployment(name).unwrap_or_else(|| panic!("`{name}` is listed"));
@@ -194,10 +208,22 @@ fn check(name: &str) {
             fused.iter().all(|v| v.is_finite()),
             "{name}: a non-finite logit"
         );
-        eprintln!("{name}: {formed} routers fold, {count} rows, spread {spread}");
+        let far = fused
+            .iter()
+            .zip(&apart)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("{name}: {formed} routers fold, {count} rows, spread {spread}, max |d| {far}");
+        let bound = SPREAD_SHARE * spread;
+        assert!(
+            far <= bound,
+            "{name} over {count} rows: the fused router moves a logit {far}, past {bound} \
+             (1% of {spread})"
+        );
         assert_eq!(
-            fused, apart,
-            "{name} over {count} rows: the fused router answers apart"
+            top(&fused),
+            top(&apart),
+            "{name} over {count} rows: the fused router moves the top token"
         );
     }
 }
