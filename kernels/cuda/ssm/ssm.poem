@@ -1119,9 +1119,13 @@ def _mamba2(call, dev):
     write_state = call.attr("write_state", True)
     ws_int = 1 if write_state else 0
     n = call.rows("xbc")
-    inner = heads * 64
-    if n <= 0 or state_dim != 128 or heads <= 0 or groups <= 0 or heads % groups != 0:
+    z_cols = call.cols("z")
+    if n <= 0 or state_dim != 128 or heads <= 0 or groups <= 0 or heads % groups != 0 or z_cols % heads != 0:
         return None
+    head_dim = z_cols // heads
+    if head_dim not in [64, 80]:
+        return None
+    inner = heads * head_dim
     if call.cols("xbc") != inner + 2 * groups * state_dim:
         return None
     if call.cols("dt") != heads or call.cols("z") != inner or call.cols("y") != inner:
@@ -1149,7 +1153,7 @@ def _mamba2(call, dev):
     if not chunked:
         p_step = launch(
             source = "mamba2.cu",
-            entry = "::pie::ssm::mamba2_step",
+            entry = "::pie::ssm::mamba2_step<{}>".format(head_dim),
             grid = [n, heads, 1],
             block = [256, 1, 1],
             args = [
@@ -1174,12 +1178,12 @@ def _mamba2(call, dev):
     if lanes <= 0:
         return None
     ch = 16
-    ldv = 72
+    ldv = head_dim + 8
     stage_smem = 2 * ch * 136 * 2 + ch * ldv * 2 + ch * 4
     scan_smem = 2 * stage_smem + 128 * ldv * 2 + 2 * ch * ldv * 2 + ch * 24 * 2 + 2 * ch * 4
     p_scan = launch(
         source = "mamba2.cu",
-        entry = "::pie::ssm::mamba2_scan",
+        entry = "::pie::ssm::mamba2_scan<{}>".format(head_dim),
         grid = [lanes * heads, 1, 1],
         block = [128, 1, 1],
         smem = scan_smem,

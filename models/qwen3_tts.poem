@@ -63,6 +63,106 @@ SPECS = [
         codec_up = [2, 2],
         codec_width = 1536,
         codec_rates = [8, 5, 4, 3],
+        model_size = "0b6",
+    ),
+    spec(
+        "qwen3-tts-1.7b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_tts",
+        layers = 28,
+        vocab = 151936,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+            schema(weights = [dtype.u8g64, dtype.u4g64], kv = dtype.bf16),
+        ],
+        text_width = 2048,
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 6144,
+        theta = 1000000.0,
+        eps = 1e-6,
+        pred_hidden = 1024,
+        pred_q_heads = 16,
+        pred_kv_heads = 8,
+        pred_head_dim = 128,
+        pred_inter = 3072,
+        pred_theta = 1000000.0,
+        pred_eps = 1e-6,
+        pred_layers = 5,
+        talker_codes = 3072,
+        pred_books = 15,
+        book_size = 2048,
+        pred_heads = 16,
+        codec_books = 16,
+        codec_book = 2048,
+        codec_dim = 256,
+        codec_latent = 512,
+        codec_pre = 1024,
+        codec_hidden = 512,
+        codec_heads = 16,
+        codec_head_dim = 64,
+        codec_inter = 1024,
+        codec_layers = 8,
+        codec_window = 72,
+        codec_theta = 10000.0,
+        codec_eps = 1e-5,
+        codec_up = [2, 2],
+        codec_width = 1536,
+        codec_rates = [8, 5, 4, 3],
+        model_size = "1b7",
+    ),
+    spec(
+        "qwen3-tts-1.7b-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_tts",
+        layers = 2,
+        vocab = 151936,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+        ],
+        text_width = 2048,
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 6144,
+        theta = 1000000.0,
+        eps = 1e-6,
+        pred_hidden = 1024,
+        pred_q_heads = 16,
+        pred_kv_heads = 8,
+        pred_head_dim = 128,
+        pred_inter = 3072,
+        pred_theta = 1000000.0,
+        pred_eps = 1e-6,
+        pred_layers = 2,
+        talker_codes = 3072,
+        pred_books = 15,
+        book_size = 2048,
+        pred_heads = 16,
+        codec_books = 16,
+        codec_book = 2048,
+        codec_dim = 256,
+        codec_latent = 512,
+        codec_pre = 1024,
+        codec_hidden = 512,
+        codec_heads = 16,
+        codec_head_dim = 64,
+        codec_inter = 1024,
+        codec_layers = 2,
+        codec_window = 72,
+        codec_theta = 10000.0,
+        codec_eps = 1e-5,
+        codec_up = [2, 2],
+        codec_width = 1536,
+        codec_rates = [8, 5, 4, 3],
+        model_size = "1b7-mini",
     ),
 ]
 
@@ -337,6 +437,7 @@ def model(c, deploy):
         text_fc2 = linear(c.text_width, c.hidden, banks, bias = True),
         # Dense: the talker sums a frame's codes off it by their weights.
         codec_embed = embed(n_codes, c.hidden),
+        pred_proj = linear(c.hidden, c.pred_hidden, per_book, bias = True) if c.hidden != c.pred_hidden else None,
         talker = qwen3_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, banks),
         predictor = qwen3_stack(c.pred_layers, c.pred_hidden, c.pred_q_heads, c.pred_kv_heads, c.pred_head_dim, c.pred_inter, c.pred_theta, c.pred_eps, per_book),
         talker_head = linear(c.hidden, c.talker_codes),
@@ -356,7 +457,9 @@ def model(c, deploy):
         # book's head.
         pred_arm = reading("predictor")
         py = s.codec_embed(pred_arm.tokens())
-        py = ops.elemwise.add(py, pred_arm.input("seed", dtype.bf16, "row", c.pred_hidden))
+        py = ops.elemwise.add(py, pred_arm.input("seed", dtype.bf16, "row", c.hidden))
+        if s.pred_proj != None:
+            py = s.pred_proj(py)
         r = s.route(pred_arm.tokens())
         py = s.predictor(pred_arm, py)
         head, _ = ops.linear.moe_route(r, c.pred_heads, 1, routing.softmax())
@@ -556,6 +659,8 @@ def checkpoints(m):
         planes = [as_plane(name, [1, c.book_size, c.pred_hidden]) for name in heads]
         planes.append(fill(0.0, [1, c.book_size, c.pred_hidden], stored(heads[0])))
         reads.read_expr(m.books_head, concat(0, planes))
+        if m.pred_proj != None:
+            read_linear(reads, m.pred_proj, "talker.code_predictor.small_to_mtp_projection")
         mapped(reads, m.talker, under("talker.model.", stack_rows))
         mapped(reads, m.predictor, under("talker.code_predictor.model.", stack_rows))
         read_codec(reads, m.codec)
@@ -565,5 +670,6 @@ def checkpoints(m):
             "hf",
             recognizes = lambda checkpoint: has("talker.code_predictor.lm_head.0.weight"),
             extra = read,
+            states = {"tts_model_size": c.model_size},
         ),
     ]

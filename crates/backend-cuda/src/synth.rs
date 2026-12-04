@@ -491,10 +491,15 @@ fn aliased(ins: &[ValueId], outs: &[ValueId]) -> Option<String> {
     })
 }
 
-/// Whether `decl` is one row every row reads: a weight of rank 1.
+/// Whether `decl` is one row every row reads: a weight of rank 1 or `[1, W]`.
 pub(crate) fn shared(decl: &ValueDecl) -> bool {
     matches!(decl.def, Def::Weight(_))
-        && matches!(&decl.ty, Ty::Tensor { shape, .. } if shape.len() == 1)
+        && matches!(
+            &decl.ty,
+            Ty::Tensor { shape, .. }
+                if shape.len() == 1
+                    || matches!(shape.as_slice(), [poem_ir::Dim::Const(1), _])
+        )
 }
 
 /// Whether `decl` is one element every row reads: a weight of one element

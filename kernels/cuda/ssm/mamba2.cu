@@ -4,10 +4,10 @@
 
 namespace pie::ssm {
 
-// Mamba-2: a head's state `[head_dim = 64][state_dim = 128]` in f32, its
+// Mamba-2: a head's state `[head_dim = M2_P][state_dim = 128]` in f32, its
 // rows read off one convolved `xbc` row (`x`, then the groups' `B`, then
 // their `C`), its decay `exp(-exp(A_log) dt)` one scalar a step.
-constexpr int M2_P = 64;
+// Supports `M2_P` in `{64, 80}` (multiples of 16; `ROWS = M2_P / 8`).
 constexpr int M2_N = 128;
 
 __device__ __forceinline__ float m2_dt(float raw, float bias) {
@@ -17,8 +17,9 @@ __device__ __forceinline__ float m2_dt(float raw, float bias) {
 
 // One step a request: a block a (row, head), its state read and written in
 // whole 16-byte runs a lane, a warp a state row at a time (lane `l` its
-// columns `4l..4l+3`), eight rows a warp. Lands `(C S + D x) * silu(z)`, the
-// group norm after it.
+// columns `4l..4l+3`), `M2_P / 8` rows a warp. Lands `(C S + D x) * silu(z)`,
+// the group norm after it.
+template <int M2_P>
 __global__ void __launch_bounds__(256) mamba2_step(
     const bf16* __restrict__ xbc,
     const bf16* __restrict__ dt,
@@ -97,6 +98,7 @@ __global__ void __launch_bounds__(256) mamba2_step(
 // conv lands it); a fold applies `S <- a S + (dt x) B^T` a committed row,
 // the only state write. The own row's step size lands in its buffer. Lanes
 // index the fire's tables (`win[3]` on).
+template <int M2_P>
 __global__ void __launch_bounds__(256) mamba2_step_carried(
     const bf16* __restrict__ xbc,
     const bf16* __restrict__ dt,
@@ -179,9 +181,11 @@ __global__ void __launch_bounds__(256) mamba2_step_carried(
             const uint2 bj = *reinterpret_cast<const uint2*>(xb + inner + g * M2_N + 4 * l);
             const float2 j01 = gdn_unpack(bj.x), j23 = gdn_unpack(bj.y);
             const float dot = ::pie::warp_sum(j01.x * c01.x + j01.y * c01.y + j23.x * c23.x + j23.y * c23.y);
-            const float2 xv = gdn_unpack(*reinterpret_cast<const unsigned*>(xb + h * M2_P + 2 * l));
-            s_x[e][2 * l] = xv.x;
-            s_x[e][2 * l + 1] = xv.y;
+            for (int c_x = 2 * l; c_x < M2_P; c_x += 64) {
+                const float2 xv = gdn_unpack(*reinterpret_cast<const unsigned*>(xb + h * M2_P + c_x));
+                s_x[e][c_x] = xv.x;
+                s_x[e][c_x + 1] = xv.y;
+            }
             if (l == 0) {
                 const float sj = m2_dt(__bfloat162float(carry.plane_at<const bf16>(slot, tok, 0)[h]), bias);
                 s_w[e] = sj * dot;
@@ -299,11 +303,7 @@ __global__ void mamba2_tail_rows(
 // G_j))` form in place, and with no delta rule each chunk lands
 // `exp(G) (C S) + P (dt x) + D x`, gated, then folds
 // `S = exp(G_L) S + B^T (exp(G_L - G) dt x)`.
-constexpr int M2_LDV = M2_P + 8;
-constexpr int M2_STAGE = 2 * KDA_CH * GDN_LD * 2 + KDA_CH * M2_LDV * 2 + KDA_CH * 4;
-constexpr int M2_SCAN_SMEM = 2 * M2_STAGE + M2_N * M2_LDV * 2 + 2 * KDA_CH * M2_LDV * 2 +
-                             KDA_CH * KDA16_LDT * 2 + 2 * KDA_CH * 4;
-
+template <int M2_P>
 __global__ void __launch_bounds__(128) mamba2_scan(
     const bf16* __restrict__ xbc,
     const bf16* __restrict__ dt,
@@ -324,7 +324,8 @@ __global__ void __launch_bounds__(128) mamba2_scan(
     constexpr int CH = KDA_CH;
     constexpr int N = M2_N;
     constexpr int P = M2_P;
-    constexpr int LDV = M2_LDV;
+    constexpr int LDV = P + 8;
+    constexpr int M2_STAGE = 2 * KDA_CH * GDN_LD * 2 + KDA_CH * LDV * 2 + KDA_CH * 4;
     extern __shared__ __align__(16) unsigned char m2_smem[];
     bf16* hs = reinterpret_cast<bf16*>(m2_smem + 2 * M2_STAGE);
     bf16* su = hs + N * LDV;
@@ -355,7 +356,6 @@ __global__ void __launch_bounds__(128) mamba2_scan(
     const int l = tid & 31;
     const int g = l >> 2;
     const int t = l & 3;
-    const int c0 = warp * (P / 4);
     const int kr0 = warp * 32;
     const float neg_a = -__expf(A_log[h]);
     const float bias = dt_bias[h];
@@ -406,9 +406,10 @@ __global__ void __launch_bounds__(128) mamba2_scan(
             gdn_cp16(sb + i * GDN_LD + c, xbc + row(i) + inner + grp * N + c, i < L);
             gdn_cp16(sc + i * GDN_LD + c, xbc + row(i) + inner + (G + grp) * N + c, i < L);
         }
-        {
-            const int i = tid / (P / 8);
-            const int c = (tid % (P / 8)) * 8;
+        #pragma unroll
+        for (int e = tid; e < CH * (P / 8); e += 128) {
+            const int i = e / (P / 8);
+            const int c = (e % (P / 8)) * 8;
             gdn_cp16(sx + i * LDV + c, xbc + row(i) + h * P + c, i < L);
         }
         if (tid < CH) {
@@ -457,19 +458,20 @@ __global__ void __launch_bounds__(128) mamba2_scan(
 
         // `dt x` for the scores and, decayed to the chunk's end, for the
         // fold; the first two warps form `P` from `C B^T`.
-        {
-            const int i = tid / (P / 8);
-            const int c = (tid % (P / 8)) * 8;
+        #pragma unroll
+        for (int e = tid; e < CH * (P / 8); e += 128) {
+            const int i = e / (P / 8);
+            const int c = (e % (P / 8)) * 8;
             float x[8], u[8];
             #pragma unroll
-            for (int e = 0; e < 8; ++e) x[e] = __bfloat162float(sx[i * LDV + c + e]);
+            for (int k = 0; k < 8; ++k) x[k] = __bfloat162float(sx[i * LDV + c + k]);
             const float s = sdt[i];
             const float s2 = s * __expf(gl - sG[i]);
             #pragma unroll
-            for (int e = 0; e < 8; ++e) u[e] = s * x[e];
+            for (int k = 0; k < 8; ++k) u[k] = s * x[k];
             gdn_store8(su + i * LDV + c, u);
             #pragma unroll
-            for (int e = 0; e < 8; ++e) u[e] = s2 * x[e];
+            for (int k = 0; k < 8; ++k) u[k] = s2 * x[k];
             gdn_store8(su2 + i * LDV + c, u);
         }
         if (warp < 2) {
@@ -493,8 +495,9 @@ __global__ void __launch_bounds__(128) mamba2_scan(
         }
         __syncthreads();
 
-        // `exp(G) (C S) + P (dt x)` over the warp's dims, then `+ D x`, gated.
-        {
+        // `exp(G) (C S) + P (dt x)` over the warp's 16-column tiles, then `+ D x`, gated.
+        #pragma unroll
+        for (int c0 = warp * 16; c0 < P; c0 += 64) {
             float qh[2][4] = {};
             #pragma unroll
             for (int kk = 0; kk < N / 16; ++kk) {
@@ -587,6 +590,7 @@ __global__ void __launch_bounds__(128) mamba2_scan(
 // dt)`, as a decode step folds a committed row, and the state stored once. A
 // block a head, folding the groups in turn (the folding ones lead the table;
 // the first of no rows ends it), `mamba2_step_carried`'s layout.
+template <int M2_P>
 __global__ void __launch_bounds__(256) mamba2_fold(
     StateRows rows,
     const float* __restrict__ A_log,

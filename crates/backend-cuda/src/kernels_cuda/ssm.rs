@@ -29,7 +29,7 @@ pub use conv1d::{
 pub enum FoldKernel {
     Conv1d,
     GatedDelta,
-    Mamba2,
+    Mamba2 { head_dim: u32 },
     Kda { head_dim: u32 },
 }
 
@@ -40,7 +40,7 @@ impl FoldKernel {
         match self {
             FoldKernel::Conv1d => conv1d::fold_kernel(),
             FoldKernel::GatedDelta => gdn_recurrent::fold_kernel(),
-            FoldKernel::Mamba2 => mamba2::fold_kernel(),
+            FoldKernel::Mamba2 { head_dim } => mamba2::fold_kernel(head_dim),
             FoldKernel::Kda { head_dim } => kda::fold_kernel(head_dim),
         }
         .load()
