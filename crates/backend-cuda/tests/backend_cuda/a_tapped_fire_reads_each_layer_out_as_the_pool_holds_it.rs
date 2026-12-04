@@ -33,7 +33,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
         let count: usize = param.shape.iter().product::<u64>() as usize;
-        let norm = param.name.ends_with("norm");
+        let norm = crate::common::is_norm_plane(&param.name);
         let mut bytes = Vec::with_capacity(count * 2);
         let mut seed = fnv(&param.name);
         for _ in 0..count {

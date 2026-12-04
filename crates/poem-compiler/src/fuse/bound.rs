@@ -1056,11 +1056,15 @@ fn try_bind_builtin(
                 } => ("sqrt_softplus", renormalize, scaling),
                 _ => return None,
             };
-            let logits_bf16 = values
-                .get(m.value("logits").0 as usize)
-                .is_none_or(|d| {
-                    matches!(d.ty, poem_ir::Ty::Tensor { dtype: poem_ir::Dtype::Bf16, .. })
-                });
+            let logits_bf16 = values.get(m.value("logits").0 as usize).is_none_or(|d| {
+                matches!(
+                    d.ty,
+                    poem_ir::Ty::Tensor {
+                        dtype: poem_ir::Dtype::Bf16,
+                        ..
+                    }
+                )
+            });
             build(
                 sym,
                 alt,

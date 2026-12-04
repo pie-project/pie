@@ -23,7 +23,7 @@ fn fnv(name: &str) -> u64 {
 /// A plane's values by its name, as backend-cuda's EP micro writes its
 /// checkpoint: the same for one rank's whole bank and a rank's slots.
 fn plane(name: &str, count: usize) -> Vec<f32> {
-    let norm = name.ends_with("norm");
+    let norm = crate::norm_plane::is_norm_plane(name);
     let mut seed = fnv(name);
     (0..count)
         .map(|_| {
