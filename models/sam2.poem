@@ -1,0 +1,713 @@
+# SAM 2.1 (`facebook/sam2.1-hiera-{tiny,small,base-plus,large}`):
+# 4-stage Hiera hierarchical vision backbone + top-down FPN neck (`vision`),
+# high-resolution pixel-shuffle mask upscaler with s0/s1 skip fusion
+# (`mask.upscale`), Two-Way Transformer mask decoder + hypernetwork/IoU/
+# object-score/pointer heads (`mask.decode`), video memory cross-attention
+# (`memory.attend`), and ConvNeXt memory encoder (`memory.encode`).
+
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+load("//lib/reads.poem", "flattened")
+
+TEMPLATE = template("raw", stop = ["</s>"])
+TOKENIZER = tokenizer(markers = [["</s>"]])
+
+SPECS = [
+    spec(
+        "sam2.1-hiera-large",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "sam2",
+        layers = 48,
+        vocab = 0,
+        dims = [144, 288, 576, 1152],
+        heads = [2, 4, 8, 16],
+        blocks = [2, 6, 36, 4],
+        image_size = 1024,
+        fpn_dim = 256,
+        dec_dim = 256,
+        dec_heads = 8,
+        dec_layers = 2,
+        dec_mlp = 2048,
+        mem_dim = 256,
+        mem_kv_dim = 64,
+        mem_heads = 1,
+        mem_layers = 4,
+        mem_ffn = 2048,
+        mem_enc_dim = 256,
+        mem_out_ch = 64,
+        fuser_layers = 2,
+        fuser_inter = 1024,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "sam2.1-hiera-base-plus",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "sam2",
+        layers = 24,
+        vocab = 0,
+        dims = [112, 224, 448, 896],
+        heads = [2, 4, 8, 16],
+        blocks = [2, 3, 16, 3],
+        image_size = 1024,
+        fpn_dim = 256,
+        dec_dim = 256,
+        dec_heads = 8,
+        dec_layers = 2,
+        dec_mlp = 2048,
+        mem_dim = 256,
+        mem_kv_dim = 64,
+        mem_heads = 1,
+        mem_layers = 4,
+        mem_ffn = 2048,
+        mem_enc_dim = 256,
+        mem_out_ch = 64,
+        fuser_layers = 2,
+        fuser_inter = 1024,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "sam2.1-hiera-small",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "sam2",
+        layers = 16,
+        vocab = 0,
+        dims = [96, 192, 384, 768],
+        heads = [1, 2, 4, 8],
+        blocks = [1, 2, 11, 2],
+        image_size = 1024,
+        fpn_dim = 256,
+        dec_dim = 256,
+        dec_heads = 8,
+        dec_layers = 2,
+        dec_mlp = 2048,
+        mem_dim = 256,
+        mem_kv_dim = 64,
+        mem_heads = 1,
+        mem_layers = 4,
+        mem_ffn = 2048,
+        mem_enc_dim = 256,
+        mem_out_ch = 64,
+        fuser_layers = 2,
+        fuser_inter = 1024,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "sam2.1-hiera-tiny",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "sam2",
+        layers = 12,
+        vocab = 0,
+        dims = [96, 192, 384, 768],
+        heads = [1, 2, 4, 8],
+        blocks = [1, 2, 7, 2],
+        image_size = 1024,
+        fpn_dim = 256,
+        dec_dim = 256,
+        dec_heads = 8,
+        dec_layers = 2,
+        dec_mlp = 2048,
+        mem_dim = 256,
+        mem_kv_dim = 64,
+        mem_heads = 1,
+        mem_layers = 4,
+        mem_ffn = 2048,
+        mem_enc_dim = 256,
+        mem_out_ch = 64,
+        fuser_layers = 2,
+        fuser_inter = 1024,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "sam2-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "sam2",
+        layers = 5,
+        vocab = 0,
+        dims = [64, 128, 128, 256],
+        heads = [1, 2, 2, 4],
+        blocks = [1, 1, 2, 1],
+        image_size = 128,
+        fpn_dim = 128,
+        dec_dim = 128,
+        dec_heads = 4,
+        dec_layers = 1,
+        dec_mlp = 256,
+        mem_dim = 128,
+        mem_kv_dim = 64,
+        mem_heads = 1,
+        mem_layers = 1,
+        mem_ffn = 256,
+        mem_enc_dim = 128,
+        mem_out_ch = 64,
+        fuser_layers = 1,
+        fuser_inter = 256,
+        eps = 1e-6,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+]
+
+# Submodules: ReLU, 3-layer MLP head, pixel-shuffle ConvTranspose2d,
+# Two-Way Transformer mask decoder, video memory attention, Hiera vision
+# backbone + FPN neck, mask upscaler, and ConvNeXt memory encoder.
+
+def relu(x):
+    return x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(x.dtype)
+
+def mlp3(in_dim, hidden_dim, out_dim, dt):
+    s = struct(
+        proj_in = linear(in_dim, hidden_dim, dt, bias = True),
+        mid = linear(hidden_dim, hidden_dim, dt, bias = True),
+        proj_out = linear(hidden_dim, out_dim, dt, bias = True),
+    )
+
+    def forward(s, x):
+        return s.proj_out(relu(s.mid(relu(s.proj_in(x)))))
+
+    return module(s, forward)
+
+def conv_transpose_2d(in_ch, out_ch, factor):
+    s = struct(
+        proj = linear(in_ch, out_ch * factor * factor, dtype.bf16),
+        bias = weight([out_ch], dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        y, grid = ops.conv.pixel_shuffle(s.proj(x), grid, [1, factor, factor])
+        return (add_bias(s.bias, y), grid)
+
+    return module(s, forward)
+
+def two_way_attn(in_dim, inner_dim, heads, dt):
+    hd = inner_dim // heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q = linear(in_dim, inner_dim, dt, bias = True),
+        k = linear(in_dim, inner_dim, dt, bias = True),
+        v = linear(in_dim, inner_dim, dt, bias = True),
+        o = linear(inner_dim, in_dim, dt, bias = True),
+    )
+
+    def forward(s, y, perm, segs):
+        o = ops.attn.dense(
+            ops.gather.pack_rows(s.q(y), perm),
+            ops.gather.pack_rows(s.k(y), perm),
+            ops.gather.pack_rows(s.v(y), perm),
+            segs,
+            hd,
+            sm_scale,
+        )
+        return s.o(ops.gather.unpack_rows(o, perm))
+
+    return module(s, forward)
+
+def two_way_layer(c, proj_dt, dense_dt):
+    d = c.dec_dim
+    inner = d // 2
+    s = struct(
+        self_attn = two_way_attn(d, d, c.dec_heads, proj_dt),
+        ln1 = layernorm(d, dense_dt, eps = c.eps),
+        t2i = two_way_attn(d, inner, c.dec_heads, proj_dt),
+        ln2 = layernorm(d, dense_dt, eps = c.eps),
+        mlp_in = linear(d, c.dec_mlp, proj_dt, bias = True),
+        mlp_out = linear(c.dec_mlp, d, proj_dt, bias = True),
+        ln3 = layernorm(d, dense_dt, eps = c.eps),
+        i2t = two_way_attn(d, inner, c.dec_heads, proj_dt),
+        ln4 = layernorm(d, dense_dt, eps = c.eps),
+    )
+
+    def forward(s, y, perm, segs):
+        y = s.ln1(residual_add(s.self_attn(y, perm, segs), y))
+        y = s.ln2(residual_add(s.t2i(y, perm, segs), y))
+        y = s.ln3(residual_add(s.mlp_out(relu(s.mlp_in(y))), y))
+        return s.ln4(residual_add(s.i2t(y, perm, segs), y))
+
+    return module(s, forward)
+
+def mask_decoder_tokens(c, proj_dt, dense_dt):
+    d = c.dec_dim
+    inner = d // 2
+    s = struct(
+        obj_score_token = weight([d], dense_dt),
+        iou_token = weight([d], dense_dt),
+        mask_tokens = weight([4, d], dense_dt),
+        point_embed = weight([4, d], dense_dt),
+        not_a_point_embed = weight([d], dense_dt),
+        no_mask_embed = weight([d], dense_dt),
+        layers = [two_way_layer(c, proj_dt, dense_dt) for _ in range(c.dec_layers)],
+        final_t2i = two_way_attn(d, inner, c.dec_heads, proj_dt),
+        final_ln = layernorm(d, dense_dt, eps = c.eps),
+        hyper_mlps = [mlp3(d, d, d // 8, dense_dt) for _ in range(4)],
+        iou_head = mlp3(d, d, 4, dense_dt),
+        obj_score_head = mlp3(d, d, 1, dense_dt),
+        obj_pointer_proj = mlp3(d, d, d, dense_dt),
+    )
+
+    def forward(s, arm):
+        perm = arm.row_permutation()
+        segs = arm.lane_indptr()
+        y = arm.input("tokens", dtype.bf16, "row", d)
+        posf = arm.positions().cast(dtype.f32)
+        z = fill_like(y, 0.0)
+
+        # Learned special tokens at positions 0..5, point embeddings at 6..10,
+        # and no_mask_embed bias on image tokens at positions >= 11.
+        is_obj = ops.gather.reshape(posf.eq(0.0), [1])
+        is_iou = ops.gather.reshape(posf.eq(1.0), [1])
+        is_msk = ops.gather.reshape(posf.ge(2.0) * posf.le(5.0), [1])
+        is_pt = ops.gather.reshape(posf.ge(6.0) * posf.le(9.0), [1])
+        is_nap = ops.gather.reshape(posf.eq(10.0), [1])
+        is_img = ops.gather.reshape(posf.ge(11.0), [1])
+
+        yf = y.cast(dtype.f32)
+        yf = is_obj.select(z + s.obj_score_token, yf)
+        yf = is_iou.select(z + s.iou_token, yf)
+        msk_idx = (posf - 2.0).max(0.0).min(3.0).cast(dtype.i32)
+        yf = is_msk.select(ops.gather.embed(msk_idx, s.mask_tokens, 4).cast(dtype.f32), yf)
+        pt_idx = (posf - 6.0).max(0.0).min(3.0).cast(dtype.i32)
+        yf = is_pt.select(yf + ops.gather.embed(pt_idx, s.point_embed, 4).cast(dtype.f32), yf)
+        yf = is_nap.select(yf + (z + s.not_a_point_embed), yf)
+        yf = is_img.select(yf + (z + s.no_mask_embed), yf)
+        y = yf.cast(y.dtype)
+
+        for layer in s.layers:
+            y = layer(y, perm, segs)
+        y = s.final_ln(residual_add(s.final_t2i(y, perm, segs), y))
+        x = ops.gather.rows(y, arm.readout_rows())
+        heads = [hm(x) for hm in s.hyper_mlps]
+        heads.append(s.iou_head(x))
+        heads.append(s.obj_score_head(x))
+        heads.append(s.obj_pointer_proj(x))
+        out = ops.gather.concat_cols(heads)
+        output("mask_heads", out)
+        return out
+
+    return module(s, forward)
+
+def memory_attn_layer(c, proj_dt, dense_dt):
+    d = c.mem_dim
+    kv_d = c.mem_kv_dim
+    hd = d // c.mem_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ln1 = layernorm(d, dense_dt, eps = c.eps),
+        self_q = linear(d, d, proj_dt, bias = True),
+        self_k = linear(d, d, proj_dt, bias = True),
+        self_v = linear(d, d, proj_dt, bias = True),
+        self_o = linear(d, d, proj_dt, bias = True),
+        ln2 = layernorm(d, dense_dt, eps = c.eps),
+        cross_q = linear(d, d, proj_dt, bias = True),
+        cross_k = linear(kv_d, d, proj_dt, bias = True),
+        cross_v = linear(kv_d, d, proj_dt, bias = True),
+        cross_o = linear(d, d, proj_dt, bias = True),
+        ln3 = layernorm(d, dense_dt, eps = c.eps),
+        linear1 = linear(d, c.mem_ffn, proj_dt, bias = True),
+        linear2 = linear(c.mem_ffn, d, proj_dt, bias = True),
+    )
+
+    def forward(s, y, mem, cur_g, mem_g):
+        n1 = s.ln1(y)
+        so = ops.attn.ragged(
+            ops.gather.pack_rows(s.self_q(n1), cur_g.perm),
+            ops.gather.pack_rows(s.self_k(n1), cur_g.perm),
+            ops.gather.pack_rows(s.self_v(n1), cur_g.perm),
+            cur_g.csr,
+            cur_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.self_o(ops.gather.unpack_rows(so, cur_g.perm)), y)
+
+        n2 = s.ln2(y)
+        co = ops.attn.ragged(
+            ops.gather.pack_rows(s.cross_q(n2), cur_g.perm),
+            ops.gather.pack_rows(s.cross_k(mem), mem_g.perm),
+            ops.gather.pack_rows(s.cross_v(mem), mem_g.perm),
+            cur_g.csr,
+            mem_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.cross_o(ops.gather.unpack_rows(co, cur_g.perm)), y)
+        return residual_add(s.linear2(relu(s.linear1(s.ln3(y)))), y)
+
+    return module(s, forward)
+
+def memory_attention(c, proj_dt, dense_dt):
+    s = struct(
+        layers = [memory_attn_layer(c, proj_dt, dense_dt) for _ in range(c.mem_layers)],
+        norm = layernorm(c.mem_dim, dense_dt, eps = c.eps),
+    )
+
+    def forward(s, arm):
+        is_mem = fact.switch("stream", "memory")
+        mem_arm, cur_arm = arm.on(is_mem), arm.on(~is_mem)
+        mem = mem_arm.input("memory", dtype.bf16, "row", c.mem_kv_dim)
+        y = cur_arm.input("features", dtype.bf16, "row", c.mem_dim)
+        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
+        cur_g = struct(perm = cur_arm.row_permutation(), csr = cur_arm.group_indptr())
+        for layer in s.layers:
+            y = layer(y, mem, cur_g, mem_g)
+        x = ops.gather.rows(s.norm(y), cur_arm.readout_rows())
+        output("memory_features", x)
+        return x
+
+    return module(s, forward)
+
+def hiera_block(in_dim, out_dim, heads, eps, proj_dt, dense_dt):
+    hd = out_dim // heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    down = in_dim != out_dim
+    in_dt = proj_dt if (in_dim % 64 == 0 and out_dim % 64 == 0) else dense_dt
+    out_dt = proj_dt if (out_dim % 64 == 0) else dense_dt
+    s = struct(
+        ln1 = layernorm(in_dim, dense_dt, eps = eps),
+        proj = linear(in_dim, out_dim, in_dt, bias = True) if down else None,
+        qkv = linear(in_dim, 3 * out_dim, in_dt, bias = True),
+        attn_proj = linear(out_dim, out_dim, out_dt, bias = True),
+        ln2 = layernorm(out_dim, dense_dt, eps = eps),
+        fc1 = linear(out_dim, 4 * out_dim, out_dt, bias = True),
+        fc2 = linear(4 * out_dim, out_dim, out_dt, bias = True),
+    )
+
+    def forward(s, x, grid, segs):
+        n = s.ln1(x)
+        if s.proj != None:
+            shortcut, next_grid = ops.conv.avg_down(s.proj(x), grid, [1, 2, 2], 4)
+            n, _ = ops.conv.avg_down(n, grid, [1, 2, 2], 4)
+            grid = next_grid
+        else:
+            shortcut = x
+        q, k, v = ops.gather.split_qkv(s.qkv(n), out_dim, out_dim)
+        o = ops.attn.dense(q, k, v, segs, hd, sm_scale)
+        y = residual_add(s.attn_proj(o), shortcut)
+        y = residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ln2(y)), False)), y)
+        return (y, grid)
+
+    return module(s, forward)
+
+def vision_backbone(c, proj_dt, dense_dt):
+    shape_patch = conv([7, 7], [4, 4], [3, 3])
+    shape1 = conv([1, 1], [1, 1], [0, 0])
+    stages = []
+    prev_dim = c.dims[0]
+    for si in range(4):
+        stage_blocks = []
+        for bi in range(c.blocks[si]):
+            in_d = prev_dim if bi == 0 else c.dims[si]
+            stage_blocks.append(hiera_block(in_d, c.dims[si], c.heads[si], c.eps, proj_dt, dense_dt))
+            prev_dim = c.dims[si]
+        stages.append(stage_blocks)
+
+    s = struct(
+        patch_embed = conv3d(3, c.dims[0], 49, dtype.bf16, bias = dtype.f32),
+        stages = stages,
+        neck_convs = [conv3d(c.dims[3 - i], c.fpn_dim, 1, dtype.bf16, bias = dtype.f32) for i in range(4)],
+        conv_s0 = conv3d(c.fpn_dim, c.dec_dim // 8, 1, dtype.bf16, bias = dtype.f32),
+        conv_s1 = conv3d(c.fpn_dim, c.dec_dim // 4, 1, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        segs = arm.group_indptr()
+        x = arm.input("pixels", dtype.bf16, "voxel", 3)
+        x, grid = s.patch_embed(x, grid, shape_patch)
+        feats, grids = [], []
+        for stage in s.stages:
+            for blk in stage:
+                x, grid = blk(x, grid, segs)
+            feats.append(x)
+            grids.append(grid)
+
+        p3 = s.neck_convs[0](feats[3], grids[3], shape1)[0]
+        p2 = ops.elemwise.add(
+            s.neck_convs[1](feats[2], grids[2], shape1)[0],
+            ops.conv.upsample_nearest(p3, grids[3], [1, 2, 2], False)[0],
+        )
+        p1 = s.neck_convs[2](feats[1], grids[1], shape1)[0]
+        p0 = s.neck_convs[3](feats[0], grids[0], shape1)[0]
+
+        s0 = s.conv_s0(p0, grids[0], shape1)[0]
+        s1 = s.conv_s1(p1, grids[1], shape1)[0]
+        output("features", p2, grid = grids[2])
+        output("feat_s1", s1, grid = grids[1])
+        output("feat_s0", s0, grid = grids[0])
+        return p2
+
+    return module(s, forward)
+
+def mask_upscaler(c, dense_dt):
+    d = c.dec_dim
+    s = struct(
+        up1 = conv_transpose_2d(d, d // 4, 2),
+        up_ln = layernorm(d // 4, dense_dt, eps = c.eps),
+        up2 = conv_transpose_2d(d // 4, d // 8, 2),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        packed = arm.input("features", dtype.bf16, "voxel", 4 * d)
+        src_f, s1_u, s0_u = ops.gather.split_cols(packed, [d, d, 2 * d])
+        h, g1 = s.up1(src_f, grid)
+        s1_full, _ = ops.conv.pixel_shuffle(s1_u, grid, [1, 2, 2])
+        h = ops.elemwise.gelu(s.up_ln(ops.elemwise.add(h, s1_full)), False)
+        h, g0 = s.up2(h, g1)
+        s0_full, _ = ops.conv.pixel_shuffle(s0_u, grid, [1, 4, 4])
+        h = ops.elemwise.gelu(ops.elemwise.add(h, s0_full), False)
+        output("mask_features", h, grid = g0)
+        return h
+
+    return module(s, forward)
+
+def fuser_block(dim, inter, eps, dense_dt):
+    shape_dw = conv([7, 7], [1, 1], [3, 3], depthwise = True)
+    s = struct(
+        dw = conv3d(1, dim, 49, dtype.bf16, bias = dtype.f32),
+        ln = layernorm(dim, dense_dt, eps = eps),
+        pw1 = linear(dim, inter, dense_dt, bias = True),
+        pw2 = linear(inter, dim, dense_dt, bias = True),
+        scale = weight([dim], dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        h = s.dw(x, grid, shape_dw)[0]
+        h = s.pw2(ops.elemwise.gelu(s.pw1(s.ln(h)), False))
+        return residual_add((h.cast(dtype.f32) * s.scale).cast(h.dtype), x)
+
+    return module(s, forward)
+
+def memory_encoder(c, dense_dt):
+    d = c.mem_enc_dim
+    shape_down = conv([3, 3], [2, 2], [1, 1])
+    shape1 = conv([1, 1], [1, 1], [0, 0])
+    down_chs = [1, 4, 16, 64, d]
+    s = struct(
+        down_convs = [conv3d(down_chs[i], down_chs[i + 1], 9, dtype.bf16, bias = dtype.f32) for i in range(4)],
+        down_lns = [layernorm(down_chs[i + 1], dense_dt, eps = c.eps) for i in range(4)],
+        down_final = conv3d(d, d, 1, dtype.bf16, bias = dtype.f32),
+        feat_proj = conv3d(d, d, 1, dtype.bf16, bias = dtype.f32),
+        fuser = [fuser_block(d, c.fuser_inter, c.eps, dense_dt) for _ in range(c.fuser_layers)],
+        out_proj = conv3d(d, c.mem_out_ch, 1, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        packed = arm.input("mask_and_feat", dtype.bf16, "voxel", 1 + d)
+        m, f = ops.gather.split_cols(packed, 1)
+        mg, fg = grid, grid
+        for dc, ln in zip(s.down_convs, s.down_lns):
+            m, mg = dc(m, mg, shape_down)
+            m = ops.elemwise.gelu(ln(m), False)
+            f, fg = ops.conv.avg_down(f, fg, [1, 2, 2], 4)
+        m = s.down_final(m, mg, shape1)[0]
+        f = s.feat_proj(f, fg, shape1)[0]
+        h = ops.elemwise.add(m, f)
+        for fb in s.fuser:
+            h = fb(h, mg)
+        out = s.out_proj(h, mg, shape1)[0]
+        output("memory", out, grid = mg)
+        return out
+
+    return module(s, forward)
+
+# Root model: SAM 2.1 (mask decoder, memory attention, Hiera vision backbone,
+# mask upscaler, and memory encoder).
+
+def model(c, deploy):
+    proj_dt = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj_dt)
+    s = struct(
+        mask_dec = mask_decoder_tokens(c, proj_dt, dense_dt),
+        mem_attn = memory_attention(c, proj_dt, dense_dt),
+        vision = vision_backbone(c, proj_dt, dense_dt),
+        mask_up = mask_upscaler(c, dense_dt),
+        mem_enc = memory_encoder(c, dense_dt),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["mask.decode", "memory.attend", "vision", "mask.upscale", "memory.encode"])
+        switch("stream", ["tokens", "memory"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.mask_dec(reading("mask.decode"))
+        s.mem_attn(reading("memory.attend"))
+        s.vision(reading("vision"))
+        s.mask_up(reading("mask.upscale"))
+        s.mem_enc(reading("memory.encode"))
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face Sam2VideoModel (`vision_encoder.*`,
+# `mask_decoder.*`, `prompt_encoder.*`, `memory_attention.*`,
+# `memory_encoder.*`, `object_pointer_proj.*`).
+
+def checkpoints(m):
+    c = m.spec
+    states = [
+        config("image_size", c.image_size),
+        config("vision_config.fpn_hidden_size", c.fpn_dim),
+        config("mask_decoder_config.hidden_size", c.dec_dim),
+        config("mask_decoder_config.num_attention_heads", c.dec_heads),
+        config("mask_decoder_config.num_hidden_layers", c.dec_layers),
+        config("mask_decoder_config.mlp_dim", c.dec_mlp),
+        config("memory_attention_hidden_size", c.mem_dim),
+        config("memory_attention_num_layers", c.mem_layers),
+        config("memory_encoder_hidden_size", c.mem_enc_dim),
+        config("memory_encoder_output_channels", c.mem_out_ch),
+    ]
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem):
+        w = stem + ".weight"
+        reads.read_expr(cv.w, src(w).transmute(cv.w.shape, stored(w)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read_deconv(reads, ct, stem, in_ch, out_ch, factor):
+        w = stem + ".weight"
+        reads.read_expr(
+            ct.proj,
+            src(w).permute([in_ch, out_ch, factor, factor], [1, 2, 3, 0], stored(w)).transmute([out_ch * factor * factor, in_ch], stored(w)),
+        )
+        reads.read(ct.bias, stem + ".bias")
+
+    def read_mlp3(reads, mp, stem):
+        read_b(reads, mp.proj_in, stem + ".proj_in")
+        read_b(reads, mp.mid, stem + ".layers.0")
+        read_b(reads, mp.proj_out, stem + ".proj_out")
+
+    def read_tw_attn(reads, a, stem):
+        read_b(reads, a.q, stem + ".q_proj")
+        read_b(reads, a.k, stem + ".k_proj")
+        read_b(reads, a.v, stem + ".v_proj")
+        read_b(reads, a.o, stem + ".o_proj")
+
+    def read(reads, m):
+        v = m.vision
+        read_conv(reads, v.patch_embed, "vision_encoder.backbone.patch_embed.projection")
+        flat_idx = 0
+        for stage in v.stages:
+            for blk in stage:
+                bp = "vision_encoder.backbone.blocks.{}.".format(flat_idx)
+                read_ln(reads, blk.ln1, bp + "layer_norm1")
+                if blk.proj != None:
+                    read_b(reads, blk.proj, bp + "proj")
+                read_b(reads, blk.qkv, bp + "attn.qkv")
+                read_b(reads, blk.attn_proj, bp + "attn.proj")
+                read_ln(reads, blk.ln2, bp + "layer_norm2")
+                read_b(reads, blk.fc1, bp + "mlp.proj_in")
+                read_b(reads, blk.fc2, bp + "mlp.proj_out")
+                flat_idx += 1
+        for i in range(4):
+            read_conv(reads, v.neck_convs[i], "vision_encoder.neck.convs.{}".format(i))
+        read_conv(reads, v.conv_s0, "mask_decoder.conv_s0")
+        read_conv(reads, v.conv_s1, "mask_decoder.conv_s1")
+
+        d = c.dec_dim
+        up = m.mask_up
+        read_deconv(reads, up.up1, "mask_decoder.upscale_conv1", d, d // 4, 2)
+        read_ln(reads, up.up_ln, "mask_decoder.upscale_layer_norm")
+        read_deconv(reads, up.up2, "mask_decoder.upscale_conv2", d // 4, d // 8, 2)
+
+        md = m.mask_dec
+        reads.read_expr(md.obj_score_token, flattened("mask_decoder.obj_score_token.weight", [d]))
+        reads.read_expr(md.iou_token, flattened("mask_decoder.iou_token.weight", [d]))
+        reads.read(md.mask_tokens, "mask_decoder.mask_tokens.weight")
+        reads.read(md.point_embed, "prompt_encoder.point_embed.weight")
+        reads.read_expr(md.not_a_point_embed, flattened("prompt_encoder.not_a_point_embed.weight", [d]))
+        reads.read_expr(md.no_mask_embed, flattened("prompt_encoder.no_mask_embed.weight", [d]))
+        for i, l in enumerate(md.layers):
+            lp = "mask_decoder.transformer.layers.{}.".format(i)
+            read_tw_attn(reads, l.self_attn, lp + "self_attn")
+            read_ln(reads, l.ln1, lp + "layer_norm1")
+            read_tw_attn(reads, l.t2i, lp + "cross_attn_token_to_image")
+            read_ln(reads, l.ln2, lp + "layer_norm2")
+            read_b(reads, l.mlp_in, lp + "mlp.proj_in")
+            read_b(reads, l.mlp_out, lp + "mlp.proj_out")
+            read_ln(reads, l.ln3, lp + "layer_norm3")
+            read_tw_attn(reads, l.i2t, lp + "cross_attn_image_to_token")
+            read_ln(reads, l.ln4, lp + "layer_norm4")
+        read_tw_attn(reads, md.final_t2i, "mask_decoder.transformer.final_attn_token_to_image")
+        read_ln(reads, md.final_ln, "mask_decoder.transformer.layer_norm_final_attn")
+        for i, hm in enumerate(md.hyper_mlps):
+            read_mlp3(reads, hm, "mask_decoder.output_hypernetworks_mlps.{}".format(i))
+        read_mlp3(reads, md.iou_head, "mask_decoder.iou_prediction_head")
+        read_mlp3(reads, md.obj_score_head, "mask_decoder.pred_obj_score_head")
+        read_mlp3(reads, md.obj_pointer_proj, "object_pointer_proj")
+
+        ma = m.mem_attn
+        for i, l in enumerate(ma.layers):
+            lp = "memory_attention.layers.{}.".format(i)
+            read_ln(reads, l.ln1, lp + "layer_norm1")
+            read_b(reads, l.self_q, lp + "self_attn.q_proj")
+            read_b(reads, l.self_k, lp + "self_attn.k_proj")
+            read_b(reads, l.self_v, lp + "self_attn.v_proj")
+            read_b(reads, l.self_o, lp + "self_attn.o_proj")
+            read_ln(reads, l.ln2, lp + "layer_norm2")
+            read_b(reads, l.cross_q, lp + "cross_attn_image.q_proj")
+            read_b(reads, l.cross_k, lp + "cross_attn_image.k_proj")
+            read_b(reads, l.cross_v, lp + "cross_attn_image.v_proj")
+            read_b(reads, l.cross_o, lp + "cross_attn_image.o_proj")
+            read_ln(reads, l.ln3, lp + "layer_norm3")
+            read_b(reads, l.linear1, lp + "linear1")
+            read_b(reads, l.linear2, lp + "linear2")
+        read_ln(reads, ma.norm, "memory_attention.layer_norm")
+
+        me = m.mem_enc
+        for i in range(4):
+            read_conv(reads, me.down_convs[i], "memory_encoder.mask_downsampler.layers.{}.conv".format(i))
+            read_ln(reads, me.down_lns[i], "memory_encoder.mask_downsampler.layers.{}.layer_norm".format(i))
+        read_conv(reads, me.down_final, "memory_encoder.mask_downsampler.final_conv")
+        read_conv(reads, me.feat_proj, "memory_encoder.feature_projection")
+        for i, fb in enumerate(me.fuser):
+            fp = "memory_encoder.memory_fuser.layers.{}.".format(i)
+            read_conv(reads, fb.dw, fp + "depthwise_conv")
+            read_ln(reads, fb.ln, fp + "layer_norm")
+            read_b(reads, fb.pw1, fp + "pointwise_conv1")
+            read_b(reads, fb.pw2, fp + "pointwise_conv2")
+            reads.read(fb.scale, fp + "scale")
+        read_conv(reads, me.out_proj, "memory_encoder.projection")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: (
+                has("vision_encoder.backbone.patch_embed.projection.weight")
+                and has("mask_decoder.transformer.final_attn_token_to_image.q_proj.weight")
+                and has("memory_encoder.projection.weight")
+            ),
+            states = states,
+            extra = read,
+        ),
+    ]

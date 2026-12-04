@@ -191,7 +191,15 @@ fn axis_plan(
     profile: &DeviceProfile,
 ) -> Option<AxisPlan> {
     let ladder = budgets.ladder(axis)?;
-    if !units.contains(&axis) {
+    let has_voxel_input = axis == RowAxis::Voxels
+        && trace.values.iter().any(|decl| {
+            matches!(
+                &decl.ty,
+                poem_ir::Ty::Tensor { shape, .. }
+                    if shape.first().and_then(|dim| dim.axis()) == Some(RowAxis::Voxels)
+            )
+        });
+    if !units.contains(&axis) && !has_voxel_input {
         return None;
     }
     let on_axis = regions_on(regions, units_of, units, axis);

@@ -1152,6 +1152,30 @@ mod lb1_tests {
             ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
             ("xlm_roberta", "xlm-roberta-embed-mini-bf16-kv-bf16"),
+            ("chronos", "chronos-mini-bf16-kv-bf16"),
+            ("clip", "clip-mini-bf16-kv-bf16"),
+            ("csm", "csm-mini-bf16-kv-bf16"),
+            ("depth_anything2", "depth-anything2-mini-bf16-kv-bf16"),
+            ("dinov2", "dinov2-mini-bf16-kv-bf16"),
+            ("dinov3", "dinov3-mini-bf16-kv-bf16"),
+            ("esm2", "esm2-mini-bf16-kv-bf16"),
+            ("esmc", "esmc-mini-bf16-kv-bf16"),
+            ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
+            ("mimi", "mimi-mini-bf16-kv-bf16"),
+            ("modernbert", "modernbert-mini-bf16-kv-bf16"),
+            ("moonshine", "moonshine-mini-bf16-kv-bf16"),
+            ("owlv2", "owlv2-mini-bf16-kv-bf16"),
+            ("pi0", "pi0-mini-bf16-kv-bf16"),
+            ("sam2", "sam2-mini-bf16-kv-bf16"),
+            ("sd35", "sd35-mini-bf16-kv-bf16"),
+            ("siglip2", "siglip2-mini-bf16-kv-bf16"),
+            ("smolvla", "smolvla-mini-bf16-kv-bf16"),
+            ("stable_audio", "stable-audio-mini-bf16-kv-bf16"),
+            ("t5", "t5-mini-bf16-kv-bf16"),
+            ("timesfm2", "timesfm2-mini-bf16-kv-bf16"),
+            ("vggt", "vggt-mini-bf16-kv-bf16"),
+            ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
+            ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
         let mut w = ztensor::Writer::create(&tmp_zt).expect("create dummy ztensor");
@@ -1231,8 +1255,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            74,
-            "expected 74 single-file model packages in models/"
+            98,
+            "expected 98 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

@@ -1,0 +1,249 @@
+# ModernBERT (`answerdotai/ModernBERT-base`, `answerdotai/ModernBERT-large`):
+# pre-LayerNorm (bias-free) bidirectional encoder with alternating global
+# (theta=160000, every 3rd layer) and local sliding-window (window=128,
+# theta=10000) RoPE self-attention, packed Wqkv, packed GeGLU (`Wi`/`Wo`),
+# identity layer-0 attention norm, L2-normalized `"embeddings"` readout, and
+# optional `"mlm"` masked-language-modeling head.
+
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/nn.poem", "layernorm")
+
+TEMPLATE = template("raw", stop = ["[SEP]"])
+TOKENIZER = tokenizer(
+    markers = [["[CLS]", "[SEP]", "[PAD]", "[MASK]"]],
+    pinned = {"[CLS]": 50281, "[SEP]": 50282, "[PAD]": 50283},
+)
+
+SPECS = [
+    spec(
+        "modernbert-base",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "modernbert",
+        parts = ["mlm"],
+        layers = 22,
+        vocab = 50368,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 1152,
+        global_every = 3,
+        local_window = 128,
+        global_theta = 160000.0,
+        local_theta = 10000.0,
+        max_pos = 8192,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["mlm"]),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "modernbert-large",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "modernbert",
+        parts = ["mlm"],
+        layers = 28,
+        vocab = 50368,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 2624,
+        global_every = 3,
+        local_window = 128,
+        global_theta = 160000.0,
+        local_theta = 10000.0,
+        max_pos = 8192,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["mlm"]),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "modernbert-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "modernbert",
+        parts = ["mlm"],
+        layers = 4,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        global_every = 3,
+        local_window = 128,
+        global_theta = 160000.0,
+        local_theta = 10000.0,
+        max_pos = 8192,
+        eps = 1e-5,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["mlm"]),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+    ),
+]
+
+# Submodules: L2 row normalization, packed GeGLU MLP (`Wi` -> `[input | gate]`,
+# exact GELU on `input` * `gate` -> `Wo`), bidirectional RoPE attention with
+# alternating global / local sliding window, pre-LN encoder layer, and MLM head.
+
+def l2_normalize(x):
+    """Row-wise L2 normalization in F32 with epsilon guard."""
+    xf = x.cast(dtype.f32)
+    inv = ((xf * xf).sum_row() + 1e-12).rsqrt()
+    return (xf * inv).cast(x.dtype)
+
+def modernbert_mlp(hidden, inter, proj):
+    """ModernBERT GeGLU MLP (`Wi` projects to `[input | gate]`, exact GELU)."""
+    s = struct(
+        wi = linear(hidden, 2 * inter, proj),
+        wo = linear(inter, hidden, proj),
+    )
+
+    def forward(s, x):
+        inp, gate = ops.gather.split_cols(s.wi(x), inter)
+        gated = (ops.elemwise.gelu(inp, False).cast(dtype.f32) * gate.cast(dtype.f32)).cast(inp.dtype)
+        return s.wo(gated)
+
+    return module(s, forward)
+
+def modernbert_attention(c, is_global, proj, kv):
+    """Bidirectional packed-QKV self-attention with global or local sliding-window RoPE."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    theta = c.global_theta if is_global else c.local_theta
+    window = None if is_global else c.local_window
+    s = struct(
+        wqkv = linear(c.hidden, 3 * c.hidden, proj),
+        wo = linear(c.hidden, c.hidden, proj),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions):
+        plan = ops.attn.plan(inputs, c.heads, c.heads, hd, window)
+        q, k, v = ops.gather.split_qkv(s.wqkv(x), c.hidden, c.hidden)
+        q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k)
+        pages = inputs.kv(s.kv)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        a = ops.attn.paged(q, plan, pages, window, hd, c.heads, sm_scale, causal = False)
+        return s.wo(a)
+
+    return module(s, forward)
+
+def encoder_layer(c, idx, proj, kv):
+    """Pre-LN ModernBERT block (layer 0 omits `attn_norm` because `emb_norm` precedes it)."""
+    is_global = (idx % c.global_every) == 0
+    s = struct(
+        attn_norm = None if idx == 0 else layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        attn = modernbert_attention(c, is_global, proj, kv),
+        mlp_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        mlp = modernbert_mlp(c.hidden, c.inter, proj),
+    )
+
+    def forward(s, y, inputs, positions):
+        h = y if s.attn_norm == None else s.attn_norm(y)
+        y = residual_add(s.attn(h, inputs, positions), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def mlm_head(c, dense_dt):
+    """ModernBERT masked-LM prediction head (`head.dense -> gelu -> head.norm -> tied decoder + bias`)."""
+    s = struct(
+        dense = linear(c.hidden, c.hidden, dense_dt),
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        decoder_bias = weight([c.vocab], dense_dt),
+    )
+
+    def forward(s, x, tok_embed):
+        h = s.norm(ops.elemwise.gelu(s.dense(x), False))
+        return add_bias(s.decoder_bias, ops.linear.lm_head(h, tok_embed))
+
+    return module(s, forward)
+
+# Root model: ModernBERT bidirectional encoder with optional MLM head.
+
+def model(c, deploy):
+    proj = roles(deploy, "proj", exact = True).proj
+    dense_dt = compute(proj)
+    n_layers = deploy.layers or c.layers
+    kv = lambda: state([tokens, 2, c.heads, c.head_dim], deploy.kv)
+    use_mlm = "mlm" in deploy.parts
+
+    s = struct(
+        tok_embed = embed(c.vocab, c.hidden, dense_dt),
+        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        layers = [encoder_layer(c, i, proj, kv()) for i in range(n_layers)],
+        final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        head = mlm_head(c, dense_dt) if use_mlm else None,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.emb_norm(s.tok_embed(inputs.tokens()))
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        y = s.final_norm(y)
+        x = ops.gather.rows(y, inputs.readout_rows())
+        if s.head != None:
+            output("logits", s.head(x, s.tok_embed))
+        output("embeddings", l2_normalize(x))
+
+    return module(s, forward)
+
+# Checkpoints: Hugging Face `ModernBertForMaskedLM` (`model.embeddings.*`,
+# `model.layers.{l}.*`, `model.final_norm.weight`, `head.*`, `decoder.bias`)
+# and bare `ModernBertModel` (`embeddings.*`, `layers.{l}.*`, `final_norm.weight`).
+
+def checkpoints(m):
+    c = m.spec
+
+    def read(reads, m):
+        p = "model." if has("model.embeddings.tok_embeddings.weight") else ""
+        reads.read(m.tok_embed, p + "embeddings.tok_embeddings.weight")
+        reads.read(m.emb_norm.w, p + "embeddings.norm.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "{}layers.{}.{}".format(p, l, leaf)
+            if w.attn_norm != None:
+                reads.read(w.attn_norm.w, n("attn_norm.weight"))
+            reads.read(w.attn.wqkv, n("attn.Wqkv.weight"))
+            reads.read(w.attn.wo, n("attn.Wo.weight"))
+            reads.read(w.mlp_norm.w, n("mlp_norm.weight"))
+            reads.read(w.mlp.wi, n("mlp.Wi.weight"))
+            reads.read(w.mlp.wo, n("mlp.Wo.weight"))
+        reads.read(m.final_norm.w, p + "final_norm.weight")
+        if m.head != None:
+            reads.read(m.head.dense, "head.dense.weight")
+            reads.read(m.head.norm.w, "head.norm.weight")
+            reads.read(m.head.decoder_bias, "decoder.bias")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                (has("model.embeddings.tok_embeddings.weight") and has("model.layers.0.attn.Wqkv.weight"))
+                or (has("embeddings.tok_embeddings.weight") and has("layers.0.attn.Wqkv.weight"))
+            ),
+            states = {
+                "hidden_size": c.hidden,
+                "vocab_size": c.vocab,
+                "num_attention_heads": c.heads,
+                "num_hidden_layers": len(m.layers),
+                "intermediate_size": c.inter,
+                "max_position_embeddings": c.max_pos,
+                "global_attn_every_n_layers": c.global_every,
+                "local_attention": c.local_window,
+                "global_rope_theta": c.global_theta,
+                "local_rope_theta": c.local_theta,
+                "norm_eps": c.eps,
+            },
+            extra = read,
+        ),
+    ]
