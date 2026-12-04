@@ -127,7 +127,7 @@ def _gate_smem(groups, bn, split, stages):
     return 1024 + gate_head + (ring if ring > recv else recv)
 
 def _matmul_moe_route_bf16(call, dev):
-    if dev.sm_major < 10:
+    if not dev.tcgen05:
         return None
     if call.has("hint"):
         return None
@@ -157,8 +157,7 @@ def _matmul_moe_route_bf16(call, dev):
     gate_until = call.tuning("gate_tc5_until", 0)
     logits_bf16 = call.attr("logits_bf16", True)
     if (
-        dev.tcgen05
-        and gate_until > 0
+        gate_until > 0
         and call.has("w")
         and call.dtype("w") == dtype.bf16
         and call.rows("w") == experts

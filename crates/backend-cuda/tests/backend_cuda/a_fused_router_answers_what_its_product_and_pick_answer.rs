@@ -1,9 +1,10 @@
 //! A routed row whose router product and top-k the compiler folds into one
 //! `fused.matmul_moe_route` answers what the row answers with the rule off.
-//! Below sm_100 (an L40S) the fused kernel declines every fire and the op
-//! runs the pair's own launches; from sm_100 up one launch sums the product
-//! in its own order. Either way the row is held to a tolerance, not to the
-//! bit: no logit moves past 1% of the apart logits' spread, nor the top token.
+//! Off a tcgen05 chip (an L40S, an sm_120) the fused kernel declines every
+//! fire and the op runs the unfused pair: the product into its logits and the
+//! pick over them. On a tcgen05 chip one launch sums the product in its own
+//! order. Either way the row is held to a tolerance, not to the bit: no logit
+//! moves past 1% of the apart logits' spread, nor the top token.
 
 use std::path::{Path, PathBuf};
 
