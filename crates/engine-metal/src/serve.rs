@@ -1080,8 +1080,12 @@ impl PoolRoom<'_> {
             .sum();
         let least = Layout::least_chunks(chunk, bytes, self.rows.pieces, seated.pages_per_slot)
             + window_chunks;
+        let fit_short = |short: engine::chunk::FitShort| Fault::FitShort {
+            reason: short.to_string(),
+            retry_narrower: true,
+        };
         let total = engine::chunk::fit(self.room, chunk, 0, least)
-            .map_err(Fault::FitShort)?
+            .map_err(fit_short)?
             .saturating_add(span)
             .saturating_add(tables_chunks);
         // The range spans as many buffers as it takes, each as many
@@ -1104,7 +1108,7 @@ impl PoolRoom<'_> {
         total =
             total.saturating_sub(u32::try_from(slack.div_ceil(chunk.max(1))).unwrap_or(u32::MAX));
         let state = total.saturating_sub(span).saturating_sub(tables_chunks);
-        engine::chunk::fit(u64::from(state) * chunk, chunk, 0, least).map_err(Fault::FitShort)?;
+        engine::chunk::fit(u64::from(state) * chunk, chunk, 0, least).map_err(fit_short)?;
         // The last buffer holds the span: a leftover too small for it
         // goes, at most one span and segment of state.
         let left = total % per;
@@ -1707,6 +1711,18 @@ impl PreparedLoad<'_> {
             narrower = (pick.tokens < asked).then_some(pick);
         }
         let span = act.last().map_or(0, |&(_, chunks)| chunks);
+        let fit_short = |reason, retry_narrower| {
+            let capacity = accounting(0).capacity;
+            let floor = crate::store::accounting::DRIVER_FLOOR;
+            Fault::FitShort {
+                reason: format!(
+                    "{reason}\nMetal memory in bytes: working set {working_set}, other GPU allocations \
+                     {others}, Pie before load {outside}, driver reserve {floor}, load allowance \
+                     {capacity}, model {model_bytes}, largest fire {fire_bytes}"
+                ),
+                retry_narrower,
+            }
+        };
         let room = PoolRoom {
             rows: &rows,
             act: &act,
@@ -1726,7 +1742,7 @@ impl PreparedLoad<'_> {
         let layout = match narrower {
             Some(_) => None,
             None => match room.lay() {
-                Err(Fault::FitShort(_)) if context_declared && declared_pages > 1 => {
+                Err(Fault::FitShort { .. }) if context_declared && declared_pages > 1 => {
                     let pages = engine::fit::pages_within(declared_pages, 0, |pages| {
                         u64::from(
                             (PoolRoom {
@@ -1745,6 +1761,12 @@ impl PreparedLoad<'_> {
                     };
                     boot.context = (pages as u32).saturating_mul(page_size);
                     None
+                }
+                Err(Fault::FitShort {
+                    reason,
+                    retry_narrower,
+                }) => {
+                    return Err(fit_short(reason, retry_narrower));
                 }
                 layout => Some(layout?),
             },
@@ -1785,7 +1807,8 @@ impl PreparedLoad<'_> {
 
         {
             let acct = accounting(pool_bytes);
-            acct.admit()?;
+            acct.admit()
+                .map_err(|err| fit_short(err.to_string(), false))?;
             tracing::info!(
                 working_set = acct.working_set,
                 this_process = outside,

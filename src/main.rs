@@ -25,6 +25,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    #[command(
+        after_help = "Exit status 3 means a model did not fit within the startup memory allowance."
+    )]
     Serve(ServeArgs),
 
     Run(ops::run::RunArgs),
@@ -201,9 +204,16 @@ async fn serve(
     if no_measure {
         worker.skip_measuring()?;
     }
-    let handle =
+    let boot =
         worker::standalone::run_standalone(controller, gateway, worker, &pie::paths::pie_home())
-            .await?;
+            .await;
+    if let Err(error) = &boot
+        && worker::standalone::is_model_fit_error(error)
+    {
+        report(error);
+        return Ok(ExitCode::from(3));
+    }
+    let handle = boot?;
     tracing::info!(
         listen = %handle.listen_addr,
         worker = %handle.worker_addr,

@@ -172,7 +172,10 @@ pub enum Fault {
     },
     /// The state pool does not seat one working set beside the widest
     /// fire's activation under the device's allowance: the load's fit.
-    FitShort(engine::chunk::FitShort),
+    FitShort {
+        reason: String,
+        retry_narrower: bool,
+    },
 
     Backing {
         step: &'static str,
@@ -462,7 +465,7 @@ impl fmt::Display for Fault {
                  this key is one the load's walk does not reach, and the fire is refused rather \
                  than compiled while serving"
             ),
-            Self::FitShort(short) => write!(f, "{short}"),
+            Self::FitShort { reason, .. } => write!(f, "{reason}"),
         }
     }
 }
