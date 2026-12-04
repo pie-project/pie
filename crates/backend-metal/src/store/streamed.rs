@@ -649,17 +649,17 @@ impl Shape {
             return None;
         }
         let pieces = slot.pieces;
-        let experts = slot.banks.first()?.atoms;
-        let experts32 = u32::try_from(experts).ok()?;
-        if experts == 0 {
-            return None;
-        }
-        let entries = experts32.checked_mul(pieces)?;
         let mut planes = Vec::new();
-        for (layer, bank) in slot.banks.iter().enumerate() {
-            if bank.atoms != experts || bank.params.is_empty() {
+        // Each bank's atoms follow the last's: banks of one slot share an
+        // expert's bytes, not their count (a draft head's banks beside the
+        // trunk's).
+        let mut first = 0u32;
+        for bank in &slot.banks {
+            let experts = bank.atoms;
+            if experts == 0 || bank.params.is_empty() {
                 return None;
             }
+            let entries = u32::try_from(experts).ok()?.checked_mul(pieces)?;
             let mut used = 0u64;
             let layer_quantized = bank
                 .params
@@ -708,7 +708,7 @@ impl Shape {
                 }
                 planes.push(Plane {
                     param,
-                    atom: u32::try_from(layer).ok()?.checked_mul(entries)?,
+                    atom: first,
                     entries,
                     stride: rows * row,
                     pieces,
@@ -725,8 +725,9 @@ impl Shape {
             if used > slot.bytes {
                 return None;
             }
+            first = first.checked_add(entries)?;
         }
-        let count = entries.checked_mul(u32::try_from(slot.banks.len()).ok()?)?;
+        let count = first;
         Some(Shape {
             id: ShapeId(WEIGHTS + u32::try_from(at).ok()?),
             kind: WeightKind::Expert,
