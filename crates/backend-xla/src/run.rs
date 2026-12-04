@@ -343,15 +343,74 @@ impl<'c> Run<'c> {
         }
     }
 
-    /// A registered bank's planes this fire reads: the pool, its plane's
-    /// elements and the first pool row of each fire-local adapter's plane.
+    /// Whether `id` is a dynamic per-request adapter bank (`Def::Bank`).
+    pub(crate) fn is_adapter_bank(&self, id: ValueId) -> bool {
+        matches!(
+            self.values.get(id.0 as usize).map(|v| &v.def),
+            Some(Def::Bank(_))
+        )
+    }
+
+    /// A registered/dynamic adapter bank's planes this fire reads: the pool, its
+    /// plane's elements and the first pool row of each fire-local adapter's plane.
     pub(crate) fn adapter_plane(&self, bank: ValueId) -> Option<(Tensor, u32, Tensor)> {
-        let param = self.weight_param(bank)?;
+        let idx = match &self.values.get(bank.0 as usize)?.def {
+            Def::Bank(b) => *b as usize,
+            Def::Weight(w) => *w as usize,
+            _ => return None,
+        };
         let (view, banks) = self.fire.adapter_planes.as_ref()?;
         banks
             .iter()
-            .find(|(p, ..)| *p == param)
+            .find(|(p, ..)| *p == idx)
             .map(|&(_, plane, starts)| (*view, plane, starts))
+    }
+
+    /// Gathers a fire's distinct adapters' planes `[k, plane]` out of the pool
+    /// for an adapter bank (`Def::Bank` or legacy registered `Def::Weight`).
+    pub(crate) fn gather_adapter_plane(
+        &self,
+        bank: ValueId,
+        op: &'static str,
+        l: &mut crate::lower::Lower<'_, '_>,
+    ) -> Result<crate::lower::stablehlo::tensor::Operand, crate::lower::stablehlo::Error> {
+        let (pool, plane, starts) = self.adapter_plane(bank).ok_or_else(|| {
+            crate::lower::stablehlo::Error::Backend {
+                op,
+                detail: "an adapter bank this fire binds no adapter planes for: an \
+                         adapter's planes lie in the pool's Adapter slots and a fire \
+                         reads only its own lanes' adapters"
+                    .to_string(),
+            }
+        })?;
+        let pool_v = l.read(pool)?;
+        let starts_v = l.read(starts)?;
+        let f = l.f();
+        let plane = i64::from(plane);
+        // An `Adapter` slot is whole pool rows: u32 `[rows, 128]` a plane, two bf16 a word.
+        let words = i64::from(pool.width);
+        let width = words * 2;
+        let rows = (plane + width - 1) / width;
+        let k = i64::from(starts.rows);
+        let at = f.reshape(starts_v.val, &[k, 1])?;
+        let at = f.broadcast(at, &[k, rows], &[0, 1])?;
+        let step = f.iota(crate::lower::stablehlo::hlo::Elem::I32, &[k, rows], 1);
+        let at = f.add(at, step)?;
+        let at = f.reshape(at, &[k * rows])?;
+        let block = f.take_rows(pool_v.val, at)?;
+        let block = f.bitcast(block, crate::lower::stablehlo::hlo::Elem::Bf16)?;
+        let flat = f.reshape(block, &[k, rows * width])?;
+        let val = if rows * width == plane {
+            flat
+        } else {
+            f.slice_axis(flat, 1, 0, plane)?
+        };
+        Ok(crate::lower::stablehlo::tensor::Operand {
+            val,
+            rows: u32::try_from(k).unwrap_or(u32::MAX),
+            width: u32::try_from(plane).unwrap_or(u32::MAX),
+            dtype: dtype::Dtype::Bf16,
+        })
     }
 
     /// A streamed table's pool view and the fire's row of it for each of

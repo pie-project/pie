@@ -474,28 +474,31 @@ kernel(
     ],
 )
 
-# P5. linear.lora_correct (`linear/lora.metal`)
-def _metal_lora_correct(call, dev):
-    if call.dtype("x") != dtype.bf16 or call.dtype("routes") != dtype.i32 or call.dtype("y_out") != dtype.bf16:
+# P5. fused.lora_shrink_expand (`linear/lora.metal`)
+def _metal_lora_shrink_expand(call, dev):
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        entry = "lora_correct_bf16"
+    elif dt == dtype.f16:
+        entry = "lora_correct_f16"
+    elif dt == dtype.f32:
+        entry = "lora_correct_f32"
+    else:
+        return None
+    if call.dtype("routes") != dtype.i32 or call.dtype("y") != dt or call.dtype("y_out") != dt:
         return None
     rows = call.rows("x")
     in_w = call.cols("x")
     out_w = call.cols("y_out")
-    if rows <= 0 or in_w <= 0 or out_w <= 0 or call.rows("y_out") != rows or call.rows("routes") != rows or call.cols("routes") != 1:
+    if rows <= 0 or in_w <= 0 or out_w <= 0 or call.rows("y") != rows or call.cols("y") != out_w or call.rows("y_out") != rows or call.rows("routes") != rows or call.cols("routes") != 1:
         return None
-    if call.rows("bank_a") != call.rows("bank_b"):
+    rank = call.rows("bank_a")
+    if rank <= 0 or rank > 128 or call.cols("bank_a") != in_w or call.rows("bank_b") != out_w or call.cols("bank_b") != rank:
         return None
-    rank = call.attr("rank", 0)
-    if rank <= 0:
-        # Synthetic snapshot fallback (in real runs `bank_a` is an i64 address table and `rank` is passed explicitly)
-        if call.dtype("bank_a") == dtype.i64:
-            return None
-        rank = 16
-    if rank > 128:
-        return None
+    scaling = call.attr("scaling", 1.0)
     return launch(
         source = "lora.metal",
-        entry = "lora_correct",
+        entry = entry,
         grid = [1, rows, 1],
         block = [256, 1, 1],
         args = [
@@ -503,7 +506,9 @@ def _metal_lora_correct(call, dev):
             IN("bank_a", offset = False),
             IN("bank_b", offset = False),
             IN("routes"),
+            IN("y"),
             OUT("y_out"),
+            f32_val(scaling),
             i32_val(in_w),
             i32_val(out_w),
             i32_val(rank),
@@ -511,14 +516,16 @@ def _metal_lora_correct(call, dev):
     )
 
 kernel(
-    "linear.lora_correct",
+    "fused.lora_shrink_expand",
     target = "metal",
     stage = "pre",
-    ins = ["x", "bank_a", "bank_b", "routes"],
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
     outs = ["y_out"],
-    attrs = ["rank", "seg_count", "seg_cap", "seg_max_rows"],
+    attrs = ["scaling"],
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_lora_correct),
+        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_lora_shrink_expand),
+        variant(when = {"x.dtype": dtype.f16}, configure = _metal_lora_shrink_expand),
+        variant(when = {"x.dtype": dtype.f32}, configure = _metal_lora_shrink_expand),
     ],
 )
 

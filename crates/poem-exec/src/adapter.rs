@@ -76,7 +76,8 @@ impl ActiveSiteSegments {
     }
 }
 
-/// A bank seat declared by a model's registered adapter parameters.
+/// A bank seat declared by a model's adapter banks (`Trace::banks` with
+/// `BankKind::AdapterBundle`, or legacy `ParamSource::Registered` params).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BankSeat {
     pub name: String,
@@ -85,6 +86,63 @@ pub struct BankSeat {
     pub rows: u64,
     pub cols: u64,
     pub elem: u64,
+}
+
+/// Extract all adapter [`BankSeat`]s from `trace`, preferring `Trace::banks`
+/// (`BankKind::AdapterBundle`, dynamic capacity `u32::MAX`) and falling back to
+/// legacy `ParamSource::Registered` params when no `AdapterBundle` bank exists.
+#[must_use]
+pub fn bank_seats_of(trace: &poem_ir::Trace) -> Vec<BankSeat> {
+    let dynamic: Vec<BankSeat> = trace
+        .banks
+        .iter()
+        .filter(|bank| bank.kind == poem_ir::BankKind::AdapterBundle)
+        .map(|bank| {
+            let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
+            let (rows, cols) = match bank.shape.as_slice() {
+                [dim] => (1, *dim),
+                [r, c] => (*r, *c),
+                [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
+                [] => (0, 0),
+            };
+            BankSeat {
+                name: bank.name.clone(),
+                adapters: u32::MAX,
+                slot: rows.saturating_mul(cols).saturating_mul(elem),
+                rows,
+                cols,
+                elem,
+            }
+        })
+        .collect();
+    if !dynamic.is_empty() {
+        return dynamic;
+    }
+    trace
+        .params
+        .iter()
+        .filter(|param| param.source == poem_ir::ParamSource::Registered)
+        .map(|param| {
+            let elem = poem_compiler::arena::elem_bytes(param.dtype).unwrap_or(0);
+            let adapters =
+                u32::try_from(param.shape.first().copied().unwrap_or(0)).unwrap_or(u32::MAX);
+            let rest = param.shape.get(1..).unwrap_or(&[]);
+            let (rows, cols) = match rest {
+                [dim] => (1, *dim),
+                [r, c] => (*r, *c),
+                [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
+                [] => (0, 0),
+            };
+            BankSeat {
+                name: param.name.clone(),
+                adapters,
+                slot: rows.saturating_mul(cols).saturating_mul(elem),
+                rows,
+                cols,
+                elem,
+            }
+        })
+        .collect()
 }
 
 /// An error resolving an adapter sink or encoding its wire planes.
@@ -141,7 +199,15 @@ impl Site {
 
     #[must_use]
     pub fn parse(word: &str) -> Option<Site> {
-        Site::ALL.into_iter().find(|site| site.spelled() == word)
+        match word {
+            "q" | "q_proj" => Some(Site::Q),
+            "k" | "k_proj" => Some(Site::K),
+            "v" | "v_proj" => Some(Site::V),
+            "o" | "o_proj" => Some(Site::O),
+            "gate_up" => Some(Site::GateUp),
+            "down" | "down_proj" => Some(Site::Down),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -183,10 +249,17 @@ fn parsed(bank: &str) -> Option<(u64, Option<Site>, &str)> {
     if let Some(layer) = numbered(last) {
         return Some((layer, None, role));
     }
-    let site = Site::parse(last)?;
-    let (rest, _) = head.rsplit_once('.')?;
-    let layer = numbered(rest.rsplit('.').next()?)?;
-    Some((layer, Some(site), role))
+    if let Some(site) = Site::parse(last) {
+        let (rest, _) = head.rsplit_once('.')?;
+        let layer = rest.rsplit('.').find_map(numbered)?;
+        return Some((layer, Some(site), role));
+    }
+    if last == "lora" {
+        let (rest, _) = head.rsplit_once('.')?;
+        let layer = rest.rsplit('.').find_map(numbered)?;
+        return Some((layer, None, role));
+    }
+    None
 }
 
 fn numbered(part: &str) -> Option<u64> {
@@ -200,6 +273,7 @@ fn numbered(part: &str) -> Option<u64> {
 pub enum Role {
     A,
     B,
+    Scale,
 }
 
 impl Role {
@@ -208,6 +282,7 @@ impl Role {
         match self {
             Role::A => "lora_a",
             Role::B => "lora_b",
+            Role::Scale => "lora_scale",
         }
     }
 }
@@ -277,16 +352,7 @@ pub fn sink_of(package: &LaunchPackage) -> Result<Option<Sink>, AdapterError> {
         })?;
     let (weights, sites_arg) = match call.args.as_slice() {
         [a, b, sites] => (vec![(Role::A, *a), (Role::B, *b)], *sites),
-        [_, _] => {
-            return Err(refuse(
-                "is the SCALE form (`adapter_scale`, two arguments): IA3 and DoRA's \
-                 second half multiply an already-materialised output by a per-channel \
-                 vector, and `poem-ir` declares no `AdapterScale` op for a bank to be \
-                 read by. This shell seats the low-rank form only, so accepting the \
-                 scale would land weights nothing reads — refused rather than ignored"
-                    .to_string(),
-            ));
-        }
+        [scale, sites] => (vec![(Role::Scale, *scale)], *sites),
         args => {
             return Err(refuse(format!(
                 "takes {} arguments and the closed language has two spellings: \
@@ -422,18 +488,57 @@ pub fn planes_of(
             odd.slot
         )));
     }
-    if seat.elem != 2 {
+    if seat.elem != 2 && seat.elem != 4 {
         return Err(refuse(format!(
-            "seats {}-byte elements in `{}` and this resolver rounds an f32 cell to a \
-             2-byte bf16; a bank of another width needs its own conversion rather than \
-             this one silently writing the wrong stride",
+            "seats {}-byte elements in `{}` and this resolver encodes 2-byte bf16 or \
+             4-byte f32 cells; a bank of another width needs its own conversion",
             seat.elem, seat.name
         )));
     }
-    let bank_rank = seat.rows.min(seat.cols);
-    let hidden = seat.rows.max(seat.cols);
+    let elem = usize::try_from(seat.elem).unwrap_or(usize::MAX);
+    let write_cell = |plane: &mut [u8], idx: usize, value: f32| {
+        let at = idx * elem;
+        if elem == 2 {
+            plane[at..at + 2].copy_from_slice(&bf16_bits(value).to_le_bytes());
+        } else {
+            plane[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    };
     let layers = banks.len() as u64;
     let elems = wire.len() as u64 / 4;
+    let slot = usize::try_from(seat.slot).unwrap_or(usize::MAX);
+    if role == Role::Scale {
+        if seat.rows.min(seat.cols) != 1 {
+            return Err(refuse(format!(
+                "seats a {}x{} matrix in `{}` where a 1D scale vector was expected",
+                seat.rows, seat.cols, seat.name
+            )));
+        }
+        let dim = seat.rows.max(seat.cols);
+        if !(wire.len() as u64).is_multiple_of(4) || elems != layers.saturating_mul(dim) {
+            return Err(refuse(format!(
+                "was seeded {} bytes, which is not {layers} layers x {dim} f32 elements \
+                 for a `[layers, dim]` adapter_scale plane",
+                wire.len()
+            )));
+        }
+        let dim = usize::try_from(dim).unwrap_or(usize::MAX);
+        let mut out = Vec::with_capacity(banks.len());
+        for (layer, bank) in banks.iter().enumerate() {
+            let source = &wire[layer * dim * 4..(layer + 1) * dim * 4];
+            let mut plane = vec![0u8; slot];
+            for at in 0..dim {
+                write_cell(&mut plane, at, f32_at(source, at));
+            }
+            out.push((bank.name.clone(), plane));
+        }
+        return Ok(out);
+    }
+    let (bank_rank, hidden) = match role {
+        Role::A => (seat.rows, seat.cols),
+        Role::B => (seat.cols, seat.rows),
+        Role::Scale => unreachable!(),
+    };
     if !(wire.len() as u64).is_multiple_of(4)
         || !elems.is_multiple_of((layers.saturating_mul(hidden)).max(1))
     {
@@ -452,7 +557,6 @@ pub fn planes_of(
             seat.name
         )));
     }
-    let slot = usize::try_from(seat.slot).unwrap_or(usize::MAX);
     let hidden = usize::try_from(hidden).unwrap_or(usize::MAX);
     let rank = usize::try_from(rank).unwrap_or(usize::MAX);
     let bank_rank = usize::try_from(bank_rank).unwrap_or(usize::MAX);
@@ -464,19 +568,18 @@ pub fn planes_of(
         match role {
             Role::A => {
                 for at in 0..stride {
-                    let value = f32_at(source, at);
-                    plane[at * 2..at * 2 + 2].copy_from_slice(&bf16_bits(value).to_le_bytes());
+                    write_cell(&mut plane, at, f32_at(source, at));
                 }
             }
             Role::B => {
                 for row in 0..hidden {
                     for at in 0..rank {
                         let value = f32_at(source, row * rank + at);
-                        let to = (row * bank_rank + at) * 2;
-                        plane[to..to + 2].copy_from_slice(&bf16_bits(value).to_le_bytes());
+                        write_cell(&mut plane, row * bank_rank + at, value);
                     }
                 }
             }
+            Role::Scale => unreachable!(),
         }
         out.push((bank.name.clone(), plane));
     }

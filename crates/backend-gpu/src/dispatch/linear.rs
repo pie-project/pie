@@ -721,14 +721,27 @@ impl<B: GpuApi> Run<'_, B> {
                         routes,
                         self.tensor(*y),
                     ),
-                    None => crate::kernels_slang::linear::moe::select::matmul_select(
-                        self.ctx,
-                        self.tuning().routed_tier(self.tier()),
-                        self.tensor(*x),
-                        self.tensor(*bank),
-                        routes,
-                        self.tensor(*y),
-                    ),
+                    None => {
+                        let bank_t = if self.is_adapter_bank(*bank) {
+                            let t = self.tensor(*bank);
+                            crate::kernels_slang::Tensor::new(
+                                t.buf,
+                                crate::weights::ADAPTER_IDS,
+                                t.rows.saturating_mul(t.width),
+                                t.dtype,
+                            )
+                        } else {
+                            self.tensor(*bank)
+                        };
+                        crate::kernels_slang::linear::moe::select::matmul_select(
+                            self.ctx,
+                            self.tuning().routed_tier(self.tier()),
+                            self.tensor(*x),
+                            bank_t,
+                            routes,
+                            self.tensor(*y),
+                        )
+                    }
                 }
             }
 
@@ -821,36 +834,6 @@ impl<B: GpuApi> Run<'_, B> {
             // The forms no builder makes.
             Linear::MoeSelect { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
-            Linear::LoraCorrect {
-                x,
-                bank_a,
-                bank_b,
-                routes,
-                y: _,
-                y_out,
-            } => {
-                if self.try_linear_primitive(
-                    "linear.lora_correct",
-                    vec![Some(*x), Some(*bank_a), Some(*bank_b), Some(*routes)],
-                    vec![Some(*y_out)],
-                    vec![
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                )? {
-                    return Ok(());
-                }
-                crate::kernels_slang::linear::lora::correct(
-                    self.ctx,
-                    self.tuning().lora_tier(),
-                    self.tensor(*x),
-                    self.tensor(*bank_a),
-                    self.tensor(*bank_b),
-                    self.tensor(*routes),
-                    self.tensor(*y_out),
-                )
             }
             Linear::MoeCombine {
                 routed,

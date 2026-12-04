@@ -3,7 +3,7 @@
 
 load("//lib/attn.poem", "attend", "logit_softcap")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/lora.poem", "with_lora")
 load("//lib/nn.poem", "rmsnorm", "swiglu")
 load("//lib/norm.poem", "rmsnorm_no_scale")
 
@@ -94,24 +94,21 @@ def layer(l, c, proj, kv):
     q_w = c.q_heads * c.head_dim
     kv_w = c.kv_heads * c.head_dim
     sm_scale = f32(f32(c.qk_scale) / f32(sqrt(c.head_dim)))
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         q = linear(c.hidden, q_w, proj),
         k = linear(c.hidden, kv_w, proj),
         v = linear(c.hidden, kv_w, proj),
         gate = linear(c.hidden, q_w, proj),
-        o_proj = linear(q_w, c.hidden, proj),
+        o_proj = with_lora(linear(q_w, c.hidden, proj)),
         kv = kv,
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         post_attn_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),
         mlp = swiglu(c.hidden, c.inter, proj),
-        lora_a = lora_a,
-        lora_b = lora_b,
     )
 
-    def forward(s, y, inputs, positions, windows, routes):
+    def forward(s, y, inputs, positions, windows):
         win = windows[1 if full else 0]
         normed = s.attn_norm(y)
         pages = inputs.kv(s.kv)
@@ -127,7 +124,6 @@ def layer(l, c, proj, kv):
         a = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, c.head_dim, sm_scale, window = win, mask = True, scores = full)
 
         o = s.o_proj(gate_sigmoid_mul(a, s.gate(normed)))
-        o = apply_lora(normed, o, s, routes)
 
         y = residual_add(s.post_attn_norm(o), y)
         mlp_in = s.pre_ffw_norm(y)
@@ -149,9 +145,8 @@ def model(c, deploy):
         windows = [c.window, None]
         positions = inputs.positions()
         y = rmsnorm_no_scale(s.embed(inputs.tokens()), c.hidden, c.norm_eps)
-        routes = inputs.adapter_routes()
         for blk in s.layers:
-            y = blk(y, inputs, positions, windows, routes)
+            y = blk(y, inputs, positions, windows)
         x = ops.gather.gather_rows(s.final_norm(y) * c.output_multiplier, inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 

@@ -257,11 +257,20 @@ pub(crate) fn one_direction_per_mask(trace: &Trace, compiled: &CompiledModel) ->
 
 #[must_use]
 pub(crate) fn corrected_classes(trace: &Trace, compiled: &CompiledModel) -> poem_ir::ClassSet {
+    use poem_ir::{BankKind, Def, Operands, RuntimeInput};
     classes_running(trace, compiled, |op| {
-        matches!(
-            op,
-            poem_ir::Operation::Linear(poem_ir::Linear::LoraCorrect { .. })
-        )
+        let mut ins = Vec::new();
+        op.inputs(&mut ins);
+        ins.iter().any(|v| {
+            match trace.values.get(v.0 as usize).map(|d| &d.def) {
+                Some(Def::Input(RuntimeInput::AdapterRoutes)) => true,
+                Some(Def::Bank(b)) => trace
+                    .banks
+                    .get(*b as usize)
+                    .is_some_and(|bank| bank.kind == BankKind::AdapterBundle),
+                _ => false,
+            }
+        })
     })
 }
 

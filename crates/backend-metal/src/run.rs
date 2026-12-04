@@ -30,13 +30,15 @@ pub enum WeightRow {
     Planes(Bank),
 }
 
-/// Each param's binding, and the address table each weight the weight
-/// cache streams is read through (`None`: read whole, as bound): a row
-/// table, or for a routed bank an expert table (one-row blocks).
+/// Each param's binding, the address table each weight the weight
+/// cache streams is read through (`None`: read whole, as bound), and the
+/// per-bank adapter address tables (`Def::Bank(b)` -> `PlaneAt*` handle
+/// carrying logical `[rows, cols]` + `dtype`).
 #[derive(Clone, Debug, Default)]
 pub struct WeightTable(
     pub Vec<Option<WeightRow>>,
     pub Vec<Option<crate::store::streamed::Streamed>>,
+    pub Vec<Option<Tensor>>,
 );
 
 #[derive(Clone, Debug, Default)]
@@ -1854,18 +1856,6 @@ impl<'c> Run<'c> {
         mask.map_or(Ok(self.fire.tables.mask), |mask| self.tensor(mask))
     }
 
-    /// Axis `axis` of `id`'s stated shape where it is a constant: a
-    /// registered bank's rank, read off its declaration.
-    pub(crate) fn const_dim(&self, id: ValueId, axis: usize) -> Option<u32> {
-        let Ty::Tensor { shape, .. } = &self.values[id.0 as usize].ty else {
-            return None;
-        };
-        match shape.get(axis) {
-            Some(poem_ir::Dim::Const(n)) => u32::try_from(*n).ok(),
-            _ => None,
-        }
-    }
-
     pub(crate) fn tensor(&self, id: ValueId) -> Ran<Tensor> {
         self.cut(id, self.whole(id)?)
     }
@@ -1993,7 +1983,7 @@ impl<'c> Run<'c> {
             Def::Input(RuntimeInput::Geometry { kind }) => {
                 self.geometry_of(at, *kind, self.table_of(*kind))?
             }
-            Def::Weight(w) | Def::Bank(w) => {
+            Def::Weight(w) => {
                 let row = *w as usize;
                 match self.weights.0.get(row).copied().flatten() {
                     Some(WeightRow::Dense(handle)) => handle,
@@ -2010,6 +2000,14 @@ impl<'c> Run<'c> {
                     }
                 }
             }
+            Def::Bank(b) => {
+                let idx = *b as usize;
+                self.weights.2.get(idx).copied().flatten().ok_or_else(|| {
+                    run_fault(format!(
+                        "value {at} is adapter bank {idx}, which the shell has not bound"
+                    ))
+                })?
+            }
             Def::Op(_) | Def::Merge(_) => {
                 self.arena.0.get(at).copied().flatten().ok_or_else(|| {
                     run_fault(format!(
@@ -2024,6 +2022,13 @@ impl<'c> Run<'c> {
                 )));
             }
         })
+    }
+
+    pub(crate) fn is_adapter_bank(&self, id: ValueId) -> bool {
+        matches!(
+            self.values.get(id.0 as usize).map(|v| &v.def),
+            Some(Def::Bank(_))
+        )
     }
 
     pub(crate) fn ragged(&self, id: ValueId) -> Ran<RaggedTensor> {

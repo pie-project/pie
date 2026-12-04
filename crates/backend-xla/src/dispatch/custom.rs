@@ -34,6 +34,40 @@ impl DispatchFused for Run<'_> {
                 continue;
             };
             match call.symbol.as_str() {
+                "fused.lora_shrink_expand" => {
+                    self.ctx().scope("fused.lora_shrink_expand");
+                    let x = call.req_in(0);
+                    let bank_a = call.req_in(1);
+                    let bank_b = call.req_in(2);
+                    let routes = call.req_in(3);
+                    let y = call.req_in(4);
+                    let y_out = call.req_out(0);
+                    let scaling = call.attr(0).as_f32();
+                    crate::lower::lower(self.ctx(), |l| {
+                        let x_v = l.read(self.tensor(x))?;
+                        let routes_v = l.read(self.tensor(routes))?;
+                        let bank_a_v =
+                            self.gather_adapter_plane(bank_a, "fused.lora_shrink_expand", l)?;
+                        let bank_b_v =
+                            self.gather_adapter_plane(bank_b, "fused.lora_shrink_expand", l)?;
+                        let y_v = l.read(self.tensor(y))?;
+                        let o_y = self.tensor(y_out);
+                        if let Some(v) = crate::lower::stablehlo::linear::lora::correct(
+                            l.f(),
+                            x_v,
+                            bank_a_v,
+                            bank_b_v,
+                            routes_v,
+                            y_v,
+                            scaling,
+                        )? {
+                            l.land(o_y, v)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(crate::error::kernel)?;
+                    return Ok(true);
+                }
                 "fused.softcap" => {
                     self.ctx().scope("fused.softcap");
                     crate::lower::attn::logit_softcap(

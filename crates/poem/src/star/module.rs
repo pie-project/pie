@@ -177,6 +177,24 @@ impl<'v> StarlarkValue<'v> for DeferredLeaf {
 
 #[starlark_module]
 fn deferred_leaf_methods(builder: &mut MethodsBuilder) {
+    /// Input width (`in_dim`) of a deferred `linear(in_dim, out_dim, ...)` leaf.
+    #[starlark(attribute)]
+    fn in_dim(this: &DeferredLeaf) -> anyhow::Result<u64> {
+        match &this.kind {
+            LeafKind::Linear { in_dim, .. } => Ok(*in_dim),
+            other => anyhow::bail!("`in_dim` is only defined on `linear` leaves, not {other:?}"),
+        }
+    }
+
+    /// Output width (`out_dim`) of a deferred `linear(in_dim, out_dim, ...)` leaf.
+    #[starlark(attribute)]
+    fn out_dim(this: &DeferredLeaf) -> anyhow::Result<u64> {
+        match &this.kind {
+            LeafKind::Linear { out_dim, .. } => Ok(*out_dim),
+            other => anyhow::bail!("`out_dim` is only defined on `linear` leaves, not {other:?}"),
+        }
+    }
+
     /// Reuse this leaf's underlying weight as a linear projection (`matmul`),
     /// sharing its canonical path and storage (`AliasOf`).
     fn as_linear(this: &DeferredLeaf) -> anyhow::Result<DeferredLeaf> {
@@ -398,6 +416,7 @@ pub(crate) struct ModuleGen<V> {
     pub(crate) state: V,
     pub(crate) forward: V,
     pub(crate) spec: V,
+    pub(crate) primary: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModuleGen<V> {
@@ -413,11 +432,45 @@ impl<'v> Freeze for ModuleGen<Value<'v>> {
             state: self.state.freeze(freezer)?,
             forward: self.forward.freeze(freezer)?,
             spec: self.spec.freeze(freezer)?,
+            primary: self.primary.freeze(freezer)?,
         })
     }
 }
 
 starlark_complex_value!(pub(crate) Module);
+
+impl<'v, V: ValueLike<'v>> ModuleGen<V> {
+    fn linear_dims(&self) -> Option<(u64, u64)> {
+        let bf = self.forward.to_value().downcast_ref::<BuiltinForward>()?;
+        match bf {
+            BuiltinForward::Linear => {
+                let w = self.state.to_value().downcast_ref::<WeightValue>()?;
+                if w.0.shape.len() == 2 {
+                    Some((w.0.shape[1], w.0.shape[0]))
+                } else {
+                    None
+                }
+            }
+            BuiltinForward::BiasedLinear => {
+                let s = starlark::values::structs::StructRef::from_value(self.state.to_value())?;
+                let (_, wv) = s.iter().find(|(k, _)| k.as_str() == "w")?;
+                let w = wv.downcast_ref::<WeightValue>()?;
+                if w.0.shape.len() == 2 {
+                    Some((w.0.shape[1], w.0.shape[0]))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn primary_value(&self) -> Option<Value<'v>> {
+        let p = self.primary.to_value().unpack_str()?;
+        let s = starlark::values::structs::StructRef::from_value(self.state.to_value())?;
+        s.iter().find(|(k, _)| k.as_str() == p).map(|(_, v)| v)
+    }
+}
 
 #[starlark_value(type = "module")]
 impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for ModuleGen<V>
@@ -432,21 +485,54 @@ where
         if attribute == "spec" && !self.spec.to_value().is_none() {
             return Some(self.spec.to_value());
         }
-        self.state
+        if let Some((in_dim, out_dim)) = self.linear_dims() {
+            if attribute == "in_dim" {
+                return Some(heap.alloc(in_dim));
+            }
+            if attribute == "out_dim" {
+                return Some(heap.alloc(out_dim));
+            }
+        }
+        if let Some(v) = self
+            .state
             .to_value()
             .get_attr(attribute, heap)
             .ok()
             .flatten()
+        {
+            return Some(v);
+        }
+        self.primary_value()
+            .and_then(|pv| pv.get_attr(attribute, heap).ok().flatten())
     }
 
     fn has_attr(&self, attribute: &str, heap: Heap<'v>) -> bool {
         attribute == "as_linear"
             || (attribute == "spec" && !self.spec.to_value().is_none())
+            || (matches!(attribute, "in_dim" | "out_dim") && self.linear_dims().is_some())
             || self.state.to_value().has_attr(attribute, heap)
+            || self
+                .primary_value()
+                .is_some_and(|pv| pv.has_attr(attribute, heap))
     }
 
     fn dir_attr(&self) -> Vec<String> {
-        self.state.to_value().dir_attr()
+        let mut attrs = self.state.to_value().dir_attr();
+        if self.linear_dims().is_some() {
+            for extra in ["in_dim", "out_dim"] {
+                if !attrs.iter().any(|a| a == extra) {
+                    attrs.push(extra.to_string());
+                }
+            }
+        }
+        if let Some(pv) = self.primary_value() {
+            for a in pv.dir_attr() {
+                if !attrs.iter().any(|x| x == &a) {
+                    attrs.push(a);
+                }
+            }
+        }
+        attrs
     }
 
     fn length(&self) -> starlark::Result<i32> {
@@ -487,6 +573,7 @@ fn module_methods(builder: &mut MethodsBuilder) {
                 state,
                 forward: heap.alloc(BuiltinForward::Linear),
                 spec: Value::new_none(),
+                primary: Value::new_none(),
             }));
         }
         anyhow::bail!(
@@ -539,15 +626,38 @@ fn parse_bias<'v>(bias: NoneOr<Value<'v>>) -> anyhow::Result<Option<Option<Preci
 pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// Pair declared state `s` with a `forward(s, ...)` function into a
     /// callable, path-transparent Stage-0 module.
+    ///
+    /// When `primary` names a field of `s` (a `struct`), `paths::named` walks
+    /// that field at the module's own path while walking sibling fields at
+    /// `"{path}.{field}"`, keeping checkpoint paths transparent across wrappers.
     fn module<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] primary: NoneOr<String>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
+        let primary = match primary.into_option() {
+            Some(p) => {
+                let s = starlark::values::structs::StructRef::from_value(state).ok_or_else(
+                    || {
+                        anyhow::anyhow!(
+                            "`module(..., primary = {p:?})` requires a struct state, not {}",
+                            state.get_type()
+                        )
+                    },
+                )?;
+                if !s.iter().any(|(k, _)| k.as_str() == p) {
+                    anyhow::bail!("`module(..., primary = {p:?})`: struct state has no field `{p}`");
+                }
+                heap.alloc(p)
+            }
+            None => Value::new_none(),
+        };
         Ok(heap.alloc(Module {
             state,
             forward,
             spec: Value::new_none(),
+            primary,
         }))
     }
 
@@ -1052,6 +1162,10 @@ def checkpoints(m):
                 include_str!("../../../../models/lib/elemwise.poem"),
             ),
             (
+                "//lib/lora.poem",
+                include_str!("../../../../models/lib/lora.poem"),
+            ),
+            (
                 "//lib/mlp.poem",
                 include_str!("../../../../models/lib/mlp.poem"),
             ),
@@ -1209,6 +1323,171 @@ def checkpoints(m):
         assert_eq!(t_sugar.nodes.len(), t_raw.nodes.len());
         for (a, b) in t_sugar.nodes.iter().zip(&t_raw.nodes) {
             assert_eq!(format!("{:?}", a.op), format!("{:?}", b.op));
+        }
+    }
+
+    #[test]
+    fn with_lora_and_with_ia3_preserve_base_checkpoint_paths_and_declare_clean_backed_banks() {
+        let src = r#"
+load("//lib/lora.poem", "with_lora", "with_ia3")
+
+SPECS = [spec(
+    "peft-path-test",
+    template = template("raw", stop = ["<eos>"]),
+    tokenizer = tokenizer(markers = [["<eos>"]]),
+    vocab = 32,
+    layers = 1,
+    hidden = 16,
+    schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
+)]
+
+def model(c, deploy):
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dtype.bf16),
+        layers = [
+            struct(
+                q = with_lora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4, alpha = 8, scale_vec = True),
+                o = with_lora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4),
+                up = with_ia3(linear(c.hidden, c.hidden * 2, dtype.bf16)),
+                down = linear(c.hidden * 2, c.hidden, dtype.bf16),
+            )
+        ],
+        head = linear(c.hidden, c.vocab, dtype.bf16),
+    )
+
+    def forward(s, inputs):
+        x = s.embed(inputs.tokens())
+        for l in s.layers:
+            x = l.o(l.q(x))
+            x = l.down(l.up(x))
+        output("logits", s.head(x))
+
+    return module(s, forward)
+
+def checkpoints(m):
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("embed.weight"),
+            states = [],
+            map = [
+                ("embed.weight", "embed"),
+                ("layers.{l}.q.weight", "layers.{l}.q"),
+                ("layers.{l}.o.weight", "layers.{l}.o"),
+                ("layers.{l}.up.weight", "layers.{l}.up"),
+                ("layers.{l}.down.weight", "layers.{l}.down"),
+                ("head.weight", "head"),
+            ],
+        ),
+    ]
+"#;
+        let files = [
+            (
+                "//lib/elemwise.poem",
+                include_str!("../../../../models/lib/elemwise.poem"),
+            ),
+            (
+                "//lib/lora.poem",
+                include_str!("../../../../models/lib/lora.poem"),
+            ),
+            ("peft.poem", src),
+        ];
+        let pkg = Package::new("peft_path_test", &files).expect("package loads");
+        let d = deploy_bf16();
+        let trace = pkg
+            .trace("peft-path-test", &d, "peft-path-test", Platform::Cuda)
+            .expect("peft model traces");
+
+        // Primary path transparency: base weights keep their exact unwrapped names.
+        for expected in ["layers.0.q", "layers.0.o", "layers.0.up", "layers.0.down"] {
+            assert!(
+                trace.params.iter().any(|p| p.name == expected),
+                "missing transparent base param `{expected}` in {:?}",
+                trace.params.iter().map(|p| &p.name).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            !trace.params.iter().any(|p| p.name.contains("lora")),
+            "adapter weights must live in `trace.banks`, not `trace.params`"
+        );
+
+        // Single-request CleanBacked AdapterBundle banks (no leading slot axis).
+        let expected_banks: &[(&str, &[u64])] = &[
+            ("layers.0.q.lora_a", &[4, 16]),
+            ("layers.0.q.lora_b", &[16, 4]),
+            ("layers.0.q.lora_scale", &[16]),
+            ("layers.0.o.lora_a", &[4, 16]),
+            ("layers.0.o.lora_b", &[16, 4]),
+            ("layers.0.up.lora_scale", &[32]),
+        ];
+        assert_eq!(trace.banks.len(), expected_banks.len());
+        for (name, shape) in expected_banks {
+            let bank = trace
+                .banks
+                .iter()
+                .find(|b| b.name == *name)
+                .unwrap_or_else(|| panic!("missing bank `{name}`"));
+            assert_eq!(bank.shape.as_slice(), *shape, "shape for `{name}`");
+            assert_eq!(bank.kind, poem_ir::BankKind::AdapterBundle);
+            assert_eq!(bank.unpin, poem_ir::UnpinMode::CleanBacked);
+        }
+
+        // Implicit `RuntimeInput::AdapterRoutes` is emitted without explicit model plumbing.
+        assert!(
+            trace
+                .values
+                .iter()
+                .any(|v| v.def == poem_ir::Def::Input(poem_ir::RuntimeInput::AdapterRoutes)),
+            "implicit RuntimeInput::AdapterRoutes must be synthesized"
+        );
+        // `alpha = 8, rank = 4` emits `Fill(2.0)` + `Binary(Mul)`.
+        assert!(
+            trace.nodes.iter().any(|n| matches!(
+                n.op,
+                poem_ir::Operation::Elemwise(poem_ir::Elemwise::Fill { value, width: 1, .. })
+                    if (value - 2.0).abs() < 1e-6
+            )),
+            "expected alpha/rank = 2.0 scalar Fill"
+        );
+        // Both `scale_vec = True` and `with_ia3` lower through `Gather::Rows` on 1D banks.
+        let scale_gathers = trace
+            .nodes
+            .iter()
+            .filter(|n| match &n.op {
+                poem_ir::Operation::Gather(poem_ir::Gather::Rows { x, .. }) => {
+                    matches!(trace.values[x.0 as usize].def, poem_ir::Def::Bank(_))
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(scale_gathers, 2, "q.lora_scale + up.lora_scale");
+
+        // Checkpoint import succeeds with zero changes to base `checkpoints(m)` paths.
+        let dir = tempfile::tempdir().unwrap();
+        let ckpt_path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&ckpt_path).unwrap();
+        let mut entries: Vec<(&str, Vec<u64>)> = vec![
+            ("embed.weight", vec![32, 16]),
+            ("head.weight", vec![32, 16]),
+            ("layers.0.down.weight", vec![16, 32]),
+            ("layers.0.o.weight", vec![16, 16]),
+            ("layers.0.q.weight", vec![16, 16]),
+            ("layers.0.up.weight", vec![32, 16]),
+        ];
+        entries.sort_by_key(|(name, _)| *name);
+        for (name, shape) in entries {
+            let nbytes = (shape.iter().product::<u64>() * 2) as usize;
+            writer
+                .add(name, shape, ztensor::Leaf::BF16, &vec![0u8; nbytes])
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        let ckpt = ztensor::Source::open(&ckpt_path).unwrap();
+        let contract = pkg
+            .import("peft-path-test", &d, &ckpt, Platform::Cuda)
+            .expect("checkpoint import succeeds transparently");
+        for expected in ["layers.0.q", "layers.0.o", "layers.0.up", "layers.0.down"] {
+            assert!(contract.tensors.iter().any(|t| t.name == expected));
         }
     }
 }

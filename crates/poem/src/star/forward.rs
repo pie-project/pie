@@ -185,6 +185,15 @@ impl<'v> StarlarkValue<'v> for ValueHandle {
     }
 
     fn mul(&self, rhs: Star<'v>, heap: Heap<'v>) -> Option<starlark::Result<Star<'v>>> {
+        if let Some(a) = rhs.downcast_ref::<crate::star::values::AdapterWeightValue>() {
+            let x = held(*self);
+            let bank = a.0.clone();
+            return Some(
+                dsl("mul", move || ew::adapter_scale(&x, &bank))
+                    .map(|y| heap.alloc(hold(y)))
+                    .map_err(starlark::Error::new_other),
+            );
+        }
         let rhs = unpack_operand(rhs)?;
         let x = held(*self);
         Some(

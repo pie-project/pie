@@ -2946,8 +2946,22 @@ impl LoadedPacks {
             } else {
                 0
             };
+            let (seg_count, seg_cap, seg_max_rows, extra_ptr) =
+                if call.symbol == "fused.lora_shrink_expand" {
+                    match run.segments() {
+                        Some(seg) if seg.count == 0 => return Ok(true),
+                        Some(seg) => (seg.count, seg.cap, seg.max_rows, seg.list.ptr),
+                        None => (0, 0, 0, 0),
+                    }
+                } else {
+                    (0, 0, 0, 0)
+                };
             let routes_vid = find_in_slot(call, slots, "routes");
-            let mode_hash = if kv_info.is_some() {
+            let mode_hash = if call.symbol == "fused.lora_shrink_expand" {
+                (u64::from(seg_count))
+                    ^ (u64::from(seg_cap) << 16)
+                    ^ (u64::from(seg_max_rows) << 32)
+            } else if kv_info.is_some() {
                 hash_primitive_call(run, call, kv_slot_vid, None)
                     ^ (u64::from(is_decode_opt.unwrap_or(false)) << 1)
                     ^ (u64::from(mask_bits_ptr != 0) << 2)
@@ -2978,6 +2992,17 @@ impl LoadedPacks {
                 None => {
                     let mut call_snap =
                         build_call_snapshot_from_run(run, call, slots, bucket_rows, fan);
+                    if call.symbol == "fused.lora_shrink_expand" {
+                        call_snap
+                            .attrs
+                            .insert("seg_count".into(), BoundAttr::U32(seg_count));
+                        call_snap
+                            .attrs
+                            .insert("seg_cap".into(), BoundAttr::U32(seg_cap));
+                        call_snap
+                            .attrs
+                            .insert("seg_max_rows".into(), BoundAttr::U32(seg_max_rows));
+                    }
                     if let Some((_, pool)) = kv_info {
                         if let Some(is_dec) = is_decode_opt {
                             call_snap
@@ -3103,6 +3128,7 @@ impl LoadedPacks {
                 kv_pool_mode,
                 live_rows,
                 mask_bits_ptr,
+                extra_ptr,
                 ..Default::default()
             };
             self.dispatch_concrete_plan_with_meta(

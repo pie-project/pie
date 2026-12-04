@@ -3,7 +3,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/lora.poem", "with_lora")
 load("//lib/mlp.poem", "gating", "glu", "moe_bias_sum")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 
@@ -185,7 +185,7 @@ def attention(c, windowed, weights, kv):
         q = linear(c.hidden, q_w, weights, bias = True),
         k = linear(c.hidden, kv_w, weights, bias = True),
         v = linear(c.hidden, kv_w, weights, bias = True),
-        o_proj = linear(q_w, c.hidden, weights, bias = True),
+        o_proj = with_lora(linear(q_w, c.hidden, weights, bias = True)),
         sinks = weight([c.q_heads]),
         kv = kv,
     )
@@ -234,19 +234,16 @@ def moe(c, experts, iw, router_dt, experts_dt):
 def decoder_layer(l, c, experts, iw, weights, router_dt, experts_dt, kv):
     """Pre-norm decoder layer: alternating windowed/full sunk GQA (LoRA-adapted)
     and biased MXFP4 routed experts."""
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn = attention(c, l % 2 == 0, weights, kv),
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = moe(c, experts, iw, router_dt, experts_dt),
-        lora_a = lora_a,
-        lora_b = lora_b,
     )
 
-    def forward(s, y, inputs, trunk_inputs, positions, routes):
+    def forward(s, y, inputs, trunk_inputs, positions):
         x = s.attn_norm(y)
-        o = apply_lora(x, s.attn(x, inputs, trunk_inputs, positions), s, routes)
+        o = s.attn(x, inputs, trunk_inputs, positions)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -375,11 +372,10 @@ def model(c, deploy):
         if dr != None:
             h_block = y.on(block_draft)
             y = y.on(~block_draft)
-        routes = inputs.adapter_routes()
 
         tapped = None
         for l, layer in enumerate(s.layers):
-            y = layer(y, inputs, trunk_inputs, positions, routes)
+            y = layer(y, inputs, trunk_inputs, positions)
             if dr != None and l in c.dflash.taps:
                 part = dr.fc[c.dflash.taps.index(l)](y)
                 tapped = part if tapped == None else residual_add(part, tapped)

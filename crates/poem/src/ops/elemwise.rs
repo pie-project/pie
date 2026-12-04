@@ -310,6 +310,44 @@ pub fn mul(x: &Value, y: &Value) -> Value {
     binary(x, y, poem_ir::BinaryOp::Mul)
 }
 
+/// Elementwise multiplication of `[rows, dim]` activation `x` by a 1D `[dim]`
+/// per-request adapter bank (`Def::Bank`), lowered as `Gather::Rows` indexed
+/// by the trace's implicit `RuntimeInput::AdapterRoutes` followed by `Mul`.
+pub fn adapter_scale(x: &Value, bank: &AdapterWeight) -> Value {
+    assert_eq!(
+        bank.shape.len(),
+        1,
+        "`{}` is {:?}; `ops.elemwise.mul` reads a 1D `[dim]` adapter scale bank",
+        bank.name,
+        bank.shape,
+    );
+    assert_eq!(
+        bank.shape[0],
+        x.width(),
+        "`{}` scales {}-wide rows and the input is {}-wide",
+        bank.name,
+        bank.shape[0],
+        x.width(),
+    );
+    let r = x.rec();
+    let routes = r.adapter_routes_for(x);
+    let gathered = r.fresh(tensor(x.rows(), bank.shape[0], bank.dtype));
+    r.push(
+        Gather::Rows {
+            x: r.adapter_bank(bank),
+            rows: routes.id(),
+            y: gathered.id(),
+        },
+        &[&routes],
+    );
+    let scale = if bank.dtype == x.dtype() {
+        gathered
+    } else {
+        cast(&gathered, x.dtype())
+    };
+    binary(x, &scale, poem_ir::BinaryOp::Mul)
+}
+
 pub fn add(x: &Value, y: &Value) -> Value {
     binary(x, y, poem_ir::BinaryOp::Add)
 }

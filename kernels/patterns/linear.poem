@@ -1,6 +1,6 @@
 # Shared algebraic fusion patterns for dense linear projections and GLUs.
 
-load("//lib/elemwise.poem", "add_bias")
+load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/mlp.poem", "gating", "glu")
 
 W = 64
@@ -198,4 +198,47 @@ pattern_def(
     ins = ["act", "w"],
     outs = ["left", "right"],
     priority = 400,
+)
+
+# ---------------------------------------------------------------------------
+# 8. fused.lora_shrink_expand
+#    Matches per-request LoRA `MoeSelect(x, bank_a) -> MoeSelect(h, bank_b) ->
+#    [MulScalar(scaling)] -> residual_add/add(delta, y)` over AdapterBundle banks.
+# ---------------------------------------------------------------------------
+def _pat_lora_shrink_expand(scaled, residual, flip_add):
+    def trace(p):
+        x = p.rows("x", W)
+        y = p.rows("y", W)
+        bank_a = p.adapter_weight("bank_a", [W, W])
+        bank_b = p.adapter_weight("bank_b", [W, W])
+        h = ops.linear.matmul(x, bank_a)
+        p.name("h", h)
+        delta = ops.linear.matmul(h, bank_b)
+        p.name("delta", delta)
+        if scaled:
+            delta = ops.elemwise.mul_scalar(p.f32("scaling"), delta)
+            p.name("scaled", delta)
+        if residual:
+            y_out = residual_add(y, delta) if flip_add else residual_add(delta, y)
+        else:
+            y_out = ops.elemwise.add(y, delta) if flip_add else ops.elemwise.add(delta, y)
+        p.export("y_out", y_out)
+    return trace
+
+pattern_def(
+    symbol = "fused.lora_shrink_expand",
+    patterns = [
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = True, flip_add = True),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = True, residual = False, flip_add = True),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = False),
+        _pat_lora_shrink_expand(scaled = False, residual = False, flip_add = True),
+    ],
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
+    outs = ["y_out"],
+    attrs = ["scaling"],
+    priority = 620,
 )

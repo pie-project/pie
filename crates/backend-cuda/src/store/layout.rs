@@ -61,6 +61,8 @@ const GUEST: u32 = 1 << 17;
 pub const INSTANCE: ShapeId = ShapeId(GUEST);
 /// A ring only the device reads and writes (`SlotRole::Channel`).
 pub const CHANNEL: ShapeId = ShapeId(GUEST + 1);
+/// One plane of a landed adapter (`SlotRole::Adapter`): one slot per bank.
+pub const ADAPTER: ShapeId = ShapeId(GUEST + 2);
 /// An `Instance` slot's bytes.
 pub const INSTANCE_SLOT: u64 = 4 << 10;
 /// A `Channel` slot's bytes.
@@ -106,6 +108,8 @@ pub enum Kind {
     Instance,
     /// A slot of a ring only the device reads and writes ([`CHANNEL`]).
     Channel,
+    /// A slot holding one plane of a landed adapter ([`ADAPTER`]).
+    Adapter,
     /// A piece of a record's windowed rings, a chunk's one slot ([`RING`]).
     Ring,
 }
@@ -122,6 +126,7 @@ impl Kind {
         Kind::Window(3),
         Kind::Instance,
         Kind::Channel,
+        Kind::Adapter,
         Kind::Ring,
     ];
 
@@ -143,6 +148,7 @@ impl Kind {
         match role {
             engine::chunk::SlotRole::Instance => Some(Kind::Instance),
             engine::chunk::SlotRole::Channel => Some(Kind::Channel),
+            engine::chunk::SlotRole::Adapter => Some(Kind::Adapter),
             _ => None,
         }
     }
@@ -151,7 +157,7 @@ impl Kind {
     /// by slot ref, never seated by the pool.
     #[must_use]
     pub const fn is_guest(self) -> bool {
-        matches!(self, Kind::Instance | Kind::Channel)
+        matches!(self, Kind::Instance | Kind::Channel | Kind::Adapter)
     }
 
     /// A place of its own among the kinds, for a table a kind.
@@ -164,12 +170,13 @@ impl Kind {
             Kind::Window(at) => 3 + at as usize,
             Kind::Instance => 3 + MOST_WINDOWS,
             Kind::Channel => 4 + MOST_WINDOWS,
-            Kind::Ring => 5 + MOST_WINDOWS,
+            Kind::Adapter => 5 + MOST_WINDOWS,
+            Kind::Ring => 6 + MOST_WINDOWS,
         }
     }
 
     /// The kinds [`Kind::index`] numbers.
-    pub const COUNT: usize = 6 + MOST_WINDOWS;
+    pub const COUNT: usize = 7 + MOST_WINDOWS;
 
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -180,6 +187,7 @@ impl Kind {
             Kind::Rs => "rs buffer page",
             Kind::Instance => "guest instance slot",
             Kind::Channel => "guest channel slot",
+            Kind::Adapter => "adapter plane slot",
             Kind::Ring => "ring slot",
         }
     }
@@ -335,9 +343,11 @@ pub struct Layout {
     /// its windowed rows as ring + buffer.
     pub ring: Option<RingShape>,
     pub rs: Option<RsShape>,
-    /// The guest shapes: an instance's tables, a device ring.
+    /// The guest shapes: an instance's tables, a device ring, and (when the
+    /// model declares adapter banks) adapter plane slots.
     pub instance: SlotShape,
     pub channel: SlotShape,
+    pub adapter: Option<SlotShape>,
     /// The tables the weight cache streams by their rows, a shape each.
     pub rows: Vec<RowsShape>,
     /// The routed experts the weight cache streams, a shape a layer size.
@@ -1464,6 +1474,40 @@ impl Layout {
                 floor: u32::try_from(slot.floor).unwrap_or(u32::MAX),
             });
         }
+        let adapter_bytes = {
+            let bank_max = trace
+                .banks
+                .iter()
+                .filter(|b| b.kind == poem_ir::BankKind::AdapterBundle)
+                .map(|b| {
+                    let elem = poem_compiler::arena::elem_bytes(b.dtype).unwrap_or(0);
+                    let numel: u64 = b.shape.iter().copied().product();
+                    numel.saturating_mul(elem)
+                })
+                .max()
+                .unwrap_or(0);
+            let reg_max = if bank_max == 0 {
+                trace
+                    .params
+                    .iter()
+                    .filter(|p| p.source == poem_ir::ParamSource::Registered && p.shape.len() >= 2)
+                    .map(|p| {
+                        let elem = poem_compiler::arena::elem_bytes(p.dtype).unwrap_or(0);
+                        let numel: u64 = p.shape[1..].iter().copied().product();
+                        numel.saturating_mul(elem)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            bank_max.max(reg_max).next_multiple_of(256)
+        };
+        let adapter = if adapter_bytes > 0 && adapter_bytes <= chunk_bytes {
+            Some(SlotShape::guest(ADAPTER, adapter_bytes, chunk_bytes))
+        } else {
+            None
+        };
         Ok(Layout {
             chunk_bytes,
             segment_chunks: u32::try_from(segment_chunks).unwrap_or(u32::MAX).max(1),
@@ -1474,6 +1518,7 @@ impl Layout {
             rs,
             instance: SlotShape::guest(INSTANCE, INSTANCE_SLOT, chunk_bytes),
             channel: SlotShape::guest(CHANNEL, CHANNEL_SLOT, chunk_bytes),
+            adapter,
             rows,
             experts,
         })
@@ -1489,6 +1534,7 @@ impl Layout {
             Kind::Rs => self.rs.as_ref().map(|rs| &rs.slot),
             Kind::Instance => Some(&self.instance),
             Kind::Channel => Some(&self.channel),
+            Kind::Adapter => self.adapter.as_ref(),
         }
     }
 
@@ -1502,6 +1548,7 @@ impl Layout {
             .chain(self.ring.as_ref().map(|ring| &ring.slot))
             .chain(self.fixed.as_ref().map(|fixed| &fixed.slot))
             .chain([&self.instance, &self.channel])
+            .chain(self.adapter.as_ref())
     }
 
     /// The guest shape of `role`; `None` for a role that is not a guest's.

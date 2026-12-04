@@ -81,6 +81,9 @@ fn an_expert_parallel_rank_dispatches_its_tokens_to_the_experts() {
                     assert_eq!(rows(&trace, *routed), Dim::TokensTimes(*top_k));
                 }
                 Operation::Linear(Linear::MoeSelect { bank, .. }) => {
+                    if matches!(trace.values[bank.0 as usize].def, Def::Bank(_)) {
+                        continue;
+                    }
                     let Def::Weight(p) = trace.values[bank.0 as usize].def else {
                         panic!("`{row}`: a bank is a weight");
                     };

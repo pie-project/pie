@@ -298,27 +298,42 @@ pub fn moe_sum_add(routed: &Value, shared: &Value) -> Value {
     y
 }
 
-pub fn lora_correct(
-    x: &Value,
-    bank_a: &Weight,
-    bank_b: &Weight,
-    routes: &Value,
-    y: &Value,
-) -> Value {
-    let r = x.rec();
-    let y_out = r.fresh(y.ty().clone());
+/// `act . bank^T` over a per-request adapter weight bank (`Def::Bank`),
+/// indexed by the trace's implicit `RuntimeInput::AdapterRoutes` refined to
+/// `act`'s guard.
+pub fn adapter_matmul(act: &Value, bank: &AdapterWeight) -> Value {
+    assert_eq!(
+        bank.shape.len(),
+        2,
+        "`{}` is {:?}; `ops.linear.matmul` reads a 2D `[out_dim, in_dim]` adapter bank",
+        bank.name,
+        bank.shape,
+    );
+    assert_eq!(
+        bank.shape[1],
+        act.width(),
+        "`{}` contracts over {} and the input is {}-wide",
+        bank.name,
+        bank.shape[1],
+        act.width(),
+    );
+    let r = act.rec();
+    let routes = r.adapter_routes_for(act);
+    let y = r.fresh(tensor(act.rows(), bank.shape[0], act.dtype()));
     r.push(
-        Linear::LoraCorrect {
-            x: x.id(),
-            bank_a: r.weight(bank_a),
-            bank_b: r.weight(bank_b),
+        Linear::MoeSelect {
+            x: act.id(),
+            bank: r.adapter_bank(bank),
             routes: routes.id(),
             y: y.id(),
-            y_out: y_out.id(),
+            bias: None,
+            input_scales: None,
+            quantized: false,
+            quant: None,
         },
-        &[x, routes, y],
+        &[act, &routes],
     );
-    y_out.everywhere()
+    y
 }
 
 /// A select's two lowerings, for a pattern that names the one it matches.

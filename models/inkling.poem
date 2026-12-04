@@ -2,7 +2,7 @@
 # eight experts, which reads a prefix of the whole model's checkpoint.
 
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/lora.poem", "with_lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("//lib/reads.poem", "flattened")
@@ -222,14 +222,13 @@ def decoder_layer(l, c, w, mlp_dt, kv_dt):
     kv_heads = c.global_kv_heads if is_global else c.local_kv_heads
     extent = c.global_extent if is_global else c.window
     kv_w = kv_heads * hd
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         q_proj = linear(c.hidden, q_w, w),
         k_proj = linear(c.hidden, kv_w, w),
         v_proj = linear(c.hidden, kv_w, w),
         r_proj = linear(c.hidden, r_w, w),
-        o_proj = linear(q_w, c.hidden, w),
+        o_proj = with_lora(linear(q_w, c.hidden, w)),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps),
         rel_proj = weight([c.d_rel, extent]),
@@ -241,11 +240,9 @@ def decoder_layer(l, c, w, mlp_dt, kv_dt):
         kv = state([tokens, 2, kv_heads, hd], kv_dt),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = dense_mlp(c, mlp_dt) if l < c.dense_layers else moe_mlp(c, w, mlp_dt),
-        lora_a = lora_a,
-        lora_b = lora_b,
     )
 
-    def forward(s, y, inputs, geometry, plans, routes):
+    def forward(s, y, inputs, geometry, plans):
         win = geometry[reading][1]
         x = s.attn_norm(y)
         pages = inputs.kv(s.kv)
@@ -272,7 +269,6 @@ def decoder_layer(l, c, w, mlp_dt, kv_dt):
             log_scaling = log_scaling if is_global else None,
         )
         o = s.o_proj(a)
-        o = apply_lora(x, o, s, routes)
         o = s.attn_conv(o, inputs)
         y = residual_add(o, y)
 
@@ -315,10 +311,9 @@ def model(c, deploy):
             for kv_heads, win in geometry
         ]
         y = s.embed_norm(s.embed(inputs.tokens()))
-        routes = inputs.adapter_routes()
 
         for layer in s.layers:
-            y = layer(y, inputs, geometry, plans, routes)
+            y = layer(y, inputs, geometry, plans)
         x = s.final_norm(y) * head_scale
         x = ops.gather.gather_rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.unembed))

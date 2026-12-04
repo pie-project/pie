@@ -21,3 +21,14 @@ mod probe;
 mod region;
 mod sampling;
 pub(crate) mod ssm;
+
+/// Dispatches an uncovered `Gather::Rows` over a 1D `Def::Bank(AdapterBundle)`
+/// (IA3 / DoRA per-channel scale vector) on either CUDA or ROCm.
+pub(crate) fn linear_lora_bank_gather(
+    ctx: &crate::kernels_cuda::jit::Ctx,
+    bank_ptrs: crate::kernels_cuda::Tensor,
+    routes: crate::kernels_cuda::Tensor,
+    y: &mut crate::kernels_cuda::Tensor,
+) -> Result<(), crate::kernels_cuda::Error> {
+    crate::kernels_cuda::linear::lora::bank_gather(ctx, bank_ptrs, routes, y)
+}

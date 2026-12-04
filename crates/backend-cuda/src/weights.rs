@@ -32,11 +32,18 @@ pub struct AdapterPlane<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Maximum concurrent active adapter ids addressed by each bank's device
+/// pointer table (`u64[ADAPTER_IDS]`, one pointer per adapter id into dynamic
+/// `SlotRole::Adapter` slab slots or owned adapter buffers).
+pub const ADAPTER_IDS: u32 = 256;
+
 #[derive(Debug)]
 pub struct Weights {
     store: Buffer,
     table: WeightTable,
     banks: BTreeMap<String, Bank>,
+    adapter_banks: BTreeMap<String, AdapterBank>,
+    adapter_zero: Option<Buffer>,
     experts: Option<crate::experts::Tier>,
     from_cache: bool,
     decoded: Vec<Buffer>,
@@ -44,6 +51,20 @@ pub struct Weights {
     /// device's profile, so a later load measures nothing.
     landing: Option<profile::rates::Landing>,
     places: Vec<Place>,
+}
+
+#[derive(Debug)]
+struct AdapterBank {
+    /// Device buffer holding `ADAPTER_IDS` `u64` pointers (one per active
+    /// adapter id), initialized to `adapter_zero.ptr()`.
+    table_buf: Buffer,
+    /// Owned per-adapter plane buffers allocated via `register_adapter` (when
+    /// not backed by `SlotRole::Adapter` pool chunks).
+    owned_slots: BTreeMap<u32, Buffer>,
+    slot: u64,
+    rows: u64,
+    cols: u64,
+    elem: u64,
 }
 
 pub(crate) fn decodes_at_load(param: &poem_ir::Param) -> bool {
@@ -74,6 +95,62 @@ struct Bank {
 }
 
 pub use poem_exec::adapter::BankSeat;
+
+type BuiltAdapterBanks = (BTreeMap<String, AdapterBank>, Option<Buffer>, Vec<Tensor>);
+
+fn build_adapter_banks(
+    trace: &Trace,
+    stream: *mut core::ffi::c_void,
+) -> Result<BuiltAdapterBanks> {
+    if trace.banks.is_empty() {
+        return Ok((BTreeMap::new(), None, Vec::new()));
+    }
+    let mut max_slot = 0u64;
+    let mut meta: Vec<(String, u64, u64, u64, u64, Dtype)> = Vec::with_capacity(trace.banks.len());
+    for bank in &trace.banks {
+        let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
+        let (rows, cols) = match bank.shape.as_slice() {
+            [dim] => (1, *dim),
+            [r, c] => (*r, *c),
+            [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
+            [] => (0, 0),
+        };
+        let slot = rows.saturating_mul(cols).saturating_mul(elem);
+        max_slot = max_slot.max(slot);
+        meta.push((bank.name.clone(), slot, rows, cols, elem, bank.dtype));
+    }
+    let zero_buf = Buffer::zeroed_on(stream, usize::try_from(max_slot.max(256)).unwrap_or(256))?;
+    let zero_ptr = zero_buf.ptr();
+    let mut init_ptrs = Vec::with_capacity(ADAPTER_IDS as usize * 8);
+    for _ in 0..ADAPTER_IDS {
+        init_ptrs.extend_from_slice(&zero_ptr.to_le_bytes());
+    }
+    let mut map = BTreeMap::new();
+    let mut tables = Vec::with_capacity(trace.banks.len());
+    for (name, slot, rows, cols, elem, dtype) in meta {
+        let mut table_buf = Buffer::zeroed_on(stream, init_ptrs.len())?;
+        table_buf.write(0, &init_ptrs)?;
+        let handle = Tensor::new(
+            table_buf.ptr(),
+            u32::try_from(rows).unwrap_or(u32::MAX),
+            u32::try_from(cols).unwrap_or(u32::MAX),
+            dtype,
+        );
+        tables.push(handle);
+        map.insert(
+            name,
+            AdapterBank {
+                table_buf,
+                owned_slots: BTreeMap::new(),
+                slot,
+                rows,
+                cols,
+                elem,
+            },
+        );
+    }
+    Ok((map, Some(zero_buf), tables))
+}
 
 fn banks(trace: &Trace, places: &[Place]) -> BTreeMap<String, Bank> {
     trace
@@ -847,6 +924,7 @@ impl Weights {
         }
         #[cfg(feature = "cuda")]
         lay_tile_banks(trace, &mut table, &mut decoded, stream)?;
+        let (adapter_banks, adapter_zero, adapter_tables) = build_adapter_banks(trace, stream)?;
         Ok(Weights {
             store,
             table: WeightTable(
@@ -855,8 +933,11 @@ impl Weights {
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
+                adapter_tables,
             ),
             banks: banks(trace, &places),
+            adapter_banks,
+            adapter_zero,
             experts,
             from_cache,
             decoded,
@@ -1468,6 +1549,49 @@ impl Weights {
         id: u32,
         planes: &[AdapterPlane<'_>],
     ) -> Result<()> {
+        if !self.adapter_banks.is_empty() {
+            for plane in planes {
+                let bank = self.adapter_banks.get(plane.bank).ok_or_else(|| Fault::Adapter {
+                    bank: plane.bank.to_string(),
+                    why: "is not an adapter bank this plan declares".to_string(),
+                })?;
+                if id >= ADAPTER_IDS {
+                    return Err(Fault::Adapter {
+                        bank: plane.bank.to_string(),
+                        why: format!(
+                            "adapter pointer table seats {ADAPTER_IDS} active ids and this \
+                             registration is id {id}"
+                        ),
+                    });
+                }
+                if plane.bytes.len() as u64 != bank.slot {
+                    return Err(Fault::Adapter {
+                        bank: plane.bank.to_string(),
+                        why: format!(
+                            "seats {} bytes per adapter and this plane carries {}",
+                            bank.slot,
+                            plane.bytes.len()
+                        ),
+                    });
+                }
+            }
+            crate::device::ctx::sync(stream)?;
+            for plane in planes {
+                let bank = self.adapter_banks.get_mut(plane.bank).expect("checked");
+                let slot_bytes = usize::try_from(bank.slot).unwrap_or(0).max(1);
+                let buf = match bank.owned_slots.entry(id) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        v.insert(Buffer::zeroed_on(stream, slot_bytes)?)
+                    }
+                };
+                buf.write(0, plane.bytes)?;
+                let ptr = buf.ptr();
+                bank.table_buf
+                    .write(u64::from(id) * 8, &ptr.to_le_bytes())?;
+            }
+            return Ok(());
+        }
         for plane in planes {
             let bank = self.banks.get(plane.bank).ok_or_else(|| Fault::Adapter {
                 bank: plane.bank.to_string(),
@@ -1506,6 +1630,35 @@ impl Weights {
                 .zero_span(at, usize::try_from(bank.slot).unwrap_or(0))?;
             self.store.write(at, plane.bytes)?;
         }
+        Ok(())
+    }
+
+    /// Points adapter `id` in `bank_name`'s device pointer table at `device_ptr`
+    /// (a `SlotRole::Adapter` pool slot address), or back at the zero plane when
+    /// `None`.
+    pub fn point_adapter(
+        &mut self,
+        bank_name: &str,
+        id: u32,
+        device_ptr: Option<u64>,
+    ) -> Result<()> {
+        if id >= ADAPTER_IDS {
+            return Err(Fault::Adapter {
+                bank: bank_name.to_string(),
+                why: format!("adapter id {id} past table ceiling {ADAPTER_IDS}"),
+            });
+        }
+        let zero_ptr = self.adapter_zero.as_ref().map_or(0, Buffer::ptr);
+        let bank = self
+            .adapter_banks
+            .get_mut(bank_name)
+            .ok_or_else(|| Fault::Adapter {
+                bank: bank_name.to_string(),
+                why: "is not an adapter bank this plan declares".to_string(),
+            })?;
+        let ptr = device_ptr.unwrap_or(zero_ptr);
+        bank.table_buf
+            .write(u64::from(id) * 8, &ptr.to_le_bytes())?;
         Ok(())
     }
 
@@ -1599,6 +1752,13 @@ impl Weights {
 
     #[must_use]
     pub fn banks(&self) -> Vec<(&str, u32, u64)> {
+        if !self.adapter_banks.is_empty() {
+            return self
+                .adapter_banks
+                .iter()
+                .map(|(name, bank)| (name.as_str(), ADAPTER_IDS, bank.slot))
+                .collect();
+        }
         self.banks
             .iter()
             .map(|(name, bank)| (name.as_str(), bank.adapters, bank.slot))
@@ -1607,6 +1767,20 @@ impl Weights {
 
     #[must_use]
     pub fn seats(&self) -> Vec<BankSeat> {
+        if !self.adapter_banks.is_empty() {
+            return self
+                .adapter_banks
+                .iter()
+                .map(|(name, bank)| BankSeat {
+                    name: name.clone(),
+                    adapters: ADAPTER_IDS,
+                    slot: bank.slot,
+                    rows: bank.rows,
+                    cols: bank.cols,
+                    elem: bank.elem,
+                })
+                .collect();
+        }
         self.banks
             .iter()
             .map(|(name, bank)| BankSeat {
@@ -1622,6 +1796,9 @@ impl Weights {
 
     #[must_use]
     pub fn adapter_seats(&self) -> u32 {
+        if !self.adapter_banks.is_empty() {
+            return ADAPTER_IDS;
+        }
         self.banks
             .values()
             .map(|bank| bank.adapters)

@@ -502,7 +502,7 @@ mod tests {
         let pats = builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 68, "expected 68 unique symbols");
+        assert_eq!(unique_syms.len(), 69, "expected 69 unique symbols");
         assert!(builtin_specs("cuda").len() >= 25);
         assert!(builtin_specs("rocm").len() >= 4);
         assert!(builtin_specs("metal").len() >= 5);
@@ -1954,12 +1954,14 @@ mod tests {
                         call.attrs.insert("gran".into(), BoundAttr::U32(128));
                         call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
                     }
-                    "linear.lora_correct" => {
+                    "fused.lora_shrink_expand" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 8, 256);
-                        set_slot(&mut call, "bank_a", Dtype::Bf16, 4, 16 * 256);
-                        set_slot(&mut call, "bank_b", Dtype::Bf16, 4, 128 * 16);
+                        set_slot(&mut call, "bank_a", Dtype::Bf16, 16, 256);
+                        set_slot(&mut call, "bank_b", Dtype::Bf16, 128, 16);
                         set_slot(&mut call, "routes", Dtype::I32, 8, 1);
+                        set_slot(&mut call, "y", Dtype::Bf16, 8, 128);
                         set_slot(&mut call, "y_out", Dtype::Bf16, 8, 128);
+                        call.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
                         call.attrs.insert("seg_count".into(), BoundAttr::U32(0));
                         call.attrs.insert("seg_cap".into(), BoundAttr::U32(0));
                         call.attrs.insert("seg_max_rows".into(), BoundAttr::U32(0));
@@ -5196,28 +5198,30 @@ kernel(
         );
         assert!(matches!(&p_wgmma.passes[0], PassOp::Launch(lp) if lp.arch_accelerated));
 
-        // 16. linear.lora_correct (unsegmented and segmented)
+        // 16. fused.lora_shrink_expand (unsegmented and segmented)
         let mut lc_unseg = CallSnapshot {
-            symbol: "linear.lora_correct".into(),
+            symbol: "fused.lora_shrink_expand".into(),
             bucket_rows: 8,
             ..Default::default()
         };
         set_slot(&mut lc_unseg, "x", Dtype::Bf16, 8, 256);
-        set_slot(&mut lc_unseg, "bank_a", Dtype::Bf16, 4, 16 * 256);
-        set_slot(&mut lc_unseg, "bank_b", Dtype::Bf16, 4, 128 * 16);
+        set_slot(&mut lc_unseg, "bank_a", Dtype::Bf16, 16, 256);
+        set_slot(&mut lc_unseg, "bank_b", Dtype::Bf16, 128, 16);
         set_slot(&mut lc_unseg, "routes", Dtype::I32, 8, 1);
+        set_slot(&mut lc_unseg, "y", Dtype::Bf16, 8, 128);
         set_slot(&mut lc_unseg, "y_out", Dtype::Bf16, 8, 128);
+        lc_unseg.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
         lc_unseg.attrs.insert("seg_count".into(), BoundAttr::U32(0));
         lc_unseg.attrs.insert("seg_cap".into(), BoundAttr::U32(0));
         lc_unseg
             .attrs
             .insert("seg_max_rows".into(), BoundAttr::U32(0));
         assert_plan_abi(
-            "linear.lora_correct",
+            "fused.lora_shrink_expand",
             &lc_unseg,
             &dev,
             &[
-                Some("::pie::linear::moe_matmul_select_gemv_by_route<::pie::bf16, 4>"),
+                Some("::pie::linear::lora_project<::pie::bf16>"),
                 Some("::pie::linear::lora_combine<::pie::bf16>"),
             ],
         );
@@ -5228,7 +5232,7 @@ kernel(
             .attrs
             .insert("seg_max_rows".into(), BoundAttr::U32(4));
         assert_plan_abi(
-            "linear.lora_correct",
+            "fused.lora_shrink_expand",
             &lc_seg,
             &dev,
             &[

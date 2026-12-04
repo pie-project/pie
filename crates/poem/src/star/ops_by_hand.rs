@@ -9,8 +9,51 @@
 
 use crate::ops;
 use crate::star::bind::spelled::*;
-use crate::star::bind::{Op, Row, result};
-use crate::star::forward::{dsl, root_input};
+use crate::star::bind::{Arg, Op, Row, result};
+use crate::star::forward::{ValueHandle, dsl, held, root_input};
+use crate::star::values::{AdapterWeightValue, weight};
+use crate::AdapterWeight;
+use starlark::values::{Value as Star, ValueLike};
+
+enum MatmulWeight {
+    Weight(Weight),
+    Adapter(AdapterWeight),
+}
+
+impl<'v> Arg<'v> for MatmulWeight {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        let v = v
+            .filter(|v| !v.is_none())
+            .ok_or_else(|| anyhow::anyhow!("is not given"))?;
+        if let Some(a) = v.downcast_ref::<AdapterWeightValue>() {
+            return Ok(Self::Adapter(a.0.clone()));
+        }
+        weight(v).map(Self::Weight)
+    }
+}
+
+enum MulOperand {
+    Value(Value),
+    Adapter(AdapterWeight),
+}
+
+impl<'v> Arg<'v> for MulOperand {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        let v = v
+            .filter(|v| !v.is_none())
+            .ok_or_else(|| anyhow::anyhow!("is not given"))?;
+        if let Some(h) = v.downcast_ref::<ValueHandle>() {
+            return Ok(Self::Value(held(*h)));
+        }
+        if let Some(a) = v.downcast_ref::<AdapterWeightValue>() {
+            return Ok(Self::Adapter(a.0.clone()));
+        }
+        anyhow::bail!(
+            "a value or adapter_weight was wanted, not {}",
+            v.get_type()
+        )
+    }
+}
 
 pub(crate) static OPS: &[Op] = &[
     Op {
@@ -172,6 +215,46 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("gather.transpose", || ops::gather::transpose(&x, &perm_u8))?,
             )
+        },
+    },
+    Op {
+        module: "linear",
+        name: "matmul",
+        params: &["act", "w"],
+        call: |a, heap| {
+            let act: Value = a.next()?;
+            let w: MatmulWeight = a.next()?;
+            result(
+                heap,
+                dsl("linear.matmul", || match &w {
+                    MatmulWeight::Weight(w) => ops::linear::matmul(&act, w),
+                    MatmulWeight::Adapter(bank) => ops::linear::adapter_matmul(&act, bank),
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "elemwise",
+        name: "mul",
+        params: &["x", "y"],
+        call: |a, heap| {
+            let x: MulOperand = a.next()?;
+            let y: MulOperand = a.next()?;
+            let out = match (&x, &y) {
+                (MulOperand::Value(x), MulOperand::Value(y)) => {
+                    dsl("elemwise.mul", || ops::elemwise::mul(x, y))?
+                }
+                (MulOperand::Value(x), MulOperand::Adapter(bank))
+                | (MulOperand::Adapter(bank), MulOperand::Value(x)) => {
+                    dsl("elemwise.mul", || ops::elemwise::adapter_scale(x, bank))?
+                }
+                (MulOperand::Adapter(_), MulOperand::Adapter(_)) => {
+                    anyhow::bail!(
+                        "`ops.elemwise.mul` cannot multiply two adapter_weights without an activation"
+                    )
+                }
+            };
+            result(heap, out)
         },
     },
     Op {

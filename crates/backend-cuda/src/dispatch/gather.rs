@@ -1264,6 +1264,14 @@ impl Run<'_> {
                 )
             }
             Gather::Rows { x, rows, y } => {
+                if self.is_adapter_bank(*x) {
+                    return crate::dispatch::linear_lora_bank_gather(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*rows),
+                        &mut self.tensor(*y),
+                    );
+                }
                 let wide_x = self.lane_shaped(*x);
                 let wide = if wide_x {
                     self.fire_wide(*x)

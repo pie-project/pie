@@ -1,5 +1,7 @@
-//! Host-only: fallback launcher for `kernels/cuda/linear/lora.cu`
-//! (owned on CUDA by `kernels/cuda/linear/linear.poem` for `linear.lora_correct`).
+//! Host-only: fallback launcher for `kernels/cuda/linear/lora.cu` (owned by
+//! `kernels/cuda/linear/linear.poem` `fused.lora_shrink_expand`), plus uncovered
+//! `Def::Bank(AdapterBundle)` `Linear::MoeSelect` (`bank_select`) and
+//! `Gather::Rows` (`bank_gather`) reference floor kernels.
 
 use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
@@ -23,64 +25,49 @@ pub struct Segments {
     pub max_rows: u32,
 }
 
+fn elem_bytes(dt: Dtype) -> usize {
+    match dt {
+        Dtype::F32 => 4,
+        _ => 2,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn correct(
     ctx: &Ctx,
     x: Tensor,
     bank_a: Tensor,
     bank_b: Tensor,
     routes: Tensor,
-    y: &mut Tensor,
+    y_in: Tensor,
+    y_out: &mut Tensor,
+    scaling: f32,
     segments: Option<Segments>,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.lora_correct";
+    const OP: &str = "fused.lora_shrink_expand";
 
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    let t = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => "::pie::bf16",
+        F16 => "::pie::f16",
+        F32 => "float"
+    });
     debug_assert_eq!(routes.dtype, Dtype::I32, "`{OP}` walks i32 adapter ids");
-    debug_assert_eq!(
-        bank_a.dtype, x.dtype,
-        "the adapter bank rides the activation's dtype"
-    );
-    debug_assert_eq!(
-        bank_b.dtype, x.dtype,
-        "the adapter bank rides the activation's dtype"
-    );
+    debug_assert_eq!(bank_a.dtype, x.dtype);
+    debug_assert_eq!(bank_b.dtype, x.dtype);
 
     let rows = nonzero(OP, "rows", x.rows)?;
     let in_width = nonzero(OP, "the correction's input width", x.width)?;
-    let out_width = nonzero(OP, "the correction's output width", y.width)?;
-    if !bank_a.width.is_multiple_of(in_width) {
+    let out_width = nonzero(OP, "the correction's output width", y_out.width)?;
+    let rank = nonzero(OP, "the adapter bank's rank", bank_a.rows)?;
+    if bank_a.width != in_width || bank_b.rows != out_width || bank_b.width != rank {
         return Err(refuse(
             OP,
             format!(
-                "the down bank is {} wide over an input of {in_width}, which is not a \
-                 whole number of ranks",
-                bank_a.width
+                "adapter banks [{}, {}] and [{}, {}] do not match in={in_width}, out={out_width}",
+                bank_a.rows, bank_a.width, bank_b.rows, bank_b.width
             ),
         ));
     }
-    let rank = nonzero(OP, "the adapter bank's rank", bank_a.width / in_width)?;
-    if bank_b.width != out_width.saturating_mul(rank) {
-        return Err(refuse(
-            OP,
-            format!(
-                "the up bank is {} wide where {out_width} x {rank} is {}; the two \
-                 planes of one bank state two ranks",
-                bank_b.width,
-                out_width.saturating_mul(rank),
-            ),
-        ));
-    }
-    if bank_a.rows != bank_b.rows {
-        return Err(refuse(
-            OP,
-            format!(
-                "the bank's two planes seat {} and {} adapters",
-                bank_a.rows, bank_b.rows
-            ),
-        ));
-    }
-    debug_assert_eq!(y.rows, x.rows, "a correction lands one row per input row");
-    debug_assert_eq!(routes.rows, x.rows, "one adapter id per token row");
 
     if let Some(seg) = segments
         && seg.count == 0
@@ -90,78 +77,133 @@ pub fn correct(
 
     let bytes = (rows as usize)
         .saturating_mul(rank as usize)
-        .saturating_mul(2);
+        .saturating_mul(elem_bytes(x.dtype));
     let waist = ctx.scratch_shared(OP, WAIST, bytes)?;
-    let mut projected = Tensor::new(waist as u64, rows, rank, x.dtype);
+    let projected = Tensor::new(waist as u64, rows, rank, x.dtype);
 
+    let in_i = stated(OP, in_width)?;
     let rank_i = stated(OP, rank)?;
-    match segments {
-        None => super::moe::select_gemv(
-            ctx,
-            OP,
-            x,
-            bank_a,
-            routes,
-            &mut projected,
-            super::moe::ExpertTable::RESIDENT,
-        )?,
-        Some(seg) => {
-            let in_i = stated(OP, in_width)?;
-            let stride_a = i64::from(rank_i) * i64::from(in_i);
-            let grid_a = [
-                rank.div_ceil(BLOCK),
-                seg.max_rows.max(1),
-                seg.cap.max(seg.count).max(1),
-            ];
-            ctx.fire(
-                OP,
-                Fire::at(kernel(LORA, &format!("::pie::linear::lora_project<{t}>")))
-                    .apply(Launch::grid(grid_a, [BLOCK, 1, 1])),
-                &[
-                    routes.arg(),
-                    x.arg(),
-                    bank_a.arg(),
-                    projected.arg(),
-                    seg.list.arg(),
-                    stated(OP, seg.count)?.arg(),
-                    in_i.arg(),
-                    rank_i.arg(),
-                    stride_a.arg(),
-                    ctx.stage(),
-                ],
-            )?;
-        }
-    }
-
     let out_i = stated(OP, out_width)?;
-    let stride = i64::from(out_i) * i64::from(rank_i);
-    let (grid, list, segs) = match segments {
-        None => ([out_width.div_ceil(BLOCK), rows, 1], ArgValue::ABSENT, 0i32),
-        Some(segments) => (
-            [
-                out_width.div_ceil(BLOCK),
-                segments.max_rows.max(1),
-                segments.cap.max(segments.count).max(1),
-            ],
-            segments.list.arg(),
-            stated(OP, segments.count)?,
+    let (grid_a, grid_b, list, segs) = match segments {
+        None => (
+            [rank.div_ceil(BLOCK), rows, 1],
+            [out_width.div_ceil(BLOCK), rows, 1],
+            ArgValue::ABSENT,
+            0i32,
         ),
+        Some(seg) => {
+            let gy = seg.max_rows.max(1);
+            let gz = seg.cap.max(seg.count).max(1);
+            (
+                [rank.div_ceil(BLOCK), gy, gz],
+                [out_width.div_ceil(BLOCK), gy, gz],
+                seg.list.arg(),
+                stated(OP, seg.count)?,
+            )
+        }
     };
+
+    ctx.fire(
+        OP,
+        Fire::at(kernel(LORA, &format!("::pie::linear::lora_project<{t}>")))
+            .apply(Launch::grid(grid_a, [BLOCK, 1, 1])),
+        &[
+            routes.arg(),
+            x.arg(),
+            bank_a.arg(),
+            projected.arg(),
+            list,
+            segs.arg(),
+            in_i.arg(),
+            rank_i.arg(),
+            ctx.stage(),
+        ],
+    )?;
+
     ctx.fire(
         OP,
         Fire::at(kernel(LORA, &format!("::pie::linear::lora_combine<{t}>")))
-            .apply(Launch::grid(grid, [BLOCK, 1, 1])),
+            .apply(Launch::grid(grid_b, [BLOCK, 1, 1])),
         &[
             routes.arg(),
             projected.arg(),
             bank_b.arg(),
-            y.arg(),
+            y_in.arg(),
+            y_out.arg(),
             list,
             segs.arg(),
             rank_i.arg(),
             out_i.arg(),
-            stride.arg(),
+            scaling.arg(),
             ctx.stage(),
         ],
+    )
+}
+
+/// Uncovered fallback for `Linear::MoeSelect` over a 2D `Def::Bank(AdapterBundle)`.
+pub fn bank_select(
+    ctx: &Ctx,
+    x: Tensor,
+    bank: Tensor,
+    routes: Tensor,
+    y_out: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "linear.moe_select";
+    let t = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => "::pie::bf16",
+        F16 => "::pie::f16",
+        F32 => "float"
+    });
+    let rows = nonzero(OP, "rows", x.rows)?;
+    let in_width = nonzero(OP, "input width", x.width)?;
+    let out_width = nonzero(OP, "output width", y_out.width)?;
+    let in_i = stated(OP, in_width)?;
+    let out_i = stated(OP, out_width)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            LORA,
+            &format!("::pie::linear::lora_bank_select<{t}>"),
+        ))
+        .apply(Launch::grid(
+            [out_width.div_ceil(BLOCK), rows, 1],
+            [BLOCK, 1, 1],
+        )),
+        &[
+            routes.arg(),
+            x.arg(),
+            bank.arg(),
+            y_out.arg(),
+            in_i.arg(),
+            out_i.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
+/// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(AdapterBundle)`.
+pub fn bank_gather(
+    ctx: &Ctx,
+    bank: Tensor,
+    routes: Tensor,
+    y_out: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.rows";
+    let t = dtype_dispatch!(OP, y_out.dtype, {
+        Bf16 => "::pie::bf16",
+        F16 => "::pie::f16",
+        F32 => "float"
+    });
+    let rows = nonzero(OP, "rows", y_out.rows)?;
+    let width = nonzero(OP, "width", y_out.width)?;
+    let width_i = stated(OP, width)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            LORA,
+            &format!("::pie::linear::lora_bank_gather<{t}>"),
+        ))
+        .apply(Launch::grid([width.div_ceil(BLOCK), rows, 1], [BLOCK, 1, 1])),
+        &[routes.arg(), bank.arg(), y_out.arg(), width_i.arg(), ctx.stage()],
     )
 }

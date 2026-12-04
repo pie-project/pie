@@ -63,7 +63,7 @@ pub const ENTRIES: &[EntryInfo] = &[
     entry("linear.moe_combine", Reads::Rows),
     entry("linear.moe_route", Reads::Rows),
     entry("linear.moe_select", Reads::Rows),
-    entry("linear.lora_correct", Reads::Rows),
+    entry("fused.lora_shrink_expand", Reads::Rows),
     entry("linear.rel_bias", Reads::Rows),
     entry("linear.batched_matmul", Reads::Rows),
 ];

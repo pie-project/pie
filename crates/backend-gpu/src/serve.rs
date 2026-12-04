@@ -2939,12 +2939,23 @@ impl<B: Serve> Shell<B> {
         let mut corrected = poem_ir::ClassSet::default();
         for region in compiled.template() {
             let runs_correction = region.nodes.clone().any(|node| {
-                matches!(
-                    boot.trace.nodes.get(node as usize).map(|node| &node.op),
-                    Some(poem_ir::Operation::Linear(
-                        poem_ir::Linear::LoraCorrect { .. }
-                    ))
-                )
+                use poem_ir::{BankKind, Def, Operands, RuntimeInput};
+                let Some(op) = boot.trace.nodes.get(node as usize).map(|n| &n.op) else {
+                    return false;
+                };
+                let mut ins = Vec::new();
+                op.inputs(&mut ins);
+                ins.iter().any(|v| {
+                    match boot.trace.values.get(v.0 as usize).map(|d| &d.def) {
+                        Some(Def::Input(RuntimeInput::AdapterRoutes)) => true,
+                        Some(Def::Bank(b)) => boot
+                            .trace
+                            .banks
+                            .get(*b as usize)
+                            .is_some_and(|bank| bank.kind == BankKind::AdapterBundle),
+                        _ => false,
+                    }
+                })
             });
             if runs_correction {
                 for class in region.mask.iter() {

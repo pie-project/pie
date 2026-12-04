@@ -183,20 +183,6 @@ pub enum Linear {
         #[output]
         y: ValueId,
     },
-    LoraCorrect {
-        #[input]
-        x: ValueId,
-        #[input]
-        bank_a: ValueId,
-        #[input]
-        bank_b: ValueId,
-        #[input(I32)]
-        routes: ValueId,
-        #[input]
-        y: ValueId,
-        #[output(alias = y)]
-        y_out: ValueId,
-    },
     /// Batched head-wise contraction (`ops.einsum` with non-empty batch axis `B`):
     /// `y[t, h, n] = sum_k act[t, h, k] * w[h, n, k]` (`w_transposed = true`) or
     /// `sum_k act[t, h, k] * w[h, k, n]` (`w_transposed = false`). Shards via `Rule::Heads`.

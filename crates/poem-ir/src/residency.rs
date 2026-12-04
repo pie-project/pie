@@ -318,6 +318,12 @@ fn roles(trace: &Trace, op: &Operation, sink: &mut Vec<(ValueId, Role)>) {
             ..
         } = op
         {
+            if matches!(
+                trace.values.get(bank.0 as usize).map(|d| &d.def),
+                Some(Def::Bank(_))
+            ) {
+                return;
+            }
             let role = Role::Expert {
                 top_k: width(trace, *routes),
                 routes: *routes,

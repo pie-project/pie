@@ -2554,28 +2554,35 @@ kernel(
     ],
 )
 
-# 14. linear.lora_correct (cuda/linear/lora.cu + unsegmented moe/select.cu::moe_matmul_select_gemv_by_route)
-def _linear_lora_correct(call, dev):
-    if not call.has("x") or not call.has("bank_a") or not call.has("bank_b") or not call.has("routes") or not call.has("y_out"):
+# 14. fused.lora_shrink_expand (cuda/linear/lora.cu via dynamic pointer tables)
+def _fused_lora_shrink_expand(call, dev):
+    if not call.has("x") or not call.has("bank_a") or not call.has("bank_b") or not call.has("routes") or not call.has("y") or not call.has("y_out"):
         return None
     dt = call.dtype("x")
-    t = _bf16_f16(dt)
-    if t == None or call.dtype("bank_a") != dt or call.dtype("bank_b") != dt or call.dtype("y_out") != dt:
+    if dt == dtype.bf16:
+        t = "::pie::bf16"
+        elem_bytes = 2
+    elif dt == dtype.f16:
+        t = "::pie::f16"
+        elem_bytes = 2
+    elif dt == dtype.f32:
+        t = "float"
+        elem_bytes = 4
+    else:
+        return None
+    if call.dtype("bank_a") != dt or call.dtype("bank_b") != dt or call.dtype("y") != dt or call.dtype("y_out") != dt:
         return None
     if call.dtype("routes") != dtype.i32:
         return None
     rows = call.rows("x")
     in_w = call.cols("x")
     out_w = call.cols("y_out")
-    if rows <= 0 or in_w <= 0 or out_w <= 0 or call.rows("y_out") != rows or call.rows("routes") != rows:
+    if rows <= 0 or in_w <= 0 or out_w <= 0 or call.rows("y") != rows or call.cols("y") != out_w or call.rows("y_out") != rows or call.rows("routes") != rows:
         return None
-    ba_w = call.cols("bank_a")
-    bb_w = call.cols("bank_b")
-    if ba_w % in_w != 0:
+    rank = call.rows("bank_a")
+    if rank <= 0 or call.cols("bank_a") != in_w or call.rows("bank_b") != out_w or call.cols("bank_b") != rank:
         return None
-    rank = ba_w // in_w
-    if rank <= 0 or bb_w != out_w * rank or call.rows("bank_a") != call.rows("bank_b"):
-        return None
+    scaling = call.attr("scaling", 1.0)
     seg_count = call.attr("seg_count", 0)
     seg_cap = call.attr("seg_cap", 0)
     seg_max_rows = call.attr("seg_max_rows", 0)
@@ -2583,58 +2590,33 @@ def _linear_lora_correct(call, dev):
     if seg_count > 0:
         gy = seg_max_rows if seg_max_rows > 1 else 1
         gz = seg_cap if seg_cap > seg_count else seg_count
-        pass1 = launch(
-            source = "cuda/linear/lora.cu",
-            entry = "::pie::linear::lora_project<{}>".format(t),
-            grid = [(rank + 255) // 256, gy, gz],
-            block = [256, 1, 1],
-            args = [
-                IN("routes", offset = False),
-                IN("x", offset = False),
-                IN("bank_a", offset = False),
-                SCRATCH,
-                EXTRA_PTR,
-                i32_val(seg_count),
-                i32_val(in_w),
-                i32_val(rank),
-                u64_val(rank * in_w),
-                WINDOW,
-            ],
-        )
+        grid1 = [(rank + 255) // 256, gy, gz]
         grid2 = [(out_w + 255) // 256, gy, gz]
         list_arg = EXTRA_PTR
         segs_arg = i32_val(seg_count)
     else:
-        if in_w % 8 != 0 or call.cols("routes") != 1:
-            return None
-        max_gy = 65535
-        gy = max_gy if rows > max_gy else rows
-        gz = ((rows + max_gy - 1) // max_gy) if rows > max_gy else 1
-        pass1 = launch(
-            source = "cuda/linear/moe/select.cu",
-            entry = "::pie::linear::moe_matmul_select_gemv_by_route<{}, 4>".format(t),
-            grid = [(rank + 15) // 16, gy, gz],
-            block = [32, 4, 1],
-            programmatic = call.tuning("pdl", False),
-            args = [
-                IN("routes", offset = False),
-                IN("x", offset = False),
-                IN("bank_a", offset = False),
-                SCRATCH,
-                i32_val(1),
-                i32_val(in_w),
-                i32_val(rank),
-                u64_val(rank * in_w),
-                NULL_PTR,
-                NULL_PTR,
-                i32_val(rows),
-                WINDOW,
-            ],
-        )
+        grid1 = [(rank + 255) // 256, rows, 1]
         grid2 = [(out_w + 255) // 256, rows, 1]
         list_arg = NULL_PTR
         segs_arg = i32_val(0)
 
+    pass1 = launch(
+        source = "cuda/linear/lora.cu",
+        entry = "::pie::linear::lora_project<{}>".format(t),
+        grid = grid1,
+        block = [256, 1, 1],
+        args = [
+            IN("routes", offset = False),
+            IN("x", offset = False),
+            IN("bank_a", offset = False),
+            SCRATCH,
+            list_arg,
+            segs_arg,
+            i32_val(in_w),
+            i32_val(rank),
+            WINDOW,
+        ],
+    )
     pass2 = launch(
         source = "cuda/linear/lora.cu",
         entry = "::pie::linear::lora_combine<{}>".format(t),
@@ -2644,27 +2626,29 @@ def _linear_lora_correct(call, dev):
             IN("routes", offset = False),
             SCRATCH,
             IN("bank_b", offset = False),
+            IN("y", offset = False),
             OUT("y_out", offset = False),
             list_arg,
             segs_arg,
             i32_val(rank),
             i32_val(out_w),
-            u64_val(out_w * rank),
+            f32_val(scaling),
             WINDOW,
         ],
     )
-    return plan(passes = [pass1, pass2], scratch_bytes = rows * rank * 2)
+    return plan(passes = [pass1, pass2], scratch_bytes = rows * rank * elem_bytes)
 
 kernel(
-    "linear.lora_correct",
+    "fused.lora_shrink_expand",
     target = "cuda",
     stage = "pre",
-    ins = ["x", "bank_a", "bank_b", "routes"],
+    ins = ["x", "bank_a", "bank_b", "routes", "y"],
     outs = ["y_out"],
-    attrs = ["seg_count", "seg_cap", "seg_max_rows"],
+    attrs = ["scaling", "seg_count", "seg_cap", "seg_max_rows"],
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _linear_lora_correct),
-        variant(when = {"x.dtype": dtype.f16}, configure = _linear_lora_correct),
+        variant(when = {"x.dtype": dtype.bf16}, configure = _fused_lora_shrink_expand),
+        variant(when = {"x.dtype": dtype.f16}, configure = _fused_lora_shrink_expand),
+        variant(when = {"x.dtype": dtype.f32}, configure = _fused_lora_shrink_expand),
     ],
 )
 

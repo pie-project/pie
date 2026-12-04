@@ -4,7 +4,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/lora.poem", "lora_residual")
 load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")
 load("//lib/rope.poem", "yarn")
@@ -126,7 +126,6 @@ def gdn(c, proj, ba, conv_state, delta_state, bonsai):
 
 def decoder_layer(l, c, proj, ba, kv_dt, bonsai, scaling):
     """Pre-norm hybrid layer: GDN or gated attention (LoRA-adapted) + rotated SwiGLU."""
-    lora_a, lora_b = lora_banks(c.hidden)
     is_attn = l % c.attn_every == c.attn_every - 1
     qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim
     s = struct(
@@ -148,14 +147,13 @@ def decoder_layer(l, c, proj, ba, kv_dt, bonsai, scaling):
             turn_in = (bonsai.hidden, c.bonsai_block),
             turn_out = (bonsai.ffn_down, c.bonsai_block),
         ),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, routes):
+    def forward(s, y, inputs):
         x = s.mixer_norm(y)
         o = s.attn(x, inputs) if s.attn != None else s.gdn(x, inputs)
-        o = apply_lora(x, o, s, routes)
+        o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -195,9 +193,8 @@ def model(c, deploy):
 
     def forward(s, inputs):
         y = s.embed(inputs.tokens())
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, routes)
+            y = layer(y, inputs)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.head)
         if s.layers[-1].attn != None:

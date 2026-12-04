@@ -1464,6 +1464,12 @@ impl Pools {
             .unwrap_or_default()
     }
 
+    /// This pool's slot layout.
+    #[must_use]
+    pub fn layout(&self) -> &layout::Layout {
+        self.chunks.layout()
+    }
+
     /// Names the record whose pieces lie in the slot refs `pieces`, for the
     /// fires and copies that name it by its first.
     pub fn name_record(&mut self, pieces: &[u32]) -> Result<u32> {
@@ -2720,6 +2726,7 @@ mod tests {
                 rs: None,
                 instance: shape(layout::INSTANCE, 0, layout::INSTANCE_SLOT),
                 channel: shape(layout::CHANNEL, 0, layout::CHANNEL_SLOT),
+                adapter: None,
                 rows: Vec::new(),
                 experts: Vec::new(),
             };
@@ -2837,6 +2844,7 @@ mod tests {
             rs: None,
             instance: shape(layout::INSTANCE, 0, 512),
             channel: shape(layout::CHANNEL, 0, 2048),
+            adapter: None,
             // Ten blocks of a streamed table, three a chunk: four chunks.
             rows: vec![layout::RowsShape {
                 id: engine::chunk::ShapeId(layout::WEIGHTS),
@@ -2890,8 +2898,9 @@ mod tests {
     fn a_slot_copy_names_the_guest_shapes() {
         assert_eq!(Pools::kind_of(layout::INSTANCE).ok(), Some(Kind::Instance));
         assert_eq!(Pools::kind_of(layout::CHANNEL).ok(), Some(Kind::Channel));
-        // The id after the guests' is no shape of a load.
-        let past = engine::chunk::ShapeId(layout::CHANNEL.0 + 1);
+        assert_eq!(Pools::kind_of(layout::ADAPTER).ok(), Some(Kind::Adapter));
+        // The id after the guests' and adapter's is no shape of a load.
+        let past = engine::chunk::ShapeId(layout::ADAPTER.0 + 1);
         assert!(Pools::kind_of(past).is_err());
     }
 

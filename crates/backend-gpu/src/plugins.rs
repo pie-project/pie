@@ -2458,20 +2458,22 @@ mod tests {
         c.attrs.insert("depthwise".into(), BoundAttr::Bool(false));
         eval_both("conv.conv3d", &c);
 
-        // --- Priority 2: Linear (dense, affine, kquant, moe_route, lora_correct + Tier) ---
+        // --- Priority 2: Linear (dense, affine, kquant, moe_route, lora_shrink_expand + Tier) ---
         let mut c = CallSnapshot {
-            symbol: "linear.lora_correct".into(),
+            symbol: "fused.lora_shrink_expand".into(),
             bucket_rows: 8,
             ..Default::default()
         };
         set_slot(&mut c, "x", Dtype::Bf16, 8, 256);
-        set_slot(&mut c, "bank_a", Dtype::Bf16, 4, 16 * 256);
-        set_slot(&mut c, "bank_b", Dtype::Bf16, 4, 128 * 16);
+        set_slot(&mut c, "bank_a", Dtype::Bf16, 16, 256);
+        set_slot(&mut c, "bank_b", Dtype::Bf16, 128, 16);
         set_slot(&mut c, "routes", Dtype::I32, 8, 1);
+        set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
         set_slot(&mut c, "y_out", Dtype::Bf16, 8, 128);
+        c.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
         c.tuning
             .insert("lora_subgroup".into(), BoundAttr::Bool(true));
-        let (vp, wp) = eval_both("linear.lora_correct", &c);
+        let (vp, wp) = eval_both("fused.lora_shrink_expand", &c);
         assert_eq!(
             launch_pass_to_gpu_fire(&first_launch(&vp)).tier,
             Tier::Subgroup
@@ -3367,12 +3369,14 @@ mod tests {
                     c.attrs.insert("experts".into(), BoundAttr::U32(64));
                     c.attrs.insert("top_k".into(), BoundAttr::U32(4));
                 }
-                "linear.lora_correct" => {
+                "fused.lora_shrink_expand" => {
                     set_slot(&mut c, "x", Dtype::Bf16, 8, 256);
-                    set_slot(&mut c, "bank_a", Dtype::Bf16, 4, 16 * 256);
-                    set_slot(&mut c, "bank_b", Dtype::Bf16, 4, 128 * 16);
+                    set_slot(&mut c, "bank_a", Dtype::Bf16, 16, 256);
+                    set_slot(&mut c, "bank_b", Dtype::Bf16, 128, 16);
                     set_slot(&mut c, "routes", Dtype::I32, 8, 1);
+                    set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
                     set_slot(&mut c, "y_out", Dtype::Bf16, 8, 128);
+                    c.attrs.insert("scaling".into(), BoundAttr::F32(1.0));
                 }
                 "attn.mla_absorb_q" => {
                     set_slot(&mut c, "q_nope", Dtype::Bf16, 16, 16 * 128);

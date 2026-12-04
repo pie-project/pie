@@ -14,7 +14,7 @@ load(
     "hc_project",
     "hc_rmsnorm_f32",
 )
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/lora.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
@@ -994,7 +994,6 @@ def decoder_layer(
         has_dspark = False,
         engram_mod = None):
     """Hyper-connected decoder layer: attention (LoRA-adapted), MLP, optional Engram."""
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_mix = hc_mix(c, dynamic = dynamic_mix),
         attn_norm = rmsnorm(c.hidden, norm_dt, eps = c.norm_eps) if has_norms else None,
@@ -1002,8 +1001,7 @@ def decoder_layer(
         attn = attn_mod,
         mlp_mix = hc_mix(c, dynamic = dynamic_mix),
         mlp = mlp_mod,
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
         engram = engram_mod,
     )
 
@@ -1021,7 +1019,7 @@ def decoder_layer(
             comb_mix = comb_mix.on(replayed)
             if mix != None:
                 mix = struct(mixes = mix.mixes.on(replayed), scale = mix.scale, base = mix.base)
-        o = apply_lora(x, o, s, rows.adapters)
+        o = s.lora(x, o)
         if replays:
             # The correction lands on every row it is read for: a replaying
             # layer's, the decoder's (a DSpark deployment's trunk's).
@@ -1102,7 +1100,6 @@ def mtp_head(c, window_dt):
             plan = plan,
             positions = positions,
             ids = token,
-            adapters = rows.adapters,
             kv_heads = rows.kv_heads,
             floor = None,
             replay_plan = None,
@@ -1184,7 +1181,6 @@ def dspark_head(c, w_dt, q_dt, banks_dt, window_dt):
             plan = None,
             positions = drafted.positions(),
             ids = d_ids,
-            adapters = rows.adapters,
             kv_heads = rows.kv_heads,
             floor = None,
             replay_plan = None,
@@ -1547,7 +1543,6 @@ def model(c, deploy):
         if s.dspark != None:
             ids = ids.on(~switch_is("block_draft", "on"))
         streams = hc_expand(s.embed(ids), c.streams)
-        adapters = inputs.adapter_routes()
         floor = None
         replay_plan = None
         if decoder != None:
@@ -1563,7 +1558,6 @@ def model(c, deploy):
             plan = plan,
             positions = positions,
             ids = ids,
-            adapters = adapters,
             kv_heads = kvh,
             floor = floor,
             replay_plan = replay_plan,

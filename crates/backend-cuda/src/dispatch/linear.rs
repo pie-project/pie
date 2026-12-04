@@ -1058,6 +1058,15 @@ impl Run<'_> {
                 quant: None,
                 ..
             } => {
+                if self.is_adapter_bank(*bank) {
+                    return linear::lora::bank_select(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*bank),
+                        self.tensor(*routes),
+                        &mut self.tensor(*y),
+                    );
+                }
                 let (bank_t, experts) = self.expert_bank(*bank);
                 #[cfg(feature = "cuda")]
                 {
@@ -1296,52 +1305,6 @@ impl Run<'_> {
             // The forms no builder makes.
             Linear::MoeCombine { .. } => {
                 Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
-            }
-            Linear::LoraCorrect {
-                x,
-                bank_a,
-                bank_b,
-                routes,
-                y: _,
-                y_out,
-            } => {
-                let segments = self.segments();
-                if let Some(seg) = segments
-                    && seg.count == 0
-                {
-                    return Ok(());
-                }
-                let (seg_count, seg_cap, seg_max_rows, extra_ptr) = match segments {
-                    Some(seg) => (seg.count, seg.cap, seg.max_rows, seg.list.ptr),
-                    None => (0, 0, 0, 0),
-                };
-                if self.tensor(*x).rows > 0
-                    && self.try_linear_primitive(
-                        "linear.lora_correct",
-                        vec![Some(*x), Some(*bank_a), Some(*bank_b), Some(*routes)],
-                        vec![Some(*y_out)],
-                        vec![
-                            poem_ir::BoundAttr::U32(seg_count),
-                            poem_ir::BoundAttr::U32(seg_cap),
-                            poem_ir::BoundAttr::U32(seg_max_rows),
-                        ],
-                        crate::plugins::PrimitiveMeta {
-                            extra_ptr,
-                            ..Default::default()
-                        },
-                    )?
-                {
-                    return Ok(());
-                }
-                linear::lora::correct(
-                    self.ctx(),
-                    self.tensor(*x),
-                    self.tensor(*bank_a),
-                    self.tensor(*bank_b),
-                    self.tensor(*routes),
-                    &mut self.tensor(*y_out),
-                    segments,
-                )
             }
         }
     }

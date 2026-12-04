@@ -102,6 +102,7 @@ pub fn correct(
             stated(OP, in_width)?.arg(),
             stated(OP, out_width)?.arg(),
             stated(OP, rank)?.arg(),
+            1.0f32.arg(),
         ],
     )
 }

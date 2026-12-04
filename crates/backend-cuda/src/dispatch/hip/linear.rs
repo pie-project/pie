@@ -80,7 +80,7 @@ impl Run<'_> {
 
     fn linear(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
-            Linear::Matmul { .. } | Linear::RelBias { .. } | Linear::LoraCorrect { .. } => {
+            Linear::Matmul { .. } | Linear::RelBias { .. } => {
                 self.linear_matmul(op)
             }
             Linear::BatchedMatmul { .. } => {
@@ -304,22 +304,6 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
-            Linear::LoraCorrect {
-                x,
-                bank_a,
-                bank_b,
-                routes,
-                y: _,
-                y_out,
-            } => linear::lora::correct(
-                self.ctx(),
-                self.tensor(*x),
-                self.tensor(*bank_a),
-                self.tensor(*bank_b),
-                self.tensor(*routes),
-                &mut self.tensor(*y_out),
-                self.segments(),
-            ),
             _ => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
         }
     }
@@ -691,6 +675,15 @@ impl Run<'_> {
                 quant: None,
                 ..
             } => {
+                if self.is_adapter_bank(*bank) {
+                    return linear::lora::bank_select(
+                        self.ctx(),
+                        self.tensor(*x),
+                        self.tensor(*bank),
+                        self.tensor(*routes),
+                        &mut self.tensor(*y),
+                    );
+                }
                 let (bank, experts) = self.expert_bank(*bank);
                 linear::moe::matmul_select(
                     self.ctx(),

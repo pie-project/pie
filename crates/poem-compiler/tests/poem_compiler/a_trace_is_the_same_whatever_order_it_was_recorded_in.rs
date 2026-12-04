@@ -35,7 +35,11 @@ def model(c, deploy):
 
         o = ops.attn.paged(q, plan, pages, None, d, c.kv_heads, sm_scale, mask = mask)
         ops.attn.capture_scores(q, inputs, a.kv, c.q_heads, c.kv_heads, d, sm_scale, observe = 32)
-        return ops.linear.matmul(o, a.o)
+        y = ops.linear.matmul(o, a.o)
+        adapted = fact.has(fact.Adapter)
+        h = ops.linear.matmul(o.on(adapted), a.o.lora_a)
+        delta = ops.linear.matmul(h, a.o.lora_b)
+        return merge([residual_add(delta, y.on(adapted)), y.on(~adapted)])
 
     def forward(s, inputs):
         mask = inputs.mask()
@@ -49,13 +53,10 @@ def model(c, deploy):
         })
         y = ops.gather.embed(inputs.tokens(), s.embed, c.vocab)
         plan = ops.attn.plan(inputs, c.q_heads, c.kv_heads, c.head_dim, None)
-        routes = inputs.adapter_routes()
 
         for w in s.layers:
             x = _rmsnorm(y, w.attn_norm.w, c.eps)
             o = attention_by_hand(x, inputs, plan, mask, positions, scaling, w)
-            adapted = fact.has(fact.Adapter)
-            o = ops.linear.lora_correct(x.on(adapted), w.lora_a, w.lora_b, routes, o.on(adapted))
             y = residual_add(o, y)
             x = _rmsnorm(y, w.mlp_norm.w, c.eps)
             f = ops.linear.matmul(glu(ops.linear.matmul(x, w.mlp.gate), gating.swiglu(), up = ops.linear.matmul(x, w.mlp.up)), w.mlp.down)

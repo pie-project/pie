@@ -5,7 +5,7 @@
 
 load("//lib/attn.poem", "attend_mla", "index_rope")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/lora.poem", "with_lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
@@ -198,7 +198,7 @@ def indexer(c, proj, w, keys):
 
     return module(s, forward)
 
-def attention(c, proj, latent_dt, kv, ix = None):
+def attention(c, proj, latent_dt, kv, ix = None, lora = False):
     """Latent attention, its projections in `proj`, its latent up-projection in
     `latent_dt`, its latent rows the state `kv`; `ix` ranks its keys, or with
     none it reuses the last ranking."""
@@ -206,6 +206,7 @@ def attention(c, proj, latent_dt, kv, ix = None):
     v_width = c.heads * c.v_head_dim
     sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
     rope_dim = c.qk_rope_head_dim
+    o_proj = linear(v_width, c.hidden, proj)
     s = struct(
         q_a_proj = linear(c.hidden, c.q_lora_rank, proj),
         q_a_norm = rmsnorm(c.q_lora_rank, eps = c.norm_eps),
@@ -213,7 +214,7 @@ def attention(c, proj, latent_dt, kv, ix = None):
         kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, proj),
         kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
         kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), latent_dt),
-        o_proj = linear(v_width, c.hidden, proj),
+        o_proj = with_lora(o_proj) if lora else o_proj,
         kv = kv,
         indexer = ix,
     )
@@ -304,23 +305,19 @@ def moe(c, experts, top_k, w, proj, banks_dt):
 def decoder_layer(l, c, experts, top_k, w, proj, dense_dt, experts_dt, kv, keys):
     """Pre-norm MLA decoder layer: indexed or shared-selection latent attention
     (LoRA-adapted) and dense or routed SwiGLU MLP."""
-    lora_a, lora_b = lora_banks(c.hidden)
     ix = indexer(c, proj, w, keys) if keys != None else None
     mlp = swiglu(c.hidden, c.dense_inter, dense_dt) if l < c.dense_layers else moe(c, experts, top_k, w, proj, experts_dt)
     s = struct(
-        attn = attention(c, proj, w, kv, ix = ix),
+        attn = attention(c, proj, w, kv, ix = ix, lora = True),
         attn_norm = rmsnorm(c.hidden, w, eps = c.norm_eps),
         mlp_norm = rmsnorm(c.hidden, w, eps = c.norm_eps),
         mlp = mlp,
-        lora_a = lora_a,
-        lora_b = lora_b,
     )
 
-    def forward(s, carried, inputs, positions, routes):
+    def forward(s, carried, inputs, positions):
         y, selection = carried
         x = s.attn_norm(y)
         o, selection = s.attn(x, inputs, positions, selection)
-        o = apply_lora(x, o, s, routes)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y), selection
 
@@ -416,11 +413,10 @@ def model(c, deploy):
     def forward(s, inputs):
         positions = inputs.positions()
         y = s.embed(inputs.tokens())
-        routes = inputs.adapter_routes()
 
         carried = (y, None)
         for layer in s.layers:
-            carried = layer(carried, inputs, positions, routes)
+            carried = layer(carried, inputs, positions)
         y, _ = carried
         y = ops.gather.gather_rows(y, inputs.readout_rows())
         x = s.final_norm(y)

@@ -37,6 +37,9 @@ fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads() {
             else {
                 continue;
             };
+            if matches!(trace.values[bank.0 as usize].def, Def::Bank(_)) {
+                continue;
+            }
             let (Some(bank_shape), Some(k), Some(n)) = (
                 declared(&trace, *bank),
                 width(&trace, *x),

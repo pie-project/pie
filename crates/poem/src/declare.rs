@@ -4,6 +4,41 @@ use poem_ir::{
 };
 
 #[derive(Clone, Debug)]
+pub struct AdapterWeight {
+    pub name: String,
+    pub shape: Vec<u64>,
+    pub dtype: Dtype,
+    pub shard: Split,
+}
+
+impl AdapterWeight {
+    #[must_use]
+    pub fn sym(
+        name: impl Into<String>,
+        shape: impl IntoIterator<Item = u64>,
+        dtype: Dtype,
+    ) -> AdapterWeight {
+        AdapterWeight {
+            name: name.into(),
+            shape: shape.into_iter().collect(),
+            dtype,
+            shard: Split::Inferred,
+        }
+    }
+
+    #[must_use]
+    pub fn shard(mut self, shard: Split) -> Self {
+        self.shard = shard;
+        self
+    }
+
+    #[must_use]
+    pub fn dim(&self, axis: usize) -> u64 {
+        self.shape[axis]
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Weight {
     pub name: String,
     pub shape: Vec<u64>,

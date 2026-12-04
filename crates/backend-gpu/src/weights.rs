@@ -74,8 +74,14 @@ pub struct AdapterPlane<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Concurrent adapter seats per dynamic `Def::Bank(AdapterBundle)` on Vulkan/WGPU.
+pub const ADAPTER_IDS: u32 = 64;
+
 #[derive(Debug, Clone, Copy)]
 struct Bank {
+    /// Dedicated buffer index in `Weights::adapter_bufs` (for `Def::Bank`), or
+    /// `None` for legacy `ParamSource::Registered` residing in `Weights::store`.
+    buf_idx: Option<usize>,
     offset: u64,
 
     adapters: u32,
@@ -106,6 +112,7 @@ fn banks(trace: &Trace, places: &[Place]) -> BTreeMap<String, Bank> {
             (
                 param.name.clone(),
                 Bank {
+                    buf_idx: None,
                     offset: place.offset,
                     adapters,
                     slot,
@@ -130,6 +137,8 @@ pub struct Weights<B: GpuApi> {
     table: WeightTable,
 
     banks: BTreeMap<String, Bank>,
+    /// Dedicated device buffers backing `Trace::banks` (`Def::Bank(AdapterBundle)`).
+    adapter_bufs: Vec<B::Buffer>,
 
     decoded: Vec<B::Buffer>,
 
@@ -451,13 +460,57 @@ impl<B: GpuApi> Weights<B> {
             gathered_widest,
             plan.gathered_demand(max_tokens),
         )?;
+        let mut adapter_bufs = Vec::new();
+        let mut adapter_tensors = vec![None; trace.banks.len()];
+        let mut bank_map = if trace.banks.is_empty() {
+            banks(trace, &places)
+        } else {
+            BTreeMap::new()
+        };
+        for (idx, bank) in trace.banks.iter().enumerate() {
+            if bank.kind != poem_ir::BankKind::AdapterBundle {
+                continue;
+            }
+            let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
+            let (rows, cols) = match bank.shape.as_slice() {
+                [dim] => (1, *dim),
+                [r, c] => (*r, *c),
+                [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
+                [] => (0, 0),
+            };
+            let slot = rows.saturating_mul(cols).saturating_mul(elem);
+            let total = (u64::from(ADAPTER_IDS) * slot).max(4).next_multiple_of(4);
+            let buf = B::Buffer::zeroed(device, total, crate::books::owners::ADAPTERS)?;
+            let handle = handles.bind(&buf, 0, total)?;
+            let buf_idx = adapter_bufs.len();
+            adapter_bufs.push(buf);
+            adapter_tensors[idx] = Some(Tensor::new(
+                handle,
+                u32::try_from(rows).unwrap_or(u32::MAX),
+                u32::try_from(cols).unwrap_or(u32::MAX),
+                bank.dtype,
+            ));
+            bank_map.insert(
+                bank.name.clone(),
+                Bank {
+                    buf_idx: Some(buf_idx),
+                    offset: 0,
+                    adapters: ADAPTER_IDS,
+                    slot,
+                    rows,
+                    cols,
+                    elem,
+                },
+            );
+        }
         Ok(Weights {
             store,
             host,
             layout,
             rows,
-            table: WeightTable(weight_table, pieces),
-            banks: banks(trace, &places),
+            table: WeightTable(weight_table, pieces, adapter_tensors),
+            banks: bank_map,
+            adapter_bufs,
             decoded: Vec::new(),
             cached_bytes: streamed.iter().map(|&at| reserved[at]).sum(),
             hashes: NgramHashes::write(device, trace)?,
@@ -507,9 +560,14 @@ impl<B: GpuApi> Weights<B> {
         }
         for plane in planes {
             let bank = self.banks[plane.bank];
-            let at = bank.offset + u64::from(id) * bank.slot;
-            self.store.zero_span(at, bank.slot)?;
-            self.store.write(at, plane.bytes)?;
+            if let Some(buf_idx) = bank.buf_idx {
+                let at = u64::from(id) * bank.slot;
+                self.adapter_bufs[buf_idx].write(at, plane.bytes)?;
+            } else {
+                let at = bank.offset + u64::from(id) * bank.slot;
+                self.store.zero_span(at, bank.slot)?;
+                self.store.write(at, plane.bytes)?;
+            }
         }
         Ok(())
     }

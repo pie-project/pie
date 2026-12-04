@@ -85,6 +85,7 @@ BY_HAND = {
     "attn::kv_append",
     "conv::conv3d",
     "conv::upsample_nearest",
+    "elemwise::mul",
     "gather::gather_rows",
     "gather::reshape",
     "gather::slice",
@@ -93,6 +94,7 @@ BY_HAND = {
     "inputs::readout_attention",
     "inputs::route_hints",
     "linear::einsum",
+    "linear::matmul",
     "ssm::causal_conv1d",
     "ssm::causal_conv1d_dilated",
 }

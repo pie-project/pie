@@ -1471,14 +1471,25 @@ impl Run<'_> {
                 quantized: false,
                 quant: None,
                 ..
-            } => linear::moe::matmul_select_tabled(
-                self.ctx(),
-                self.tensor(*x)?,
-                self.tensor(*bank)?,
-                self.expert_table(*bank),
-                self.tensor(*routes)?,
-                self.tensor(*y)?,
-            ),
+            } => {
+                if self.is_adapter_bank(*bank) {
+                    return linear::lora::bank_select(
+                        self.ctx(),
+                        self.tensor(*x)?,
+                        self.tensor(*bank)?,
+                        self.tensor(*routes)?,
+                        self.tensor(*y)?,
+                    );
+                }
+                linear::moe::matmul_select_tabled(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*bank)?,
+                    self.expert_table(*bank),
+                    self.tensor(*routes)?,
+                    self.tensor(*y)?,
+                )
+            }
             Linear::MoeSelect {
                 x,
                 bank,
@@ -1587,41 +1598,6 @@ impl Run<'_> {
             // The forms no builder makes.
             Linear::MoeSelect { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
-            }
-            Linear::LoraCorrect {
-                x,
-                bank_a,
-                bank_b,
-                routes,
-                y: _,
-                y_out,
-            } => {
-                // A bank is `[ids, rank, in]`: its tensor here is the bank's
-                // address table, one an id, so the rank comes off the
-                // declaration.
-                let rank = self.const_dim(*bank_a, 1).unwrap_or(0);
-                if self.try_linear_primitive(
-                    "linear.lora_correct",
-                    vec![Some(*x), Some(*bank_a), Some(*bank_b), Some(*routes)],
-                    vec![Some(*y_out)],
-                    vec![
-                        poem_ir::BoundAttr::U32(rank),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                )? {
-                    return Ok(());
-                }
-                linear::lora::correct(
-                    self.ctx(),
-                    self.tensor(*x)?,
-                    self.tensor(*bank_a)?,
-                    self.tensor(*bank_b)?,
-                    self.tensor(*routes)?,
-                    self.tensor(*y_out)?,
-                    rank,
-                )
             }
             Linear::MoeCombine {
                 routed,

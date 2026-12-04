@@ -3,7 +3,7 @@
 
 load("//lib/attn.poem", "attend_mla", "index_rope")
 load("//lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/lora.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 
@@ -223,7 +223,6 @@ def moe(c, weights, experts_dt):
 def decoder_layer(l, c, weights, experts_dt, kv_dt):
     """Pre-norm MLA decoder layer: indexed full attention or windowed sliding
     attention, LoRA-adapted, followed by a dense or routed SwiGLU MLP."""
-    lora_a, lora_b = lora_banks(c.hidden)
     if l in c.full_layers:
         attn = attention(c, c.full, weights, kv_dt, ix = indexer(c, c.full, weights, kv_dt))
     else:
@@ -234,13 +233,12 @@ def decoder_layer(l, c, weights, experts_dt, kv_dt):
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = mlp,
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, y, inputs, routes):
+    def forward(s, y, inputs):
         x = s.attn_norm(y)
-        o = apply_lora(x, s.attn(x, inputs), s, routes)
+        o = s.lora(x, s.attn(x, inputs))
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -260,9 +258,8 @@ def model(c, deploy):
 
     def forward(s, inputs):
         y = s.embed(inputs.tokens())
-        routes = inputs.adapter_routes()
         for layer in s.layers:
-            y = layer(y, inputs, routes)
+            y = layer(y, inputs)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 

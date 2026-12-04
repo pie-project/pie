@@ -248,19 +248,6 @@ impl Input {
     }
 
     #[must_use]
-    pub fn adapter_routes(&self) -> Value {
-        self.rec
-            .input(
-                RuntimeInput::AdapterRoutes,
-                Ty::Tensor {
-                    shape: vec![Dim::Tokens],
-                    dtype: Dtype::I32,
-                },
-            )
-            .refined(self.over.clone())
-    }
-
-    #[must_use]
     pub fn readout_rows(&self) -> Value {
         self.rec
             .input(

@@ -10,7 +10,6 @@
 # qwen3-coder-30b-a3b-...`.
 
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "attention", "rmsnorm")
 
@@ -265,23 +264,20 @@ SPECS = [
 # FP8 or NVFP4. Each layer also has the LoRA banks the host registers.
 
 def layer(c, n_experts, proj, experts_dt, kv):
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, proj, kv, c.theta, eps = c.eps, qk_norm = "head"),
+        attn = attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, proj, kv, c.theta, eps = c.eps, qk_norm = "head", lora = True),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         router = linear(c.hidden, n_experts),
         gate = expert_bank(n_experts, c.inter, c.hidden, experts_dt),
         up = expert_bank(n_experts, c.inter, c.hidden, experts_dt),
         down = expert_bank(n_experts, c.hidden, c.inter, experts_dt),
-        lora_a = lora_a,
-        lora_b = lora_b,
     )
 
-    def forward(s, y, inputs, positions, routes):
+    def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
         o = s.attn(x, inputs, positions)
-        y = residual_add(apply_lora(x, o, s, routes), y)
+        y = residual_add(o, y)
         x = s.mlp_norm(y)
         experts, weights = ops.linear.moe_route(s.router(x), n_experts, c.top_k, routing.softmax())
         gate = ops.linear.moe_matmul_select(x, s.gate, experts, c.top_k)
@@ -313,9 +309,8 @@ def model(c, deploy):
     def forward(s, inputs):
         positions = inputs.positions()
         y = s.embed(inputs.tokens())
-        routes = inputs.adapter_routes()
         for blk in s.layers:
-            y = blk(y, inputs, positions, routes)
+            y = blk(y, inputs, positions)
         x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 

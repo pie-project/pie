@@ -10,7 +10,7 @@ load(
 )
 load("//lib/elemwise.poem", "add_bias", "residual_add")
 load("//lib/hyper.poem", "hc_expand", "hc_fold", "hc_gates", "hc_project", "hc_rmsnorm_f32")
-load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/lora.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "gelu_tanh", "glu")
 load("//lib/nn.poem", "causal_conv", "layernorm", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "rmsnorm_gated_by")
@@ -380,7 +380,6 @@ def moe_mlp(c, num_experts, top_k, weights, banks_dtype):
 def decoder_layer(l, c, num_experts, top_k, weights, side, dense, experts, latent_fn, index_keys_fn):
     """Hyper-connected decoder layer: KDA or DSA mixer (LoRA-adapted) + dense or routed MLP."""
     is_mla = (l + 1) % c.full_attn_every == 0
-    lora_a, lora_b = lora_banks(c.hidden)
     s = struct(
         attn_mix = hc_mix(c),
         mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps),
@@ -392,15 +391,14 @@ def decoder_layer(l, c, num_experts, top_k, weights, side, dense, experts, laten
             if l < c.dense_layers
             else moe_mlp(c, num_experts, top_k, weights, experts)
         ),
-        lora_a = lora_a,
-        lora_b = lora_b,
+        lora = lora_residual(c.hidden),
     )
 
-    def forward(s, streams, inputs, positions, act, routes, following):
+    def forward(s, streams, inputs, positions, act, following):
         x, post_mix, comb_mix = s.attn_mix(streams)
         x = s.mixer_norm(x)
         o = s.mixer(x, inputs, positions, act) if is_mla else s.mixer(x, inputs)
-        o = apply_lora(x, o, s, routes)
+        o = s.lora(x, o)
         streams = hc_fold(o, streams, post_mix, comb_mix)
 
         x, post_mix, comb_mix = s.mlp_mix(streams)
@@ -610,7 +608,6 @@ def model(c, deploy):
             imaged = narrow.on(fact.has(fact.Media))
             narrow = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         streams = hc_expand(narrow, c.streams)
-        routes = inputs.adapter_routes()
 
         for l, layer in enumerate(s.layers):
             streams = layer(
@@ -618,7 +615,6 @@ def model(c, deploy):
                 inputs,
                 positions,
                 dense,
-                routes,
                 s.layers[l + 1] if l + 1 < len(s.layers) else None,
             )
 

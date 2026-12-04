@@ -181,6 +181,10 @@ fn hash_arena(h: &mut Fnv64, arena: &ArenaMap) {
                 h.write_u8(2);
                 h.write_u32(*id);
             }
+            Placement::Bank(id) => {
+                h.write_u8(9);
+                h.write_u32(*id);
+            }
             Placement::Cache(id) => {
                 h.write_u8(3);
                 h.write_u32(*id);

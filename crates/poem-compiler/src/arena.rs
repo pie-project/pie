@@ -336,6 +336,7 @@ fn map_regions(regions: &[Region], nodes: usize) -> Vec<u32> {
 pub enum Placement {
     Runtime(RuntimeInput),
     Param(u32),
+    Bank(u32),
     Cache(u32),
     Arena {
         offset: u64,
@@ -367,6 +368,7 @@ impl Placement {
             Placement::Arena { bytes, .. } => *bytes,
             Placement::Runtime(_)
             | Placement::Param(_)
+            | Placement::Bank(_)
             | Placement::Cache(_)
             | Placement::Alias(_)
             | Placement::Struct(_)
@@ -815,7 +817,8 @@ fn rectangles(
             }
             match &decl.def {
                 Def::Input(which) => Ok(Placement::Runtime(*which)),
-                Def::Weight(i) | Def::Bank(i) => Ok(Placement::Param(*i)),
+                Def::Weight(i) => Ok(Placement::Param(*i)),
+                Def::Bank(i) => Ok(Placement::Bank(*i)),
                 Def::Cache(i) => Ok(Placement::Cache(*i)),
                 Def::Op(_) | Def::Merge(_) => match &decl.ty {
                     Ty::Struct(kind) => Ok(Placement::Struct(*kind)),
