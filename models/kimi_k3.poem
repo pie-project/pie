@@ -7,7 +7,7 @@ load("//lib/attn.poem", "attend_mla", "mla_latents")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add", _res_blend = "res_blend")
 load("//lib/lora.poem", "lora_residual")
 load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "causal_conv", "rmsnorm")
+load("//lib/nn.poem", "causal_conv", "layernorm", "rmsnorm")
 load("//lib/norm.poem", "rmsnorm_gated_by")
 load("//lib/reads.poem", "product", "squeezed")
 load("//pie/codec.poem", read_fused = "fused")
@@ -241,6 +241,98 @@ SPECS = [
         situ_cap = 25.0,
         norm_eps = 1e-5,
     ),
+    spec(
+        "kimik31-pro",
+        template = TEMPLATE_XTML,
+        tokenizer = TOKENIZER3,
+        arch = "kimi_k31",
+        layers = 93,
+        vocab = 163840,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+        ],
+        hidden = 7168,
+        dense_layers = 1,
+        full_attn_every = 4,
+        last_full_layer = 92,
+        res_block = 12,
+        attn_res = "every",
+        gate_floor = -5.0,
+        mla_heads = 96,
+        q_lora_rank = 1536,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        index_heads = 32,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        kda_heads = 96,
+        kda_head_dim = 128,
+        kda_f_rank = 128,
+        kda_conv_kernel = 4,
+        kda_norm_eps = 1e-5,
+        experts = 896,
+        top_k = 16,
+        routed_scaling = 1.0,
+        moe_inter = 3072,
+        shared_inter = 6144,
+        moe_latent = 3584,
+        moe_latent_norm = True,
+        moe_bias = True,
+        moe_renorm = True,
+        dense_inter = 33792,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        norm_eps = 1e-5,
+    ),
+    spec(
+        "kimik31-pro-mini",
+        mini = True,
+        template = TEMPLATE_XTML,
+        tokenizer = TOKENIZER3,
+        arch = "kimi_k31",
+        layers = 8,
+        vocab = 163840,
+        schema = [
+            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.bf16], kv = dtype.bf16),
+        ],
+        hidden = 7168,
+        dense_layers = 1,
+        full_attn_every = 4,
+        last_full_layer = 92,
+        res_block = 4,
+        attn_res = "every",
+        gate_floor = -5.0,
+        mla_heads = 96,
+        q_lora_rank = 1536,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        index_heads = 32,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        kda_heads = 96,
+        kda_head_dim = 128,
+        kda_f_rank = 128,
+        kda_conv_kernel = 4,
+        kda_norm_eps = 1e-5,
+        experts = 32,
+        top_k = 16,
+        routed_scaling = 1.0,
+        moe_inter = 3072,
+        shared_inter = 6144,
+        moe_latent = 3584,
+        moe_latent_norm = True,
+        moe_bias = True,
+        moe_renorm = True,
+        dense_inter = 33792,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        norm_eps = 1e-5,
+    ),
 ]
 
 # Submodules: AttnRes block blend, KDA linear attention, gated absorbed MLA,
@@ -301,7 +393,30 @@ def kda_mixer(c, weights, conv_dt):
 
     return module(s, forward)
 
-def mla_mixer(c, weights, kv):
+def dsa_indexer(c, weights, keys):
+    """NoPE lightning indexer picking `index_top_k` keys for Kimi-K3.1 MLA layers."""
+    index_width = c.index_heads * c.index_head_dim
+    s = struct(
+        q_proj = linear(c.q_lora_rank, index_width, weights),
+        k_proj = linear(c.hidden, c.index_head_dim, weights),
+        weights_proj = linear(c.hidden, c.index_heads, weights),
+        k_norm = layernorm(c.index_head_dim, weights, eps = c.norm_eps),
+        keys = keys,
+    )
+
+    def forward(s, x, inputs, q_a = None, cached = None):
+        if q_a == None:
+            cached_keys = inputs.kv(s.keys)
+            k = s.k_norm(s.k_proj(x))
+            ops.attn.index_kv_append(k, cached_keys, inputs.write_page(s.keys), inputs.write_offset(s.keys))
+            return cached_keys
+        q = s.q_proj(q_a)
+        scores = s.weights_proj(x)
+        return ops.attn.index_topk(q, scores, cached, c.index_heads, c.index_head_dim, c.index_top_k, 1)
+
+    return module(s, forward)
+
+def mla_mixer(c, weights, kv, ix = None):
     """Gated absorbed MLA attention over latent `s.kv`, its rope part unrotated."""
     qk_head_dim = c.qk_nope_head_dim + c.qk_rope_head_dim
     v_width = c.mla_heads * c.v_head_dim
@@ -316,13 +431,16 @@ def mla_mixer(c, weights, kv):
         gate = linear(c.hidden, v_width, weights),
         o_proj = linear(v_width, c.hidden, weights),
         kv = kv,
+        indexer = ix,
     )
 
     def forward(s, x, inputs):
+        cached = s.indexer(x, inputs) if s.indexer != None else None
         pages = inputs.kv(s.kv)
         write_page = inputs.write_page(s.kv)
         write_offset = inputs.write_offset(s.kv)
         q_a = s.q_a_norm(s.q_a_proj(x))
+        selection = s.indexer(x, inputs, q_a = q_a, cached = cached) if s.indexer != None else None
         kv_c, k_pe = mla_latents(s.kv_a_proj(x), s.kv_a_norm.w, c.norm_eps, c.kv_lora_rank)
         q_nope, q_pe = ops.attn.mla_split_q_b(
             s.q_b_proj(q_a),
@@ -336,7 +454,7 @@ def mla_mixer(c, weights, kv):
         # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
         ops.attn.mla_plan(inputs, c.mla_heads, c.kv_lora_rank)
         q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
-        scored = attend_mla(q, q_pe, inputs, s.kv, c.mla_heads, c.kv_lora_rank, sm_scale)
+        scored = attend_mla(q, q_pe, inputs, s.kv, c.mla_heads, c.kv_lora_rank, sm_scale, selection = selection)
         o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
         o = gate_sigmoid_mul(o, s.gate(x))
         return s.o_proj(o)
@@ -424,8 +542,10 @@ def decoder_layer(l, c, is_mla, num_experts, top_k, weights, experts, kv_dt):
     # blend planes are never read.
     blend_at = l > 0 if every else (l > 0 and l % c.res_block == 0)
     opens_block = l % c.res_block == 0
+    has_dsa = hasattr(c, "index_heads") and c.index_heads != None
+    ix = dsa_indexer(c, weights, state([tokens, c.index_head_dim], kv_dt)) if is_mla and has_dsa else None
     mixer = (
-        mla_mixer(c, weights, state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], kv_dt))
+        mla_mixer(c, weights, state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], kv_dt), ix = ix)
         if is_mla
         else kda_mixer(c, weights, weights)
     )
@@ -542,7 +662,8 @@ def checkpoints(m):
     def lifted(w):
         """`w`'s shape, its cut axis left for the stack to fill."""
         dims = list(w.shape)
-        dims[w.cut_axis] = -1
+        if w.cut_axis != None:
+            dims[w.cut_axis] = -1
         return dims
 
     def configured(at):
@@ -605,13 +726,20 @@ def checkpoints(m):
             (a.o_proj, n("self_attn.o_proj.weight")),
         ]:
             reads.read(w, name)
+        if a.indexer != None:
+            ix = a.indexer
+            reads.read(ix.q_proj, n("self_attn.indexer.wq_b.weight"))
+            reads.read(ix.k_proj, n("self_attn.indexer.wk.weight"))
+            reads.read(ix.weights_proj, n("self_attn.indexer.weights_proj.weight"))
+            reads.read(ix.k_norm.w, n("self_attn.indexer.k_norm.weight"))
+            reads.read(ix.k_norm.bias, n("self_attn.indexer.k_norm.bias"))
 
     def read_kda(reads, n, k):
         for w, p in zip([k.q, k.k, k.v], ["q", "k", "v"]):
             reads.read(w, n("self_attn.{}_proj.weight".format(p)))
         reads.read_expr(
             k.conv.w,
-            concat(k.conv.w.cut_axis, [squeezed(n("self_attn.{}_conv1d.weight".format(p))) for p in ["q", "k", "v"]]),
+            concat(k.conv.w.cut_axis if k.conv.w.cut_axis != None else 0, [squeezed(n("self_attn.{}_conv1d.weight".format(p))) for p in ["q", "k", "v"]]),
         )
         reads.read(k.f_a, n("self_attn.f_a_proj.weight"))
         reads.read(k.f_b, n("self_attn.f_b_proj.weight"))
@@ -735,25 +863,28 @@ def checkpoints(m):
             reads.read(f.shared.up, blk(l, "ffn_up_shexp.weight"))
             reads.read(f.shared.down, blk(l, "ffn_down_shexp.weight"))
 
+    has_dsa = hasattr(c, "index_heads") and c.index_heads != None
+    first_mla_ix = "layers.{}.self_attn.indexer.wq_b.weight".format(c.full_attn_every - 1)
+
     return [
         checkpoint(
             "hf",
             map = [],
-            recognizes = lambda chk: has("language_model.model.embed_tokens.weight"),
+            recognizes = lambda chk: has("language_model.model.embed_tokens.weight") and (has("language_model.model." + first_mla_ix) == has_dsa),
             states = configured("text_config."),
             extra = lambda reads, m: huggingface(reads, m, "language_model.model.", "language_model.lm_head.weight"),
         ),
         checkpoint(
             "hf",
             map = [],
-            recognizes = lambda chk: has("model.embed_tokens.weight") and not has("language_model.model.embed_tokens.weight"),
+            recognizes = lambda chk: has("model.embed_tokens.weight") and not has("language_model.model.embed_tokens.weight") and (has("model." + first_mla_ix) == has_dsa),
             states = configured(""),
             extra = lambda reads, m: huggingface(reads, m, "model.", "lm_head.weight"),
         ),
         checkpoint(
             "gguf",
             map = [],
-            recognizes = lambda chk: has(gguf_embed),
+            recognizes = lambda chk: has(gguf_embed) and not has_dsa,
             extra = gguf,
         ),
     ]

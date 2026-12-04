@@ -127,12 +127,14 @@ struct RowSkeleton {
     // Where the skeleton's row, part `part` of the planes' row `of`, starts in
     // `plane`: a row its own (`whole`), or one element.
     __device__ __forceinline__ static long long start_of(const Plane& plane, int of, int part, int width,
-                                                         bool whole) {
+                                                         int parts, bool whole) {
         if (plane.row_stride == 0) return 0;
         long long src = of;
         if (plane.ids != nullptr) {
-            const int id = plane.ids[of];
+            const bool per_part = parts > 1 && whole && plane.row_stride == width;
+            const int id = plane.ids[per_part ? of * parts + part : of];
             src = id >= 0 && id < plane.bound ? id : 0;
+            return src * plane.row_stride + (whole && !per_part ? static_cast<long long>(part) * width : 0);
         }
         return src * plane.row_stride + (whole ? static_cast<long long>(part) * width : 0);
     }
@@ -158,7 +160,7 @@ struct RowSkeleton {
             dst[k] = const_cast<void*>(planes.out[k].base);
             // the window's first column lands at the plane row's start, or
             // the paged cache row this row's page and slot name
-            dst_row[k] = start_of(planes.out[k], of, part, width, true);
+            dst_row[k] = start_of(planes.out[k], of, part, width, planes.parts, true);
             if (store[k].page != nullptr) {
                 const long long cell = live ? store_row(store[k], of, planes.out[k].row_stride) : -1;
                 lands[k] = cell >= 0;
@@ -169,7 +171,7 @@ struct RowSkeleton {
 #pragma unroll
         for (int k = 0; k < IN; ++k) {
             const Plane& plane = planes.in[k];
-            const long long at = start_of(plane, of, part, width, !((ONES >> k) & 1u));
+            const long long at = start_of(plane, of, part, width, planes.parts, !((ONES >> k) & 1u));
             if ((ONES >> k) & 1u) {
                 if (dtype(k) == kI32) {
                     ones[k] = static_cast<float>(static_cast<const int*>(plane.base)[at]);
@@ -503,12 +505,14 @@ struct LoopSkeleton {
     __host__ __device__ static constexpr int out_dtype(int k) { return static_cast<int>((OUT_DT >> (2 * k)) & 3ull); }
 
     __device__ __forceinline__ static long long start_of(const Plane& plane, int of, int part, int width,
-                                                         bool whole) {
+                                                         int parts, bool whole) {
         if (plane.row_stride == 0) return 0;
         long long src = of;
         if (plane.ids != nullptr) {
-            const int id = plane.ids[of];
+            const bool per_part = parts > 1 && whole && plane.row_stride == width;
+            const int id = plane.ids[per_part ? of * parts + part : of];
             src = id >= 0 && id < plane.bound ? id : 0;
+            return src * plane.row_stride + (whole && !per_part ? static_cast<long long>(part) * width : 0);
         }
         return src * plane.row_stride + (whole ? static_cast<long long>(part) * width : 0);
     }
@@ -521,7 +525,7 @@ struct LoopSkeleton {
             if (store[k].to == 0) store[k].to = planes.width;
             lands[k] = true;
             dst[k] = const_cast<void*>(planes.out[k].base);
-            dst_row[k] = start_of(planes.out[k], of, part, width, true);
+            dst_row[k] = start_of(planes.out[k], of, part, width, planes.parts, true);
             if (store[k].page != nullptr) {
                 const long long cell = store_row(store[k], of, planes.out[k].row_stride);
                 lands[k] = cell >= 0;
@@ -532,7 +536,7 @@ struct LoopSkeleton {
         for (int k = 0; k < IN; ++k) {
             const Plane& plane = planes.in[k];
             const bool is_one = ((ONES >> k) & 1u) != 0u;
-            const long long base_idx = start_of(plane, of, part, width, !is_one);
+            const long long base_idx = start_of(plane, of, part, width, planes.parts, !is_one);
             const long long elem_idx = is_one
                 ? base_idx
                 : base_idx + (plane.period > 0 ? (col % (plane.period * 8)) : col);

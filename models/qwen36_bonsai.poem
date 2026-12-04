@@ -49,6 +49,59 @@ SPECS = [
         bonsai_block = 1024,
         schema = [],
     ),
+    spec(
+        "qwen36-27b-bonsai-2.5",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        layers = 64,
+        vocab = 248320,
+        hidden = 5120,
+        attn_every = 4,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 48,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        inter = 17408,
+        norm_eps = 1e-6,
+        bonsai_block = 1024,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u2g128, kv = dtype.bf16),
+        ],
+    ),
+    spec(
+        "qwen36-27b-bonsai-mini",
+        mini = True,
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        layers = 4,
+        vocab = 248320,
+        hidden = 5120,
+        attn_every = 4,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 48,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        inter = 17408,
+        norm_eps = 1e-6,
+        bonsai_block = 1024,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u2g128, kv = dtype.bf16),
+        ],
+    ),
 ]
 
 # Submodules: rotated gated attention, rotated GDN recurrence, and pre-norm
@@ -358,11 +411,56 @@ def checkpoints(m):
                 fail("the Bonsai GGUF states no sign diagonal {} wide".format(w_sign))
             reads.read_expr(sign, constant(sign.name, signs[w_sign], sign.shape, sign.dtype))
 
+    def mlx(reads, m):
+        t = lambda leaf: "language_model.model." + leaf
+        reads.read(m.embed, t("embed_tokens.weight"))
+        reads.read(m.final_norm.w, t("norm.weight"))
+        reads.read(m.head, "language_model.lm_head.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: t("layers.{}.{}".format(l, leaf))
+            reads.read(w.mixer_norm.w, n("input_layernorm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            if w.attn != None:
+                a = w.attn
+                reads.read(a.qg_proj, n("self_attn.q_proj.weight"))
+                reads.read(a.k_proj, n("self_attn.k_proj.weight"))
+                reads.read(a.v_proj, n("self_attn.v_proj.weight"))
+                reads.read(a.o_proj, n("self_attn.o_proj.weight"))
+                reads.read(a.q_norm.w, n("self_attn.q_norm.weight"))
+                reads.read(a.k_norm.w, n("self_attn.k_norm.weight"))
+            else:
+                g = w.gdn
+                reads.read(g.in_qkv, n("linear_attn.in_proj_qkv.weight"))
+                reads.read(g.in_z, n("linear_attn.in_proj_z.weight"))
+                reads.read(g.in_b, n("linear_attn.in_proj_b.weight"))
+                reads.read(g.in_a, n("linear_attn.in_proj_a.weight"))
+                reads.read_expr(g.conv.w, src(n("linear_attn.conv1d.weight")).transmute(g.conv.w.shape, stored(n("linear_attn.conv1d.weight"))))
+                reads.read(g.dt_bias, n("linear_attn.dt_bias"))
+                reads.read(g.a_log, n("linear_attn.A_log"))
+                reads.read(g.norm, n("linear_attn.norm.weight"))
+                reads.read(g.out_proj, n("linear_attn.out_proj.weight"))
+            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
+            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
+            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+        for sign, key in [
+            (m.bonsai.hidden, t("layers.0.linear_attn.in_proj_qkv.signs")),
+            (m.bonsai.ssm, t("layers.0.linear_attn.out_proj.signs")),
+            (m.bonsai.ffn_down, t("layers.0.mlp.down_proj.signs")),
+        ]:
+            reads.read_expr(sign, src(key).transmute(sign.shape, stored(key)))
+
     return [
         checkpoint(
             "gguf",
             map = [],
             recognizes = lambda ckpt: attribute_value(sign_values_key) != None,
             extra = gguf,
+        ),
+        checkpoint(
+            "mlx",
+            map = [],
+            recognizes = lambda ckpt: has("language_model.model.layers.0.linear_attn.in_proj_qkv.signs"),
+            states = {"text_config.hidden_size": c.hidden, "text_config.num_hidden_layers": len(m.layers)},
+            extra = mlx,
         ),
     ]

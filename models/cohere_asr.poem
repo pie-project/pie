@@ -1,0 +1,369 @@
+# Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`): 48-layer
+# FastConformer audio encoder (8x depthwise-separable 2D subsampling, Macaron
+# FFN, multi-head self-attention, GLU depthwise k=9 conv) + 8-layer pre-LN
+# Transformer seq2seq decoder with cross-attention.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "add_bias", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+
+TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "cohere-transcribe-03-2026",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "cohere_asr",
+        layers = 48,
+        vocab = 16384,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u8g64, kv = dtype.bf16),
+        ],
+        enc_dim = 1280,
+        enc_heads = 8,
+        enc_ffn = 5120,
+        enc_layers = 48,
+        conv_kernel = 9,
+        conv_ch = 256,
+        sub_bands = 16,
+        dec_dim = 1024,
+        dec_heads = 8,
+        dec_ffn = 4096,
+        dec_layers = 8,
+        max_pos = 1024,
+        eps = 1e-5,
+    ),
+    spec(
+        "cohere-transcribe-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "cohere_asr",
+        layers = 2,
+        vocab = 4096,
+        enc_dim = 256,
+        enc_heads = 4,
+        enc_ffn = 512,
+        enc_layers = 2,
+        conv_kernel = 9,
+        conv_ch = 64,
+        sub_bands = 16,
+        dec_dim = 256,
+        dec_heads = 4,
+        dec_ffn = 512,
+        dec_layers = 2,
+        max_pos = 1024,
+        eps = 1e-5,
+    ),
+]
+
+# Submodules: 8x depthwise-separable conv subsampler, FastConformer encoder
+# layer, and pre-LN seq2seq Transformer decoder layer with cross-attention.
+
+def subsampler(c):
+    ch = c.conv_ch
+    s_strided = conv([3, 3], [2, 2], [1, 1])
+    s_dw = conv([3, 3], [2, 2], [1, 1], depthwise = True)
+    s_pw = conv([1, 1], [1, 1], [0, 0])
+    s = struct(
+        conv0 = conv3d(1, ch, 9, dtype.bf16, bias = dtype.f32),
+        conv2 = conv3d(1, ch, 9, dtype.bf16, bias = dtype.f32),
+        conv3 = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
+        conv5 = conv3d(1, ch, 9, dtype.bf16, bias = dtype.f32),
+        conv6 = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
+        out = linear(ch * c.sub_bands, c.enc_dim, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("mel", dtype.bf16, "voxel", 1)
+        x, grid = s.conv0(x, grid, s_strided)
+        x = x.cast(dtype.f32).max(x.fill(0.0)).cast(dtype.bf16)
+        x, grid = s.conv2(x, grid, s_dw)
+        x, grid = s.conv3(x, grid, s_pw)
+        x = x.cast(dtype.f32).max(x.fill(0.0)).cast(dtype.bf16)
+        x, grid = s.conv5(x, grid, s_dw)
+        x, grid = s.conv6(x, grid, s_pw)
+        x = x.cast(dtype.f32).max(x.fill(0.0)).cast(dtype.bf16)
+        x, grid = ops.conv.pixel_unshuffle(x, grid, [1, c.sub_bands, 1])
+        y = s.out(x)
+        output("features", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def conformer_ffn(dim, ffn, dt, eps):
+    s = struct(
+        norm = layernorm(dim, dtype.bf16, eps = eps),
+        linear1 = linear(dim, ffn, dt, bias = True),
+        linear2 = linear(ffn, dim, dt, bias = True),
+    )
+
+    def forward(s, x):
+        return s.linear2(ops.elemwise.silu(s.linear1(s.norm(x))))
+
+    return module(s, forward)
+
+def conformer_conv(dim, kernel, dt, eps):
+    shape_dw = conv([1, kernel], [1, 1], [0, kernel // 2], depthwise = True)
+    s = struct(
+        norm = layernorm(dim, dtype.bf16, eps = eps),
+        pw1 = linear(dim, 2 * dim, dt, bias = True),
+        dw = conv3d(1, dim, kernel, dtype.bf16, bias = dtype.f32),
+        bn_weight = weight([dim], dtype.f32),
+        bn_bias = weight([dim], dtype.f32),
+        bn_mean = weight([dim], dtype.f32),
+        bn_rstd = weight([dim], dtype.f32),
+        pw2 = linear(dim, dim, dt, bias = True),
+    )
+
+    def forward(s, x, grid):
+        a, b = ops.gather.split_rows(s.pw1(s.norm(x)), dim)
+        g = (a.cast(dtype.f32) * b.cast(dtype.f32).sigmoid()).cast(a.dtype())
+        h = s.dw(g, grid, shape_dw)[0]
+        hf = (h.cast(dtype.f32) - h.weight(s.bn_mean)) * h.weight(s.bn_rstd) * h.weight(s.bn_weight) + h.weight(s.bn_bias)
+        return s.pw2(ops.elemwise.silu(hf.cast(h.dtype())))
+
+    return module(s, forward)
+
+def conformer_layer(c, dt):
+    dim = c.enc_dim
+    n_heads = c.enc_heads
+    hd = dim // n_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ff1 = conformer_ffn(dim, c.enc_ffn, dt, c.eps),
+        norm_attn = layernorm(dim, dtype.bf16, eps = c.eps),
+        q = linear(dim, dim, dt, bias = True),
+        k = linear(dim, dim, dt, bias = True),
+        v = linear(dim, dim, dt, bias = True),
+        out = linear(dim, dim, dt, bias = True),
+        conv = conformer_conv(dim, c.conv_kernel, dt, c.eps),
+        ff2 = conformer_ffn(dim, c.enc_ffn, dt, c.eps),
+        norm_out = layernorm(dim, dtype.bf16, eps = c.eps),
+    )
+
+    def split_heads(x):
+        out = []
+        for _ in range(n_heads - 1):
+            head, x = ops.gather.split_rows(x, hd)
+            out.append(head)
+        out.append(x)
+        return out
+
+    def forward(s, y, grid):
+        y = residual_add(ops.elemwise.mul_scalar(0.5, s.ff1(y)), y)
+        n = s.norm_attn(y)
+        q, k, v = split_heads(s.q(n)), split_heads(s.k(n)), split_heads(s.v(n))
+        outs = [ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), sm_scale) for h in range(n_heads)]
+        y = residual_add(s.out(ops.gather.concat_cols(outs)), y)
+        y = residual_add(s.conv(y, grid), y)
+        y = residual_add(ops.elemwise.mul_scalar(0.5, s.ff2(y)), y)
+        return s.norm_out(y)
+
+    return module(s, forward)
+
+def encoder(c, dt):
+    s = struct(
+        layers = [conformer_layer(c, dt) for _ in range(c.enc_layers)],
+        proj = linear(c.enc_dim, c.dec_dim, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        y = arm.input("rows", dtype.bf16, "voxel", c.enc_dim)
+        for layer in s.layers:
+            y = layer(y, grid)
+        h = s.proj(y)
+        output("hidden", h, grid = grid)
+        return h
+
+    return module(s, forward)
+
+def seq2seq_decoder_layer(c, dt, kv_dt):
+    dim = c.dec_dim
+    hd = dim // c.dec_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ln1 = layernorm(dim, dtype.bf16, eps = c.eps),
+        self_q = linear(dim, dim, dt, bias = True),
+        self_k = linear(dim, dim, dt, bias = True),
+        self_v = linear(dim, dim, dt, bias = True),
+        self_o = linear(dim, dim, dt, bias = True),
+        kv = state([tokens, 2, c.dec_heads, hd], kv_dt),
+        ln2 = layernorm(dim, dtype.bf16, eps = c.eps),
+        cross_q = linear(dim, dim, dt, bias = True),
+        cross_k = linear(dim, dim, dt, bias = True),
+        cross_v = linear(dim, dim, dt, bias = True),
+        cross_o = linear(dim, dim, dt, bias = True),
+        ln3 = layernorm(dim, dtype.bf16, eps = c.eps),
+        ff1 = linear(dim, c.dec_ffn, dt, bias = True),
+        ff2 = linear(c.dec_ffn, dim, dt, bias = True),
+    )
+
+    def forward(s, y, dec_arm, mem, dec_g, mem_g):
+        n1 = s.ln1(y)
+        pages = dec_arm.kv(s.kv)
+        ops.attn.kv_append(s.self_k(n1), s.self_v(n1), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
+        so = attend(s.self_q(n1), dec_arm, s.kv, c.dec_heads, c.dec_heads, hd, sm_scale, mask = True)
+        y = residual_add(s.self_o(so), y)
+
+        n2 = s.ln2(y)
+        cq = s.cross_q(n2)
+        ck = s.cross_k(mem)
+        cv = s.cross_v(mem)
+        co = ops.attn.ragged(
+            ops.gather.pack_rows(cq, dec_g.perm),
+            ops.gather.pack_rows(ck, mem_g.perm),
+            ops.gather.pack_rows(cv, mem_g.perm),
+            dec_g.csr,
+            mem_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.cross_o(ops.gather.unpack_rows(co, dec_g.perm)), y)
+
+        f = s.ff1(s.ln3(y))
+        return residual_add(s.ff2(f.cast(dtype.f32).max(f.fill(0.0)).cast(f.dtype())), y)
+
+    return module(s, forward)
+
+def decoder(c, dt, kv_dt):
+    dim = c.dec_dim
+    s = struct(
+        tok_embed = embed(c.vocab, dim, dtype.bf16),
+        pos_embed = weight([c.max_pos, dim], dtype.bf16),
+        emb_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        layers = [seq2seq_decoder_layer(c, dt, kv_dt) for _ in range(c.dec_layers)],
+        final_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        head = linear(dim, c.vocab, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        is_mem = switch_is("stream", "memory")
+        mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
+        mem = mem_arm.input("memory", dtype.bf16, "row", dim)
+        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
+        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+
+        y = s.tok_embed(dec_arm.tokens())
+        pos = ops.gather.embed(dec_arm.positions(), s.pos_embed, c.max_pos)
+        y = s.emb_norm(residual_add(y, pos))
+        for layer in s.layers:
+            y = layer(y, dec_arm, mem, dec_g, mem_g)
+        x = ops.gather.gather_rows(s.final_norm(y), dec_arm.readout_rows())
+        output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
+
+    return module(s, forward)
+
+# Root model: Cohere Transcribe.
+
+def model(c, deploy):
+    dt = roles(deploy, "banks", exact = True).banks
+    s = struct(
+        conv = subsampler(c),
+        encoder = encoder(c, dt),
+        decoder = decoder(c, dt, deploy.kv),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["audio.conv", "audio.encode", "decode"])
+        switch("stream", ["tokens", "memory"])
+        reading = lambda name: inputs.on(switch_is("reading", name))
+        s.conv(reading("audio.conv"))
+        s.encoder(reading("audio.encode"))
+        s.decoder(reading("decode"))
+
+    return module(s, forward)
+
+def checkpoints(m):
+    def read_b(reads, proj, stem):
+        reads.read(proj.w, stem + ".weight")
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_ln(reads, ln, stem):
+        reads.read(ln.w, stem + ".weight")
+        reads.read(ln.bias, stem + ".bias")
+
+    def read_conv(reads, cv, stem):
+        name = stem + ".weight"
+        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        reads.read(cv.bias, stem + ".bias")
+
+    def read_pw(reads, proj, stem):
+        name = stem + ".weight"
+        reads.read_expr(proj.w, src(name).transmute(proj.w.shape, stored(name)))
+        reads.read(proj.bias, stem + ".bias")
+
+    def read_bn_rstd(reads, w, var_name):
+        held = stored(var_name)
+        shape = w.shape
+        ve = w.name + ".ve"
+        rs = w.name + ".rs"
+        reads.push(tensor(ve, src(var_name).bias(1e-5), held, shape = shape, internal = True))
+        reads.push(tensor(rs, out(ve).unary("rsqrt"), held, shape = shape, internal = True))
+        want = encoding(w.dtype)
+        reads.push(tensor(w.name, out(rs) if want == held else out(rs).cast(want), want, shape = shape))
+
+    def read(reads, m):
+        read_conv(reads, m.conv.conv0, "encoder.pre_encode.conv.0")
+        read_conv(reads, m.conv.conv2, "encoder.pre_encode.conv.2")
+        read_conv(reads, m.conv.conv3, "encoder.pre_encode.conv.3")
+        read_conv(reads, m.conv.conv5, "encoder.pre_encode.conv.5")
+        read_conv(reads, m.conv.conv6, "encoder.pre_encode.conv.6")
+        read_b(reads, m.conv.out, "encoder.pre_encode.out")
+        for l, layer in enumerate(m.encoder.layers):
+            p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
+            read_ln(reads, layer.ff1.norm, p("norm_feed_forward1"))
+            read_b(reads, layer.ff1.linear1, p("feed_forward1.linear1"))
+            read_b(reads, layer.ff1.linear2, p("feed_forward1.linear2"))
+            read_ln(reads, layer.norm_attn, p("norm_self_att"))
+            read_b(reads, layer.q, p("self_attn.linear_q"))
+            read_b(reads, layer.k, p("self_attn.linear_k"))
+            read_b(reads, layer.v, p("self_attn.linear_v"))
+            read_b(reads, layer.out, p("self_attn.linear_out"))
+            read_ln(reads, layer.conv.norm, p("norm_conv"))
+            read_pw(reads, layer.conv.pw1, p("conv.pointwise_conv1"))
+            read_conv(reads, layer.conv.dw, p("conv.depthwise_conv"))
+            reads.read(layer.conv.bn_weight, p("conv.batch_norm.weight"))
+            reads.read(layer.conv.bn_bias, p("conv.batch_norm.bias"))
+            reads.read(layer.conv.bn_mean, p("conv.batch_norm.running_mean"))
+            read_bn_rstd(reads, layer.conv.bn_rstd, p("conv.batch_norm.running_var"))
+            read_pw(reads, layer.conv.pw2, p("conv.pointwise_conv2"))
+            read_ln(reads, layer.ff2.norm, p("norm_feed_forward2"))
+            read_b(reads, layer.ff2.linear1, p("feed_forward2.linear1"))
+            read_b(reads, layer.ff2.linear2, p("feed_forward2.linear2"))
+            read_ln(reads, layer.norm_out, p("norm_out"))
+        read_b(reads, m.encoder.proj, "encoder_decoder_proj")
+        reads.read(m.decoder.tok_embed, "transf_decoder._embedding.token_embedding.weight")
+        reads.read(m.decoder.pos_embed, "transf_decoder._embedding.position_embedding.pos_enc")
+        read_ln(reads, m.decoder.emb_norm, "transf_decoder._embedding.layer_norm")
+        for l, layer in enumerate(m.decoder.layers):
+            p = lambda leaf: "transf_decoder._decoder.layers.{}.{}".format(l, leaf)
+            read_ln(reads, layer.ln1, p("layer_norm_1"))
+            read_b(reads, layer.self_q, p("first_sub_layer.query_net"))
+            read_b(reads, layer.self_k, p("first_sub_layer.key_net"))
+            read_b(reads, layer.self_v, p("first_sub_layer.value_net"))
+            read_b(reads, layer.self_o, p("first_sub_layer.out_projection"))
+            read_ln(reads, layer.ln2, p("layer_norm_2"))
+            read_b(reads, layer.cross_q, p("second_sub_layer.query_net"))
+            read_b(reads, layer.cross_k, p("second_sub_layer.key_net"))
+            read_b(reads, layer.cross_v, p("second_sub_layer.value_net"))
+            read_b(reads, layer.cross_o, p("second_sub_layer.out_projection"))
+            read_ln(reads, layer.ln3, p("layer_norm_3"))
+            read_b(reads, layer.ff1, p("third_sub_layer.dense_in"))
+            read_b(reads, layer.ff2, p("third_sub_layer.dense_out"))
+        read_ln(reads, m.decoder.final_norm, "transf_decoder._decoder.final_layer_norm")
+        read_b(reads, m.decoder.head, "log_softmax.mlp.layer0")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("encoder_decoder_proj.weight") and has("transf_decoder._embedding.token_embedding.weight"),
+            extra = read,
+        ),
+    ]

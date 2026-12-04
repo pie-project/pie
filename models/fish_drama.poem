@@ -1,0 +1,381 @@
+# Fish Drama-3: Fish Audio's omni audio-text MoE (`fishaudio/drama-3`).
+# 40-layer 3:1 GDN + gated GQA Qwen3.5-35B-A3B MoE backbone (256 experts, k=8,
+# sigmoid-gated shared expert) + 10-codebook MTP audio decoder (`audio_decoder`
+# + 4 shared enrichment layers + 9 per-codebook MTP layers).
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
+load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/norm.poem", "rmsnorm_gated")
+load("//lib/ssm.poem", "gdn_gates")
+load("//pie/codec.poem", "bank", "dequantized", "kept", "land")
+
+TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "fish-drama3",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "fish_omni",
+        layers = 40,
+        vocab = 252288,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.e4m3tile128a8], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.e4m3tile128a8], kv = dtype.bf16, parts = ["audio"]),
+        ],
+        parts = ["audio"],
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        experts = 256,
+        top_k = 8,
+        moe_inter = 512,
+        shared_inter = 512,
+        theta = 10000000.0,
+        eps = 1e-6,
+        audio = struct(
+            codebooks = 10,
+            cb_vocab = 4096,
+            shared_layers = 4,
+            mtp_layers = 9,
+            inter = 6144,
+        ),
+    ),
+    spec(
+        "fish-drama3-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "fish_omni",
+        layers = 4,
+        vocab = 32768,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        parts = ["audio"],
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        experts = 16,
+        top_k = 8,
+        moe_inter = 512,
+        shared_inter = 512,
+        theta = 10000000.0,
+        eps = 1e-6,
+        audio = struct(
+            codebooks = 10,
+            cb_vocab = 4096,
+            shared_layers = 1,
+            mtp_layers = 2,
+            inter = 2048,
+        ),
+    ),
+]
+
+# Submodules: Qwen3.5-style gated GQA, GDN recurrence, routed MoE with
+# sigmoid-gated shared expert, and 10-codebook MTP audio decoder.
+
+def gated_attn(c, proj_dt, kv_dt):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, proj_dt),
+        k_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
+        v_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
+        o_proj = linear(c.q_heads * hd, c.hidden, proj_dt),
+        q_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
+        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+    )
+
+    def forward(s, x, inputs, positions):
+        pages = inputs.kv(s.kv)
+        q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
+        k, v = s.k_proj(x), s.v_proj(x)
+        q, k = s.q_norm(q), s.k_norm(k)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        return s.o_proj(gate_sigmoid_mul(o, gate))
+
+    return module(s, forward)
+
+def gdn(c, proj_dt, dense_dt):
+    k_w = c.k_heads * c.k_dim
+    v_w = c.v_heads * c.v_dim
+    qkv = 2 * k_w + v_w
+    s = struct(
+        in_qkv = linear(c.hidden, qkv, proj_dt),
+        in_z = linear(c.hidden, v_w, proj_dt),
+        in_b = linear(c.hidden, c.v_heads, dense_dt),
+        in_a = linear(c.hidden, c.v_heads, dense_dt),
+        conv = causal_conv(qkv, c.conv_kernel, dense_dt),
+        dt_bias = weight([c.v_heads]),
+        a_log = weight([c.v_heads], dtype.f32),
+        norm = weight([c.v_dim], dtype.f32),
+        out_proj = linear(v_w, c.hidden, proj_dt),
+        conv_state = state([c.conv_kernel, qkv], dtype.bf16),
+        delta_state = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
+    )
+
+    def forward(s, x, inputs):
+        qkv_v = s.conv(s.in_qkv(x), inputs.state(s.conv_state))
+        z = s.in_z(x)
+        ba = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
+        gates = gdn_gates(ba, s.dt_bias, s.a_log)
+        core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+        return s.out_proj(rmsnorm_gated(core, z, s.norm, c.v_dim, c.eps, "silu"))
+
+    return module(s, forward)
+
+def moe_mlp(c, n_experts, top_k, dense_dt, experts_dt):
+    s = struct(
+        router = linear(c.hidden, n_experts, dense_dt),
+        gate = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
+        up = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
+        down = expert_bank(n_experts, c.hidden, c.moe_inter, experts_dt),
+        shared = swiglu(c.hidden, c.shared_inter, dense_dt),
+        shared_gate = linear(c.hidden, 1, dense_dt),
+    )
+
+    def forward(s, x):
+        routes, scores = ops.linear.moe_route(
+            ops.linear.matmul_f32(x, s.router),
+            n_experts,
+            top_k,
+            routing.softmax(),
+        )
+        g = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
+        u = ops.linear.moe_matmul_select(x, s.up, routes, top_k)
+        act = glu(g, gating.swiglu(), up = u)
+        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
+
+    return module(s, forward)
+
+def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
+    is_attn = (l + 1) % c.attn_every == 0
+    lora_a, lora_b = lora_banks(c.hidden)
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        mixer = gated_attn(c, proj_dt, kv_dt) if is_attn else gdn(c, proj_dt, dense_dt),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        mlp = moe_mlp(c, n_experts, top_k, dense_dt, experts_dt),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+
+    def forward(s, y, inputs, positions, routes):
+        x = s.attn_norm(y)
+        o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "qg_proj") else s.mixer(x, inputs)
+        if routes != None:
+            o = apply_lora(x, o, s, routes)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def audio_mtp_layer(c, kv_dt):
+    a = c.audio
+    hd = c.head_dim
+    qg_w = 2 * c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        cb_embed = embed(a.cb_vocab, c.hidden, dtype.bf16),
+        enorm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        hnorm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        eh_proj = linear(2 * c.hidden, c.hidden, dtype.bf16),
+        attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        wqkv = linear(c.hidden, qg_w + 2 * kv_w, dtype.bf16),
+        q_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
+        wo = linear(c.q_heads * hd, c.hidden, dtype.bf16),
+        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+        ffn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        ffn = swiglu(c.hidden, a.inter, dtype.bf16),
+        final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+    )
+
+    def forward(s, prev_h, cb_tok, arm, positions):
+        h = s.eh_proj(ops.gather.concat_cols([s.enorm(s.cb_embed(cb_tok)), s.hnorm(prev_h)]))
+        x = s.attn_norm(h)
+        qg, k, v = ops.gather.split_qkv(s.wqkv(x), qg_w, kv_w)
+        q, gate = ops.gather.split_q_gate(qg, hd)
+        q, k = s.q_norm(q), s.k_norm(k)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        pages = arm.kv(s.kv)
+        ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = attend(q, arm, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        h = residual_add(s.wo(gate_sigmoid_mul(o, gate)), h)
+        h = residual_add(s.ffn(s.ffn_norm(h)), h)
+        return s.final_norm(h)
+
+    return module(s, forward)
+
+def audio_decoder(c, kv_dt):
+    a = c.audio
+    s = struct(
+        codebook_embeddings = embed(a.codebooks * a.cb_vocab, c.hidden, dtype.bf16),
+        shared = [audio_mtp_layer(c, kv_dt) for _ in range(a.shared_layers)],
+        mtp = [audio_mtp_layer(c, kv_dt) for _ in range(a.mtp_layers)],
+    )
+
+    def forward(s, arm):
+        h = arm.input("lm_hidden", dtype.bf16, "row", c.hidden)
+        tok = arm.tokens()
+        positions = arm.positions()
+        h = residual_add(h, s.codebook_embeddings(tok))
+        for layer in s.shared:
+            h = layer(h, tok, arm, positions)
+        for i, layer in enumerate(s.mtp):
+            h = layer(h, tok, arm, positions)
+            output("cb{}_logits".format(i + 1), ops.linear.lm_head(h, layer.cb_embed))
+
+    return module(s, forward)
+
+# Root model: Fish Drama-3.
+
+def model(c, deploy):
+    if deploy.drafter != None:
+        fail("{} ships no drafter".format(c.id))
+    r = roles(deploy, "proj", "experts")
+    proj_dt, experts_dt = r.proj, r.experts
+    dense_dt = dtype.bf16 if proj_dt in [dtype.u4g64, dtype.e4m3tile128a8, dtype.e4m3tile128] else proj_dt
+    n_layers = deploy.layers or c.layers
+    n_experts = deploy.experts or c.experts
+    top_k = min(c.top_k, n_experts)
+    has_audio = ("audio" in deploy.parts) and c.audio != None
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dense_dt),
+        head = linear(c.hidden, c.vocab, dense_dt),
+        layers = [decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv) for l in range(n_layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        audio_dec = audio_decoder(c, deploy.kv) if has_audio else None,
+    )
+
+    def forward(s, inputs):
+        if s.audio_dec != None:
+            switch("reading", ["lm", "audio.decode"])
+            reading = lambda name: inputs.on(switch_is("reading", name))
+            lm_in = reading("lm")
+            s.audio_dec(reading("audio.decode"))
+        else:
+            lm_in = inputs
+        y = s.embed(lm_in.tokens())
+        positions = lm_in.positions()
+        routes = lm_in.adapter_routes() if s.audio_dec == None else None
+        for layer in s.layers:
+            y = layer(y, lm_in, positions, routes)
+        x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return module(s, forward)
+
+# How a Fish Drama-3 checkpoint is laid out (Hugging Face `model.language_model.` + `audio_decoder*`).
+
+def checkpoints(m):
+    c = m.spec
+    n_experts = m.layers[0].mlp.gate.shape[0]
+    states = {
+        "hidden_size": c.hidden,
+        "num_hidden_layers": len(m.layers),
+        "num_experts": n_experts,
+    }
+
+    def read_mtp(reads, ml, pfx, emb_leaf):
+        reads.read(ml.cb_embed, pfx + "." + emb_leaf)
+        reads.read(ml.enorm.w, pfx + ".enorm.weight")
+        reads.read(ml.hnorm.w, pfx + ".hnorm.weight")
+        reads.read(ml.eh_proj, pfx + ".eh_proj.weight")
+        reads.read(ml.attn_norm.w, pfx + ".transformer_layer.attention_norm.weight")
+        reads.read(ml.wqkv, pfx + ".transformer_layer.attention.wqkv.weight")
+        reads.read(ml.q_norm.w, pfx + ".transformer_layer.attention.q_norm.weight")
+        reads.read(ml.k_norm.w, pfx + ".transformer_layer.attention.k_norm.weight")
+        reads.read(ml.wo, pfx + ".transformer_layer.attention.wo.weight")
+        reads.read(ml.ffn_norm.w, pfx + ".transformer_layer.ffn_norm.weight")
+        reads.read(ml.ffn.gate, pfx + ".transformer_layer.feed_forward.w1.weight")
+        reads.read(ml.ffn.down, pfx + ".transformer_layer.feed_forward.w2.weight")
+        reads.read(ml.ffn.up, pfx + ".transformer_layer.feed_forward.w3.weight")
+        reads.read(ml.final_norm.w, pfx + ".final_layernorm.weight")
+
+    def read(reads, m):
+        reads.read(m.embed, "model.language_model.embed_tokens.weight")
+        reads.read(m.final_norm.w, "model.language_model.norm.weight")
+        reads.read(m.head, "lm_head.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "model.language_model.layers.{}.{}".format(l, leaf)
+            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
+            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            mx = w.mixer
+            if hasattr(mx, "qg_proj"):
+                reads.read(mx.qg_proj, n("self_attn.q_proj.weight"))
+                reads.read(mx.k_proj, n("self_attn.k_proj.weight"))
+                reads.read(mx.v_proj, n("self_attn.v_proj.weight"))
+                reads.read(mx.o_proj, n("self_attn.o_proj.weight"))
+                reads.read(mx.q_norm.w, n("self_attn.q_norm.weight"))
+                reads.read(mx.k_norm.w, n("self_attn.k_norm.weight"))
+            else:
+                reads.read(mx.in_qkv, n("linear_attn.in_proj_qkv.weight"))
+                reads.read(mx.in_z, n("linear_attn.in_proj_z.weight"))
+                reads.read(mx.in_b, n("linear_attn.in_proj_b.weight"))
+                reads.read(mx.in_a, n("linear_attn.in_proj_a.weight"))
+                reads.read_expr(mx.conv.w, src(n("linear_attn.conv1d.weight")).transmute(mx.conv.w.shape, stored(n("linear_attn.conv1d.weight"))))
+                reads.read(mx.dt_bias, n("linear_attn.dt_bias"))
+                reads.read(mx.a_log, n("linear_attn.A_log"))
+                reads.read(mx.norm, n("linear_attn.norm.weight"))
+                reads.read(mx.out_proj, n("linear_attn.out_proj.weight"))
+            f = w.mlp
+            reads.read(f.router, n("mlp.gate.weight"))
+            for b, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+                names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(n_experts)]
+                if kept(b):
+                    bank(reads, b, [[k] for k in names])
+                else:
+                    land(reads, b, concat(0, [dequantized(reads, k).transmute([1] + b.shape[1:], raw(dtype.bf16)) for k in names]))
+            reads.read(f.shared.gate, n("mlp.shared_expert.gate_proj.weight"))
+            reads.read(f.shared.up, n("mlp.shared_expert.up_proj.weight"))
+            reads.read(f.shared.down, n("mlp.shared_expert.down_proj.weight"))
+            reads.read(f.shared_gate, n("mlp.shared_expert_gate.weight"))
+        if m.audio_dec != None:
+            ad = m.audio_dec
+            reads.read(ad.codebook_embeddings, "audio_decoder.codebook_embeddings.weight")
+            for i, ml in enumerate(ad.shared):
+                read_mtp(reads, ml, "audio_decoder_mtp_shared.layers.{}".format(i), "semantic_embedding.weight")
+            for i, ml in enumerate(ad.mtp):
+                read_mtp(reads, ml, "audio_decoder_mtp.layers.{}".format(i), "codebook_embedding.weight")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("model.language_model.embed_tokens.weight") and has("audio_decoder_mtp_shared.layers.0.enorm.weight"),
+            states = states,
+            extra = read,
+        ),
+    ]

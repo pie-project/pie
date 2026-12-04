@@ -24,7 +24,16 @@ pub fn embed_concat(ids: &Value, table: &Weight, vocab: u32) -> Value {
 
 pub fn embed(ids: &Value, table: &Weight, vocab: u32) -> Value {
     let r = ids.rec();
-    let y = r.fresh(tensor(ids.rows(), table.dim(1), table.compute_dtype()));
+    let out_rows = match ids.ty() {
+        Ty::Tensor { shape, .. } => match shape.as_slice() {
+            [Dim::Tokens, Dim::Const(k)] if *k > 1 => {
+                Dim::TokensTimes(u32::try_from(*k).expect("embed fan"))
+            }
+            _ => ids.rows(),
+        },
+        _ => ids.rows(),
+    };
+    let y = r.fresh(tensor(out_rows, table.dim(1), table.compute_dtype()));
     r.push(
         Gather::Embed {
             ids: ids.id(),

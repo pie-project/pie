@@ -20,9 +20,9 @@ pub struct Mamba2 {
 }
 
 impl Mamba2 {
-    /// Refuses all but 64-wide heads over a 128-wide state, the width of
-    /// `xbc` ( `x`, then each group's `B`, then its `C`) and `dt` against
-    /// the heads, and a group count that does not split them.
+    /// Validates Mamba-2's head width (`64` or `80`) over a 128-wide state,
+    /// the width of `xbc` (`x`, then each group's `B`, then its `C`) and `dt`
+    /// against the heads, and a group count that splits them. Returns the head width.
     fn check(
         &self,
         op: &'static str,
@@ -31,10 +31,16 @@ impl Mamba2 {
         z: Tensor,
         y: &Tensor,
         state_dim: u32,
-    ) -> Result<(), Error> {
+    ) -> Result<u32, Error> {
         dtype_dispatch!(op, xbc.dtype, { Bf16 => () });
-        let inner = self.heads * 64;
+        let head_dim = if self.heads > 0 && z.width.is_multiple_of(self.heads) {
+            z.width / self.heads
+        } else {
+            0
+        };
+        let inner = self.heads * head_dim;
         if state_dim != 128
+            || !matches!(head_dim, 64 | 80)
             || self.groups == 0
             || !self.heads.is_multiple_of(self.groups)
             || xbc.width != inner + 2 * self.groups * state_dim
@@ -45,7 +51,7 @@ impl Mamba2 {
             return Err(refuse(
                 op,
                 format!(
-                    "Mamba-2 runs 64-wide heads over a 128-wide state in whole groups; this \
+                    "Mamba-2 runs 64- or 80-wide heads over a 128-wide state in whole groups; this \
                      fire states {} heads in {} groups of a {}-wide state, a {}-wide xbc, \
                      {}-wide dt, a {}-wide z and a {}-wide output",
                     self.heads, self.groups, state_dim, xbc.width, dt.width, z.width, y.width
@@ -60,7 +66,7 @@ impl Mamba2 {
                 ));
             }
         }
-        Ok(())
+        Ok(head_dim)
     }
 
     /// The gated output's group norm, in place.
@@ -86,15 +92,19 @@ pub fn mamba2(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mamba2_step";
-    m.check(OP, xbc, dt, z, y, state_dim)?;
+    let head_dim = m.check(OP, xbc, dt, z, y, state_dim)?;
     f32_state(OP, state)?;
     seated(OP, state, "mamba2_step", true, false, false)?;
     let n = nonzero(OP, "rows", xbc.rows)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
+    let entry = match head_dim {
+        64 => "::pie::ssm::mamba2_step<64>",
+        80 => "::pie::ssm::mamba2_step<80>",
+        _ => unreachable!("checked above"),
+    };
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2, "::pie::ssm::mamba2_step"))
-            .apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(MAMBA2, entry)).apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
         &[
             xbc.arg(),
             dt.arg(),
@@ -132,15 +142,19 @@ pub fn mamba2_carried(
     carry: &Carry,
 ) -> Result<(), Error> {
     const OP: &str = "attn.mamba2_step";
-    m.check(OP, xbc, dt, z, y, state_dim)?;
+    let head_dim = m.check(OP, xbc, dt, z, y, state_dim)?;
     f32_state(OP, state)?;
     seated(OP, state, "mamba2_step_carried", true, false, false)?;
     let n = nonzero(OP, "rows", xbc.rows)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
+    let entry = match head_dim {
+        64 => "::pie::ssm::mamba2_step_carried<64>",
+        80 => "::pie::ssm::mamba2_step_carried<80>",
+        _ => unreachable!("checked above"),
+    };
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2, "::pie::ssm::mamba2_step_carried"))
-            .apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
+        Fire::at(kernel(MAMBA2, entry)).apply(Launch::grid([n, m.heads, 1], [BLOCK, 1, 1])),
         &[
             xbc.arg(),
             dt.arg(),
@@ -251,18 +265,23 @@ fn mamba2_scan(
     // `M2_SCAN_SMEM`: two stages of C, B, x and dt, the bf16 state, `dt x`
     // twice, `P`, and the chunk's steps and decay sums.
     const CH: u32 = 16;
-    const LDV: u32 = 72;
-    const STAGE: u32 = 2 * CH * 136 * 2 + CH * LDV * 2 + CH * FLOAT;
-    const SMEM: u32 = 2 * STAGE + 128 * LDV * 2 + 2 * CH * LDV * 2 + CH * 24 * 2 + 2 * CH * FLOAT;
-    m.check(OP, xbc.data, dt, z, y, state_dim)?;
+    let head_dim = m.check(OP, xbc.data, dt, z, y, state_dim)?;
+    let ldv = head_dim + 8;
+    let stage = 2 * CH * 136 * 2 + CH * ldv * 2 + CH * FLOAT;
+    let smem = 2 * stage + 128 * ldv * 2 + 2 * CH * ldv * 2 + CH * 24 * 2 + 2 * CH * FLOAT;
     let lanes = requests(OP, xbc)?;
     f32_state(OP, state)?;
     seated(OP, state, "mamba2_scan", true, true, true)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
+    let entry = match head_dim {
+        64 => "::pie::ssm::mamba2_scan<64>",
+        80 => "::pie::ssm::mamba2_scan<80>",
+        _ => unreachable!("checked above"),
+    };
     ctx.fire(
         OP,
-        Fire::at(kernel(MAMBA2, "::pie::ssm::mamba2_scan"))
-            .apply(Launch::grid([lanes * m.heads, 1, 1], [128, 1, 1]).smem(SMEM)),
+        Fire::at(kernel(MAMBA2, entry))
+            .apply(Launch::grid([lanes * m.heads, 1, 1], [128, 1, 1]).smem(smem)),
         &[
             xbc.data.arg(),
             dt.arg(),
@@ -304,10 +323,15 @@ pub fn mamba2_fold(
     if groups == 0 {
         return Ok(());
     }
+    let head_dim = if m.heads > 0 && m.norm.width.is_multiple_of(m.heads) {
+        m.norm.width / m.heads
+    } else {
+        64
+    };
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, m.heads)?;
     ctx.fire(
         OP,
-        Fire::at(fold_kernel()).apply(Launch::grid([m.heads, 1, 1], [BLOCK, 1, 1])),
+        Fire::at(fold_kernel(head_dim)).apply(Launch::grid([m.heads, 1, 1], [BLOCK, 1, 1])),
         &[
             rows.arg(),
             m.a_log.arg(),
@@ -322,6 +346,9 @@ pub fn mamba2_fold(
 }
 
 /// Mamba-2's group fold kernel ([`mamba2_fold`]).
-pub(super) fn fold_kernel() -> &'static crate::kernels_cuda::jit::Kernel {
-    kernel(MAMBA2, "::pie::ssm::mamba2_fold")
+pub(super) fn fold_kernel(head_dim: u32) -> &'static crate::kernels_cuda::jit::Kernel {
+    match head_dim {
+        80 => kernel(MAMBA2, "::pie::ssm::mamba2_fold<80>"),
+        _ => kernel(MAMBA2, "::pie::ssm::mamba2_fold<64>"),
+    }
 }

@@ -4,11 +4,12 @@
 //! ahead of its join.
 //!
 //! Order is kept: data dependencies, per-cache op order, writes into a buffer
-//! after its earlier readers, and nothing crosses a collective.
+//! after its earlier readers, capture-unit (`RowAxis`) boundaries, and nothing
+//! crosses a collective.
 
 use std::collections::BTreeSet;
 
-use poem_ir::{Def, Operands, Operation, Trace, ValueId};
+use poem_ir::{Def, Operands, Operation, RowAxis, Trace, ValueId};
 
 /// How far back from a join its branches are looked for, in ops.
 const WINDOW: usize = 256;
@@ -43,7 +44,9 @@ fn predecessors(trace: &Trace) -> Vec<Vec<u32>> {
     let mut cache_touch: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
     let mut readers: Vec<Vec<u32>> = vec![Vec::new(); trace.values.len()];
     let mut last_collective: Option<u32> = None;
-    let (mut ins, mut aliases) = (Vec::new(), Vec::new());
+    let mut current_axis: Option<RowAxis> = None;
+    let mut last_axis_change: Option<u32> = None;
+    let (mut ins, mut outs, mut aliases) = (Vec::new(), Vec::new(), Vec::new());
     for (j, node) in trace.nodes.iter().enumerate() {
         let j = j as u32;
         let p = &mut preds[j as usize];
@@ -72,6 +75,23 @@ fn predecessors(trace: &Trace) -> Vec<Vec<u32>> {
             // A collective follows everything before it.
             p.extend(j.saturating_sub(WINDOW as u32)..j);
             last_collective = Some(j);
+        }
+        if let Some(b) = last_axis_change {
+            p.push(b);
+        }
+        let axis = crate::unit::node_axis(trace, j, node, &mut outs)
+            .ok()
+            .flatten();
+        if let (Some(prev), Some(cur)) = (current_axis, axis)
+            && prev != cur
+        {
+            // A row-axis change opens a new capture unit: nothing from the new
+            // unit may move ahead of any op from the previous unit.
+            p.extend(j.saturating_sub(WINDOW as u32)..j);
+            last_axis_change = Some(j);
+        }
+        if let Some(a) = axis {
+            current_axis = Some(a);
         }
         p.sort_unstable();
         p.dedup();
@@ -259,4 +279,102 @@ fn permute(mut trace: Trace, order: &[u32]) -> Trace {
         cover.span = start..(start + len);
     }
     trace
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split;
+    use crate::budget::{Budget, Budgets, DeviceProfile, PatchLadder};
+    use crate::compile_axes;
+    use crate::fixture::{Build, act, patch};
+    use poem_ir::{BinaryOp, Def, Dim, Dtype, Elemwise, Guard, Linear, Operation, Ty, UnaryOp};
+
+    #[test]
+    fn split_never_interleaves_capture_units_across_row_axes() {
+        // Vision tower (Patches) followed by token embed (Tokens) meeting at a
+        // downstream Tokens join: branch::split must keep every Patches node
+        // ahead of every Tokens node so compile_axes never sees UnitsInterleave.
+        let mut b = Build::new();
+        let pix = b.value(Def::Input(poem_ir::RuntimeInput::Patches), patch(8));
+        let w = b.value(
+            Def::Weight(0),
+            Ty::Tensor {
+                shape: vec![Dim::Const(8), Dim::Const(8)],
+                dtype: Dtype::Bf16,
+            },
+        );
+        let p0_n = b.trace.nodes.len() as u32;
+        let p0 = b.value(Def::Op(p0_n), patch(8));
+        b.trace.nodes.push(poem_ir::Node {
+            op: Operation::Linear(Linear::Matmul {
+                act: pix,
+                w,
+                input_scales: None,
+                scales: None,
+                quant: None,
+                logits: false,
+                y: p0,
+            }),
+            guard: Guard::Always,
+        });
+        let p1_n = b.trace.nodes.len() as u32;
+        let p1 = b.value(Def::Op(p1_n), patch(8));
+        b.trace.nodes.push(poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Unary {
+                x: p0,
+                op: UnaryOp::Silu,
+                y: p1,
+            }),
+            guard: Guard::Always,
+        });
+
+        let tok = b.input(8);
+        let t0_n = b.trace.nodes.len() as u32;
+        let t0 = b.value(Def::Op(t0_n), act(8));
+        b.trace.nodes.push(poem_ir::Node {
+            op: Operation::Linear(Linear::Matmul {
+                act: tok,
+                w,
+                input_scales: None,
+                scales: None,
+                quant: None,
+                logits: false,
+                y: t0,
+            }),
+            guard: Guard::Always,
+        });
+        let t1_n = b.trace.nodes.len() as u32;
+        let t1 = b.value(Def::Op(t1_n), act(8));
+        b.trace.nodes.push(poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Unary {
+                x: t0,
+                op: UnaryOp::Silu,
+                y: t1,
+            }),
+            guard: Guard::Always,
+        });
+
+        // Join reading both the Patches tail and the Tokens branch.
+        let j_n = b.trace.nodes.len() as u32;
+        let joined = b.value(Def::Op(j_n), act(8));
+        b.trace.nodes.push(poem_ir::Node {
+            op: Operation::Elemwise(Elemwise::Binary {
+                x: t1,
+                y: p1,
+                op: BinaryOp::Add,
+                z: joined,
+            }),
+            guard: Guard::Always,
+        });
+        b.out(joined);
+
+        let after = split(b.trace);
+        let budgets = Budgets::of(Budget::new(4, 16)).with_patches(PatchLadder {
+            max_patches: 32,
+            buckets: vec![8, 16, 32],
+            max_images: 4,
+        });
+        compile_axes(&after, &budgets, &DeviceProfile::default())
+            .expect("branch::split must not interleave Patches and Tokens capture units");
+    }
 }

@@ -11,7 +11,7 @@ pub use dyn_conv::dyn_conv;
 pub enum FoldKernel {
     Conv1d,
     GatedDelta,
-    Mamba2,
+    Mamba2 { head_dim: u32 },
     Kda { head_dim: u32 },
 }
 
@@ -25,7 +25,7 @@ impl FoldKernel {
                 "::pie::attn::ssm_conv1d_fold<::pie::bf16>".to_string(),
             ),
             FoldKernel::GatedDelta => (GDN_FILE, "::pie::attn::ssm_gdn_fold<16>".to_string()),
-            FoldKernel::Mamba2 => (MAMBA2_FILE, "::pie::attn::ssm_mamba2_fold".to_string()),
+            FoldKernel::Mamba2 { .. } => (MAMBA2_FILE, "::pie::attn::ssm_mamba2_fold".to_string()),
             FoldKernel::Kda { head_dim } => (
                 KDA_FILE,
                 format!("::pie::attn::ssm_kda_fold<{head_dim}, {KDA_TILE_ROWS}>"),

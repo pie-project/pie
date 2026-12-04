@@ -1,0 +1,359 @@
+# ZONOS3-Mini (`Zyphra/ZONOS3-Mini`): Zyphra's 11-layer GDN 3:1 + head-gated GQA
+# + 64-expert latent SwiGLU MoE + Full AttnRes TTS backbone with logit softcap,
+# 10 audio codebook embeddings, speaker projector, and 3 conditioning embeddings.
+
+load("//lib/attn.poem", "attend", "logit_softcap")
+load("//lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "causal_conv", "rmsnorm", "swiglu")
+load("//lib/norm.poem", "rmsnorm_gated")
+load("//lib/ssm.poem", "gdn_gates")
+
+TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
+
+SPECS = [
+    spec(
+        "zonos3-mini",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "zonos3",
+        layers = 11,
+        vocab = 8197,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        parts = ["audio"],
+        hidden = 1024,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 32,
+        pad_head_dim = 64,
+        gdn_heads = 4,
+        gdn_dim = 128,
+        conv_kernel = 4,
+        dense_layers = 1,
+        dense_inter = 2048,
+        experts = 64,
+        top_k = 2,
+        moe_latent = 256,
+        moe_inter = 1536,
+        out_vocab = 40980,
+        theta = 10000.0,
+        softcap = 15.0,
+        eps = 1e-5,
+        audio = struct(
+            n_codebooks = 10,
+            audio_vocab = 4098,
+            speaker_dim = 192,
+            cond_buckets = [11, 11, 31],
+        ),
+    ),
+    spec(
+        "zonos3-sim",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "zonos3",
+        layers = 4,
+        vocab = 8197,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        parts = ["audio"],
+        hidden = 1024,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 32,
+        pad_head_dim = 64,
+        gdn_heads = 4,
+        gdn_dim = 128,
+        conv_kernel = 4,
+        dense_layers = 1,
+        dense_inter = 2048,
+        experts = 16,
+        top_k = 2,
+        moe_latent = 256,
+        moe_inter = 512,
+        out_vocab = 8197,
+        theta = 10000.0,
+        softcap = 15.0,
+        eps = 1e-5,
+        audio = struct(
+            n_codebooks = 10,
+            audio_vocab = 4098,
+            speaker_dim = 192,
+            cond_buckets = [11, 11, 31],
+        ),
+    ),
+]
+
+# Submodules: AttnRes blend, audio/speaker/condition embedder, fused-projection
+# GDN mixer, head-gated GQA padded 32->64 with per-head temperature scaling,
+# latent SwiGLU MoE, and hybrid decoder layer.
+
+def attn_res(history, query, eps):
+    """Full AttnRes softmax blend over all previous sublayer outputs."""
+    last = history[-1]
+    qf = last.weight(query)
+    qf = qf if qf.dtype() == dtype.f32 else qf.cast(dtype.f32)
+    cands = [h.cast(dtype.f32) for h in history]
+    inv_w = cands[0].fill(1.0 / last.width())
+    eps_v = cands[0].fill(eps)
+    logits = [(xf * qf).sum_row() * ((xf * xf).sum_row() * inv_w + eps_v).rsqrt() for xf in cands]
+    most = logits[0]
+    for l in logits[1:]:
+        most = most.max(l)
+    exps = [(l - most).exp() for l in logits]
+    denom = exps[0]
+    for e in exps[1:]:
+        denom = denom + e
+    blend = None
+    for xf, e in zip(cands, exps):
+        term = (e / denom) * xf
+        blend = term if blend == None else blend + term
+    return blend.cast(last.dtype())
+
+def audio_frontend(c):
+    a = c.audio
+    s = struct(
+        audio_embd = [embed(a.audio_vocab, c.hidden, dtype.bf16) for _ in range(a.n_codebooks)],
+        speaker_proj = linear(a.speaker_dim, c.hidden, dtype.bf16, bias = True),
+        cond_embd = [embed(b, c.hidden, dtype.bf16) for b in a.cond_buckets],
+    )
+
+    def forward(s, arm):
+        sp = s.speaker_proj(arm.input("speaker", dtype.bf16, "row", a.speaker_dim))
+        total = sp
+        for i, ce in enumerate(s.cond_embd):
+            total = residual_add(total, ce(arm.input("cond{}".format(i), dtype.i32, "row", 1)))
+        for i, ae in enumerate(s.audio_embd):
+            total = residual_add(total, ae(arm.input("cb{}".format(i), dtype.i32, "row", 1)))
+        output("audio_embed", total)
+
+    return module(s, forward)
+
+def gdn_mixer(c, proj_dt, dense_dt):
+    h_w = c.gdn_heads * c.gdn_dim
+    qkv = 3 * h_w
+    in_w = qkv + h_w + 2 * c.gdn_heads
+    s = struct(
+        gdn_in = linear(c.hidden, in_w, proj_dt),
+        conv = causal_conv(qkv, c.conv_kernel, dense_dt),
+        dt_bias = weight([c.gdn_heads]),
+        a_log = weight([c.gdn_heads], dtype.f32),
+        norm = weight([c.gdn_dim], dtype.f32),
+        out_proj = linear(h_w, c.hidden, proj_dt),
+        conv_state = state([c.conv_kernel, qkv], dtype.bf16),
+        delta_state = state([c.gdn_heads, c.gdn_dim, c.gdn_dim], dtype.bf16),
+    )
+
+    def forward(s, x, inputs):
+        raw = s.gdn_in(x)
+        qkv_raw, rem = ops.gather.split_rows(raw, qkv)
+        z, ba = ops.gather.split_rows(rem, h_w)
+        qkv_v = s.conv(qkv_raw, inputs.state(s.conv_state))
+        gates = gdn_gates(ba, s.dt_bias, s.a_log)
+        core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.gdn_heads, c.gdn_heads, c.gdn_dim, c.gdn_dim)
+        return s.out_proj(rmsnorm_gated(core, z, s.norm, c.gdn_dim, c.eps, "silu"))
+
+    return module(s, forward)
+
+def gated_gqa(c, proj_dt, dense_dt, kv_dt):
+    hd = c.head_dim
+    phd = c.pad_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q_proj = linear(c.hidden, c.q_heads * hd, proj_dt),
+        k_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
+        v_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
+        temp = weight([c.q_heads], dtype.f32),
+        gate = linear(c.hidden, c.q_heads, dense_dt),
+        o_proj = linear(c.q_heads * hd, c.hidden, proj_dt),
+        kv = state([tokens, 2, c.kv_heads, phd], kv_dt),
+    )
+
+    def forward(s, x, inputs, positions):
+        q_raw = s.q_proj(x)
+        q_scaled = (q_raw.cast(dtype.f32) * q_raw.weight(s.temp)).cast(q_raw.dtype())
+        qkv = ops.gather.concat_cols([q_scaled, s.k_proj(x), s.v_proj(x)])
+        q, k, v = ops.gather.split_qkv_padded(qkv, c.q_heads, c.kv_heads, hd, hd, phd)
+        q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(hd), k = k)
+        pages = inputs.kv(s.kv)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o_pad = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, phd, sm_scale, mask = True)
+        o, _ = ops.gather.split_q_gate(o_pad, hd)
+        return s.o_proj(gate_sigmoid_mul_heads(o, s.gate(x), hd, 1.0))
+
+    return module(s, forward)
+
+def latent_moe(c, n_experts, top_k, dense_dt, experts_dt):
+    s = struct(
+        router_norm = rmsnorm(c.hidden, eps = c.eps),
+        router = linear(c.hidden, n_experts, dense_dt),
+        bias = weight([n_experts], dtype.f32),
+        latent_down = linear(c.hidden, c.moe_latent, dense_dt),
+        latent_up = linear(c.moe_latent, c.hidden, dense_dt),
+        gate = expert_bank(n_experts, c.moe_inter, c.moe_latent, experts_dt),
+        up = expert_bank(n_experts, c.moe_inter, c.moe_latent, experts_dt),
+        down = expert_bank(n_experts, c.moe_latent, c.moe_inter, experts_dt),
+    )
+
+    def forward(s, x):
+        routes, scores = ops.linear.moe_route(
+            ops.linear.matmul_f32(s.router_norm(x), s.router),
+            n_experts,
+            top_k,
+            routing.sigmoid(renormalize = True),
+            bias = s.bias,
+        )
+        z = s.latent_down(x)
+        g = ops.linear.moe_matmul_select(z, s.gate, routes, top_k)
+        u = ops.linear.moe_matmul_select(z, s.up, routes, top_k)
+        act = glu(g, gating.swiglu(), up = u)
+        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        return s.latent_up(routed)
+
+    return module(s, forward)
+
+def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
+    is_attn = (l + 1) % c.attn_every == 0
+    lora_a, lora_b = lora_banks(c.hidden)
+    s = struct(
+        attn_q = weight([c.hidden], dtype.f32),
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        mixer = gated_gqa(c, proj_dt, dense_dt, kv_dt) if is_attn else gdn_mixer(c, proj_dt, dense_dt),
+        mlp_q = weight([c.hidden], dtype.f32),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = (
+            swiglu(c.hidden, c.dense_inter, proj_dt)
+            if l < c.dense_layers
+            else latent_moe(c, n_experts, top_k, dense_dt, experts_dt)
+        ),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+
+    def forward(s, history, inputs, positions, routes):
+        h_in = attn_res(history, s.attn_q, c.eps)
+        x = s.attn_norm(h_in)
+        o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "q_proj") else s.mixer(x, inputs)
+        if routes != None:
+            o = apply_lora(x, o, s, routes)
+        history = history + [o]
+        m_in = attn_res(history, s.mlp_q, c.eps)
+        m = s.mlp(s.mlp_norm(m_in))
+        return history + [m]
+
+    return module(s, forward)
+
+# Root model: ZONOS3-Mini.
+
+def model(c, deploy):
+    if deploy.drafter != None:
+        fail("{} ships no drafter".format(c.id))
+    r = roles(deploy, "proj", "experts")
+    proj_dt, experts_dt = r.proj, r.experts
+    dense_dt = dtype.bf16 if proj_dt == dtype.u4g64 else proj_dt
+    n_layers = deploy.layers or c.layers
+    n_experts = deploy.experts or c.experts
+    top_k = min(c.top_k, n_experts)
+    has_audio = ("audio" in deploy.parts) and c.audio != None
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dense_dt),
+        head = linear(c.hidden, c.out_vocab, dense_dt),
+        layers = [decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv) for l in range(n_layers)],
+        final_q = weight([c.hidden], dtype.f32),
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        audio_in = audio_frontend(c) if has_audio else None,
+    )
+
+    def forward(s, inputs):
+        if s.audio_in != None:
+            switch("reading", ["lm", "audio.embed"])
+            reading = lambda name: inputs.on(switch_is("reading", name))
+            lm_in = reading("lm")
+            s.audio_in(reading("audio.embed"))
+        else:
+            lm_in = inputs
+        history = [s.embed(lm_in.tokens())]
+        positions = lm_in.positions()
+        routes = lm_in.adapter_routes() if s.audio_in == None else None
+        for layer in s.layers:
+            history = layer(history, lm_in, positions, routes)
+        y = attn_res(history, s.final_q, c.eps)
+        x = ops.gather.gather_rows(s.final_norm(y), lm_in.readout_rows())
+        output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
+
+    return module(s, forward)
+
+# How a ZONOS3-Mini GGUF checkpoint is laid out (`general.architecture=zonos3`).
+
+def checkpoints(m):
+    def read_q(reads, w, row):
+        reads.read_expr(w, src("attnres_q.weight").slice(0, row, 1).transmute(w.shape, stored("attnres_q.weight")))
+
+    def read_gguf(reads, m):
+        reads.read(m.embed, "text_embd.weight")
+        reads.read(m.final_norm.w, "output_norm.weight")
+        reads.read(m.head, "output.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "blk.{}.{}".format(l, leaf)
+            read_q(reads, w.attn_q, 2 * l)
+            read_q(reads, w.mlp_q, 2 * l + 1)
+            reads.read(w.attn_norm.w, n("attn_norm.weight"))
+            reads.read(w.mlp_norm.w, n("ffn_norm.weight"))
+            mx = w.mixer
+            if hasattr(mx, "q_proj"):
+                reads.read(mx.q_proj, n("attn_q.weight"))
+                reads.read(mx.k_proj, n("attn_k.weight"))
+                reads.read(mx.v_proj, n("attn_v.weight"))
+                reads.read(mx.temp, n("attn_temp"))
+                reads.read(mx.gate, n("attn_gate.weight"))
+                reads.read(mx.o_proj, n("attn_output.weight"))
+            else:
+                reads.read(mx.gdn_in, n("gdn_in.weight"))
+                reads.read(mx.conv.w, n("gdn_conv.weight"))
+                reads.read(mx.dt_bias, n("gdn_dt_bias"))
+                reads.read(mx.a_log, n("gdn_A_log"))
+                reads.read(mx.norm, n("gdn_norm.weight"))
+                reads.read(mx.out_proj, n("attn_output.weight"))
+            f = w.mlp
+            if not hasattr(f, "router"):
+                reads.read(f.gate, n("ffn_gate.weight"))
+                reads.read(f.up, n("ffn_up.weight"))
+                reads.read(f.down, n("ffn_down.weight"))
+            else:
+                reads.read(f.router_norm.w, n("router_norm.weight"))
+                reads.read(f.router, n("router.weight"))
+                reads.read(f.bias, n("router_bias"))
+                reads.read(f.latent_down, n("ffn_latent_down.weight"))
+                reads.read(f.latent_up, n("ffn_latent_up.weight"))
+                reads.read(f.gate, n("ffn_gate_exps.weight"))
+                reads.read(f.up, n("ffn_up_exps.weight"))
+                reads.read(f.down, n("ffn_down_exps.weight"))
+        read_q(reads, m.final_q, 2 * len(m.layers))
+        if m.audio_in != None:
+            ai = m.audio_in
+            for i, ae in enumerate(ai.audio_embd):
+                reads.read(ae, "audio_embd.{}.weight".format(i))
+            reads.read(ai.speaker_proj.w, "speaker_proj.weight")
+            reads.read(ai.speaker_proj.bias, "speaker_proj.bias")
+            for i, ce in enumerate(ai.cond_embd):
+                reads.read(ce, "cond_embd.{}.weight".format(i))
+
+    return [
+        checkpoint(
+            "gguf",
+            recognizes = lambda chk: has("text_embd.weight") and has("attnres_q.weight"),
+            extra = read_gguf,
+        ),
+    ]

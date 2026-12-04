@@ -107,13 +107,14 @@ pub fn serves_region(
         let forms: Vec<In> = ins
             .iter()
             .map(|input| {
+                let is_by = ins.iter().any(|other| other.by == Some(input.value));
                 if input.by.is_some() {
                     In::Gathered(input.dtype)
                 } else if input.one {
                     In::One(input.dtype)
                 } else if input.shared {
                     In::Shared(input.dtype)
-                } else if input.each {
+                } else if input.each || is_by {
                     In::Each(input.dtype)
                 } else {
                     In::Rows(input.dtype)
@@ -450,13 +451,14 @@ pub(crate) fn forms(
             let dtype = dtype(v).ok_or_else(|| format!("value {} is a struct", v.0))?;
             let decl = &values[v.0 as usize];
             let read = reads.get(k).copied().unwrap_or_default();
+            let is_by = reads.iter().any(|r| r.by == Some(k as u32));
             Ok(if read.by.is_some() {
                 In::Gathered(dtype)
             } else if one(decl) {
                 In::One(dtype)
             } else if shared(decl) {
                 In::Shared(dtype)
-            } else if each(decl) {
+            } else if each(decl) || is_by {
                 In::Each(dtype)
             } else {
                 In::Rows(dtype)
@@ -491,10 +493,15 @@ fn aliased(ins: &[ValueId], outs: &[ValueId]) -> Option<String> {
     })
 }
 
-/// Whether `decl` is one row every row reads: a weight of rank 1.
+/// Whether `decl` is one row every row reads: a weight of rank 1 or `[1, W]`.
 pub(crate) fn shared(decl: &ValueDecl) -> bool {
     matches!(decl.def, Def::Weight(_))
-        && matches!(&decl.ty, Ty::Tensor { shape, .. } if shape.len() == 1)
+        && matches!(
+            &decl.ty,
+            Ty::Tensor { shape, .. }
+                if shape.len() == 1
+                    || matches!(shape.as_slice(), [poem_ir::Dim::Const(1), _])
+        )
 }
 
 /// Whether `decl` is one element every row reads: a weight of one element

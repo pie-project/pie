@@ -1,0 +1,450 @@
+# GigaChat-4 (`ai-sage/GigaChat4-37B-A4B`, `ai-sage/GigaChat4-708B-A41B`):
+# pre+post GatedNorm (RMSNorm with 16-dim SiLU-sigmoid bottleneck gate), 3:1
+# Gated DeltaNet + gated MLA with DSA lightning indexer, clamped SwiGLU MoE
+# (sigmoid+bias routing) beside a shared expert, and final logit softcapping.
+
+load("//lib/attn.poem", "attend_mla", "index_rope", "logit_softcap")
+load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("//lib/lora.poem", "apply_lora", "lora_banks")
+load("//lib/mlp.poem", "gating", "glu")
+load("//lib/nn.poem", "causal_conv", "rmsnorm")
+load("//lib/norm.poem", "rmsnorm_per_head")
+load("//lib/ssm.poem", "gdn_gates")
+load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_fused = "fused", read_weight = "weight")
+
+TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
+TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>"]])
+
+SPECS = [
+    spec(
+        "gigachat4-37b-a4b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gigachat4",
+        layers = 32,
+        vocab = 128256,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+        ],
+        hidden = 2560,
+        dense_layers = 1,
+        dense_inter = 8192,
+        mla_every = 4,
+        mla_heads = 32,
+        q_lora_rank = 1536,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        theta = 100000.0,
+        index_heads = 64,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        experts = 192,
+        top_k = 8,
+        moe_inter = 768,
+        shared_inter = 768,
+        scaling = 2.5,
+        swiglu_limit = 10.0,
+        softcap = 30.0,
+        gate_weight = 2.0,
+        eps = 1e-6,
+    ),
+    spec(
+        "gigachat4-708b-a41b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gigachat4",
+        layers = 64,
+        vocab = 128256,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
+        ],
+        hidden = 7168,
+        dense_layers = 3,
+        dense_inter = 18432,
+        mla_every = 4,
+        mla_heads = 64,
+        q_lora_rank = 1536,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        theta = 100000.0,
+        index_heads = 64,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        k_heads = 32,
+        v_heads = 64,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        experts = 256,
+        top_k = 8,
+        moe_inter = 2048,
+        shared_inter = 2048,
+        scaling = 2.5,
+        swiglu_limit = 10.0,
+        softcap = 30.0,
+        gate_weight = 2.0,
+        eps = 1e-6,
+    ),
+    spec(
+        "gigachat4-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        arch = "gigachat4",
+        layers = 4,
+        vocab = 32768,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+        ],
+        hidden = 2560,
+        dense_layers = 1,
+        dense_inter = 4096,
+        mla_every = 4,
+        mla_heads = 16,
+        q_lora_rank = 512,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        theta = 100000.0,
+        index_heads = 16,
+        index_head_dim = 128,
+        index_top_k = 512,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        experts = 16,
+        top_k = 8,
+        moe_inter = 512,
+        shared_inter = 512,
+        scaling = 2.5,
+        swiglu_limit = 10.0,
+        softcap = 30.0,
+        gate_weight = 2.0,
+        eps = 1e-6,
+    ),
+]
+
+# Submodules: GatedNorm, GDN mixer, DSA indexer, gated MLA mixer, clamped
+# SwiGLU dense/MoE blocks, and pre+post-norm hybrid decoder layer.
+
+def gated_norm(dim, w_dt, eps, gate_weight):
+    """RMSNorm followed by `gate_weight * sigmoid(gate_down(silu(gate_up(h))))`."""
+    s = struct(
+        norm = rmsnorm(dim, w_dt, eps = eps),
+        gate_up = linear(dim, 16, w_dt),
+        gate_down = linear(16, dim, w_dt),
+    )
+
+    def forward(s, x):
+        h = s.norm(x)
+        g = s.gate_down(ops.elemwise.silu(s.gate_up(h)))
+        return (h.cast(dtype.f32) * (g.cast(dtype.f32).sigmoid() * gate_weight)).cast(x.dtype())
+
+    return module(s, forward)
+
+def gdn_mixer(c, proj_dt, dense_dt):
+    k_w = c.k_heads * c.k_dim
+    v_w = c.v_heads * c.v_dim
+    qkv = 2 * k_w + v_w
+    s = struct(
+        in_qkv = linear(c.hidden, qkv, proj_dt),
+        in_z = linear(c.hidden, v_w, proj_dt),
+        in_b = linear(c.hidden, c.v_heads, dense_dt),
+        in_a = linear(c.hidden, c.v_heads, dense_dt),
+        conv = causal_conv(qkv, c.conv_kernel, dense_dt),
+        dt_bias = weight([c.v_heads]),
+        a_log = weight([c.v_heads], dtype.f32),
+        norm = weight([c.v_dim], dtype.f32),
+        out_proj = linear(v_w, c.hidden, proj_dt),
+        conv_state = state([c.conv_kernel, qkv], dtype.bf16),
+        delta_state = state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
+    )
+
+    def forward(s, x, inputs):
+        qkv_v = s.conv(s.in_qkv(x), inputs.state(s.conv_state))
+        z = s.in_z(x)
+        ba = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
+        gates = gdn_gates(ba, s.dt_bias, s.a_log)
+        core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+        # GigaChat-4 uses `rmsnorm(core) * (2.0 * sigmoid(z))`
+        normed = rmsnorm_per_head(core, s.norm, c.v_dim, c.eps)
+        o = (normed.cast(dtype.f32) * (z.cast(dtype.f32).sigmoid() * c.gate_weight)).cast(x.dtype())
+        return s.out_proj(o)
+
+    return module(s, forward)
+
+def dsa_indexer(c, proj_dt, dense_dt, keys):
+    index_width = c.index_heads * c.index_head_dim
+    rope_dim = c.qk_rope_head_dim
+    s = struct(
+        q_proj = linear(c.q_lora_rank, index_width, proj_dt),
+        k_proj = linear(c.hidden, c.index_head_dim, dense_dt),
+        weights_proj = linear(c.hidden, c.index_heads, dense_dt),
+        k_norm = rmsnorm(c.index_head_dim, dense_dt, eps = c.eps),
+        keys = keys,
+    )
+
+    def forward(s, x, inputs, positions, q_a = None, cached = None):
+        if q_a == None:
+            cached_keys = inputs.kv(s.keys)
+            k = index_rope(s.k_norm(s.k_proj(x)), positions, 1, c.index_head_dim, rope_dim, c.theta)
+            ops.attn.index_kv_append(k, cached_keys, inputs.write_page(s.keys), inputs.write_offset(s.keys))
+            return cached_keys
+        q = index_rope(s.q_proj(q_a), positions, c.index_heads, c.index_head_dim, rope_dim, c.theta)
+        scores = s.weights_proj(x)
+        return ops.attn.index_topk(q, scores, cached, c.index_heads, c.index_head_dim, c.index_top_k, 1)
+
+    return module(s, forward)
+
+def mla_mixer(c, proj_dt, dense_dt, kv, ix):
+    qk_head_dim = c.qk_nope_head_dim + c.qk_rope_head_dim
+    v_width = c.mla_heads * c.v_head_dim
+    rope_dim = c.qk_rope_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
+    s = struct(
+        q_a_proj = linear(c.hidden, c.q_lora_rank, proj_dt),
+        q_a_norm = gated_norm(c.q_lora_rank, dense_dt, c.eps, c.gate_weight),
+        q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim, proj_dt),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, proj_dt),
+        kv_a_norm = gated_norm(c.kv_lora_rank, dense_dt, c.eps, c.gate_weight),
+        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim), dense_dt),
+        gate = linear(c.hidden, v_width, dense_dt),
+        o_proj = linear(v_width, c.hidden, proj_dt),
+        kv = kv,
+        indexer = ix,
+    )
+
+    def forward(s, x, inputs, positions):
+        cached = s.indexer(x, inputs, positions)
+        pages = inputs.kv(s.kv)
+        write_page = inputs.write_page(s.kv)
+        write_offset = inputs.write_offset(s.kv)
+        q_a = s.q_a_norm(s.q_a_proj(x))
+        selection = s.indexer(x, inputs, positions, q_a = q_a, cached = cached)
+        kv_a = s.kv_a_proj(x)
+        kv_c_raw, k_pe_raw = ops.gather.split_rows(kv_a, c.kv_lora_rank)
+        kv_c = s.kv_a_norm(kv_c_raw)
+        k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
+        ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
+        q_nope, q_pe = ops.attn.mla_split_q_b(s.q_b_proj(q_a), c.mla_heads, c.qk_nope_head_dim, rope_dim)
+        q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
+        ops.attn.mla_plan(inputs, c.mla_heads, c.kv_lora_rank)
+        q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+        scored = attend_mla(q, q_pe, inputs, s.kv, c.mla_heads, c.kv_lora_rank, sm_scale, selection = selection)
+        o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+        return s.o_proj(gate_sigmoid_mul(o, s.gate(x)))
+
+    return module(s, forward)
+
+def clamped_swiglu(hidden, inter, dt, limit):
+    s = struct(
+        gate = linear(hidden, inter, dt),
+        up = linear(hidden, inter, dt),
+        down = linear(inter, hidden, dt),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x), limit = limit))
+
+    return module(s, forward)
+
+def moe_mlp(c, n_experts, top_k, router_dt, proj_dt, experts_dt):
+    s = struct(
+        router = linear(c.hidden, n_experts, router_dt),
+        bias = weight([n_experts], dtype.f32),
+        gate = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
+        up = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
+        down = expert_bank(n_experts, c.hidden, c.moe_inter, experts_dt),
+        shared = clamped_swiglu(c.hidden, c.shared_inter, proj_dt, c.swiglu_limit),
+    )
+
+    def forward(s, x):
+        routes, scores = ops.linear.moe_route(
+            ops.linear.matmul_f32(x, s.router),
+            n_experts,
+            top_k,
+            routing.sigmoid(renormalize = True, scaling = c.scaling),
+            bias = s.bias,
+        )
+        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
+        up = ops.linear.moe_matmul_select(x, s.up, routes, top_k)
+        act = glu(gate, gating.swiglu(), up = up, limit = c.swiglu_limit)
+        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        return residual_add(routed, s.shared(x))
+
+    return module(s, forward)
+
+def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
+    is_mla = (l + 1) % c.mla_every == 0
+    lora_a, lora_b = lora_banks(c.hidden)
+    mixer = (
+        mla_mixer(
+            c, proj_dt, dense_dt,
+            state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], kv_dt),
+            dsa_indexer(c, proj_dt, dense_dt, state([tokens, c.index_head_dim], kv_dt)),
+        )
+        if is_mla
+        else gdn_mixer(c, proj_dt, dense_dt)
+    )
+    s = struct(
+        attn_norm = gated_norm(c.hidden, dense_dt, c.eps, c.gate_weight),
+        post_attn_norm = gated_norm(c.hidden, dense_dt, c.eps, c.gate_weight),
+        mixer = mixer,
+        mlp_norm = gated_norm(c.hidden, dense_dt, c.eps, c.gate_weight),
+        post_mlp_norm = gated_norm(c.hidden, dense_dt, c.eps, c.gate_weight),
+        mlp = (
+            clamped_swiglu(c.hidden, c.dense_inter, dense_dt, c.swiglu_limit)
+            if l < c.dense_layers
+            else moe_mlp(c, n_experts, top_k, dense_dt, dense_dt, experts_dt)
+        ),
+        lora_a = lora_a,
+        lora_b = lora_b,
+    )
+
+    def forward(s, y, inputs, positions, routes):
+        x = s.attn_norm(y)
+        o = s.mixer(x, inputs, positions) if hasattr(s.mixer, "q_a_proj") else s.mixer(x, inputs)
+        o = apply_lora(x, o, s, routes)
+        y = residual_add(s.post_attn_norm(o), y)
+        m = s.mlp(s.mlp_norm(y))
+        return residual_add(s.post_mlp_norm(m), y)
+
+    return module(s, forward)
+
+# Root model: GigaChat-4.
+
+def model(c, deploy):
+    if deploy.drafter != None or deploy.parts:
+        fail("{} ships no drafter and no parts".format(c.id))
+    r = roles(deploy, "proj", "experts")
+    proj_dt, experts_dt = r.proj, r.experts
+    dense_dt = dtype.bf16 if proj_dt in [dtype.u4g64, dtype.e4m3tile128a8, dtype.e4m3tile128] else proj_dt
+    n_layers = deploy.layers or c.layers
+    n_experts = deploy.experts or c.experts
+    top_k = min(c.top_k, n_experts)
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, dense_dt),
+        head = linear(c.hidden, c.vocab, dense_dt),
+        layers = [decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv) for l in range(n_layers)],
+        final_norm = gated_norm(c.hidden, dense_dt, c.eps, c.gate_weight),
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        positions = inputs.positions()
+        routes = inputs.adapter_routes()
+        for layer in s.layers:
+            y = layer(y, inputs, positions, routes)
+        x = ops.gather.gather_rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
+
+    return module(s, forward)
+
+# How a GigaChat-4 checkpoint is laid out (Hugging Face `model.layers.`).
+
+def checkpoints(m):
+    c = m.spec
+    moe_layers = [w.mlp for w in m.layers if hasattr(w.mlp, "router")]
+    n_experts = len(moe_layers[0].bias) if moe_layers else c.experts
+
+    states = {
+        "hidden_size": c.hidden,
+        "num_hidden_layers": len(m.layers),
+        "n_routed_experts": n_experts,
+    }
+
+    def read_gn(reads, gn, stem):
+        reads.read(gn.norm.w, stem + ".weight")
+        reads.read(gn.gate_up, stem + ".gate_up_projection.weight")
+        reads.read(gn.gate_down, stem + ".gate_down_projection.weight")
+
+    def read(reads, m):
+        reads.read(m.embed, "model.embed_tokens.weight")
+        read_gn(reads, m.final_norm, "model.norm")
+        reads.read(m.head, "lm_head.weight")
+        for l, w in enumerate(m.layers):
+            n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+            read_gn(reads, w.attn_norm, n("input_layernorm"))
+            read_gn(reads, w.post_attn_norm, n("post_self_attn_layernorm"))
+            read_gn(reads, w.mlp_norm, n("post_attention_layernorm"))
+            read_gn(reads, w.post_mlp_norm, n("post_feedforward_layernorm"))
+            if hasattr(w.mixer, "q_a_proj"):
+                a = w.mixer
+                read_weight(reads, a.q_a_proj, n("self_attn.q_a_proj.weight"), quantized = "widen")
+                read_gn(reads, a.q_a_norm, n("self_attn.q_a_layernorm"))
+                read_weight(reads, a.q_b_proj, n("self_attn.q_b_proj.weight"), quantized = "widen")
+                read_weight(reads, a.kv_a_proj, n("self_attn.kv_a_proj_with_mqa.weight"), quantized = "widen")
+                read_gn(reads, a.kv_a_norm, n("self_attn.kv_a_layernorm"))
+                read_weight(reads, a.kv_b_proj, n("self_attn.kv_b_proj.weight"), quantized = "widen")
+                read_weight(reads, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen")
+                read_weight(reads, a.o_proj, n("self_attn.o_proj.weight"), quantized = "widen")
+                ix = a.indexer
+                read_weight(reads, ix.q_proj, n("self_attn.indexer.wq_b.weight"), quantized = "widen")
+                read_weight(reads, ix.k_proj, n("self_attn.indexer.wk.weight"), quantized = "widen")
+                read_weight(reads, ix.weights_proj, n("self_attn.indexer.weights_proj.weight"), quantized = "widen")
+                reads.read(ix.k_norm.w, n("self_attn.indexer.k_norm.weight"))
+            else:
+                g = w.mixer
+                qkvz = n("self_attn.in_proj_qkvz.weight")
+                qkvz_sc = n("self_attn.in_proj_qkvz.weight_scale_inv")
+                if g.in_qkv.dtype in [dtype.e4m3tile128, dtype.e4m3tile128a8] and has(qkvz_sc):
+                    at_row = 0
+                    for leg in [g.in_qkv, g.in_z]:
+                        h = leg.shape[0]
+                        k = leg.shape[1]
+                        reads.extend([
+                            tensor(leg.name, src(qkvz).slice(0, at_row, h), encoding(dtype.e4m3)),
+                            tensor(scales_name(leg.name), src(qkvz_sc).slice(0, at_row // 128, h // 128), encoding(dtype.f32), shape = [h // 128, (k + 127) // 128]),
+                        ])
+                        at_row += h
+                else:
+                    read_fused(reads, [g.in_qkv, g.in_z], qkvz)
+                read_fused(reads, [g.in_b, g.in_a], n("self_attn.in_proj_ba.weight"))
+                reads.read_expr(g.conv.w, src(n("self_attn.conv1d.weight")).transmute(g.conv.w.shape, stored(n("self_attn.conv1d.weight"))))
+                reads.read(g.dt_bias, n("self_attn.dt_bias"))
+                reads.read(g.a_log, n("self_attn.A_log"))
+                reads.read(g.norm, n("self_attn.norm.weight"))
+                read_weight(reads, g.out_proj, n("self_attn.out_proj.weight"), quantized = "widen")
+            f = w.mlp
+            if not hasattr(f, "router"):
+                read_weight(reads, f.gate, n("mlp.gate_proj.weight"), quantized = "widen")
+                read_weight(reads, f.up, n("mlp.up_proj.weight"), quantized = "widen")
+                read_weight(reads, f.down, n("mlp.down_proj.weight"), quantized = "widen")
+            else:
+                reads.read(f.router, n("mlp.gate.weight"))
+                reads.read(f.bias, n("mlp.gate.e_score_correction_bias"))
+                for b, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+                    names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(n_experts)]
+                    if kept(b):
+                        bank(reads, b, [[k] for k in names])
+                    else:
+                        land(reads, b, concat(0, [dequantized(reads, k).transmute([1] + b.shape[1:], raw(dtype.bf16)) for k in names]))
+                read_weight(reads, f.shared.gate, n("mlp.shared_experts.gate_proj.weight"), quantized = "widen")
+                read_weight(reads, f.shared.up, n("mlp.shared_experts.up_proj.weight"), quantized = "widen")
+                read_weight(reads, f.shared.down, n("mlp.shared_experts.down_proj.weight"), quantized = "widen")
+
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda chk: has("model.embed_tokens.weight") and has("model.layers.0.input_layernorm.gate_up_projection.weight"),
+            states = states,
+            extra = read,
+        ),
+    ]

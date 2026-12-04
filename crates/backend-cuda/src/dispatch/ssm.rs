@@ -770,7 +770,7 @@ impl Run<'_> {
                 let dt_id = *dt;
                 let (dt_t, z_t) = (self.tensor(*dt), self.tensor(*z));
                 if !chunked {
-                    let pool = one_token(self.recurrent(*state));
+                    let pool = one_token(self.recurrent_absolute(*state));
                     if Self::plain_state(&pool)
                         && pool.slab.dtype == dtype::Dtype::F32
                         && self.try_ssm_primitive(
@@ -1759,7 +1759,16 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ss
             Operation::Ssm(Ssm::Kda { head_dim, .. }) => add(FoldKernel::Kda {
                 head_dim: *head_dim,
             }),
-            Operation::Ssm(Ssm::Mamba2 { .. }) => add(FoldKernel::Mamba2),
+            Operation::Ssm(Ssm::Mamba2 { z, heads, .. }) => {
+                let head_dim = trace
+                    .values
+                    .get(z.0 as usize)
+                    .and_then(|v| v.ty.static_width())
+                    .and_then(|w| u32::try_from(w).ok())
+                    .filter(|_| *heads > 0)
+                    .map_or(64, |w| w / *heads);
+                add(FoldKernel::Mamba2 { head_dim });
+            }
             _ => {}
         }
     }

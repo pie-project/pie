@@ -736,6 +736,11 @@ pub struct Run<'c> {
     /// The values an expert region makes, by id (`CompiledModel::expert`).
     expert: &'c [bool],
 
+    /// Values declared as `Dim::Tokens` / `Dim::TokensTimes(k)` whose row-carrying
+    /// inputs are all readout-rowed (e.g. MoE inside an MTP head), paired with a
+    /// seated `Dim::Readouts` probe value whose row count sets the readout span.
+    readout_rowed: (&'c [bool], Option<ValueId>),
+
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
 
@@ -834,6 +839,7 @@ impl<'c> Run<'c> {
             stood: Cell::new(None),
             tapping: None,
             expert: &[],
+            readout_rowed: (&[], None),
             regions: &crate::synth::NONE,
             packs: None,
             resolving_builtins: false,
@@ -927,6 +933,12 @@ impl<'c> Run<'c> {
     #[must_use]
     pub fn expert(mut self, held: &'c [bool]) -> Self {
         self.expert = held;
+        self
+    }
+
+    #[must_use]
+    pub fn readout_rowed(mut self, held: (&'c [bool], Option<ValueId>)) -> Self {
+        self.readout_rowed = held;
         self
     }
 
@@ -2047,10 +2059,24 @@ impl<'c> Run<'c> {
         };
         let lane = |plus: u32| (span.lane_offset, span.lanes + plus);
 
+        let readout_cut = |times: u32| -> Option<(u32, u32)> {
+            if !self.readout_rowed.0.get(at).copied().unwrap_or(false) {
+                return None;
+            }
+            let probe = self.readout_rowed.1?;
+            let cap = self.whole(probe).rows;
+            let (r_skip, r_keep) = if self.absolute_base() || ceiling.is_some() {
+                (0, cap)
+            } else {
+                readout_span(&self.fire.readout_indptr, span.lane_offset, span.lanes, cap)
+            };
+            Some((r_skip * times, r_keep * times))
+        };
+
         let (skip, keep) = match dim {
             Dim::Const(_) => return handle,
-            Dim::Tokens => row(1),
-            Dim::TokensTimes(k) => row(k),
+            Dim::Tokens => readout_cut(1).unwrap_or_else(|| row(1)),
+            Dim::TokensTimes(k) => readout_cut(k).unwrap_or_else(|| row(k)),
             Dim::Patches => row(1),
             Dim::Readouts => {
                 // During whole-fire / armed-body walks (where the synthetic
@@ -3702,6 +3728,59 @@ fn window_tables<'a>(
             .get(first..first + lanes)
             .ok_or_else(|| short("kv_len", kv_len.len(), first + lanes))?,
     ))
+}
+
+/// Per value: whether it is declared with `Dim::Tokens` or `Dim::TokensTimes(k)`
+/// on a purely readout-rowed path (e.g. an MoE inside an MTP head), paired with
+/// a seated `Dim::Readouts` probe value whose row count drives `Run::cut`.
+pub(crate) fn readout_rowed(
+    trace: &poem_ir::Trace,
+    arena: &poem_compiler::ArenaMap,
+) -> (Vec<bool>, Option<ValueId>) {
+    use poem_ir::Operands;
+    let lead = |v: ValueId| -> Option<Dim> {
+        match &trace.values.get(v.0 as usize)?.ty {
+            Ty::Tensor { shape, .. } => shape.first().copied(),
+            Ty::Struct(_) => None,
+        }
+    };
+    let mut derived = vec![false; trace.values.len()];
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for node in &trace.nodes {
+        inputs.clear();
+        outputs.clear();
+        node.op.inputs(&mut inputs);
+        node.op.outputs(&mut outputs);
+        let mut readouts = false;
+        let mut tokens = false;
+        for &v in &inputs {
+            if matches!(trace.values[v.0 as usize].def, Def::Weight(_)) {
+                continue;
+            }
+            match lead(v) {
+                Some(Dim::Readouts) => readouts = true,
+                Some(Dim::Tokens | Dim::TokensTimes(_)) if derived[v.0 as usize] => {
+                    readouts = true;
+                }
+                Some(Dim::Const(_)) | None => {}
+                Some(_) => tokens = true,
+            }
+        }
+        if !readouts || tokens {
+            continue;
+        }
+        for &v in &outputs {
+            if !inputs.contains(&v) && matches!(lead(v), Some(Dim::Tokens | Dim::TokensTimes(_))) {
+                derived[v.0 as usize] = true;
+            }
+        }
+    }
+    let probe = trace.values.iter().enumerate().find_map(|(at, decl)| {
+        let vid = ValueId(at as u32);
+        (matches!(decl.def, Def::Op(_)) && arena.readout_ceiling_of(vid).is_some()).then_some(vid)
+    });
+    (derived, probe)
 }
 
 /// Slices a `Dim::Readouts` buffer over a windowed lane range `[lane_offset .. lane_offset + lanes]`

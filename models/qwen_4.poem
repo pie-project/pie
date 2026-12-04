@@ -1,11 +1,11 @@
-# Qwen 3.8 Flash Next: hyper-connected streams over gated delta-net layers
-# with full attention every fourth, routed experts, an n-gram embedding,
-# a multi-token draft head and a vision tower; and its four-layer,
-# sixteen-expert miniature. NVIDIA's NVFP4 export serves its experts as
-# stored, against bf16 or (`nvfp4a4`) NVFP4 activations; those deployments
-# come last, so a bf16 checkpoint's import picks one it can write. Its
-# indexer's projection, four heads scored as one selection, stays whole
-# across tensor-parallel ranks.
+# Qwen 4 & Qwen 3.8 Flash Next (`Qwen/Qwen4-35B-A3B`, `qwen38-flash-next`):
+# hyper-connected streams over gated delta-net layers with full attention every
+# fourth, routed experts, an n-gram embedding (PLE), a multi-token draft head
+# and a vision tower; and their four-layer, sixteen-expert miniatures. NVIDIA's
+# NVFP4 export serves its experts as stored, against bf16 or (`nvfp4a4`) NVFP4
+# activations; those deployments come last, so a bf16 checkpoint's import picks
+# one it can write. Its indexer's projection, four heads scored as one
+# selection, stays whole across tensor-parallel ranks.
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "ple_gate", "residual_add")
@@ -160,6 +160,142 @@ SPECS = [
         eos = 248044,
         norm_eps = 1e-6,
         vision_depth = 27,
+        vision_hidden = 1152,
+        vision_heads = 16,
+        vision_inter = 4304,
+        vision_patch = 16,
+        vision_temporal = 2,
+        vision_merge = 2,
+        vision_grid_side = 48,
+        vision_theta = 10000.0,
+        vision_norm_eps = 1e-6,
+    ),
+    spec(
+        "qwen4-35b-a3b",
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        drafters = ["mtp"],
+        arch = "qwen4_moe",
+        layers = 40,
+        vocab = 248320,
+        schema = [
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
+            schema(weights = dtype.u4g32, kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.u2g128], kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = [dtype.u4g64, dtype.u2g128], kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.u2g128], kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
+            schema(weights = [dtype.u4g64, dtype.u2g128], kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
+            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4], kv = dtype.bf16),
+        ],
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        yarn_native = 1048576,
+        mrope_sections = [11, 11, 10],
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        streams = 4,
+        lowrank = 256,
+        experts = 256,
+        top_k = 8,
+        inter = 512,
+        shared_inter = 512,
+        ple_layer = 1,
+        ple_heads_per_ngram = 8,
+        ple_ngram = 3,
+        ple_base_vocab = 10000000,
+        ple_divisible_by = 512,
+        ple_split_parts = 128,
+        ple_seed = 1234,
+        ple_conv_kernel = 4,
+        index_heads = 4,
+        index_head_dim = 128,
+        index_budget = 2048,
+        index_ratio = 4,
+        draft_depth = 2,
+        eos = 248044,
+        norm_eps = 1e-6,
+        vision_depth = 27,
+        vision_hidden = 1152,
+        vision_heads = 16,
+        vision_inter = 4304,
+        vision_patch = 16,
+        vision_temporal = 2,
+        vision_merge = 2,
+        vision_grid_side = 48,
+        vision_theta = 10000.0,
+        vision_norm_eps = 1e-6,
+    ),
+    spec(
+        "qwen4-35b-a3b-mini",
+        mini = True,
+        template = TEMPLATE,
+        tokenizer = TOKENIZER,
+        parts = ["vision"],
+        drafters = ["mtp"],
+        arch = "qwen4_moe",
+        layers = 4,
+        vocab = 248320,
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.u2g128], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4], kv = dtype.bf16),
+            schema(weights = [dtype.bf16, dtype.nvfp4a4], kv = dtype.bf16),
+        ],
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        yarn_native = 1048576,
+        mrope_sections = [11, 11, 10],
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        streams = 4,
+        lowrank = 256,
+        experts = 16,
+        top_k = 8,
+        inter = 512,
+        shared_inter = 512,
+        ple_layer = 1,
+        ple_heads_per_ngram = 8,
+        ple_ngram = 3,
+        ple_base_vocab = 1250000,
+        ple_divisible_by = 512,
+        ple_split_parts = 8,
+        ple_seed = 1234,
+        ple_conv_kernel = 4,
+        index_heads = 4,
+        index_head_dim = 128,
+        index_budget = 2048,
+        index_ratio = 4,
+        draft_depth = 2,
+        eos = 248044,
+        norm_eps = 1e-6,
+        vision_depth = 2,
         vision_hidden = 1152,
         vision_heads = 16,
         vision_inter = 4304,
@@ -489,7 +625,7 @@ def mtp_head(c, num_experts, top_k, proj, inject_dt, dense, kv, rope_cfg, vision
     def forward(s, embed_mod, head_mod, inputs, y, logits):
         input_mtp = inputs.on(fact.drafts())
         plan_mtp = ops.attn.plan(input_mtp, c.q_heads, c.kv_heads, c.head_dim, None)
-        dy = y.on(fact.drafts())
+        dy = ops.gather.gather_rows(y, inputs.readout_rows()).on(fact.drafts())
         pos = inputs.mrope_positions() if vision else inputs.positions()
         dpos = pos.on(fact.drafts())
         dlogits = logits.on(fact.drafts())
@@ -508,7 +644,7 @@ def mtp_head(c, num_experts, top_k, proj, inject_dt, dense, kv, rope_cfg, vision
             r = s.block(r, input_mtp, plan = plan_mtp, pos = dpos, append = step == 0)
 
             x = s.mixer(r)
-            draft = ops.linear.lm_head(ops.gather.gather_rows(x, input_mtp.readout_rows()), head_mod)
+            draft = ops.linear.lm_head(x, head_mod)
             if step == 0:
                 output("mtp.logits", draft)
             token = ops.sampling.argmax([draft])
@@ -603,7 +739,7 @@ def model(c, deploy):
     mtp = deploy.drafter == "mtp"
     mixed = deploy.weights == [dtype.u4g64, dtype.u2g128]
     refused = "{} does not ship {}".format(c.id, deploy)
-    # The native 262144 tokens a deployment's YaRN stretches.
+    # The native context a deployment's YaRN stretches.
     rope_cfg = yarn(deploy, c.yarn_native)
 
     def mix_of(w):
@@ -656,7 +792,7 @@ def model(c, deploy):
             table = dtype.e4m3tensor,
         )
 
-    if c.id == "qwen38-flash-next-mini":
+    if c.mini:
         num_layers = deploy.layers or c.layers
         num_experts = deploy.experts or c.experts
         top_k = min(c.top_k, num_experts) if (deploy.layers or deploy.experts) else c.top_k
@@ -668,16 +804,16 @@ def model(c, deploy):
             mix = mix_of(deploy.weights[0])
         else:
             fail(refused)
-        draft = False
-        has_vision = False
+        draft = mtp
+        has_vision = vision
     else:
         num_layers = c.layers
         num_experts = c.experts
         top_k = c.top_k
-        if len(deploy.weights) == 1 and not vision and deploy.drafter == None:
+        if len(deploy.weights) == 1 and (mtp or deploy.drafter == None):
             mix = mix_of(deploy.weights[0])
-            draft = False
-            has_vision = False
+            draft = mtp
+            has_vision = vision
         elif mixed and (mtp or deploy.drafter == None):
             mix = mixed_2bit
             draft = mtp
@@ -862,14 +998,22 @@ def checkpoints(m):
     ]
 
     def recognizes(layout):
-        """`layout` is recognized by its embedding; modelopt's, which shares
-        transformers' names, by the e4m3 scales of its first expert; mlx_vlm's,
-        which shares mlx_lm's, by the name of its first n-gram part."""
+        """`layout` is recognized by its embedding, its hyper-connection stream
+        width and layer count; modelopt's, which shares transformers' names, by
+        the e4m3 scales of its first expert; mlx_vlm's, which shares mlx_lm's,
+        by the name of its first n-gram part."""
         scaled = lambda: has(layout.trunk + "layers.0.mlp.experts.0.gate_proj.weight_scale")
         part = "ple.ple_embedding.ngram_embedding.shards.0.weight"
         vlm = lambda: any([has(layout.trunk + "layers.{}.{}".format(l, part)) for l in range(8)])
+        hc_norm = layout.trunk + "hyper_connection_mixer.hc_norm.weight"
+        last_layer = layout.trunk + "layers.{}.mlp.gate.weight".format(len(m.layers) - 1)
+        past_layer = layout.trunk + "layers.{}.mlp.gate.weight".format(len(m.layers))
         return lambda chk: (
             has(layout.trunk + "embed_tokens.weight")
+            and has(hc_norm)
+            and shape(hc_norm) == [c.streams * c.hidden]
+            and has(last_layer)
+            and not has(past_layer)
             and scaled() == layout.nvfp4
             and vlm() == layout.vlm
         )
