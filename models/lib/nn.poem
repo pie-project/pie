@@ -2,7 +2,7 @@
 # norms, gated MLPs, and convolutions over the pure primitives in `//lib/*.poem`.
 
 load("//lib/attn.poem", "attend")
-load("//lib/peft.poem", _lora = "lora")
+load("//lib/peft.poem", "lora")
 load("//lib/mlp.poem", "gating", "glu")
 load(
     "//lib/norm.poem",
@@ -88,13 +88,13 @@ def attention(
         rotary_dim = None,
         qk_norm = None,
         biased = False,
-        lora = False):
+        adapted = False):
     """Grouped-query attention over paged `kv` (`module(s, forward)`).
 
     `biased`: enables linear bias on `q`, `k`, `v` (`s.q.w`, `s.q.bias`, …).
     `qk_norm`: `"head"` (per-head RMSNorm) or `"width"` (full-width RMSNorm).
     `rotary_dim`: rotates only that many leading dims per head (default: full).
-    `lora`: wraps the output projection `o` with single-request LoRA (`peft.lora`).
+    `adapted`: wraps the output projection `o` with single-request LoRA (`lora`).
     """
     q_width = q_heads * head_dim
     kv_width = kv_heads * head_dim
@@ -106,7 +106,7 @@ def attention(
         q = linear(hidden, q_width, dtype, bias = biased),
         k = linear(hidden, kv_width, dtype, bias = biased),
         v = linear(hidden, kv_width, dtype, bias = biased),
-        o = _lora(o_proj) if lora else o_proj,
+        o = lora(o_proj) if adapted else o_proj,
         kv = kv,
     )
     if qk_norm == "head":

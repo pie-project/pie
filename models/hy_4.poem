@@ -12,7 +12,7 @@ load(
     "hc_project",
     "hc_rmsnorm_f32",
 )
-load("//lib/peft.poem", _lora = "lora")
+load("//lib/peft.poem", "lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//pie/codec.poem", "kept", "stacked_bank", read_weight = "weight")
@@ -203,7 +203,7 @@ def indexer(c, proj, weights, keys):
 
     return module(s, forward)
 
-def attention(c, proj, kv, ix = None, kept_dt = None, lora = False):
+def attention(c, proj, kv, ix = None, kept_dt = None, adapted = False):
     """Gated latent attention, its projections in `proj`, its latent rows the
     state `kv`; `ix` ranks its keys, or with none it reads the last ranking.
     Its latent up-projection and gate are at `kept_dt`, or `proj`."""
@@ -222,7 +222,7 @@ def attention(c, proj, kv, ix = None, kept_dt = None, lora = False):
         kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), kept_dt),
         gate = linear(c.hidden, v_width, kept_dt),
         sink = weight([c.heads], dtype.f32),
-        o_proj = _lora(o_proj) if lora else o_proj,
+        o_proj = lora(o_proj) if adapted else o_proj,
         kv = kv,
         indexer = ix,
     )
@@ -296,7 +296,7 @@ def decoder_layer(l, c, proj, weights, experts_dt, kv, keys):
     s = struct(
         attn_mix = hc_mix(c),
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = attention(c, proj, kv, ix = ix, kept_dt = weights, lora = True),
+        attn = attention(c, proj, kv, ix = ix, kept_dt = weights, adapted = True),
         mlp_mix = hc_mix(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = mlp,

@@ -344,7 +344,7 @@ pub fn own_contract(
         .collect();
     let mut b = Builder::new(src, tp, platform);
     for param in params {
-        if param.source != crate::ParamSource::Checkpoint || companions.contains(&param.name) {
+        if companions.contains(&param.name) {
             continue;
         }
         let before = b.tensors.len();
@@ -3000,7 +3000,6 @@ mod tests {
             shape: vec![3, 2, 2],
             shard: crate::Split::Replicated,
             dtype: Dtype::Bf16,
-            source: crate::ParamSource::Checkpoint,
             layout: poem_ir::ParamLayout::Natural,
             placement: poem_ir::ParamPlacement::Device,
             experts: Some(poem_ir::ExpertSlots {

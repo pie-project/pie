@@ -14,7 +14,7 @@ use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{LoadPlan, StorageTarget, compile};
 use checkpoint::serving::{self, Stamp};
 use checkpoint::types::{BackendKind, ScaleForm, TensorId};
-use poem_ir::{Dtype, ParamSource, Trace};
+use poem_ir::{Dtype, Trace};
 
 use crate::device::{Buffer, Context, Handles};
 use crate::error::{Fault, Result};
@@ -73,7 +73,7 @@ pub struct Weights {
 
 #[derive(Debug, Clone, Copy)]
 struct Bank {
-    /// Its param index (legacy `ParamSource::Registered`), or `None` when
+    /// Unused legacy param slot (`None` for all `Def::Bank` adapter banks).
     /// backed by `Trace::banks` (`Def::Bank(bank_idx)`).
     param: Option<usize>,
     /// Index in `Trace::banks` (`Def::Bank(idx)`), when declared via `adapter_weight`.
@@ -91,66 +91,33 @@ struct Bank {
 
 pub use poem_exec::adapter::BankSeat;
 
-fn banks(trace: &Trace, places: &[Place]) -> BTreeMap<String, Bank> {
-    if !trace.banks.is_empty() {
-        return trace
-            .banks
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.kind == poem_ir::BankKind::AdapterBundle)
-            .map(|(idx, bank)| {
-                let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
-                let (rows, cols) = match bank.shape.as_slice() {
-                    [dim] => (1, *dim),
-                    [r, c] => (*r, *c),
-                    [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
-                    [] => (0, 0),
-                };
-                let slot = rows.saturating_mul(cols).saturating_mul(elem);
-                (
-                    bank.name.clone(),
-                    Bank {
-                        param: None,
-                        bank_idx: Some(idx),
-                        table_at: 0,
-                        adapters: ADAPTER_IDS,
-                        slot,
-                        rows,
-                        cols,
-                        elem,
-                        dtype: bank.dtype,
-                    },
-                )
-            })
-            .collect();
-    }
+fn banks(trace: &Trace, _places: &[Place]) -> BTreeMap<String, Bank> {
     trace
-        .params
+        .banks
         .iter()
-        .zip(places)
         .enumerate()
-        .filter(|(_, (param, _))| param.source == ParamSource::Registered)
-        .map(|(at, (param, place))| {
-            let adapters =
-                u32::try_from(param.shape.first().copied().unwrap_or(0)).unwrap_or(u32::MAX);
-            let slot = if adapters == 0 {
-                0
-            } else {
-                place.full / u64::from(adapters)
+        .filter(|(_, b)| b.kind == poem_ir::BankKind::Adapter)
+        .map(|(idx, bank)| {
+            let elem = poem_compiler::arena::elem_bytes(bank.dtype).unwrap_or(0);
+            let (rows, cols) = match bank.shape.as_slice() {
+                [dim] => (1, *dim),
+                [r, c] => (*r, *c),
+                [lead @ .., c] => (lead.iter().copied().product::<u64>(), *c),
+                [] => (0, 0),
             };
-            let (rows, cols) = rectangle(param.shape.get(1..).unwrap_or(&[]));
+            let slot = rows.saturating_mul(cols).saturating_mul(elem);
             (
-                param.name.clone(),
+                bank.name.clone(),
                 Bank {
-                    param: Some(at),
-                    bank_idx: None,
+                    param: None,
+                    bank_idx: Some(idx),
                     table_at: 0,
-                    adapters,
+                    adapters: ADAPTER_IDS,
                     slot,
                     rows,
                     cols,
-                    elem: poem_compiler::arena::elem_bytes(param.dtype).unwrap_or(0),
-                    dtype: param.dtype,
+                    elem,
+                    dtype: bank.dtype,
                 },
             )
         })
@@ -241,8 +208,7 @@ impl Weights {
             let mut at = 0u64;
             for (index, place) in packed.iter_mut().enumerate() {
                 place.offset = at;
-                // A registered bank lies in the pool's tables run.
-                if own.contains(&index) || trace.params[index].source == ParamSource::Registered {
+                if own.contains(&index) {
                     place.reserved = 0;
                 }
                 at += place.reserved;
@@ -275,10 +241,9 @@ impl Weights {
             landed
         };
 
-        let unlaid = Buffer::zeroed(device, 0)?;
         let mut weight_table = Vec::with_capacity(places.len());
         for (at, place) in places.iter().enumerate() {
-            if !landed[at] && trace.params[at].source == ParamSource::Checkpoint {
+            if !landed[at] {
                 return Err(Fault::Param {
                     name: trace.params[at].name.clone(),
                     why: "is a plan param the load contract never published",
@@ -288,9 +253,6 @@ impl Weights {
                 let place = &places[index];
                 let handle = match hosted.get(&index) {
                     Some(own) => handles.bind(own, 0, place.bytes)?,
-                    None if trace.params[index].source == ParamSource::Registered => {
-                        handles.bind(&unlaid, 0, 0)?
-                    }
                     None => store.bind(handles, place.offset, place.bytes)?,
                 };
                 Ok(Tensor::new(handle, place.rows, place.width, place.dtype))
@@ -504,7 +466,7 @@ impl Weights {
             .iter()
             .zip(&self.places)
             .map(|(param, place)| {
-                (param.source == ParamSource::Checkpoint).then_some(Held {
+                Some(Held {
                     name: &param.name,
                     shape: &param.shape,
                     bytes: place.full,
@@ -831,8 +793,8 @@ impl Weights {
             }
         }
         let pipelines = Pipelines::new();
-        for ((param, row), used) in trace.params.iter().zip(&mut self.table.0).zip(dense) {
-            if !used || param.source != ParamSource::Checkpoint {
+        for (row, used) in self.table.0.iter_mut().zip(dense) {
+            if !used {
                 continue;
             }
             let Some(WeightRow::Planes(bank)) = row else {
@@ -1185,8 +1147,6 @@ pub(crate) fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
 enum Seat {
     Artifact(u64),
     Store(u64),
-    /// A registered bank: in the pool's tables run.
-    Tables,
     /// In the artifact at this offset, read through a window of its own.
     Apart(u64),
 }
@@ -1244,13 +1204,6 @@ fn warm(
     let mut stored = 0u64;
     for (index, param) in trace.params.iter().enumerate() {
         let place = &places[index];
-        if param.source == ParamSource::Registered {
-            // A registered bank lies in the pool's tables run, laid once
-            // the pool is (`Weights::lay_banks`).
-            seats.push(Seat::Tables);
-            objects.push(param.name.as_str());
-            continue;
-        }
         let object = locate(&param.name)
             .map(|found| (param.name.as_str(), found))
             .or_else(|| {
@@ -1357,7 +1310,7 @@ fn warm(
         .enumerate()
         .filter_map(|(index, place)| match seats[index] {
             Seat::Store(offset) => Some((offset, place.reserved)),
-            Seat::Artifact(_) | Seat::Apart(_) | Seat::Tables => None,
+            Seat::Artifact(_) | Seat::Apart(_) => None,
         })
         .collect();
     debug_assert_eq!(
@@ -1375,7 +1328,7 @@ fn warm(
             .iter()
             .enumerate()
             .filter_map(|(index, param)| match seats[index] {
-                Seat::Store(offset) if param.source != ParamSource::Registered => {
+                Seat::Store(offset) => {
                     Some((param.name.as_str(), (offset, places[index].full)))
                 }
                 _ => None,
@@ -1494,7 +1447,7 @@ fn warm(
                 handles.bind(&files[at], view, place.bytes)
             }
             Seat::Store(offset) => store.bind(handles, offset, place.bytes),
-            Seat::Apart(_) | Seat::Tables => handles.bind(&placeholder, 0, 0),
+            Seat::Apart(_) => handles.bind(&placeholder, 0, 0),
         }
         .map_err(|why| {
             Some(format!(

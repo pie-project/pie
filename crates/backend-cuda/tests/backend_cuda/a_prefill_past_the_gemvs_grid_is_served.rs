@@ -8,7 +8,7 @@ use backend_cuda::{Boot, Lane, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{ParamSource, Trace};
+use poem_ir::{Trace};
 
 const TOP_K: u32 = 4;
 const WIDE: u32 = 16_400;
@@ -66,7 +66,6 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {

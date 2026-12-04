@@ -252,7 +252,7 @@ fn the_bonsai_flag_declares_three_width_keyed_sign_banks() {
         assert_eq!(w.dtype, Dtype::Bf16);
         // The artifact carries the signs, decoded from the GGUF's metadata at
         // import: nothing registers them at load.
-        assert!(matches!(w.source, poem::ParamSource::Checkpoint));
+        assert!(!w.name.is_empty());
     }
 }
 

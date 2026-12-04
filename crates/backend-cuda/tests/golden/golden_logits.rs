@@ -52,7 +52,7 @@ use backend_cuda::{Boot, Lane, Seated, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{ParamSource, Trace};
+use poem_ir::{Trace};
 
 const PAGE: u32 = 16;
 
@@ -152,7 +152,6 @@ fn seeded_planes(trace: &Trace) -> Vec<Seeded> {
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     // A packed plane's scales, biases and tensor scales are made with it
     // when the load quantizes it: the container holds none of their own.
@@ -360,7 +359,6 @@ fn estimate_fixture_bytes(trace: &Trace, encoded: bool) -> u64 {
     for param in trace
         .params
         .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
     {
         let elems: u64 = param
             .shape
@@ -487,7 +485,7 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
     // (packed codes, fp8) loads from a serving artifact alone: a load
     // converts nothing. Its artifact is imported from the seeded floats.
     let encoded = trace.params.iter().any(|param| {
-        param.source == ParamSource::Checkpoint
+        true
             && !matches!(
                 param.dtype,
                 Dtype::Bf16 | Dtype::F32 | Dtype::I64 | Dtype::I32
@@ -629,7 +627,6 @@ fn fixture_key(trace: &Trace, serving: bool) -> u64 {
     for param in trace
         .params
         .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
     {
         key = fnv_bytes(key, param.name.as_bytes());
         key = fnv_bytes(key, &[0]);

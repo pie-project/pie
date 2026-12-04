@@ -17,7 +17,7 @@ use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{LoadPlan, StorageTarget, compile, compile_streaming};
 use checkpoint::types::{ScaleForm, TensorId};
-use poem_ir::{Dtype, ParamSource, Trace};
+use poem_ir::{Dtype, Trace};
 
 use crate::device::Buffer;
 use crate::error::{Fault, Result};
@@ -152,34 +152,8 @@ fn build_adapter_banks(
     Ok((map, Some(zero_buf), tables))
 }
 
-fn banks(trace: &Trace, places: &[Place]) -> BTreeMap<String, Bank> {
-    trace
-        .params
-        .iter()
-        .zip(places)
-        .filter(|(param, _)| param.source == ParamSource::Registered)
-        .map(|(param, place)| {
-            let adapters =
-                u32::try_from(param.shape.first().copied().unwrap_or(0)).unwrap_or(u32::MAX);
-            let slot = if adapters == 0 {
-                0
-            } else {
-                place.bytes / u64::from(adapters)
-            };
-            let (rows, cols) = rectangle(param.shape.get(1..).unwrap_or(&[]));
-            (
-                param.name.clone(),
-                Bank {
-                    offset: place.offset,
-                    adapters,
-                    slot,
-                    rows,
-                    cols,
-                    elem: poem_compiler::arena::elem_bytes(param.dtype).unwrap_or(0),
-                },
-            )
-        })
-        .collect()
+fn banks(_trace: &Trace, _places: &[Place]) -> BTreeMap<String, Bank> {
+    BTreeMap::new()
 }
 
 pub fn device_demand(trace: &Trace) -> Result<u64> {
@@ -294,7 +268,7 @@ fn restore_from_checkpoint(
     let mut device_params = Vec::with_capacity(places.len());
     for (param, place) in places.iter().enumerate() {
         if place.reserved == 0
-            || trace.params.get(param).map(|p| p.source) != Some(ParamSource::Checkpoint)
+            || trace.params.get(param).is_none()
         {
             continue;
         }
@@ -843,7 +817,7 @@ impl Weights {
         let mut table = Vec::with_capacity(places.len());
         let mut decoded: Vec<Buffer> = Vec::new();
         for (at, place) in places.iter().enumerate() {
-            if !landed[at] && trace.params[at].source == ParamSource::Checkpoint {
+            if !landed[at] {
                 return Err(Fault::Param {
                     name: trace.params[at].name.clone(),
                     why: "is a plan param the load contract never published",
@@ -1696,7 +1670,7 @@ impl Weights {
         }
         if cfg!(feature = "rocm")
             && trace.params.iter().any(|param| {
-                param.source == ParamSource::Checkpoint
+                true
                     && !matches!(param.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
             })
         {
@@ -1725,7 +1699,7 @@ impl Weights {
             .iter()
             .zip(&self.places)
             .map(|(param, place)| {
-                (param.source == ParamSource::Checkpoint && place.reserved > 0).then_some(Held {
+                (place.reserved > 0).then_some(Held {
                     name: &param.name,
                     shape: &param.shape,
                     bytes: place.bytes,

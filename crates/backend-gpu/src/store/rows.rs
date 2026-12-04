@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use crate::kernels_slang::Tensor;
 use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape};
 use poem_compiler::chunk::{ChunkRecipe, WeightKind as RecipeKind};
-use poem_ir::{Def, Dtype, Gather, Operands, Operation, ParamSource, Trace};
+use poem_ir::{Def, Dtype, Gather, Operands, Operation, Trace};
 
 use crate::backend::{Buffer as _, Context as _, Frame as _, GpuApi, Pending as _};
 use crate::error::{Fault, Result};
@@ -62,7 +62,6 @@ pub fn streamed(trace: &Trace) -> Vec<usize> {
         if !matches!(classes[at], Residency::Rows(_))
             || param.dtype != Dtype::Bf16
             || param.shape.len() != 2
-            || param.source != ParamSource::Checkpoint
         {
             continue;
         }

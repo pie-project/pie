@@ -28,7 +28,6 @@ fn mlp(hidden: u64, inner: u64, out: u64) -> (poem_ir::Trace, usize, usize) {
             shape: vec![rows, cols],
             shard: Split::Inferred,
             dtype: Dtype::Bf16,
-            source: Default::default(),
             layout: Default::default(),
             placement: Default::default(),
             experts: None,

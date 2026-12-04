@@ -1,6 +1,6 @@
 //! Host-only: fallback launcher for `kernels/cuda/linear/lora.cu` (owned by
 //! `kernels/cuda/linear/linear.poem` `fused.lora_shrink_expand`), plus uncovered
-//! `Def::Bank(AdapterBundle)` `Linear::IndexedMatmul` (`bank_select`) and
+//! `Def::Bank(Adapter)` `Linear::IndexedMatmul` (`bank_select`) and
 //! `Gather::Rows` (`bank_gather`) reference floor kernels.
 
 use crate::kernels_cuda::error::Error;
@@ -140,7 +140,7 @@ pub fn correct(
     )
 }
 
-/// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(AdapterBundle)`.
+/// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(Adapter)`.
 pub fn bank_select(
     ctx: &Ctx,
     x: Tensor,
@@ -163,7 +163,7 @@ pub fn bank_select(
         OP,
         Fire::at(kernel(
             LORA,
-            &format!("::pie::linear::lora_bank_select<{t}>"),
+            &format!("::pie::linear::bank_select<{t}>"),
         ))
         .apply(Launch::grid(
             [out_width.div_ceil(BLOCK), rows, 1],
@@ -181,7 +181,7 @@ pub fn bank_select(
     )
 }
 
-/// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(AdapterBundle)`.
+/// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(Adapter)`.
 pub fn bank_gather(
     ctx: &Ctx,
     bank: Tensor,
@@ -201,7 +201,7 @@ pub fn bank_gather(
         OP,
         Fire::at(kernel(
             LORA,
-            &format!("::pie::linear::lora_bank_gather<{t}>"),
+            &format!("::pie::linear::bank_gather<{t}>"),
         ))
         .apply(Launch::grid([width.div_ceil(BLOCK), rows, 1], [BLOCK, 1, 1])),
         &[routes.arg(), bank.arg(), y_out.arg(), width_i.arg(), ctx.stage()],

@@ -65,7 +65,7 @@ pub fn correct(
     )
 }
 
-/// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(AdapterBundle)`.
+/// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(Adapter)`.
 pub fn bank_select(
     ctx: &Ctx<'_>,
     x: Tensor,
@@ -76,9 +76,9 @@ pub fn bank_select(
     const OP: &str = "linear.indexed_matmul";
 
     let entry = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => "lora_bank_select_bf16",
-        F16 => "lora_bank_select_f16",
-        F32 => "lora_bank_select_f32",
+        Bf16 => "bank_select_bf16",
+        F16 => "bank_select_f16",
+        F32 => "bank_select_f32",
     });
     let rows = nonzero(OP, "rows", x.rows)?;
     let in_width = nonzero(OP, "in_width", x.width)?;
@@ -97,7 +97,7 @@ pub fn bank_select(
     )
 }
 
-/// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(AdapterBundle)` (IA3 / DoRA scale).
+/// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(Adapter)` (IA3 / DoRA scale).
 pub fn bank_gather(
     ctx: &Ctx<'_>,
     table: Tensor,
@@ -107,9 +107,9 @@ pub fn bank_gather(
     const OP: &str = "gather.rows";
 
     let entry = dtype_dispatch!(OP, y.dtype, {
-        Bf16 => "lora_bank_gather_bf16",
-        F16 => "lora_bank_gather_f16",
-        F32 => "lora_bank_gather_f32",
+        Bf16 => "bank_gather_bf16",
+        F16 => "bank_gather_f16",
+        F32 => "bank_gather_f32",
     });
     let rows = nonzero(OP, "rows", y.rows)?;
     let width = nonzero(OP, "width", y.width)?;

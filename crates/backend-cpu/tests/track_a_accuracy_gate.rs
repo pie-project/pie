@@ -20,7 +20,7 @@ use common::{
 };
 use engine::wire::{ShardCoord, ShardHandshake, ShardLoadPlan};
 use poem::{
-    Dtype, ForwardHybrid, Input, ParamSource, Platform, Split, StateRows, Trace, Weight, ops,
+    Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weight, ops,
 };
 use poem_compiler::project::{MeshPlan, find_cut_forbidden_intervals, project_all_stages};
 use poem_ir::{GluAct, Turn};
@@ -85,7 +85,6 @@ fn write_canonical_zt(
     let mut params: Vec<_> = whole_trace
         .params
         .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
         .collect();
     params.sort_by(|a, b| a.name.cmp(&b.name));
     for param in params {
@@ -109,7 +108,6 @@ fn zt_recipe_weights(zt_path: &Path, whole_trace: &Trace, tp_rank: u32, tp_world
     for param in whole_trace
         .params
         .iter()
-        .filter(|p| p.source == ParamSource::Checkpoint)
     {
         let loc = src.tensor(&param.name).unwrap().locate().unwrap();
         let cut = match &param.shard {

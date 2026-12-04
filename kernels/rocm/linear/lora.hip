@@ -64,7 +64,7 @@ __global__ void lora_combine(const i32* __restrict__ routes, const T* __restrict
 }
 
 template <class T>
-__global__ void lora_bank_select(const i32* __restrict__ routes, const T* __restrict__ x,
+__global__ void bank_select(const i32* __restrict__ routes, const T* __restrict__ x,
                                  const u64* __restrict__ bank_ptrs, T* __restrict__ y_out,
                                  int in_width, int out_width, const u32* __restrict__ win) {
     const int row = blockIdx.y;
@@ -90,7 +90,7 @@ __global__ void lora_bank_select(const i32* __restrict__ routes, const T* __rest
 }
 
 template <class T>
-__global__ void lora_bank_gather(const i32* __restrict__ routes, const u64* __restrict__ bank_ptrs,
+__global__ void bank_gather(const i32* __restrict__ routes, const u64* __restrict__ bank_ptrs,
                                  T* __restrict__ y_out, int width, const u32* __restrict__ win) {
     const int row = blockIdx.y;
     const Window window{win};

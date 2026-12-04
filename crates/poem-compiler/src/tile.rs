@@ -69,7 +69,7 @@ fn tiles(trace: &Trace) -> Vec<u32> {
 mod tests {
     use super::*;
     use crate::fixture::{Build, act};
-    use poem_ir::{Dim, Guard, Param, ParamSource, Split, Ty};
+    use poem_ir::{Dim, Guard, Param, Split, Ty};
 
     fn u4_matmul_trace(n: u64, k: u64, shard: Split) -> Trace {
         let mut b = Build::new();
@@ -78,7 +78,6 @@ mod tests {
             name: "w".into(),
             dtype: Dtype::U4g64,
             shape: vec![n, k],
-            source: ParamSource::Checkpoint,
             shard,
             layout: Default::default(),
             placement: Default::default(),

@@ -267,7 +267,7 @@ pub(crate) fn corrected_classes(trace: &Trace, compiled: &CompiledModel) -> poem
                 Some(Def::Bank(b)) => trace
                     .banks
                     .get(*b as usize)
-                    .is_some_and(|bank| bank.kind == BankKind::AdapterBundle),
+                    .is_some_and(|bank| bank.kind == BankKind::Adapter),
                 _ => false,
             }
         })

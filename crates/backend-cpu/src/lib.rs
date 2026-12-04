@@ -142,7 +142,7 @@ pub fn weights_from_zt(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
     let mut weight_bytes = 0u64;
 
     for param in &trace.params {
-        if param.source != poem_ir::ParamSource::Checkpoint || decoded.contains_key(&param.name) {
+        if decoded.contains_key(&param.name) {
             continue;
         }
         let tensor = src.tensor(&param.name).map_err(|e| {
@@ -632,7 +632,6 @@ impl Backend for CpuBackend {
                                 .trace
                                 .params
                                 .iter()
-                                .filter(|p| p.source == poem_ir::ParamSource::Checkpoint)
                                 .map(|p| checkpoint::stream::ParamSliceRequest {
                                     name: p.name.clone(),
                                     block_group: 1,

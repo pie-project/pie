@@ -12,7 +12,7 @@ use checkpoint::contract::ModelContract;
 use engine::chunk::Evacuation;
 use poem::{Dtype, Request};
 use poem_compiler::Budget;
-use poem_ir::{ParamSource, Trace};
+use poem_ir::{Trace};
 
 pub const PAGE: u32 = 16;
 pub const CONTEXT: u32 = 256;
@@ -66,7 +66,6 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     let made: std::collections::BTreeSet<String> = planes
         .iter()
@@ -204,7 +203,7 @@ pub fn fixture_deployed(
     );
     std::fs::create_dir_all(&dir).expect("the fixture dir");
     let encoded = trace.params.iter().any(|param| {
-        param.source == ParamSource::Checkpoint
+        true
             && !matches!(
                 param.dtype,
                 Dtype::Bf16 | Dtype::F32 | Dtype::I64 | Dtype::I32

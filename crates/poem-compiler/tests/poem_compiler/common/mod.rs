@@ -3,7 +3,7 @@ use poem_compiler::{
     Budget, Budgets, CompiledModel, DeviceProfile, Error, PATCH_LATTICE_FLOOR, PatchLadder,
     VoxelLadder, compile_axes,
 };
-use poem_ir::{ParamSource, RowAxis, Trace, Ty};
+use poem_ir::{RowAxis, Trace, Ty};
 
 pub const PLATFORMS: [Platform; 4] = [
     Platform::Cuda,
@@ -13,20 +13,22 @@ pub const PLATFORMS: [Platform; 4] = [
 ];
 
 pub fn budgets_for(trace: &Trace) -> Budget {
-    let seats = trace
-        .params
+    let max_adapters = if trace
+        .banks
         .iter()
-        .filter(|param| param.source == ParamSource::Registered)
-        .map(|param| param.shape.first().copied().unwrap_or(0))
-        .min()
-        .unwrap_or(0);
+        .any(|b| b.kind == poem_ir::BankKind::Adapter)
+    {
+        8
+    } else {
+        0
+    };
     Budget {
         max_lanes: 256,
         max_tokens: 8192,
         buckets: vec![
             1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
         ],
-        max_adapters: u32::try_from(seats).unwrap_or(u32::MAX),
+        max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
     }
 }

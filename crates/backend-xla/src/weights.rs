@@ -15,7 +15,7 @@ use checkpoint::file::zt;
 use checkpoint::plan::{LoadPlan, StorageTarget, compile_streaming};
 use checkpoint::serving::Stamp;
 use checkpoint::types::{BackendKind, ScaleForm, TensorId};
-use poem_ir::{Dtype, ParamSource, Trace};
+use poem_ir::{Dtype, Trace};
 
 use crate::chip::{Engine, Mxfp4Prescale};
 use crate::device::Device;
@@ -62,43 +62,22 @@ struct AdapterBank {
     elem: u64,
 }
 
-/// The model's adapter banks (`Trace::banks`, falling back to legacy registered params), by name.
+/// The model's adapter banks (`Trace::banks`), by name.
 fn adapter_banks(trace: &Trace) -> BTreeMap<String, AdapterBank> {
-    if !trace.banks.is_empty() {
-        return trace
-            .banks
-            .iter()
-            .filter(|b| b.kind == poem_ir::BankKind::AdapterBundle)
-            .map(|b| {
-                let (rows, cols) = match b.shape.as_slice() {
-                    [dim] => (1, *dim),
-                    other => rectangle(other),
-                };
-                let elem = poem_compiler::arena::elem_bytes(b.dtype).unwrap_or(0);
-                (
-                    b.name.clone(),
-                    AdapterBank {
-                        slot: b.shape.iter().product::<u64>() * elem,
-                        rows,
-                        cols,
-                        elem,
-                    },
-                )
-            })
-            .collect();
-    }
     trace
-        .params
+        .banks
         .iter()
-        .filter(|p| p.source == ParamSource::Registered)
-        .map(|p| {
-            let plane = p.shape.get(1..).unwrap_or(&[]);
-            let (rows, cols) = rectangle(plane);
-            let elem = poem_compiler::arena::elem_bytes(p.dtype).unwrap_or(0);
+        .filter(|b| b.kind == poem_ir::BankKind::Adapter)
+        .map(|b| {
+            let (rows, cols) = match b.shape.as_slice() {
+                [dim] => (1, *dim),
+                other => rectangle(other),
+            };
+            let elem = poem_compiler::arena::elem_bytes(b.dtype).unwrap_or(0);
             (
-                p.name.clone(),
+                b.name.clone(),
                 AdapterBank {
-                    slot: plane.iter().product::<u64>() * elem,
+                    slot: b.shape.iter().product::<u64>() * elem,
                     rows,
                     cols,
                     elem,
@@ -223,12 +202,7 @@ impl Weights {
         let sizes: Vec<u64> = trace
             .params
             .iter()
-            .map(|p| match p.source {
-                // An adapter bank's planes land in the pool's `Adapter`
-                // slots at the bind that carries them: no buffer of its own.
-                ParamSource::Registered => Ok(0),
-                _ => plane_bytes(&p.name, p.dtype, &p.shape),
-            })
+            .map(|p| plane_bytes(&p.name, p.dtype, &p.shape))
             .collect::<Result<_>>()?;
         // A streamed plane lands in the pool, not as a buffer of its own.
         let total: u64 = sizes
@@ -375,13 +349,6 @@ impl Weights {
                     rows: u32::try_from(rows).unwrap_or(u32::MAX),
                     width: u32::try_from(width).unwrap_or(u32::MAX),
                 }))));
-                gemm_table.push(None);
-                continue;
-            }
-            if param.source == ParamSource::Registered {
-                // An adapter bank: its planes lie in the pool's `Adapter`
-                // slots and a fire gathers its own adapters' planes there.
-                table.push(None);
                 gemm_table.push(None);
                 continue;
             }
@@ -712,9 +679,6 @@ fn gemm_only(
     }
     out.retain(|&p| {
         let param = &trace.params[p];
-        if param.source == ParamSource::Registered {
-            return false;
-        }
         if other.contains(&p) {
             if !banks.contains(&p) && param.dtype == Dtype::Bf16 && param.shape.len() == 2 {
                 tied.insert(p);
@@ -790,7 +754,6 @@ fn routed_dense(
         let param = &trace.params[p];
         !other.contains(&p)
             && !banks.contains(&p)
-            && param.source != ParamSource::Registered
             && param.shape.len() >= 3
             && matches!(
                 param.dtype,
@@ -889,7 +852,6 @@ fn gather_only(
             && !param.shape[1].is_multiple_of(128)
             && matches!(param.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32);
         !other.contains(&p)
-            && param.source != ParamSource::Registered
             && (dense
                 || codes.contains(&p)
                     && matches!(
@@ -1191,12 +1153,7 @@ impl Weights {
         let sizes: Vec<u64> = trace
             .params
             .iter()
-            .map(|p| match p.source {
-                // An adapter bank's planes land in the pool's `Adapter`
-                // slots at the bind that carries them: no buffer of its own.
-                ParamSource::Registered => Ok(0),
-                _ => plane_bytes(&p.name, p.dtype, &p.shape),
-            })
+            .map(|p| plane_bytes(&p.name, p.dtype, &p.shape))
             .collect::<Result<_>>()?;
         let mut pairings: BTreeMap<usize, Pairing> = BTreeMap::new();
         for (at, param) in trace.params.iter().enumerate() {
@@ -1291,11 +1248,6 @@ impl Weights {
         let mut table = Vec::with_capacity(trace.params.len());
         let mut gemm_table = Vec::with_capacity(trace.params.len());
         for at in 0..trace.params.len() {
-            if trace.params[at].source == ParamSource::Registered {
-                table.push(None);
-                gemm_table.push(None);
-                continue;
-            }
             let dense = |at: usize| -> Tensor {
                 let p = &trace.params[at];
                 let (rows, width) = match folded.get(&at) {

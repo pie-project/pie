@@ -133,13 +133,13 @@ fn adapter_planes(tag: &str) -> BTreeMap<String, Vec<f32>> {
     let specs: &[(&str, usize, bool)] = &[
         ("layers.0.q.lora_a", RANK * HIDDEN, false),
         ("layers.0.q.lora_b", HIDDEN * RANK, false),
-        ("layers.0.q.lora_scale", HIDDEN, true),
+        ("layers.0.q.scale", HIDDEN, true),
         ("layers.0.o.lora_a", RANK * HIDDEN, false),
         ("layers.0.o.lora_b", HIDDEN * RANK, false),
-        ("layers.0.up.lora_scale", INTER, true),
+        ("layers.0.up.scale", INTER, true),
         ("layers.0.down.lora_a", RANK * INTER, false),
         ("layers.0.down.lora_b", HIDDEN * RANK, false),
-        ("layers.0.down.lora_scale", HIDDEN, true),
+        ("layers.0.down.scale", HIDDEN, true),
     ];
     specs
         .iter()

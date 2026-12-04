@@ -9,7 +9,7 @@ use checkpoint::executor::sink::MemorySink;
 use checkpoint::file::read::parse_metadata;
 use checkpoint::plan::{StorageTarget, compile_streaming};
 use checkpoint::types::BackendKind;
-use poem::{Dtype, Param, ParamSource, Platform, Split};
+use poem::{Dtype, Param, Platform, Split};
 
 const RANKS: u32 = 4;
 const EXPERTS: usize = 2;
@@ -66,7 +66,6 @@ fn params() -> Vec<Param> {
         shape,
         shard,
         dtype,
-        source: ParamSource::Checkpoint,
         layout: Default::default(),
         placement: Default::default(),
         experts: None,

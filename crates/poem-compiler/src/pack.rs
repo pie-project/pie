@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use poem::Join;
 use poem_ir::{
     Def, Dim, Elemwise, Gather, Linear, Node, Operands, Operation, Param, ParamLayout,
-    ParamPlacement, ParamSource, Split, Trace, Ty, ValueDecl, ValueId,
+    ParamPlacement, Split, Trace, Ty, ValueDecl, ValueId,
 };
 
 /// The joins [`pack`] makes of `trace`, in the order it makes them.
@@ -173,8 +173,7 @@ fn leg(param: &Param) -> bool {
 /// A checkpoint weight on the device in its natural order, its dataflow
 /// cutting it along `along` (a routed bank's rows are its axis 1).
 fn leg_along(param: &Param, along: u32) -> bool {
-    param.source == ParamSource::Checkpoint
-        && param.placement == ParamPlacement::Device
+    param.placement == ParamPlacement::Device
         && param.layout == ParamLayout::Natural
         && param.experts.is_none()
         && matches!(&param.shard, Split::Cut { axis, .. } if *axis == along)

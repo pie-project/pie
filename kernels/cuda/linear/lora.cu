@@ -93,9 +93,9 @@ __global__ void lora_combine(
     }
 }
 
-// Uncovered fallback for `Linear::MoeSelect` over a 2D `Def::Bank(AdapterBundle)`.
+// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(Adapter)`.
 template <class T>
-__global__ void lora_bank_select(
+__global__ void bank_select(
     const i32* __restrict__ routes,
     const T* __restrict__ x,
     const u64* __restrict__ bank_ptrs,
@@ -130,10 +130,10 @@ __global__ void lora_bank_select(
     }
 }
 
-// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(AdapterBundle)`
+// Uncovered fallback for `Gather::Rows` over a 1D `Def::Bank(Adapter)`
 // (IA3 / DoRA per-channel magnitude vector).
 template <class T>
-__global__ void lora_bank_gather(
+__global__ void bank_gather(
     const i32* __restrict__ routes,
     const u64* __restrict__ bank_ptrs,
     T* __restrict__ y_out,

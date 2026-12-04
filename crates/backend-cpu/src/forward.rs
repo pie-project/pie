@@ -32,7 +32,7 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::{
     Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, Guard, Linear, Operands,
-    Operation, ParamSource, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty,
+    Operation, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty,
     ValueId,
 };
 
@@ -553,9 +553,8 @@ impl Forward {
             let param = &trace.params[p as usize];
             let rows = *param.shape.first().unwrap_or(&1) as usize;
             let each: usize = param.shape.iter().skip(1).product::<u64>() as usize;
-            let v = match (param.source, param.experts) {
-                (ParamSource::Registered, _) => vec![0.0; rows * each],
-                (ParamSource::Checkpoint, None) => match &param.shard {
+            let v = match param.experts {
+                None => match &param.shard {
                     Split::Cut {
                         axis,
                         segments,
@@ -575,7 +574,7 @@ impl Forward {
                     }
                     _ => plane(&param.name, rows * each),
                 },
-                (ParamSource::Checkpoint, Some(cut)) => {
+                Some(cut) => {
                     // Support BOTH EP-only and simultaneous EP + TP on expert banks!
                     let expert_slice_vals: Vec<f32> = match &param.shard {
                         Split::Cut {
@@ -2493,7 +2492,6 @@ mod tests {
             name: "embed".into(),
             shape: vec![4, w],
             dtype: Dtype::Bf16,
-            source: ParamSource::Checkpoint,
             shard: Split::Replicated,
             layout: ParamLayout::Natural,
             placement: ParamPlacement::Device,

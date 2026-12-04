@@ -5,7 +5,7 @@
 
 load("//lib/attn.poem", "attend_mla", "index_rope")
 load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", _lora = "lora")
+load("//lib/peft.poem", "lora")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
@@ -198,7 +198,7 @@ def indexer(c, proj, w, keys):
 
     return module(s, forward)
 
-def attention(c, proj, latent_dt, kv, ix = None, lora = False):
+def attention(c, proj, latent_dt, kv, ix = None, adapted = False):
     """Latent attention, its projections in `proj`, its latent up-projection in
     `latent_dt`, its latent rows the state `kv`; `ix` ranks its keys, or with
     none it reuses the last ranking."""
@@ -214,7 +214,7 @@ def attention(c, proj, latent_dt, kv, ix = None, lora = False):
         kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, proj),
         kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
         kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), latent_dt),
-        o_proj = _lora(o_proj) if lora else o_proj,
+        o_proj = lora(o_proj) if adapted else o_proj,
         kv = kv,
         indexer = ix,
     )
@@ -308,7 +308,7 @@ def decoder_layer(l, c, experts, top_k, w, proj, dense_dt, experts_dt, kv, keys)
     ix = indexer(c, proj, w, keys) if keys != None else None
     mlp = swiglu(c.hidden, c.dense_inter, dense_dt) if l < c.dense_layers else moe(c, experts, top_k, w, proj, experts_dt)
     s = struct(
-        attn = attention(c, proj, w, kv, ix = ix, lora = True),
+        attn = attention(c, proj, w, kv, ix = ix, adapted = True),
         attn_norm = rmsnorm(c.hidden, w, eps = c.norm_eps),
         mlp_norm = rmsnorm(c.hidden, w, eps = c.norm_eps),
         mlp = mlp,

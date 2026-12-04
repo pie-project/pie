@@ -145,7 +145,6 @@ pub fn mxfp8_rows(trace: &Trace) -> Vec<usize> {
         if !matches!(classes[at], Residency::Rows(_))
             || param.dtype != Dtype::E4m3
             || param.shape.len() != 2
-            || param.source != poem_ir::ParamSource::Checkpoint
         {
             continue;
         }
@@ -153,7 +152,7 @@ pub fn mxfp8_rows(trace: &Trace) -> Vec<usize> {
             q != at
                 && lead[q] == at
                 && trace.params[q].dtype == Dtype::E8m0
-                && trace.params[q].source == poem_ir::ParamSource::Checkpoint
+                && true
                 && trace.params[q].shape.first() == param.shape.first()
         }) else {
             continue;
@@ -194,7 +193,6 @@ fn token_rows(trace: &Trace) -> Vec<usize> {
                     Dtype::Bf16 | Dtype::U4g64 | Dtype::U4g32 | Dtype::U8g64
                 )
                 && param.shape.len() == 2
-                && param.source == poem_ir::ParamSource::Checkpoint
                 && read_only_by(trace, at, |op| {
                     matches!(op, Operation::Gather(Gather::Embed {
                         weights: None,
@@ -213,7 +211,7 @@ fn token_rows(trace: &Trace) -> Vec<usize> {
                 && tables.contains(&lead[at])
                 && trace.params[lead[at]].dtype != Dtype::Bf16
                 && matches!(classes[at], Residency::Rows(_))
-                && trace.params[at].source == poem_ir::ParamSource::Checkpoint
+                && true
         })
         .collect();
     tables.extend(companions);
@@ -253,7 +251,6 @@ pub fn streamed_experts(trace: &Trace) -> Vec<usize> {
         let param = &trace.params[at];
         matches!(classes[at], Residency::Expert(_))
             && param.shape.len() >= 2
-            && param.source == poem_ir::ParamSource::Checkpoint
     };
     let mut banks: Vec<usize> = (0..trace.params.len())
         .filter(|&at| {

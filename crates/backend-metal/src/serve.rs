@@ -425,7 +425,7 @@ pub struct Shell {
     corrected: poem_ir::ClassSet,
     adapter_fact: Option<u32>,
     /// The adapters instances landed in `Adapter` slots, keyed by monotonic id
-    /// so freed `CleanBacked` slots can never alias another adapter.
+    /// so freed reloadable slots can never alias another adapter.
     landings: BTreeMap<u64, Landing>,
     active_landings: BTreeMap<u32, u64>,
     held_landing: BTreeMap<engine::InstanceId, u64>,
@@ -922,7 +922,7 @@ impl Classes {
                     Some(Def::Bank(b)) => trace
                         .banks
                         .get(*b as usize)
-                        .is_some_and(|bank| bank.kind == BankKind::AdapterBundle),
+                        .is_some_and(|bank| bank.kind == BankKind::Adapter),
                     _ => false,
                 }
             })
@@ -3901,7 +3901,7 @@ fn span_host(pools: &Pools, at: u64, bytes: u64) -> Result<Vec<(u64, u64, std::p
 }
 
 /// An adapter landed in `Adapter` slots: its id, its slot refs, its clean host
-/// planes copy (for `CleanBacked` re-upload on unpark), and the instances holding it.
+/// planes copy (for reloadable re-upload on unpark), and the instances holding it.
 #[derive(Debug, Clone)]
 struct Landing {
     id: u32,

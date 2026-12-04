@@ -18,7 +18,7 @@ use crate::common::fnv;
 use backend_cuda::{Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{ExecCapability, ParamSource, Trace, plan_consensus_digest};
+use poem_ir::{ExecCapability, Trace, plan_consensus_digest};
 
 const CEILING: u32 = 256;
 const OPS_ONLY: &str = "[compiler]\nsynth_regions = false\nsynth_anchors = false\n";
@@ -83,7 +83,6 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     let mut planes: Vec<_> = trace
         .params
         .iter()
-        .filter(|param| param.source == ParamSource::Checkpoint)
         .collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {

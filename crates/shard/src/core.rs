@@ -733,7 +733,6 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                         .trace
                         .params
                         .iter()
-                        .filter(|p| p.source == poem_ir::ParamSource::Checkpoint)
                         .map(|p| checkpoint::stream::ParamSliceRequest {
                             name: p.name.clone(),
                             block_group: 1,

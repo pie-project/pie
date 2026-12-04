@@ -1003,7 +1003,7 @@ fn try_bind_builtin(
                         if m.trace
                             .banks
                             .get(*b as usize)
-                            .is_some_and(|decl| decl.kind == poem_ir::BankKind::AdapterBundle)
+                            .is_some_and(|decl| decl.kind == poem_ir::BankKind::Adapter)
                 )
             };
             if !is_adapter_bank(bank_a) || !is_adapter_bank(bank_b) {

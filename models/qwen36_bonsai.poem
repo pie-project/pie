@@ -4,7 +4,7 @@
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/peft.poem", "lora_residual")
+load("//lib/peft.poem", "residual_lora")
 load("//lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_gated")
 load("//lib/rope.poem", "yarn")
@@ -200,7 +200,7 @@ def decoder_layer(l, c, proj, ba, kv_dt, bonsai, scaling):
             turn_in = (bonsai.hidden, c.bonsai_block),
             turn_out = (bonsai.ffn_down, c.bonsai_block),
         ),
-        lora = lora_residual(c.hidden),
+        lora = residual_lora(c.hidden),
     )
 
     def forward(s, y, inputs):

@@ -271,7 +271,7 @@ def decoder_layer(l, c, proj, experts, mlp_w, kv):
             rotary_dim = c.rotary_dim,
             qk_norm = "head" if c.qk_norm else None,
             biased = True,
-            lora = True,
+            adapted = True,
         ),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = dense_mlp(c, mlp_w) if l < c.dense_layers else moe_mlp(c, mlp_w, experts),

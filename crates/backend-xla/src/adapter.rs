@@ -142,7 +142,7 @@ impl Role {
         match self {
             Role::A => "lora_a",
             Role::B => "lora_b",
-            Role::Scale => "lora_scale",
+            Role::Scale => "scale",
         }
     }
 }

@@ -1327,7 +1327,7 @@ def checkpoints(m):
     }
 
     #[test]
-    fn lora_dora_and_ia3_preserve_base_checkpoint_paths_and_declare_clean_backed_banks() {
+    fn lora_dora_and_ia3_preserve_base_checkpoint_paths_and_declare_adapter_banks() {
         let src = r#"
 load("//lib/peft.poem", "lora", "dora", "ia3")
 
@@ -1411,14 +1411,14 @@ def checkpoints(m):
             "adapter weights must live in `trace.banks`, not `trace.params`"
         );
 
-        // Single-request CleanBacked AdapterBundle banks (no leading slot axis).
+        // Single-request reloadable Adapter banks (no leading slot axis).
         let expected_banks: &[(&str, &[u64])] = &[
             ("layers.0.q.lora_a", &[4, 16]),
             ("layers.0.q.lora_b", &[16, 4]),
-            ("layers.0.q.lora_scale", &[16]),
+            ("layers.0.q.scale", &[16]),
             ("layers.0.o.lora_a", &[4, 16]),
             ("layers.0.o.lora_b", &[16, 4]),
-            ("layers.0.up.lora_scale", &[32]),
+            ("layers.0.up.scale", &[32]),
         ];
         assert_eq!(trace.banks.len(), expected_banks.len());
         for (name, shape) in expected_banks {
@@ -1428,8 +1428,7 @@ def checkpoints(m):
                 .find(|b| b.name == *name)
                 .unwrap_or_else(|| panic!("missing bank `{name}`"));
             assert_eq!(bank.shape.as_slice(), *shape, "shape for `{name}`");
-            assert_eq!(bank.kind, poem_ir::BankKind::AdapterBundle);
-            assert_eq!(bank.unpin, poem_ir::UnpinMode::CleanBacked);
+            assert_eq!(bank.kind, poem_ir::BankKind::Adapter);
         }
 
         // Implicit `RuntimeInput::AdapterRoutes` is emitted without explicit model plumbing.
@@ -1460,7 +1459,7 @@ def checkpoints(m):
                 _ => false,
             })
             .count();
-        assert_eq!(scale_gathers, 2, "q.lora_scale + up.lora_scale");
+        assert_eq!(scale_gathers, 2, "q.scale + up.scale");
 
         // Checkpoint import succeeds with zero changes to base `checkpoints(m)` paths.
         let dir = tempfile::tempdir().unwrap();
