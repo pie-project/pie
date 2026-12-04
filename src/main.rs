@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    #[command(after_help = "Exit status 3 means a model did not fit in device memory at startup.")]
+    #[command(after_help = "Exit status 3 means a model did not fit within the startup memory allowance.")]
     Serve(ServeArgs),
 
     Run(ops::run::RunArgs),
