@@ -25,7 +25,7 @@ fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads() {
     for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
         let trace = row.trace(Platform::Cuda);
         for node in &trace.nodes {
-            let Operation::Linear(Linear::MoeSelect {
+            let Operation::Linear(Linear::IndexedMatmul {
                 x,
                 bank,
                 y,

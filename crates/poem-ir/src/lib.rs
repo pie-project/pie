@@ -3,6 +3,7 @@ extern crate self as poem_ir;
 pub mod canon;
 pub mod check;
 pub mod cover;
+pub mod decode;
 pub mod distributed;
 pub mod fact;
 pub mod guard;
@@ -34,18 +35,20 @@ pub use kernel::{
     StepPrepareSpec, TensorReq, WhenValue, plan_consensus_digest,
 };
 pub use operands::{Operands, Part, Slot};
-pub use ops::{
-    ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
-    ExternOp, GateActivation, GatedResidualAddMatch, Gather, GdnGatesMatch, GluAct, GluMatch,
-    GridRule, IndexScore, LayernormMatch, Linear, MropeForm, NormAxis, NormGateMatch, NormGateNext,
-    NormWeight, Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative, ResBlendMatch,
-    RmsnormGatedMatch, RmsnormMatch, RopeForm, RopeFreqs, RouteScore, Sampling, SinkMatch,
-    SinusoidMatch, Ssm, TapKind, TimePad, Turn, UnaryOp, VoxelSegment, Yarn, decode_add_bias,
+pub use decode::{
+    GatedResidualAddMatch, GdnGatesMatch, GluMatch, LayernormMatch, NormGateMatch, NormGateNext,
+    ResBlendMatch, RmsnormGatedMatch, RmsnormMatch, SinkMatch, SinusoidMatch, decode_add_bias,
     decode_gated_residual_add, decode_glu, decode_glu_prefix, decode_layernorm,
     decode_layernorm_prefix, decode_norm_gate, decode_norm_gate_prefix, decode_res_blend,
     decode_res_blend_prefix, decode_residual_add, decode_rmsnorm, decode_rmsnorm_gated,
     decode_rmsnorm_gated_prefix, decode_rmsnorm_ops_prefix, decode_rmsnorm_prefix, decode_sink,
     decode_sink_prefix, decode_sinusoid, decode_sinusoid_prefix, gdn_gates_of, gdn_gates_of_slices,
+};
+pub use ops::{
+    ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
+    ExternOp, GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis,
+    NormWeight, Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative, RopeForm,
+    RopeFreqs, RouteScore, Sampling, Ssm, TapKind, TimePad, Turn, UnaryOp, VoxelSegment, Yarn,
 };
 pub use poem_ir_macros::Op;
 pub use regime::{

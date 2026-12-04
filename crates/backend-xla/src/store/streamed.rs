@@ -202,7 +202,7 @@ fn param_of(trace: &Trace, v: poem_ir::ValueId) -> Option<usize> {
 /// A plain dense routed select: its bank.
 fn plain_select(op: &Linear) -> Option<poem_ir::ValueId> {
     match op {
-        Linear::MoeSelect {
+        Linear::IndexedMatmul {
             bank,
             bias: None,
             quantized: false,

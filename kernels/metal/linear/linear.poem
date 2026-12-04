@@ -134,7 +134,7 @@ def _metal_moe_combine(call, dev):
     )
 
 kernel(
-    "linear.moe_combine",
+    "linear.weighted_sum",
     target = "metal",
     stage = "pre",
     ins = ["routed", "weights", "shared"],

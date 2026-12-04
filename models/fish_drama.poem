@@ -170,10 +170,10 @@ def moe_mlp(c, n_experts, top_k, dense_dt, experts_dt):
             top_k,
             routing.softmax(),
         )
-        g = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        u = ops.linear.moe_matmul_select(x, s.up, routes, top_k)
+        g = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        u = ops.linear.indexed_matmul(x, s.up, routes, top_k)
         act = glu(g, gating.swiglu(), up = u)
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
 
     return module(s, forward)

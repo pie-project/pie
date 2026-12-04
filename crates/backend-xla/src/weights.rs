@@ -666,7 +666,7 @@ fn gemm_only(
     let mut other = std::collections::BTreeSet::new();
     let mut inputs = Vec::new();
     let fp8_bank = |op: &Linear| match op {
-        Linear::MoeSelect {
+        Linear::IndexedMatmul {
             bank,
             quantized: true,
             ..
@@ -693,7 +693,7 @@ fn gemm_only(
             ) => vec![*w],
             // A routed block-FP8 bank: its codes land `[K, E·N]` like a gemm
             // weight's (below), as the grouped-matmul kernel reads them.
-            Operation::Linear(op @ Linear::MoeSelect { .. }) => fp8_bank(op).into_iter().collect(),
+            Operation::Linear(op @ Linear::IndexedMatmul { .. }) => fp8_bank(op).into_iter().collect(),
             _ => Vec::new(),
         };
         for &v in &inputs {
@@ -768,7 +768,7 @@ fn routed_dense(
         inputs.clear();
         node.op.inputs(&mut inputs);
         let bank = match &node.op {
-            Operation::Linear(Linear::MoeSelect { bank, .. }) => vec![*bank],
+            Operation::Linear(Linear::IndexedMatmul { bank, .. }) => vec![*bank],
             Operation::Linear(Linear::MatmulGrouped { w, .. }) => vec![*w],
             _ => Vec::new(),
         };

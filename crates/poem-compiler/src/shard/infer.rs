@@ -193,8 +193,8 @@ struct Reading<'t> {
     tied: BTreeSet<usize>,
     /// Products whose output is the logits.
     logits: BTreeSet<usize>,
-    /// 2D adapter banks whose `MoeSelect` output feeds another `Def::Bank`
-    /// `MoeSelect` (LoRA shrink `lora_a`): never initiates a column split on
+    /// 2D adapter banks whose `IndexedMatmul` output feeds another `Def::Bank`
+    /// `IndexedMatmul` (LoRA shrink `lora_a`): never initiates a column split on
     /// its narrow bottleneck `rank` axis.
     bottleneck_banks: BTreeSet<usize>,
     /// Pre-parsed op trees, inputs, outputs, and rules (constant across walks).
@@ -244,11 +244,11 @@ impl<'t> Reading<'t> {
                 logical[idx] = dims;
             }
         }
-        // Any 2D Def::Bank whose MoeSelect output is directly consumed by
-        // another 2D Def::Bank MoeSelect is a LoRA shrink bottleneck (`lora_a`).
+        // Any 2D Def::Bank whose IndexedMatmul output is directly consumed by
+        // another 2D Def::Bank IndexedMatmul is a LoRA shrink bottleneck (`lora_a`).
         let mut bank_select_inputs = BTreeSet::new();
         for node in &trace.nodes {
-            if let Operation::Linear(poem_ir::Linear::MoeSelect { x, bank, .. }) = &node.op
+            if let Operation::Linear(poem_ir::Linear::IndexedMatmul { x, bank, .. }) = &node.op
                 && rules::is_2d_bank(trace, *bank)
             {
                 bank_select_inputs.insert(*x);
@@ -256,7 +256,7 @@ impl<'t> Reading<'t> {
         }
         let mut bottleneck_banks = BTreeSet::new();
         for node in &trace.nodes {
-            if let Operation::Linear(poem_ir::Linear::MoeSelect { bank, y, .. }) = &node.op
+            if let Operation::Linear(poem_ir::Linear::IndexedMatmul { bank, y, .. }) = &node.op
                 && rules::is_2d_bank(trace, *bank)
                 && bank_select_inputs.contains(y)
                 && let Def::Bank(b) = trace.values[bank.0 as usize].def
@@ -588,7 +588,7 @@ impl<'r, 't> Walk<'r, 't> {
             _ => None,
         };
         let keep_partial_bank_select = match op {
-            Operation::Linear(poem_ir::Linear::MoeSelect {
+            Operation::Linear(poem_ir::Linear::IndexedMatmul {
                 x,
                 bank,
                 bias: None,

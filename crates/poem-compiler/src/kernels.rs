@@ -1900,7 +1900,7 @@ mod tests {
                         call.attrs.insert("experts".into(), BoundAttr::U32(64));
                         call.attrs.insert("top_k".into(), BoundAttr::U32(4));
                     }
-                    "linear.moe_combine" => {
+                    "linear.weighted_sum" => {
                         call.dtypes.remove("shared");
                         call.rows.remove("shared");
                         call.cols.remove("shared");
@@ -1909,7 +1909,7 @@ mod tests {
                         set_slot(&mut call, "y", Dtype::Bf16, 16, 256);
                         call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
                     }
-                    "linear.moe_select" => {
+                    "linear.indexed_matmul" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 256);
                         set_slot(&mut call, "bank", Dtype::Bf16, 8, 128 * 256);
                         set_slot(&mut call, "routes", Dtype::I32, 16, 4);
@@ -4732,7 +4732,7 @@ kernel(
 
         // 6. linear.moe_combine (vec8 PDL, scalar, sum_add)
         let mut mc_vec8 = CallSnapshot {
-            symbol: "linear.moe_combine".into(),
+            symbol: "linear.weighted_sum".into(),
             bucket_rows: 8,
             ..Default::default()
         };
@@ -4744,7 +4744,7 @@ kernel(
             .insert("aligned16".into(), BoundAttr::Bool(true));
         mc_vec8.tuning.insert("pdl".into(), BoundAttr::Bool(true));
         assert_launch(
-            "linear.moe_combine",
+            "linear.weighted_sum",
             &mc_vec8,
             "::pie::linear::moe_weighted_sum_vec8<::pie::bf16>",
             true,
@@ -4754,13 +4754,13 @@ kernel(
             .attrs
             .insert("aligned16".into(), BoundAttr::Bool(false));
         assert_launch(
-            "linear.moe_combine",
+            "linear.weighted_sum",
             &mc_scalar,
             "::pie::linear::moe_weighted_sum<::pie::bf16>",
             false,
         );
         let mut mc_add = CallSnapshot {
-            symbol: "linear.moe_combine".into(),
+            symbol: "linear.weighted_sum".into(),
             bucket_rows: 8,
             ..Default::default()
         };
@@ -4771,7 +4771,7 @@ kernel(
             .attrs
             .insert("aligned16".into(), BoundAttr::Bool(false));
         assert_launch(
-            "linear.moe_combine",
+            "linear.weighted_sum",
             &mc_add,
             "::pie::linear::moe_sum_add<::pie::bf16>",
             false,
@@ -4780,7 +4780,7 @@ kernel(
         // 7. linear.moe_select (by_token and by_route with PDL)
         for (x_rows, form) in [(4u32, "by_token"), (16u32, "by_route")] {
             let mut ms = CallSnapshot {
-                symbol: "linear.moe_select".into(),
+                symbol: "linear.indexed_matmul".into(),
                 bucket_rows: 4,
                 ..Default::default()
             };
@@ -4790,7 +4790,7 @@ kernel(
             set_slot(&mut ms, "y", Dtype::Bf16, 16, 256);
             ms.tuning.insert("pdl".into(), BoundAttr::Bool(true));
             assert_launch(
-                "linear.moe_select",
+                "linear.indexed_matmul",
                 &ms,
                 &format!("::pie::linear::moe_matmul_select_gemv_{form}<::pie::bf16, 4>"),
                 true,

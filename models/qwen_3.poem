@@ -1146,9 +1146,9 @@ def routed_moe(c, experts, top_k, experts_dt, proj_dt, gate_dt):
 
     def forward(s, x):
         routes, weights = ops.linear.moe_route(s.router(x), experts, top_k, routing.softmax())
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, routes, top_k), weights)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, top_k), weights)
         return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
 
     return module(s, forward)

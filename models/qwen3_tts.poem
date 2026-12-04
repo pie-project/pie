@@ -460,7 +460,7 @@ def model(c, deploy):
         r = s.route(pred_arm.tokens())
         py = s.predictor(pred_arm, py)
         head, _ = ops.linear.moe_route(r, c.pred_heads, 1, routing.softmax())
-        logits = ops.linear.moe_matmul_select(py, s.books_head, head, 1)
+        logits = ops.linear.indexed_matmul(py, s.books_head, head, 1)
         logits = ops.gather.gather_rows(logits, pred_arm.readout_rows())
         output("logits", logits)
 

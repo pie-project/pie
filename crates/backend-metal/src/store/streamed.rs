@@ -261,7 +261,7 @@ pub fn streamed_experts(trace: &Trace) -> Vec<usize> {
             expert(at)
                 && (dtype == poem_ir::Dtype::Bf16 || tabled_codes(dtype))
                 && read_only_by(trace, at, |op| match op {
-                    Operation::Linear(Linear::MoeSelect {
+                    Operation::Linear(Linear::IndexedMatmul {
                         bank,
                         bias,
                         quantized,
@@ -288,7 +288,7 @@ pub fn streamed_experts(trace: &Trace) -> Vec<usize> {
         let companion = plane != at && quantized.contains(&plane);
         let bias = trace.params[at].dtype == poem_ir::Dtype::Bf16
             && read_only_by(trace, at, |op| {
-                matches!(op, Operation::Linear(Linear::MoeSelect {
+                matches!(op, Operation::Linear(Linear::IndexedMatmul {
                     bank,
                     bias: Some(bias),
                     quant: None,

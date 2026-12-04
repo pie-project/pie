@@ -142,10 +142,10 @@ def pooled_moe(c, experts, w, bank):
             bias = s.router_bias,
         )
         h = s.pool_norm(s.pool(x))
-        gate = ops.linear.moe_matmul_select(h, s.gate, routes, c.top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(h, s.up, routes, c.top_k))
-        out = norm_gate(ops.linear.moe_matmul_select(act, s.down, routes, c.top_k), s.expert_scale, None, None, c.post_norm_eps, 1.0)
-        return s.unpool(ops.linear.moe_weighted_sum(out, weights))
+        gate = ops.linear.indexed_matmul(h, s.gate, routes, c.top_k)
+        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(h, s.up, routes, c.top_k))
+        out = norm_gate(ops.linear.indexed_matmul(act, s.down, routes, c.top_k), s.expert_scale, None, None, c.post_norm_eps, 1.0)
+        return s.unpool(ops.linear.weighted_sum(out, weights))
 
     return module(s, forward)
 

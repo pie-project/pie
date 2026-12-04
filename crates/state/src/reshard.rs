@@ -476,7 +476,7 @@ mod tests {
                         heads: HeadDistribution::Replicated,
                         head_dim: 576,
                         axis_order: PageAxisOrder::Nhd,
-                        encoding: ElementEncoding::BlockScaled(BlockScaleFormat::V4),
+                        encoding: ElementEncoding::BlockScaled(BlockScaleFormat::Fp8Mla576),
                     }],
                     hybrid_boundary: None,
                 })

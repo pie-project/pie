@@ -1965,14 +1965,14 @@ mod tests {
 
         // 15. linear.moe_combine
         let mut c = CallSnapshot {
-            symbol: "linear.moe_combine".into(),
+            symbol: "linear.weighted_sum".into(),
             bucket_rows: 8,
             ..Default::default()
         };
         set_slot(&mut c, "routed", Dtype::Bf16, 32, 128);
         set_slot(&mut c, "weights", Dtype::F32, 8, 4);
         set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
-        let (vp, _) = eval_both("linear.moe_combine", &c);
+        let (vp, _) = eval_both("linear.weighted_sum", &c);
         assert_eq!(
             first_pass(&vp).entry,
             "linear_moe_combine_weighted_sum_bf16"
@@ -3344,7 +3344,7 @@ mod tests {
                     set_slot(&mut c, "lanes", Dtype::I32, 16, 1);
                     set_slot(&mut c, "y", Dtype::F32, 16, 1);
                 }
-                "linear.moe_combine" => {
+                "linear.weighted_sum" => {
                     c.dtypes.remove("shared");
                     c.rows.remove("shared");
                     c.cols.remove("shared");

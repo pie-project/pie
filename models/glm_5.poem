@@ -295,9 +295,9 @@ def moe(c, experts, top_k, w, proj, banks_dt):
                 routing.sigmoid(renormalize = c.norm_weights, scaling = c.scaling),
             )
         shared = s.shared(x)
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, top_k)
-        act = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, routes, top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        act = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, routes, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         return residual_add(shared, routed)
 
     return module(s, forward)

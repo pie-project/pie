@@ -475,7 +475,7 @@ impl<'c> Run<'c> {
             .find(|(p, _)| *p == param)
             .map(|&(_, t)| t)
             .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
-                op: "linear.moe_select",
+                op: "linear.indexed_matmul",
                 detail: format!("streamed bank {param} staged with no table"),
             })?;
         l.pooled_bank(bank, width, table)

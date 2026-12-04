@@ -908,10 +908,10 @@ def routed_mlp(c, w_dt):
             routing.sqrt_softplus(renormalize = c.renorm, scaling = c.scaling),
             bias = s.bias,
         )
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, c.top_k)
-        up = ops.linear.moe_matmul_select(x, s.up, routes, c.top_k)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, c.top_k)
+        up = ops.linear.indexed_matmul(x, s.up, routes, c.top_k)
         act = glu(gate, gating.swiglu(), up = up, limit = c.swiglu_limit)
-        return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, c.top_k), weights)
+        return ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, c.top_k), weights)
 
     return module(s, forward)
 
@@ -965,20 +965,20 @@ def moe_flash(c, experts, top_k, is_hash, gate_dt, up_dt, down_dt, shared_dt, si
             # DeepSeek's expert weighs its activations before its down leg
             # quantizes them, and sums its routes and the shared expert in f32.
             act = glu(
-                ops.linear.moe_matmul_select(x, s.gate_up.gate, routes, top_k),
+                ops.linear.indexed_matmul(x, s.gate_up.gate, routes, top_k),
                 gating.swiglu(),
-                up = ops.linear.moe_matmul_select(x, s.gate_up.up, routes, top_k),
+                up = ops.linear.indexed_matmul(x, s.gate_up.up, routes, top_k),
                 weights = weights,
                 limit = c.swiglu_limit,
             )
-            return ops.linear.moe_sum_add(ops.linear.moe_matmul_select(act, s.down, routes, top_k), shared)
+            return ops.linear.sum_add(ops.linear.indexed_matmul(act, s.down, routes, top_k), shared)
         act = glu(
-            ops.linear.moe_matmul_select(x, s.gate_up.gate, routes, top_k),
+            ops.linear.indexed_matmul(x, s.gate_up.gate, routes, top_k),
             gating.swiglu(),
-            up = ops.linear.moe_matmul_select(x, s.gate_up.up, routes, top_k),
+            up = ops.linear.indexed_matmul(x, s.gate_up.up, routes, top_k),
             limit = c.swiglu_limit,
         )
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), weights)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), weights)
         return residual_add(shared, routed)
 
     return module(s, forward)
@@ -1234,7 +1234,7 @@ def dspark_head(c, w_dt, q_dt, banks_dt, window_dt):
 
 def model(c, deploy):
     if deploy.kv == dtype.e4m3:
-        kv_cfg = struct(window = kv_rows.v4, pool = kv_rows.v4, keys = dtype.bf16)
+        kv_cfg = struct(window = kv_rows.fp8_mla576, pool = kv_rows.fp8_mla576, keys = dtype.bf16)
     elif deploy.kv == dtype.nvfp4:
         kv_cfg = struct(window = kv_rows.mx8, pool = kv_rows.nv4, keys = kv_rows.fp4_keys)
     else:

@@ -264,7 +264,7 @@ fn matmul_opt_scales(op: &Operation) -> (Option<ValueId>, Option<ValueId>, Optio
 
 fn select_info(op: &Operation) -> (Option<ValueId>, Option<ValueId>, bool, Option<ActQuant>) {
     match op {
-        Operation::Linear(Linear::MoeSelect {
+        Operation::Linear(Linear::IndexedMatmul {
             bias,
             input_scales,
             quantized,
@@ -980,13 +980,13 @@ fn try_bind_builtin(
             let bank_b = m.value("bank_b");
             let y = m.value("y");
             let y_out = m.value("y_out");
-            let Operation::Linear(Linear::MoeSelect {
+            let Operation::Linear(Linear::IndexedMatmul {
                 routes: routes_a, ..
             }) = *m.op("h")
             else {
                 return None;
             };
-            let Operation::Linear(Linear::MoeSelect {
+            let Operation::Linear(Linear::IndexedMatmul {
                 routes: routes_b, ..
             }) = *m.op("delta")
             else {

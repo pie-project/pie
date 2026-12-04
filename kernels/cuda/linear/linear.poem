@@ -1510,7 +1510,7 @@ def _linear_moe_combine(call, dev):
     return None
 
 kernel(
-    "linear.moe_combine",
+    "linear.weighted_sum",
     target = "cuda",
     stage = "pre",
     ins = ["routed", "weights", "shared"],
@@ -1867,7 +1867,7 @@ def _linear_moe_select(call, dev):
     )
 
 kernel(
-    "linear.moe_select",
+    "linear.indexed_matmul",
     target = "cuda",
     stage = "pre",
     ins = ["x", "bank", "routes"],

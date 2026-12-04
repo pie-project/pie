@@ -1288,7 +1288,7 @@ impl Weights {
         // (the copy's) or 1x32 (MXFP8, which the copy's selects read at 1x128).
         use poem_ir::{ActQuant, Def, Linear, Operation};
         let w128 = |op: &Linear| match op {
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 bank,
                 quant: Some(ActQuant::E4m3 { gran: 32 | 128 }),
                 ..
@@ -1394,7 +1394,7 @@ impl Weights {
         // A bf16-activation select's bank, or one whose release quantizes its rows: Hopper has no
         // tcgen05 GEMM, and reads those against bf16 rows too (`select_a16`).
         let a16 = |op: &Linear| match op {
-            Linear::MoeSelect { bank, .. } => Some(*bank),
+            Linear::IndexedMatmul { bank, .. } => Some(*bank),
             _ => None,
         };
         // A select whose product a GLU reads is a gate-up leg; the rest are
@@ -1406,7 +1406,7 @@ impl Weights {
             })
             .collect();
         let gate_up = |op: &Linear| match op {
-            Linear::MoeSelect { y, .. } => down_too || glu_in.contains(y),
+            Linear::IndexedMatmul { y, .. } => down_too || glu_in.contains(y),
             _ => false,
         };
         let mut read = std::collections::BTreeSet::new();
@@ -1978,7 +1978,7 @@ fn act_quant_banks(trace: &Trace) -> BTreeMap<usize, u32> {
             logits: false,
             ..
         }
-        | Linear::MoeSelect {
+        | Linear::IndexedMatmul {
             bank: w,
             bias: None,
             quantized: true,
@@ -2037,7 +2037,7 @@ fn share_input_scales(
 ) -> Result<()> {
     use poem_ir::{ActQuant, Def, Linear, Operation};
     let scales_of = |op: &Linear| match op {
-        Linear::MoeSelect {
+        Linear::IndexedMatmul {
             quant: Some(ActQuant::Nvfp4),
             input_scales: Some(s),
             bias: None,

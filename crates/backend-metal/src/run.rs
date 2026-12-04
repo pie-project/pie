@@ -755,7 +755,7 @@ impl<'c> Run<'c> {
                 )) => (packed, hidden),
                 _ => return Ok(Sorted::default()),
             };
-        let Some(Operation::Linear(Linear::MoeSelect {
+        let Some(Operation::Linear(Linear::IndexedMatmul {
             x: down_x,
             bank: down_bank,
             routes: down_routes,
@@ -768,7 +768,7 @@ impl<'c> Run<'c> {
         else {
             return Ok(Sorted::default());
         };
-        let Some(Operation::Linear(Linear::MoeCombine {
+        let Some(Operation::Linear(Linear::WeightedSum {
             routed: folded,
             weights: Some(_),
             shared: None,
@@ -958,7 +958,7 @@ impl<'c> Run<'c> {
         else {
             return Ok(false);
         };
-        let Some(Operation::Linear(Linear::MoeSelect {
+        let Some(Operation::Linear(Linear::IndexedMatmul {
             x: down_x,
             bank: down_bank,
             routes: down_routes,
@@ -977,7 +977,7 @@ impl<'c> Run<'c> {
         let Some(fold) = self.nodes.get(fold_at as usize) else {
             return Ok(false);
         };
-        let Operation::Linear(Linear::MoeCombine {
+        let Operation::Linear(Linear::WeightedSum {
             routed: summed,
             weights: Some(weights),
             y: folded,

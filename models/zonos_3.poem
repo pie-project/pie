@@ -215,10 +215,10 @@ def latent_moe(c, n_experts, top_k, dense_dt, experts_dt):
             bias = s.bias,
         )
         z = s.latent_down(x)
-        g = ops.linear.moe_matmul_select(z, s.gate, routes, top_k)
-        u = ops.linear.moe_matmul_select(z, s.up, routes, top_k)
+        g = ops.linear.indexed_matmul(z, s.gate, routes, top_k)
+        u = ops.linear.indexed_matmul(z, s.up, routes, top_k)
         act = glu(g, gating.swiglu(), up = u)
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         return s.latent_up(routed)
 
     return module(s, forward)

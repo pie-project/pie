@@ -65,7 +65,7 @@ pub fn correct(
     )
 }
 
-/// Uncovered fallback for `Linear::MoeSelect` over a 2D `Def::Bank(AdapterBundle)`.
+/// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(AdapterBundle)`.
 pub fn bank_select(
     ctx: &Ctx<'_>,
     x: Tensor,
@@ -73,7 +73,7 @@ pub fn bank_select(
     routes: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
 
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "lora_bank_select_bf16",

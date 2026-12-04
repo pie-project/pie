@@ -522,11 +522,11 @@ def moe_mlp(c, num_experts, top_k, weights, experts):
             )
 
         def run_routed(z):
-            gate = ops.linear.moe_matmul_select(z, s.gate, routes, top_k)
-            up = ops.linear.moe_matmul_select(z, s.up, routes, top_k)
+            gate = ops.linear.indexed_matmul(z, s.gate, routes, top_k)
+            up = ops.linear.indexed_matmul(z, s.up, routes, top_k)
             act = glu(gate, gating.situ(c.situ_beta, up_cap = c.situ_cap), up = up)
-            return ops.linear.moe_weighted_sum(
-                ops.linear.moe_matmul_select(act, s.down, routes, top_k),
+            return ops.linear.weighted_sum(
+                ops.linear.indexed_matmul(act, s.down, routes, top_k),
                 scores,
             )
 

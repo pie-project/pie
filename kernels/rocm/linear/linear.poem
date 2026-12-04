@@ -1150,7 +1150,7 @@ def _rocm_linear_moe_combine(call, dev):
     return None
 
 kernel(
-    "linear.moe_combine",
+    "linear.weighted_sum",
     target = "rocm",
     stage = "pre",
     ins = ["routed", "weights", "shared"],

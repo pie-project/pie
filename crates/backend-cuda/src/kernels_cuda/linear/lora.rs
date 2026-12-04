@@ -1,6 +1,6 @@
 //! Host-only: fallback launcher for `kernels/cuda/linear/lora.cu` (owned by
 //! `kernels/cuda/linear/linear.poem` `fused.lora_shrink_expand`), plus uncovered
-//! `Def::Bank(AdapterBundle)` `Linear::MoeSelect` (`bank_select`) and
+//! `Def::Bank(AdapterBundle)` `Linear::IndexedMatmul` (`bank_select`) and
 //! `Gather::Rows` (`bank_gather`) reference floor kernels.
 
 use crate::kernels_cuda::error::Error;
@@ -140,7 +140,7 @@ pub fn correct(
     )
 }
 
-/// Uncovered fallback for `Linear::MoeSelect` over a 2D `Def::Bank(AdapterBundle)`.
+/// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(AdapterBundle)`.
 pub fn bank_select(
     ctx: &Ctx,
     x: Tensor,
@@ -148,7 +148,7 @@ pub fn bank_select(
     routes: Tensor,
     y_out: &mut Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let t = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "::pie::bf16",
         F16 => "::pie::f16",

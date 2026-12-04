@@ -81,7 +81,7 @@ pub fn hash_route(
 /// below `experts` zeroed: the selects skip such a route (a hash table's
 /// pick past a miniature's experts) and leave its row as the plane held it.
 pub fn zero_dropped(ctx: &Ctx, routes: Tensor, experts: u32, y: &mut Tensor) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let t = dtype_dispatch!(OP, y.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
     debug_assert_eq!(routes.dtype, Dtype::I32, "`{OP}` reads i32 routes");
     let top_k = nonzero(OP, "the routed fan-out", routes.width)?;

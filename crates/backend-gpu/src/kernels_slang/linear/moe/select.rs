@@ -185,7 +185,7 @@ pub fn matmul_select(
     routes: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "linear_moe_select_dense_bf16" });
     debug_assert_eq!(bank.dtype, x.dtype, "the bank rides the activation's dtype");
     let fan = fan(OP, x, routes, y)?;
@@ -224,7 +224,7 @@ pub fn matmul_select_tabled(
     routes: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "linear_moe_select_tabled_dense_bf16" });
     let fan = fan(OP, x, routes, y)?;
     if !x.width.is_multiple_of(4) {
@@ -260,7 +260,7 @@ pub fn matmul_select_quant_tabled(
     routes: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
     let entry = instantiated(
         OP,
@@ -390,7 +390,7 @@ pub fn matmul_select_bias(
     );
     quantized(
         ctx,
-        "linear.moe_select",
+        "linear.indexed_matmul",
         tier,
         x,
         bank,
@@ -409,7 +409,7 @@ pub fn matmul_select_quant(
     routes: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    quantized(ctx, "linear.moe_select", tier, x, bank, None, routes, y)
+    quantized(ctx, "linear.indexed_matmul", tier, x, bank, None, routes, y)
 }
 
 /// A grouped plane: an expert bank, quantized or dense.

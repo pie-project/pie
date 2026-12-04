@@ -146,7 +146,7 @@ impl ForwardHybrid for Banks {
     }
 
     fn forward(&self, inputs: Input) {
-        use ops::linear::{glu, matmul, moe_matmul_select, moe_route, moe_weighted_sum};
+        use ops::linear::{glu, indexed_matmul, matmul, moe_route, weighted_sum};
         let x = ops::gather::embed(&inputs.tokens(), &self.embed, VOCAB);
         let logits = matmul(&x, &self.router);
         let (routes, weights) = moe_route(
@@ -162,12 +162,12 @@ impl ForwardHybrid for Banks {
         );
         let act = match (&self.gate, &self.up, &self.gate_up) {
             (Some(gate), Some(up), None) => {
-                let gate = moe_matmul_select(&x, gate, &routes, TOP_K, None);
-                let up = moe_matmul_select(&x, up, &routes, TOP_K, None);
+                let gate = indexed_matmul(&x, gate, &routes, TOP_K, None);
+                let up = indexed_matmul(&x, up, &routes, TOP_K, None);
                 glu(&gate, poem_ir::GluAct::Swiglu, None, Some(&up), None, None)
             }
             (None, None, Some(gate_up)) => {
-                let packed = moe_matmul_select(&x, gate_up, &routes, TOP_K, None);
+                let packed = indexed_matmul(&x, gate_up, &routes, TOP_K, None);
                 glu(
                     &packed,
                     poem_ir::GluAct::Swiglu,
@@ -179,8 +179,8 @@ impl ForwardHybrid for Banks {
             }
             _ => unreachable!("a micro states its banks one way"),
         };
-        let routed = moe_matmul_select(&act, &self.down, &routes, TOP_K, None);
-        let y = moe_weighted_sum(&routed, &weights);
+        let routed = indexed_matmul(&act, &self.down, &routes, TOP_K, None);
+        let y = weighted_sum(&routed, &weights);
         let logits = ops::linear::lm_head(&y, &self.head);
         poem::output("logits", &logits, None);
     }
@@ -448,7 +448,7 @@ fn biased_routed_legs_join_with_their_biases() {
             StateRows::new()
         }
         fn forward(&self, inputs: Input) {
-            use ops::linear::{glu, matmul, moe_matmul_select, moe_route, moe_weighted_sum};
+            use ops::linear::{glu, indexed_matmul, matmul, moe_route, weighted_sum};
             let x = ops::gather::embed(&inputs.tokens(), &self.embed, VOCAB);
             let (routes, weights) = moe_route(
                 &matmul(&x, &self.router),
@@ -463,15 +463,15 @@ fn biased_routed_legs_join_with_their_biases() {
             );
             let act = match (&self.legs, &self.packed) {
                 (Some([gate, gate_bias, up, up_bias]), None) => glu(
-                    &moe_matmul_select(&x, gate, &routes, TOP_K, Some(gate_bias)),
+                    &indexed_matmul(&x, gate, &routes, TOP_K, Some(gate_bias)),
                     poem_ir::GluAct::Swiglu,
                     None,
-                    Some(&moe_matmul_select(&x, up, &routes, TOP_K, Some(up_bias))),
+                    Some(&indexed_matmul(&x, up, &routes, TOP_K, Some(up_bias))),
                     None,
                     None,
                 ),
                 (None, Some([gate_up, bias])) => glu(
-                    &moe_matmul_select(&x, gate_up, &routes, TOP_K, Some(bias)),
+                    &indexed_matmul(&x, gate_up, &routes, TOP_K, Some(bias)),
                     poem_ir::GluAct::Swiglu,
                     Some(INTER as u32),
                     None,
@@ -480,8 +480,8 @@ fn biased_routed_legs_join_with_their_biases() {
                 ),
                 _ => unreachable!("a micro states its banks one way"),
             };
-            let routed = moe_matmul_select(&act, &self.down, &routes, TOP_K, None);
-            let logits = ops::linear::lm_head(&moe_weighted_sum(&routed, &weights), &self.head);
+            let routed = indexed_matmul(&act, &self.down, &routes, TOP_K, None);
+            let logits = ops::linear::lm_head(&weighted_sum(&routed, &weights), &self.head);
             poem::output("logits", &logits, None);
         }
     }

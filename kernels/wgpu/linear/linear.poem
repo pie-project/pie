@@ -31,7 +31,7 @@ def _wgpu_moe_combine(call, dev):
     )
 
 kernel(
-    "linear.moe_combine",
+    "linear.weighted_sum",
     target = "wgpu",
     stage = "pre",
     ins = ["routed", "weights", "shared"],

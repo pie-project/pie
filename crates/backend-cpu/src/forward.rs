@@ -2119,7 +2119,7 @@ impl Run<'_> {
                 self.put_ints(routes, rows, k + s, picks);
                 self.put(weights, rows, ws)
             }
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 bias: None,
@@ -2161,7 +2161,7 @@ impl Run<'_> {
                 }
                 self.put(y, count, out)
             }
-            Linear::MoeCombine {
+            Linear::WeightedSum {
                 routed,
                 weights: Some(weights),
                 shared: None,

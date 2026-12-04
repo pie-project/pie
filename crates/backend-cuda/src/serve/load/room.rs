@@ -630,7 +630,7 @@ pub(super) fn decoded_weight_planes(
                         logits: false,
                         ..
                     }
-                    | poem_ir::Linear::MoeSelect {
+                    | poem_ir::Linear::IndexedMatmul {
                         bias: None,
                         quantized: true,
                         quant: Some(_),
@@ -642,19 +642,19 @@ pub(super) fn decoded_weight_planes(
                 // grouped and per-route ones): it decodes no bf16 tile.
                 #[cfg(not(feature = "rocm"))]
                 poem_ir::Operation::Linear(
-                    poem_ir::Linear::MoeSelect {
+                    poem_ir::Linear::IndexedMatmul {
                         bias: None,
                         quantized: false,
                         quant: None,
                         ..
                     }
-                    | poem_ir::Linear::MoeSelect {
+                    | poem_ir::Linear::IndexedMatmul {
                         bias: Some(_),
                         quantized: false,
                         quant: None,
                         ..
                     }
-                    | poem_ir::Linear::MoeSelect {
+                    | poem_ir::Linear::IndexedMatmul {
                         bias: None,
                         quantized: true,
                         quant: None,

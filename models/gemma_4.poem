@@ -653,11 +653,11 @@ def moe(c, experts, router_dt, experts_dt):
             scale = s.per_expert_scale,
         )
         moe_in = s.pre_ffw_norm_2(y)
-        gate = ops.linear.moe_matmul_select(moe_in, s.gate, picked, c.moe.top_k)
-        up = ops.linear.moe_matmul_select(moe_in, s.up, picked, c.moe.top_k)
+        gate = ops.linear.indexed_matmul(moe_in, s.gate, picked, c.moe.top_k)
+        up = ops.linear.indexed_matmul(moe_in, s.up, picked, c.moe.top_k)
         hidden = glu(gate, gating.geglu_tanh(), up = up)
-        routed = ops.linear.moe_weighted_sum(
-            ops.linear.moe_matmul_select(hidden, s.down, picked, c.moe.top_k),
+        routed = ops.linear.weighted_sum(
+            ops.linear.indexed_matmul(hidden, s.down, picked, c.moe.top_k),
             scores,
         )
         h2 = s.post_ffw_norm_2(routed)

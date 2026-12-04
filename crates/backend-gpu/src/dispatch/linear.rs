@@ -393,13 +393,13 @@ impl<B: GpuApi> Run<'_, B> {
                 logits: false,
                 ..
             }
-            | Linear::MoeSelect {
+            | Linear::IndexedMatmul {
                 bias: None,
                 quantized: true,
                 quant: Some(_),
                 ..
             }
-            | Linear::MoeCombine {
+            | Linear::WeightedSum {
                 weights: None,
                 shared: Some(_),
                 ..
@@ -700,7 +700,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *groups,
                 self.tensor(*y),
             ),
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -710,7 +710,7 @@ impl<B: GpuApi> Run<'_, B> {
                 quant: None,
                 ..
             } => {
-                const OP: &str = "linear.moe_select";
+                const OP: &str = "linear.indexed_matmul";
                 let routes = self.tensor(*routes);
                 match self.expert_table(OP, Some(*bank), None, routes)? {
                     Some(table) => crate::kernels_slang::linear::moe::select::matmul_select_tabled(
@@ -745,7 +745,7 @@ impl<B: GpuApi> Run<'_, B> {
                 }
             }
 
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 bias,
@@ -755,7 +755,7 @@ impl<B: GpuApi> Run<'_, B> {
                 quant: None,
                 ..
             } if bias.is_some() != *quantized => {
-                const OP: &str = "linear.moe_select";
+                const OP: &str = "linear.indexed_matmul";
                 let routed = self.tensor(*routes);
                 if let Some(table) = self.expert_table(OP, Some(*bank), *bias, routed)? {
                     let scheme = self.scheme(*bank);
@@ -832,10 +832,10 @@ impl<B: GpuApi> Run<'_, B> {
             }
 
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => {
+            Linear::IndexedMatmul { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
-            Linear::MoeCombine {
+            Linear::WeightedSum {
                 routed,
                 weights: Some(weights),
                 y,
@@ -843,7 +843,7 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => {
                 if self.try_linear_primitive(
-                    "linear.moe_combine",
+                    "linear.weighted_sum",
                     vec![Some(*routed), Some(*weights), None],
                     vec![Some(*y)],
                     vec![poem_ir::BoundAttr::Bool(true)],
@@ -859,7 +859,7 @@ impl<B: GpuApi> Run<'_, B> {
             }
 
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => {
+            Linear::WeightedSum { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
         }

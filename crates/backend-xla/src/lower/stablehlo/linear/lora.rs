@@ -116,7 +116,7 @@ pub fn correct(
     Ok(Some(out))
 }
 
-/// Uncovered fallback for `Linear::MoeSelect` over a 2D `Def::Bank(AdapterBundle)`.
+/// Uncovered fallback for `Linear::IndexedMatmul` over a 2D `Def::Bank(AdapterBundle)`.
 pub fn bank_select(
     f: &mut Func,
     x: Operand,
@@ -124,7 +124,7 @@ pub fn bank_select(
     routes: Operand,
     out_width: u32,
 ) -> Result<Option<Val>, Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     expect(OP, x, &[Dtype::Bf16])?;
     expect(OP, bank, &[Dtype::Bf16])?;
     expect(OP, routes, &[Dtype::I32])?;

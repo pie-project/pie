@@ -255,13 +255,13 @@ impl Run<'_> {
                 logits: false,
                 ..
             }
-            | Linear::MoeSelect {
+            | Linear::IndexedMatmul {
                 bias: None,
                 quantized: true,
                 quant: Some(_),
                 ..
             }
-            | Linear::MoeCombine {
+            | Linear::WeightedSum {
                 weights: None,
                 shared: Some(_),
                 ..
@@ -654,7 +654,7 @@ impl Run<'_> {
                     l.land(y, v)
                 })
             }
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -669,7 +669,7 @@ impl Run<'_> {
                         let x_v = l.read(self.tensor(*x))?;
                         let routes_v = l.read(self.tensor(*routes))?;
                         let bank_v =
-                            self.gather_adapter_plane(*bank, "linear.moe_select", l)?;
+                            self.gather_adapter_plane(*bank, "linear.indexed_matmul", l)?;
                         let o_y = self.tensor(*y);
                         if let Some(v) =
                             linear::lora::bank_select(l.f(), x_v, bank_v, routes_v, o_y.width)?
@@ -698,7 +698,7 @@ impl Run<'_> {
                     l.land(o_y, v)
                 })
             }
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 bias: Some(bias),
@@ -730,7 +730,7 @@ impl Run<'_> {
                 }
                 l.land(o_y, v)
             }),
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -762,10 +762,10 @@ impl Run<'_> {
                 l.land(o_y, v)
             }),
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => {
+            Linear::IndexedMatmul { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
-            Linear::MoeCombine {
+            Linear::WeightedSum {
                 routed,
                 weights: Some(weights),
                 y,
@@ -791,7 +791,7 @@ impl Run<'_> {
                 l.land(o_y, v)
             }),
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => {
+            Linear::WeightedSum { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
         }

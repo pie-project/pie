@@ -657,7 +657,7 @@ impl Shell {
             .ok_or_else(|| missing("scales"))?;
             let biases = at(named(format!("{name}{}", poem_ir::BIASES)), "zero points")?;
             let bias = trace.nodes.iter().find_map(|node| match &node.op {
-                Operation::Linear(poem_ir::Linear::MoeSelect {
+                Operation::Linear(poem_ir::Linear::IndexedMatmul {
                     bank,
                     bias: Some(bias),
                     ..

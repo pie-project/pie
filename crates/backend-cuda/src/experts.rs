@@ -504,28 +504,28 @@ fn routed(
     });
     for op in selects {
         let (bank, dense) = match op {
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 bank,
                 bias: None,
                 quantized: false,
                 quant: None,
                 ..
             } => (*bank, true),
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 bank,
                 bias: Some(_),
                 quantized: false,
                 quant: None,
                 ..
             }
-            | Linear::MoeSelect {
+            | Linear::IndexedMatmul {
                 bank,
                 bias: None,
                 quantized: true,
                 quant: None,
                 ..
             }
-            | Linear::MoeSelect {
+            | Linear::IndexedMatmul {
                 bank,
                 bias: None,
                 quantized: true,

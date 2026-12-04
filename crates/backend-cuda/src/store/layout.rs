@@ -503,7 +503,7 @@ pub fn lane_ordered(trace: &poem_ir::Trace, codes: usize) -> bool {
         };
         for leg in legs {
             let x = match leg {
-                Linear::MoeSelect {
+                Linear::IndexedMatmul {
                     x,
                     bank,
                     bias: None,
@@ -614,7 +614,7 @@ fn select_bias(trace: &poem_ir::Trace, codes: usize) -> Option<Option<u32>> {
     });
     let mut found: Option<Option<u32>> = None;
     for select in selects {
-        let Linear::MoeSelect { bank, bias, .. } = select else {
+        let Linear::IndexedMatmul { bank, bias, .. } = select else {
             continue;
         };
         let (bank, bias) = (*bank, *bias);
@@ -698,7 +698,7 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 continue;
             }
             match &node.op {
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     bank,
                     bias: None,
                     quantized: false,
@@ -731,7 +731,7 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 }
                 // An MXFP4 bank's biased select: its bias is the third plane
                 // its table lists.
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     bank,
                     bias: Some(_),
                     quantized: false,
@@ -745,7 +745,7 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 {
                     read = true;
                 }
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     bank,
                     bias: None,
                     quantized: true,
@@ -762,7 +762,7 @@ pub fn streamed_experts(trace: &poem_ir::Trace) -> Vec<usize> {
                 // tcgen05 GEMMs its block-scaled mma.sync reads a held table and
                 // its bf16-activation arm a streamed one, both in the bank's
                 // row-major planes.
-                Operation::Linear(Linear::MoeSelect {
+                Operation::Linear(Linear::IndexedMatmul {
                     bank,
                     bias: None,
                     quantized: true,

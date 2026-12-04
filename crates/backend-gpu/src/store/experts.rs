@@ -74,7 +74,7 @@ pub fn streamed(trace: &Trace) -> Vec<usize> {
         inputs.clear();
         node.op.inputs(&mut inputs);
         let tabled: Vec<poem_ir::ValueId> = match &node.op {
-            Operation::Linear(Linear::MoeSelect {
+            Operation::Linear(Linear::IndexedMatmul {
                 bank,
                 bias,
                 quant: None,

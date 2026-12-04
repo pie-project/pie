@@ -204,9 +204,9 @@ def moe_mlp(c, w, bank_dt):
             bias = s.bias,
             scale = s.scale,
         )
-        gate_up = ops.linear.moe_matmul_select(x, s.gate_up, routes, fan)
+        gate_up = ops.linear.indexed_matmul(x, s.gate_up, routes, fan)
         hidden = glu(gate_up, gating.swiglu(), mi)
-        return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, routes, fan), weights)
+        return ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, fan), weights)
 
     return module(s, forward)
 

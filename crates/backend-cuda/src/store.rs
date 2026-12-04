@@ -553,7 +553,7 @@ impl Pools {
                             && quantized.is_some_and(|f| {
                                 matches!(
                                     f,
-                                    poem_ir::KvRows::V4
+                                    poem_ir::KvRows::Fp8Mla576
                                         | poem_ir::KvRows::Mx8
                                         | poem_ir::KvRows::Nv4
                                 ) && keys_width != 0

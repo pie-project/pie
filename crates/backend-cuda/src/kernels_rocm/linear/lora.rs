@@ -136,7 +136,7 @@ pub fn bank_select(
     routes: Tensor,
     y_out: &mut Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let t = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "::pie::bf16",
         F16 => "::pie::f16",

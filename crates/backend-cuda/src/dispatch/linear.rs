@@ -487,7 +487,7 @@ impl Run<'_> {
             }
             // The forms no builder makes.
             Linear::Matmul { .. } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
-            Linear::MoeCombine {
+            Linear::WeightedSum {
                 routed,
                 shared: Some(shared),
                 y,
@@ -495,7 +495,7 @@ impl Run<'_> {
                 ..
             } => {
                 if self.try_linear_primitive(
-                    "linear.moe_combine",
+                    "linear.weighted_sum",
                     vec![Some(*routed), None, Some(*shared)],
                     vec![Some(*y)],
                     vec![poem_ir::BoundAttr::Bool(false)],
@@ -504,7 +504,7 @@ impl Run<'_> {
                     return Ok(());
                 }
                 Err(crate::kernels_cuda::Error::Unsupported {
-                    op: "linear.moe_combine",
+                    op: "linear.weighted_sum",
                 })
             }
             Linear::MoeRoute {
@@ -1048,7 +1048,7 @@ impl Run<'_> {
                     experts,
                 )
             }
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -1096,7 +1096,7 @@ impl Run<'_> {
                         ) {
                             Ok(linear::moe::Leg::Gemv)
                                 if self.try_linear_primitive(
-                                    "linear.moe_select",
+                                    "linear.indexed_matmul",
                                     vec![Some(*x), Some(*bank), Some(*routes)],
                                     vec![Some(*y)],
                                     vec![],
@@ -1145,7 +1145,7 @@ impl Run<'_> {
                     experts,
                 )
             }
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 bias: Some(bias),
@@ -1166,7 +1166,7 @@ impl Run<'_> {
                     if table.streams() {
                         linear::moe::note_routes(
                             self.ctx(),
-                            "linear.moe_select",
+                            "linear.indexed_matmul",
                             routes_t,
                             codes.rows,
                             table.hits,
@@ -1201,7 +1201,7 @@ impl Run<'_> {
                 if let Some(copy) = self.mxfp4_bf16_bank(*bank)
                     && linear::moe::select_bf16_copy(
                         self.ctx(),
-                        "linear.moe_select",
+                        "linear.indexed_matmul",
                         self.tensor(*x),
                         copy.ptr,
                         codes.rows,
@@ -1216,7 +1216,7 @@ impl Run<'_> {
                 }
                 if codes.dtype == Dtype::Nvfp4 {
                     return Err(crate::kernels_cuda::Error::Backend {
-                        op: "linear.moe_select",
+                        op: "linear.indexed_matmul",
                         detail: "an nvfp4 bank's biased select has no cuda point; its \
                                  select reads no expert bias"
                             .to_string(),
@@ -1254,7 +1254,7 @@ impl Run<'_> {
                     linear::moe::ExpertTable::RESIDENT,
                 )
             }
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -1264,7 +1264,7 @@ impl Run<'_> {
                 quant: None,
                 ..
             } => self.select_quant(*x, *bank, *routes, *y),
-            Linear::MoeSelect {
+            Linear::IndexedMatmul {
                 x,
                 bank,
                 routes,
@@ -1276,10 +1276,10 @@ impl Run<'_> {
                 ..
             } => self.select_act_quant(*x, *bank, *routes, *quant, *input_scales, *y),
             // The forms no builder makes.
-            Linear::MoeSelect { .. } => {
+            Linear::IndexedMatmul { .. } => {
                 Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
             }
-            Linear::MoeCombine {
+            Linear::WeightedSum {
                 routed,
                 weights: Some(weights),
                 y,
@@ -1290,7 +1290,7 @@ impl Run<'_> {
                 let y_t = self.tensor(*y);
                 let aligned16 = routed_t.ptr.is_multiple_of(16) && y_t.ptr.is_multiple_of(16);
                 if self.try_linear_primitive(
-                    "linear.moe_combine",
+                    "linear.weighted_sum",
                     vec![Some(*routed), Some(*weights), None],
                     vec![Some(*y)],
                     vec![poem_ir::BoundAttr::Bool(aligned16)],
@@ -1299,11 +1299,11 @@ impl Run<'_> {
                     return Ok(());
                 }
                 Err(crate::kernels_cuda::Error::Unsupported {
-                    op: "linear.moe_combine",
+                    op: "linear.weighted_sum",
                 })
             }
             // The forms no builder makes.
-            Linear::MoeCombine { .. } => {
+            Linear::WeightedSum { .. } => {
                 Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
             }
         }
@@ -1326,7 +1326,7 @@ impl Run<'_> {
             && let Some(copy) = self.mxfp4_bf16_bank(bank)
             && linear::moe::select_bf16_copy(
                 self.ctx(),
-                "linear.moe_select",
+                "linear.indexed_matmul",
                 x,
                 copy.ptr,
                 codes.rows,
@@ -1339,7 +1339,7 @@ impl Run<'_> {
         {
             return Ok(());
         }
-        per_tensor_e4m3_is_a_table("linear.moe_select", codes)?;
+        per_tensor_e4m3_is_a_table("linear.indexed_matmul", codes)?;
         // A bank the weight cache streams: each expert where its table says,
         // none staged by this fire.
         let table = self.bank_table(bank);
@@ -1350,14 +1350,14 @@ impl Run<'_> {
             if table.streams() {
                 linear::moe::note_routes(
                     self.ctx(),
-                    "linear.moe_select",
+                    "linear.indexed_matmul",
                     routes,
                     codes.rows,
                     table.hits,
                 )?;
             }
             if codes.dtype == Dtype::Nvfp4 {
-                let tensor_scales = tensor_scales("linear.moe_select", biases)?;
+                let tensor_scales = tensor_scales("linear.indexed_matmul", biases)?;
                 #[cfg(feature = "cuda")]
                 if self.try_nvfp4_select_primitive(
                     x_id,
@@ -1413,7 +1413,7 @@ impl Run<'_> {
             );
         }
         if codes.dtype == Dtype::Nvfp4 {
-            let tensor_scales = tensor_scales("linear.moe_select", biases)?;
+            let tensor_scales = tensor_scales("linear.indexed_matmul", biases)?;
             #[cfg(feature = "cuda")]
             if !crate::device::alloc::is_host_pointer(codes.ptr)
                 && self.try_nvfp4_select_primitive(
@@ -1507,7 +1507,7 @@ impl Run<'_> {
         _: Option<ValueId>,
         _: ValueId,
     ) -> Result<(), crate::kernels_cuda::Error> {
-        lowp("linear.moe_select")
+        lowp("linear.indexed_matmul")
     }
 
     #[cfg(not(feature = "cuda"))]
@@ -1535,7 +1535,7 @@ impl Run<'_> {
         input_scales: Option<ValueId>,
         y: ValueId,
     ) -> Result<(), crate::kernels_cuda::Error> {
-        const OP: &str = "linear.moe_select";
+        const OP: &str = "linear.indexed_matmul";
         if !linear::gemm_sm100::supported() {
             // An MXFP4 bank against e4m3 rows, as the release asks, on the
             // consumer Blackwells' block-scaled mma.sync (`kernel.moe.mxfp4_w4a8_from`).
@@ -1577,7 +1577,7 @@ impl Run<'_> {
                     && t.mxfp4_w4a8_tma()
                     && (table.tabled() || codes.ptr.is_multiple_of(16))
                     && self.try_linear_primitive(
-                        "linear.moe_select",
+                        "linear.indexed_matmul",
                         vec![Some(x), Some(bank), Some(routes)],
                         vec![Some(y)],
                         vec![
@@ -2023,7 +2023,7 @@ impl Run<'_> {
                     if let Some(mode) = mode
                         && (!table.tabled() || windowed)
                         && self.try_linear_primitive(
-                            "linear.moe_select",
+                            "linear.indexed_matmul",
                             vec![Some(x_id), Some(bank), Some(routes_id)],
                             vec![Some(y)],
                             vec![
@@ -2667,7 +2667,7 @@ impl Run<'_> {
         let x_t = self.tensor(x);
         let routes_t = self.tensor(routes);
         let y_t = self.tensor(y);
-        let Ok(fan) = linear::moe::selected("linear.moe_select", x_t, routes_t, &y_t) else {
+        let Ok(fan) = linear::moe::selected("linear.indexed_matmul", x_t, routes_t, &y_t) else {
             return Ok(false);
         };
         if fan.route_count == 0 || codes.dtype != Dtype::U8 || scales.dtype != Dtype::U8 {
@@ -2737,12 +2737,12 @@ impl Run<'_> {
         let x_t = self.tensor(x);
         let routes_t = self.tensor(routes);
         let y_t = self.tensor(y);
-        let Ok(fan) = linear::moe::selected("linear.moe_select", x_t, routes_t, &y_t) else {
+        let Ok(fan) = linear::moe::selected("linear.indexed_matmul", x_t, routes_t, &y_t) else {
             return Ok(false);
         };
         if fan.route_count == 0
             || linear::dequant::planes(
-                "linear.moe_select",
+                "linear.indexed_matmul",
                 codes,
                 scales,
                 tensor_scales,
@@ -2812,7 +2812,7 @@ impl Run<'_> {
         let x_t = self.tensor(x);
         let routes_t = self.tensor(routes);
         let y_t = self.tensor(y);
-        let Ok(fan) = linear::moe::selected("linear.moe_select", x_t, routes_t, &y_t) else {
+        let Ok(fan) = linear::moe::selected("linear.indexed_matmul", x_t, routes_t, &y_t) else {
             return Ok(false);
         };
         if fan.route_count == 0
@@ -2968,7 +2968,7 @@ impl Run<'_> {
         biases: Option<Tensor>,
         routes: Tensor,
     ) -> Result<Option<(Tensor, Tensor, Option<Tensor>, Tensor)>, crate::kernels_cuda::Error> {
-        const OP: &str = "linear.moe_select";
+        const OP: &str = "linear.indexed_matmul";
         if routes.rows == 0 || !crate::device::alloc::is_host_pointer(codes.ptr) {
             return Ok(None);
         }

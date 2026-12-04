@@ -205,7 +205,7 @@ pub(super) fn is_2d_bank(trace: &poem_ir::Trace, v: ValueId) -> bool {
 /// broadcast binary ops, 1D per-channel weight binary ops, per-lane row
 /// broadcasts, and per-request `Def::Bank` adapter contractions/scales.
 pub(super) fn rule_of(op: &Operation, trace: &poem_ir::Trace) -> Rule {
-    if let Operation::Linear(Linear::MoeSelect { bank, .. }) = op
+    if let Operation::Linear(Linear::IndexedMatmul { bank, .. }) = op
         && is_2d_bank(trace, *bank)
     {
         return Rule::Contract {
@@ -445,7 +445,7 @@ pub(super) fn rule(op: &Operation) -> Rule {
         };
     }
     // An expert product contracts with its bank's split, as a product does.
-    if let Operation::Linear(Linear::MoeSelect { .. }) = op {
+    if let Operation::Linear(Linear::IndexedMatmul { .. }) = op {
         return Rule::Contract {
             act: "x",
             w: "bank",
@@ -455,7 +455,7 @@ pub(super) fn rule(op: &Operation) -> Rule {
     }
     // A weighted sum of routed rows is linear in them, and in a shared row
     // it adds.
-    if let Operation::Linear(Linear::MoeCombine { shared, .. }) = op {
+    if let Operation::Linear(Linear::WeightedSum { shared, .. }) = op {
         return match shared {
             None => Rule::Linear {
                 follow: &["routed"],
@@ -588,7 +588,7 @@ pub(super) fn apply(pass: &mut Pass, op: &Operation) -> Result<(Operation, Vec<D
                     if matches!(pass.dist(a)?, Dist::Partial)
                         && matches!(
                             op,
-                            Operation::Linear(Linear::MoeSelect { bias: None, .. })
+                            Operation::Linear(Linear::IndexedMatmul { bias: None, .. })
                         )
                         && is_2d_bank(&pass.trace, weight)
                     {

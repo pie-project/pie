@@ -482,7 +482,7 @@ pub(super) fn order_mxfp4_banks(
             };
             crate::kernels_cuda::linear::moe::mxfp4_lanes(
                 &ctx,
-                "linear.moe_select",
+                "linear.indexed_matmul",
                 src_c,
                 staged_codes,
                 src_e,

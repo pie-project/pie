@@ -109,8 +109,8 @@ fn reads(op: &poem_ir::Operation) -> Reads {
                 score: poem_ir::RouteScore::Predict,
                 ..
             }
-            | poem_ir::Linear::MoeSelect { quant: Some(_), .. }
-            | poem_ir::Linear::MoeCombine {
+            | poem_ir::Linear::IndexedMatmul { quant: Some(_), .. }
+            | poem_ir::Linear::WeightedSum {
                 shared: Some(_), ..
             },
         ) => Reads::Nothing,

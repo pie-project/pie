@@ -616,7 +616,7 @@ pub fn matmul_select_tabled(
     routes: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "select_gemv" });
     debug_assert_eq!(bank.dtype, x.dtype, "the bank rides the activation's dtype");
     let fan = selected(OP, x, routes, y)?;
@@ -796,7 +796,7 @@ pub fn matmul_select_bias(
     routes: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
     let entry = routed_point(OP, bank, true)?;
     debug_assert_eq!(
@@ -838,7 +838,7 @@ pub fn matmul_select_quant(
     routes: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
     let entry = routed_point(OP, bank, false)?;
     let fan = selected(OP, x, routes, y)?;
@@ -1494,7 +1494,7 @@ pub fn register_group(
     groups: [u32; 2],
     rooms: RegisterRooms,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
     debug_assert_eq!(routes.dtype, Dtype::I32, "`{OP}` walks i32 routes");
     let tokens = nonzero(OP, "the routed tokens", routes.rows)?;
@@ -1662,7 +1662,7 @@ pub fn register_glu(
     rooms: RegisterRooms,
     cut: RegisterCut,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let (fragments, simdgroups) = (cut.fragments, cut.glu_simdgroups);
     let entry = match (fragments, simdgroups) {
         (1, 4) => "affine_qmm_sg_glu_routed_h1_s4",
@@ -1734,7 +1734,7 @@ pub fn register_down(
     rooms: RegisterRooms,
     cut: RegisterCut,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_select";
+    const OP: &str = "linear.indexed_matmul";
     let simdgroups = cut.down_simdgroups;
     let entry = match simdgroups {
         4 => "affine_qmm_sg_routed_s4",
@@ -1797,7 +1797,7 @@ pub fn weighted_sum(
     weights: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_combine";
+    const OP: &str = "linear.weighted_sum";
     let entry = dtype_dispatch!(OP, routed.dtype, { Bf16 => "expert_combine" });
     debug_assert_eq!(weights.dtype, Dtype::F32, "`{OP}` reads f32 route weights");
     nonzero(OP, "the token rows this fold lands on", y.rows)?;
@@ -1842,7 +1842,7 @@ pub fn weighted_sum_sorted(
     top_k: u32,
     y: Tensor,
 ) -> Result<(), Error> {
-    const OP: &str = "linear.moe_combine";
+    const OP: &str = "linear.weighted_sum";
     dtype_dispatch!(OP, sorted.dtype, { Bf16 => () });
     nonzero(OP, "the token rows this fold lands on", y.rows)?;
     debug_assert_eq!(

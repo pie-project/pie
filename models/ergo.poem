@@ -151,12 +151,12 @@ def ergo_moe(c, n_experts, top_k, weights_dt, experts_dt):
             routing.sigmoid(renormalize = True, scaling = c.scaling),
             bias = s.bias,
         )
-        h = relu2(ops.linear.moe_matmul_select(x, s.up, routes, top_k))
-        proj_out = ops.linear.moe_matmul_select(h, s.down, routes, top_k)
+        h = relu2(ops.linear.indexed_matmul(x, s.up, routes, top_k))
+        proj_out = ops.linear.indexed_matmul(h, s.down, routes, top_k)
         normed = rmsnorm_no_scale(proj_out, c.hidden, c.eps)
         ex_scale = s.expert_norm(routes)
         scaled = (normed.cast(dtype.f32) * ex_scale.cast(dtype.f32)).cast(normed.dtype())
-        routed = ops.linear.moe_weighted_sum(scaled, scores)
+        routed = ops.linear.weighted_sum(scaled, scores)
         shared = s.shared_norm(s.shared_down(relu2(s.shared_up(x))))
         return residual_add(routed, shared)
 

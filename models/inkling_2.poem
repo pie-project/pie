@@ -267,9 +267,9 @@ def moe_mlp(c, n_experts, w):
             routing.sigmoid(renormalize = True, scaling = c.route_scale),
             bias = s.bias,
         )
-        gate_up = ops.linear.moe_matmul_select(x, s.gate_up, routes, c.top_k)
+        gate_up = ops.linear.indexed_matmul(x, s.gate_up, routes, c.top_k)
         hidden = glu(gate_up, gating.situ(c.gate_cap, up_cap = c.up_cap), c.moe_inter)
-        return ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, routes, c.top_k), weights)
+        return ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, c.top_k), weights)
 
     return module(s, forward)
 

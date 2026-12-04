@@ -331,10 +331,10 @@ def latent_moe(c, n_experts, top_k, q_dt, w_dt, experts_dt):
             bias = s.bias,
         )
         z = s.fc1_latent(x)
-        g = ops.linear.moe_matmul_select(z, s.gate, routes, top_k)
-        u = ops.linear.moe_matmul_select(z, s.up, routes, top_k)
+        g = ops.linear.indexed_matmul(z, s.gate, routes, top_k)
+        u = ops.linear.indexed_matmul(z, s.up, routes, top_k)
         act = glu(g, gating.situ(c.situ_beta, up_cap = c.situ_cap), up = u)
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(act, s.down, routes, top_k), scores)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
         routed = s.fc2_latent(s.latent_norm(routed))
         return residual_add(routed, s.shared(x))
 

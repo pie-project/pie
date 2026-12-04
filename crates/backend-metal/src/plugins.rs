@@ -1597,14 +1597,14 @@ mod tests {
 
         // 18. linear.moe_combine
         let mut c = CallSnapshot {
-            symbol: "linear.moe_combine".into(),
+            symbol: "linear.weighted_sum".into(),
             bucket_rows: 8,
             ..Default::default()
         };
         set_slot(&mut c, "routed", Dtype::Bf16, 32, 128);
         set_slot(&mut c, "weights", Dtype::F32, 8, 4);
         set_slot(&mut c, "y", Dtype::Bf16, 8, 128);
-        let pass = first_pass(&eval("linear.moe_combine", &c));
+        let pass = first_pass(&eval("linear.weighted_sum", &c));
         assert_eq!(pass.entry, "expert_combine");
         assert_eq!(pass.args.len(), 5);
 

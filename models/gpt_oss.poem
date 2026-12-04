@@ -223,11 +223,11 @@ def moe(c, experts, iw, router_dt, experts_dt):
 
     def forward(s, x):
         routes, scores = ops.linear.moe_route(s.router(x), experts, c.top_k, routing.softmax())
-        gate = ops.linear.moe_matmul_select(x, s.gate, routes, c.top_k, bias = s.gate_bias)
-        up = ops.linear.moe_matmul_select(x, s.up, routes, c.top_k, bias = s.up_bias)
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, c.top_k, bias = s.gate_bias)
+        up = ops.linear.indexed_matmul(x, s.up, routes, c.top_k, bias = s.up_bias)
         act = glu(gate, gating.swiglu_alpha(c.swiglu_alpha), up = up, limit = c.swiglu_limit)
-        routed = ops.linear.moe_matmul_select(act, s.down, routes, c.top_k)
-        return moe_bias_sum(ops.linear.moe_weighted_sum(routed, scores), s.down_bias, routes, scores)
+        routed = ops.linear.indexed_matmul(act, s.down, routes, c.top_k)
+        return moe_bias_sum(ops.linear.weighted_sum(routed, scores), s.down_bias, routes, scores)
 
     return module(s, forward)
 

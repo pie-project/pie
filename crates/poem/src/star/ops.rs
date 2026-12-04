@@ -2070,7 +2070,7 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "linear",
-        name: "moe_matmul_select",
+        name: "indexed_matmul",
         params: &["x", "bank", "routes", "top_k", "bias"],
         call: |a, heap| {
             let x: Value = a.next()?;
@@ -2080,39 +2080,37 @@ pub(crate) static OPS: &[Op] = &[
             let bias: Option<Weight> = a.next()?;
             result(
                 heap,
-                dsl("linear.moe_matmul_select", || {
-                    ops::linear::moe_matmul_select(&x, &bank, &routes, top_k, bias.as_ref())
+                dsl("linear.indexed_matmul", || {
+                    ops::linear::indexed_matmul(&x, &bank, &routes, top_k, bias.as_ref())
                 })?,
             )
         },
     },
     Op {
         module: "linear",
-        name: "moe_weighted_sum",
+        name: "weighted_sum",
         params: &["routed", "weights"],
         call: |a, heap| {
             let routed: Value = a.next()?;
             let weights: Value = a.next()?;
             result(
                 heap,
-                dsl("linear.moe_weighted_sum", || {
-                    ops::linear::moe_weighted_sum(&routed, &weights)
+                dsl("linear.weighted_sum", || {
+                    ops::linear::weighted_sum(&routed, &weights)
                 })?,
             )
         },
     },
     Op {
         module: "linear",
-        name: "moe_sum_add",
+        name: "sum_add",
         params: &["routed", "shared"],
         call: |a, heap| {
             let routed: Value = a.next()?;
             let shared: Value = a.next()?;
             result(
                 heap,
-                dsl("linear.moe_sum_add", || {
-                    ops::linear::moe_sum_add(&routed, &shared)
-                })?,
+                dsl("linear.sum_add", || ops::linear::sum_add(&routed, &shared))?,
             )
         },
     },

@@ -8362,7 +8362,7 @@ mod rocm_primitive_manifest_tests {
         // linear.moe_combine (weighted_sum & sum_add)
         for sum_add in [false, true] {
             let mut c = CallSnapshot {
-                symbol: "linear.moe_combine".into(),
+                symbol: "linear.weighted_sum".into(),
                 bucket_rows: 16,
                 ..Default::default()
             };
@@ -8374,7 +8374,7 @@ mod rocm_primitive_manifest_tests {
             }
             set_slot(&mut c, "y", Dtype::Bf16, 16, 256);
             c.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
-            eval_and_verify(specs, &dev, "linear.moe_combine", &c, true);
+            eval_and_verify(specs, &dev, "linear.weighted_sum", &c, true);
         }
 
         // ssm.dyn_conv
@@ -9205,7 +9205,7 @@ mod sm_tma_safeguards {
         // 8. linear.moe_select SM90 FP8 W8A8 TMA (+ MemsetZero) & wgtma, SM120 MXFP4 W4A8 2-TMA (+ ws)
         {
             let mut c = CallSnapshot {
-                symbol: "linear.moe_select".into(),
+                symbol: "linear.indexed_matmul".into(),
                 bucket_rows: 64,
                 ..Default::default()
             };
@@ -9221,7 +9221,7 @@ mod sm_tma_safeguards {
             c.attrs.insert("ws".into(), BoundAttr::Bool(false));
             cases.push(TmaCase {
                 label: "linear.moe_select SM90 FP8 W8A8 TMA + MemsetZero",
-                symbol: "linear.moe_select",
+                symbol: "linear.indexed_matmul",
                 dev: dev90.clone(),
                 call: c.clone(),
                 expect_entry_substr: "moe_select_fp8a8_tma",
@@ -9235,7 +9235,7 @@ mod sm_tma_safeguards {
                 .insert("mode".into(), BoundAttr::Str("fp8a8_wgtma".into()));
             cases.push(TmaCase {
                 label: "linear.moe_select SM90 FP8 W8A8 WGTMA",
-                symbol: "linear.moe_select",
+                symbol: "linear.indexed_matmul",
                 dev: dev90.clone(),
                 call: c_wg,
                 expect_entry_substr: "moe_select_fp8a8_wgtma",
@@ -9257,7 +9257,7 @@ mod sm_tma_safeguards {
             ),
         ] {
             let mut c = CallSnapshot {
-                symbol: "linear.moe_select".into(),
+                symbol: "linear.indexed_matmul".into(),
                 bucket_rows: 64,
                 ..Default::default()
             };
@@ -9273,7 +9273,7 @@ mod sm_tma_safeguards {
             c.attrs.insert("ws".into(), BoundAttr::Bool(ws));
             cases.push(TmaCase {
                 label,
-                symbol: "linear.moe_select",
+                symbol: "linear.indexed_matmul",
                 dev: dev120.clone(),
                 call: c,
                 expect_entry_substr: substr,

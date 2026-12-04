@@ -149,7 +149,7 @@ impl Rooms {
                 continue;
             };
             match op {
-                Linear::MoeSelect {
+                Linear::IndexedMatmul {
                     x,
                     routes,
                     y,
@@ -158,7 +158,7 @@ impl Rooms {
                     quant: None,
                     ..
                 }
-                | Linear::MoeSelect {
+                | Linear::IndexedMatmul {
                     x,
                     routes,
                     y,

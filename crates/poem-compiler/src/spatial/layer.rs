@@ -598,7 +598,7 @@ impl Body<'_, '_> {
             Operation::Linear(Linear::Matmul {
                 act, logits: false, ..
             }) => self.matvec(self.r.resolve(*act), op, None, &outs),
-            Operation::Linear(Linear::MoeSelect { x, routes, .. }) => {
+            Operation::Linear(Linear::IndexedMatmul { x, routes, .. }) => {
                 let experts = match self.r.maker(*routes) {
                     Some(Operation::Linear(Linear::MoeRoute { experts, top_k, .. })) => {
                         Some((*experts, *top_k))
@@ -707,7 +707,7 @@ impl Body<'_, '_> {
             {
                 self.elementwise(op, &acts, &outs)
             }
-            Operation::Linear(Linear::MoeRoute { .. } | Linear::MoeCombine { .. }) => {
+            Operation::Linear(Linear::MoeRoute { .. } | Linear::WeightedSum { .. }) => {
                 self.elementwise(op, &acts, &outs)
             }
             _ if self.r.stream => self.stream_node(&node.op, op, &acts, &outs),

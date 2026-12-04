@@ -475,9 +475,9 @@ def routed_mlp(c, num_experts, top_k, experts_dt, proj, gate_dt):
             top_k,
             routing.softmax(),
         )
-        gate = ops.linear.moe_matmul_select(x, s.gate, experts, top_k)
-        hidden = glu(gate, gating.swiglu(), up = ops.linear.moe_matmul_select(x, s.up, experts, top_k))
-        routed = ops.linear.moe_weighted_sum(ops.linear.moe_matmul_select(hidden, s.down, experts, top_k), weights)
+        gate = ops.linear.indexed_matmul(x, s.gate, experts, top_k)
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, experts, top_k))
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, experts, top_k), weights)
         return moe_sigmoid_gate_add(routed, s.shared(x), s.shared_gate(x))
 
     return module(s, forward)
